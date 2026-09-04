@@ -89,6 +89,33 @@ class Robot(abc.ABC):
         """
         self.disconnect()
 
+    def _release_after_failed_connect(self) -> None:
+        """Releases whatever was already acquired when connect() fails partway through.
+
+        A camera left connected keeps its background read thread and its native
+        pipeline alive with no owner. Those are only torn down at interpreter
+        shutdown, which is too late for backends that must be stopped explicitly
+        and can abort the process instead of surfacing the original error.
+
+        Failures here are logged rather than raised so they cannot mask it.
+        """
+        for cam in getattr(self, "cameras", {}).values():
+            if not cam.is_connected:
+                continue
+            try:
+                cam.disconnect()
+            except Exception:
+                logger.exception(f"Failed to disconnect {cam} after {self} failed to connect.")
+
+        bus = getattr(self, "bus", None)
+        if bus is None or not bus.is_connected:
+            return
+
+        try:
+            bus.disconnect(self.config.disable_torque_on_disconnect)
+        except Exception:
+            logger.exception(f"Failed to disconnect the bus after {self} failed to connect.")
+
     def __del__(self) -> None:
         """
         Destructor safety net.
