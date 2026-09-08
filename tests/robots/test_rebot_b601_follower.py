@@ -573,3 +573,13 @@ def test_bimanual_accepts_per_arm_motor_families():
     assert robot.right_arm.config.max_relative_target == 5.0
     assert robot.right_arm.config.gripper_torque_limit == 2.0
     assert robot.right_arm.config.id == "pair_right"
+
+
+def test_connect_disconnect():
+    with _connected(MotorFamily.DM) as follower:
+        assert follower.is_connected
+        follower.connect(calibrate=False)
+        assert follower.is_connected
+        follower.disconnect()
+        follower.disconnect()
+        assert not follower.is_connected
