@@ -26,6 +26,7 @@ from lerobot.motors import MotorCalibration
 from lerobot.utils.decorators import check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _motorbridge_available, require_package
+from lerobot.utils.lifecycle import Cleanup, idempotent_connect
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -140,107 +141,45 @@ class RebotB601Follower(Robot):
         ):
             raise ValueError("MIT impedance requires moving and holding gripper torque limits.")
 
+    @idempotent_connect
     def connect(self, calibrate: bool = True) -> None:
-        if self.is_connected:
-            return
-
         self._validate_control_config()
         logger.info(f"Connecting {self} on {self.config.port} (adapter={self.config.can_adapter})...")
-        bus_started = self.bus is None
-        motors_started: list[str] = []
-        cameras_started: list[tuple[str, Any]] = []
-        try:
-            if self.bus is None:
-                if self.config.can_adapter == "damiao":
-                    self.bus = MotorBridgeController.from_dm_serial(
-                        serial_port=self.config.port,
-                        baud=self.config.dm_serial_baud,
-                    )
-                elif self.config.can_adapter == "socketcan":
-                    self.bus = MotorBridgeController(channel=self.config.port)
-                else:
-                    raise ValueError(
-                        f"Unsupported can_adapter '{self.config.can_adapter}'. Use 'damiao' or 'socketcan'."
-                    )
-
-            add_motor = (
-                self.bus.add_damiao_motor
-                if self.config.motor_family is MotorFamily.DM
-                else self.bus.add_robstride_motor
-            )
-            for motor_name, (send_id, recv_id) in self._motor_can_ids.items():
-                if motor_name in self.motors:
-                    continue
-                self.motors[motor_name] = add_motor(send_id, recv_id, self.profile.motor_models[motor_name])
-                motors_started.append(motor_name)
-            self._reset_gripper_impedance_state()
-
-            if not self.is_calibrated and calibrate:
-                logger.info(
-                    "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+        if self.bus is None:
+            if self.config.can_adapter == "damiao":
+                self.bus = MotorBridgeController.from_dm_serial(
+                    serial_port=self.config.port,
+                    baud=self.config.dm_serial_baud,
                 )
-                self.calibrate()
+            elif self.config.can_adapter == "socketcan":
+                self.bus = MotorBridgeController(channel=self.config.port)
+            else:
+                raise ValueError(
+                    f"Unsupported can_adapter '{self.config.can_adapter}'. Use 'damiao' or 'socketcan'."
+                )
 
-            for name, cam in self.cameras.items():
-                if cam.is_connected:
-                    continue
-                cameras_started.append((name, cam))
+        add_motor = (
+            self.bus.add_damiao_motor
+            if self.config.motor_family is MotorFamily.DM
+            else self.bus.add_robstride_motor
+        )
+        for motor_name, (send_id, recv_id) in self._motor_can_ids.items():
+            if motor_name in self.motors:
+                continue
+            self.motors[motor_name] = add_motor(send_id, recv_id, self.profile.motor_models[motor_name])
+        self._reset_gripper_impedance_state()
+
+        if not self.is_calibrated and calibrate:
+            logger.info(
+                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+            )
+            self.calibrate()
+
+        for cam in self.cameras.values():
+            if not cam.is_connected:
                 cam.connect()
 
-            self.configure()
-        except Exception as connect_error:
-            connect_error.add_note(f"while connecting {self}")
-            rollback_errors: list[Exception] = []
-
-            for name, cam in reversed(cameras_started):
-                if not cam.is_connected:
-                    continue
-                try:
-                    cam.disconnect()
-                except Exception as exc:
-                    exc.add_note(f"while rolling back camera '{name}' of {self}")
-                    rollback_errors.append(exc)
-
-            motors_to_close = list(self.motors) if bus_started else motors_started
-            for motor_name in reversed(motors_to_close):
-                motor = self.motors[motor_name]
-                if self.config.disable_torque_on_disconnect:
-                    try:
-                        motor.disable()
-                    except Exception as exc:
-                        exc.add_note(f"while rolling back motor '{motor_name}' of {self}")
-                        rollback_errors.append(exc)
-                try:
-                    motor.clear_error()
-                except Exception as exc:
-                    exc.add_note(f"while clearing motor '{motor_name}' during rollback of {self}")
-                    rollback_errors.append(exc)
-                try:
-                    motor.close()
-                except Exception as exc:
-                    exc.add_note(f"while closing motor '{motor_name}' during rollback of {self}")
-                    rollback_errors.append(exc)
-                else:
-                    self.motors.pop(motor_name)
-
-            if bus_started and self.bus is not None:
-                try:
-                    self.bus.close()
-                except Exception as exc:
-                    exc.add_note(f"while rolling back the motor bus of {self}")
-                    rollback_errors.append(exc)
-                else:
-                    self.bus = None
-                    self.motors = {}
-
-            if rollback_errors:
-                raise ExceptionGroup(
-                    f"Failed to connect {self} and to fully roll back",
-                    [connect_error, *rollback_errors],
-                ) from None
-            raise
-
-        logger.info(f"{self} connected.")
+        self.configure()
 
     @property
     def is_calibrated(self) -> bool:
@@ -507,48 +446,25 @@ class RebotB601Follower(Robot):
         return max(-limit, min(limit, torque))
 
     def disconnect(self) -> None:
-        errors: list[Exception] = []
-        for motor_name, motor in self.motors.items():
-            if self.config.disable_torque_on_disconnect:
-                try:
-                    motor.disable()
-                except Exception as exc:
-                    exc.add_note(f"while disabling motor '{motor_name}' of {self}")
-                    errors.append(exc)
-            try:
-                motor.clear_error()
-            except Exception as exc:
-                exc.add_note(f"while clearing motor '{motor_name}' of {self}")
-                errors.append(exc)
-            try:
-                motor.close()
-            except Exception as exc:
-                exc.add_note(f"while closing motor '{motor_name}' of {self}")
-                errors.append(exc)
+        with Cleanup(self) as cleanup:
+            for motor_name, motor in self.motors.items():
+                if self.config.disable_torque_on_disconnect:
+                    with cleanup.step(f"the torque of motor '{motor_name}'"):
+                        motor.disable()
+                with cleanup.step(f"the error state of motor '{motor_name}'"):
+                    motor.clear_error()
+                with cleanup.step(f"motor '{motor_name}'"):
+                    motor.close()
 
-        if self.bus is not None:
-            try:
-                self.bus.close()
-            except Exception as exc:
-                exc.add_note(f"while disconnecting the motor bus of {self}")
-                errors.append(exc)
-            else:
-                self.bus = None
-                self.motors = {}
+            if self.bus is not None:
+                with cleanup.step("the motor bus"):
+                    self.bus.close()
+                    self.bus = None
+                    self.motors = {}
 
-        for name, cam in self.cameras.items():
-            if not cam.is_connected:
-                continue
-            try:
-                cam.disconnect()
-            except Exception as exc:
-                exc.add_note(f"while disconnecting camera '{name}' of {self}")
-                errors.append(exc)
-
-        if len(errors) == 1:
-            raise errors[0]
-        if errors:
-            raise ExceptionGroup(f"Failed to disconnect {self}", errors)
+            for name, cam in self.cameras.items():
+                with cleanup.step(f"camera '{name}'"):
+                    cam.disconnect()
 
         self._reset_gripper_impedance_state()
         logger.info(f"{self} disconnected.")
