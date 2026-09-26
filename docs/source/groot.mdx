@@ -221,6 +221,9 @@ uv run lerobot-rollout \
 > [!NOTE]
 > Value of `inference.queue_threshold` should not exceed 5 to ensure stable inference.
 
+> [!NOTE]
+> Loading a fine-tuned checkpoint reads the base model's `config.json` from `policy.base_model_path`, but not its weights. If that is a local folder, it also needs the base model's `processor_config.json`, which gives the action horizon of the robots it lists.
+
 ## License
 
 GR00T N1.7 is released under the [NVIDIA Open Model License Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).
