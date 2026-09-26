@@ -221,6 +221,13 @@ uv run lerobot-rollout \
 > [!NOTE]
 > Value of `inference.queue_threshold` should not exceed 5 to ensure stable inference.
 
+> [!TIP]
+> A full fine-tune of `nvidia/GR00T-N1.7-3B` needs only the `config.json` and `processor_config.json` of this base model, not its 6.9 GB of weights. To keep the weights off the robot, download these two files into a folder, and pass `--policy.base_model_path=./groot_base`:
+>
+> ```bash
+> hf download nvidia/GR00T-N1.7-3B config.json processor_config.json --local-dir groot_base
+> ```
+
 ## License
 
 GR00T N1.7 is released under the [NVIDIA Open Model License Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/).

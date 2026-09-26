@@ -75,12 +75,14 @@ class GrootPolicy(PreTrainedPolicy):
     def supports_rtc(self) -> bool:
         return True
 
-    def __init__(self, config: GrootConfig, **kwargs):
+    def __init__(self, config: GrootConfig, *, _load_base_weights: bool = True, **kwargs):
         """Initialize Groot policy wrapper."""
         require_package("transformers", extra="groot")
         super().__init__(config)
         config.validate_features()
         self.config = config
+        # Not decided by `config.pretrained_path`, which can name a PEFT adapter of the base model.
+        self._load_base_weights = _load_base_weights
 
         # Initialize GR00T model using ported components
         self._groot_model = self._create_groot_model()
@@ -112,6 +114,7 @@ class GrootPolicy(PreTrainedPolicy):
             **model_kwargs,
             tune_vlln=self.config.tune_vlln,
             transformers_loading_kwargs={"trust_remote_code": self.config.trust_remote_code},
+            load_weights=self._load_base_weights,
         )
         backbone = getattr(model, "backbone", None)
         qwen_model = getattr(backbone, "model", None)
@@ -188,7 +191,7 @@ class GrootPolicy(PreTrainedPolicy):
             cache_dir: Cache directory path
             local_files_only: Only use local files
             revision: Specific model revision
-            strict: Strict state dict loading
+            strict: Strict state dict loading. If False, the base model's weights fill what is missing
             **kwargs: Additional arguments (passed to config)
 
         Returns:
@@ -229,6 +232,9 @@ class GrootPolicy(PreTrainedPolicy):
         if is_finetuned_checkpoint:
             # This is a fine-tuned LeRobot checkpoint - use parent class loading
             logger.info("Detected fine-tuned LeRobot checkpoint, loading with state dict...")
+            # A subclass may have another constructor, or read the base weights in it.
+            if strict and cls is GrootPolicy:
+                kwargs["_load_base_weights"] = False
             return super().from_pretrained(
                 pretrained_name_or_path=pretrained_name_or_path,
                 config=config,

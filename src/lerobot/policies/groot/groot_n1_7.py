@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import suppress
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
@@ -927,6 +928,8 @@ class GR00TN17(PreTrainedModel):
             "trust_remote_code": False
         }
         load_backbone_weights = kwargs.pop("load_backbone_weights", False)
+        # False skips the weights if both config files are there: the caller loads a full checkpoint next.
+        load_weights = kwargs.pop("load_weights", True)
         for key in ("cache_dir", "local_files_only", "token"):
             if key in kwargs:
                 transformers_loading_kwargs.setdefault(key, kwargs[key])
@@ -943,12 +946,31 @@ class GR00TN17(PreTrainedModel):
         except (HFValidationError, RepositoryNotFoundError):
             local_model_path = pretrained_model_name_or_path
 
-        pretrained_model = super().from_pretrained(
-            local_model_path,
-            transformers_loading_kwargs=transformers_loading_kwargs,
-            load_backbone_weights=load_backbone_weights,
-            **kwargs,
-        )
+        # The second file is not read here, but it can limit how many actions the policy plays.
+        files = [os.path.join(local_model_path, name) for name in ("config.json", "processor_config.json")]
+        if load_weights or not all(map(os.path.isfile, files)):
+            pretrained_model = super().from_pretrained(
+                local_model_path,
+                transformers_loading_kwargs=transformers_loading_kwargs,
+                load_backbone_weights=load_backbone_weights,
+                **kwargs,
+            )
+        else:
+            config = cls.config_class.from_pretrained(local_model_path, **kwargs)
+            with torch.device("meta"):
+                pretrained_model = cls._from_config(
+                    config,
+                    transformers_loading_kwargs=transformers_loading_kwargs,
+                    load_backbone_weights=False,
+                )
+            for module in pretrained_model.modules():
+                for name, buffer in module.named_buffers(recurse=False):
+                    setattr(module, name, torch.empty_like(buffer, device="cpu"))
+            # Fills the rotary buffers, and draws no weights: they are still on the meta device.
+            pretrained_model.initialize_weights()
+            for module in pretrained_model.modules():
+                for name, weight in module.named_parameters(recurse=False):
+                    setattr(module, name, nn.Parameter(torch.empty_like(weight, device="cpu")))
         pretrained_model.backbone.set_trainable_parameters(
             tune_visual=tune_visual,
             tune_llm=tune_llm,
