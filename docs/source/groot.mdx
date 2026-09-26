@@ -172,6 +172,7 @@ export MODEL_ID=your_trained_model_on_huggingface
 
 lerobot-eval \
   --policy.path=$MODEL_ID \
+  --policy.base_model_path=nvidia/GR00T-N1.7-3B \
   --policy.embodiment_tag=libero_sim \
   --env.type=libero \
   --env.task=libero_spatial \
@@ -220,6 +221,11 @@ uv run lerobot-rollout \
 
 > [!NOTE]
 > Value of `inference.queue_threshold` should not exceed 5 to ensure stable inference.
+
+> [!NOTE]
+> A fine-tuned checkpoint holds every weight. To load it, LeRobot reads only `config.json` from the base model in `policy.base_model_path`. The checkpoint saves this path. If it is a folder of another machine, pass `--policy.base_model_path=nvidia/GR00T-N1.7-3B`, as above. A local folder also needs the base model's `processor_config.json`: for the robots that it lists, this file limits how many actions of each prediction the policy plays.
+>
+> Without network, the Hugging Face cache must also hold the tokenizer and image processor files of `nvidia/Cosmos-Reason2-2B`, a gated repository.
 
 ## License
 

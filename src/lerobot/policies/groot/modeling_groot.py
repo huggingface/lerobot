@@ -75,23 +75,26 @@ class GrootPolicy(PreTrainedPolicy):
     def supports_rtc(self) -> bool:
         return True
 
-    def __init__(self, config: GrootConfig, **kwargs):
+    def __init__(self, config: GrootConfig, *, _load_base_weights: bool | None = None, **kwargs):
         """Initialize Groot policy wrapper."""
         require_package("transformers", extra="groot")
         super().__init__(config)
         config.validate_features()
         self.config = config
 
+        if _load_base_weights is None:
+            # A sharded resume names its checkpoint in `pretrained_path` and loads the weights after the build.
+            _load_base_weights = not config.pretrained_path
         # Initialize GR00T model using ported components
-        self._groot_model = self._create_groot_model()
+        self._groot_model = self._create_groot_model(_load_base_weights)
         self._action_queue_steps = self._resolve_action_queue_steps()
         self._warned_native_relative_rtc_prefix_disabled = False
 
         self.reset()
 
-    def _create_groot_model(self):
+    def _create_groot_model(self, load_weights: bool) -> GR00TN17:
         """Create and initialize the GR00T N1.7 model using the ported components."""
-        model_kwargs = {
+        model_kwargs: dict[str, Any] = {
             "pretrained_model_name_or_path": self.config.base_model_path,
             "tune_llm": self.config.tune_llm,
             "tune_visual": self.config.tune_visual,
@@ -112,6 +115,7 @@ class GrootPolicy(PreTrainedPolicy):
             **model_kwargs,
             tune_vlln=self.config.tune_vlln,
             transformers_loading_kwargs={"trust_remote_code": self.config.trust_remote_code},
+            load_weights=load_weights,
         )
         backbone = getattr(model, "backbone", None)
         qwen_model = getattr(backbone, "model", None)
@@ -188,7 +192,8 @@ class GrootPolicy(PreTrainedPolicy):
             cache_dir: Cache directory path
             local_files_only: Only use local files
             revision: Specific model revision
-            strict: Strict state dict loading
+            strict: Strict state dict loading. If False, the base model's weights are loaded first and
+                fill what the checkpoint lacks
             **kwargs: Additional arguments (passed to config)
 
         Returns:
@@ -240,6 +245,7 @@ class GrootPolicy(PreTrainedPolicy):
                 local_files_only=local_files_only,
                 revision=revision,
                 strict=strict,
+                _load_base_weights=not strict,
                 **kwargs,
             )
 
@@ -283,7 +289,7 @@ class GrootPolicy(PreTrainedPolicy):
             raise ValueError(message)
         # Create a fresh policy instance - this will automatically load the GR00T model
         # in __init__ via _create_groot_model()
-        policy = cls(config)
+        policy = cls(config, _load_base_weights=True)
 
         policy.eval()
         return policy
