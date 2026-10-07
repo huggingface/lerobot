@@ -78,12 +78,13 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.envs import (
     check_env_attributes_and_types,
     close_envs,
+    descriptor_features,
     make_env,
     make_env_pre_post_processors,
+    prepare_canonical_observation,
     preprocess_observation,
+    validate_checkpoint,
 )
-from lerobot.envs.factory import descriptor_features
-from lerobot.envs.utils import prepare_canonical_observation, validate_checkpoint
 from lerobot.lerobot_types import PolicyAction
 from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
 from lerobot.processor import (
