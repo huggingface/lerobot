@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from .classifier.configuration_classifier import RewardClassifierConfig as RewardClassifierConfig
+from .classifier.modeling_classifier import Classifier
 from .factory import (
     get_reward_model_class as get_reward_model_class,
     make_frame_scorer as make_frame_scorer,
@@ -33,6 +34,11 @@ from .scoring import (
 )
 from .topreward.configuration_topreward import TOPRewardConfig as TOPRewardConfig
 
+# NOTE: Reward model classes and reward-specific helpers not used by other lerobot packages are intentionally
+# NOT re-exported here to avoid pulling heavy optional dependencies. get_reward_model_class() loads the model
+# classes lazily.
+# Import from submodules: ``from lerobot.rewards.robometer import RobometerRewardModel``
+
 __all__ = [
     # Configuration classes
     "RewardClassifierConfig",
@@ -49,6 +55,8 @@ __all__ = [
     "SignalDescriptor",
     "load_signal_descriptors",
     "score_dataset",
+    # Model classes
+    "Classifier",
     # Factory functions
     "get_reward_model_class",
     "make_frame_scorer",
