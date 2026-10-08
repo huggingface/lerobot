@@ -44,7 +44,7 @@ import torch
 
 if TYPE_CHECKING:
     from lerobot.datasets import LeRobotDataset
-    from lerobot.policies.pretrained import PreTrainedPolicy
+    from lerobot.policies import PreTrainedPolicy
 
 
 class SampleWeighter(ABC):
@@ -155,7 +155,7 @@ def _make_rabc_weighter(
         normalization_stats_reducer: Optional sum reduction of additive normalization statistics.
     """
     # Import here to avoid circular imports and keep RABC code in SARM module
-    from lerobot.rewards.sarm.rabc import RABCWeights
+    from lerobot.rewards import RABCWeights
 
     # Extract chunk_size from policy config
     chunk_size = getattr(policy.config, "chunk_size", None)

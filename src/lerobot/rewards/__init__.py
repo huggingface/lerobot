@@ -25,6 +25,7 @@ from .prediction import ProgressOutput as ProgressOutput
 from .pretrained import PreTrainedRewardModel as PreTrainedRewardModel
 from .robometer.configuration_robometer import RobometerConfig as RobometerConfig
 from .sarm.configuration_sarm import SARMConfig as SARMConfig
+from .sarm.rabc import RABCWeights
 from .scoring import (
     FrameScorer as FrameScorer,
     FrameSignals as FrameSignals,
@@ -57,6 +58,7 @@ __all__ = [
     "score_dataset",
     # Model classes
     "Classifier",
+    "RABCWeights",
     # Factory functions
     "get_reward_model_class",
     "make_frame_scorer",
