@@ -155,7 +155,9 @@ Python and CUDA kernel-launch overhead across the repeated inference steps:
 The option is disabled by default. The first action prediction compiles a graph
 for the current input shapes and is therefore slower; later predictions with the
 same shapes reuse it. Shape changes may trigger recompilation. The eager path
-remains available on unsupported PyTorch or accelerator configurations.
+remains available on unsupported PyTorch or accelerator configurations. The
+option has no effect with `lerobot-rollout --use_torch_compile=true`, which
+compiles the whole policy.
 
 ### Predicted Video
 

@@ -29,6 +29,7 @@ from lerobot.utils.import_utils import require_package
 
 from ..checkpoint import SafetensorsCheckpoint
 from ..pretrained import PreTrainedPolicy
+from ..utils import is_exporting
 from .configuration_fastwam import FastWAMConfig
 from .wan import (
     ActionDiT,
@@ -244,10 +245,15 @@ class FastWAMPolicy(PreTrainedPolicy):
         unchanged so UMT5 runs at most once per episode (per distinct task)."""
         if self._cached_context is None or self._cached_prompt != prompt:
             context, context_mask = self.model.encode_prompt(prompt)
+            # Before PyTorch 2.10 the fake tensors of an export would stay in the cache.
+            if is_exporting():
+                return context, context_mask
             self._cached_prompt = prompt
             self._cached_context = context
             self._cached_context_mask = context_mask
-        return self._cached_context, self._cached_context_mask
+        # An exported program can fail on an inference tensor where gradients are on, so an export gets a copy.
+        context = self._cached_context.clone() if is_exporting() else self._cached_context
+        return context, self._cached_context_mask
 
     def _batch_to_training_sample(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
         """Adapt a standard LeRobot batch to the FastWAM-native sample that
@@ -312,10 +318,13 @@ class FastWAMPolicy(PreTrainedPolicy):
 
         Args:
             batch (dict[str, Tensor]): Inference batch with `input_image` or
-                image observation keys, plus `context/context_mask` or `prompt`.
+                image observation keys, plus `context/context_mask`, `prompt` or `task`. Directly before an
+                export without a context, call this once with the same text, or the program also holds the
+                text encoder.
             noise (Tensor | None): Optional starting action sample of shape
                 `[B, action_horizon, action_dim]`. When None, each sample draws it with
                 the seed in `batch["seed"]`, or `config.inference_seed` if the batch has none.
+                An exported program does not set the seed, so it needs `noise` as an input.
 
         Returns:
             Tensor: Action chunk with shape `[B, action_horizon, action_dim]`.
