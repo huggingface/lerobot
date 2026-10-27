@@ -27,6 +27,7 @@ from ..common.flow_matching import (
     sample_beta,
     sample_noise,
 )
+from ..utils import is_exporting
 
 logger = logging.getLogger(__name__)
 
@@ -305,8 +306,11 @@ class FlowmatchingActionHead(nn.Module):
         device = fused_tokens.device
         if embodiment_id is None:
             embodiment_id = torch.zeros(batch_size, dtype=torch.long, device=device)
-        elif self.num_categories > 1 and (
-            int(embodiment_id.min()) < 0 or int(embodiment_id.max()) >= self.num_categories
+        elif (
+            self.num_categories > 1
+            # An exported program leaves this to its caller.
+            and not is_exporting()
+            and (int(embodiment_id.min()) < 0 or int(embodiment_id.max()) >= self.num_categories)
         ):
             raise ValueError(
                 f"embodiment ids must be in [0, num_categories={self.num_categories}), "
