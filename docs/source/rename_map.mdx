@@ -81,7 +81,7 @@ observation.images.empty_camera_1
 ...
 ```
 
-At runtime, these keys have no corresponding data in the batch. The policy fills them with masked dummy tensors (padded with `-1` for SigLIP-based vision encoders, with a zero attention mask), so the extra image slots are effectively ignored during training and inference.
+At runtime, these keys have no corresponding data in the batch. The policy fills them with masked dummy tensors (padded with `-1` for SigLIP-based vision encoders, with a zero attention mask), or with zero image features (XVLA), so the extra image slots are effectively ignored during training and inference.
 
 ### Example
 
@@ -90,7 +90,7 @@ XVLA-base has three visual inputs and `empty_cameras=0` by default. Your dataset
 1. Set `--policy.empty_cameras=1`.
 2. The config adds a third key: `observation.images.empty_camera_0`.
 3. Use the rename map for your two real cameras as usual.
-4. The third slot is masked out — no fake images needed in your dataset.
+4. The third slot gets zero image features — no fake images needed in your dataset.
 
 ## Quick reference
 
