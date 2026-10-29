@@ -18,7 +18,7 @@ import logging
 from dataclasses import fields
 from functools import cached_property
 
-from lerobot.lerobot_types import RobotAction
+from lerobot.hardware_types import RobotAction
 from lerobot.robots.metal_follower import MetalFollower, MetalFollowerConfig, MetalFollowerRobotConfig
 from lerobot.utils.decorators import check_if_not_connected
 
