@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Vendored from black-forest-labs/flux-action (src/flux_action/inference/sampling.py).
+# Local changes, so that an exported program holds the timesteps as constants: `euler` computes them with NumPy,
+# `cosmos_unipc_schedule` returns the ticks as Python ints, and the velocity callback of `cosmos_unipc_order2`
+# gets tick / num_train_timesteps instead of the tick.
 """Joint video + action denoising for policy inference.
 
 Two samplers over a dict of noised streams (``x_video`` and ``x_<modality>``):
@@ -73,7 +76,7 @@ def euler(
     n_steps: int,
     alpha: float,
 ) -> Samples:
-    timesteps = rational_time_shift(torch.linspace(1.0, 0.0, n_steps + 1), alpha).tolist()
+    timesteps = rational_time_shift(np.linspace(1.0, 0.0, n_steps + 1, dtype=np.float32), alpha).tolist()
     for t_curr, t_prev in zip(timesteps[:-1], timesteps[1:], strict=True):
         pred = predict_velocity(samples, t_curr)
         samples = {
@@ -85,14 +88,14 @@ def euler(
 
 def cosmos_unipc_schedule(
     n_steps: int, shift: float, num_train_timesteps: int = 1000
-) -> tuple[Tensor, Tensor]:
+) -> tuple[Tensor, list[int]]:
     """Cosmos' FlowUniPCMultistepScheduler grid: float sigmas for the solver, integer ticks for the model."""
     if n_steps < 1:
         raise ValueError(f"n_steps must be >= 1, got {n_steps}")
     sigma_max = np.float32(1.0 - 1.0 / num_train_timesteps).item()
     sigmas_np = np.linspace(sigma_max, 0.0, n_steps + 1).copy()[:-1]
     sigmas_np = shift * sigmas_np / (1.0 + (shift - 1.0) * sigmas_np)
-    model_timesteps = torch.from_numpy((sigmas_np * num_train_timesteps).astype(np.int64))
+    model_timesteps = (sigmas_np * num_train_timesteps).astype(np.int64).tolist()
     sigmas = torch.from_numpy(np.concatenate([sigmas_np, [0.0]]).astype(np.float32))
     return sigmas, model_timesteps
 
@@ -133,7 +136,7 @@ def _require_history(entry: Samples | None) -> Samples:
 
 def cosmos_unipc_order2(
     samples: Samples,
-    predict_velocity: Callable[[Samples, Tensor], Samples],
+    predict_velocity: Callable[[Samples, float], Samples],
     *,
     n_steps: int,
     shift: float,
@@ -156,7 +159,7 @@ def cosmos_unipc_order2(
         return torch.log(a) - torch.log(sg)
 
     for step, tick in enumerate(model_timesteps):
-        velocity = predict_velocity(samples, tick)
+        velocity = predict_velocity(samples, tick / num_train_timesteps)
         sigma_cur = sigmas[step]
         x0 = {k: samples[k].float() - sigma_cur * velocity[k].float() for k in keys}
 
