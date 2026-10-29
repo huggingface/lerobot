@@ -16,7 +16,7 @@
 
 from functools import cached_property
 
-from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.robot_types import RobotAction, RobotObservation
 from lerobot.utils.bimanual import BimanualMixin
 from lerobot.utils.decorators import check_if_not_connected
 

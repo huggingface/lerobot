@@ -25,9 +25,9 @@ import numpy as np
 from huggingface_hub import hf_hub_download
 
 from lerobot.cameras import make_cameras_from_configs
-from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.model import GravityCompensation
 from lerobot.motors import MotorCalibration
+from lerobot.robot_types import RobotAction, RobotObservation
 from lerobot.utils.constants import ROBOT_URDFS_REPO_ID
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 from lerobot.utils.import_utils import _motorbridge_available, require_package

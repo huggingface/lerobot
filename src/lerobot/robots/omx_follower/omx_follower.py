@@ -19,7 +19,6 @@ import time
 from functools import cached_property
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
-from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.motors import (
     DriveMode,
     Motor,
@@ -27,6 +26,7 @@ from lerobot.motors import (
     MotorNormMode,
     SerialMotorsBus,
 )
+from lerobot.robot_types import RobotAction, RobotObservation
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
 from ..robot import Robot
