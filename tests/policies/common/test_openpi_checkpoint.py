@@ -34,6 +34,7 @@ import transformers  # noqa: E402
 from lerobot.configs import policies  # noqa: E402
 from lerobot.policies import pretrained  # noqa: E402
 from lerobot.policies.common.export_utils import load_modules, parameters_on_meta  # noqa: E402
+from lerobot.policies.fineart_vla.modeling_fineart_vla import FineARTVLAPolicy  # noqa: E402
 from lerobot.policies.pi0 import PI0Policy, modeling_pi0  # noqa: E402
 from lerobot.policies.pi0_fast import PI0FastPolicy, modeling_pi0_fast  # noqa: E402
 from lerobot.policies.pi05 import PI05Policy, modeling_pi05  # noqa: E402
@@ -59,7 +60,7 @@ def policy_cls(request):
 @pytest.fixture
 def config(policy_cls, monkeypatch):
     """The config of a policy with a few million weights instead of billions."""
-    module = MODULES[policy_cls]
+    module = MODULES.get(policy_cls, modeling_pi05)
     gemma = module.GemmaConfig(width=16, depth=1, mlp_dim=32, num_heads=1, num_kv_heads=1, head_dim=16)
     monkeypatch.setattr(module, "get_gemma_config", lambda variant: gemma)
     vision = {
@@ -157,6 +158,34 @@ def test_part_of_a_policy_with_frozen_modules_loads(policy_cls, config, module, 
 
     expected = {name: weight for name, weight in weights.items() if name.startswith(module)}
     torch.testing.assert_close(part.eval().state_dict(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("policy_cls", [PI05Policy, FineARTVLAPolicy])
+def test_pi05_denoises_with_only_the_modules_of_that_step(policy_cls, config, tmp_path):
+    policy = policy_cls(config)
+    # FineART-VLA's conversion fills in the missing `lm_head`.
+    save_openpi(policy, tmp_path, **{LM_HEAD: None, EMBED_TOKENS: policy.state_dict()[EMBED_TOKENS]})
+    config.device = None
+    with parameters_on_meta():
+        part = policy_cls(config)
+    modules = [
+        "model.paligemma_with_expert.gemma_expert.model",
+        "model.action_in_proj",
+        "model.action_out_proj",
+    ]
+    noise, timestep = torch.randn(1, config.chunk_size, config.max_action_dim), torch.rand(1)
+    inputs = torch.ones(1, 0, dtype=torch.bool), transformers.DynamicCache(), noise, timestep
+    embed_suffix = policy.model.embed_suffix
+    adarms_cond = embed_suffix(noise, timestep)[-1]
+    # Subclasses can have an `embed_suffix` without `adarms_cond`.
+    policy.model.embed_suffix = lambda noisy_actions, timestep: embed_suffix(noisy_actions, timestep)
+
+    load_modules(part, load_file(tmp_path / "model.safetensors"), modules, "cpu")
+
+    # The part has no time MLP, so it takes that one's output.
+    assert torch.equal(
+        part.model.denoise_step(*inputs, adarms_cond=adarms_cond), policy.model.denoise_step(*inputs)
+    )
 
 
 @pytest.mark.parametrize(

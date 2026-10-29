@@ -193,9 +193,12 @@ class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
         past_key_values,
         x_t,
         timestep,
+        **suffix_kwargs,
     ):
         """Apply one denoising step of the noise `x_t` at a given timestep."""
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, timestep)
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
+            x_t, timestep, **suffix_kwargs
+        )
 
         suffix_len = suffix_pad_masks.shape[1]
         batch_size = prefix_pad_masks.shape[0]
