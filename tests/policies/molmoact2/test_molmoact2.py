@@ -1889,6 +1889,25 @@ def test_cuda_graph_managers_are_inference_only():
     assert policy.model.depth_decode_cuda_graph_manager.enabled is False
 
 
+def test_action_cuda_graph_is_not_replayed_while_exporting(monkeypatch):
+    action_model = SimpleNamespace(
+        training=False, _require_action_expert=lambda: SimpleNamespace(training=False)
+    )
+    inputs = SimpleNamespace(
+        trajectory=SimpleNamespace(device=torch.device("cuda")),
+        context=SimpleNamespace(
+            kv_contexts=[], cross_mask=None, self_mask=None, valid_action=None, rope_cache=None
+        ),
+        action_dim_is_pad=None,
+        modulations=[],
+    )
+    manager = hf_molmoact2_modeling.ActionCudaGraphManager(action_model)
+    assert manager.can_use_action_flow(inputs)
+
+    monkeypatch.setattr(torch.compiler, "is_exporting", lambda: True)
+    assert not manager.can_use_action_flow(inputs)
+
+
 def test_lora_targets_exclude_action_expert():
     policy = object.__new__(MolmoAct2Policy)
     torch.nn.Module.__init__(policy)
@@ -3138,40 +3157,23 @@ def test_saved_continuous_checkpoint_forwards_outer_mask_to_hf_generation():
 
 
 def test_both_action_expert_mask_retains_checkpoint_span_masking():
-    class DummyBackbone(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.calls = 0
-
-        def _get_encoder_attention_mask(self, input_ids, attention_mask):
-            del input_ids
-            self.calls += 1
-            return attention_mask.to(dtype=torch.bool).clone()
-
-    class DummyHFModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.model = DummyBackbone()
-            self.config = SimpleNamespace(
-                eos_token_id=2,
-                action_start_token_id=3,
-                action_end_token_id=4,
-            )
-
+    backbone = object.__new__(hf_molmoact2_modeling.MolmoAct2Model)
+    torch.nn.Module.__init__(backbone)
+    backbone.config = SimpleNamespace(
+        action_mode="both", eos_token_id=2, action_start_token_id=3, action_end_token_id=4
+    )
     policy = object.__new__(MolmoAct2Policy)
     torch.nn.Module.__init__(policy)
     policy.config = SimpleNamespace(action_mode="both")
-    policy.model = DummyHFModel()
+    policy._backbone = lambda: backbone
     input_ids = torch.tensor([[2, 3, 9, 4, 7]])
-    attention_mask = torch.ones_like(input_ids)
 
     mask = policy._encoder_attention_mask_for_action_expert(
         input_ids=input_ids,
-        attention_mask=attention_mask,
+        attention_mask=torch.ones_like(input_ids),
     )
 
     assert torch.equal(mask, torch.tensor([[False, False, False, False, True]]))
-    assert policy.model.model.calls == 1
 
 
 def test_rtc_generation_uses_previous_chunk_prefix():

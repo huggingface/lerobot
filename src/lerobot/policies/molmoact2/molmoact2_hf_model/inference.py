@@ -192,6 +192,9 @@ class ActionCudaGraphManager:
         action_model = self.model
         if not self.enabled:
             return False
+        # Export would record the replay instead of the flow loop.
+        if torch.compiler.is_exporting():
+            return False
         if action_model.training or action_model._require_action_expert().training:
             return False
         if inputs.trajectory.device.type != "cuda":
