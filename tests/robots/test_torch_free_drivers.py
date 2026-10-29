@@ -36,11 +36,25 @@ for package in (lerobot.robots, lerobot.teleoperators):
             assert "torch" not in sys.modules, module.name
 """
 
+_MAKE_A_ROBOT = """
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from lerobot.robots import make_robot_from_config
+from lerobot.robots.so_follower import SO101FollowerConfig
+from lerobot.utils.robot_utils import policy_hw_features
+
+# Not the user's calibration files, which this test does not check.
+config = SO101FollowerConfig(port="/dev/null", calibration_dir=Path(sys.argv[1]))
+with patch("lerobot.robots.so_follower.so_follower.SerialMotorsBus", side_effect=SimpleNamespace):
+    policy_hw_features(make_robot_from_config(config), None)
+"""
+
 
 @pytest.mark.parametrize(
     ("code", "package"),
-    [(_LOAD, None), ("import lerobot.robots.lekiwi.lekiwi_host", "zmq")],
-    ids=["load", "lekiwi_host"],
+    [(_LOAD, None), ("import lerobot.robots.lekiwi.lekiwi_host", "zmq"), (_MAKE_A_ROBOT, None)],
+    ids=["load", "lekiwi_host", "make_a_robot"],
 )
 def test_runs_without_torch(code, package, tmp_path):
     if package:

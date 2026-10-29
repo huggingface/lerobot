@@ -136,13 +136,15 @@ def test_terminal_fault_teardown_honors_configured_return(return_home, monkeypat
     ctx, robot = make_dispatch_context(engine)
     strategy = BaseStrategy(BaseStrategyConfig())
     strategy._engine = engine
-    monkeypatch.setattr("lerobot.rollout.strategies.core.precise_sleep", lambda _: None)
+    slept = []
+    monkeypatch.setattr("lerobot.utils.robot_utils.precise_sleep", slept.append)
     strategy._teardown_hardware(ctx.hardware, return_to_initial_position=return_home)
     assert robot.sent[0] == {"joint.pos": 7.0}
     if return_home:
-        positions = [action["joint.pos"] for action in robot.sent]
-        assert positions[-1] == 0.0
-        assert positions == sorted(positions, reverse=True)
+        # In a straight line over 3 s, at 50 Hz.
+        positions = [action["joint.pos"] for action in robot.sent[1:]]
+        assert positions == pytest.approx([7.0 * (1 - step / 150) for step in range(1, 151)])
+        assert slept == [1 / 50] * 150
         assert robot.reads == 2
     else:
         assert robot.sent == [{"joint.pos": 7.0}]
@@ -220,7 +222,7 @@ def test_engine_stop_failure_still_runs_local_shutdown(monkeypatch):
     ctx, robot = make_dispatch_context(engine)
     strategy = BaseStrategy(BaseStrategyConfig())
     strategy._engine = engine
-    monkeypatch.setattr("lerobot.rollout.strategies.core.precise_sleep", lambda _: None)
+    monkeypatch.setattr("lerobot.utils.robot_utils.precise_sleep", lambda _: None)
     with pytest.raises(RuntimeError, match="remote close failed"):
         strategy._teardown_hardware(ctx.hardware)
     assert robot.sent[0] == {"joint.pos": 7.0}
@@ -236,7 +238,7 @@ def test_return_move_io_failure_aborts_and_disconnects(operation, monkeypatch, c
     method = "get_observation" if operation == "read" else "send_action"
     failed_io = Mock(side_effect=OSError("return move failed"))
     monkeypatch.setattr(robot, method, failed_io)
-    monkeypatch.setattr("lerobot.rollout.strategies.core.precise_sleep", lambda _: None)
+    monkeypatch.setattr("lerobot.utils.robot_utils.precise_sleep", lambda _: None)
     strategy = BaseStrategy(BaseStrategyConfig())
     strategy._engine = engine
     strategy._teardown_hardware(ctx.hardware)
@@ -270,6 +272,14 @@ def test_return_move_rejects_nonfinite_positions_before_sending(bad_position, so
     assert "finite" in caplog.text
 
 
+def test_return_move_takes_the_duration_and_the_rate(monkeypatch):
+    ctx, robot = make_dispatch_context(GateEngine())
+    slept = []
+    monkeypatch.setattr("lerobot.utils.robot_utils.precise_sleep", slept.append)
+    assert BaseStrategy.return_to_initial_position(ctx.hardware, duration_s=1, fps=20)
+    assert slept == [1 / 20] * 20
+
+
 def test_return_move_requires_all_target_joints(monkeypatch):
     ctx, robot = make_dispatch_context(GateEngine())
     monkeypatch.setattr(robot, "get_observation", lambda: {})
@@ -292,7 +302,7 @@ def test_terminal_fault_shutdown_orders_hold_stop_home_disconnect(monkeypatch):
     )
     monkeypatch.setattr(engine, "stop", lambda: events.append(("engine_stop", None)))
     monkeypatch.setattr(robot, "disconnect", lambda: events.append(("disconnect", None)))
-    monkeypatch.setattr("lerobot.rollout.strategies.core.precise_sleep", lambda _: None)
+    monkeypatch.setattr("lerobot.utils.robot_utils.precise_sleep", lambda _: None)
     strategy._teardown_hardware(ctx.hardware)
     assert events[0] == ("action", {"joint.pos": 7.0})
     assert events[1] == ("engine_stop", None)
