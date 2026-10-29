@@ -317,6 +317,62 @@ def test_build_rollout_context_uses_resolved_device(
             robot.disconnect()
 
 
+@pytest.fixture
+def context_data(monkeypatch):
+    """The data context of a robot, for a policy with these action names in its checkpoint."""
+    import lerobot.rollout.context as rollout_context
+    from lerobot.configs import FeatureType, PolicyFeature
+    from lerobot.policies import ACTConfig
+    from lerobot.processor import PolicyProcessorPipeline
+    from lerobot.rollout import RolloutConfig
+
+    def build(robot, action_feature_names):
+        policy = ACTConfig(device="cpu", pretrained_path=Path("unused-checkpoint"))
+        policy.output_features = {"action": PolicyFeature(FeatureType.ACTION, (len(robot.action_features),))}
+        policy.action_feature_names = action_feature_names
+        cfg = RolloutConfig(robot=robot.config, policy=policy, tf32=None)
+        pipelines = (PolicyProcessorPipeline(steps=[]), PolicyProcessorPipeline(steps=[]))
+        monkeypatch.setattr(rollout_context, "_load_pretrained_policy", lambda _: torch.nn.Linear(3, 3))
+        monkeypatch.setattr(rollout_context, "make_pre_post_processors", lambda **_: pipelines)
+        monkeypatch.setattr(rollout_context, "make_robot_from_config", lambda _: robot)
+        data = rollout_context.build_rollout_context(cfg, threading.Event()).data
+        robot.disconnect()
+        return data
+
+    return build
+
+
+def test_build_rollout_context_uses_the_joint_order_of_the_checkpoint(context_data):
+    from tests.mocks.mock_robot import MockRobot, MockRobotConfig
+
+    robot = MockRobot(MockRobotConfig(random_values=False, static_values=[0.0, 0.0, 0.0]))
+    # Not for the policy: neither a position nor a velocity.
+    robot.action_features["motor_1.torque"] = robot.observation_features["motor_1.torque"] = float
+    names = ["motor_3.pos", "motor_2.pos", "motor_1.pos"]
+    data = context_data(robot, names)
+    assert data.ordered_action_keys == names
+    assert data.hw_features["observation.state"]["names"] == names
+
+    # Without the checkpoint's order, a robot that reports its joints in another order is refused.
+    robot.observation_features = dict.fromkeys(names, float)
+    with pytest.raises(ValueError, match="permutation"):
+        context_data(robot, None)
+
+    # A robot can also have no state.
+    robot.observation_features = {}
+    assert context_data(robot, names).ordered_action_keys == names
+
+
+def test_build_rollout_context_keeps_every_component_of_a_sim_robot(context_data, tmp_path):
+    from lerobot.robots.sim_robot import SimRobot, SimRobotConfig
+    from tests.fixtures.toy_env import ToyEnvConfig
+
+    robot = SimRobot(SimRobotConfig(env=ToyEnvConfig(fps=30), calibration_dir=tmp_path))
+    data = context_data(robot, ["command_1", "command_0"])
+    assert data.ordered_action_keys == ["command_1", "command_0"]
+    assert data.hw_features["observation.state"]["names"] == ["state_0", "state_1"]
+
+
 @pytest.mark.parametrize("failure_stage", ["engine", "observation"])
 def test_local_setup_failure_releases_hardware_and_dataset(monkeypatch, tmp_path, failure_stage):
     import lerobot.rollout.context as rollout_context
@@ -753,8 +809,8 @@ def test_create_inference_engine_remote_explains_session_construction():
 
 
 def test_align_to_checkpoint_order_reorders_motors_and_preserves_cameras(caplog):
-    from lerobot.rollout.context import _align_to_checkpoint_order
     from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
+    from lerobot.utils.robot_utils import align_to_checkpoint_order
 
     features = {
         "wrist_camera": (480, 640, 3),
@@ -762,7 +818,7 @@ def test_align_to_checkpoint_order_reorders_motors_and_preserves_cameras(caplog)
         "joint_a.pos": float,
     }
 
-    aligned = _align_to_checkpoint_order(features, ["joint_a.pos", "joint_b.pos"], what="state")
+    aligned = align_to_checkpoint_order(features, ["joint_a.pos", "joint_b.pos"], what="state")
 
     assert list(aligned) == ["joint_a.pos", "joint_b.pos", "wrist_camera"]
     assert aligned["wrist_camera"] == (480, 640, 3)
@@ -779,11 +835,11 @@ def test_align_to_checkpoint_order_reorders_motors_and_preserves_cameras(caplog)
 
 def test_align_to_checkpoint_order_aligns_the_action_side_by_the_same_rule(caplog):
     """One primitive serves both sides; the action dict simply has no camera entries."""
-    from lerobot.rollout.context import _align_to_checkpoint_order
+    from lerobot.utils.robot_utils import align_to_checkpoint_order
 
     features = {"joint_b.pos": float, "joint_a.pos": float}
 
-    aligned = _align_to_checkpoint_order(features, ["joint_a.pos", "joint_b.pos"], what="action")
+    aligned = align_to_checkpoint_order(features, ["joint_a.pos", "joint_b.pos"], what="action")
 
     assert list(aligned) == ["joint_a.pos", "joint_b.pos"]
     assert "reordering action" in caplog.text
@@ -794,14 +850,14 @@ def test_align_to_checkpoint_order_aligns_the_action_side_by_the_same_rule(caplo
     "policy_action_names",
     [
         None,
-        ["joint_b.pos", "joint_a.pos"],  # already in this order
+        ("joint_b.pos", "joint_a.pos"),  # already in this order
         ["joint_a.pos"],  # subset
         ["joint_a.pos", "gripper.pos"],  # different set
     ],
 )
 def test_align_to_checkpoint_order_is_noop_without_an_exact_name_match(policy_action_names, what):
     """A set mismatch means the two describe different things: keep the robot's own order."""
-    from lerobot.rollout.context import _align_to_checkpoint_order
+    from lerobot.utils.robot_utils import align_to_checkpoint_order
 
     features = {
         "joint_b.pos": float,
@@ -809,7 +865,7 @@ def test_align_to_checkpoint_order_is_noop_without_an_exact_name_match(policy_ac
         "wrist_camera": (480, 640, 3),
     }
 
-    aligned = _align_to_checkpoint_order(features, policy_action_names, what=what)
+    aligned = align_to_checkpoint_order(features, policy_action_names, what=what)
 
     assert aligned is features
     assert list(aligned) == ["joint_b.pos", "joint_a.pos", "wrist_camera"]
@@ -817,45 +873,26 @@ def test_align_to_checkpoint_order_is_noop_without_an_exact_name_match(policy_ac
 
 def test_assert_state_matches_action_order_rejects_a_permutation():
     """A permuted state layout must fail at context-build time."""
-    from lerobot.rollout.context import _assert_state_matches_action_order
-
-    dataset_features = {
-        "observation.state": {"dtype": "float32", "shape": (2,), "names": ["b.pos", "a.pos"]},
-    }
+    from lerobot.utils.robot_utils import assert_state_matches_action_order
 
     with pytest.raises(ValueError, match="is a permutation of the action dispatch order"):
-        _assert_state_matches_action_order(dataset_features, ["a.pos", "b.pos"])
+        assert_state_matches_action_order(["b.pos", "a.pos"], ["a.pos", "b.pos"])
 
 
 @pytest.mark.parametrize(
     ("state_names", "ordered_action_keys"),
     [
-        (["a.pos", "b.pos"], ["a.pos", "b.pos"]),  # aligned
+        (("a.pos", "b.pos"), ["a.pos", "b.pos"]),  # aligned
         (["a.pos", "b.pos", "x.vel"], ["a.pos", "b.pos"]),  # extra state channel
         (["a.pos"], ["a.pos", "base.vel"]),  # policy commands a base the state omits
+        ([], ["a.pos"]),  # a vision-only policy has no state
     ],
 )
 def test_assert_state_matches_action_order_allows_non_permutations(state_names, ordered_action_keys):
     """Differing *sets* are legitimate: extra state channels, an uncommanded base."""
-    from lerobot.rollout.context import _assert_state_matches_action_order
+    from lerobot.utils.robot_utils import assert_state_matches_action_order
 
-    dataset_features = {
-        "observation.state": {
-            "dtype": "float32",
-            "shape": (len(state_names),),
-            "names": state_names,
-        },
-    }
-
-    _assert_state_matches_action_order(dataset_features, ordered_action_keys)
-
-
-def test_assert_state_matches_action_order_tolerates_missing_state():
-    """A vision-only policy has no state to check."""
-    from lerobot.rollout.context import _assert_state_matches_action_order
-
-    _assert_state_matches_action_order({}, ["a.pos"])
-    _assert_state_matches_action_order({"observation.state": {"names": ["a.pos"]}}, [])
+    assert_state_matches_action_order(state_names, ordered_action_keys)
 
 
 def test_estimate_max_episode_seconds_no_video():
