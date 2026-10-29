@@ -1,0 +1,49 @@
+#!/usr/bin/env python
+
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The drivers, the control loop helpers and the programs that only drive a robot run without PyTorch."""
+
+import subprocess
+import sys
+
+import pytest
+
+# These import the simulation environments or the processor package, which need PyTorch.
+_NEED_TORCH = ("unitree_g1", "sim_robot", "composite")
+
+_LOAD = f"""
+import importlib, pkgutil
+import lerobot.robots, lerobot.teleoperators
+import lerobot.scripts.lerobot_find_joint_limits, lerobot.scripts.lerobot_setup_motors
+import lerobot.utils.action_interpolator
+for package in (lerobot.robots, lerobot.teleoperators):
+    for module in pkgutil.iter_modules(package.__path__, package.__name__ + "."):
+        if not module.name.endswith({_NEED_TORCH}):
+            importlib.import_module(module.name)
+            assert "torch" not in sys.modules, module.name
+"""
+
+
+@pytest.mark.parametrize(
+    ("code", "package"),
+    [(_LOAD, None), ("import lerobot.robots.lekiwi.lekiwi_host", "zmq")],
+    ids=["load", "lekiwi_host"],
+)
+def test_runs_without_torch(code, package, tmp_path):
+    if package:
+        pytest.importorskip(package)
+    code = f"import sys\n{code}\nassert 'torch' not in sys.modules"
+    subprocess.run([sys.executable, "-c", code, str(tmp_path)], check=True)

@@ -21,7 +21,7 @@ import numpy as np
 
 from lerobot.utils.constants import OBS_ENV_STATE, OBS_IMAGE, OBS_IMAGES, OBS_STATE, OBS_STR
 
-# Same as lerobot.lerobot_types.RobotObservation, redefined here so integrations don't import torch.
+# Same as lerobot.lerobot_types.RobotObservation, redefined here because the simulator images lack that module.
 RobotObservation = dict[str, Any]
 
 
