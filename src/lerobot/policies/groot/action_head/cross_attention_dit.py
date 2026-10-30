@@ -282,7 +282,11 @@ class DiT(ModelMixin, ConfigMixin):
         timestep: torch.LongTensor | None = None,
         encoder_attention_mask: torch.Tensor | None = None,
         return_all_hidden_states: bool = False,
+        image_mask: torch.Tensor | None = None,
+        backbone_attention_mask: torch.Tensor | None = None,
     ):
+        masks = self.encoder_masks(image_mask, backbone_attention_mask)
+
         # Encode timesteps
         temb = self.timestep_encoder(timestep)
 
@@ -293,33 +297,48 @@ class DiT(ModelMixin, ConfigMixin):
         all_hidden_states = [hidden_states]
 
         # Process through transformer blocks
-        for idx, block in enumerate(self.transformer_blocks):
-            if idx % 2 == 1 and self.config.interleave_self_attention:
-                hidden_states = block(
-                    hidden_states,
-                    attention_mask=None,
-                    encoder_hidden_states=None,
-                    encoder_attention_mask=None,
-                    temb=temb,
-                )
-            else:
-                hidden_states = block(
-                    hidden_states,
-                    attention_mask=None,
-                    encoder_hidden_states=encoder_hidden_states,
-                    encoder_attention_mask=None,
-                    temb=temb,
-                )
+        for idx, mask in enumerate(masks):
+            hidden_states = self.run_block(idx, hidden_states, encoder_hidden_states, temb, mask)
             all_hidden_states.append(hidden_states)
 
-        # Output processing
-        conditioning = temb
-        shift, scale = self.proj_out_1(F.silu(conditioning)).chunk(2, dim=1)
-        hidden_states = self.norm_out(hidden_states) * (1 + scale[:, None]) + shift[:, None]
         if return_all_hidden_states:
-            return self.proj_out_2(hidden_states), all_hidden_states
+            return self.output(hidden_states, temb), all_hidden_states
         else:
-            return self.proj_out_2(hidden_states)
+            return self.output(hidden_states, temb)
+
+    def encoder_masks(
+        self, image_mask: torch.Tensor | None, backbone_attention_mask: torch.Tensor | None
+    ) -> list[torch.Tensor | None]:
+        """The mask of the encoder tokens for each block, or None for all tokens. Self-attention blocks ignore it.
+
+        In training, GR00T gives a plain `DiT` only `encoder_attention_mask`, which `forward` ignores, so its blocks
+        also attend to padding. With `backbone_attention_mask`, they leave it out.
+        """
+        return [backbone_attention_mask] * len(self.transformer_blocks)
+
+    def run_block(
+        self,
+        idx: int,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None,
+        temb: torch.Tensor,
+        mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Run block `idx`, with the time embedding `temb` and the block's entry of `encoder_masks`."""
+        if idx % 2 == 1 and self.config.interleave_self_attention:
+            encoder_hidden_states = mask = None
+        return self.transformer_blocks[idx](
+            hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            encoder_attention_mask=mask,
+            temb=temb,
+        )
+
+    def output(self, hidden_states: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
+        """Normalize the last block's hidden states with the time embedding `temb`, and project them."""
+        shift, scale = self.proj_out_1(F.silu(temb)).chunk(2, dim=1)
+        hidden_states = self.norm_out(hidden_states) * (1 + scale[:, None]) + shift[:, None]
+        return self.proj_out_2(hidden_states)
 
 
 class AlternateVLDiT(DiT):
@@ -329,62 +348,22 @@ class AlternateVLDiT(DiT):
         super().__init__(*args, **kwargs)
         self.attend_text_every_n_blocks = attend_text_every_n_blocks
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        encoder_hidden_states: torch.Tensor,
-        timestep: torch.LongTensor | None = None,
-        encoder_attention_mask: torch.Tensor | None = None,
-        return_all_hidden_states: bool = False,
-        image_mask: torch.Tensor | None = None,
-        backbone_attention_mask: torch.Tensor | None = None,
-    ):
+    def encoder_masks(
+        self, image_mask: torch.Tensor | None, backbone_attention_mask: torch.Tensor | None
+    ) -> list[torch.Tensor | None]:
+        """As in `DiT`, but a block attends either to the text or to the image.
+
+        The first cross-attention block and every `attend_text_every_n_blocks`-th one after it take the text.
+        """
         if image_mask is None:
             raise ValueError("image_mask is required for AlternateVLDiT.")
         if backbone_attention_mask is None:
             raise ValueError("backbone_attention_mask is required for AlternateVLDiT.")
-
-        temb = self.timestep_encoder(timestep)
-        hidden_states = hidden_states.contiguous()
-        encoder_hidden_states = encoder_hidden_states.contiguous()
-
-        image_attention_mask = image_mask & backbone_attention_mask
-        non_image_attention_mask = (~image_mask) & backbone_attention_mask
-
-        all_hidden_states = [hidden_states]
         if not self.config.interleave_self_attention:
             raise ValueError("AlternateVLDiT requires interleave_self_attention=True.")
-
-        for idx, block in enumerate(self.transformer_blocks):
-            if idx % 2 == 1:
-                hidden_states = block(
-                    hidden_states,
-                    attention_mask=None,
-                    encoder_hidden_states=None,
-                    encoder_attention_mask=None,
-                    temb=temb,
-                )
-            else:
-                curr_encoder_attention_mask = (
-                    non_image_attention_mask
-                    if idx % (2 * self.attend_text_every_n_blocks) == 0
-                    else image_attention_mask
-                )
-                hidden_states = block(
-                    hidden_states,
-                    attention_mask=None,
-                    encoder_hidden_states=encoder_hidden_states,
-                    encoder_attention_mask=curr_encoder_attention_mask,
-                    temb=temb,
-                )
-            all_hidden_states.append(hidden_states)
-
-        conditioning = temb
-        shift, scale = self.proj_out_1(F.silu(conditioning)).chunk(2, dim=1)
-        hidden_states = self.norm_out(hidden_states) * (1 + scale[:, None]) + shift[:, None]
-        if return_all_hidden_states:
-            return self.proj_out_2(hidden_states), all_hidden_states
-        return self.proj_out_2(hidden_states)
+        text, image = ~image_mask & backbone_attention_mask, image_mask & backbone_attention_mask
+        period = 2 * self.attend_text_every_n_blocks
+        return [text if idx % period == 0 else image for idx in range(len(self.transformer_blocks))]
 
 
 class SelfAttentionTransformer(ModelMixin, ConfigMixin):
@@ -440,6 +419,7 @@ class SelfAttentionTransformer(ModelMixin, ConfigMixin):
         self,
         hidden_states: torch.Tensor,  # Shape: (B, T, D)
         return_all_hidden_states: bool = False,
+        attention_mask: torch.Tensor | None = None,  # Shape: (B, T), true at the tokens to attend to
     ):
         # Process through transformer blocks - single pass through the blocks
         hidden_states = hidden_states.contiguous()
@@ -447,7 +427,7 @@ class SelfAttentionTransformer(ModelMixin, ConfigMixin):
 
         # Process through transformer blocks
         for _idx, block in enumerate(self.transformer_blocks):
-            hidden_states = block(hidden_states)
+            hidden_states = block(hidden_states, attention_mask=attention_mask)
             all_hidden_states.append(hidden_states)
 
         if return_all_hidden_states:

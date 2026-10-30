@@ -3150,3 +3150,74 @@ def test_gr00t_n1_7_model_forward_with_mocked_backbone():
     inference_inputs = {key: value for key, value in inputs.items() if key != "action"}
     action_output = model.get_action(inference_inputs)
     assert action_output["action_pred"].shape == (2, config.action_horizon, config.max_action_dim)
+
+
+IMAGE = torch.tensor([[True] * 3 + [False] * 4] * 2)
+# One prompt begins with padding, the other one ends with it.
+PROMPT = torch.tensor([[False] + [True] * 6, [True] * 5 + [False] * 2])
+
+
+@pytest.mark.parametrize(
+    ("name", "interleave_self_attention", "given", "read"),
+    [
+        (
+            "AlternateVLDiT",
+            True,
+            {"image_mask": IMAGE, "backbone_attention_mask": PROMPT},
+            # With `attend_text_every_n_blocks=4`.
+            [~IMAGE & PROMPT, IMAGE & PROMPT, IMAGE & PROMPT, IMAGE & PROMPT, ~IMAGE & PROMPT],
+        ),
+        ("DiT", True, {"backbone_attention_mask": PROMPT}, [PROMPT] * 5),
+        ("DiT", False, {}, [None] * 10),
+    ],
+)
+def test_dit_blocks_read_their_encoder_tokens(name, interleave_self_attention, given, read):
+    pytest.importorskip("diffusers")
+    from lerobot.policies.groot.action_head import cross_attention_dit
+
+    torch.manual_seed(0)
+    model = getattr(cross_attention_dit, name)(
+        output_dim=8,
+        num_attention_heads=2,
+        attention_head_dim=4,
+        num_layers=10,
+        dropout=0.0,
+        interleave_self_attention=interleave_self_attention,
+        cross_attention_dim=6,
+        **({"attend_text_every_n_blocks": 4} if name == "AlternateVLDiT" else {}),
+    )
+    hidden, encoder, timestep = torch.randn(2, 5, 8), torch.randn(2, 7, 6), torch.tensor([3, 600])
+    temb, masks, expected = model.timestep_encoder(timestep), iter(read), [hidden]
+    for idx, block in enumerate(model.transformer_blocks):
+        cross = {}
+        if idx % 2 == 0 or not interleave_self_attention:
+            cross = {"encoder_hidden_states": encoder, "encoder_attention_mask": next(masks)}
+        expected.append(block(expected[-1], temb=temb, **cross))
+    shift, scale = model.proj_out_1(nn.functional.silu(temb)).chunk(2, dim=1)
+    output = model.proj_out_2(model.norm_out(expected[-1]) * (1 + scale[:, None]) + shift[:, None])
+
+    # In training, GR00T also gives `encoder_attention_mask`, which has no effect.
+    actual = model(
+        hidden, encoder, timestep, encoder_attention_mask=PROMPT, return_all_hidden_states=True, **given
+    )
+
+    torch.testing.assert_close(actual, (output, expected), rtol=0, atol=0)
+    assert torch.equal(model(hidden, encoder, timestep, **given), output)
+    # One piece at a time.
+    given = {"image_mask": None, "backbone_attention_mask": None} | given
+    for idx, mask in enumerate(model.encoder_masks(**given)):
+        hidden = model.run_block(idx, hidden, encoder, temb, mask)
+    assert torch.equal(model.output(hidden, temb), output)
+
+
+def test_self_attention_transformer_leaves_padding_out():
+    pytest.importorskip("diffusers")
+    from lerobot.policies.groot.action_head.cross_attention_dit import SelfAttentionTransformer
+
+    torch.manual_seed(0)
+    model = SelfAttentionTransformer(num_attention_heads=2, attention_head_dim=4, num_layers=2, dropout=0.0)
+    padded = torch.randn(1, 8, 8)
+
+    actual = model(padded, attention_mask=torch.tensor([[True] * 5 + [False] * 3]))[:, :5]
+
+    torch.testing.assert_close(actual, model(padded[:, :5]))
