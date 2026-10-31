@@ -140,7 +140,11 @@ class WallXVisionAttention(Qwen2_5_VLVisionAttention):
     ) -> torch.Tensor:
         del rotary_pos_emb
 
-        if self._resolve_backend(hidden_states, position_embeddings) == "sdpa":
+        # A `FixedImageGrid` holds the boundaries as a NumPy array, which only the SDPA path can read.
+        on_grid = not isinstance(cu_seqlens, torch.Tensor)
+        if on_grid and self.wallx_backend == "varlen":
+            raise RuntimeError("Wall-X vision_attn_implementation='varlen' cannot be used on a vision grid")
+        if on_grid or self._resolve_backend(hidden_states, position_embeddings) == "sdpa":
             return super().forward(
                 hidden_states=hidden_states,
                 cu_seqlens=cu_seqlens,
