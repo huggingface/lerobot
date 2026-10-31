@@ -993,7 +993,8 @@ class FlowMatchingV2(FlowMatchingV1):
         if noise is None:
             noise = torch.randn(actions.shape, device=device, dtype=dtype)
         if time is None:
-            time = self.sample_time(actions.size(0), device).to(dtype)
+            time = self.sample_time(actions.size(0), device)
+        noise, time = noise.to(dtype), time.to(dtype)
 
         x_t, u_t, time = make_flow_matching_inputs(
             actions, noise, time, convention=FlowConvention.NOISE_AT_ONE
@@ -1130,6 +1131,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 self.config.max_action_dim,
             )
             noise = torch.randn(actions_shape, device=device, dtype=dtype)
+        noise = noise.to(dtype)
 
         if self.config.use_cudagraph_prefix or self.config.use_cudagraph_prefix_full:
             # CUDA-graphed prefix (see config docs). Falls back to the

@@ -161,6 +161,8 @@ def our_sdpa_attention_forward(
     q = query_states.transpose(1, 2)
     k = key_states.transpose(1, 2)
     v = value_states.transpose(1, 2)
+    # With `action_fp32`, the rotary embeddings of the actions make q and k float32.
+    q, k = q.to(v.dtype), k.to(v.dtype)
 
     mask = attention_mask
     if mask is not None:

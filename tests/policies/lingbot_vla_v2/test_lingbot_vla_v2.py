@@ -105,11 +105,13 @@ def tiny_backbone(tmp_path, monkeypatch):
     return assets
 
 
-def _tiny_config(assets, device: str = "cpu", **kwargs) -> LingbotVLAV2Config:
+def _tiny_config(
+    assets, device: str = "cpu", dtype: torch.dtype = torch.float32, **kwargs
+) -> LingbotVLAV2Config:
     return LingbotVLAV2Config(
         tokenizer_path=str(assets),
         device=device,
-        dtype=torch.float32,
+        dtype=dtype,
         expert_hidden_size=64,
         expert_intermediate_size=128,
         action_num_attention_heads=4,
@@ -143,14 +145,20 @@ def _select_action(policy, preprocessor, postprocessor, dim: int, device: str) -
     return postprocessor(policy.select_action(preprocessor(batch)))
 
 
-def test_train_and_select_action(tiny_backbone):
+@pytest.mark.parametrize(
+    ("dtype", "action_fp32"), [(torch.float32, False), (torch.bfloat16, False), (torch.bfloat16, True)]
+)
+def test_train_and_select_action(tiny_backbone, dtype, action_fp32):
     """7-D robot (arm 0-6, gripper 6-7, canonical ``end.position`` unmapped): train step + inference."""
-    cfg = _tiny_config(tiny_backbone, **_slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]))
+    slots = _slot_kwargs(arm=[[0, 6]], effector=[[6, 7]])
+    cfg = _tiny_config(tiny_backbone, dtype=dtype, action_fp32=action_fp32, **slots)
     meta = _ds_meta(7)
     policy = make_policy(cfg, ds_meta=meta)
     preprocessor, postprocessor = make_pre_post_processors(cfg, dataset_stats=meta.stats)
 
-    loss, _ = policy.forward(preprocessor(_raw_batch(7)))
+    batch = preprocessor(_raw_batch(7))
+    # Float32, as `torch.randn` makes it, for every policy.
+    loss, _ = policy.forward({**batch, "noise": torch.randn(batch[ACTION].shape), "time": torch.rand(2)})
     assert torch.isfinite(loss)
     loss.backward()
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.parameters())
@@ -158,6 +166,42 @@ def test_train_and_select_action(tiny_backbone):
     action = _select_action(policy, preprocessor, postprocessor, 7, "cpu")
     assert action.shape == (2, 7)
     assert torch.isfinite(action).all()
+
+
+@skip_if_package_missing("transformers")
+def test_vision_tower_matches_stock_in_bfloat16():
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionConfig, Qwen3VLVisionModel
+
+    from lerobot.policies.lingbot_vla_v2.model_core import qwen3vl_in_vla
+
+    config = Qwen3VLVisionConfig(
+        depth=2, hidden_size=64, intermediate_size=128, num_heads=2, deepstack_visual_indexes=[0]
+    )
+    stock = Qwen3VLVisionModel(config).to(torch.bfloat16)
+    tower = qwen3vl_in_vla.Qwen3VLVisionModel(config).to(torch.bfloat16)
+    tower.load_state_dict(stock.state_dict())
+    grid = torch.tensor([[1, 4, 8], [1, 6, 4]])
+    pixels = torch.randn(4 * 8 + 6 * 4, 3 * 2 * 16 * 16, dtype=torch.bfloat16)
+    with torch.no_grad():
+        expected = stock(pixels, grid_thw=grid).pooler_output
+        actual, _ = tower(pixels, grid_thw=grid)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_mixed_precision_keeps_the_sums_of_the_vision_blocks_in_float32(tiny_backbone):
+    """The cast of the position embeddings follows the weights, which are float32 under bfloat16 autocast, and not
+    the activations."""
+    cfg = _tiny_config(tiny_backbone, **_slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]))
+    meta = _ds_meta(7)
+    policy = make_policy(cfg, ds_meta=meta)
+    preprocessor, _ = make_pre_post_processors(cfg, dataset_stats=meta.stats)
+    seen = []
+    blocks = policy.model.qwenvl_with_expert.qwenvl.model.visual.blocks
+    for block in blocks:
+        block.register_forward_pre_hook(lambda _, args: seen.append(args[0].dtype))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        policy.forward(preprocessor(_raw_batch(7)))
+    assert set(seen) == {torch.float32}
 
 
 def test_align_query_tokens(tiny_backbone, monkeypatch):
