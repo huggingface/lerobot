@@ -267,8 +267,7 @@ class Flux3Policy(PreTrainedPolicy):
         state: dict[str, Tensor] = {}
         mismatched: list[str] = []
         foreign: list[str] = []
-        # Stage checkpoints on CPU to avoid a second full copy in accelerator memory during restore.
-        for key, tensor in checkpoint.tensors(device="cpu"):
+        for key, tensor in checkpoint.tensors(device=map_location):
             if unused_content_key(key, built):
                 foreign.append(key)
                 continue
@@ -312,7 +311,7 @@ class Flux3Policy(PreTrainedPolicy):
             )
             state.update({k: fresh[k.removeprefix("dit.")] for k in fresh_missing})
         model.load_state_dict(state, strict=True)
-        return model.to(map_location)
+        return model
 
     # ------------------------------------------------------------------ batch helpers
     def _flip(self, x: Tensor) -> Tensor:

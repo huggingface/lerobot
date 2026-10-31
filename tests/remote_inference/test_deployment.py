@@ -19,6 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from shutil import copytree
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -99,6 +100,23 @@ def test_use_peft_checkpoint_without_adapter_loads_as_base_model(deployment, tmp
     )
 
     assert isinstance(runner.policy, ACTPolicy)
+
+
+def test_peft_adapter_is_read_on_the_cpu(deployment, monkeypatch):
+    config = tiny_config(use_peft=True)
+    adapter = SimpleNamespace(base_model_name_or_path=deployment.model.repo_or_path, revision=None)
+    load_adapter = MagicMock(side_effect=lambda policy, path, **kwargs: policy)
+    monkeypatch.setattr(serving.PreTrainedConfig, "from_pretrained", lambda *args, **kwargs: config)
+    monkeypatch.setattr(serving, "has_peft_adapter_config", lambda path: True)
+    monkeypatch.setattr(serving, "require_package", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        serving, "PeftConfig", SimpleNamespace(from_pretrained=lambda path: adapter), raising=False
+    )
+    monkeypatch.setattr(serving, "PeftModel", SimpleNamespace(from_pretrained=load_adapter), raising=False)
+
+    serving.load_deployment(deployment)
+
+    assert load_adapter.call_args.kwargs == {"config": adapter, "torch_device": "cpu"}
 
 
 def test_requested_rtc_is_attached_without_a_saved_dataclass_field(deployment, monkeypatch):

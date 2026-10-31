@@ -1812,7 +1812,8 @@ class G05Policy(PreTrainedPolicy):
         strict: bool,
     ) -> G05Policy:
         """Load the weights from a safetensors file."""
-        device = resolve_safetensors_device(map_location)
+        # The tensors of the file become the weights, so they go to the policy's device.
+        device = resolve_safetensors_device(model.config.device or "cpu")
         state_dict = checkpoint.load_state_dict(device=device, backend="pread")
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False, assign=True)
         model.backend.materialize_runtime_buffers(device)

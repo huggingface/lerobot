@@ -451,6 +451,8 @@ def make_policy(
                 config=peft_config,
                 revision=cfg.pretrained_revision,
                 is_trainable=True,
+                # PEFT copies the file into adapter weights it has already built, so read it on the CPU.
+                torch_device="cpu",
             )
 
     else:

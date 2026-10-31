@@ -304,6 +304,8 @@ def _load_pretrained_policy(policy_config: PreTrainedConfig) -> PreTrainedPolicy
         pretrained_path,
         config=peft_config,
         revision=pretrained_revision,
+        # PEFT copies the file into adapter weights it has already built, so read it on the CPU.
+        torch_device="cpu",
     )
 
 
