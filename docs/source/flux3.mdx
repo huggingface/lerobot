@@ -13,8 +13,15 @@ For training a new robot embodiment from the base model or full finetuning, use 
 
 ## Installation
 
-The Video VAE requires **NATTEN** 0.21.6 or newer, as a wheel built for your exact torch and CUDA versions, from https://whl.natten.org.
-NATTEN publishes wheels for torch 2.10 to 2.13, but not yet for the torch 2.15 LeRobot installs by default, so install a supported torch first. For example, from the LeRobot checkout, torch 2.13 with CUDA 13.0 together with the training, policy, PEFT and EMA dependencies. As in the [installation guide](./installation#pytorch-cuda-variant-linux-only), TorchCodec comes from the CPU index:
+From the LeRobot checkout, install the training, policy, PEFT and EMA dependencies:
+
+```bash
+pip install -e ".[training,flux3,peft,diffusion]"
+```
+
+Without **NATTEN**, the Video VAE computes its neighborhood attention in plain PyTorch, on the GPU or the CPU. On an NVIDIA GPU, NATTEN makes it much faster, and frame checkpoints, such as the DROID one, need it to train and to run in real time: they encode a 45-frame clip for every training sample and every prediction, which takes about 3.4 s on an H100 without NATTEN and 0.33 s with it. History checkpoints encode one frame per history snapshot. On the CPU, with 16 threads and the default 256 × 512 canvas, that takes about 1 second per snapshot, against about 2 minutes for frame conditioning. Decoding videos, which the policy does not do, needs a CUDA GPU.
+
+To use NATTEN, install version 0.21.6 or newer, as a wheel built for your exact torch and CUDA versions, from https://whl.natten.org. NATTEN publishes wheels for Linux with CUDA and torch 2.10 to 2.13, but not yet for the torch 2.15 LeRobot installs by default. Use these commands instead of the one above, for example for torch 2.13 with CUDA 13.0. As in the [installation guide](./installation#pytorch-cuda-variant-linux-only), TorchCodec comes from the CPU index:
 
 ```bash
 pip install --index-url https://download.pytorch.org/whl/cu130 \
@@ -26,6 +33,8 @@ pip install 'natten==0.21.7+torch2130cu130' --find-links https://whl.natten.org
 ```
 
 For an NVIDIA driver older than 580.65, use the CUDA 12.6 build instead: the `cu126` index, the `+cu126` torch and torchvision tags, and `natten==0.21.7+torch2130cu126`. For another torch version, use the NATTEN wheel whose tag matches it, such as `natten==0.21.6+torch2110cu130` for torch 2.11 with CUDA 13.0.
+
+NATTEN picks the fastest backend that your GPU and wheel support, and `NATTEN_LOG_LEVEL=DEBUG` logs its choice, except in a VAE compiled with `--policy.compile_model=true`. With a wheel for another torch, NATTEN cannot load its fused kernels, so the Video VAE uses plain PyTorch and logs a warning. `--policy.compile_model=true` then leaves the Video VAE uncompiled.
 
 ## SO-101 task adaptation
 
