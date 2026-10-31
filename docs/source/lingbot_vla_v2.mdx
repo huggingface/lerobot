@@ -184,6 +184,41 @@ Time for one 50-step action chunk with 10 denoising steps, RoboTwin checkpoint, 
 
 In bf16 the CUDA graphs give the same outputs as eager; `torch.compile` changes the numerics slightly.
 
+## Tracing with `torch.export`
+
+`torch.export` can trace a policy that is built with `precompute_grid_thw=True` and has predicted once. Give it only
+the tensors that the policy reads. With the whole output of the preprocessor, the program would serve only that task
+text and that size of the raw frames. `path` is a checkpoint and `batch` is an output of its preprocessor.
+
+```python
+import torch
+
+from lerobot.configs import PreTrainedConfig
+from lerobot.policies.lingbot_vla_v2.modeling_lingbot_vla_v2 import LingbotVLAV2Policy
+
+
+class PredictActionChunk(torch.nn.Module):
+    def __init__(self, policy):
+        super().__init__()
+        self.policy = policy
+
+    def forward(self, batch):
+        return self.policy.predict_action_chunk(batch)
+
+
+config = PreTrainedConfig.from_pretrained(path)
+config.precompute_grid_thw = True
+policy = LingbotVLAV2Policy.from_pretrained(path, config=config)
+names = ["images", "img_masks", "image_grid_thw", "observation.state"]
+names += ["observation.language.tokens", "observation.language.attention_mask"]
+batch = {name: batch[name] for name in names}
+policy.predict_action_chunk(batch)
+program = torch.export.export(PredictActionChunk(policy), (batch,), strict=False)
+```
+
+The program serves only the batch size, the token length, the cameras and the resize settings of that prediction. An
+image grid of another shape with the same number of patches gives wrong actions, without an error.
+
 ## Deployment
 
 Run a fine-tuned checkpoint on a robot with `lerobot-rollout`, passing the same `--rename_map` as in training:

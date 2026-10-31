@@ -25,6 +25,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from huggingface_hub import hf_hub_download
 from torch import Tensor, nn
+from torch._subclasses import FakeTensor
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from transformers import AutoConfig, PretrainedConfig, PreTrainedModel
 from transformers.cache_utils import Cache
@@ -36,6 +37,7 @@ from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import require_package
 
 from ..common.flow_matching import FlowConvention, make_flow_matching_inputs
+from ..common.qwen_vision import qwen_image_rope_positions
 from ..pretrained import PreTrainedPolicy
 from ..rtc.modeling_rtc import RTCProcessor
 from ..utils import populate_queues
@@ -165,15 +167,8 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             )
 
         self._install_moe_blocks()
-        self.pos_embeds = None
-        self.position_embeddings = None
-        self.cu_seqlens = None
-        self.visual_split_sizes = None
-        self.visual_max_seqlen = None
-        # Capture-context flag: set by the full-prefix CUDA-graph wrapper so the vision
-        # grid metadata (pos_embeds / cu_seqlens / split_sizes / max_seqlen) is hoisted
-        # out of the per-call host-sync path and cached once. See ``_prefix_graphed``.
-        self._capture_grid_cache = False
+        # What `preprcess_grid_thw` returned, by number of images and device. `precompute_grid_thw` fills it.
+        self.visual_grids: dict[tuple[int, torch.device], tuple] = {}
 
         del self.qwen_expert.model.embed_tokens
         self.attention_interface = self.get_attention_interface()
@@ -219,62 +214,37 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         if self.config.train_expert_only:
             self.qwenvl.eval()
 
-    def get_image_features(
-        self,
-        pixel_values: torch.FloatTensor,
-        image_grid_thw: torch.LongTensor,
-    ):
-        precompute_grid_thw = self.config.precompute_grid_thw
-        # Hoist the host-syncing grid preprocess when (a) the precompute flag wants it
-        # cached and it is not yet, or (b) the capture grid cache is armed but empty
-        # (first warm-up pass of a vision-graph capture). Once populated, subsequent
-        # calls — including the CUDA-graph capture itself — skip preprcess_grid_thw
-        # entirely, which is what makes the tower capturable (its .item()/.tolist()
-        # host syncs cannot be captured).
-        trainable_position = (
-            torch.is_grad_enabled() and self.qwenvl.model.visual.pos_embed.weight.requires_grad
-        )
-        if trainable_position:
-            # An inference cache becomes stale as soon as the next update can
-            # change pos_embed. Keep only parameter-independent grid metadata.
-            self.pos_embeds = None
-        grid_cache_ready = self.position_embeddings is not None and (
-            trainable_position or self.pos_embeds is not None
-        )
-        if (precompute_grid_thw and not grid_cache_ready) or (
-            self._capture_grid_cache and not grid_cache_ready
-        ):
-            (
-                self.pos_embeds,
-                self.position_embeddings,
-                self.cu_seqlens,
-                self.visual_split_sizes,
-                self.visual_max_seqlen,
-            ) = self.qwenvl.model.visual.preprcess_grid_thw(grid_thw=image_grid_thw)
+    def _visual_grid(self, image_grid_thw: torch.LongTensor) -> tuple:
+        key = (len(image_grid_thw), image_grid_thw.device)
+        grid = self.visual_grids.get(key)
+        if grid is None:
+            # Reads the grid on the host, which `torch.export` cannot trace.
+            grid = self.qwenvl.model.visual.preprcess_grid_thw(image_grid_thw)
+            if self.config.precompute_grid_thw:
+                self.visual_grids[key] = grid
+        return grid
+
+    def get_image_features(self, pixel_values: torch.FloatTensor, grid: tuple):
+        grid_thw, interpolation, position_embeddings, cu_seqlens, lengths, split_sizes = grid
         image_embeds, deepstack_image_embeds = self.qwenvl.model.visual(
             pixel_values,
-            grid_thw=image_grid_thw,
-            pos_embeds=self.pos_embeds,
-            position_embeddings=self.position_embeddings,
-            cu_seqlens=self.cu_seqlens,
-            max_seqlen=self.visual_max_seqlen,
+            interpolation=interpolation,
+            position_embeddings=position_embeddings,
+            cu_seqlens=cu_seqlens,
+            lengths=lengths,
         )
-        split_sizes = self.visual_split_sizes
-        if split_sizes is None:
-            split_sizes = (image_grid_thw.prod(-1) // self.qwenvl.model.visual.spatial_merge_size**2).tolist()
         image_chunks = list(torch.split(image_embeds, split_sizes))
         deepstack_chunks = [
             list(torch.split(deepstack_embeds, split_sizes)) for deepstack_embeds in deepstack_image_embeds
         ]
         image_embeds = torch.stack(image_chunks, dim=0)
         deepstack_image_embeds = [torch.stack(chunks, dim=0) for chunks in deepstack_chunks]
-        return image_embeds, deepstack_image_embeds
+        return image_embeds, deepstack_image_embeds, grid_thw
 
     def embed_image(self, image: torch.Tensor, image_grid_thw: torch.LongTensor):
-        return self.get_image_features(
-            image,
-            image_grid_thw=image_grid_thw,
-        )
+        # On its own line: with the bound method loaded first, PyTorch 2.9 compiles it again on later calls.
+        grid = self._visual_grid(image_grid_thw)
+        return self.get_image_features(image, grid)
 
     def embed_language_tokens(self, tokens: torch.Tensor):
         return self.qwenvl.model.language_model.embed_tokens(tokens)
@@ -283,35 +253,6 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         token = torch.tensor([token_id], device=device, dtype=torch.long)
         emb = self.embed_language_tokens(token).to(dtype=dtype)
         return emb.view(1, 1, 1, -1).expand(batch, count, 1, -1)
-
-    def build_prefix_position_ids(self, input_ids, attention_mask, image_grid_thw=None, video_grid_thw=None):
-        # transformers>=5.5 externalized modality detection: get_rope_index now takes an
-        # explicit ``mm_token_type_ids`` (0=text, 1=image, 2=video) instead of matching
-        # the placeholder token ids internally. Reconstruct it from the vision token ids.
-        vlm_cfg = self.qwenvl.config
-        image_token_id = getattr(vlm_cfg, "image_token_id", None)
-        video_token_id = getattr(vlm_cfg, "video_token_id", None)
-        mm_token_type_ids = torch.zeros_like(input_ids)
-        if image_token_id is not None:
-            mm_token_type_ids[input_ids == image_token_id] = 1
-        if video_token_id is not None:
-            mm_token_type_ids[input_ids == video_token_id] = 2
-        position_ids, _ = self.qwenvl.model.get_rope_index(
-            input_ids=input_ids,
-            mm_token_type_ids=mm_token_type_ids,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
-            attention_mask=attention_mask,
-        )
-        # transformers 4.57 (which the 6B checkpoint was trained under) filled masked
-        # (padding) rope positions with 1; transformers 5.5 fills them with 0. Restore the
-        # 4.57 convention so cached-prefix rope matches the trained weights exactly.
-        if attention_mask is not None:
-            pad = attention_mask == 0
-            while pad.dim() < position_ids.dim():
-                pad = pad.unsqueeze(0)
-            position_ids = position_ids.masked_fill(pad.expand_as(position_ids), 1)
-        return position_ids
 
     def apply_mrope(self, query_states, key_states, position_ids=None, position_embeddings=None):
         if position_embeddings is None:
@@ -725,7 +666,8 @@ class FlowMatchingV2(FlowMatchingV1):
         params = self.config.align_params
         video = params.get("video", {})
         n = self.num_task_tokens
-        image = hidden[:, 1 : 1 + params["llm"]["image_token_size"] ** 2]  # after the vision-start token
+        start = int(self.config.qwen3vl_use_vision_boundaries)  # after the vision-start token
+        image = hidden[:, start : start + params["llm"]["image_token_size"] ** 2]
         future_end = hidden.shape[1] - (n if self.use_future_depth else 0)
         own = int(self.use_future_video_cls) + (
             n if self.use_future_video_patch and not self.future_video_share_future_depth_query else 0
@@ -838,7 +780,7 @@ class FlowMatchingV2(FlowMatchingV1):
             flat_grid_thw = image_grid_thw
 
         if vision_outputs is None:
-            img_emb, deepstack_embs = self.qwenvl_with_expert.embed_image(
+            img_emb, deepstack_embs, grid_thw = self.qwenvl_with_expert.embed_image(
                 images,
                 flat_grid_thw,
             )
@@ -846,7 +788,7 @@ class FlowMatchingV2(FlowMatchingV1):
             # Pre-computed vision tower outputs (e.g. from the captured vision graph in
             # the use_cudagraph_prefix_full path) — skip the eager ViT pass. Same
             # ``(b n) l d`` flat layout as embed_image returns.
-            img_emb, deepstack_embs = vision_outputs
+            img_emb, deepstack_embs, grid_thw = vision_outputs
         embed_dtype = img_emb.dtype
         num_patch = img_emb.shape[1]
         img_emb = einops.rearrange(img_emb, "(b n) l d -> b n l d", b=bsize, n=num_images)
@@ -902,7 +844,8 @@ class FlowMatchingV2(FlowMatchingV1):
 
         embs = [img_emb, lang_emb]
         pad_masks = [image_pad_masks, lang_masks]
-        prefix_input_ids = [fake_image_ids, lang_tokens.to(device)]
+        # Zeros for the text: an image token in the instruction has no image.
+        prefix_input_ids = [fake_image_ids, torch.zeros_like(lang_tokens)]
         full_visual_pos_masks = [visual_pos_masks, torch.zeros_like(lang_masks)]
         if self.use_align:  # query tokens after the language: text tokens with eos ids for mrope
             queries = self._align_query_tokens().to(embed_dtype).expand(bsize, -1, -1)
@@ -923,16 +866,7 @@ class FlowMatchingV2(FlowMatchingV1):
         else:
             att_masks = torch.zeros((bsize, embs.shape[1]), device=device, dtype=torch.bool)
 
-        flat_img_masks = einops.rearrange(img_masks, "b n -> (b n)")
-        rope_grid_thw = flat_grid_thw[flat_img_masks]
-        if rope_grid_thw.numel() == 0:
-            rope_grid_thw = flat_grid_thw[:1]
-        prefix_position_ids = self.qwenvl_with_expert.build_prefix_position_ids(
-            prefix_input_ids,
-            pad_masks.long(),
-            image_grid_thw=rope_grid_thw,
-            video_grid_thw=None,
-        )
+        prefix_position_ids = qwen_image_rope_positions(prefix_input_ids, pad_masks, grid_thw, cfg)
         # Dense (capture-safe) deepstack layout: zero-masked per-camera embeds
         # laid out over the full prefix length instead of bool-filtered rows.
         # _apply_deepstack then does a plain shape-static add; the old filtered
@@ -988,6 +922,8 @@ class FlowMatchingV2(FlowMatchingV1):
         collect_metrics=True,
         align_targets=None,
     ) -> Tensor:
+        # An optimizer step may follow, and a fused one changes the weights but not their versions.
+        self._denoise_graph_state = None
         dtype = state.dtype
         device = state.device
         if noise is None:
@@ -1133,7 +1069,9 @@ class FlowMatchingV2(FlowMatchingV1):
             noise = torch.randn(actions_shape, device=device, dtype=dtype)
         noise = noise.to(dtype)
 
-        if self.config.use_cudagraph_prefix or self.config.use_cudagraph_prefix_full:
+        # `torch.export` traces with fake tensors, which a CUDA graph cannot read.
+        traced = isinstance(state, FakeTensor)
+        if (self.config.use_cudagraph_prefix or self.config.use_cudagraph_prefix_full) and not traced:
             # CUDA-graphed prefix (see config docs). Falls back to the
             # eager prefix only for the non-CUDA / use_cache
             # guards; capture failures finish eagerly from the already-run
@@ -1155,7 +1093,7 @@ class FlowMatchingV2(FlowMatchingV1):
             )
 
         dt = torch.tensor(-1.0 / self.config.num_steps, dtype=dtype, device=device)
-        x_t = noise
+        x_t = noise.clone()
         # Precompute the timestep schedule without any host read-back: a
         # `while time >= -dt / 2` condition forces a GPU->CPU sync every
         # denoise step, draining the pipeline and exposing host launch
@@ -1170,7 +1108,7 @@ class FlowMatchingV2(FlowMatchingV1):
             time = time + dt
         count = 0
         predict_velocity_fn = self.predict_velocity
-        if self.config.compile_predict_velocity:
+        if self.config.compile_predict_velocity and not traced:
             compiled = getattr(self, "_compiled_predict_velocity", None)
             if compiled is None:
                 compiled = self._compile_with_mode(self.predict_velocity)
@@ -1178,7 +1116,7 @@ class FlowMatchingV2(FlowMatchingV1):
             predict_velocity_fn = compiled
 
         guided = self._rtc_enabled() and prev_chunk_left_over is not None
-        if self.config.use_cudagraph_denoise and not guided:
+        if self.config.use_cudagraph_denoise and not guided and not traced:
             # The captured graph has no guidance hook; replay it only unguided.
             graphed = self._denoise_loop_graphed(
                 predict_velocity_fn,
@@ -1286,6 +1224,8 @@ class FlowMatchingV2(FlowMatchingV1):
             # transition (re-capture/drop/disable) changes this term and
             # forces a re-capture here instead of a stale-alias replay.
             self._prefix_kv_gen(past_key_values),
+            # The graph reads packed copies of the expert weights, which a change of the weights makes old.
+            tuple(weight._version for weight in self.qwenvl_with_expert.qwen_expert.parameters()),
         )
         gs = getattr(self, "_denoise_graph_state", None)
         if gs is not None and gs["sig"] != sig:
@@ -1294,7 +1234,7 @@ class FlowMatchingV2(FlowMatchingV1):
                 warned = self._denoise_graph_warned = set()
             if sig not in warned:
                 logger.warning(
-                    "use_cudagraph_denoise: observation shapes or prefix-KV alias changed; "
+                    "use_cudagraph_denoise: observation shapes, prefix-KV alias or expert weights changed; "
                     "re-capturing the denoise graph"
                 )
                 warned.add(sig)
@@ -1388,7 +1328,7 @@ class FlowMatchingV2(FlowMatchingV1):
                     prefix_position_ids=static["prefix_position_ids"],
                     _denoise_cache=cache,
                 )
-                x = x + static["dt"] * v_t
+                x = (x + static["dt"] * v_t).to(x.dtype)
             return x
 
         # Warm on the default stream so both compiled branches (fill +
@@ -1486,11 +1426,10 @@ class FlowMatchingV2(FlowMatchingV1):
     def _vision_tower_graphed(self, images, flat_grid_thw):
         """Run the vision tower (``embed_image``) as a captured CUDA graph.
 
-        The grid-derived metadata (pos_embeds / cu_seqlens / split_sizes / max_seqlen)
-        is hoisted once into ``core``'s capture cache, so the per-call host syncs in
-        ``preprcess_grid_thw`` / ``get_image_features`` become replay-time constants and
-        the tower is capture-safe. Returns ``(img_emb, deepstack_embs)`` — the graph
-        pool's outputs — or ``None`` on failure (caller falls back to eager).
+        ``preprcess_grid_thw`` runs once before the capture, so its host syncs become
+        replay-time constants and the tower is capture-safe. Returns what ``embed_image``
+        returns, with the graph pool's outputs, or ``None`` on failure (caller falls back
+        to eager).
         """
         if not images.is_cuda or getattr(self, "_vision_graph_disabled", False):
             return None
@@ -1511,35 +1450,17 @@ class FlowMatchingV2(FlowMatchingV1):
             self._vision_graph_state = gs
         gs["images"].copy_(images)
         gs["graph"].replay()
-        return gs["img_emb"], gs["deepstack"]
+        return gs["outputs"]
 
     @torch.no_grad()
     def _capture_vision_graph(self, images, flat_grid_thw, sig):
         core = self.qwenvl_with_expert
-        prev_flag = core._capture_grid_cache
-        prev_precompute = core.config.precompute_grid_thw
-        prev_grid = (
-            core.pos_embeds,
-            core.position_embeddings,
-            core.cu_seqlens,
-            core.visual_split_sizes,
-            core.visual_max_seqlen,
-        )
         static_in = images.clone()
         try:
-            # Arm + seed the capture grid cache: populate pos_embeds/cu_seqlens/
-            # split_sizes/max_seqlen once so the vision tower is sync-free. The cache
-            # stays live on `core` afterwards — the captured graph closes over it.
-            core._capture_grid_cache = True
-            core.config.precompute_grid_thw = True
-            core.pos_embeds = None
-            core.position_embeddings = None
-            core.cu_seqlens = None
-            core.visual_split_sizes = None
-            core.visual_max_seqlen = None
+            grid = core._visual_grid(flat_grid_thw)
 
             def run_vit():
-                return core.embed_image(static_in, flat_grid_thw)
+                return core.get_image_features(static_in, grid)
 
             run_vit()
             side = torch.cuda.Stream()
@@ -1554,44 +1475,23 @@ class FlowMatchingV2(FlowMatchingV1):
                 type(exc).__name__,
                 exc,
             )
-            core._capture_grid_cache = prev_flag
-            core.config.precompute_grid_thw = prev_precompute
-            (
-                core.pos_embeds,
-                core.position_embeddings,
-                core.cu_seqlens,
-                core.visual_split_sizes,
-                core.visual_max_seqlen,
-            ) = prev_grid
             self._vision_graph_disabled = True
             return None
         try:
             graph = torch.cuda.CUDAGraph()
             with torch.compiler.set_stance("fail_on_recompile"), torch.cuda.graph(graph):
-                img_emb, deepstack = run_vit()
+                outputs = run_vit()
         except Exception as exc:
             logger.warning(
                 "use_cudagraph_prefix_full: vision capture failed (%s: %s); eager ViT",
                 type(exc).__name__,
                 exc,
             )
-            core._capture_grid_cache = prev_flag
-            core.config.precompute_grid_thw = prev_precompute
-            (
-                core.pos_embeds,
-                core.position_embeddings,
-                core.cu_seqlens,
-                core.visual_split_sizes,
-                core.visual_max_seqlen,
-            ) = prev_grid
             self._vision_graph_disabled = True
             return None
-        finally:
-            core._capture_grid_cache = prev_flag
-            core.config.precompute_grid_thw = prev_precompute
-            # grid cache stays live for replay.
         logger.info("use_cudagraph_prefix_full: captured the vision tower as one CUDA graph")
-        return {"sig": sig, "graph": graph, "images": static_in, "img_emb": img_emb, "deepstack": deepstack}
+        # The graph reads the tensors of `grid`.
+        return {"sig": sig, "graph": graph, "images": static_in, "grid": grid, "outputs": outputs}
 
     @torch.no_grad()
     def _prefix_graphed(
@@ -1620,10 +1520,9 @@ class FlowMatchingV2(FlowMatchingV1):
             return None
 
         if self.config.use_cudagraph_prefix_full:
-            # Vision tower as its own graph (grid metadata cached on `core`); the embed
-            # glue (language embed / masks / mrope ids / dense deepstack) stays eager —
-            # it is light and get_rope_index's data-dependent host syncs cannot be
-            # captured. The 36-layer KV fill graph below is unchanged.
+            # Vision tower as its own graph; the embed glue (language embed / masks /
+            # mrope ids / dense deepstack) stays eager — it is light. The 36-layer KV
+            # fill graph below is unchanged.
             flat_grid_thw = (
                 einops.rearrange(image_grid_thw, "b n d -> (b n) d")
                 if image_grid_thw.ndim == 3

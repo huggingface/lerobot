@@ -78,9 +78,9 @@ class Qwen3VLVisionAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
+        lengths: list[int],
         rotary_pos_emb: torch.Tensor | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        max_seqlen: int | None = None,
         **kwargs,
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
@@ -100,8 +100,6 @@ class Qwen3VLVisionAttention(nn.Module):
             attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
 
         if self.config._attn_implementation == "flash_attention_2":
-            if max_seqlen is None:
-                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
             out_fp32_atten = False
             if key_states.dtype == torch.float32:
                 out_fp32_atten = True
@@ -118,31 +116,16 @@ class Qwen3VLVisionAttention(nn.Module):
                 dropout=0.0 if not self.training else self.attention_dropout,
                 cu_seq_lens_q=cu_seqlens,
                 cu_seq_lens_k=cu_seqlens,
-                max_length_q=max_seqlen,
-                max_length_k=max_seqlen,
+                max_length_q=max(lengths),
+                max_length_k=max(lengths),
                 is_causal=False,
                 **kwargs,
             )
             if out_fp32_atten:
                 attn_output = attn_output.to(torch.float32)
         else:
-            # Host-sync hoist: the per-image split sizes are a pure function of
-            # cu_seqlens (fixed for a fixed grid). Cache the derived python list keyed
-            # by the tensor's shape+device so CUDA-graph capture replays the cached
-            # lengths instead of hitting ``.tolist()`` mid-capture (which is illegal).
-            # Content changes at fixed shape are impossible here — cu_seqlens comes
-            # from the capture-time grid cache.
-            cache_key = (tuple(cu_seqlens.shape), str(cu_seqlens.device))
-            cached = getattr(self, "_vit_lengths_cache", None)
-            if cached is not None and cached[0] == cache_key:
-                lengths_list = cached[1]
-            else:
-                lengths = cu_seqlens[1:] - cu_seqlens[:-1]
-                lengths_list = lengths.tolist()
-                self._vit_lengths_cache = (cache_key, lengths_list)
             splits = [
-                torch.split(tensor, lengths_list, dim=2)
-                for tensor in (query_states, key_states, value_states)
+                torch.split(tensor, lengths, dim=2) for tensor in (query_states, key_states, value_states)
             ]
             attn_outputs = [
                 attention_interface(
@@ -262,6 +245,7 @@ class Qwen3VLTextDecoderLayer(GradientCheckpointingLayer):
 
 
 @torch.compiler.disable
+@torch.inference_mode(False)  # training uses a kept result too
 def preprcess_grid_thw(self, grid_thw: torch.Tensor):
     position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size)
     position_embeddings = self.rotary_pos_emb(self.pos_embed.weight, position_ids)
@@ -272,49 +256,30 @@ def preprcess_grid_thw(self, grid_thw: torch.Tensor):
     )
     cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
     split_sizes = (grid_thw.prod(-1) // self.spatial_merge_size**2).tolist()
-    max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
-    # Rotary/grid metadata is constant, but interpolated pos_embed values depend
-    # on a trainable parameter. Caching those values also caches their autograd
-    # graph, which is freed after the first backward and stale after an update.
-    # Inference can still materialize the complete cache for CUDA graph capture.
-    pos_embeds = None
-    if not (torch.is_grad_enabled() and self.pos_embed.weight.requires_grad):
-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
-    return pos_embeds, position_embeddings, cu_seqlens, split_sizes, max_seqlen
+    lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+    interpolation = get_vision_interpolation_indices_and_weights(
+        grid_thw,
+        num_grid_per_side=self.num_grid_per_side,
+        mode=self.interpolation_mode,
+        align_corners=self.interpolation_align_corners,
+        spatial_merge_size=self.config.spatial_merge_size,
+    )
+    return grid_thw.tolist(), interpolation, position_embeddings, cu_seqlens, lengths, split_sizes
 
 
 def forward_without_grid_thw(
     self,
     hidden_states: torch.Tensor,
-    grid_thw: torch.Tensor = None,
-    pos_embeds: torch.Tensor | None = None,
-    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: int | None = None,
+    interpolation: tuple[torch.Tensor, torch.Tensor],
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    cu_seqlens: torch.Tensor,
+    lengths: list[int],
     **kwargs,
 ) -> torch.Tensor:
     hidden_states = self.patch_embed(hidden_states)
 
-    if position_embeddings is None or cu_seqlens is None or max_seqlen is None:
-        pos_embeds, position_embeddings, cu_seqlens, _, max_seqlen = self.preprcess_grid_thw(grid_thw)
-    else:
-        # Cached (precompute_grid_thw) metadata must match this batch's token
-        # stream; on a token-count mismatch, recompute from the current
-        # grid_thw instead. Sync-free shape check only — reading cu_seqlens[-1]
-        # here would force a host sync per chunk, which is exactly what the
-        # precompute path exists to avoid.
-        if position_embeddings[0].shape[0] != hidden_states.shape[0]:
-            pos_embeds, position_embeddings, cu_seqlens, _, max_seqlen = self.preprcess_grid_thw(grid_thw)
-
-    if (
-        pos_embeds is None
-        or pos_embeds.shape[0] != hidden_states.shape[0]
-        or (torch.is_grad_enabled() and self.pos_embed.weight.requires_grad)
-    ):
-        # Build a fresh parameter-dependent graph every training forward. Do not
-        # detach: the learned positional embedding must keep receiving gradients.
-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
-
+    indices, weights = interpolation
+    pos_embeds = (self.pos_embed(indices) * weights[:, :, None]).sum(1)
     # The interpolation weights are float32; without the cast a bfloat16 tower fails at its first norm.
     hidden_states = hidden_states + pos_embeds.to(self.pos_embed.weight.dtype)
     seq_len, _ = hidden_states.size()
@@ -326,7 +291,7 @@ def forward_without_grid_thw(
             hidden_states,
             cu_seqlens=cu_seqlens,
             position_embeddings=position_embeddings,
-            max_seqlen=max_seqlen,
+            lengths=lengths,
             **kwargs,
         )
         if layer_num in self.deepstack_visual_indexes:
@@ -345,7 +310,7 @@ class Qwen3VLVisionModel(_Qwen3VLVisionModel):
     Subclasses the HF vision model (no monkey-patching, so importing this module
     has no global side effects on transformers) to install the host-sync-free
     grid-metadata forward and the vendored ``Qwen3VLVisionBlock`` /
-    ``Qwen3VLVisionAttention`` (cached per-image split sizes for CUDA-graph
+    ``Qwen3VLVisionAttention`` (precomputed per-image lengths for CUDA-graph
     capture). The stock blocks built by the HF ``__init__`` are replaced;
     state-dict keys are identical.
     """
@@ -356,16 +321,6 @@ class Qwen3VLVisionModel(_Qwen3VLVisionModel):
     def __init__(self, config, *inputs, **kwargs) -> None:
         super().__init__(config, *inputs, **kwargs)
         self.blocks = nn.ModuleList([Qwen3VLVisionBlock(config) for _ in range(config.depth)])
-
-    def fast_pos_embed_interpolate(self, grid_thw: torch.Tensor) -> torch.Tensor:
-        interpolation_indices, interpolation_weights = get_vision_interpolation_indices_and_weights(
-            grid_thw,
-            num_grid_per_side=self.num_grid_per_side,
-            mode=self.interpolation_mode,
-            align_corners=self.interpolation_align_corners,
-            spatial_merge_size=self.config.spatial_merge_size,
-        )
-        return (self.pos_embed(interpolation_indices) * interpolation_weights[:, :, None]).sum(1)
 
 
 class Qwen3VLTextModel(_Qwen3VLTextModel):

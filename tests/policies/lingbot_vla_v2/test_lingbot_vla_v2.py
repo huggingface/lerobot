@@ -18,6 +18,7 @@ The Qwen3-VL config is patched to a 2-layer model and the tokenizer / image proc
 built locally, so every test runs the real processors and policy without the Hub.
 """
 
+import copy
 import json
 from types import SimpleNamespace
 
@@ -27,11 +28,31 @@ import torch
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.policies.lingbot_vla_v2.configuration_lingbot_vla_v2 import LingbotVLAV2Config, SlotMapping
-from lerobot.utils.constants import ACTION, OBS_LANGUAGE_TOKENS, OBS_STATE
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
+from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
+from tests.policies.common.fixed_grid_checks import data_dependent_nodes, export_prediction, save_and_load
 from tests.utils import skip_if_package_missing
 
 CAMERA = "observation.images.camera_top"
+WRIST = "observation.images.camera_wrist"
 CHUNK = 4
+
+HEAD = {"num_layers": 1, "num_heads": 2, "dim_head": 8, "ff_mult": 1, "num_backbone_tokens": 8, "dim_out": 16}
+# A tiny version of the distillation recipe in the published checkpoints.
+ALIGN_PARAMS = {
+    "mode": "query",
+    "num_task_tokens": 4,
+    "use_future_video": True,
+    "depth_loss_weight": 0.004,
+    "llm": {"dim_out": 64, "image_token_size": 2},
+    "depth": {**HEAD, "use_future_depth": True},
+    "video": {
+        **HEAD,
+        "share_future_depth_query": True,
+        "use_shared_future_task_proj": True,
+        "use_current_patch_loss": True,
+    },
+}
 
 
 def _slots(key: str, arm: list, effector: list) -> dict[str, SlotMapping]:
@@ -45,15 +66,12 @@ def _slot_kwargs(arm: list, effector: list) -> dict:
     return {"state_slots": _slots(OBS_STATE, arm, effector), "action_slots": _slots(ACTION, arm, effector)}
 
 
-def _ds_meta(dim: int) -> SimpleNamespace:
+def _ds_meta(dim: int, cameras: tuple[str, ...] = (CAMERA,)) -> SimpleNamespace:
     """The dataset metadata make_policy reads: features and stats of a ``dim``-D robot."""
     names = [f"joint_{i}" for i in range(dim - 1)] + ["gripper"]
     vector = {"dtype": "float32", "shape": (dim,), "names": names}
-    features = {
-        OBS_STATE: vector,
-        ACTION: vector,
-        CAMERA: {"dtype": "video", "shape": (32, 32, 3), "names": ["height", "width", "channels"]},
-    }
+    image = {"dtype": "video", "shape": (32, 32, 3), "names": ["height", "width", "channels"]}
+    features = {OBS_STATE: vector, ACTION: vector, **dict.fromkeys(cameras, image)}
     g = torch.Generator().manual_seed(dim)
     stats = {}
     for key in (OBS_STATE, ACTION):
@@ -62,11 +80,13 @@ def _ds_meta(dim: int) -> SimpleNamespace:
     return SimpleNamespace(features=features, stats=stats)
 
 
-def _raw_batch(dim: int, device: str = "cpu", batch_size: int = 2) -> dict:
+def _raw_batch(
+    dim: int, device: str = "cpu", batch_size: int = 2, cameras: tuple[str, ...] = (CAMERA,)
+) -> dict:
     g = torch.Generator().manual_seed(0)
     batch = {
         OBS_STATE: torch.randn(batch_size, dim, generator=g),
-        CAMERA: torch.rand(batch_size, 3, 32, 32, generator=g),
+        **{camera: torch.rand(batch_size, 3, 32, 32, generator=g) for camera in cameras},
         ACTION: torch.randn(batch_size, CHUNK, dim, generator=g),
     }
     return {**{k: v.to(device) for k, v in batch.items()}, "task": ["pick up the cube"] * batch_size}
@@ -106,7 +126,7 @@ def tiny_backbone(tmp_path, monkeypatch):
 
 
 def _tiny_config(
-    assets, device: str = "cpu", dtype: torch.dtype = torch.float32, **kwargs
+    assets, device: str = "cpu", dtype: torch.dtype = torch.float32, frame_size=(64, 64), **kwargs
 ) -> LingbotVLAV2Config:
     return LingbotVLAV2Config(
         tokenizer_path=str(assets),
@@ -126,7 +146,7 @@ def _tiny_config(
         n_action_steps=CHUNK,
         num_steps=2,
         tokenizer_max_length=16,
-        resize_imgs_with_padding=(64, 64),
+        resize_imgs_with_padding=frame_size,
         image_max_pixels=64 * 64,
         image_min_pixels=64 * 64,
         normalization_mapping={
@@ -162,6 +182,7 @@ def test_train_and_select_action(tiny_backbone, dtype, action_fp32):
     assert torch.isfinite(loss)
     loss.backward()
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.parameters())
+    assert policy.model.qwenvl_with_expert.qwenvl.model.visual.pos_embed.weight.grad.abs().sum() > 0
 
     action = _select_action(policy, preprocessor, postprocessor, 7, "cpu")
     assert action.shape == (2, 7)
@@ -184,7 +205,8 @@ def test_vision_tower_matches_stock_in_bfloat16():
     pixels = torch.randn(4 * 8 + 6 * 4, 3 * 2 * 16 * 16, dtype=torch.bfloat16)
     with torch.no_grad():
         expected = stock(pixels, grid_thw=grid).pooler_output
-        actual, _ = tower(pixels, grid_thw=grid)
+        _, *kept, _ = tower.preprcess_grid_thw(grid)
+        actual, _ = tower(pixels, *kept)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -204,19 +226,170 @@ def test_mixed_precision_keeps_the_sums_of_the_vision_blocks_in_float32(tiny_bac
     assert set(seen) == {torch.float32}
 
 
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+CUDA_GRAPHS = {"device": "cuda", "use_cudagraph_prefix_full": True, "use_cudagraph_denoise": True}
+
+# What the policy reads of the preprocessor's output.
+NAMES = ("images", "img_masks", "image_grid_thw", OBS_STATE, OBS_LANGUAGE_TOKENS, OBS_LANGUAGE_ATTENTION_MASK)
+
+
+def _policy_and_batch(tiny_backbone, cameras, **config):
+    """A policy, its inputs from a preprocessed batch, and noise."""
+    slots = _slot_kwargs(arm=[[0, 6]], effector=[[6, 7]])
+    meta = _ds_meta(7, cameras)
+    cfg = _tiny_config(tiny_backbone, **slots, **config)
+    policy = make_policy(cfg, ds_meta=meta).eval()
+    preprocessor, _ = make_pre_post_processors(cfg, dataset_stats=meta.stats)
+    raw = _raw_batch(7, cameras=cameras)
+    raw.pop(ACTION)
+    batch = preprocessor(raw)
+    noise = torch.randn(2, CHUNK, cfg.max_action_dim, dtype=cfg.dtype, device=cfg.device)
+    return policy, {name: batch[name] for name in NAMES}, noise
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, pytest.param({**CUDA_GRAPHS, "action_fp32": True}, marks=needs_cuda)],
+    ids=["cpu", "cuda graphs"],
+)
+def test_prediction_exports_and_matches_eager(tiny_backbone, options):
+    """As in the guide, for a policy with several cameras and query tokens, like the published ones, in bfloat16, also
+    after a prediction for another batch size. The program also serves other instructions, raw frames of another size
+    and a hidden camera."""
+    policy, batch, noise = _policy_and_batch(
+        tiny_backbone,
+        (CAMERA, WRIST),
+        dtype=torch.bfloat16,
+        frame_size=(32, 128),
+        align_params=ALIGN_PARAMS,
+        precompute_grid_thw=True,
+        **options,
+    )
+    preprocessor, _ = make_pre_post_processors(policy.config, dataset_stats=_ds_meta(7).stats)
+    frames = {camera: torch.rand(2, 3, 48, 64) for camera in (CAMERA, WRIST)}
+    other = preprocessor({**frames, OBS_STATE: torch.randn(2, 7), "task": ["the cube", "up"]})
+    other["img_masks"] = torch.tensor([[True, True], [True, False]], device=noise.device)
+    given = noise.clone()
+    with torch.no_grad():
+        expected = policy.predict_action_chunk(batch, noise=given)
+        assert torch.equal(given, noise)
+        # The noise is float32, as `torch.randn` makes it.
+        policy.predict_action_chunk({name: value[:1] for name, value in batch.items()}, noise[:1].float())
+        program, run = export_prediction(policy, batch, noise)
+        assert data_dependent_nodes(program) == []
+        torch.testing.assert_close(run(batch), expected, rtol=0, atol=0)
+        expected = policy.predict_action_chunk(other, noise=-noise)
+        actual = run(other, noise=-noise, lowered=save_and_load(program))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert not options or (policy.model._vision_graph_state and policy.model._denoise_graph_state)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"device": "cpu", "precompute_grid_thw": True}, pytest.param(CUDA_GRAPHS, marks=needs_cuda)],
+    ids=["cpu", "cuda graphs"],
+)
+def test_evaluations_during_training(tiny_backbone, options):
+    """What the policy keeps of a prediction in inference mode allows a training step, and later predictions follow
+    the weights and the batch size."""
+    device = options["device"]
+    policy, batch, noise = _policy_and_batch(tiny_backbone, (CAMERA,), **options)
+    plain, *_ = _policy_and_batch(tiny_backbone, (CAMERA,), device=device)
+
+    def predict(policy, batch, noise):
+        with torch.inference_mode(), torch.autocast(device, torch.bfloat16):  # as lerobot-train does
+            return policy.predict_action_chunk(batch, noise=noise)
+
+    predict(policy, batch, noise)
+    loss, _ = policy.forward({**batch, ACTION: noise})  # in evaluation mode, as a prediction leaves it
+    loss.backward()
+    torch.optim.AdamW(policy.parameters(), lr=0.01, fused=True).step()  # keeps the versions of the weights
+    plain.load_state_dict(policy.state_dict())
+    for size in (2, 1):
+        inputs = {name: value[:size] for name, value in batch.items()}, noise[:size]
+        torch.testing.assert_close(predict(policy, *inputs), predict(plain, *inputs), rtol=0, atol=0)
+    assert device == "cpu" or (policy.model._vision_graph_state and policy.model._denoise_graph_state)
+    assert not plain.model.qwenvl_with_expert.visual_grids  # without the option, every call reads its grid
+
+
+@needs_cuda
+def test_cuda_graphs_after_a_guided_chunk_and_after_a_weight_load(tiny_backbone):
+    rtc = RTCConfig(enabled=True)
+    policy, batch, noise = _policy_and_batch(tiny_backbone, (CAMERA,), rtc_config=rtc, **CUDA_GRAPHS)
+    other, *_ = _policy_and_batch(tiny_backbone, (CAMERA,), device="cuda")
+    with torch.no_grad():
+        first = policy.predict_action_chunk(batch, noise=noise)
+        policy.predict_action_chunk(batch, noise=noise, prev_chunk_left_over=first)
+        assert torch.equal(policy.predict_action_chunk(batch, noise=noise), first)
+        assert policy.model._vision_graph_state and policy.model._denoise_graph_state
+        policy.load_state_dict(other.state_dict())
+        expected = other.predict_action_chunk(batch, noise=noise)
+        assert torch.equal(policy.predict_action_chunk(batch, noise=noise), expected)
+
+
+def test_export_reads_the_current_weights(tiny_backbone):
+    """And nothing that an earlier prediction made of older ones, such as the packed copies of the experts."""
+    policy, batch, noise = _policy_and_batch(tiny_backbone, (CAMERA,), precompute_grid_thw=True)
+    policy = copy.deepcopy(policy)  # with weights of version 0, as in a trace
+    fresh, *_ = _policy_and_batch(tiny_backbone, (CAMERA,))
+    with torch.no_grad():
+        policy.predict_action_chunk(batch, noise=noise)
+        for weight in policy.parameters():
+            weight.mul_(2)
+        fresh.load_state_dict(policy.state_dict())
+        _, run = export_prediction(policy, batch, noise)
+        expected = fresh.predict_action_chunk(batch, noise=noise)
+    torch.testing.assert_close(run(batch), expected, rtol=1e-4, atol=1e-4)
+
+
+def test_prefix_positions_match_the_stock_model(tiny_backbone):
+    """With a hidden camera in each sample, and an instruction that contains the image token."""
+    policy, batch, _ = _policy_and_batch(tiny_backbone, (CAMERA, WRIST), frame_size=(32, 128))
+    model = policy.model.qwenvl_with_expert.qwenvl.model
+    batch["img_masks"] = torch.tensor([[True, False], [False, True]])
+    batch[OBS_LANGUAGE_TOKENS][0, 1] = model.config.image_token_id
+    images, img_masks, tokens, masks, _, grid = policy._extract_model_inputs(batch)
+    _, pad_masks, _, positions, *_ = policy.model.embed_prefix(images, img_masks, tokens, masks, grid)
+    is_image = torch.tensor([0, 1, 1, 1, 1, 0] * 2 + [0] * tokens.shape[1]).expand(2, -1)
+    expected, _ = model.get_rope_index(is_image, is_image, grid[img_masks], attention_mask=pad_masks)
+    assert torch.equal(positions, expected)
+
+
+def test_prefix_positions_without_vision_boundary_tokens(tiny_backbone):
+    """The stock model refuses this prompt if it has several images."""
+    config = {"frame_size": (32, 128), "qwen3vl_use_vision_boundaries": False}
+    policy, batch, _ = _policy_and_batch(tiny_backbone, (CAMERA, WRIST), **config)
+    images, img_masks, tokens, masks, _, grid = policy._extract_model_inputs(batch)
+    _, _, _, positions, *_ = policy.model.embed_prefix(images, img_masks, tokens, masks, grid)
+    assert positions[1, 0, :9].tolist() == [0] * 4 + [4] * 4 + [8]
+    assert positions[2, 0, :9].tolist() == list(range(9))
+
+
+def test_export_skips_the_cuda_graphs_and_torch_compile(tiny_backbone, monkeypatch):
+    """The graphs would put the results of an earlier prediction into the program, and PyTorch 2.10 cannot trace a
+    compiled function."""
+    policy, batch, noise = _policy_and_batch(tiny_backbone, (CAMERA,), precompute_grid_thw=True)
+    policy.predict_action_chunk(batch, noise=noise)
+    called = []
+    monkeypatch.setattr(policy.model, "_prefix_graphed", lambda *args: called.append("prefix"))
+    monkeypatch.setattr(policy.model, "_denoise_loop_graphed", lambda *args: called.append("denoise"))
+    monkeypatch.setattr(policy.model, "_compile_with_mode", lambda fn: called.append("compile") or fn)
+    policy.config.use_cudagraph_prefix = policy.config.use_cudagraph_denoise = True
+    policy.config.compile_predict_velocity = True
+    export_prediction(policy, batch, noise)
+    assert not called
+    policy.predict_action_chunk(batch, noise=noise)
+    assert called == ["prefix", "compile", "denoise"]
+
+
 def test_align_query_tokens(tiny_backbone, monkeypatch):
     """A tiny RoboTwin-style align recipe appends 2 x num_task_tokens query tokens to the prefix, and a
     training step on [current, future] frames adds the distillation losses (teachers stubbed: no download)."""
     import lerobot.policies.lingbot_vla_v2.modeling_lingbot_vla_v2 as modeling
 
-    head = {"num_layers": 1, "num_heads": 2, "dim_head": 8, "ff_mult": 1, "num_backbone_tokens": 8}
-    shared = {"share_future_depth_query": True, "use_shared_future_task_proj": True}
-    align = {"mode": "query", "num_task_tokens": 4, "use_future_video": True, "depth_loss_weight": 0.004}
-    align["llm"] = {"dim_out": 64, "image_token_size": 2}
-    align["depth"] = {**head, "dim_out": 16, "use_future_depth": True}
-    align["video"] = {**head, **shared, "dim_out": 16, "use_current_patch_loss": True}
     slots, meta = _slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]), _ds_meta(7)
-    cfg = _tiny_config(tiny_backbone, align_params=align, **slots)
+    cfg = _tiny_config(tiny_backbone, align_params=ALIGN_PARAMS, **slots)
     policy = make_policy(cfg, ds_meta=meta)
     plain = make_policy(_tiny_config(tiny_backbone, **slots), ds_meta=meta)
     preprocessor, postprocessor = make_pre_post_processors(cfg, dataset_stats=meta.stats)
@@ -244,6 +417,13 @@ def test_align_query_tokens(tiny_backbone, monkeypatch):
     assert {"depth_loss", "future_depth_loss", "future_video_loss", "current_video_loss"} <= logs.keys()
     loss.backward()
     assert policy.model.future_video_align_head.projector.proj_out.weight.grad.abs().sum() > 0
+
+    # The losses read the first camera's image tokens, also if no vision start token comes before them.
+    hidden = torch.randn(2, prefix_len, 64)
+    targets = dict.fromkeys(("depth", "future_depth", "future_video", "current_video"), torch.zeros(2, 8, 16))
+    expected = policy.model._align_losses(hidden, targets)
+    cfg.qwen3vl_use_vision_boundaries = False
+    assert policy.model._align_losses(hidden[:, 1:], targets) == expected
 
 
 @pytest.mark.parametrize(
