@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The drivers outside `_NEED_TORCH` and three programs load no PyTorch."""
+"""The drivers outside `_NEED_TORCH`, three programs and a loop with NumPy actions load no PyTorch."""
 
 import subprocess
 import sys
@@ -40,6 +40,29 @@ for package in (lerobot.robots, lerobot.teleoperators):
 import lerobot.scripts.lerobot_find_joint_limits, lerobot.scripts.lerobot_setup_motors
 """
 
+_RUN_A_LOOP = """
+import logging
+from types import SimpleNamespace
+import numpy as np
+from lerobot.utils.action_interpolator import ActionInterpolator
+from lerobot.utils.cycle_timer import CycleTimer
+from lerobot.utils.latency import LatencyWindow
+from lerobot.utils.robot_utils import return_to_position
+from lerobot.utils.rollout_status import RolloutStatusReporter
+
+logging.getLogger().setLevel(logging.INFO)
+robot = SimpleNamespace(get_observation=lambda: {"a.pos": 0.0}, send_action=lambda action: None)
+interpolator, timer = ActionInterpolator(multiplier=2), CycleTimer(100)
+status = RolloutStatusReporter(LatencyWindow(), 0.001, "cuda")
+for _ in range(3):
+    timer.tick()
+    status.report_if_due(timer)
+    interpolator.add(np.zeros(1, np.float32))
+    robot.send_action({"a.pos": interpolator.get()[0]})
+    timer.wait()
+assert return_to_position(robot, {"a.pos": 1.0}, duration_s=0.02)
+"""
+
 _MAKE_A_ROBOT = """
 from pathlib import Path
 from types import SimpleNamespace
@@ -57,8 +80,13 @@ with patch("lerobot.robots.so_follower.so_follower.SerialMotorsBus", side_effect
 
 @pytest.mark.parametrize(
     ("code", "package"),
-    [(_LOAD, None), ("import lerobot.robots.lekiwi.lekiwi_host", "zmq"), (_MAKE_A_ROBOT, None)],
-    ids=["load", "lekiwi_host", "make_a_robot"],
+    [
+        (_LOAD, None),
+        ("import lerobot.robots.lekiwi.lekiwi_host", "zmq"),
+        (_RUN_A_LOOP, None),
+        (_MAKE_A_ROBOT, None),
+    ],
+    ids=["load", "lekiwi_host", "run_a_loop", "make_a_robot"],
 )
 def test_runs_without_torch(code, package, tmp_path):
     if package:
