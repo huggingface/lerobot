@@ -29,6 +29,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch import nn
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from lerobot.configs import parser
 from lerobot.configs.policies import PreTrainedConfig
@@ -49,6 +50,8 @@ from lerobot.policies.flux3.f3 import (
     sampling,
     stream_of_key,
 )
+from lerobot.policies.flux3.f3.transformer import rope
+from lerobot.policies.flux3.f3.video_vae import RotaryPositionEmbedding3D
 from lerobot.policies.flux3.f3.wiring import (
     head_parameter_names,
     load_action_checkpoint,
@@ -530,6 +533,18 @@ def test_valid_windows_stay_on_batch_device(device):
     assert keep.device == batch["pad.time.action"].device and keep.tolist() == [True, False, False]
     keep = Flux3Policy._valid_windows({}, 3, device)
     assert keep.device == batch["pad.time.action"].device and keep.tolist() == [True, True, True]
+
+
+def test_rope_angles_are_float32_on_a_mac_gpu(monkeypatch):
+    # Fake tensors need no Mac. A Mac GPU has no float64, and its autocast runs `einsum` in bfloat16.
+    monkeypatch.setattr(torch.backends.mps, "is_macos_or_newer", lambda major, minor: True)
+    angles = []
+    for owner in (torch, torch.Tensor):
+        monkeypatch.setattr(owner, "cos", lambda x, cos=owner.cos: angles.append(x.dtype) or cos(x))
+    with FakeTensorMode(), torch.device("mps"), torch.autocast("mps", dtype=torch.bfloat16):
+        rope(torch.empty(1, 4), 8, 10000)
+        RotaryPositionEmbedding3D(8)(*torch.empty(2, 1, 2, 2, 2, 1, 8))
+    assert set(angles) == {torch.float32}
 
 
 @pytest.mark.parametrize(

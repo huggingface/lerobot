@@ -90,8 +90,9 @@ class Flux3Config(PreTrainedConfig):
             layers start at zero, as in the reference). Fixed, so every rank builds identical heads.
         compile_model: ``torch.compile`` the frozen video VAE, the text encoder and the DiT forward used by
             inference (compiled lazily on the first prediction; one warmup per text-length bucket, none
-            with ``text_fixed_length``). Training keeps the eager DiT forward: compilation under
-            caption-length batching and gradient checkpointing is not measured yet.
+            with ``text_fixed_length``). Without NATTEN, the VAE's attention stays eager. Training keeps the
+            eager DiT forward: compilation under caption-length batching and gradient checkpointing is not
+            measured yet.
     """
 
     # Conditioning and action representation are independent of the robot name.

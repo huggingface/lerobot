@@ -362,7 +362,7 @@ def test_exporter_creates_cli_config_without_training(tmp_path, monkeypatch, use
 
 @pytest.mark.usefixtures("restore_torch_backend_flags")
 def test_actual_trainer_peft_ema_checkpoint_and_resume(tmp_path):
-    for package in ("accelerate", "peft", "diffusers"):
+    for package in ("accelerate", "peft"):
         pytest.importorskip(package)
 
     root = tmp_path / "dataset"

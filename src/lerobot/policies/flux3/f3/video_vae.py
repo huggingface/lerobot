@@ -31,17 +31,22 @@ import torch.nn.functional as F  # noqa: N812
 from safetensors.torch import load_file
 from torch import Tensor
 
-from lerobot.utils.import_utils import _natten_available, require_package
+from lerobot.utils.import_utils import _natten_available
 
 from ..utils import resolve_weights
+from .neighborhood import neighborhood_attention
 from .positional import prc_vid, scatter_ids, times_to_ids
 
 if TYPE_CHECKING or _natten_available:
+    from natten import HAS_LIBNATTEN
     from natten.functional import na2d, na3d
 
 logger = logging.getLogger(__name__)
 
 _norm_layer = partial(nn.LayerNorm, eps=1e-5)
+
+# NATTEN can import without its fused kernels, and then needs about 1 TiB for a chunk of the default canvas.
+_natten_kernels = _natten_available and HAS_LIBNATTEN
 
 
 @dataclass
@@ -282,7 +287,7 @@ class RotaryPositionEmbedding3D(nn.Module):
             indexing="ij",
         )
         pos = torch.stack(grids + (torch.zeros_like(grids[0]),), dim=-1)
-        freqs = torch.einsum("...a,af->...af", pos, self.inv_freq.float())
+        freqs = pos.unsqueeze(-1) * self.inv_freq.float()
         freqs = freqs.reshape(1, t, h, w, 1, -1)
         freqs = torch.cat([freqs, freqs], dim=-1)
         # Rotate in bf16 rather than upcasting q/k to fp32, which avoids large
@@ -336,21 +341,18 @@ class Natten3D(nn.Module):
             k = self.k_norm(k).to(v.dtype)
         q, k = self.rope(q, k)
 
+        # A window cannot be longer than the input, so a single frame takes 2D attention.
         if t == 1:
-            out = na2d(
-                q.squeeze(1),
-                k.squeeze(1),
-                v.squeeze(1),
-                kernel_size=self.window_size[1:],
-            ).unsqueeze(1)
+            q, k, v = q.squeeze(1), k.squeeze(1), v.squeeze(1)
+            kernel_size, is_causal = self.window_size[1:], [False, False]
         else:
-            out = na3d(
-                q,
-                k,
-                v,
-                is_causal=[self.causal, False, False],
-                kernel_size=self.window_size,
-            )
+            kernel_size, is_causal = self.window_size, [self.causal, False, False]
+        # NATTEN's fused kernels need CUDA. On the CPU it uses flex attention, far slower than the plain path.
+        if _natten_kernels and q.is_cuda:
+            na = na2d if t == 1 else na3d
+            out = na(q, k, v, kernel_size=kernel_size, is_causal=is_causal)
+        else:
+            out = neighborhood_attention(q, k, v, kernel_size, is_causal)
         out = out.reshape(b, t, h, w, c)
         return self.proj(out)
 
@@ -961,15 +963,8 @@ def load_video_vae(
 
     ``weights``: ``None`` -> random init (shapes only, for wiring tests), a ``.safetensors`` file, a
     distributed-checkpoint directory (``.metadata`` + ``__*.distcp``), or a Hub ``repo_id[:filename]``
-    (default filename ``video_vae.safetensors``). Requires NATTEN to construct the model.
+    (default filename ``video_vae.safetensors``).
     """
-    try:
-        require_package("natten", "flux3")
-    except ImportError as e:
-        raise ImportError(
-            "The FLUX3 video VAE requires NATTEN. Install a torch/CUDA-matched wheel from "
-            "https://whl.natten.org; see docs/source/flux3.mdx."
-        ) from e
     params = ViTNormInferenceParams(
         use_compile=compile_model,
         compile_decoder=compile_model,

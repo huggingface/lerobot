@@ -13,19 +13,29 @@ For training a new robot embodiment from the base model or full finetuning, use 
 
 ## Installation
 
-The Video VAE requires **NATTEN** 0.21.6 or newer, as a wheel built for your exact torch and CUDA versions, from https://whl.natten.org.
-NATTEN publishes wheels for torch 2.10 to 2.13, but not yet for the torch 2.15 LeRobot installs by default, so install a supported torch first. For example, from the LeRobot checkout, torch 2.13 with CUDA 13.0 together with the training, policy, PEFT and EMA dependencies. As in the [installation guide](./installation#pytorch-cuda-variant-linux-only), TorchCodec comes from the CPU index:
+From the LeRobot checkout, install the training, policy and PEFT dependencies:
+
+```bash
+pip install -e ".[training,flux3,peft]"
+```
+
+Without **NATTEN**, the Video VAE computes its neighborhood attention in plain PyTorch, on the GPU or the CPU. It has not been tested on a Mac. On an NVIDIA GPU, NATTEN makes it much faster, and frame checkpoints, such as the DROID one, need it to train and to run in real time: they encode a 45-frame clip for every training sample and every prediction, which takes about 3.4 s on an H100 without NATTEN and 0.33 s with it. History checkpoints encode one frame per history snapshot. On the CPU, with 16 threads and the default 256 × 512 canvas, that takes about 1 second per snapshot, against about 2 minutes for frame conditioning. Decoding videos, which the policy does not do, needs a CUDA GPU.
+
+To use NATTEN, install version 0.21.6 or newer, as a wheel built for your exact torch and CUDA versions, from its [GitHub releases](https://github.com/SHI-Labs/NATTEN/releases). NATTEN publishes wheels for Linux with CUDA and torch 2.10 to 2.13, but not yet for the torch 2.15 LeRobot installs by default. Use these commands instead of the one above, for example for torch 2.13 with CUDA 13.0. As in the [installation guide](./installation#pytorch-cuda-variant-linux-only), TorchCodec comes from the CPU index:
 
 ```bash
 pip install --index-url https://download.pytorch.org/whl/cu130 \
     'torch==2.13.0+cu130' 'torchvision==0.28.0+cu130' 'numpy>=2.0,<2.3'
 pip install --index-url https://download.pytorch.org/whl/cpu 'torchcodec==0.13.0+cpu'
-pip install -e ".[training,flux3,peft,diffusion]" \
+pip install -e ".[training,flux3,peft]" \
     'torch==2.13.0+cu130' 'torchvision==0.28.0+cu130' 'torchcodec==0.13.0+cpu'
-pip install 'natten==0.21.7+torch2130cu130' --find-links https://whl.natten.org
+pip install 'natten==0.21.7+torch2130cu130' \
+    --find-links https://github.com/SHI-Labs/NATTEN/releases/expanded_assets/v0.21.7
 ```
 
-For an NVIDIA driver older than 580.65, use the CUDA 12.6 build instead: the `cu126` index, the `+cu126` torch and torchvision tags, and `natten==0.21.7+torch2130cu126`. For another torch version, use the NATTEN wheel whose tag matches it, such as `natten==0.21.6+torch2110cu130` for torch 2.11 with CUDA 13.0.
+For an NVIDIA driver older than 580.65, use the CUDA 12.6 build instead: the `cu126` index, the `+cu126` torch and torchvision tags, and `natten==0.21.7+torch2130cu126`. For another torch version, use the NATTEN wheel whose tag matches it, such as `natten==0.21.6+torch2110cu130` for torch 2.11 with CUDA 13.0, with `v0.21.6` in the link.
+
+NATTEN picks the fastest backend that your GPU and wheel support, and `NATTEN_LOG_LEVEL=DEBUG` logs its choice, except in a VAE compiled with `--policy.compile_model=true`. Its fused kernels take the bfloat16 of the Video VAE only on Ampere or newer GPUs, so do not install NATTEN on an older one. The kernels of a wheel for another torch may not load, and then the Video VAE uses plain PyTorch and logs a warning. They may also load and fail.
 
 ## SO-101 task adaptation
 
@@ -228,7 +238,7 @@ this anchors output integration without adding a command to the model's conditio
 configured for multiple observation timesteps require `policy.config.n_obs_steps` images/states and command
 history. Pass inputs through the preprocessor, call `predict_action_chunk`, then postprocess.
 `--policy.compile_model=true` enables lazy compilation of the frozen encoders and inference DiT;
-it does not compile the training DiT.
+it does not compile the training DiT, nor the Video VAE's attention in plain PyTorch.
 
 For lower inference VRAM, move Qwen to CPU after loading and the final `policy.to(...)` call:
 

@@ -68,12 +68,6 @@
       "args": [
         "--dataset.repo_id=lerobot/pusht",
         "--policy.camera_layout=single"
-      ],
-      "pip_install": [
-        "--no-deps",
-        "natten==0.21.6+torch2110cu128",
-        "--find-links",
-        "https://whl.natten.org"
       ]
     },
     "g05": {
