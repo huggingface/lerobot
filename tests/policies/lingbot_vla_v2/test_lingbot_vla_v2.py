@@ -19,6 +19,7 @@ built locally, so every test runs the real processors and policy without the Hub
 """
 
 import json
+import warnings
 from types import SimpleNamespace
 
 import pytest
@@ -27,10 +28,12 @@ import torch
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.policies.lingbot_vla_v2.configuration_lingbot_vla_v2 import LingbotVLAV2Config, SlotMapping
-from lerobot.utils.constants import ACTION, OBS_LANGUAGE_TOKENS, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
+from tests.policies.common.fixed_grid_checks import data_dependent_nodes, export_prediction, save_and_load
 from tests.utils import skip_if_package_missing
 
 CAMERA = "observation.images.camera_top"
+WRIST = "observation.images.camera_wrist"
 CHUNK = 4
 
 
@@ -45,15 +48,12 @@ def _slot_kwargs(arm: list, effector: list) -> dict:
     return {"state_slots": _slots(OBS_STATE, arm, effector), "action_slots": _slots(ACTION, arm, effector)}
 
 
-def _ds_meta(dim: int) -> SimpleNamespace:
+def _ds_meta(dim: int, cameras: tuple[str, ...] = (CAMERA,)) -> SimpleNamespace:
     """The dataset metadata make_policy reads: features and stats of a ``dim``-D robot."""
     names = [f"joint_{i}" for i in range(dim - 1)] + ["gripper"]
     vector = {"dtype": "float32", "shape": (dim,), "names": names}
-    features = {
-        OBS_STATE: vector,
-        ACTION: vector,
-        CAMERA: {"dtype": "video", "shape": (32, 32, 3), "names": ["height", "width", "channels"]},
-    }
+    image = {"dtype": "video", "shape": (32, 32, 3), "names": ["height", "width", "channels"]}
+    features = {OBS_STATE: vector, ACTION: vector, **dict.fromkeys(cameras, image)}
     g = torch.Generator().manual_seed(dim)
     stats = {}
     for key in (OBS_STATE, ACTION):
@@ -62,11 +62,13 @@ def _ds_meta(dim: int) -> SimpleNamespace:
     return SimpleNamespace(features=features, stats=stats)
 
 
-def _raw_batch(dim: int, device: str = "cpu", batch_size: int = 2) -> dict:
+def _raw_batch(
+    dim: int, device: str = "cpu", batch_size: int = 2, cameras: tuple[str, ...] = (CAMERA,)
+) -> dict:
     g = torch.Generator().manual_seed(0)
     batch = {
         OBS_STATE: torch.randn(batch_size, dim, generator=g),
-        CAMERA: torch.rand(batch_size, 3, 32, 32, generator=g),
+        **{camera: torch.rand(batch_size, 3, 32, 32, generator=g) for camera in cameras},
         ACTION: torch.randn(batch_size, CHUNK, dim, generator=g),
     }
     return {**{k: v.to(device) for k, v in batch.items()}, "task": ["pick up the cube"] * batch_size}
@@ -106,7 +108,7 @@ def tiny_backbone(tmp_path, monkeypatch):
 
 
 def _tiny_config(
-    assets, device: str = "cpu", dtype: torch.dtype = torch.float32, **kwargs
+    assets, device: str = "cpu", dtype: torch.dtype = torch.float32, frame_size=(64, 64), **kwargs
 ) -> LingbotVLAV2Config:
     return LingbotVLAV2Config(
         tokenizer_path=str(assets),
@@ -126,7 +128,7 @@ def _tiny_config(
         n_action_steps=CHUNK,
         num_steps=2,
         tokenizer_max_length=16,
-        resize_imgs_with_padding=(64, 64),
+        resize_imgs_with_padding=frame_size,
         image_max_pixels=64 * 64,
         image_min_pixels=64 * 64,
         normalization_mapping={
@@ -183,6 +185,167 @@ def test_mixed_precision_keeps_the_sums_of_the_vision_blocks_in_float32(tiny_bac
     with torch.autocast("cpu", dtype=torch.bfloat16):
         policy.forward(preprocessor(_raw_batch(7)))
     assert set(seen) == {torch.float32}
+
+
+def _policy_and_batch(tiny_backbone, cameras, **config):
+    """A policy, a preprocessed batch without actions, and noise."""
+    slots = _slot_kwargs(arm=[[0, 6]], effector=[[6, 7]])
+    meta = _ds_meta(7, cameras)
+    cfg = _tiny_config(tiny_backbone, **slots, **config)
+    policy = make_policy(cfg, ds_meta=meta).eval()
+    preprocessor, _ = make_pre_post_processors(cfg, dataset_stats=meta.stats)
+    raw = _raw_batch(7, cameras=cameras)
+    raw.pop(ACTION)
+    return policy, preprocessor(raw), torch.randn(2, CHUNK, cfg.max_action_dim, dtype=cfg.dtype)
+
+
+def test_prediction_exports_and_matches_eager(tiny_backbone):
+    """With the image grid kept from an earlier call. Two cameras are visible, with vision boundaries, in bfloat16:
+    the default layout and dtype. Their frames are not square."""
+    from lerobot.policies.lingbot_vla_v2.model_core.qwen2_action_expert import Qwen2FusedExperts
+
+    policy, batch, noise = _policy_and_batch(
+        tiny_backbone, (CAMERA, WRIST), dtype=torch.bfloat16, frame_size=(32, 128), precompute_grid_thw=True
+    )
+    experts = [m for m in policy.modules() if isinstance(m, Qwen2FusedExperts)]
+
+    def cached_expert_weights():
+        return [cache for m in experts for cache in (m._gate_up_proj_cache, m._sparse_wd_cache)]
+
+    with torch.no_grad():
+        expected = policy.predict_action_chunk(batch, noise=noise)
+        # The eager prediction above filled the experts' caches of packed weights.
+        assert all(cache is not None for cache in cached_expert_weights())
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            program, run = export_prediction(policy, batch, noise)
+    assert data_dependent_nodes(program) == []
+    loaded = save_and_load(program)
+    # The program holds no copy of the caches, as a buffer or a constant, and tracing did not assign them, which
+    # export would warn about.
+    signature = program.graph_signature
+    stored = [*signature.inputs_to_buffers.values(), *signature.inputs_to_lifted_tensor_constants.values()]
+    assert not [name for name in stored if "_cache" in name]
+    assert not [w for w in caught if "_cache" in str(w.message)]
+    # Another batch of the same shape: other pixels, state and noise.
+    other = {
+        key: torch.randn_like(value) if value.is_floating_point() else value
+        for key, value in batch.items()
+        if isinstance(value, torch.Tensor)
+    }
+    other_noise = torch.randn_like(noise)
+    # And another token and mask layout: a shorter prompt in one sample, the wrist camera hidden in the other.
+    layout = {
+        key: batch[key].clone() for key in ("img_masks", OBS_LANGUAGE_TOKENS, OBS_LANGUAGE_ATTENTION_MASK)
+    }
+    last = int(layout[OBS_LANGUAGE_ATTENTION_MASK][0].sum()) - 1
+    layout[OBS_LANGUAGE_TOKENS][0, last] = batch[OBS_LANGUAGE_TOKENS][0, -1]
+    layout[OBS_LANGUAGE_ATTENTION_MASK][0, last] = False
+    layout["img_masks"][1, 1] = False
+    with torch.no_grad():
+        torch.testing.assert_close(run(batch), expected, rtol=0, atol=0)
+        for inputs, inputs_noise in (({**batch, **other}, other_noise), ({**batch, **layout}, noise)):
+            inputs_expected = policy.predict_action_chunk(inputs, noise=inputs_noise)
+            assert not torch.equal(inputs_expected, expected)
+            actual = run(inputs, noise=inputs_noise, lowered=loaded)
+            torch.testing.assert_close(actual, inputs_expected, rtol=0, atol=0)
+
+
+def test_export_asks_for_a_prediction_with_a_kept_grid(tiny_backbone):
+    policy, batch, noise = _policy_and_batch(tiny_backbone, (CAMERA,))
+    policy.predict_action_chunk(batch, noise=noise)
+    with pytest.raises(ValueError, match="precompute_grid_thw"):
+        export_prediction(policy, batch, noise)
+
+    policy, batch, noise = _policy_and_batch(tiny_backbone, (CAMERA,), precompute_grid_thw=True)
+    policy.predict_action_chunk(batch, noise=noise)
+    one = {key: value[:1] for key, value in batch.items() if isinstance(value, torch.Tensor)}
+    with pytest.raises(ValueError, match="same number of images"):
+        export_prediction(policy, one, noise[:1])
+
+    # A training step drops the kept position embeddings, because it changes them.
+    policy.model.qwenvl_with_expert.pos_embeds = None
+    with pytest.raises(ValueError, match="predict once"):
+        export_prediction(policy, batch, noise)
+
+
+def test_fixed_grid_positions_match_get_rope_index_with_several_cameras(tiny_backbone):
+    """Camera grids with one token count but different shapes, and another camera hidden in each sample."""
+    from lerobot.policies.common.qwen_vision import qwen_image_rope_positions
+
+    policy, *_ = _policy_and_batch(tiny_backbone, (CAMERA,))
+    core = policy.model.qwenvl_with_expert
+    cfg = core.qwenvl.config
+    shapes = [[1, 4, 4], [1, 2, 8], [1, 8, 2]]
+    shown = {1: [[1], [1]], 2: [[0, 1], [1, 0]], 3: [[0, 1, 1], [1, 0, 1]]}
+    for boundaries in (True, False):
+        image = [cfg.image_token_id] * 4
+        if boundaries:
+            image = [cfg.vision_start_token_id, *image, cfg.vision_end_token_id]
+        for cameras, rows in shown.items():
+            visible = torch.tensor(rows, dtype=torch.bool)
+            if not boundaries:  # eager allows one visible camera per sample without them
+                visible &= visible.cumsum(dim=1) == 1
+            grids = [shapes[(sample + camera) % 3] for sample in range(2) for camera in range(cameras)]
+            input_ids = torch.tensor([image * cameras + [5, 6, 7]] * 2)
+            text = torch.ones(2, 3, dtype=torch.bool)
+            mask = torch.cat([visible.repeat_interleave(len(image), dim=1), text], dim=1).long()
+            # Eager prediction gives `get_rope_index` the grids of the visible cameras only.
+            visible_grids = torch.tensor(grids)[visible.flatten()]
+            eager = core.build_prefix_position_ids(input_ids, mask, image_grid_thw=visible_grids)
+            positions = qwen_image_rope_positions(input_ids, mask, grids, cfg)
+            assert torch.equal(positions[:, mask.bool()], eager[:, mask.bool()])
+
+
+def test_export_leaves_compile_predict_velocity_to_eager_calls(tiny_backbone, monkeypatch):
+    """torch.compile under torch.export gives back the plain method, which would then be cached for every
+    later eager call."""
+    policy, batch, noise = _policy_and_batch(tiny_backbone, (CAMERA,), precompute_grid_thw=True)
+    compiled = []
+
+    def compile_with_mode(self, fn):
+        compiled.append(fn)
+        return fn
+
+    monkeypatch.setattr(type(policy.model), "_compile_with_mode", compile_with_mode)
+    with torch.no_grad():
+        expected = policy.predict_action_chunk(batch, noise=noise)
+        policy.config.compile_predict_velocity = True
+        _, run = export_prediction(policy, batch, noise)
+        assert not compiled and getattr(policy.model, "_compiled_predict_velocity", None) is None
+        torch.testing.assert_close(run(batch), expected, rtol=0, atol=0)
+        # The next eager call compiles, as the option asks.
+        torch.testing.assert_close(policy.predict_action_chunk(batch, noise=noise), expected)
+    assert len(compiled) == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize(
+    ("graph", "state"),
+    [
+        ("use_cudagraph_prefix", "_prefix_graph_state"),
+        ("use_cudagraph_prefix_full", "_vision_graph_state"),
+        ("use_cudagraph_denoise", "_denoise_graph_state"),
+    ],
+)
+def test_export_with_cuda_graphs_leaves_the_policy_intact(tiny_backbone, graph, state):
+    """Export skips the CUDA graphs: captured while torch.export traces, they would hold traced tensors."""
+    policy, batch, noise = _policy_and_batch(tiny_backbone, (CAMERA,), precompute_grid_thw=True)
+    policy = policy.to("cuda")
+    batch = {key: value.cuda() if isinstance(value, torch.Tensor) else value for key, value in batch.items()}
+    noise = noise.cuda()
+    with torch.no_grad():
+        expected = policy.predict_action_chunk(batch, noise=noise)
+        setattr(policy.config, graph, True)
+        _, run = export_prediction(policy, batch, noise)
+        torch.testing.assert_close(run(batch), expected)
+        assert getattr(policy.model, state, None) is None
+        # The first eager call after the export captures the graph, which then matches plain prediction.
+        for _ in range(2):
+            torch.testing.assert_close(
+                policy.predict_action_chunk(batch, noise=noise), expected, rtol=0, atol=0
+            )
+        assert getattr(policy.model, state) is not None
 
 
 def test_align_query_tokens(tiny_backbone, monkeypatch):
@@ -365,3 +528,28 @@ def test_sparse_moe_matches_per_token_reference():
 
     actual = experts._sparse_forward(weights, selected, hidden)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+
+@skip_if_package_missing("transformers")
+def test_expert_caches_follow_a_dtype_cast():
+    """A cast converts the packed weight caches, which are plain attributes, and a move that changes nothing
+    keeps them."""
+    from lerobot.policies.lingbot_vla_v2.model_core.qwen2_action_expert import Qwen2FusedExperts
+
+    experts = Qwen2FusedExperts(num_experts=4, hidden_size=8, intermediate_size=16)
+    tokens = torch.randn(5, 8)
+    weights = torch.softmax(torch.randn(5, 2), dim=-1)
+    selected = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0], [0, 2]])
+    with torch.no_grad():
+        experts(weights, selected, tokens)  # fills the caches
+        caches = (experts._gate_up_proj_cache, experts._sparse_wd_cache)
+        # A captured CUDA graph reads the caches, so a move that changes nothing keeps them.
+        experts.to("cpu")
+        assert experts._gate_up_proj_cache is caches[0] and experts._sparse_wd_cache is caches[1]
+        experts.double()
+        actual = experts(weights.double(), selected, tokens.double())
+        # A fill cut short, for example by running out of memory, leaves the second cache empty.
+        experts._sparse_wd_cache = experts._sparse_cache_key = None
+        experts.to("cpu")
+    # With autograd on, the weights are packed on every call, without the caches.
+    torch.testing.assert_close(actual, experts(weights.double(), selected, tokens.double()))

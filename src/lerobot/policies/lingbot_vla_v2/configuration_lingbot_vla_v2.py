@@ -122,6 +122,8 @@ class LingbotVLAV2Config(PreTrainedConfig):
 
     # Qwen3-VL specific token/vision handling.
     qwen3vl_use_vision_boundaries: bool = True
+    # Keep what the vision tower derives from the image grid, as torch.export needs. It comes from the first
+    # prediction and is never refreshed, so the batch size, the cameras and the resize settings then have to stay.
     precompute_grid_thw: bool = False
 
     # ==================== Action expert (Qwen2 decoder, MoE-capable) ====================
