@@ -355,7 +355,8 @@ def test_loader_converts_only_pi05_format_checkpoints(tmp_path, native, sharded)
         max_shard_size=1 if sharded else "1TB",
     )
     files = FineARTVLAPolicy._resolve_weight_files(str(tmp_path))
-    policy = FineARTVLAPolicy._load_weight_files(_TinyPolicy(), files, "cpu", strict=True)
+    # No file can be read on the meta device: the loader has to read on the CPU.
+    policy = FineARTVLAPolicy._load_weight_files(_TinyPolicy(), files, "meta", strict=True)
 
     assert policy.converted is not native
     torch.testing.assert_close(policy.model.weight, source.weight)

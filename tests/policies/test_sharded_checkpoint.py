@@ -20,9 +20,12 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
+from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.policies.checkpoint import SafetensorsCheckpoint, safetensors_shard_names
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.utils import rename_legacy_vision_model_keys
+from tests.inference.policy_helpers import tiny_config
+from tests.utils import require_cuda
 
 
 def write_shards(tmp_path, *states):
@@ -152,3 +155,30 @@ def test_overriding_both_hooks_loads_shards(tmp_path):
     assert seen == [2]
     torch.testing.assert_close(loaded.weight, weight)
     torch.testing.assert_close(loaded.bias, bias)
+
+
+@pytest.mark.parametrize("max_shard_size", ["1TB", "1KB"])
+def test_from_pretrained_reads_on_the_cpu_then_moves_the_policy(tmp_path, monkeypatch, max_shard_size):
+    monkeypatch.setattr(ACTPolicy, "_max_shard_size", max_shard_size)
+    config = tiny_config()
+    ACTPolicy(config).save_pretrained(tmp_path)
+    config.device = "meta"  # a device that every machine has, and that no file can be read on
+
+    policy = ACTPolicy.from_pretrained(tmp_path, config=config)
+
+    assert next(policy.parameters()).is_meta
+
+
+@require_cuda
+def test_a_policy_built_on_the_gpu_holds_its_weights_once_while_it_loads(tmp_path):
+    config = tiny_config()
+    policy = ACTPolicy(config)
+    policy.save_pretrained(tmp_path)
+    weights = sum(tensor.nbytes for tensor in policy.state_dict().values())
+    config.device = "cuda"
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    with torch.device("cuda"):  # builds the policy on the GPU, as eo1 and dm05 do
+        loaded = ACTPolicy.from_pretrained(tmp_path, config=config)
+    assert torch.cuda.max_memory_allocated() - before < 1.5 * weights
+    torch.testing.assert_close(loaded.cpu().state_dict(), policy.state_dict(), rtol=0, atol=0)

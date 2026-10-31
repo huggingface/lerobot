@@ -27,7 +27,6 @@ from safetensors.torch import load_model as load_model_as_safetensor, save_model
 from torch import Tensor, nn
 
 from lerobot.configs import RewardModelConfig
-from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.hub import HubMixin
 
 if TYPE_CHECKING:
@@ -151,8 +150,9 @@ class PreTrainedRewardModel(nn.Module, HubMixin):
 
     @classmethod
     def _load_as_safetensor(cls, model: T, model_file: str, map_location: str, strict: bool) -> T:
+        # Read on the CPU: on a GPU, the whole file would sit beside the parameters it is copied into.
         missing_keys, unexpected_keys = load_model_as_safetensor(
-            model, model_file, strict=strict, device=resolve_safetensors_device(map_location)
+            model, model_file, strict=strict, device="cpu"
         )
         if missing_keys:
             logging.warning(f"Missing key(s) when loading model: {missing_keys}")

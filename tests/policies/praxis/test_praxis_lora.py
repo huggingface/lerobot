@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -70,7 +71,7 @@ def test_lora_starts_at_the_base_model_and_trains(tmp_path: Path) -> None:
     peft_model.update()  # the routing-bias hook reaches the base policy through PEFT
 
 
-def test_merge_folds_the_adapter_into_the_weights(tmp_path: Path) -> None:
+def test_merge_folds_the_adapter_into_the_weights(tmp_path: Path, monkeypatch) -> None:
     merge_adapter = load_example("merge_praxis_adapter").merge_adapter
 
     policy = make_tiny_policy(seed=4)
@@ -87,7 +88,10 @@ def test_merge_folds_the_adapter_into_the_weights(tmp_path: Path) -> None:
     expected = {k: v.clone() for k, v in peft_model.merge_and_unload().state_dict().items()}
     peft_model = None
 
+    load_adapter = MagicMock(wraps=peft.PeftModel.from_pretrained)
+    monkeypatch.setattr(peft.PeftModel, "from_pretrained", load_adapter)
     out = merge_adapter(base_dir, adapter_dir, tmp_path / "merged")
+    assert load_adapter.call_args.kwargs == {"torch_device": "cpu"}
     merged = PraxisPolicy.from_pretrained(out, strict=True, load_frozen_parts=False)
     merged.vae, merged.text_encoder = FakeAutoencoder(), FakeTextEncoder()
     base_state = PraxisPolicy.from_pretrained(base_dir, strict=True, load_frozen_parts=False).state_dict()

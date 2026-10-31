@@ -185,6 +185,17 @@ def test_predict_action_chunk_always_finite(patch_vla_jepa_external_models: None
         assert torch.isfinite(chunk).all(), f"non-finite actions with seed={seed}"
 
 
+def test_a_load_with_reinit_modules_reads_on_the_cpu(patch_vla_jepa_external_models: None, tmp_path) -> None:
+    config = make_config()
+    VLAJEPAPolicy(config).save_pretrained(tmp_path)
+    config.reinit_modules = ["model.action_model"]
+    config.device = "meta"  # no file can be read on it
+
+    policy = VLAJEPAPolicy.from_pretrained(tmp_path, config=config)
+
+    assert next(policy.parameters()).is_meta
+
+
 # ---------------------------------------------------------------------------
 # Action queue behaviour
 # ---------------------------------------------------------------------------

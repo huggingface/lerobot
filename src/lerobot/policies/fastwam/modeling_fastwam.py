@@ -190,9 +190,7 @@ class FastWAMPolicy(PreTrainedPolicy):
         ]
 
         if not mismatched:
-            # The core model is already on the target device; stage weights on CPU
-            # to avoid holding a second full copy on the accelerator.
-            return super()._load_checkpoint(model, checkpoint, "cpu", strict)
+            return super()._load_checkpoint(model, checkpoint, map_location, strict)
         if strict:
             raise RuntimeError(
                 f"FastWAM: {len(mismatched)} checkpoint tensors have a shape mismatch under "
@@ -205,12 +203,10 @@ class FastWAMPolicy(PreTrainedPolicy):
             len(mismatched),
             mismatched,
         )
-        state_dict = checkpoint.load_state_dict(device="cpu")
+        state_dict = checkpoint.load_state_dict()
         for key in mismatched:
             state_dict.pop(key, None)
         model.load_state_dict(state_dict, strict=False)
-        if map_location and map_location != "cpu":
-            model.to(map_location)
         return model
 
     def get_optim_params(self) -> list[torch.nn.Parameter]:
