@@ -32,7 +32,8 @@ program.example_inputs = None  # or a saved program holds the camera images of `
 ```
 
 The program is for images of this grid and prompts of this length; `Dim.AUTO(max=...)` for the token dimension in
-`dynamic_shapes` allows other lengths. ExecuTorch 1.7 lowers it as it is.
+`dynamic_shapes` allows other lengths. ExecuTorch 1.7 lowers it as it is. `torch.export.save` takes WALL-X's program
+after `program.run_decompositions({})`.
 """
 
 from dataclasses import dataclass
