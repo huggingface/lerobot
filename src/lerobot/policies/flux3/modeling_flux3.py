@@ -42,6 +42,7 @@ from torch import Tensor, nn
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 from ..checkpoint import SafetensorsCheckpoint
+from ..chunk import ChunkPolicySpec
 from ..pretrained import PreTrainedPolicy
 from .configuration_flux3 import Flux3Config
 from .f3 import (
@@ -239,6 +240,20 @@ class Flux3Policy(PreTrainedPolicy):
 
     def reset(self) -> None:
         self._action_queue: deque[Tensor] = deque([], maxlen=self.config.n_action_steps)
+
+    def chunk_inference_spec(self) -> ChunkPolicySpec:
+        """Serve a frame checkpoint chunk by chunk from the current observation.
+
+        The future video frames in ``observation_delta_indices`` are training targets: a frame checkpoint
+        predicts its chunk from the current frame alone. History checkpoints keep image, state and command
+        history in their processors, so they are not served this way.
+        """
+        if self.config.conditioning != "frame":
+            raise ValueError("FLUX3 chunk serving requires frame conditioning.")
+        return ChunkPolicySpec(
+            prediction_steps=self.config.chunk_size,
+            execution_steps=self.config.n_action_steps,
+        )
 
     def _get_default_peft_targets(self) -> dict[str, Any]:
         """LoRA on every attention / MLP projection of the DiT; the fresh heads train in full."""
@@ -651,11 +666,6 @@ class Flux3Policy(PreTrainedPolicy):
         video_noise: Tensor | None = None,
         **kwargs: Any,
     ) -> Tensor:
-        if self.config.use_relative_actions:
-            raise NotImplementedError(
-                "flux3 relative-action execution requires RTC, which is not implemented yet. "
-                "predict_action_chunk is available for offline evaluation; training remains supported."
-            )
         if kwargs:
             raise NotImplementedError("flux3 does not implement RTC inference arguments yet")
         self.eval()
