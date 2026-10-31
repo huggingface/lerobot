@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass
+from types import EllipsisType
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -30,6 +31,7 @@ from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
 from lerobot.utils.language import require_single_text_output
 
+from ..common.qwen_vision import FixedImageGrid, check_batch, qwen_image_rope_positions
 from ..pretrained import PreTrainedPolicy
 
 if TYPE_CHECKING or _transformers_available:
@@ -112,6 +114,17 @@ class WallOSS05VisionMLP(nn.Module):
         return self.down_proj(functional.silu(gate) * up)
 
 
+def _expert_rows(token_types: Tensor | int, expert_index: int) -> Tensor | EllipsisType | None:
+    """Index of the tokens one expert owns, or None when it owns none.
+
+    An int `token_types` is the expert of every token, which keeps the shapes static, as `torch.export` needs.
+    """
+    if isinstance(token_types, int):
+        return ... if token_types == expert_index else None
+    mask = token_types == expert_index
+    return mask if mask.any() else None
+
+
 class WallOSS05SparseMLP(nn.Module):
     def __init__(self, experts: list[dict[str, Any]], dim_inputs: list[int], hidden_size: int):
         super().__init__()
@@ -127,12 +140,12 @@ class WallOSS05SparseMLP(nn.Module):
             ]
         )
 
-    def forward(self, hidden_states: Tensor, token_types: Tensor) -> Tensor:
+    def forward(self, hidden_states: Tensor, token_types: Tensor | int) -> Tensor:
         output = torch.zeros_like(hidden_states)
         for expert_index, (expert, width) in enumerate(zip(self.experts, self.dim_inputs, strict=True)):
-            mask = token_types == expert_index
-            if mask.any():
-                output[mask, :width] = expert(hidden_states[mask, :width])
+            rows = _expert_rows(token_types, expert_index)
+            if rows is not None:
+                output[rows, :width] = expert(hidden_states[rows, :width])
         return output
 
 
@@ -165,7 +178,7 @@ class WallOSS05JointAttention(nn.Module):
     def forward(
         self,
         hidden_states: Tensor,
-        token_types: Tensor,
+        token_types: Tensor | int,
         attention_mask: Tensor,
         position_embeddings: tuple[Tensor, Tensor],
         past_key_value: WallOSS05KeyValue | None = None,
@@ -178,14 +191,15 @@ class WallOSS05JointAttention(nn.Module):
         for expert_index, (projection, width) in enumerate(
             zip(self.qkv_proj_experts, self.dim_inputs, strict=True)
         ):
-            mask = token_types == expert_index
-            if not mask.any():
+            rows = _expert_rows(token_types, expert_index)
+            if rows is None:
                 continue
-            projected = projection(hidden_states[mask, :width].to(projection.weight.dtype))
-            projected = projected.view(-1, self.num_heads + 2 * self.num_key_value_heads, self.head_dim)
-            query[mask] = projected[:, : self.num_heads]
-            key[mask] = projected[:, self.num_heads : self.num_heads + self.num_key_value_heads]
-            value[mask] = projected[:, self.num_heads + self.num_key_value_heads :]
+            # Contiguous, as a mask gather gives them: on a strided slice, a projection with a bias rounds differently.
+            projected = projection(hidden_states[rows, :width].contiguous().to(projection.weight.dtype))
+            projected = projected.unflatten(-1, (-1, self.head_dim))
+            query[rows] = projected[..., : self.num_heads, :]
+            key[rows] = projected[..., self.num_heads : self.num_heads + self.num_key_value_heads, :]
+            value[rows] = projected[..., self.num_heads + self.num_key_value_heads :, :]
 
         query = query.transpose(1, 2)
         key = key.transpose(1, 2)
@@ -216,9 +230,9 @@ class WallOSS05JointAttention(nn.Module):
         for expert_index, (projection, width) in enumerate(
             zip(self.o_proj_experts, self.dim_inputs, strict=True)
         ):
-            mask = token_types == expert_index
-            if mask.any():
-                output[mask, :width] = projection(attended[mask].to(projection.weight.dtype))
+            rows = _expert_rows(token_types, expert_index)
+            if rows is not None:
+                output[rows, :width] = projection(attended[rows].to(projection.weight.dtype))
         return output, present
 
 
@@ -237,18 +251,18 @@ class WallOSS05DecoderLayer(nn.Module):
         self.moe = WallOSS05SparseMLP(config.experts, widths, int(text_config.hidden_size))
         self.dim_inputs = widths
 
-    def _normalize(self, hidden_states: Tensor, token_types: Tensor, norms: nn.ModuleList) -> Tensor:
+    def _normalize(self, hidden_states: Tensor, token_types: Tensor | int, norms: nn.ModuleList) -> Tensor:
         output = torch.zeros_like(hidden_states)
         for expert_index, (norm, width) in enumerate(zip(norms, self.dim_inputs, strict=True)):
-            mask = token_types == expert_index
-            if mask.any():
-                output[mask, :width] = norm(hidden_states[mask, :width])
+            rows = _expert_rows(token_types, expert_index)
+            if rows is not None:
+                output[rows, :width] = norm(hidden_states[rows, :width])
         return output
 
     def forward(
         self,
         hidden_states: Tensor,
-        token_types: Tensor,
+        token_types: Tensor | int,
         attention_mask: Tensor,
         position_embeddings: tuple[Tensor, Tensor],
         past_key_value: WallOSS05KeyValue | None = None,
@@ -286,7 +300,7 @@ class WallOSS05Decoder(nn.Module):
     def forward(
         self,
         inputs_embeds: Tensor,
-        token_types: Tensor,
+        token_types: Tensor | int,
         attention_mask: Tensor,
         position_ids: Tensor,
         *,
@@ -299,6 +313,8 @@ class WallOSS05Decoder(nn.Module):
         hidden_states = inputs_embeds
         cache = []
         for index, layer in enumerate(self.layers):
+            # Without it, `torch.compile` makes one graph of all layers and flow steps, which takes many minutes.
+            torch._dynamo.graph_break()
             hidden_states, present = layer(
                 hidden_states,
                 token_types,
@@ -310,9 +326,9 @@ class WallOSS05Decoder(nn.Module):
                 cache.append(present)
         output = torch.zeros_like(hidden_states)
         for expert_index, (norm, width) in enumerate(zip(self.norms, self.dim_inputs, strict=True)):
-            mask = token_types == expert_index
-            if mask.any():
-                output[mask, :width] = norm(hidden_states[mask, :width])
+            rows = _expert_rows(token_types, expert_index)
+            if rows is not None:
+                output[rows, :width] = norm(hidden_states[rows, :width])
         return output, tuple(cache) if use_cache else None
 
 
@@ -434,71 +450,38 @@ class WallOSS05Model(nn.Module):
         input_ids: Tensor,
         attention_mask: Tensor,
         image_grid_thw: Tensor | None,
+        vision_grid: FixedImageGrid | None = None,
     ) -> Tensor:
-        if image_grid_thw is None:
+        if image_grid_thw is None or len(image_grid_thw) == 0:
             positions = attention_mask.long().cumsum(-1) - 1
             positions.masked_fill_(attention_mask == 0, 1)
             return positions[None].expand(3, -1, -1)
-
-        merge_size = int(self.config.vision_config.spatial_merge_size)
-        position_ids = torch.ones(3, *input_ids.shape, device=input_ids.device, dtype=input_ids.dtype)
-        image_index = 0
-        for batch_index, ids in enumerate(input_ids):
-            active = attention_mask[batch_index].bool()
-            active_ids = ids[active]
-            vision_starts = torch.where(active_ids == int(self.config.vision_start_token_id))[0]
-            image_count = int((active_ids[vision_starts + 1] == int(self.config.image_token_id)).sum())
-            token_list = active_ids.tolist()
-            start = 0
-            chunks: list[Tensor] = []
-            for _ in range(image_count):
-                end = token_list.index(int(self.config.image_token_id), start)
-                temporal, height, width = image_grid_thw[image_index].tolist()
-                image_index += 1
-                grid_height, grid_width = height // merge_size, width // merge_size
-                text_length = end - start
-                offset = chunks[-1].max() + 1 if chunks else 0
-                chunks.append(torch.arange(text_length, device=input_ids.device)[None].expand(3, -1) + offset)
-                temporal_index = torch.arange(temporal, device=input_ids.device)[:, None]
-                temporal_index = temporal_index.expand(-1, grid_height * grid_width).flatten()
-                height_index = (
-                    torch.arange(grid_height, device=input_ids.device)[None, :, None]
-                    .expand(temporal, -1, grid_width)
-                    .flatten()
-                )
-                width_index = (
-                    torch.arange(grid_width, device=input_ids.device)[None, None, :]
-                    .expand(temporal, grid_height, -1)
-                    .flatten()
-                )
-                chunks.append(torch.stack((temporal_index, height_index, width_index)) + text_length + offset)
-                start = end + temporal * grid_height * grid_width
-            if start < len(token_list):
-                offset = chunks[-1].max() + 1 if chunks else 0
-                chunks.append(
-                    torch.arange(len(token_list) - start, device=input_ids.device)[None].expand(3, -1)
-                    + offset
-                )
-            position_ids[:, batch_index, active] = torch.cat(chunks, dim=1)
-        return position_ids
+        grid_thw = image_grid_thw.tolist() if vision_grid is None else vision_grid.grid_thw
+        return qwen_image_rope_positions(input_ids, attention_mask, grid_thw, self.config)
 
     def _input_embeddings(
         self,
         input_ids: Tensor,
         pixel_values: Tensor | None,
         image_grid_thw: Tensor | None,
+        vision_grid: FixedImageGrid | None = None,
     ) -> Tensor:
         embeddings = self.model.embed_tokens(input_ids)
         if pixel_values is None:
             return embeddings
-        vision_output = self.visual(pixel_values.to(self.visual.dtype), grid_thw=image_grid_thw)
+        grid_inputs = {}
+        if vision_grid is not None:
+            vision_grid.check(image_grid_thw)
+            grid_inputs = vision_grid.tower_inputs
+        pixel_values = pixel_values.to(self.visual.dtype)
+        vision_output = self.visual(pixel_values, grid_thw=image_grid_thw, **grid_inputs)
         image_embeddings = vision_output.pooler_output.to(embeddings)
         image_mask = (input_ids == int(self.config.image_token_id)).unsqueeze(-1)
-        expected = int(image_mask.sum())
-        if expected != image_embeddings.shape[0]:
-            raise ValueError(
-                f"Image token/features mismatch: {expected} tokens and {image_embeddings.shape[0]} features."
-            )
+        expected = image_mask.sum()
+        check_batch(
+            expected == image_embeddings.shape[0],
+            lambda: f"Image token/features mismatch: {expected} tokens and {image_embeddings.shape[0]} features.",
+        )
         return embeddings.masked_scatter(image_mask.expand_as(embeddings), image_embeddings)
 
     def _hidden_states(
@@ -625,7 +608,8 @@ class WallOSS05Model(nn.Module):
                 if finished.all():
                     break
 
-            input_ids = torch.cat((input_ids, next_token[:, None]), dim=-1)
+            # Only for the positions, where a generated image token must count as text.
+            input_ids = functional.pad(input_ids, (0, 1))
             attention_mask = torch.cat((attention_mask, torch.ones_like(next_token[:, None])), dim=-1)
             token_types = torch.cat((token_types, torch.zeros_like(next_token[:, None])), dim=-1)
             next_embedding = self.model.embed_tokens(next_token[:, None])
@@ -729,6 +713,7 @@ class WallOSS05Model(nn.Module):
         action_dim: int,
         num_inference_timesteps: int,
         noise: Tensor | None = None,
+        vision_grid: FixedImageGrid | None = None,
         **_: Any,
     ) -> dict[str, Tensor]:
         if action_dim != 26:
@@ -746,21 +731,25 @@ class WallOSS05Model(nn.Module):
             noisy_actions = noise.to(input_ids.device, dtype=torch.float32).clone()
         times = self.action_preprocessor.inference_times(num_inference_timesteps, input_ids.device)
         prefix_length = input_ids.shape[1] - action_horizon
-        if (
-            prefix_length < 1
-            or (input_ids[:, :prefix_length] == self.action_token_id).any()
-            or not (input_ids[:, prefix_length:] == self.action_token_id).all()
-        ):
-            raise ValueError("Flow inputs must end with exactly action_horizon contiguous action tokens.")
+        is_action = input_ids == self.action_token_id
+        check_batch(
+            prefix_length >= 1 and is_action[:, prefix_length:].all() & ~is_action[:, :prefix_length].any(),
+            "Flow inputs must end with exactly action_horizon contiguous action tokens.",
+        )
+        # So each decoder call below runs one expert: 0 for the prefix, 1 for the action tokens.
+        check_batch(
+            moe_token_types.to(is_action.device) == is_action,
+            "moe_token_types must mark exactly the action tokens.",
+        )
         # The causal observation/text prefix is independent of the flow timestep.
         # Keep this cache local to a chunk so the next observation always gets a fresh prefill.
-        embeddings = self._input_embeddings(input_ids, pixel_values, image_grid_thw)
-        positions = self._position_ids(input_ids, attention_mask, image_grid_thw)
+        embeddings = self._input_embeddings(input_ids, pixel_values, image_grid_thw, vision_grid)
+        positions = self._position_ids(input_ids, attention_mask, image_grid_thw, vision_grid)
         causal_mask = self._causal_mask(attention_mask)
         position_embeddings = self.model.rotary_emb(embeddings, positions)
         _, prefix_cache = self.model(
             embeddings[:, :prefix_length],
-            moe_token_types[:, :prefix_length].long(),
+            0,
             causal_mask[:, :prefix_length, :prefix_length],
             positions[:, :, :prefix_length],
             use_cache=True,
@@ -771,7 +760,7 @@ class WallOSS05Model(nn.Module):
             action_embeddings = self.action_preprocessor.embed(timestep, noisy_actions, dof_mask)
             hidden_states, _ = self.model(
                 action_embeddings.to(embeddings.dtype),
-                moe_token_types[:, prefix_length:].long(),
+                1,
                 causal_mask[:, prefix_length:],
                 positions[:, :, prefix_length:],
                 past_key_values=prefix_cache,
@@ -939,14 +928,24 @@ class WallOSS05Policy(PreTrainedPolicy):
         return loss, metrics
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor], *, noise: Tensor | None = None) -> Tensor:
-        """`noise` is the optional starting sample, shape `(batch_size, chunk_size, max_action_dim)`."""
+    def predict_action_chunk(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        noise: Tensor | None = None,
+        vision_grid: FixedImageGrid | None = None,
+    ) -> Tensor:
+        """`noise` is the optional starting sample, shape `(batch_size, chunk_size, max_action_dim)`.
+
+        `torch.export` needs `vision_grid`, the `FixedImageGrid` of the batch's images.
+        """
         inputs = self._pretokenized_inputs(batch)
         output = self.model.generate_flow_action(
             action_horizon=self.config.chunk_size,
             action_dim=self.config.max_action_dim,
             num_inference_timesteps=self.config.num_inference_timesteps,
             noise=noise,
+            vision_grid=vision_grid,
             **inputs,
         )
         return output["predict_action"]
