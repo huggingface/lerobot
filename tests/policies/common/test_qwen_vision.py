@@ -23,10 +23,11 @@ pytest.importorskip("transformers")
 
 from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLConfig  # noqa: E402
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (  # noqa: E402
+    Qwen2_5_VisionTransformerPretrainedModel,
     Qwen2_5_VLModel,
 )
 
-from lerobot.policies.common.qwen_vision import qwen_image_rope_positions  # noqa: E402
+from lerobot.policies.common.qwen_vision import FixedImageGrid, qwen_image_rope_positions  # noqa: E402
 from tests.policies.common.fixed_grid_checks import data_dependent_nodes  # noqa: E402
 
 IMAGE_TOKEN_ID = 99
@@ -51,6 +52,46 @@ def _tiny_config() -> Qwen2_5_VLConfig:
     )
     config.vision_config._attn_implementation = "sdpa"
     return config
+
+
+def _tiny_visual():
+    torch.manual_seed(0)
+    visual = Qwen2_5_VisionTransformerPretrainedModel._from_config(_tiny_config().vision_config).eval()
+    # The small weights of a new model hide wrong positions, and large ones make rounding errors grow.
+    for block in visual.blocks:
+        torch.nn.init.normal_(block.attn.qkv.weight, std=0.1)
+    return visual
+
+
+class FixedGridVision(torch.nn.Module):
+    def __init__(self, visual, grid):
+        super().__init__()
+        self.visual = visual
+        self.grid = grid
+
+    def forward(self, pixel_values):
+        return self.visual(pixel_values, None, **self.grid.tower_inputs).pooler_output
+
+
+# The two-frame grid checks the temporal axis.
+def test_vision_tower_on_a_fixed_grid_matches_stock_and_exports():
+    visual = _tiny_visual()
+    grid_thw = torch.tensor([[2, 8, 12], [1, 16, 22]])
+    pixel_values = torch.randn(int(grid_thw.prod(-1).sum()), 3 * 2 * 14 * 14)
+    with torch.no_grad():
+        expected = visual(pixel_values, grid_thw=grid_thw).pooler_output
+        model = FixedGridVision(visual, FixedImageGrid.build(visual, grid_thw))
+        exported = torch.export.export(model, (pixel_values,), strict=False)
+        torch.testing.assert_close(model(pixel_values), expected)
+        torch.testing.assert_close(exported.module()(pixel_values), expected)
+    assert data_dependent_nodes(exported) == []
+
+
+def test_a_fixed_grid_refuses_flash_attention():
+    visual = _tiny_visual()
+    visual.config._attn_implementation = "flash_attention_2"
+    with pytest.raises(ValueError, match="not flash attention"):
+        FixedImageGrid.build(visual, torch.tensor([[1, 4, 4]]))
 
 
 # A boolean-mask read also gets an unbacked shape; a write keeps its shape, so only the mask check sees it.
