@@ -103,7 +103,6 @@ class RolloutStrategy(abc.ABC):
         self._engine = ctx.policy.inference
         cfg = ctx.runtime.cfg
         interval = 0.0 if cfg.interactive else cfg.status_interval_s
-        self._engine.latency.configure(interval)
         self._status = RolloutStatusReporter(self._engine, interval, cfg.device)
         logger.info("Starting inference engine...")
         self.reset_control_state()

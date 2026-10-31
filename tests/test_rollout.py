@@ -21,7 +21,7 @@ import logging
 import sys
 import threading
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import ClassVar
 from unittest.mock import MagicMock, Mock
 
@@ -34,8 +34,9 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 # above already guards everything below it.
 from lerobot.inference import SyncInferenceEngine, sync  # noqa: E402
 from lerobot.processor import make_default_processors, transition_to_prediction  # noqa: E402
-from lerobot.rollout import BaseStrategyConfig, status  # noqa: E402
+from lerobot.rollout import BaseStrategyConfig  # noqa: E402
 from lerobot.rollout.strategies import BaseStrategy  # noqa: E402
+from lerobot.utils import rollout_status as status  # noqa: E402
 from lerobot.utils.cycle_timer import CycleTimer  # noqa: E402
 from tests.interactive_helpers import _FakeEngine, _loop_ctx  # noqa: E402
 
@@ -1812,6 +1813,17 @@ def test_disabled_and_interactive_skip_measurements(probes, clock, caplog, inter
     probes[1].assert_not_called()
     assert engine.latency.interval_s == 0
     assert not any(r.message.startswith("Rollout:") for r in caplog.records)
+
+
+def test_the_gpu_probe_does_not_wait_while_another_thread_imports_torch(monkeypatch):
+    half_imported = ModuleType("torch")
+    monkeypatch.setitem(sys.modules, "torch", half_imported)
+    assert status._gpu_memory_bytes("cuda") is None
+
+    half_imported.cuda = SimpleNamespace(is_initialized=lambda: False)
+    half_imported.device = Mock()  # The real one can deadlock with the import.
+    assert status._gpu_memory_bytes("cuda") is None
+    half_imported.device.assert_not_called()
 
 
 def test_sync_latency_excludes_precomputed_actions(monkeypatch, clock):

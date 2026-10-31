@@ -28,12 +28,34 @@ _LOAD = f"""
 import importlib, pkgutil
 import lerobot.robots, lerobot.teleoperators
 import lerobot.scripts.lerobot_find_joint_limits, lerobot.scripts.lerobot_setup_motors
-import lerobot.utils.action_interpolator
+import lerobot.utils.action_interpolator, lerobot.utils.rollout_status
 for package in (lerobot.robots, lerobot.teleoperators):
     for module in pkgutil.iter_modules(package.__path__, package.__name__ + "."):
         if not module.name.endswith({_NEED_TORCH}):
             importlib.import_module(module.name)
             assert "torch" not in sys.modules, module.name
+"""
+
+_RUN_A_LOOP = """
+import logging
+from types import SimpleNamespace
+import numpy as np
+from lerobot.utils.action_interpolator import ActionInterpolator
+from lerobot.utils.cycle_timer import CycleTimer
+from lerobot.utils.latency import LatencyWindow
+from lerobot.utils.robot_utils import return_to_position
+from lerobot.utils.rollout_status import RolloutStatusReporter
+
+logging.getLogger().setLevel(logging.INFO)
+robot = SimpleNamespace(get_observation=lambda: {"a.pos": 0.0}, send_action=lambda action: None)
+interpolator, timer = ActionInterpolator(multiplier=2), CycleTimer(100)
+status = RolloutStatusReporter(LatencyWindow(), 0.001, "cuda")
+for _ in range(3):
+    timer.tick()
+    status.report_if_due(timer)
+    interpolator.add(np.zeros(1, np.float32))
+    timer.wait()
+assert return_to_position(robot, {"a.pos": 1.0}, duration_s=0.02)
 """
 
 _MAKE_A_ROBOT = """
@@ -53,8 +75,13 @@ with patch("lerobot.robots.so_follower.so_follower.SerialMotorsBus", side_effect
 
 @pytest.mark.parametrize(
     ("code", "package"),
-    [(_LOAD, None), ("import lerobot.robots.lekiwi.lekiwi_host", "zmq"), (_MAKE_A_ROBOT, None)],
-    ids=["load", "lekiwi_host", "make_a_robot"],
+    [
+        (_LOAD, None),
+        ("import lerobot.robots.lekiwi.lekiwi_host", "zmq"),
+        (_RUN_A_LOOP, None),
+        (_MAKE_A_ROBOT, None),
+    ],
+    ids=["load", "lekiwi_host", "run_a_loop", "make_a_robot"],
 )
 def test_runs_without_torch(code, package, tmp_path):
     if package:
