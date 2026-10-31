@@ -105,11 +105,13 @@ def tiny_backbone(tmp_path, monkeypatch):
     return assets
 
 
-def _tiny_config(assets, device: str = "cpu", **kwargs) -> LingbotVLAV2Config:
+def _tiny_config(
+    assets, device: str = "cpu", dtype: torch.dtype = torch.float32, **kwargs
+) -> LingbotVLAV2Config:
     return LingbotVLAV2Config(
         tokenizer_path=str(assets),
         device=device,
-        dtype=torch.float32,
+        dtype=dtype,
         expert_hidden_size=64,
         expert_intermediate_size=128,
         action_num_attention_heads=4,
@@ -158,6 +160,29 @@ def test_train_and_select_action(tiny_backbone):
     action = _select_action(policy, preprocessor, postprocessor, 7, "cpu")
     assert action.shape == (2, 7)
     assert torch.isfinite(action).all()
+
+
+def test_predicts_in_bfloat16(tiny_backbone):
+    cfg = _tiny_config(tiny_backbone, dtype=torch.bfloat16, **_slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]))
+    meta = _ds_meta(7)
+    policy = make_policy(cfg, ds_meta=meta)
+    action = _select_action(policy, *make_pre_post_processors(cfg, dataset_stats=meta.stats), 7, "cpu")
+    assert torch.isfinite(action).all()
+
+
+def test_mixed_precision_keeps_the_sums_of_the_vision_blocks_in_float32(tiny_backbone):
+    """Float32 weights under bfloat16 autocast, the usual way to train."""
+    cfg = _tiny_config(tiny_backbone, **_slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]))
+    meta = _ds_meta(7)
+    policy = make_policy(cfg, ds_meta=meta)
+    preprocessor, _ = make_pre_post_processors(cfg, dataset_stats=meta.stats)
+    seen = []
+    blocks = policy.model.qwenvl_with_expert.qwenvl.model.visual.blocks
+    for block in blocks:
+        block.register_forward_pre_hook(lambda _, args: seen.append(args[0].dtype))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        policy.forward(preprocessor(_raw_batch(7)))
+    assert set(seen) == {torch.float32}
 
 
 def test_align_query_tokens(tiny_backbone, monkeypatch):
