@@ -34,8 +34,8 @@ one subclass per tower, built from the policy's vision tower `visual`:
     with torch.no_grad():
         program = torch.export.export(Predict(policy), (batch,), strict=False)
 
-A policy given a grid runs its vision tower and rope positions from it, in eager mode too, and checks
-that the call's `image_grid_thw` is the grid it was built for (a runtime assert in an exported program).
+A policy given a grid runs its vision tower from it, in eager mode too, and checks that the call's
+`image_grid_thw` is the grid it was built for (a runtime assert in an exported program).
 Without one, it runs the stock tower. `replay_vision_block` runs each vision block from its submodules
 with the attention chunk lengths as Python ints, because the stock attention reads them back from a
 tensor.
