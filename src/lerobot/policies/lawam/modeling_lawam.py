@@ -31,7 +31,6 @@ from lerobot.utils.import_utils import (
     require_package,
 )
 
-from ..checkpoint import SafetensorsCheckpoint
 from ..chunk import ChunkPolicySpec
 from ..pretrained import PreTrainedPolicy
 from ..utils import populate_queues
@@ -206,15 +205,6 @@ class LaWAMPolicy(PreTrainedPolicy):
 
         self.model.to(config.device)
         self.reset()
-
-    @classmethod
-    def _load_checkpoint(
-        cls, model: LaWAMPolicy, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
-    ) -> LaWAMPolicy:
-        """Stage LaWAM checkpoint loading on CPU to avoid duplicate accelerator weights."""
-        del map_location
-        model.to("cpu")
-        return super()._load_checkpoint(model, checkpoint, "cpu", strict)
 
     def reset(self) -> None:
         """Clear the queued action chunk used by step-wise inference."""
