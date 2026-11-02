@@ -94,7 +94,8 @@ Offline dataset scoring exposes both signals explicitly through the shared [offl
 ### Load the Reward Model Directly
 
 ```python
-from lerobot.rewards.robometer import RobometerConfig, RobometerRewardModel
+from lerobot.rewards import RobometerConfig
+from lerobot.rewards.robometer import RobometerRewardModel
 
 cfg = RobometerConfig(
     pretrained_path="lerobot/Robometer-4B",
