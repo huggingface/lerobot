@@ -16,18 +16,27 @@
 """Training run tracking with Trackio (https://huggingface.co/docs/trackio).
 
 Runs live in a local SQLite database under ``~/.cache/huggingface/trackio`` and are viewed with
-``trackio show --project <project>``. Setting ``--trackio.space_id`` syncs the run to a Hugging Face
-Space instead, which is the only option that survives a remote job.
+``trackio show --project <project>``. With ``--trackio.push_to_hub`` (the default) they are also synced live
+to a Hugging Face Space: ``--trackio.space_id``, else ``TRACKIO_SPACE_ID``, else the user's private
+``<user>/lerobot-trackio`` Space. A Space is the only option that survives a remote job. A local run can
+still be uploaded after training with ``trackio sync``.
 """
 
 import logging
+import os
 import uuid
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from huggingface_hub import HfApi, SpaceInfo, get_token
 from huggingface_hub.constants import SAFETENSORS_SINGLE_FILE
+from huggingface_hub.errors import BucketNotFoundError, RepositoryNotFoundError
+from huggingface_hub.utils import httpx
 from termcolor import colored
 
+from lerobot.configs.default import TrackioConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.utils.constants import PRETRAINED_MODEL_DIR
 from lerobot.utils.import_utils import _trackio_available, require_package
@@ -36,6 +45,9 @@ if TYPE_CHECKING or _trackio_available:
     import trackio
 
 TRACKIO_MODES = frozenset({"train", "eval"})
+
+# Space, in the user's namespace, a run syncs to when neither --trackio.space_id nor TRACKIO_SPACE_ID is set.
+DEFAULT_TRACKIO_SPACE = "lerobot-trackio"
 
 
 def cfg_to_group(cfg: TrainPipelineConfig) -> str:
@@ -52,6 +64,102 @@ def cfg_to_group(cfg: TrainPipelineConfig) -> str:
 def get_safe_artifact_name(name: str) -> str:
     """Trackio addresses artifacts as ``project/name:alias``, so neither separator may appear in the name."""
     return name.replace(":", "_").replace("/", "_")
+
+
+def resolve_default_space(api: HfApi, username: str, private: bool | None) -> tuple[str, bool]:
+    """Return ``(space_id, private)`` for the user's default ``<username>/lerobot-trackio`` Space.
+
+    The Space is private unless ``private`` is False. Trackio applies ``private`` only when it creates a
+    Space and keeps logging to the bucket an existing Space mounts, so an existing default Space must be
+    private and so must its bucket. A frozen (static) Space can't take new logs. Raises ValueError when the
+    Space can't be used as is; nothing is stored on the config, so a caller can retry after fixing it.
+    """
+    space_id = f"{username}/{DEFAULT_TRACKIO_SPACE}"
+    private = True if private is None else private
+    try:
+        space = api.space_info(space_id)
+    except RepositoryNotFoundError:
+        return space_id, private  # Trackio creates it with a new bucket of the same visibility.
+    if space.sdk == "static":
+        raise ValueError(
+            f"The default Trackio Space {space_id} is frozen and can't take new logs. Choose another with "
+            "`--trackio.space_id`."
+        )
+    if private:
+        if not space.private:
+            raise ValueError(
+                f"The default Trackio Space {space_id} is public. Make it private, choose another with "
+                "`--trackio.space_id`, or pass `--trackio.private=false` to use it publicly."
+            )
+        for bucket_id in _mounted_bucket_ids(api, space):
+            try:
+                bucket_private = api.bucket_info(bucket_id).private
+            except BucketNotFoundError:
+                continue
+            if not bucket_private:
+                raise ValueError(
+                    f"The default Trackio Space {space_id} logs to the public bucket {bucket_id}. Make the "
+                    "bucket private, choose another Space with `--trackio.space_id`, or pass "
+                    "`--trackio.private=false` to use it publicly."
+                )
+    return space_id, private
+
+
+def _mounted_bucket_ids(api: HfApi, space: SpaceInfo) -> set[str]:
+    """Buckets mounted on a Space. Like Trackio, reads the runtime and falls back to the Space info."""
+    volumes = api.get_space_runtime(space.id).volumes or (space.runtime.volumes if space.runtime else None)
+    return {volume.source for volume in volumes or [] if volume.type == "bucket"}
+
+
+def _resolve_space(cfg: TrackioConfig) -> None:
+    """Point a run with no Space at the user's default one, so it is synced to the Hub by default.
+
+    Left to Trackio when ``TRACKIO_SPACE_ID`` or ``TRACKIO_SERVER_URL`` is set. When the default Space can't
+    be used (logged out, offline, a public or frozen Space) the run is tracked locally with a warning:
+    an automatic choice must not stop training.
+    """
+    if cfg.space_id or os.environ.get("TRACKIO_SPACE_ID") or os.environ.get("TRACKIO_SERVER_URL"):
+        return
+    token = get_token()
+    if token is None:
+        logging.warning(
+            "Not logged in to the Hugging Face Hub, so this run is tracked locally only. Run `hf auth login` "
+            "to sync runs to a private Space, or pass `--trackio.push_to_hub=false` to silence this warning."
+        )
+        return
+    api = HfApi(token=token)
+    try:
+        cfg.space_id, cfg.private = resolve_default_space(api, api.whoami()["name"], cfg.private)
+    except (OSError, ValueError, httpx.HTTPError) as exc:
+        logging.warning(f"Tracking this run locally only. {exc}")
+        return
+    logging.info(
+        f"Syncing this run to the {cfg.space_id} Space. Pass `--trackio.push_to_hub=false` to keep it local."
+    )
+
+
+@contextmanager
+def _without_env_vars(*names: str) -> Iterator[None]:
+    """Hide environment variables for the duration of the block."""
+    hidden = {name: os.environ.pop(name) for name in names if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(hidden)
+
+
+def make_trackio_logger(cfg: TrainPipelineConfig) -> "TrackioLogger | None":
+    """Return a TrackioLogger, or None when tracking is disabled or Trackio is not installed."""
+    if cfg.trackio.enable and cfg.trackio.project:
+        if _trackio_available:
+            return TrackioLogger(cfg)
+        # Tracking is on by default, but some extras (e.g. `hilserl`) train without shipping Trackio.
+        logging.warning(
+            "Trackio is not installed, so this run is not tracked. Install it with "
+            "`pip install 'lerobot[training]'`, or pass `--trackio.enable=false` to silence this warning."
+        )
+    logging.info(colored("Logs will be saved locally.", "yellow", attrs=["bold"]))
+    return None
 
 
 class TrackioLogger:
@@ -76,16 +184,24 @@ class TrackioLogger:
                 )
             self.cfg.run_name = f"{cfg.job_name}-{uuid.uuid4().hex[:8]}"
         resume = self.cfg.resume or ("allow" if cfg.resume and not generated else "never")
-        self._run = trackio.init(
-            project=self.cfg.project,
-            name=self.cfg.run_name,
-            group=self._group,
-            space_id=self.cfg.space_id,
-            private=self.cfg.private,
-            config=cfg.to_dict(),
-            resume=resume,
-            capture_console=self.cfg.capture_console,
-        )
+        env_guard: AbstractContextManager[None]
+        if self.cfg.push_to_hub:
+            _resolve_space(self.cfg)
+            env_guard = nullcontext()
+        else:
+            # Trackio falls back to these when space_id is None; opting out must keep the run local.
+            env_guard = _without_env_vars("TRACKIO_SPACE_ID", "TRACKIO_SERVER_URL")
+        with env_guard:
+            self._run = trackio.init(
+                project=self.cfg.project,
+                name=self.cfg.run_name,
+                group=self._group,
+                space_id=self.cfg.space_id if self.cfg.push_to_hub else None,
+                private=self.cfg.private,
+                config=cfg.to_dict(),
+                resume=resume,
+                capture_console=self.cfg.capture_console,
+            )
 
         # `run.url` is the resolved Space id (`user/space`, also for a bare name or TRACKIO_SPACE_ID),
         # a self-hosted server URL, or None for the local database.
