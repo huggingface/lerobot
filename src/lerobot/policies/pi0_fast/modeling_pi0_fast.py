@@ -815,7 +815,7 @@ class PI0FastPolicy(PreTrainedPolicy):
         if config.gradient_checkpointing:
             self.model.gradient_checkpointing_enable()
 
-        # When load_complete_checkpoint builds the policy, it places the parameters and moves the buffers.
+        # When a loader builds the policy on the meta device, it places the parameters and moves the buffers.
         if not building_on_meta():
             self.model.to(config.device)
 
