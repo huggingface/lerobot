@@ -27,10 +27,18 @@ pytest.importorskip("transformers")
 pytest.importorskip("diffusers")
 
 from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.policies import pretrained
 from lerobot.policies.groot import groot_n1_7
 from lerobot.policies.groot.configuration_groot import GrootConfig
 from lerobot.policies.groot.groot_n1_7 import GR00TN17, GR00TN17Config
 from lerobot.policies.groot.modeling_groot import GrootPolicy
+from tests.utils import require_cuda
+
+CHOSEN_MODULES = [
+    "_groot_model.action_head",
+    # The checkpoint holds this tied weight under the LM head's name.
+    "_groot_model.backbone.model.model.language_model.embed_tokens",
+]
 
 
 def _save_base(path):
@@ -228,3 +236,62 @@ def test_weight_missing_from_the_checkpoint_is_the_base_models_when_not_strict(t
 
     base_weight = load_file(base / "model.safetensors")[missing.removeprefix("_groot_model.")]
     assert torch.equal(policy.state_dict()[missing], base_weight.to(torch.float32))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_chosen_modules_load_as_in_the_full_load(tmp_path, dtype):
+    base, finetune = _save_finetune(tmp_path)
+    (base / "model.safetensors").unlink()
+    config = GrootConfig.from_pretrained(finetune)
+    # Not always the dtype the checkpoint was saved in, as in an export to bfloat16.
+    config.dtype = dtype
+    full = GrootPolicy.from_pretrained(finetune, config=config)
+
+    policy = GrootPolicy.load_checkpoint_modules(finetune, CHOSEN_MODULES, config=config)
+
+    assert not policy.training
+    for name in CHOSEN_MODULES:
+        _assert_same(_tensors(full.get_submodule(name)), _tensors(policy.get_submodule(name)))
+    # The rest has no weights, so code that reaches it fails instead of reading random ones.
+    assert policy._groot_model.backbone.model.model.visual is None
+    assert not any(parameter.is_meta for parameter in policy.parameters())
+
+
+@require_cuda
+def test_chosen_modules_are_on_the_configured_device(tmp_path):
+    _, finetune = _save_finetune(tmp_path)
+    config = GrootConfig.from_pretrained(finetune)
+    config.device = "cuda"
+
+    policy = GrootPolicy.load_checkpoint_modules(finetune, CHOSEN_MODULES, config=config)
+
+    assert {tensor.device.type for tensor in _tensors(policy).values()} == {"cuda"}
+
+
+def test_chosen_modules_take_the_download_options(tmp_path, monkeypatch):
+    _, finetune = _save_finetune(tmp_path)
+    options = {"cache_dir": tmp_path, "revision": "v1", "token": "hf_test"}
+    downloads = []
+
+    def download(**kwargs):
+        downloads.append(kwargs)
+        return str(finetune / "model.safetensors")
+
+    monkeypatch.setattr(pretrained, "hf_hub_download", download)
+    config = GrootConfig.from_pretrained(finetune)
+
+    GrootPolicy.load_checkpoint_modules("someone/finetune", CHOSEN_MODULES, config=config, **options)
+
+    assert downloads == [{"repo_id": "someone/finetune", "filename": "model.safetensors", **options}]
+
+
+def test_chosen_modules_refuse_a_weight_the_policy_lacks(tmp_path):
+    _, finetune = _save_finetune(tmp_path)
+    weights = load_file(finetune / "model.safetensors")
+    # Outside the listed modules, as from_pretrained refuses it too.
+    weights["_groot_model.backbone.extra"] = torch.ones(2)
+    save_file(weights, finetune / "model.safetensors")
+    config = GrootConfig.from_pretrained(finetune)
+
+    with pytest.raises(RuntimeError, match="holds _groot_model.backbone.extra, which the policy lacks"):
+        GrootPolicy.load_checkpoint_modules(finetune, CHOSEN_MODULES, config=config)
