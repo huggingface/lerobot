@@ -870,7 +870,10 @@ class PI0FastPolicy(PreTrainedPolicy):
         return load_openpi_checkpoint(cls, pretrained_name_or_path, config, download_kwargs, **kwargs)
 
     def _convert_openpi_state_dict(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Map an OpenPI-format checkpoint onto this policy's keys."""
+        """Map an OpenPI-format checkpoint onto this policy's keys.
+
+        It must leave the values alone: `load_modules` gives names in their place.
+        """
         state_dict = self._fix_pytorch_state_dict_keys(state_dict, self.config)
         return {
             key if key.startswith("model.") else f"model.{key}": value for key, value in state_dict.items()
@@ -897,7 +900,7 @@ class PI0FastPolicy(PreTrainedPolicy):
             ) and key.replace("lm_head", "model.language_model.embed_tokens") not in state_dict:
                 fixed_state_dict[
                     "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
-                ] = value.clone()
+                ] = value
 
             fixed_state_dict[new_key] = value
 

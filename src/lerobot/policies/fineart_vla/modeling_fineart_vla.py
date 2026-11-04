@@ -1491,7 +1491,7 @@ class FineARTVLAPolicy(PI05Policy):
         lm_head_key = "model.paligemma_with_expert.paligemma.lm_head.weight"
         embed_tokens_key = "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
         if lm_head_key not in remapped_state_dict and embed_tokens_key in remapped_state_dict:
-            remapped_state_dict[lm_head_key] = remapped_state_dict[embed_tokens_key].clone()
+            remapped_state_dict[lm_head_key] = remapped_state_dict[embed_tokens_key]
         return remapped_state_dict
 
     def get_optim_params(self):

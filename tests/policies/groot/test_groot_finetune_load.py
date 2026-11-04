@@ -29,6 +29,7 @@ from transformers import Qwen3VLConfig
 
 from lerobot.configs import FeatureType, PolicyFeature
 from lerobot.policies import make_policy
+from lerobot.policies.common.export_utils import load_modules, parameters_on_meta
 from lerobot.policies.groot import groot_n1_7
 from lerobot.policies.groot.configuration_groot import GrootConfig
 from lerobot.policies.groot.groot_n1_7 import GR00T_N1_7_DEFAULTS, GR00TN17, GR00TN17Config
@@ -120,6 +121,22 @@ def test_finetune_loads_without_the_base_weights(tmp_path, dtype):
     assert config == expected._groot_model.config.to_dict()
     # The weights are not initialized before they are loaded.
     assert torch.equal(torch.get_rng_state(), random_state)
+
+
+def test_part_of_a_finetune_loads_as_in_the_full_load(tmp_path):
+    base, finetune = _save_finetune(tmp_path)
+    (base / "model.safetensors").unlink()
+    full = GrootPolicy.from_pretrained(finetune)
+    with parameters_on_meta():
+        part = GrootPolicy(full.config, _load_base_weights=False)
+    # The checkpoint holds the token embeddings only under the name of the LM head.
+    modules = ["_groot_model.action_head", "_groot_model.backbone.model.model.language_model.embed_tokens"]
+
+    load_modules(part, load_file(finetune / "model.safetensors"), modules, "cpu")
+
+    for name in modules:
+        _assert_same(_tensors(full.get_submodule(name)), _tensors(part.get_submodule(name)))
+    assert not part._groot_model.backbone.model.model.visual.state_dict()
 
 
 @pytest.mark.parametrize("missing", ["config.json", "processor_config.json"])

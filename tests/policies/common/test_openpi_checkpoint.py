@@ -23,7 +23,7 @@ from dataclasses import replace
 import pytest
 import torch
 from safetensors import SafetensorError
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from torch.multiprocessing.reductions import StorageWeakRef
 
 pytest.importorskip("transformers")
@@ -33,6 +33,7 @@ import transformers  # noqa: E402
 
 from lerobot.configs import policies  # noqa: E402
 from lerobot.policies import pretrained  # noqa: E402
+from lerobot.policies.common.export_utils import load_modules, parameters_on_meta  # noqa: E402
 from lerobot.policies.pi0 import PI0Policy, modeling_pi0  # noqa: E402
 from lerobot.policies.pi0_fast import PI0FastPolicy, modeling_pi0_fast  # noqa: E402
 from lerobot.policies.pi05 import PI05Policy, modeling_pi05  # noqa: E402
@@ -132,6 +133,30 @@ def test_complete_checkpoint_loads_without_a_random_start(
     torch.testing.assert_close(dict(loaded.named_buffers()), dict(policy.named_buffers()), rtol=0, atol=0)
     assert torch.equal(torch.get_rng_state(), random_state)
     assert [record.message for record in caplog.records if "loading" in record.message] == messages
+
+
+@pytest.mark.parametrize(
+    ("policy_cls", "module"),
+    [
+        (PI0Policy, "paligemma.model.vision_tower"),
+        (PI0Policy, "gemma_expert.model"),
+        (PI05Policy, "paligemma.model.vision_tower"),
+        (PI05Policy, "gemma_expert.model"),
+        (PI0FastPolicy, "paligemma.model.language_model"),
+    ],
+)
+def test_part_of_a_policy_with_frozen_modules_loads(policy_cls, config, module, tmp_path):
+    config.freeze_vision_encoder = config.train_expert_only = True
+    weights = save_openpi(policy_cls(config), tmp_path)
+    config.device = None
+    with parameters_on_meta():
+        part = policy_cls(config)
+    module = f"model.paligemma_with_expert.{module}"
+
+    load_modules(part, load_file(tmp_path / "model.safetensors"), [module], "cpu")
+
+    expected = {name: weight for name, weight in weights.items() if name.startswith(module)}
+    torch.testing.assert_close(part.eval().state_dict(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
