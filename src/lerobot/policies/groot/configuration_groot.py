@@ -263,7 +263,7 @@ class GrootConfig(PreTrainedConfig):
     # base_model_path does not give a horizon for.
     embodiment_action_horizons: dict[str, int] | None = None
 
-    # Saved from base_model_path, and used to build GR00T when loading a checkpoint (pretrained_path set).
+    # Saved from base_model_path, and used to build GR00T when loading a checkpoint.
     base_model_config: dict[str, Any] | None = None
 
     # Fine-tuning control arguments
