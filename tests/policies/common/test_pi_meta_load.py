@@ -28,6 +28,7 @@ import transformers.utils  # noqa: E402
 from safetensors import SafetensorError  # noqa: E402
 
 from lerobot.configs.types import FeatureType, PolicyFeature  # noqa: E402
+from lerobot.policies.common.openpi_checkpoint import load_checkpoint_modules  # noqa: E402
 from lerobot.policies.pi0 import PI0Config, PI0Policy, modeling_pi0  # noqa: E402
 from lerobot.policies.pi0_fast import PI0FastConfig, PI0FastPolicy, modeling_pi0_fast  # noqa: E402
 from lerobot.policies.pi05 import PI05Config, PI05Policy, modeling_pi05  # noqa: E402
@@ -274,3 +275,23 @@ def test_loading_inside_torch_device_meta_raises(policy_cls, config, tmp_path):
     path = save(policy_cls, config, tmp_path / "ckpt")
     with pytest.raises(NotImplementedError, match="meta tensor"), torch.device("meta"):
         policy_cls.from_pretrained(path, config=config)
+
+
+@only_pi0
+def test_a_policy_loaded_in_parts_switches_to_evaluation_mode(policy_cls, config, tmp_path):
+    config.freeze_vision_encoder = True
+    config.train_expert_only = True
+    path = save(policy_cls, config, tmp_path / "ckpt")
+    part = load_checkpoint_modules(
+        policy_cls,
+        str(path / "model.safetensors"),
+        config,
+        ["model.paligemma_with_expert.gemma_expert.model"],
+    )
+
+    part.eval()
+
+    assert not any(module.training for module in part.modules())
+    # In training mode, the full policy still keeps its frozen part in evaluation mode.
+    frozen = policy_cls(config).train().model.paligemma_with_expert.paligemma
+    assert not any(module.training for module in frozen.modules())

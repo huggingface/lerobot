@@ -460,9 +460,10 @@ class PaliGemmaWithExpertModel(
 
     def train(self, mode: bool = True):
         super().train(mode)
-        if self.freeze_vision_encoder:
+        # Only training needs this, and a policy loaded in parts may lack these modules.
+        if mode and self.freeze_vision_encoder:
             self.paligemma.model.vision_tower.eval()
-        if self.train_expert_only:
+        if mode and self.train_expert_only:
             self.paligemma.eval()
 
     def embed_image(
@@ -1094,7 +1095,7 @@ class PI05Policy(PreTrainedPolicy):
         if config.gradient_checkpointing:
             self.model.gradient_checkpointing_enable()
 
-        # When load_complete_checkpoint builds the policy, it places the parameters and moves the buffers.
+        # When a loader builds the policy on the meta device, it places the parameters and moves the buffers.
         if not building_on_meta():
             self.model.to(config.device)
 
