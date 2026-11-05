@@ -78,6 +78,7 @@ from lerobot.utils.constants import (
     QUERY_KIND,
     QUERY_TEXT,
 )
+from tests.utils import require_cuda
 
 
 class TinyG05Backend(nn.Module):
@@ -1506,6 +1507,29 @@ def test_from_pretrained_constructs_on_meta_and_assigns_directly(tmp_path: Path,
     assert not next(loaded.parameters()).is_meta
     assert next(loaded.parameters()).device.type == "cpu"
     torch.testing.assert_close(loaded.backend.proj.weight, reference.backend.proj.weight)
+
+
+@require_cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])  # a float32 policy is not cast
+def test_a_load_onto_the_gpu_holds_the_weights_once(tmp_path, dtype):
+    backend = TinyG05Backend()
+    backend.layers = nn.ModuleList(nn.Linear(256, 256) for _ in range(8))
+    backend.apply_fp32_params = backend.proj.float  # the float32 island
+    saved = G05Policy(_config(), backend=backend)
+    saved.save_pretrained(tmp_path)
+    weights = saved.state_dict()
+    config = _config(dtype=dtype)
+    config.device = "cuda"
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+
+    loaded = G05Policy.from_pretrained(tmp_path, config=config, backend=backend, strict=True)
+
+    peak = torch.cuda.max_memory_allocated() - before
+    assert peak < 1.1 * (torch.cuda.memory_allocated() - before)
+    for name, tensor in loaded.state_dict().items():
+        assert tensor.dtype == (torch.float32 if "proj" in name else dtype)
+        assert torch.equal(tensor.float().cpu(), weights[name].to(dtype).float())
 
 
 def test_action_cache_keeps_the_flow_loss_out_of_the_vlm():
