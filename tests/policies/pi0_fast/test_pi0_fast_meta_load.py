@@ -32,6 +32,7 @@ from tests.policies.common.meta_load import (  # noqa: E402
     DOWNLOAD_ARGUMENTS,
     EMBED_TOKENS,
     LM_HEAD,
+    add_unknown_weights,
     assert_same,
     drop_projector_bias,
     load,
@@ -72,9 +73,9 @@ def assert_same_loss(actual, expected):
 
 def test_matches_regular_load(config, tmp_path, monkeypatch):
     config.gradient_checkpointing = True
-    path = save_checkpoint(PI0FastPolicy, config, tmp_path / "ckpt")
-    model, used_meta = load(PI0FastPolicy, path, config, monkeypatch)
-    expected, _ = load(PI0FastPolicy, path, config, monkeypatch, regular=True)
+    path = save_checkpoint(PI0FastPolicy, config, tmp_path / "ckpt", edit=add_unknown_weights)
+    model, used_meta = load(PI0FastPolicy, path, config, monkeypatch, strict=True)
+    expected, _ = load(PI0FastPolicy, path, config, monkeypatch, regular=True, strict=True)
     assert used_meta
     assert model.model.gradient_checkpointing_enabled is expected.model.gradient_checkpointing_enabled
     assert model.model.gradient_checkpointing_enabled is True
@@ -98,6 +99,12 @@ def test_subclass_conversion_runs_the_regular_way(config, tmp_path, monkeypatch)
     path = save_checkpoint(PI0FastPolicy, config, tmp_path / "ckpt")
     model, used_meta = load(Subclass, path, config, monkeypatch)
     assert not used_meta and model.converted
+
+
+def test_strict_refuses_a_checkpoint_that_leaves_a_weight_unfilled(config, tmp_path, monkeypatch):
+    path = save_checkpoint(PI0FastPolicy, config, tmp_path / "ckpt", edit=drop_projector_bias)
+    with pytest.raises(RuntimeError, match="multi_modal_projector.linear.bias"):
+        load(PI0FastPolicy, path, config, monkeypatch, strict=True)
 
 
 def test_download_arguments_reach_the_weights(config, tmp_path, monkeypatch):
