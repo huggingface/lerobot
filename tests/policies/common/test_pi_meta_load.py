@@ -37,6 +37,7 @@ from tests.policies.common.meta_load import (  # noqa: E402
     EMBED_TOKENS,
     LM_HEAD,
     LOADER_LOGGER,
+    add_unknown_weights,
     assert_same,
     assert_same_actions,
     drop_projector_bias,
@@ -98,11 +99,18 @@ def assert_same_loss(actual, expected):
     assert torch.equal(actual.forward(batch)[0], expected.forward(batch)[0])
 
 
-def test_matches_regular_load(policy_cls, config, tmp_path, monkeypatch):
+def test_matches_regular_load(policy_cls, config, tmp_path, monkeypatch, caplog):
+    def edit(state_dict):
+        use_legacy_vision_names(state_dict)
+        add_unknown_weights(state_dict)
+
     config.gradient_checkpointing = True
-    path = save(policy_cls, config, tmp_path / "ckpt", use_legacy_vision_names)
-    model, used_meta = load(policy_cls, path, config, monkeypatch)
-    expected, _ = load(policy_cls, path, config, monkeypatch, regular=True)
+    path = save(policy_cls, config, tmp_path / "ckpt", edit)
+    with caplog.at_level(logging.WARNING):
+        model, used_meta = load(policy_cls, path, config, monkeypatch, strict=True)
+    unexpected = ["model.state_mlp_in.bias", "model.state_mlp_in.weight"]
+    assert f"Unexpected key(s) when loading model: {unexpected}" in caplog.text
+    expected, _ = load(policy_cls, path, config, monkeypatch, regular=True, strict=True)
     assert used_meta
     assert model.model.gradient_checkpointing_enabled is expected.model.gradient_checkpointing_enabled
     assert model.model.gradient_checkpointing_enabled is True
@@ -227,6 +235,13 @@ def test_proprioceptive_memory(policy_cls, config, tmp_path, monkeypatch, caplog
     expected, _ = load(policy_cls, path, config, monkeypatch, regular=True)
     assert not used_meta
     assert_same(model, expected)
+
+
+@pytest.mark.parametrize("policy_cls", [PI0Policy, PI0FastPolicy])
+def test_strict_refuses_a_checkpoint_that_leaves_a_weight_unfilled(policy_cls, config, tmp_path, monkeypatch):
+    path = save(policy_cls, config, tmp_path / "ckpt", drop_projector_bias)
+    with pytest.raises(RuntimeError, match="multi_modal_projector.linear.bias"):
+        load(policy_cls, path, config, monkeypatch, strict=True)
 
 
 def test_download_arguments_reach_the_weights(policy_cls, config, tmp_path, monkeypatch):
