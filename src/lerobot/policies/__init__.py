@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from .act.configuration_act import ACTConfig as ACTConfig
+from .cae_fastwam.configuration_cae_fastwam import CAEFastWAMConfig as CAEFastWAMConfig
 from .checkpoint import safetensors_shard_names
 from .chunk import ChunkPolicySpec, ExecutionMode
 from .cosmos3.configuration_cosmos3 import (
@@ -90,6 +91,7 @@ from .xvla.processor_xvla import make_xvla_libero_pre_post_processors
 __all__ = [
     # Configuration classes
     "ACTConfig",
+    "CAEFastWAMConfig",
     "Cosmos3Config",
     "Cosmos3EdgeConfig",
     "Cosmos3NanoConfig",
