@@ -23,7 +23,8 @@ import torch
 
 from lerobot.policies.flux3.f3 import neighborhood, video_vae
 from lerobot.policies.flux3.f3.neighborhood import neighborhood_attention
-from lerobot.policies.flux3.f3.video_vae import Natten3D, VideoVAE
+from lerobot.policies.flux3.f3.runtime import random_init_
+from lerobot.policies.flux3.f3.video_vae import Natten3D, VideoVAE, ViTNormInference, ViTNormInferenceParams
 
 # The keys each query of one axis attends to, measured on NATTEN 0.21.7:
 # (axis size, window, causal) -> keys.
@@ -158,6 +159,25 @@ def test_natten_kernels_get_the_window(monkeypatch):
         ("na3d", (4, 6, 6), [3, 5, 3], [True, False, False]),
         ("na2d", (6, 6), [5, 3], [False, False]),
     ]
+
+
+def test_vae_encodes_a_frame_alone_as_the_first_latent_of_its_clip():
+    # A frame checkpoint encodes its current frame alone: right only while the encoder is causal in time.
+    # The real VAE with fewer, smaller layers and random weights.
+    params = ViTNormInferenceParams(
+        embed_dim=16,
+        window_size=[3, 3, 3],
+        enc_depths=[1, 1, 1, 1],
+        dec_depths=[1, 1, 1, 1],
+        num_heads=[1, 1, 2, 2],
+    )
+    model = ViTNormInference(params)
+    random_init_(model)
+    vae = VideoVAE(model.float())
+    torch.manual_seed(0)
+    frame = torch.rand(1, 3, 1, 96, 96) * 2 - 1
+    clip = torch.cat([frame, torch.full((1, 3, 44, 96, 96), -1.0)], dim=2)  # black padding, as in training
+    torch.testing.assert_close(vae.encode_task(frame), vae.encode(clip)[:, :, :1], rtol=0, atol=1e-6)
 
 
 def test_vae_notes_the_device_of_its_video(monkeypatch):

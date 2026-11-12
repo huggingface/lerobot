@@ -959,7 +959,7 @@ class VideoVAE:
 
     @torch.inference_mode()
     def encode_task(self, video: Tensor) -> Tensor:
-        """Native task-LoRA encoding: independent snapshots/future clip, without DROID black padding."""
+        """Unchunked, unpadded encoding: single frames and the task-LoRA future clip."""
         _note_attention(video.device.type)
         return self._model.encode(video, chunked_encode=False)
 
