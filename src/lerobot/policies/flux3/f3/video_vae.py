@@ -918,7 +918,7 @@ class VideoVAE:
     latents ``(B, 96, 1 + (T - 1) // 4, H // 32, W // 32)``. Encoding is chunked (45-frame chunks,
     1-frame overlap, first latent of each later chunk dropped); shorter clips are padded by repeating
     the last frame and trimmed back. ``packing.encode_video`` pads with black to the chunk length
-    *before* calling this, so training and deployment see the same latent distribution.
+    *before* calling this.
     """
 
     def __init__(self, model: "ViTNormInference"):
@@ -945,7 +945,7 @@ class VideoVAE:
 
     @torch.inference_mode()
     def encode_task(self, video: Tensor) -> Tensor:
-        """Native task-LoRA encoding: independent snapshots/future clip, without DROID black padding."""
+        """Encode without chunks or padding: one frame, or the future clip of a history checkpoint."""
         return self._model.encode(video, chunked_encode=False)
 
     @torch.inference_mode()
