@@ -5,18 +5,13 @@ from textwrap import dedent
 
 import pytest
 
-pytest.importorskip("datasets", reason="recipes require lerobot[dataset]")
-pytest.importorskip("av", reason="recipes require lerobot[dataset]")
-
-from lerobot.datasets.recipe import (  # noqa: E402
+from lerobot.utils.recipe import (
     MessageTurn,
     TrainingRecipe,
     load_recipe,
     render_message_turns,
     resolve_recipe_override,
 )
-
-pytestmark = pytest.mark.dataset
 
 
 def _minimal_message_turn(content: str = "${task}") -> MessageTurn:

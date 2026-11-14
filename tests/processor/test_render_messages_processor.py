@@ -7,7 +7,6 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
-from lerobot.datasets.recipe import MessageTurn, TrainingRecipe  # noqa: E402
 from lerobot.lerobot_types import TransitionKey  # noqa: E402
 from lerobot.processor.converters import create_transition  # noqa: E402
 from lerobot.processor.render_messages_processor import (  # noqa: E402
@@ -15,6 +14,7 @@ from lerobot.processor.render_messages_processor import (  # noqa: E402
     _fallback_low_level_render,
     _select_batch_indices,
 )
+from lerobot.utils.recipe import MessageTurn, TrainingRecipe  # noqa: E402
 
 pytestmark = pytest.mark.dataset
 

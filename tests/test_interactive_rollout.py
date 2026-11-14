@@ -1809,8 +1809,8 @@ def test_external_planner_discards_stale_results_and_serializes_requests(cancel,
 
 
 def test_vlm_planner_reuses_recipe_and_validates_explicit_constraints():
-    from lerobot.datasets.recipe import TrainingRecipe
     from lerobot.processor import RenderRuntimeMessagesStep
+    from lerobot.utils.recipe import TrainingRecipe
 
     recipe = TrainingRecipe.from_dict(
         {

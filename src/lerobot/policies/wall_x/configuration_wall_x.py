@@ -22,10 +22,11 @@ from lerobot.configs import (
 )
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.recipe import resolve_recipe_override
 
 
 def _wall_x_default_recipe() -> dict:
-    """Serialized recipe; keep policy config discovery independent of dataset extras."""
+    """Serialized default recipe."""
     return {
         "messages": [
             {
@@ -118,8 +119,6 @@ class WallXConfig(PreTrainedConfig):
         super().__post_init__()
 
         if self.recipe_path is not None:
-            from lerobot.datasets import resolve_recipe_override
-
             self.recipe = asdict(resolve_recipe_override(self.recipe, self.recipe_path))
 
         # Input validation

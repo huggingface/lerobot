@@ -76,9 +76,8 @@ def _config(**overrides) -> WallOSS05Config:
     return WallOSS05Config(**values)
 
 
-@pytest.mark.dataset
 @pytest.mark.parametrize("query_kind", ["vqa", "next_subtask"])
-def test_runtime_query_reaches_tokenizer(query_kind, dataset_dependencies):
+def test_runtime_query_reaches_tokenizer(query_kind):
     config = _config(use_language_recipe=True)
     preprocessor, _ = make_pre_post_processors(config, dataset_stats=_stats())
     _stub_tokenizer(preprocessor)
@@ -91,8 +90,7 @@ def test_runtime_query_reaches_tokenizer(query_kind, dataset_dependencies):
     assert "query_kind" not in processed
 
 
-@pytest.mark.dataset
-def test_recipe_override_remains_portable_after_save(tmp_path, dataset_dependencies):
+def test_recipe_override_remains_portable_after_save(tmp_path):
     path = tmp_path / "recipe.yaml"
     path.write_text(
         "messages:\n"
