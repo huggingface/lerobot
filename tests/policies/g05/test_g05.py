@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -360,7 +361,9 @@ def test_text_generation_uses_base_policy_contract():
     assert backend.last_samples[0]["command"] == "what do you see?"
 
 
-def test_default_processor_starts_with_generation_prompt_step():
+def test_default_processor_starts_with_generation_prompt_step(monkeypatch):
+    monkeypatch.setitem(sys.modules, "lerobot.datasets", None)  # not in the policy's own extra
+    monkeypatch.setitem(sys.modules, "lerobot.datasets.recipe", None)
     preprocessor, _ = make_pre_post_processors(_config())
 
     assert isinstance(preprocessor.steps[0], RenderRuntimeMessagesStep)
@@ -2187,7 +2190,6 @@ def test_proprio_dropout_p_must_be_a_probability():
 
 
 def test_recipe_path_is_read_once_so_a_saved_config_keeps_its_recipe(tmp_path: Path):
-    pytest.importorskip("datasets", reason="recipe files require lerobot[dataset]")
     import yaml
 
     recipe = _g05_default_recipe()

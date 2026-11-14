@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torchvision.transforms.functional as vision_functional
@@ -56,6 +56,7 @@ from lerobot.utils.language import (
     require_single_semantic_conversation,
     semantic_message_content_text,
 )
+from lerobot.utils.recipe import TrainingRecipe
 
 from .action_codec_g05 import G05NativeActionCodec
 from .configuration_g05 import (
@@ -73,9 +74,6 @@ from .tokenizer_g05 import (
     G05_TOKEN_TYPES,
     G05Tokenizer,
 )
-
-if TYPE_CHECKING:
-    from lerobot.datasets import TrainingRecipe
 
 
 def _copy_feature_tree(
@@ -1017,9 +1015,6 @@ def _training_recipe(config: G05Config) -> TrainingRecipe | None:
     """The config's serialized recipe as the `TrainingRecipe` the render steps take."""
     if config.recipe is None:
         return None
-    # Imported here: recipes need the dataset extras, the policy does not.
-    from lerobot.datasets import TrainingRecipe
-
     return TrainingRecipe.from_dict(config.recipe)
 
 

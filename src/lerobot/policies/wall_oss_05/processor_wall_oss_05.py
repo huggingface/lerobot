@@ -48,6 +48,7 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
 from lerobot.utils.language import normalize_semantic_messages, semantic_message_content_text
+from lerobot.utils.recipe import TrainingRecipe
 
 from .configuration_wall_oss_05 import WallOSS05Config
 
@@ -603,8 +604,6 @@ def make_wall_oss_05_pre_post_processors(
     _configure_wall_quantile_eps(steps.unnormalize)
     recipe = None
     if config.recipe is not None:
-        from lerobot.datasets import TrainingRecipe
-
         recipe = TrainingRecipe.from_dict(config.recipe)
     render_training = config.recipe is not None and bool(config.use_language_recipe or config.recipe_path)
     if config.action_feature is None:

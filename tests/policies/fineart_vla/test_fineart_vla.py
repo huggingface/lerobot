@@ -122,9 +122,7 @@ def test_config_save_load_roundtrip(tmp_path):
     assert restored.text_loss_weight == 0.5
 
 
-@pytest.mark.dataset
 def test_recipe_path_is_resolved_once_into_the_config(tmp_path):
-    pytest.importorskip("datasets", reason="recipes require lerobot[dataset]")
     config = FineARTVLAConfig(device="cpu", recipe_path="recipes/subtask.yaml")
     assert config.recipe_path is None
     assert config.recipe is not None
@@ -201,14 +199,11 @@ def test_message_conversion_only_changes_supervised_target():
     assert messages[1]["content"] == content
 
 
-@pytest.mark.dataset
 def test_processor_save_load_roundtrip_embeds_action_tokenizer(tmp_path, monkeypatch):
-    pytest.importorskip("datasets", reason="recipes require lerobot[dataset]")
-    pytest.importorskip("av", reason="recipes require lerobot[dataset]")
-    from lerobot.datasets.recipe import MessageTurn, TrainingRecipe
     from lerobot.processor import ActionTokenizerProcessorStep, DataProcessorPipeline, NormalizerProcessorStep
     from lerobot.processor.converters import identity_transition
     from lerobot.processor.render_messages_processor import RenderTrainingMessagesStep
+    from lerobot.utils.recipe import MessageTurn, TrainingRecipe
 
     monkeypatch.setattr(
         "lerobot.processor.tokenizer_processor.AutoProcessor.from_pretrained",
