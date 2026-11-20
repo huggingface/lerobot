@@ -708,37 +708,20 @@ def _compute_relative_chunk_batch(
     return chunks.reshape(-1, all_actions.shape[1])
 
 
-def compute_relative_action_stats(
-    hf_dataset,
+def compute_relative_action_stats_from_arrays(
+    all_actions: np.ndarray,
+    all_states: np.ndarray,
+    episode_indices: np.ndarray,
     features: dict,
     chunk_size: int,
     exclude_joints: list[str] | None = None,
     num_workers: int = 0,
 ) -> dict[str, np.ndarray]:
-    """Compute normalization statistics for relative actions over the full dataset.
+    """Compute relative-action normalization statistics from pre-loaded numpy arrays.
 
-    Iterates *all* valid action chunks (within single episodes), converts them to
-    relative actions (action − current_state), and computes per-dimension
-    statistics suitable for normalization.
-
-    Args:
-        hf_dataset: The underlying HuggingFace dataset with "action",
-            "observation.state", and "episode_index" columns.
-        features: Dataset feature metadata (must contain "action" with "shape"
-            and optionally "names").
-        chunk_size: Number of consecutive frames per action chunk.
-        exclude_joints: Joint names whose dimensions should remain absolute
-            (not converted to relative actions).
-        num_workers: Number of parallel threads for computation. Values ≤1
-            mean single-threaded. Numpy releases the GIL so threads give
-            real parallelism here.
-
-    Returns:
-        Statistics dict with keys "mean", "std", "min", "max", "q01", …, "q99".
-
-    Raises:
-        ValueError: If the dataset has fewer frames than ``chunk_size``.
-        RuntimeError: If no valid (single-episode) chunks are found.
+    Shared core used by both the default Parquet/HF-Datasets path and storage
+    backends (such as Lance) that project ``action``, ``observation.state``, and
+    ``episode_index`` directly without an ``hf_dataset``.
     """
     if exclude_joints is None:
         exclude_joints = []
@@ -752,10 +735,13 @@ def compute_relative_action_stats(
     )
     relative_mask = np.array(mask_step._build_mask(action_dim), dtype=np.float32)
 
-    logger.info("Loading action/state data for relative action stats...")
-    all_actions = np.array(hf_dataset[ACTION], dtype=np.float32)
-    all_states = np.array(hf_dataset[OBS_STATE], dtype=np.float32)
-    episode_indices = np.array(hf_dataset["episode_index"])
+    all_actions = np.asarray(all_actions, dtype=np.float32)
+    all_states = np.asarray(all_states, dtype=np.float32)
+    episode_indices = np.asarray(episode_indices).reshape(-1)
+    if all_actions.ndim == 1:
+        all_actions = all_actions.reshape(-1, 1)
+    if all_states.ndim == 1:
+        all_states = all_states.reshape(-1, 1)
 
     valid_starts = _get_valid_chunk_starts(episode_indices, chunk_size)
     if len(valid_starts) == 0:
@@ -809,3 +795,50 @@ def compute_relative_action_stats(
     )
 
     return stats
+
+
+def compute_relative_action_stats(
+    hf_dataset,
+    features: dict,
+    chunk_size: int,
+    exclude_joints: list[str] | None = None,
+    num_workers: int = 0,
+) -> dict[str, np.ndarray]:
+    """Compute normalization statistics for relative actions over the full dataset.
+
+    Iterates *all* valid action chunks (within single episodes), converts them to
+    relative actions (action − current_state), and computes per-dimension
+    statistics suitable for normalization.
+
+    Args:
+        hf_dataset: The underlying HuggingFace dataset with "action",
+            "observation.state", and "episode_index" columns.
+        features: Dataset feature metadata (must contain "action" with "shape"
+            and optionally "names").
+        chunk_size: Number of consecutive frames per action chunk.
+        exclude_joints: Joint names whose dimensions should remain absolute
+            (not converted to relative actions).
+        num_workers: Number of parallel threads for computation. Values ≤1
+            mean single-threaded. Numpy releases the GIL so threads give
+            real parallelism here.
+
+    Returns:
+        Statistics dict with keys "mean", "std", "min", "max", "q01", …, "q99".
+
+    Raises:
+        ValueError: If the dataset has fewer frames than ``chunk_size``.
+        RuntimeError: If no valid (single-episode) chunks are found.
+    """
+    logger.info("Loading action/state data for relative action stats...")
+    all_actions = np.array(hf_dataset[ACTION], dtype=np.float32)
+    all_states = np.array(hf_dataset[OBS_STATE], dtype=np.float32)
+    episode_indices = np.array(hf_dataset["episode_index"])
+    return compute_relative_action_stats_from_arrays(
+        all_actions=all_actions,
+        all_states=all_states,
+        episode_indices=episode_indices,
+        features=features,
+        chunk_size=chunk_size,
+        exclude_joints=exclude_joints,
+        num_workers=num_workers,
+    )
