@@ -90,17 +90,24 @@ While collecting the dataset you can control the process with your keyboard:
 
 ### Recording depth
 
-Intel RealSense cameras (`type: intelrealsense`) record a depth stream when you set `use_depth: true`. Depth is quantized to 12-bit codes and stored as its own video.
+Intel RealSense cameras (`type: intelrealsense`) record a depth stream when you set `use_depth: true`. Depth is stored losslessly as its own 16-bit video (FFV1, `gray16le`).
 
 ```bash
 lerobot-record \
     ... \
     --robot.cameras="{ head: {type: intelrealsense, serial_number_or_name: \"0123456789\", width: 640, height: 480, fps: 30, use_depth: true} }" \
     --dataset.repo_id=${HF_USER}/so101_depth_test \
-    --dataset.single_task="put the red brick in a bowl" \
+    --dataset.single_task="put the red brick in a bowl"
+```
+
+To trade accuracy for smaller files, quantize depth to 12-bit codes (lossy, clipped to `[depth_min, depth_max]`):
+
+```bash
+lerobot-record \
+    ... \
+    --dataset.depth_encoder.pix_fmt=gray12le \
     --dataset.depth_encoder.depth_min=0.01 \
     --dataset.depth_encoder.depth_max=10.0 \
-    --dataset.depth_encoder.shift=0.0 \
     --dataset.depth_encoder.use_log=true
 ```
 
@@ -114,8 +121,8 @@ lerobot-record \
     --dataset.rgb_encoder.vcodec=h264 \
     --dataset.rgb_encoder.pix_fmt=yuv420p \
     --dataset.rgb_encoder.crf=23 \
-    --dataset.depth_encoder.vcodec=hevc \
-    --dataset.depth_encoder.extra_options='{"x265-params": "lossless=1"}'
+    --dataset.depth_encoder.vcodec=ffv1 \
+    --dataset.depth_encoder.pix_fmt=gray16le
 ```
 
 ### Training

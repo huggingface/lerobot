@@ -64,7 +64,18 @@ All flags below are prefixed with `--dataset.rgb_encoder.` on the CLI.
 
 ## Depth streams
 
-Depth maps (Intel RealSense, Reachy 2) are stored as their **own video streams** alongside the RGB streams. Raw depth (`uint16` millimetres or `float32` metres) can't survive an 8-bit codec, so LeRobot **quantizes** each map to a 12-bit code (`[0, 4095]`) — logarithmically by default, to match the `1/depth` error profile of depth sensors — then packs it into a high-bit-depth pixel format (`gray12le`) and encodes it with a 12-bit codec.
+Depth maps (Intel RealSense, Reachy 2) are stored as their **own video streams** alongside the RGB streams. By default they are stored **losslessly** with [FFV1](https://datatracker.ietf.org/doc/html/rfc9043) in a 16-bit grayscale pixel format (`gray16le`):
+
+- `uint16` depth (millimetres, e.g. straight from a RealSense) is written as-is and read back bit-exact, holes (`0`) included.
+- `float32` depth (metres) is rounded to the nearest millimetre (±0.5 mm); non-finite values become `0`. A warning is logged once: declare the feature as an `image` instead of a `video` to keep `float32` values exactly.
+
+On real sensor data, FFV1 files are about a third of the size of raw depth, and encode several times faster than real time.
+
+#### Optional quantization
+
+Pixel formats with fewer than 16 bits (e.g. `gray12le`) **quantize** depth before encoding: each map is mapped to an integer code (`[0, 4095]` for 12 bits) — logarithmically by default, to match the `1/depth` error profile of depth sensors — and encoded with any codec supporting that format (FFV1, or HEVC Main 12). This is **lossy**: depth outside `[depth_min, depth_max]` is clipped, and holes decode to `depth_min`. A warning is logged whenever quantization runs. It can save space (about 25% on real sensor data with FFV1), and HEVC gives the smallest files on clean, simulated depth.
+
+`legacy_depth_encoder()` returns the setup used before 16-bit storage became the default (12-bit log codes over `[0.01, 10]` m, lossless HEVC Main 12). Datasets recorded that way keep decoding as before.
 
 <div style="margin:28px 0;padding:14px 0;">
   <div style="margin:0 auto;display:flex;flex-wrap:wrap;justify-content:center;align-items:stretch;gap:6px;font-family:'Source Sans 3',ui-sans-serif,system-ui,sans-serif;font-size:14px;font-weight:600;color:#1B1B1D;">
@@ -153,32 +164,37 @@ Depth maps (Intel RealSense, Reachy 2) are stored as their **own video streams**
   </div>
 </div>
 
-Configure the depth pipeline through a parallel **`depth_encoder`** block (`DepthEncoderConfig`). It shares every `RGBEncoderConfig` field (`vcodec`, `pix_fmt`, `crf`, …) and adds four quantizer knobs, set via `--dataset.depth_encoder.<field>`:
+Configure the depth pipeline through a parallel **`depth_encoder`** block (`DepthEncoderConfig`). It shares every `RGBEncoderConfig` field (`vcodec`, `pix_fmt`, `g`, …) and adds four quantizer knobs, only used when `pix_fmt` has fewer than 16 bits. Set them via `--dataset.depth_encoder.<field>`:
 
 ```bash
 lerobot-record \
     ... \
-    --dataset.depth_encoder.vcodec=hevc \
+    --dataset.depth_encoder.pix_fmt=gray12le \
     --dataset.depth_encoder.depth_min=0.05 \
     --dataset.depth_encoder.depth_max=5.0 \
     --dataset.depth_encoder.use_log=true
 ```
 
-| Parameter       | Type    | Default                         | Description                                                                                                                            |
-| --------------- | ------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `vcodec`        | `str`   | `"hevc"`                        | HEVC Main 12 (a 12-bit-capable codec, MP4-compatible).                                                                                 |
-| `extra_options` | `dict`  | `{"x265-params": "lossless=1"}` | **Depth defaults to lossless** (exact round-trip); `crf` is ignored. Pass `extra_options={}` and set `crf` for a smaller lossy stream. |
-| `pix_fmt`       | `str`   | `"gray12le"`                    | Single-channel 12-bit pixel format used to carry the quantized codes.                                                                  |
-| `depth_min`     | `float` | `0.01`                          | Depth in metres mapped to quantum `0`. Values below are clipped on decode.                                                             |
-| `depth_max`     | `float` | `10.0`                          | Depth in metres mapped to quantum `4095`. Values above are clipped on decode.                                                          |
-| `shift`         | `float` | `3.5`                           | Pre-log offset (metres) used in logarithmic quantization for numerical stability near zero. Must satisfy `depth_min + shift > 0`.      |
-| `use_log`       | `bool`  | `True`                          | If `true`, quantize in log-space (recommended for typical depth sensors). Set to `false` for uniform/linear quantization.              |
+| Parameter   | Type    | Default      | Description                                                                                                                                        |
+| ----------- | ------- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vcodec`    | `str`   | `"ffv1"`     | FFV1 (lossless, intra-only). `"hevc"` is also supported for 12-bit formats; set `extra_options={"x265-params": "lossless=1"}` to keep it lossless. |
+| `pix_fmt`   | `str`   | `"gray16le"` | 16-bit grayscale stores depth losslessly. Lower bit depths (`gray12le`, `gray10le`) quantize depth with the parameters below.                      |
+| `g`         | `int`   | `1`          | GOP size. FFV1 is intra-only, so every frame is a keyframe (fast random access).                                                                   |
+| `depth_min` | `float` | `None`       | Depth in metres mapped to code `0`. `0.01` when quantizing and unset.                                                                              |
+| `depth_max` | `float` | `None`       | Depth in metres mapped to the highest code. `10.0` when quantizing and unset. Values above are clipped.                                            |
+| `shift`     | `float` | `None`       | Pre-log offset (metres) for logarithmic quantization. `3.5` when quantizing and unset. Must satisfy `depth_min + shift > 0`.                       |
+| `use_log`   | `bool`  | `None`       | Logarithmic (`true`, the default when quantizing) or linear quantization.                                                                          |
 
 > [!TIP]
 > `depth_min`, `depth_max`, and `shift` are always interpreted in **metres**, regardless of the input depth's unit. Inputs are auto-detected: integer arrays (e.g. `uint16` millimetres straight from a RealSense) are treated as millimetres, floating arrays as metres.
-> Pick `depth_min` / `depth_max` to bracket the actual working range of your sensor — quanta outside that range saturate, which can crush detail at the boundaries.
+> They are ignored (with a warning) for 16-bit pixel formats.
 
-Depth features are flagged with `"is_depth_map": true` in `meta/info.json`, and their quantizer settings (`video.depth_min`, `video.depth_max`, `video.shift`, `video.use_log`) are persisted — which is what lets depth be **dequantized back to physical units** on load.
+Depth features are flagged with `"is_depth_map": true` in `meta/info.json`, along with their quantizer settings (`video.depth_min`, `video.depth_max`, `video.shift`, `video.use_log`; `null` for 16-bit storage). On load, each video file is decoded according to its own pixel format: 16-bit codes are millimetres, lower bit depths are dequantized with the recorded settings.
+
+Depth recorded as **images** (`dtype: image`) is stored in Parquet as 16-bit PNG for `uint16` depth (lossless, about half the size of raw TIFF) and as TIFF for `float32` depth.
+
+> [!NOTE]
+> FFV1 depth videos require LeRobot built with PyAV >= 16. Older LeRobot versions refuse to load datasets with FFV1 depth (`Invalid vcodec 'ffv1'`).
 
 ### Output unit at load time
 

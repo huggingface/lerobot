@@ -47,7 +47,7 @@ from lerobot.configs import (
     encoder_config_from_video_info,
     rgb_encoder_defaults,
 )
-from lerobot.configs.video import DEPTH_ENCODER_INFO_KEYS
+from lerobot.configs.video import DEPTH_ENCODER_INFO_FIELD_NAMES, pix_fmt_bits
 from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME, OBS_IMAGE, OBS_STATE
 from lerobot.utils.utils import flatten_dict
 
@@ -81,6 +81,7 @@ from .utils import (
 )
 from .video_utils import (
     encode_video_frames,
+    get_video_info,
     reencode_video,
 )
 
@@ -2148,6 +2149,27 @@ def convert_image_to_video_dataset(
     return LeRobotDataset(repo_id=repo_id, root=output_dir)
 
 
+def _depth_bit_depth_preserved(video_key: str, paths: list[Path], target_encoder: VideoEncoderConfig) -> bool:
+    """Whether every depth video in *paths* already has the bit depth of *target_encoder*.
+
+    Re-encoding transcodes the stored codes: 16-bit codes are millimetres, lower bit depths are
+    quantized codes described by the recorded quantization parameters. Changing the bit depth would
+    rescale the codes and silently change their meaning, so such keys are skipped.
+    """
+    target_bits = pix_fmt_bits(target_encoder.pix_fmt)
+    for path in paths:
+        source_pix_fmt = get_video_info(path)["video.pix_fmt"]
+        if pix_fmt_bits(source_pix_fmt) != target_bits:
+            logger.warning(
+                f"Skipping re-encoding of depth video '{video_key}': {path.name} stores "
+                f"{pix_fmt_bits(source_pix_fmt)}-bit depth ({source_pix_fmt}) and {target_encoder.pix_fmt!r} "
+                f"has {target_bits} bits. Changing the bit depth of depth videos is not supported by "
+                f"re-encoding; use a depth encoder with pix_fmt={source_pix_fmt!r}."
+            )
+            return False
+    return True
+
+
 def _reencode_video_worker(args: tuple) -> Path:
     """Picklable worker for :func:`reencode_dataset`'s process pool."""
     video_path, video_encoder, encoder_threads = args
@@ -2205,7 +2227,12 @@ def reencode_dataset(
         if target_encoder is None:
             logger.info(f"No encoder provided for {video_key} video. Skipping re-encoding.")
         elif current_encoder != target_encoder:
-            video_keys_paths_dict[video_key] = list((meta.root / VIDEO_DIR / video_key).rglob("*.mp4"))
+            paths = list((meta.root / VIDEO_DIR / video_key).rglob("*.mp4"))
+            if video_key in meta.depth_keys and not _depth_bit_depth_preserved(
+                video_key, paths, target_encoder
+            ):
+                continue
+            video_keys_paths_dict[video_key] = paths
             video_keys_encoders_dict[video_key] = target_encoder
         else:
             logger.info(f"{video_key} videos are already encoded with {target_encoder}. Nothing to do.")

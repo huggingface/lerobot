@@ -47,9 +47,10 @@ from lerobot.configs import (
     depth_encoder_defaults,
     rgb_encoder_defaults,
 )
+from lerobot.configs.video import pix_fmt_bits
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
-from .depth_utils import MM_PER_METRE, dequantize_depth, quantize_depth
+from .depth_utils import MM_PER_METRE, dequantize_depth, encode_depth_frame, warn_once
 from .pyav_utils import get_pix_fmt_channels
 
 if TYPE_CHECKING:
@@ -75,15 +76,40 @@ def image_depth_units(meta: "LeRobotDatasetMetadata") -> dict[str, str | None]:
 
 
 def dequantize_depth_frames(
-    frames: torch.Tensor, encoder: DepthEncoderConfig, output_unit: str
+    frames: torch.Tensor,
+    encoder: DepthEncoderConfig,
+    output_unit: str,
+    pix_fmt: str | None = None,
+    source: Any = None,
 ) -> torch.Tensor:
-    """Turn decoded depth-video codes back into physical depth in ``output_unit``."""
+    """Turn decoded depth-video codes back into physical depth in ``output_unit``.
+
+    The stored pixel format decides how codes map to depth, per file (``pix_fmt`` defaults to the
+    encoder's): 16-bit codes are millimetres, lower bit depths are dequantized with the encoder
+    parameters. A low-bit-depth file in a dataset recorded with 16-bit depth (parameters unset)
+    can only have been appended by an older LeRobot version: it is decoded with that version's
+    default quantization, with a warning.
+    """
+    pix_fmt = pix_fmt or encoder.pix_fmt
+    if pix_fmt_bits(pix_fmt) >= 16:
+        depth = frames.to(torch.float32)
+        return depth / MM_PER_METRE if output_unit == DEPTH_METER_UNIT else depth
+
+    if not encoder.is_quantized:
+        warn_once(
+            f"{source or 'A depth video'} holds {pix_fmt_bits(pix_fmt)}-bit depth in a dataset recorded with "
+            "16-bit depth: it was most likely appended by an older LeRobot version. Decoding it with that "
+            "version's default quantization (logarithmic, 0.01-10 m). If custom depth settings were used "
+            "when appending, these episodes decode incorrectly."
+        )
+    depth_min, depth_max, shift, use_log = encoder.quantization_params()
     return dequantize_depth(
         frames,
-        depth_min=encoder.depth_min,
-        depth_max=encoder.depth_max,
-        shift=encoder.shift,
-        use_log=encoder.use_log,
+        depth_min=depth_min,
+        depth_max=depth_max,
+        shift=shift,
+        use_log=use_log,
+        pix_fmt=pix_fmt,
         output_unit=output_unit,
     )
 
@@ -116,6 +142,11 @@ def apply_rgb_transforms(
     for key in camera_keys:
         if key not in depth_keys:
             item[key] = transforms(item[key])
+
+
+def _gray_pix_fmt(bits: int) -> str:
+    """Single-channel pixel format holding *bits*-bit samples (``gray`` for 8 bits)."""
+    return "gray" if bits <= 8 else f"gray{bits}le"
 
 
 def decode_video_frames(
@@ -179,6 +210,50 @@ def decode_video_frames_pyav(
 ) -> torch.Tensor:
     """Loads frames associated to the requested timestamps of a video using PyAV.
 
+    Depth videos (``is_depth=True``) return the raw integer codes at the stream's own bit depth
+    (millimetres for 16-bit streams, quantized codes otherwise). Use
+    :func:`decode_depth_video_frames` to get physical depth.
+
+    See :func:`_decode_video_frames_pyav` for the arguments.
+    """
+    frames, _ = _decode_video_frames_pyav(
+        video_path, timestamps, tolerance_s, log_loaded_timestamps, return_uint8, is_depth
+    )
+    return frames
+
+
+def decode_depth_video_frames(
+    video_path: Path | str | BinaryIO,
+    timestamps: list[float],
+    tolerance_s: float,
+    encoder: DepthEncoderConfig,
+    output_unit: str,
+) -> torch.Tensor:
+    """Decode depth frames at *timestamps* and return physical depth in ``output_unit``.
+
+    The conversion follows each file's own pixel format (see :func:`dequantize_depth_frames`),
+    so datasets mixing 16-bit and quantized files decode correctly.
+
+    Returns:
+        ``float32`` tensor of shape ``(len(timestamps), 1, H, W)``.
+    """
+    codes, pix_fmt = _decode_video_frames_pyav(
+        video_path, timestamps, tolerance_s, return_uint8=False, is_depth=True
+    )
+    source = video_path if isinstance(video_path, (str, Path)) else None
+    return dequantize_depth_frames(codes, encoder, output_unit, pix_fmt=pix_fmt, source=source)
+
+
+def _decode_video_frames_pyav(
+    video_path: Path | str | BinaryIO,
+    timestamps: list[float],
+    tolerance_s: float,
+    log_loaded_timestamps: bool = False,
+    return_uint8: bool = False,
+    is_depth: bool = False,
+) -> tuple[torch.Tensor, str | None]:
+    """Loads frames associated to the requested timestamps of a video using PyAV.
+
     This is the fallback decoder for platforms where torchcodec has no wheel (currently macOS
     x86_64 and linux armv7l — see the torchcodec block in pyproject.toml for the full matrix).
     On supported platforms, prefer `decode_video_frames_torchcodec`, which is faster and supports
@@ -197,10 +272,11 @@ def decode_video_frames_pyav(
         log_loaded_timestamps: When True, log every decoded frame's timestamp at INFO level.
         return_uint8: For RGB videos, if True return raw uint8 frames (C, H, W).
             Otherwise, return float32 in [0, 1] range.
-        is_depth: Set to True if the video is a depth map (1 channel, uint12).
+        is_depth: Set to True if the video is a depth map (1 channel, 16-bit or quantized codes).
 
     Returns:
-        torch.Tensor of shape (len(timestamps), C, H, W).
+        Frames as a tensor of shape (len(timestamps), C, H, W), and for depth videos the
+        single-channel pixel format the codes were read in (``None`` for RGB).
     """
     # TODO(rcadene): also load audio stream at the same time
     if isinstance(video_path, (str, Path)):
@@ -214,6 +290,7 @@ def decode_video_frames_pyav(
 
     loaded_frames: list[torch.Tensor] = []
     loaded_ts: list[float] = []
+    depth_pix_fmt: str | None = None
 
     # Seek + decode. `container.seek(offset)` with no `stream` argument expects the offset in
     # av.time_base units (microseconds). `backward=True` lands us on the nearest keyframe at or
@@ -236,7 +313,9 @@ def decode_video_frames_pyav(
             if log_loaded_timestamps:
                 logger.info(f"frame loaded at timestamp={current_ts:.4f}")
             if is_depth:
-                arr = frame.to_ndarray(format="gray12le")  # (H, W) uint12
+                if depth_pix_fmt is None:
+                    depth_pix_fmt = _gray_pix_fmt(frame.format.components[0].bits)
+                arr = frame.to_ndarray(format=depth_pix_fmt)  # (H, W) codes at the stream's bit depth
                 loaded_frames.append(torch.from_numpy(arr).unsqueeze(0).contiguous())
             else:
                 arr = frame.to_ndarray(format="rgb24")  # (H, W, 3)
@@ -286,7 +365,7 @@ def decode_video_frames_pyav(
         )
 
     # Depth codes stay integer for dequantization; RGB becomes float32 in [0, 1] unless uint8 is asked.
-    return normalize_rgb_frames(closest_frames, return_uint8 or is_depth)
+    return normalize_rgb_frames(closest_frames, return_uint8 or is_depth), depth_pix_fmt
 
 
 DEFAULT_DECODER_CACHE_SIZE = 100
@@ -555,15 +634,7 @@ def encode_video_frames(
         for input_data in input_list:
             with Image.open(input_data) as input_image:
                 if depth_encoder is not None:
-                    input_frame = quantize_depth(
-                        np.array(input_image),
-                        depth_min=depth_encoder.depth_min,
-                        depth_max=depth_encoder.depth_max,
-                        shift=depth_encoder.shift,
-                        use_log=depth_encoder.use_log,
-                        pix_fmt=depth_encoder.pix_fmt,
-                        video_backend="pyav",
-                    )
+                    input_frame = encode_depth_frame(np.array(input_image), depth_encoder)
                 else:
                     input_image = input_image.convert("RGB")
                     input_frame = av.VideoFrame.from_image(input_image)
@@ -879,14 +950,7 @@ class _CameraEncoderThread(threading.Thread):
                     pil_img = Image.fromarray(frame_data)
                     video_frame = av.VideoFrame.from_image(pil_img)
                 else:
-                    video_frame = quantize_depth(
-                        frame_data,
-                        depth_min=self._depth_encoder.depth_min,
-                        depth_max=self._depth_encoder.depth_max,
-                        shift=self._depth_encoder.shift,
-                        use_log=self._depth_encoder.use_log,
-                        video_backend=self._depth_encoder.video_backend,
-                    )
+                    video_frame = encode_depth_frame(frame_data, self._depth_encoder)
                 video_frame.pts = frame_count
                 video_frame.time_base = Fraction(1, self.fps)
                 packet = output_stream.encode(video_frame)

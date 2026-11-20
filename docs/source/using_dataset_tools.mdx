@@ -252,11 +252,12 @@ lerobot-edit-dataset \
     --operation.rgb_encoder.g 2 \
     --operation.rgb_encoder.crf 30
 
-# Convert a dataset that includes depth maps, customizing the depth encoder
+# Convert a dataset that includes depth maps, quantizing depth to 12-bit codes (lossy, smaller)
 lerobot-edit-dataset \
     --repo_id lerobot/pusht_image \
     --operation.type convert_image_to_video \
     --operation.output_dir outputs/pusht_video \
+    --operation.depth_encoder.pix_fmt gray12le \
     --operation.depth_encoder.depth_min 0.01 \
     --operation.depth_encoder.depth_max 10.0 \
     --operation.depth_encoder.use_log true
@@ -287,7 +288,7 @@ lerobot-edit-dataset \
 
 - `output_dir`: Custom output directory (optional - by default uses `new_repo_id` or `{repo_id}_video`)
 - `rgb_encoder`: Video encoder settings applied to RGB cameras — all sub-fields accessible via `--operation.rgb_encoder.<field>`. See [Video Encoding Parameters](./video_encoding_parameters) for more details.
-- `depth_encoder`: Video encoder settings applied to depth-map cameras (e.g. from an Intel RealSense). In addition to the standard encoder fields it exposes the depth quantization knobs (`depth_min`, `depth_max`, `shift`, `use_log`), accessible via `--operation.depth_encoder.<field>`. These quantization settings are persisted to the dataset metadata so depth can be dequantized back to physical units on load. See the [Depth streams](./video_encoding_parameters#depth-streams) section for details.
+- `depth_encoder`: Video encoder settings applied to depth-map cameras (e.g. from an Intel RealSense). By default depth is stored losslessly (FFV1, 16-bit). In addition to the standard encoder fields it exposes the depth quantization knobs (`depth_min`, `depth_max`, `shift`, `use_log`), used when `pix_fmt` has fewer than 16 bits and accessible via `--operation.depth_encoder.<field>`. These quantization settings are persisted to the dataset metadata so depth can be dequantized back to physical units on load. See the [Depth streams](./video_encoding_parameters#depth-streams) section for details.
 - `episode_indices`: List of specific episodes to convert (default: all episodes)
 - `num_workers`: Number of parallel workers for processing (default: 4)
 
@@ -325,6 +326,7 @@ To re-encode only one stream type and leave the other untouched, use the Python 
 
 > [!NOTE]
 > When re-encoding depth videos, the existing depth quantization parameters (`depth_min`, `depth_max`, `shift`, `use_log`) and the `is_depth_map` flag are **preserved** — re-encoding only changes the codec/quality of the stored stream, not how depth is dequantized on load.
+> Re-encoding cannot change the **bit depth** of depth videos (e.g. 12-bit quantized codes to 16-bit millimetres): it would rescale the stored codes. Such depth keys are skipped with a warning; pass a depth encoder with the same `pix_fmt` as the stored videos.
 
 ### Show the information of datasets
 

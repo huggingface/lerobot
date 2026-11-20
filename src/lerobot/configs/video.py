@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Self
@@ -39,12 +40,14 @@ HW_VIDEO_CODECS = [
     "h264_qsv",  # Intel Quick Sync
 ]
 VALID_VIDEO_CODECS: frozenset[str] = frozenset(
-    {"h264", "hevc", "libsvtav1", "libaom-av1", "auto", *HW_VIDEO_CODECS}
+    {"h264", "hevc", "libsvtav1", "libaom-av1", "ffv1", "auto", *HW_VIDEO_CODECS}
 )
 # Aliases for legacy video codec names.
 VIDEO_CODECS_ALIASES: dict[str, str] = {"av1": "libsvtav1"}
 
 LIBSVTAV1_DEFAULT_PRESET: int = 12
+# FFV1 slice count: enables multithreaded encoding and decoding without affecting file size.
+FFV1_DEFAULT_SLICES: int = 16
 
 # Keys persisted under ``features[*]["info"]`` as ``video.<name>`` (from :class:`VideoEncoderConfig`).
 # ``vcodec``` and ``pix_fmt`` are derived from the video stream directly.
@@ -55,7 +58,9 @@ VIDEO_ENCODER_INFO_KEYS: frozenset[str] = frozenset(
     f"video.{name}" for name in VIDEO_ENCODER_INFO_FIELD_NAMES
 )
 
-# Default depth quantization and encoding parameters.
+# Legacy depth quantization parameters: used for pixel formats with fewer than 16 bits (e.g. the
+# HEVC Main 12 setup of :func:`legacy_depth_encoder`), and to decode depth videos recorded before
+# 16-bit storage became the default.
 DEPTH_QUANT_BITS: int = 12
 DEPTH_QMAX: int = (1 << DEPTH_QUANT_BITS) - 1  # 4095
 
@@ -68,6 +73,15 @@ DEFAULT_DEPTH_PIX_FMT: str = "gray12le"
 DEPTH_METER_UNIT: str = "m"
 DEPTH_MILLIMETER_UNIT: str = "mm"
 DEFAULT_DEPTH_UNIT: str = DEPTH_MILLIMETER_UNIT
+
+
+@functools.cache
+def pix_fmt_bits(pix_fmt: str) -> int:
+    """Bit depth of the first component of *pix_fmt* (e.g. 16 for ``gray16le``, 12 for ``gray12le``)."""
+    require_package("av", extra="dataset")
+    import av
+
+    return av.VideoFormat(pix_fmt).components[0].bits
 
 
 def infer_depth_unit(dtype: np.dtype | type) -> str:
@@ -254,6 +268,12 @@ class VideoEncoderConfig:
         elif self.vcodec == "h264_qsv":
             set_if("global_quality", self.crf)
             set_if("preset", self.preset)
+        elif self.vcodec == "ffv1":
+            # Lossless intra-only codec: no crf/preset. Slices enable multithreaded encoding and
+            # decoding at no size cost.
+            if "slices" not in self.extra_options:
+                set_if("slices", FFV1_DEFAULT_SLICES)
+            set_if("threads", encoder_threads)
         else:
             set_if("crf", self.crf)
             set_if("preset", self.preset)
@@ -286,22 +306,65 @@ def rgb_encoder_defaults() -> RGBEncoderConfig:
 class DepthEncoderConfig(VideoEncoderConfig):
     """Encoder configuration for depth-map streams.
 
-    Inherits the full :class:`VideoEncoderConfig` surface (codec, GOP, CRF,
-    preset, ``extra_options``…) and adds the parameters of the depth quantizer.
-    Defaults flip ``vcodec`` to ``"hevc"`` (Main 12 profile) and ``pix_fmt`` to
-    ``"gray12le"``.
+    Inherits the full :class:`VideoEncoderConfig` surface (codec, GOP, ``extra_options``…)
+    and adds the parameters of the optional depth quantizer.
+
+    The default is lossless: FFV1 with 16-bit grayscale (``gray16le``) stores ``uint16``
+    millimetres as-is (float metres are rounded to the nearest millimetre). Quantization
+    only applies to pixel formats with fewer than 16 bits, e.g. the legacy HEVC Main 12
+    setup returned by :func:`legacy_depth_encoder`: depth is then mapped to codes with
+    ``depth_min`` / ``depth_max`` / ``shift`` / ``use_log``, which is lossy (clipped to
+    ``[depth_min, depth_max]``). Those parameters stay ``None`` for 16-bit formats, and
+    missing ones are filled with the historical defaults for lower bit depths.
     """
 
-    vcodec: str = "hevc"  # Video codec name. Defaults to HEVC Main 12 (a 12-bit-capable codec).
-    pix_fmt: str = "gray12le"  # Pixel format. Defaults to 12-bit grayscale.
-    extra_options: dict[str, Any] = field(default_factory=lambda: {"x265-params": "lossless=1"})
+    vcodec: str = "ffv1"  # Video codec name. Defaults to FFV1 (lossless, 16-bit capable).
+    pix_fmt: str = "gray16le"  # Pixel format. 16-bit grayscale stores depth losslessly.
+    g: int | None = 1  # GOP size. FFV1 is intra-only, 1 makes every frame a keyframe.
+    crf: int | float | None = None  # Unused by FFV1 (lossless).
 
-    depth_min: float = DEFAULT_DEPTH_MIN  # Minimum depth in meters, mapped to the lowest quantum.
-    depth_max: float = DEFAULT_DEPTH_MAX  # Maximum depth in meters, mapped to the highest quantum.
-    shift: float = DEFAULT_DEPTH_SHIFT  # Pre-log offset in meters for numerical stability near zero.
-    use_log: bool = DEFAULT_DEPTH_USE_LOG  # Use logarithmic quantization (True) or linear (False).
+    # Quantization parameters, only used when pix_fmt has fewer than 16 bits.
+    depth_min: float | None = None  # Minimum depth in meters, mapped to the lowest quantum.
+    depth_max: float | None = None  # Maximum depth in meters, mapped to the highest quantum.
+    shift: float | None = None  # Pre-log offset in meters for numerical stability near zero.
+    use_log: bool | None = None  # Use logarithmic quantization (True) or linear (False).
 
     _DEFAULT_CHANNELS: ClassVar[int] = 1
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        params = (self.depth_min, self.depth_max, self.shift, self.use_log)
+        if not self.is_quantized:
+            if any(p is not None for p in params):
+                logger.warning(
+                    f"Depth quantization parameters are ignored with pix_fmt={self.pix_fmt!r}: "
+                    "depth is stored losslessly as uint16 millimetres."
+                )
+                self.depth_min = self.depth_max = self.shift = self.use_log = None
+            return
+        self.depth_min = DEFAULT_DEPTH_MIN if self.depth_min is None else self.depth_min
+        self.depth_max = DEFAULT_DEPTH_MAX if self.depth_max is None else self.depth_max
+        self.shift = DEFAULT_DEPTH_SHIFT if self.shift is None else self.shift
+        self.use_log = DEFAULT_DEPTH_USE_LOG if self.use_log is None else self.use_log
+
+    @property
+    def bits(self) -> int:
+        """Bit depth of ``pix_fmt`` (16 for ``gray16le``, 12 for ``gray12le``)."""
+        return pix_fmt_bits(self.pix_fmt)
+
+    @property
+    def is_quantized(self) -> bool:
+        """Whether depth is quantized before encoding (pixel formats with fewer than 16 bits)."""
+        return self.bits < 16
+
+    def quantization_params(self) -> tuple[float, float, float, bool]:
+        """``(depth_min, depth_max, shift, use_log)``, falling back to the legacy defaults when unset."""
+        return (
+            DEFAULT_DEPTH_MIN if self.depth_min is None else self.depth_min,
+            DEFAULT_DEPTH_MAX if self.depth_max is None else self.depth_max,
+            DEFAULT_DEPTH_SHIFT if self.shift is None else self.shift,
+            DEFAULT_DEPTH_USE_LOG if self.use_log is None else self.use_log,
+        )
 
     @classmethod
     def _kwargs_from_video_info(cls, video_info: dict | None) -> dict[str, Any]:
@@ -319,8 +382,27 @@ class DepthEncoderConfig(VideoEncoderConfig):
 
 
 def depth_encoder_defaults() -> DepthEncoderConfig:
-    """Return a :class:`DepthEncoderConfig` with depth-camera defaults."""
+    """Return a :class:`DepthEncoderConfig` with depth-camera defaults (lossless FFV1, 16-bit)."""
     return DepthEncoderConfig()
+
+
+def legacy_depth_encoder() -> DepthEncoderConfig:
+    """Return the depth encoder used before 16-bit storage became the default.
+
+    Depth is quantized to 12-bit logarithmic codes over ``[0.01, 10]`` m, then encoded with
+    lossless HEVC Main 12. Lossy (clipping and quantization), but the smallest option on clean,
+    simulated depth.
+    """
+    return DepthEncoderConfig(
+        vcodec="hevc",
+        pix_fmt=DEFAULT_DEPTH_PIX_FMT,
+        g=2,
+        extra_options={"x265-params": "lossless=1"},
+        depth_min=DEFAULT_DEPTH_MIN,
+        depth_max=DEFAULT_DEPTH_MAX,
+        shift=DEFAULT_DEPTH_SHIFT,
+        use_log=DEFAULT_DEPTH_USE_LOG,
+    )
 
 
 def is_depth_map(feature: dict | None) -> bool:

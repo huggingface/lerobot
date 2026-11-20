@@ -42,6 +42,7 @@ from lerobot.configs import (
 
 from .compute_stats import compute_episode_stats
 from .dataset_metadata import LeRobotDatasetMetadata
+from .depth_utils import warn_once
 from .feature_utils import (
     get_hf_features_from_features,
     validate_episode_buffer,
@@ -49,6 +50,7 @@ from .feature_utils import (
 )
 from .image_writer import AsyncImageWriter, write_image
 from .io_utils import (
+    depth_image_for_storage,
     embed_images,
     get_file_size_in_mb,
     load_episodes,
@@ -233,8 +235,18 @@ class DatasetWriter:
                 if depth_key not in frame:
                     continue
                 info = self._meta.features[depth_key].setdefault("info", {})
+                depth_dtype = np.asarray(frame[depth_key]).dtype
                 if info.get("depth_unit") is None:
-                    info["depth_unit"] = infer_depth_unit(np.asarray(frame[depth_key]).dtype)
+                    info["depth_unit"] = infer_depth_unit(depth_dtype)
+                if (
+                    self._meta.features[depth_key]["dtype"] == "video"
+                    and np.issubdtype(depth_dtype, np.floating)
+                    and not self._depth_encoder.is_quantized
+                ):
+                    warn_once(
+                        f"'{depth_key}': float depth is stored in the video as uint16 millimetres (±0.5 mm). "
+                        "To keep float32 values exactly, declare this feature as an `image` instead of a `video`."
+                    )
 
         # Start streaming encoder on first frame of episode
         if frame_index == 0 and self._streaming_encoder is not None:
@@ -443,6 +455,11 @@ class DatasetWriter:
         # Use metadata features as the authoritative schema
         hf_features = get_hf_features_from_features(self._meta.features)
         ep_dict = {key: episode_buffer[key] for key in hf_features}
+        # Depth images are written as TIFF while recording; uint16 ones are stored as PNG16.
+        for key in self._meta.depth_keys:
+            if key in ep_dict and self._meta.features[key]["dtype"] == "image":
+                with concurrent.futures.ThreadPoolExecutor() as pool:
+                    ep_dict[key] = list(pool.map(depth_image_for_storage, ep_dict[key]))
         ep_dataset = datasets.Dataset.from_dict(ep_dict, features=hf_features, split="train")
         ep_dataset = embed_images(ep_dataset)
         ep_num_frames = len(ep_dataset)

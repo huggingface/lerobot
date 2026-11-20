@@ -17,6 +17,7 @@
 Depth encoding/decoding helpers for :class:`DepthEncoderConfig`.
 """
 
+import logging
 import math
 
 import av
@@ -32,15 +33,23 @@ from lerobot.configs.video import (
     DEFAULT_DEPTH_USE_LOG,
     DEPTH_METER_UNIT,
     DEPTH_MILLIMETER_UNIT,
-    DEPTH_QMAX,
+    DepthEncoderConfig,
     infer_depth_unit,
+    pix_fmt_bits,
 )
 
 from .image_writer import squeeze_single_channel
 from .pyav_utils import write_u16_plane
 
+logger = logging.getLogger(__name__)
+
 MM_PER_METRE = 1000.0
 _UINT16_MAX = 65535
+
+
+def depth_qmax(pix_fmt: str) -> int:
+    """Highest code of *pix_fmt* (4095 for ``gray12le``, 65535 for ``gray16le``)."""
+    return (1 << pix_fmt_bits(pix_fmt)) - 1
 
 
 def _validate_log_quant_params(depth_min: float, shift: float) -> None:
@@ -74,7 +83,7 @@ def quantize_depth(
     video_backend: str | None = "pyav",
     input_unit: str = "auto",
 ) -> NDArray[np.uint16] | av.VideoFrame:
-    """Quantize depth to 12-bit codes (``uint16``, values ``0…DEPTH_QMAX``).
+    """Quantize depth to integer codes (``uint16``, values ``0…qmax`` where ``qmax`` follows ``pix_fmt``).
 
     Depth maps are packed into 12-bit integer frames so they fit in standard
     high-bit-depth pixel formats (e.g. ``yuv420p12le`` / ``gray12le``)
@@ -96,7 +105,7 @@ def quantize_depth(
     Args:
         depth: Depth map; ``torch.Tensor`` is moved to CPU for conversion.
         depth_min: Depth (metres) at quantum ``0``.
-        depth_max: Depth (metres) at quantum :data:`DEPTH_QMAX`.
+        depth_max: Depth (metres) at the highest code of ``pix_fmt``.
         shift: Depth shift (metres); used in log mode. Must satisfy ``depth_min + shift > 0``.
         use_log: If ``True`` (default), quantize in log space.
         video_backend: Video backend to use for encoding. Defaults to "pyav".
@@ -104,7 +113,7 @@ def quantize_depth(
 
     Returns:
         ``numpy.ndarray``, ``dtype=uint16``, same shape as ``depth``, values in
-        ``[0, DEPTH_QMAX]``.
+        ``[0, qmax]`` (4095 for the default ``gray12le``).
 
     Raises:
         ValueError: If ``input_unit`` is not ``"auto"``, ``"mm"``, or ``"m"``.
@@ -141,7 +150,8 @@ def quantize_depth(
     else:
         norm = (depth_f - depth_min_u) / (depth_max_u - depth_min_u)
 
-    quantized = np.rint(norm * DEPTH_QMAX).clip(0, DEPTH_QMAX).astype(np.uint16, copy=False)
+    qmax = depth_qmax(pix_fmt)
+    quantized = np.rint(norm * qmax).clip(0, qmax).astype(np.uint16, copy=False)
 
     if video_backend == "pyav":
         frame = av.VideoFrame.from_ndarray(quantized, format=pix_fmt)
@@ -176,10 +186,11 @@ def dequantize_depth(
     Output layout is determined by ``output_channel_last``.
 
     Args:
-        quantized: 12-bit codes in ``[0, DEPTH_QMAX]``. ``np.ndarray``,
+        quantized: Codes in ``[0, qmax]`` (``qmax`` follows ``pix_fmt``). ``np.ndarray``,
             ``av.VideoFrame``, or ``torch.Tensor`` (any integer or float dtype).
         depth_min, depth_max, shift, use_log: Same as :func:`quantize_depth` (metres).
-        pix_fmt: Pixel format used to extract the plane from an ``av.VideoFrame``.
+        pix_fmt: Pixel format the codes were stored with: sets ``qmax`` and is used to extract
+            the plane from an ``av.VideoFrame``.
         output_unit: ``"mm"`` returns ``uint16`` millimetres (rint, clip
             ``[0, 65535]``) when returning a numpy array, or ``float32`` mm when
             ``output_tensor=True``. ``"m"`` returns ``float32`` metres in
@@ -204,16 +215,17 @@ def dequantize_depth(
         quantized = quantized.to_ndarray(format=pix_fmt)
 
     # Compute the scale and offset first.
+    qmax = depth_qmax(pix_fmt)
     depth_min_m = float(depth_min)
     depth_max_m = float(depth_max)
     shift_m = float(shift)
     if use_log:
         log_min = math.log(depth_min_m + shift_m)
         log_max = math.log(depth_max_m + shift_m)
-        scale = (log_max - log_min) / DEPTH_QMAX
+        scale = (log_max - log_min) / qmax
         offset = log_min
     else:
-        scale = (depth_max_m - depth_min_m) / DEPTH_QMAX
+        scale = (depth_max_m - depth_min_m) / qmax
         offset = depth_min_m
 
     # ── Torch path: stay on the input device, single fp32 allocation. ────────
@@ -265,3 +277,68 @@ def dequantize_depth(
         # torch.uint16 support is very limited; return float32 millimetres.
         return torch.from_numpy(buf)
     return buf.astype(np.uint16, copy=False)
+
+
+_warned_messages: set[str] = set()
+
+
+def warn_once(message: str) -> None:
+    """Log *message* as a warning the first time it is seen in this process."""
+    if message not in _warned_messages:
+        _warned_messages.add(message)
+        logger.warning(message)
+
+
+def depth_to_uint16_mm(depth: NDArray[np.integer] | NDArray[np.floating]) -> NDArray[np.uint16]:
+    """Convert a depth map to ``uint16`` millimetres for lossless 16-bit storage.
+
+    ``uint16`` input is assumed to be millimetres and returned as-is. Floating-point input is
+    assumed to be metres and rounded to the nearest millimetre; non-finite values (NaN,
+    ``±inf``) become ``0`` (no reading) and values beyond 65.535 m are clipped. Other integer
+    types are clipped to ``[0, 65535]``.
+    """
+    if depth.dtype == np.uint16:
+        return depth
+    if np.issubdtype(depth.dtype, np.floating):
+        metres = np.nan_to_num(depth.astype(np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        return np.rint(metres * MM_PER_METRE).clip(0, _UINT16_MAX).astype(np.uint16)
+    return depth.clip(0, _UINT16_MAX).astype(np.uint16)
+
+
+def encode_depth_frame(
+    depth: NDArray[np.integer] | NDArray[np.floating] | torch.Tensor, encoder: DepthEncoderConfig
+) -> av.VideoFrame:
+    """Turn a depth map into the ``av.VideoFrame`` stored by *encoder*.
+
+    16-bit pixel formats store ``uint16`` millimetres losslessly (see :func:`depth_to_uint16_mm`).
+    Lower bit depths quantize depth with the encoder parameters (:func:`quantize_depth`), which is
+    lossy: a warning is logged once per setting.
+    """
+    if isinstance(depth, torch.Tensor):
+        depth = depth.detach().cpu().numpy()
+    depth = squeeze_single_channel(np.asarray(depth))
+
+    if not encoder.is_quantized:
+        codes = np.ascontiguousarray(depth_to_uint16_mm(depth))
+        frame = av.VideoFrame.from_ndarray(codes, format=encoder.pix_fmt)
+        write_u16_plane(frame.planes[0], codes)
+        return frame
+
+    depth_min, depth_max, shift, use_log = encoder.quantization_params()
+    warn_once(
+        f"Depth is quantized to {encoder.bits}-bit {'logarithmic' if use_log else 'linear'} codes over "
+        f"[{depth_min}, {depth_max}] m (pix_fmt={encoder.pix_fmt!r}): this is lossy and clips depth outside "
+        "that range. Use the default DepthEncoderConfig() (FFV1, gray16le) for lossless storage."
+    )
+    frame = quantize_depth(
+        depth,
+        depth_min=depth_min,
+        depth_max=depth_max,
+        shift=shift,
+        use_log=use_log,
+        pix_fmt=encoder.pix_fmt,
+        video_backend="pyav",
+    )
+    if not isinstance(frame, av.VideoFrame):  # quantize_depth returns a frame for video_backend="pyav"
+        raise TypeError(f"Expected an av.VideoFrame, got {type(frame).__name__}")
+    return frame

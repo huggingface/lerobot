@@ -28,7 +28,13 @@ pytest.importorskip("av", reason="av is required (install lerobot[dataset])")
 
 import av  # noqa: E402
 
-from lerobot.configs import VALID_VIDEO_CODECS, DepthEncoderConfig, RGBEncoderConfig, VideoEncoderConfig
+from lerobot.configs import (
+    VALID_VIDEO_CODECS,
+    DepthEncoderConfig,
+    RGBEncoderConfig,
+    VideoEncoderConfig,
+    legacy_depth_encoder,
+)
 from lerobot.datasets.image_writer import write_image
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.pyav_utils import get_codec
@@ -104,7 +110,7 @@ def _encode_video(
     ``depth=False`` writes uint8 RGB PNG noise and encodes with ``cfg``
     (defaulting to the library default). ``depth=True`` writes synthetic uint16
     depth TIFFs and encodes with ``cfg`` or a default :class:`DepthEncoderConfig`
-    (HEVC Main 12 / ``gray12le``).
+    (FFV1 / ``gray16le``).
     """
     imgs_dir = path.parent / f"imgs_{path.stem}"
     if depth:
@@ -728,12 +734,11 @@ class TestFromVideoInfo:
 class TestEncodeDepthVideoFrames:
     """Depth mirror of :class:`TestEncodeVideoFrames`.
 
-    Exercises ``encode_video_frames`` end-to-end through
-    :class:`DepthEncoderConfig` (HEVC Main 12 / ``gray12le``) on synthetic
-    uint16 depth TIFFs.
+    Exercises ``encode_video_frames`` end-to-end through the default
+    :class:`DepthEncoderConfig` (FFV1 / ``gray16le``) on synthetic uint16 depth
+    TIFFs, and through :func:`legacy_depth_encoder` (HEVC Main 12 / ``gray12le``).
     """
 
-    @require_hevc
     def test_produces_readable_file(self, tmp_path):
         video_path = _encode_video(tmp_path / "out.mp4", depth=True)
 
@@ -741,10 +746,23 @@ class TestEncodeDepthVideoFrames:
         info = get_video_info(video_path, video_encoder=DepthEncoderConfig())
         assert info["video.height"] == 64
         assert info["video.width"] == 96
-        assert info["video.codec"] == "hevc"
-        assert info["video.pix_fmt"] == "gray12le"
+        assert info["video.codec"] == "ffv1"
+        assert info["video.pix_fmt"] == "gray16le"
         assert info["video.channels"] == 1
         assert info["is_depth_map"] is True
+        # 16-bit storage is not quantized: no quantization parameters are recorded.
+        assert info["video.depth_max"] is None
+
+    @require_hevc
+    def test_legacy_encoder_produces_readable_file(self, tmp_path):
+        cfg = legacy_depth_encoder()
+        video_path = _encode_video(tmp_path / "out.mp4", cfg=cfg, depth=True)
+
+        info = get_video_info(video_path, video_encoder=cfg)
+        assert info["video.codec"] == "hevc"
+        assert info["video.pix_fmt"] == "gray12le"
+        assert info["video.depth_max"] == 10.0
+        assert info["video.use_log"] is True
 
     @require_hevc
     def test_frame_count_and_duration_match_input(self, tmp_path):
@@ -776,7 +794,6 @@ class TestEncodeDepthVideoFrames:
 
         assert video_path.read_bytes() == sentinel
 
-    @require_hevc
     def test_overwrite_true_replaces_existing_file(self, tmp_path):
         imgs_dir = tmp_path / "imgs"
         _write_depth_frames(imgs_dir)
@@ -787,7 +804,7 @@ class TestEncodeDepthVideoFrames:
 
         info = get_video_info(video_path, video_encoder=DepthEncoderConfig())
         assert info["video.height"] == 64
-        assert info["video.pix_fmt"] == "gray12le"
+        assert info["video.pix_fmt"] == "gray16le"
         assert info["is_depth_map"] is True
 
     @require_hevc
