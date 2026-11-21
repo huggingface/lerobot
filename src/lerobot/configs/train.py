@@ -383,8 +383,8 @@ class TrainPipelineConfig(HubMixin):
         ):
             raise ValueError("'repo_id' argument missing. Please specify it to push the model to the hub.")
 
-        if self.save_checkpoint_to_hub and not (self.policy is not None and self.policy.repo_id):
-            raise ValueError("save_checkpoint_to_hub requires --policy.repo_id.")
+        if self.save_checkpoint_to_hub and (self.is_reward_model_training or not active_cfg.repo_id):
+            raise ValueError("save_checkpoint_to_hub requires --policy.repo_id on a policy training run.")
 
         self._validate_distributed()
 
