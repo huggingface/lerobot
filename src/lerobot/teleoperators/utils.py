@@ -41,9 +41,12 @@ def make_teleoperator_from_config(
         from lerobot.processor.base_input_mapping import BaseInputMappingStep
 
         from .composite import CompositeTeleoperator, CompositeTeleoperatorConfig
+        from .gamepad import GamepadTeleop
 
         config = cast(CompositeTeleoperatorConfig, config)
         base = make_teleoperator_from_config(config.base)
+        if isinstance(base, GamepadTeleop) and base.config.use_gripper:
+            raise ValueError("A gamepad base input requires --teleop.base.use_gripper=false.")
         mapping_type = BaseInputMappingStep.get_known_choices().get(base.name)
         mapping = config.mapping
         if mapping is None:
