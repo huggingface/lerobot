@@ -179,7 +179,7 @@ def test_state_must_be_degrees() -> None:
     obs = fake_so101_observation(0, n_views=1)
     obs[OBS_STATE] = torch.tensor([[2048.0, 1024.0, 3000.0, 2048.0, 2048.0, 30.0]])
     with pytest.raises(ValueError, match="use_degrees=True"):
-        policy.select_action(obs)
+        policy.predict_action_chunk(obs)
 
 
 @pytest.mark.parametrize(
@@ -237,30 +237,35 @@ def test_so101_processors_skip_the_pose_and_command_steps() -> None:
     step = next(s for s in pre.steps if isinstance(s, PraxisTileViewsProcessorStep))
     assert (step.fit_rule, step.tile_height, step.tile_width) == ("so101", 288, 416)
     targets = torch.tensor([[1.0, -99.0, 94.0, 69.0, 0.5, 20.0]])
-    assert torch.equal(post(targets), targets)
+    assert torch.equal(post({ACTION: targets})[ACTION], targets)
+
+
+def _so101_stack(steps: range, **kwargs) -> dict:
+    """The so101 observations of ``steps`` as one ``(1, T, ...)`` stack, oldest first."""
+    since = [fake_so101_observation(s, **kwargs) for s in steps]
+    return {
+        key: torch.stack([obs[key][0] for obs in since])[None] if isinstance(value, torch.Tensor) else value
+        for key, value in since[0].items()
+    }
 
 
 @pytest.mark.parametrize("n_views", [2, 1])
-def test_select_action_matches_the_praxis_so101_session_bitwise(n_views: int) -> None:
+def test_predict_action_chunk_matches_the_praxis_so101_session_bitwise(n_views: int) -> None:
     """The LeRobot glue (tiles, joints, history, seeds) gives the praxis joint targets, bit for bit."""
     policy = make_tiny_so101_policy(seed=1, n_views=n_views)
     reference = _reference_session(policy, n_views)
     pre, post = make_pre_post_processors(policy.config, None)
-    observations: list[dict] = []
+    observations = [fake_so101_observation(step, n_views=n_views) for step in range(22)]
     policy.reset()
-    actions: list[torch.Tensor] = []
-    for step in range(22):  # 21 rows of the first chunk, then the first row of the second
-        obs = fake_so101_observation(step, n_views=n_views)
-        observations.append(obs)
-        command = post(policy.select_action(pre(obs)))
-        assert command.shape == (1, SO101_JOINT_DIM)
-        actions.append(command[0])
+    # The first chunk (21 rows), then the second from the 21 frames executed after it.
+    first = post(policy.predict_action_chunk(pre(observations[0])))[ACTION][0]
+    second = post(policy.predict_action_chunk(pre(_so101_stack(range(1, 22), n_views=n_views))))[ACTION][0]
     res0 = reference.step(_reference_obs(observations[:1], n_views))
     res1 = reference.step(_reference_obs(observations[:22], n_views))
     assert len(res0.commands) == 21 and len(res1.commands) == 24 and res1.depth == 1
-    expected = [c["joints"] for c in res0.commands] + [res1.commands[0]["joints"]]
-    for step, (got, want) in enumerate(zip(actions, expected, strict=True)):
-        np.testing.assert_array_equal(got.numpy(), want, err_msg=f"step {step}")
+    for got, res in ((first, res0), (second, res1)):
+        assert got.shape == (len(res.commands), SO101_JOINT_DIM)
+        np.testing.assert_array_equal(got.numpy(), np.stack([c["joints"] for c in res.commands]))
     assert policy.sessions()[0].state.stream.depth == 1
 
 
@@ -271,11 +276,10 @@ def test_so101_raw_frames_match_the_pipeline_path() -> None:
     pre, post = make_pre_post_processors(with_pipe.config, None)
     with_pipe.reset()
     raw.reset()
-    for step in range(22):
-        obs = fake_so101_observation(step, seed=1)
-        a = post(with_pipe.select_action(pre(obs)))
-        b = raw.select_action(obs)
-        assert torch.equal(a, b), f"step {step}"
+    for obs in (fake_so101_observation(0, seed=1), _so101_stack(range(1, 22), seed=1)):
+        a = post(with_pipe.predict_action_chunk(pre(obs)))[ACTION]
+        b = raw.predict_action_chunk(obs)[ACTION]
+        assert torch.equal(a, b)
     # The preprocessor's tiles stayed tensors; the raw frames became the bytes of the canvas rule.
     assert isinstance(with_pipe.sessions()[0].history[-1][0][0], torch.Tensor)
     assert isinstance(raw.sessions()[0].history[-1][0][0], np.ndarray)
@@ -284,9 +288,8 @@ def test_so101_raw_frames_match_the_pipeline_path() -> None:
 def test_so101_chunk_api_and_prediction_split() -> None:
     policy = make_tiny_so101_policy(seed=5)
     policy.reset()
-    chunk = policy.predict_action_chunk(fake_so101_observation(0))
-    assert chunk.shape == (1, 24, SO101_JOINT_DIM)
-    assert torch.equal(chunk[0, 20], chunk[0, 23])  # 21 real rows, padded with the last one
+    chunk = policy.predict_action_chunk(fake_so101_observation(0))[ACTION]
+    assert chunk.shape == (1, 21, SO101_JOINT_DIM)  # the first chunk of a context window
     # The predicted frames split at the width of each view: a 1280 x 720 and a 640 x 480 camera.
     shapes = {SO101_CAMERA_KEYS[0]: (3, 720, 1280), SO101_CAMERA_KEYS[1]: (3, 480, 640)}
     policy = make_tiny_so101_policy(seed=5, return_prediction=True)
@@ -295,8 +298,8 @@ def test_so101_chunk_api_and_prediction_split() -> None:
     rng = np.random.default_rng(0)
     for key, shape in shapes.items():
         obs[key] = torch.from_numpy(rng.integers(0, 256, shape, dtype=np.uint8)).float()[None] / 255
-    out = policy.select_action(obs)
-    assert isinstance(out, dict) and tuple(out[ACTION].shape) == (1, SO101_JOINT_DIM)
+    out = policy.predict_action_chunk(obs)
+    assert tuple(out[ACTION].shape) == (1, 21, SO101_JOINT_DIM)
     frames = out["prediction"]["observation"]
     assert [tuple(frames[k].shape[-2:]) for k in SO101_CAMERA_KEYS] == [(224, 416), (224, 288)]
 
@@ -312,7 +315,7 @@ def test_so101_targets_start_at_the_rest_pose_units() -> None:
     """The targets are absolute joints in degrees and a gripper.pos between the calibrated readings."""
     policy = make_tiny_so101_policy(seed=7, n_views=1, grip_closed=2.0, grip_open=40.0)
     policy.reset()
-    chunk = policy.predict_action_chunk(fake_so101_observation(0, n_views=1))[0].numpy()
+    chunk = policy.predict_action_chunk(fake_so101_observation(0, n_views=1))[ACTION][0].numpy()
     assert np.all((chunk[:, 5] >= 2.0) & (chunk[:, 5] <= 40.0))
     # The joints are the anchor (the rest pose) plus a bounded move: the q99 range of the head.
     q01 = np.array(policy.config.model_config["normalization"]["action_q01"][:5])

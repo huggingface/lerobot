@@ -16,7 +16,7 @@ Use `--profile_mode=inference|training|both` (default `both`), `--warmup` (3), `
 
 `result.json` holds raw latency samples, median and p95 (ms), peak allocated/reserved CUDA memory (bytes), and policy, dataset, commit, device, dtype, batch size and configuration metadata (with a fingerprint for comparing setups).
 
-- **Inference:** reset policy state and call `select_action` per sample, so action-queue hits never make it look faster. LingBot keeps its fixed per-episode prompt.
+- **Inference:** reset policy state and call `predict_action_chunk` on the frames each policy reads at inference (`inference_deltas`), so every call generates a chunk. LingBot keeps its fixed per-episode prompt.
 - **Training:** reuse `lerobot_train.update_policy` (backward, clipping, optimizer, scheduler). Gaussian actor uses the SAC update.
 - **Timing:** excludes downloads, setup, preprocessing, batch copies, warmup and tracing; the accelerator is synchronized around each call. This measures model calls on a fixed batch, not data throughput or task success.
 
