@@ -54,7 +54,7 @@ def make_xvla_pre_post_processors(
     dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,
 ) -> tuple[
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
-    PolicyProcessorPipeline[PolicyAction, PolicyAction],
+    PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
 ]:
     """
     Build the LeRobot processor pipelines for XVLA.
@@ -469,7 +469,7 @@ class XVLARotation6DToAxisAngleProcessorStep(PolicyActionProcessorStep):
 
 def make_xvla_libero_pre_post_processors() -> tuple[
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
-    PolicyProcessorPipeline[PolicyAction, PolicyAction],
+    PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
 ]:
     """
     Build the LeRobot processor pipelines for XVLA with LIBERO environment.
@@ -484,7 +484,7 @@ def make_xvla_libero_pre_post_processors() -> tuple[
         PolicyProcessorPipeline[dict[str, Any], dict[str, Any]](
             steps=pre_processor_steps,
         ),
-        PolicyProcessorPipeline[PolicyAction, PolicyAction](
+        PolicyProcessorPipeline[dict[str, Any], dict[str, Any]](
             steps=post_processor_steps,
         ),
     )

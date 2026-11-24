@@ -210,7 +210,7 @@ class FastWAMConfig(PreTrainedConfig):
             context; language and proprioception condition only the video backbone, and
             the action expert reads all conditioning through the fused video keys.
         return_predicted_video (bool): Also return predicted camera frames from
-            `select_action` (for `--display_data`). Adds a video denoising pass per chunk.
+            `predict_action_chunk` (for `--display_data`). Adds a video denoising pass per chunk.
     """
 
     n_obs_steps: int = 1
