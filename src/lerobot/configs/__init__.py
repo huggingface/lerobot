@@ -23,6 +23,7 @@ from .parallelism import ParallelismConfig, world_size_from_env
 from .policies import PreTrainedConfig
 from .rewards import RewardModelConfig
 from .types import (
+    Deltas,
     FeatureType,
     NormalizationMode,
     PipelineFeatureType,
@@ -60,6 +61,7 @@ from .video import (
 
 __all__ = [
     # Types
+    "Deltas",
     "FeatureType",
     "NormalizationMode",
     "PipelineFeatureType",

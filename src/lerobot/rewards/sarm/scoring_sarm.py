@@ -23,6 +23,7 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 
+from lerobot.configs.types import FeatureType
 from lerobot.processor import PolicyProcessorPipeline
 from lerobot.utils.constants import POLICY_PREPROCESSOR_DEFAULT_NAME
 from lerobot.utils.import_utils import _av_available, _datasets_available
@@ -171,7 +172,7 @@ class SARMFrameScorer:
                 # Windows are clamped to the episode, as `LeRobotDataset` does for `delta_timestamps`.
                 windows = torch.tensor(
                     [
-                        delta_window(frame, config.observation_delta_indices, 0, num_frames)[0]
+                        delta_window(frame, config.training_deltas.observation[FeatureType.VISUAL], 0, num_frames)[0]
                         for frame in chunk
                     ]
                 )
