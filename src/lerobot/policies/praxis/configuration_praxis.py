@@ -21,7 +21,7 @@ from typing import Any
 
 import torch
 
-from lerobot.configs import NormalizationMode, PreTrainedConfig
+from lerobot.configs import Deltas, FeatureType, NormalizationMode, PreTrainedConfig
 from lerobot.optim import CosineDecayWithWarmupSchedulerConfig, LRSchedulerConfig, PraxisAdamWConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
 
@@ -413,17 +413,18 @@ class PraxisConfig(PreTrainedConfig):
         return self.window_frames
 
     @property
-    def observation_delta_indices(self) -> list[int]:
+    def training_deltas(self) -> Deltas:
         """The training window: `window_frames` consecutive frames from the sampled one."""
-        return list(range(self.window_frames))
+        window = range(self.window_frames)
+        return Deltas(
+            observation=dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), window),
+            action=window,
+        )
 
     @property
-    def action_delta_indices(self) -> list[int]:
-        return list(range(self.window_frames))
-
-    @property
-    def reward_delta_indices(self) -> None:
-        return None
+    def inference_deltas(self) -> Deltas:
+        """The current frame: the policy keeps the executed frames itself."""
+        return Deltas()
 
     @property
     def action_key(self) -> str:
