@@ -47,6 +47,8 @@ def make_teleoperator_from_config(
         base = make_teleoperator_from_config(config.base)
         if isinstance(base, GamepadTeleop) and base.config.use_gripper:
             raise ValueError("A gamepad base input requires --teleop.base.use_gripper=false.")
+        if isinstance(base, GamepadTeleop) and base.config.right_stick_axis is None:
+            base.right_stick_axis = "x"
         mapping_type = BaseInputMappingStep.get_known_choices().get(base.name)
         mapping = config.mapping
         if mapping is None:
