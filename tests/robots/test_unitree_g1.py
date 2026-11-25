@@ -301,9 +301,41 @@ class TestMakeRobotController:
         controller = LocomotionOnlyController()
         with patch("lerobot.controllers.make_robot_controller", return_value=controller) as make:
             robot = make_robot_from_config(config)
-        make.assert_called_once_with("unitree_g1", "GrootLocomotionController")
+        make.assert_called_once_with("unitree_g1", "GrootLocomotionController", config)
         assert isinstance(robot, ControlledRobot)
         assert robot.controller is controller
+
+    def test_controller_built_from_robot_config(self):
+        from lerobot.controllers import factory
+
+        class Configured:
+            @classmethod
+            def from_robot_config(cls, config):
+                instance = cls()
+                instance.config = config
+                return instance
+
+        config = object()
+        module = SimpleNamespace(Configured=Configured)
+        with (
+            patch.dict(factory.CONTROLLERS, {"unitree_g1": {"Configured": "configured_module"}}),
+            patch.object(factory.importlib, "import_module", return_value=module),
+        ):
+            assert factory.make_robot_controller("unitree_g1", "Configured", config).config is config
+            with pytest.raises(ValueError, match="configured from the robot config"):
+                factory.make_robot_controller("unitree_g1", "Configured")
+
+    def test_reset_places_sim_robot_at_controller_base_pose(self, make_robot):
+        from lerobot.controllers import ControlledRobot
+
+        factory, _ = make_robot
+        controller = LocomotionOnlyController()
+        controller.default_angles = np.zeros(NUM_MOTORS, dtype=np.float32)
+        controller.default_base_pose = np.array([0, 0, 0.8, 1, 0, 0, 0], dtype=np.float32)
+        robot = factory()
+        robot.reset = MagicMock()
+        ControlledRobot(robot, controller).reset()
+        assert robot.reset.call_args.kwargs["base_pose"] is controller.default_base_pose
 
 
 # ---------------------------------------------------------------------------

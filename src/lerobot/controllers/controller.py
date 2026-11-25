@@ -33,6 +33,10 @@ class RobotController(Protocol):
       own (SONIC echoes its last token), and its current values.
     - ``kp`` / ``kd``: PD gains written with the targets, and the robot's gains while it runs.
     - ``default_angles``: the home pose the robot eases into on connect and reset.
+    - ``default_base_pose``: the base pose a simulated robot is placed at on reset (G1 without the
+      elastic band: pelvis ``[x, y, z, qw, qx, qy, qz]``).
+    - ``from_robot_config(config)``: a classmethod the factory builds the controller with, for
+      controllers configured from the robot's config (SuperMimic's policy and clips).
     - ``supports_position_hold``: ``True`` when re-sending the last command holds the robot (SONIC's
       token keeps the decoder balancing; joystick velocities would keep it walking).
     """

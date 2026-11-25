@@ -19,7 +19,11 @@ import dataclasses
 import draccus
 import pytest
 
-from lerobot.robots.unitree_g1.config_unitree_g1 import UnitreeG1Config
+from lerobot.robots.unitree_g1.config_unitree_g1 import (
+    DEFAULT_SUPERMIMIC_POLICY,
+    SuperMimicControllerConfig,
+    UnitreeG1Config,
+)
 from lerobot.robots.unitree_g1.g1_embodiments import get_g1_embodiment
 from lerobot.robots.unitree_g1.g1_utils import (
     NUM_MOTORS,
@@ -125,6 +129,15 @@ def test_unknown_and_unsupported_configuration():
         UnitreeG1Config(embodiment="g1_23", gravity_compensation=True)
 
 
+def test_supermimic_defaults_to_published_policy_and_needs_motions():
+    with pytest.raises(ValueError, match="supermimic.motions"):
+        UnitreeG1Config(controller="SuperMimicController")
+    config = UnitreeG1Config(
+        controller="SuperMimicController", supermimic=SuperMimicControllerConfig(motions="clips")
+    )
+    assert config.supermimic.policy == DEFAULT_SUPERMIMIC_POLICY
+
+
 @pytest.mark.parametrize("controller", ["GrootLocomotionController", "HolosomaLocomotionController"])
 def test_g1_23_allows_lower_body_locomotion_controllers(controller):
     assert UnitreeG1Config(embodiment="g1_23", controller=controller).controller == controller
@@ -132,7 +145,7 @@ def test_g1_23_allows_lower_body_locomotion_controllers(controller):
 
 def test_embodiment_is_immutable():
     spec = get_g1_embodiment("g1_23")
-    assert spec.unsupported_controllers == frozenset({"SonicWholeBodyController"})
+    assert spec.unsupported_controllers == frozenset({"SonicWholeBodyController", "SuperMimicController"})
     assert not spec.supports_simulation
     assert not spec.supports_gravity_compensation
     with pytest.raises(dataclasses.FrozenInstanceError):
