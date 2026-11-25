@@ -20,7 +20,15 @@ from dataclasses import dataclass, field
 
 import torch
 
-from lerobot.configs import Deltas, FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
+from lerobot.configs import (
+    Deltas,
+    FeatureType,
+    FrameSampler,
+    NormalizationMode,
+    PolicyFeature,
+    PreTrainedConfig,
+    TrainingSampler,
+)
 from lerobot.optim import AdamWConfig, CosineAnnealingWithWarmupSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
@@ -253,10 +261,10 @@ class Evo1Config(PreTrainedConfig):
         )
 
     @property
-    def training_deltas(self) -> Deltas:
+    def training_sampler(self) -> TrainingSampler:
         # Trained on one-frame observation windows ([B, 1, ...]); served the current frame.
         current = {kind: [0] for kind in (FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV)}
-        return Deltas(observation=current, action=range(self.chunk_size))
+        return FrameSampler(Deltas(observation=current, action=range(self.chunk_size)))
 
     @property
     def inference_deltas(self) -> Deltas:

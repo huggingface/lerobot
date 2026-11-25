@@ -19,7 +19,7 @@ from typing import Any
 import torch
 from huggingface_hub import snapshot_download
 
-from lerobot.configs import Deltas, NormalizationMode, PreTrainedConfig
+from lerobot.configs import Deltas, FrameSampler, NormalizationMode, PreTrainedConfig, TrainingSampler
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 
 
@@ -102,8 +102,8 @@ class NATVLAConfig(PreTrainedConfig):
         )
 
     @property
-    def training_deltas(self) -> Deltas:
-        return Deltas(action=range(self.chunk_size))
+    def training_sampler(self) -> TrainingSampler:
+        return FrameSampler(Deltas(action=range(self.chunk_size)))
 
     @property
     def inference_deltas(self) -> Deltas:

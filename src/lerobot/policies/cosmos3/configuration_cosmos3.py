@@ -28,7 +28,14 @@ import draccus
 import torch
 from draccus.utils import DecodingError
 
-from lerobot.configs import Deltas, FeatureType, NormalizationMode, PreTrainedConfig
+from lerobot.configs import (
+    Deltas,
+    FeatureType,
+    FrameSampler,
+    NormalizationMode,
+    PreTrainedConfig,
+    TrainingSampler,
+)
 from lerobot.optim import AdamWConfig, WarmupStableDecaySchedulerConfig
 from lerobot.utils.constants import ACTION
 from lerobot.utils.import_utils import _transformers_available
@@ -546,10 +553,13 @@ class Cosmos3Config(PreTrainedConfig):
         )
 
     @property
-    def training_deltas(self) -> Deltas:
+    def training_sampler(self) -> TrainingSampler:
         # Future frames are video targets.
-        return Deltas(
-            observation={FeatureType.VISUAL: range(self.chunk_size + 1)}, action=range(self.chunk_size)
+        return FrameSampler(
+            Deltas(
+                observation={FeatureType.VISUAL: range(self.chunk_size + 1)}, action=range(self.chunk_size)
+            ),
+            drop_last=self.drop_n_last_frames,
         )
 
     @property
