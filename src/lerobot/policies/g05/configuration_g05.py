@@ -11,7 +11,15 @@ from typing import Any
 
 import torch
 
-from lerobot.configs import Deltas, FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
+from lerobot.configs import (
+    Deltas,
+    FeatureType,
+    FrameSampler,
+    NormalizationMode,
+    PolicyFeature,
+    PreTrainedConfig,
+    TrainingSampler,
+)
 from lerobot.optim import AdamWConfig, ConstantWithWarmupSchedulerConfig, LRSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
 
@@ -558,10 +566,10 @@ class G05Config(PreTrainedConfig):
         return ConstantWithWarmupSchedulerConfig(num_warmup_steps=self.scheduler_warmup_steps)
 
     @property
-    def training_deltas(self) -> Deltas:
+    def training_sampler(self) -> TrainingSampler:
         window = range(1 - self.n_obs_steps, 1)
         observation = dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), window)
-        return Deltas(observation=observation, action=range(self.chunk_size))
+        return FrameSampler(Deltas(observation=observation, action=range(self.chunk_size)))
 
     @property
     def inference_deltas(self) -> Deltas:

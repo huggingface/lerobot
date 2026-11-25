@@ -24,7 +24,14 @@ from huggingface_hub.utils import validate_repo_id
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LambdaLR
 
-from lerobot.configs import Deltas, FeatureType, NormalizationMode, PreTrainedConfig
+from lerobot.configs import (
+    Deltas,
+    FeatureType,
+    FrameSampler,
+    NormalizationMode,
+    PreTrainedConfig,
+    TrainingSampler,
+)
 from lerobot.optim import AdamWConfig, LRSchedulerConfig
 
 
@@ -258,7 +265,7 @@ class LaWAMConfig(PreTrainedConfig):
         )
 
     @property
-    def training_deltas(self) -> Deltas:
+    def training_sampler(self) -> TrainingSampler:
         # Future images are the LAM teacher's targets, spread evenly over the action horizon.
         if self.num_video_frames == 1:
             images = [0]
@@ -269,7 +276,7 @@ class LaWAMConfig(PreTrainedConfig):
                 for frame_idx in range(self.num_video_frames)
             ]
         observation = {FeatureType.VISUAL: images, FeatureType.STATE: [0], FeatureType.ENV: [0]}
-        return Deltas(observation=observation, action=range(self.action_horizon))
+        return FrameSampler(Deltas(observation=observation, action=range(self.action_horizon)))
 
     @property
     def inference_deltas(self) -> Deltas:

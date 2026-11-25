@@ -103,6 +103,25 @@ class Deltas:
             return observation.get(feature_type)
         return None
 
+    def windows(self, features: Mapping[str, FeatureType | None]) -> dict[str, tuple[int, ...]]:
+        """The offsets of every declared feature of ``features`` (key -> type), and of ``observation.action``.
+
+        Raises:
+            ValueError: If a window declared for one key has no feature, which would drop it silently.
+        """
+        named = [key for key in self.observation if not isinstance(key, FeatureType)]
+        if missing := sorted(key for key in named if key not in features):
+            raise ValueError(
+                f"The deltas declare frames of {missing}, which no feature maps to. Features: {sorted(features)}; "
+                "rename them with `--rename_map`."
+            )
+        windows = {
+            key: offsets for key, kind in features.items() if (offsets := self.of(key, kind)) is not None
+        }
+        if (offsets := self.of(OBS_ACTION)) is not None:
+            windows[OBS_ACTION] = offsets
+        return windows
+
 
 REMOVED_DELTA_PROPERTIES = (
     "observation_delta_indices",
@@ -117,9 +136,9 @@ def reject_removed_delta_properties(cls: type) -> None:
     """Fail at class definition for configs still declaring the removed ``*_delta_indices``."""
     if removed := [name for name in REMOVED_DELTA_PROPERTIES if name in vars(cls)]:
         raise TypeError(
-            f"{cls.__name__} defines {', '.join(removed)}, which were removed: declare the frames "
-            "a batch holds with the `training_deltas` and `inference_deltas` properties "
-            "(lerobot.configs.types.Deltas)."
+            f"{cls.__name__} defines {', '.join(removed)}, which were removed: declare what a training "
+            "sample holds with the `training_sampler` property (lerobot.configs.sampling) and what "
+            "inference receives with `inference_deltas` (lerobot.configs.types.Deltas)."
         )
 
 

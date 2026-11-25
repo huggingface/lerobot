@@ -35,7 +35,9 @@ from torch.utils.data import default_collate
 
 from lerobot.configs import parser
 from lerobot.configs.parallelism import world_size_from_env
+from lerobot.configs.sampling import FrameSampler
 from lerobot.configs.train import TrainPipelineConfig
+from lerobot.configs.types import Deltas, FeatureType
 from lerobot.datasets import make_dataset
 from lerobot.datasets.compute_stats import RunningQuantileStats
 from lerobot.distributed.factory import make_accelerator
@@ -143,15 +145,17 @@ def profile_sample_indices(policy_cfg: Any, batch_size: int) -> list[int]:
 def current_observation(batch: dict[str, Any], policy_cfg: Any) -> dict[str, Any]:
     """Select timestamp zero from raw training windows before inference preprocessing."""
     observation = {k: v for k, v in batch.items() if k != "action" and not k.startswith("action_")}
+    sampler = policy_cfg.training_sampler
+    deltas = sampler.deltas if isinstance(sampler, FrameSampler) else Deltas()
     for key, value in observation.items():
         if not key.startswith("observation.") or key.endswith("_is_pad"):
             continue
-        indices = policy_cfg.observation_delta_indices
-        if key.startswith("observation.image"):
-            indices = getattr(policy_cfg, "image_observation_delta_indices", None) or indices
-        elif key == "observation.state":
-            indices = getattr(policy_cfg, "state_observation_delta_indices", None) or indices
         feature = (getattr(policy_cfg, "input_features", None) or {}).get(key)
+        feature_type = feature.type if feature else None
+        if feature_type is None:
+            feature_type = FeatureType.VISUAL if key.startswith("observation.image") else FeatureType.STATE
+        offsets = deltas.of(key, feature_type)
+        indices = list(offsets) if offsets is not None else None
         feature_rank = len(feature.shape) if feature else (3 if key.startswith("observation.image") else 1)
         # The video reader already squeezes a singleton time window; tabular columns retain it.
         if indices is not None and value.ndim == feature_rank + 2:

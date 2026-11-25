@@ -21,7 +21,6 @@ import torch
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
-from lerobot.configs.types import Deltas, FeatureType
 from lerobot.lerobot_types import TransitionKey
 from lerobot.processor import PolicyProcessorPipeline, ProcessorStep
 from lerobot.rewards.sarm import (
@@ -86,7 +85,7 @@ class _FakeModel:
             image_key=IMAGE_KEY,
             state_key=STATE_KEY,
             n_obs_steps=4,
-            training_deltas=Deltas(observation={FeatureType.VISUAL: DELTAS}),
+            frame_offsets=DELTAS,
             uses_dual_heads=dual_heads,
             head_mode=head_mode,
             stride=stride,
