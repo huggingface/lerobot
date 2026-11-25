@@ -219,6 +219,7 @@ yam = [
     "lerobot[motorbridge-dep]",
     "lerobot[placo-dep]",
 ]
+maker = ["lerobot[robstride]", "lerobot[placo-dep]"]
 kinematics = ["lerobot[placo-dep]"]
 intelrealsense = [
     "pyrealsense2>=2.55.1.6486,<2.57.0 ; sys_platform != 'darwin'",
@@ -361,6 +362,7 @@ all = [
     "lerobot[reachy2]",
     "lerobot[rebot]",
     "lerobot[yam]",
+    "lerobot[maker]",
     "lerobot[kinematics]",
     "lerobot[intelrealsense]",
     "lerobot[diffusion]",
