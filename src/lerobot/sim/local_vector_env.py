@@ -438,7 +438,7 @@ class LocalVectorEnv(gym.vector.VectorEnv):
         if name == "_max_episode_steps":
             # The descriptor may come from another task, whose episode limit can differ: read this task's own.
             self._build()
-            return (self._max_steps[0],) * self.num_envs
+            return tuple(self._max_steps)
         if name == "task":
             return (self.task_group,) * self.num_envs
         if name == "task_description":
@@ -501,7 +501,7 @@ class LocalVectorEnv(gym.vector.VectorEnv):
         except BaseException:
             self._close_envs()
             raise
-        # A vector env has one limit, for all of its envs.
+        # A native batched simulator exposes one shared limit; separate envs expose their own limits.
         limits = [_max_episode_steps(env) for env in self._envs] * (self.num_envs if self._batched else 1)
         if None in limits:
             logger.warning(
@@ -538,7 +538,7 @@ class LocalVectorEnv(gym.vector.VectorEnv):
             name: (value.shape, value.dtype.name)
             for name, value in self._canonical_observation(observation_space.sample()).items()
         }
-        return _describe(self.config, self.tasks, observations, action_space.shape, self._max_steps[0])
+        return _describe(self.config, self.tasks, observations, action_space.shape, max(self._max_steps))
 
     def _reset_envs(self, seeds: list[int | None]) -> list[Any]:
         """Reset the simulators, one seed per env, and return each env's raw observation."""
