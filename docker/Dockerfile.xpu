@@ -1,0 +1,203 @@
+# Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Intel GPU / XPU image for LeRobot.
+#
+# This image provides an Intel GPU development environment for training,
+# evaluation, and model export workflows. PyTorch is installed from the
+# official PyTorch XPU wheel repository and pinned before LeRobot dependencies
+# are resolved. This prevents dependency resolution from replacing the XPU-
+# enabled build with incompatible CPU-only or CUDA wheels.
+#
+# Build:
+#   docker build -f docker/Dockerfile.xpu -t lerobot-xpu .
+#
+# Run:
+#   docker run -it --rm \
+#     --ipc=host \
+#     --shm-size=16gb \
+#     --device=/dev/dri \
+#     --group-add video \
+#     --group-add $(getent group render | cut -d: -f3) \
+#     lerobot-xpu
+#
+# Verify device visibility:
+#   python -c "import torch; print(torch.xpu.is_available())"
+
+ARG BASE_IMAGE=ubuntu:24.04
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="LeRobot XPU"
+LABEL org.opencontainers.image.description="LeRobot development environment with Intel XPU support"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    MUJOCO_GL=egl \
+    OMP_NUM_THREADS=4 \
+    ZES_ENABLE_SYSMAN=1
+
+# ------------------------------------------------------------------------------
+# Base utilities
+# ------------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gnupg \
+    wget \
+ && rm -rf /var/lib/apt/lists/*
+
+# ------------------------------------------------------------------------------
+# Intel GPU runtime.
+#
+# Installs the Level Zero, OpenCL, and compiler components required by Intel
+# GPU devices. The runtime packages are obtained from Intel's published Ubuntu
+# repositories and provide the userspace stack required by PyTorch XPU.
+# ------------------------------------------------------------------------------
+ARG REPOSITORY_URL=https://repositories.intel.com/gpu/ubuntu
+ARG REPOSITORY_NAME=intel-omix/
+ARG REPOSITORY_VERSION=0.1.0
+
+RUN . /etc/os-release \
+ && wget -qO - https://repositories.intel.com/gpu/intel-graphics.key \
+ | gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg \
+ && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] ${REPOSITORY_URL} ${VERSION_CODENAME}/${REPOSITORY_NAME}${REPOSITORY_VERSION} unified" \
+ | tee "/etc/apt/sources.list.d/intel-gpu-${VERSION_CODENAME}.list" \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      intel-gpu-compute-dev \
+      clinfo \
+ && rm -rf /var/lib/apt/lists/*
+
+# ------------------------------------------------------------------------------
+# System dependencies (Matches upstream Dockerfile.internal / Dockerfile.rocm)
+# ------------------------------------------------------------------------------
+RUN apt-get update \
+ && apt-get install -y --fix-missing --no-install-recommends \
+    build-essential \
+    cmake \
+    ffmpeg \
+    git \
+    git-lfs \
+    libavcodec-dev \
+    libavdevice-dev \
+    libavfilter-dev \
+    libavformat-dev \
+    libavutil-dev \
+    libegl1-mesa-dev \
+    libgl1-mesa-dev \
+    libgles2-mesa-dev \
+    libglib2.0-0 \
+    libosmesa6-dev \
+    libportaudio2 \
+    libsndfile1 \
+    libswresample-dev \
+    libswscale-dev \
+    libusb-1.0-0-dev \
+    pkg-config \
+    python3 \
+    python3-dev \
+    python3-pip \
+    python3-venv \
+    speech-dispatcher \
+    sudo \
+    udev \
+    unzip \
+    v4l-utils \
+ && git lfs install \
+ && rm -rf /var/lib/apt/lists/*
+
+# ------------------------------------------------------------------------------
+# uv
+# ------------------------------------------------------------------------------
+COPY --from=ghcr.io/astral-sh/uv:0.8.15 /uv /uvx /bin/
+
+# ------------------------------------------------------------------------------
+# Python virtual environment
+# ------------------------------------------------------------------------------
+ENV VIRTUAL_ENV=/opt/venv
+ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
+RUN python3 -m venv ${VIRTUAL_ENV}
+
+# ------------------------------------------------------------------------------
+# Install the Intel XPU-enabled PyTorch stack.
+#
+# These packages must be installed before resolving LeRobot dependencies.
+# Subsequent package installation steps may otherwise replace them with
+# non-XPU builds from package indexes.
+# ------------------------------------------------------------------------------
+RUN uv pip install \
+    --python ${VIRTUAL_ENV}/bin/python \
+    --no-cache \
+    torch \
+    torchvision \
+    torchaudio \
+    --index-url https://download.pytorch.org/whl/xpu
+
+# ------------------------------------------------------------------------------
+# Freeze accelerator-specific package versions.
+#
+# The generated constraints file records the installed PyTorch package versions
+# and is exported through UV_OVERRIDE and PIP_CONSTRAINT. Future package
+# installations are therefore constrained to the same torch, torchvision, and
+# torchaudio builds.
+# ------------------------------------------------------------------------------
+ARG XPU_OVERRIDES=/etc/xpu-overrides.txt
+RUN for pkg in torch torchvision torchaudio; do \
+      version=$(python -c "import importlib.metadata as m; print(m.version('$pkg'))" 2>/dev/null) \
+      && echo "$pkg==$version"; \
+    done > "${XPU_OVERRIDES}" || true \
+ && cat "${XPU_OVERRIDES}"
+
+ENV UV_OVERRIDE=${XPU_OVERRIDES} \
+    PIP_CONSTRAINT=${XPU_OVERRIDES}
+
+# ------------------------------------------------------------------------------
+# Non-root execution environment.
+# ------------------------------------------------------------------------------
+RUN groupadd -f render \
+ && groupadd -f video \
+ && useradd \
+      --create-home \
+      --shell /bin/bash \
+      -G sudo,video,render \
+      user_lerobot \
+ && echo "user_lerobot ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers \
+ && chown -R user_lerobot:user_lerobot /opt/venv
+
+WORKDIR /lerobot
+COPY --chown=user_lerobot:user_lerobot . /lerobot
+
+# ------------------------------------------------------------------------------
+# Install LeRobot and optional feature sets.
+# ------------------------------------------------------------------------------
+ARG LEROBOT_EXTRAS=all
+RUN uv pip install \
+    --python ${VIRTUAL_ENV}/bin/python \
+    --no-cache \
+    -e ".[${LEROBOT_EXTRAS}]"
+
+# ------------------------------------------------------------------------------
+# Validate the installed software stack.
+# ------------------------------------------------------------------------------
+RUN python -c "\
+import torch, torchvision, torchaudio; \
+print('torch', torch.__version__); \
+print('torchvision', torchvision.__version__); \
+print('torchaudio', torchaudio.__version__); \
+assert hasattr(torch, 'xpu'), 'XPU backend missing'; \
+import av; print('pyav OK'); \
+print('XPU torch stack OK')"
+
+USER user_lerobot
+WORKDIR /lerobot
+CMD ["/bin/bash"]
