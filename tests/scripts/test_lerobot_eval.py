@@ -384,3 +384,46 @@ def test_eval_policy_recording_across_batches(tmp_path: Path, n_envs, n_episodes
         assert dataset.meta.total_frames == expected * 3
     if n_envs > 1:
         assert len(list(recording_dir.iterdir())) == len(expected_per_env)
+
+
+@pytest.mark.parametrize("n_episodes", [1, 2])
+def test_eval_policy_records_only_requested_episodes(tmp_path, n_episodes):
+    inference_batch_sizes = []
+
+    class _Policy(_RecordingPolicy):
+        def select_action(self, observation):
+            inference_batch_sizes.append(observation[OBS_STATE].shape[0])
+            return torch.tensor([[0.75, 0.0], [-0.25, 0.0]])
+
+    PreTrainedPolicy.register(_Policy)
+    env = make_env(ToyEnvConfig(), n_envs=2)["reach"][0]
+    preprocessor, postprocessor = make_policy_processor_pipelines([], [])
+    recording_dir = tmp_path / "recordings"
+    try:
+        info = eval_policy(
+            env,
+            _Policy(),
+            env_preprocessor=PolicyProcessorPipeline(steps=[]),
+            env_postprocessor=PolicyProcessorPipeline(steps=[]),
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            n_episodes=n_episodes,
+            start_seed=4,
+            recording_dir=recording_dir,
+            env_features={
+                OBS_STATE: PolicyFeature(FeatureType.STATE, (2,)),
+                ACTION: PolicyFeature(FeatureType.ACTION, (2,)),
+            },
+            max_episode_steps=2,
+        )
+    finally:
+        env.close()
+
+    assert inference_batch_sizes and all(size == 2 for size in inference_batch_sizes)
+    assert [episode["seed"] for episode in info["per_episode"]] == list(range(4, 4 + n_episodes))
+    assert sorted(path.name for path in recording_dir.iterdir()) == [f"env_{i}" for i in range(n_episodes)]
+    for i in range(n_episodes):
+        root = recording_dir / f"env_{i}"
+        assert load_info(root).total_episodes == 1
+        dataset = LeRobotDataset(repo_id=f"eval_recording_env_{i}", root=root)
+        assert dataset[0][ACTION][0].item() == (0.75, -0.25)[i]
