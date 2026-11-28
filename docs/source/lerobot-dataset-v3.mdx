@@ -80,7 +80,7 @@ A core v3 principle is **decoupling storage from the user API**: data is stored 
 
 - **`meta/info.json`**: canonical schema (features, shapes/dtypes), FPS, codebase version, and **path templates** to locate data/video shards.
 - **`meta/stats.json`**: global feature statistics (mean/std/min/max) used for normalization; exposed as `dataset.meta.stats`.
-- **`meta/tasks.parquet`**: natural‑language task descriptions mapped to integer IDs for task‑conditioned policies.
+- **`meta/tasks.parquet`**: natural‑language task descriptions mapped to integer IDs for task‑conditioned policies. Each task is listed once, and its `task_index` equals its row position, starting from `0`; loading fails otherwise.
 - **`meta/episodes/`**: per‑episode records (lengths, tasks, offsets) stored as **chunked Parquet** for scalability.
 - **`data/`**: frame‑by‑frame **Parquet** shards; each file typically contains **many episodes**.
 - **`videos/`**: **MP4** shards per camera; each file typically contains **many episodes**.
