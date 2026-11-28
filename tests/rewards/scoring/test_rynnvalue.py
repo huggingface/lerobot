@@ -27,9 +27,9 @@ from lerobot.lerobot_types import TransitionKey
 from lerobot.processor import PolicyProcessorPipeline, ProcessorStep
 from lerobot.rewards import load_signal_descriptors, make_frame_scorer, score_dataset
 from lerobot.rewards.prediction import RemainingTimeOutput
+from lerobot.rewards.rynnvalue import RYNNVALUE_REMAINING_TIME_SIGNAL
 from lerobot.rewards.rynnvalue.configuration_rynnvalue import RynnValueConfig
 from lerobot.rewards.rynnvalue.scoring_rynnvalue import (
-    REMAINING_TIME_SIGNAL,
     RynnValueFrameScorer,
     make_rynnvalue_frame_scorer,
     select_anchor_indices,
@@ -174,10 +174,10 @@ def test_rynnvalue_frame_scorer_scores_prefixes_and_interpolates_remaining_time(
     assert encoder.batch_sizes == [2, 1]
     assert dataset.loads == [0, 0, 1, 2, 0, 2, 4]
     np.testing.assert_array_equal(result.frame_indices, np.arange(5))
-    np.testing.assert_allclose(result.signals[REMAINING_TIME_SIGNAL], [4.0, 3.0, 2.0, 1.0, 0.0])
-    assert result.signals[REMAINING_TIME_SIGNAL].dtype == np.float32
-    assert scorer.descriptors[REMAINING_TIME_SIGNAL].unit == "s"
-    assert scorer.descriptors[REMAINING_TIME_SIGNAL].greater_is_better is False
+    np.testing.assert_allclose(result.signals[RYNNVALUE_REMAINING_TIME_SIGNAL], [4.0, 3.0, 2.0, 1.0, 0.0])
+    assert result.signals[RYNNVALUE_REMAINING_TIME_SIGNAL].dtype == np.float32
+    assert scorer.descriptors[RYNNVALUE_REMAINING_TIME_SIGNAL].unit == "s"
+    assert scorer.descriptors[RYNNVALUE_REMAINING_TIME_SIGNAL].greater_is_better is False
     assert scorer.name == "rynnvalue"
     options = scorer.provenance["scorer"]["options"]
     assert options["inference_fps"] == 1.0
@@ -194,7 +194,7 @@ def test_rynnvalue_frame_scorer_supports_episode_filtered_dataset_views():
     result = RynnValueFrameScorer(_FakeModel(), encoder).score_episode(dataset, 1)
 
     assert encoder.prefixes == [[0.0, 0.0, 0.0], [0.0, 1.0, 2.0]]
-    np.testing.assert_allclose(result.signals[REMAINING_TIME_SIGNAL], [4.0, 3.0, 2.0])
+    np.testing.assert_allclose(result.signals[RYNNVALUE_REMAINING_TIME_SIGNAL], [4.0, 3.0, 2.0])
 
 
 def test_rynnvalue_frame_scorer_publishes_a_dataset_score(tmp_path):
@@ -224,7 +224,10 @@ def test_rynnvalue_frame_scorer_publishes_a_dataset_score(tmp_path):
     score_dataset(dataset, RynnValueFrameScorer(_FakeModel(), _FakeEncoder()))
 
     scores = load_scores(dataset, "rynnvalue")
-    assert list(scores[REMAINING_TIME_SIGNAL]) == [4.0, 3.0, 2.0, 1.0, 0.0]
-    assert scores.features[REMAINING_TIME_SIGNAL].dtype == "float32"
-    assert load_signal_descriptors(dataset, "rynnvalue")[REMAINING_TIME_SIGNAL].greater_is_better is False
+    assert list(scores[RYNNVALUE_REMAINING_TIME_SIGNAL]) == [4.0, 3.0, 2.0, 1.0, 0.0]
+    assert scores.features[RYNNVALUE_REMAINING_TIME_SIGNAL].dtype == "float32"
+    assert (
+        load_signal_descriptors(dataset, "rynnvalue")[RYNNVALUE_REMAINING_TIME_SIGNAL].greater_is_better
+        is False
+    )
     assert load_scores_info(dataset, "rynnvalue")["provenance"]["model"]["id"] == "test/rynnvalue"

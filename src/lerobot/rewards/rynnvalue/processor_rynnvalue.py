@@ -34,13 +34,14 @@ from lerobot.processor import (
     ProcessorStepRegistry,
     policy_action_to_transition,
 )
-from lerobot.rewards.rynnvalue.configuration_rynnvalue import (
+from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PREPROCESSOR_DEFAULT_NAME
+from lerobot.utils.import_utils import _transformers_available, require_package
+
+from .configuration_rynnvalue import (
     RYNNVALUE_FEATURE_PREFIX,
     RYNNVALUE_PROCESSOR_SUBFOLDER,
     RynnValueConfig,
 )
-from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PREPROCESSOR_DEFAULT_NAME
-from lerobot.utils.import_utils import _transformers_available, require_package
 
 if TYPE_CHECKING or _transformers_available:
     from .rynn_value_lang.processing_rynn_value_lang import RynnValueLangProcessor

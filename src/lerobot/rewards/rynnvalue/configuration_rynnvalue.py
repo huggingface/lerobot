@@ -19,6 +19,21 @@ from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
 from lerobot.configs.rewards import RewardModelConfig
 from lerobot.utils.constants import OBS_IMAGES
 
+from ..scoring import SignalDescriptor
+
+# Signals RynnValue writes to dataset scores.
+RYNNVALUE_REMAINING_TIME_SIGNAL = "rynnvalue.remaining_time_s"
+RYNNVALUE_SIGNAL_DESCRIPTORS = {
+    RYNNVALUE_REMAINING_TIME_SIGNAL: SignalDescriptor(
+        description=(
+            "RynnValue predicted seconds until the task is completed, for the trajectory prefix ending at "
+            "this frame, linearly interpolated between the frames RynnValue ran on."
+        ),
+        greater_is_better=False,
+        unit="s",
+    ),
+}
+
 RYNNVALUE_FEATURE_PREFIX = "observation.rynnvalue."
 # LeRobot checkpoints keep RynnValue's tokenizer and image processor in this folder.
 RYNNVALUE_PROCESSOR_SUBFOLDER = "processor"

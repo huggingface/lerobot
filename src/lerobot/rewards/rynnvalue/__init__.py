@@ -14,11 +14,17 @@
 
 """LeRobot integration for the RynnValue reward model."""
 
-from .configuration_rynnvalue import RynnValueConfig
+from .configuration_rynnvalue import (
+    RYNNVALUE_REMAINING_TIME_SIGNAL,
+    RYNNVALUE_SIGNAL_DESCRIPTORS,
+    RynnValueConfig,
+)
 from .modeling_rynnvalue import RynnValueRewardModel, RynnValueSuccessOutput
 from .processor_rynnvalue import make_rynnvalue_pre_post_processors
 
 __all__ = [
+    "RYNNVALUE_REMAINING_TIME_SIGNAL",
+    "RYNNVALUE_SIGNAL_DESCRIPTORS",
     "RynnValueConfig",
     "RynnValueRewardModel",
     "RynnValueSuccessOutput",

@@ -26,24 +26,12 @@ from numpy.typing import NDArray
 from lerobot.processor import PolicyProcessorPipeline
 
 from ..scoring import FrameSignals, SignalDescriptor, scoring_options
+from .configuration_rynnvalue import RYNNVALUE_REMAINING_TIME_SIGNAL, RYNNVALUE_SIGNAL_DESCRIPTORS
 from .modeling_rynnvalue import RynnValueRewardModel
 from .processor_rynnvalue import make_rynnvalue_pre_post_processors, select_frame_indices
 
 if TYPE_CHECKING:
     from lerobot.datasets import LeRobotDataset
-
-REMAINING_TIME_SIGNAL = "reward.rynnvalue.remaining_time_s"
-
-RYNNVALUE_SIGNAL_DESCRIPTORS = {
-    REMAINING_TIME_SIGNAL: SignalDescriptor(
-        description=(
-            "RynnValue predicted seconds until the task is completed, for the trajectory prefix ending at "
-            "this frame, linearly interpolated between the frames RynnValue ran on."
-        ),
-        greater_is_better=False,
-        unit="s",
-    ),
-}
 
 
 def select_anchor_indices(num_frames: int, dataset_fps: float, inference_fps: float) -> NDArray[np.int64]:
@@ -137,9 +125,9 @@ class RynnValueFrameScorer:
         return FrameSignals(
             frame_indices=np.arange(num_frames, dtype=np.int64),
             signals={
-                REMAINING_TIME_SIGNAL: np.interp(np.arange(num_frames), anchors, remaining_time).astype(
-                    np.float32
-                )
+                RYNNVALUE_REMAINING_TIME_SIGNAL: np.interp(
+                    np.arange(num_frames), anchors, remaining_time
+                ).astype(np.float32)
             },
         )
 

@@ -32,7 +32,7 @@ Usage:
         --dataset-root /path/to/local/dataset \
         --episode 1100 \
         --score-name robometer \
-        --signal-name reward.robometer.progress
+        --signal-name robometer.progress
 
     python examples/dataset/create_progress_videos.py \
         --repo-id lerobot-data-collection/level2_final_quality3 \
@@ -55,9 +55,8 @@ import numpy as np
 import pandas as pd
 from huggingface_hub import snapshot_download
 
-from lerobot.datasets import LeRobotDataset
-from lerobot.datasets.scores import load_scores
-from lerobot.rewards.scoring import load_signal_descriptors
+from lerobot.datasets import LeRobotDataset, load_scores
+from lerobot.rewards import load_signal_descriptors
 
 GRAPH_Y_TOP_FRAC = 0.01
 GRAPH_Y_BOT_FRAC = 0.99
@@ -692,7 +691,7 @@ def main() -> None:
         "--signal-name",
         type=str,
         default=None,
-        help="Signal of the score to draw, e.g. 'reward.sarm.sparse_progress' (default: its first signal).",
+        help="Signal of the score to draw, e.g. 'sarm.sparse_progress' (default: its first signal).",
     )
     args = parser.parse_args()
 

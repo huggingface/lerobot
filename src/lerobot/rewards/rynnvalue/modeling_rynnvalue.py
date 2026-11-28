@@ -26,14 +26,15 @@ import torch
 from torch import Tensor
 
 from lerobot.configs.rewards import RewardModelConfig
-from lerobot.rewards.prediction import RemainingTimeOutput
-from lerobot.rewards.pretrained import PreTrainedRewardModel
-from lerobot.rewards.rynnvalue.configuration_rynnvalue import (
+from lerobot.utils.import_utils import _transformers_available, require_package
+
+from ..prediction import RemainingTimeOutput
+from ..pretrained import PreTrainedRewardModel
+from .configuration_rynnvalue import (
     RYNNVALUE_FEATURE_PREFIX,
     RYNNVALUE_PROCESSOR_SUBFOLDER,
     RynnValueConfig,
 )
-from lerobot.utils.import_utils import _transformers_available, require_package
 
 if TYPE_CHECKING or _transformers_available:
     from .rynn_value_lang.configuration_rynn_value_lang import RynnValueLangConfig
