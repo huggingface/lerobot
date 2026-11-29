@@ -493,6 +493,7 @@ def handle_filter_episodes(cfg: EditDatasetConfig) -> None:
 
     # Validate filter arguments and ensure at least one episode matches before get_output_path()
     # moves the source directory for in-place edits.
+    known_tasks = set(dataset.meta.tasks.index) if dataset.meta.tasks is not None else None
     predicate = _build_episode_filter_predicate(
         fps=dataset.meta.fps,
         tasks=cfg.operation.tasks,
@@ -501,15 +502,22 @@ def handle_filter_episodes(cfg: EditDatasetConfig) -> None:
         max_frames=cfg.operation.max_frames,
         min_duration_s=cfg.operation.min_duration_s,
         max_duration_s=cfg.operation.max_duration_s,
+        known_tasks=known_tasks,
     )
     matched = dataset.meta.filter_episodes(predicate)
 
     if cfg.operation.dry_run:
         dropped = dataset.meta.total_episodes - len(matched)
-        logging.info(
-            f"[dry_run] Matched {len(matched)} / {dataset.meta.total_episodes} episodes "
-            f"(would drop {dropped}): {matched}"
-        )
+        if not matched:
+            logging.warning(
+                f"[dry_run] Matched 0 / {dataset.meta.total_episodes} episodes "
+                "(a non-dry run would raise ValueError)."
+            )
+        else:
+            logging.info(
+                f"[dry_run] Matched {len(matched)} / {dataset.meta.total_episodes} episodes "
+                f"(would drop {dropped}): {matched}"
+            )
         return
 
     if not matched:

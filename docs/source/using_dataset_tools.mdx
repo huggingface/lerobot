@@ -88,21 +88,22 @@ lerobot-dataset-viz --help
 LeRobot provides several utilities for manipulating datasets:
 
 1. **Delete Episodes** - Remove specific episodes from a dataset
-2. **Split Dataset** - Divide a dataset into multiple smaller datasets
-3. **Merge Datasets** - Combine multiple datasets into one. The datasets must have identical features, and episodes are concatenated in the order specified in `repo_ids`
-4. **Add Features** - Add new features to a dataset
-5. **Remove Features** - Remove features from a dataset
-6. **Modify Tasks** - Change the natural-language task descriptions associated with episodes
-7. **Convert to Video** - Convert image-based datasets to video format for efficient storage (RGB and depth cameras are encoded with separate encoders)
-8. **Re-encode Videos** - Re-encode an existing video dataset's RGB and/or depth streams with new encoder settings
-9. **Show the Info of Datasets** - Show the summary of datasets information such as number of episode etc.
+2. **Filter Episodes** - Keep only episodes matching task, frame-count, or duration criteria (with optional dry-run preview)
+3. **Split Dataset** - Divide a dataset into multiple smaller datasets
+4. **Merge Datasets** - Combine multiple datasets into one. The datasets must have identical features, and episodes are concatenated in the order specified in `repo_ids`
+5. **Add Features** - Add new features to a dataset
+6. **Remove Features** - Remove features from a dataset
+7. **Modify Tasks** - Change the natural-language task descriptions associated with episodes
+8. **Convert to Video** - Convert image-based datasets to video format for efficient storage (RGB and depth cameras are encoded with separate encoders)
+9. **Re-encode Videos** - Re-encode an existing video dataset's RGB and/or depth streams with new encoder settings
+10. **Show the Info of Datasets** - Show the summary of datasets information such as number of episode etc.
 
 The core implementation is in `lerobot.datasets.dataset_tools`.
 An example script detailing how to use the tools API is available in `examples/dataset/use_dataset_tools.py`.
 
 ## Command-Line Tool: lerobot-edit-dataset
 
-`lerobot-edit-dataset` is a command-line script for editing datasets. It can be used to delete episodes, split datasets, merge datasets, remove features, modify tasks, convert image datasets to video format, re-encode videos, recompute stats and show dataset info. Adding features is only available through the Python API (`lerobot.datasets.dataset_tools`).
+`lerobot-edit-dataset` is a command-line script for editing datasets. It can be used to delete episodes, filter episodes, split datasets, merge datasets, remove features, modify tasks, convert image datasets to video format, re-encode videos, recompute stats and show dataset info. Adding features is only available through the Python API (`lerobot.datasets.dataset_tools`).
 
 Run `lerobot-edit-dataset --help` for more information on the configuration of each operation.
 
@@ -125,6 +126,28 @@ lerobot-edit-dataset \
     --new_repo_id lerobot/pusht_after_deletion \
     --operation.type delete_episodes \
     --operation.episode_indices "[0, 2, 5]"
+```
+
+#### Filter Episodes
+
+Keep only episodes matching task names, frame-count bounds, or duration bounds. Use `--operation.dry_run true` to preview matching episodes before writing to disk.
+
+```bash
+# Preview episodes matching task and duration bounds without writing to disk
+lerobot-edit-dataset \
+    --repo_id lerobot/pusht \
+    --operation.type filter_episodes \
+    --operation.min_duration_s 1.0 \
+    --operation.max_duration_s 15.0 \
+    --operation.dry_run true
+
+# Materialize a filtered dataset excluding specific tasks and short episodes
+lerobot-edit-dataset \
+    --repo_id lerobot/pusht \
+    --new_repo_id lerobot/pusht_filtered \
+    --operation.type filter_episodes \
+    --operation.min_frames 30 \
+    --operation.exclude_tasks "['aborted']"
 ```
 
 #### Split Dataset

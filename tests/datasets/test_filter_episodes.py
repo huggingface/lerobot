@@ -110,8 +110,12 @@ def test_predicate_matches_tasks_and_exclude_tasks(multi_length_dataset):
     )
     assert multi_length_dataset.meta.filter_episodes(p_both) == [0, 2]
 
-    p_none = _build_episode_filter_predicate(fps=_TEST_FPS, tasks=["nonexistent_task"])
-    assert multi_length_dataset.meta.filter_episodes(p_none) == []
+    with pytest.raises(ValueError, match="tasks references unknown tasks"):
+        _build_episode_filter_predicate(
+            fps=_TEST_FPS,
+            tasks=["nonexistent_task"],
+            known_tasks=set(multi_length_dataset.meta.tasks.index),
+        )
 
 
 def test_predicate_matches_frames_duration_and_custom_callable(multi_length_dataset):
@@ -136,6 +140,11 @@ def test_predicate_matches_frames_duration_and_custom_callable(multi_length_data
     [
         ({}, "Must specify at least one filter criterion"),
         ({"tasks": []}, "tasks must not be empty"),
+        ({"exclude_tasks": []}, "exclude_tasks must not be empty"),
+        ({"tasks": "task_a"}, "tasks must be a list of task strings"),
+        ({"exclude_tasks": "aborted"}, "exclude_tasks must be a list of task strings"),
+        ({"tasks": ["unknown_task"]}, "tasks references unknown tasks"),
+        ({"exclude_tasks": ["unknown_task"]}, "exclude_tasks references unknown tasks"),
         ({"min_frames": -1}, "min_frames must be >= 0"),
         ({"max_frames": -5}, "max_frames must be >= 0"),
         ({"min_frames": 20, "max_frames": 10}, "min_frames .* must be <= max_frames"),
@@ -257,6 +266,24 @@ def test_cli_handle_filter_episodes_dry_run(multi_length_dataset, tmp_path, capl
     assert "Matched 2 / 5 episodes" in caplog.text
 
 
+def test_cli_handle_filter_episodes_dry_run_zero_matches_warns(multi_length_dataset, tmp_path, caplog):
+    output_dir = tmp_path / "should_not_exist"
+    cfg = EditDatasetConfig(
+        repo_id="local/filter_test",
+        root=str(multi_length_dataset.root),
+        new_repo_id="local/filter_test_out",
+        new_root=str(output_dir),
+        operation=FilterEpisodesConfig(min_frames=999, dry_run=True),
+    )
+
+    with caplog.at_level("WARNING"):
+        handle_filter_episodes(cfg)
+
+    assert not output_dir.exists()
+    assert "Matched 0 / 5 episodes" in caplog.text
+    assert "would raise ValueError" in caplog.text
+
+
 def test_cli_handle_filter_episodes_writes_new_dataset(multi_length_dataset, tmp_path):
     output_dir = tmp_path / "cli_filtered"
     cfg = EditDatasetConfig(
@@ -282,6 +309,8 @@ def test_cli_handle_filter_episodes_writes_new_dataset(multi_length_dataset, tmp
     [
         FilterEpisodesConfig(min_frames=-1),
         FilterEpisodesConfig(tasks=[]),
+        FilterEpisodesConfig(exclude_tasks=[]),
+        FilterEpisodesConfig(exclude_tasks=["typo_task"]),
         FilterEpisodesConfig(min_frames=999),
     ],
 )

@@ -206,6 +206,7 @@ def _build_episode_filter_predicate(
     min_duration_s: float | None = None,
     max_duration_s: float | None = None,
     predicate: Callable[[dict], bool] | None = None,
+    known_tasks: set[str] | None = None,
 ) -> Callable[[dict], bool]:
     """Validate filter criteria and build a combined metadata predicate for ``meta.filter_episodes``."""
     if all(
@@ -225,8 +226,14 @@ def _build_episode_filter_predicate(
             "min_frames, max_frames, min_duration_s, max_duration_s, or predicate."
         )
 
+    if isinstance(tasks, str):
+        raise ValueError("tasks must be a list of task strings, not a single str")
+    if isinstance(exclude_tasks, str):
+        raise ValueError("exclude_tasks must be a list of task strings, not a single str")
     if tasks is not None and len(tasks) == 0:
         raise ValueError("tasks must not be empty when specified")
+    if exclude_tasks is not None and len(exclude_tasks) == 0:
+        raise ValueError("exclude_tasks must not be empty when specified")
     if min_frames is not None and min_frames < 0:
         raise ValueError(f"min_frames must be >= 0, got {min_frames}")
     if max_frames is not None and max_frames < 0:
@@ -243,6 +250,16 @@ def _build_episode_filter_predicate(
 
     tasks_set = set(tasks) if tasks is not None else None
     exclude_tasks_set = set(exclude_tasks) if exclude_tasks is not None else None
+
+    if known_tasks is not None:
+        if tasks_set is not None:
+            unknown_tasks = tasks_set - known_tasks
+            if unknown_tasks:
+                raise ValueError(f"tasks references unknown tasks: {sorted(unknown_tasks)}")
+        if exclude_tasks_set is not None:
+            unknown_exclude = exclude_tasks_set - known_tasks
+            if unknown_exclude:
+                raise ValueError(f"exclude_tasks references unknown tasks: {sorted(unknown_exclude)}")
 
     def _matches(ep: dict) -> bool:
         ep_length = int(ep["length"])
@@ -304,9 +321,10 @@ def filter_episodes(
         from ``0`` with updated metadata and aggregated statistics.
 
     Raises:
-        ValueError: If no filter criterion is provided, any bound is invalid, or no
-            episodes match the filter criteria.
+        ValueError: If no filter criterion is provided, any bound or task name is invalid,
+            or no episodes match the filter criteria.
     """
+    known_tasks = set(dataset.meta.tasks.index) if dataset.meta.tasks is not None else None
     combined_predicate = _build_episode_filter_predicate(
         fps=dataset.meta.fps,
         tasks=tasks,
@@ -316,6 +334,7 @@ def filter_episodes(
         min_duration_s=min_duration_s,
         max_duration_s=max_duration_s,
         predicate=predicate,
+        known_tasks=known_tasks,
     )
     episodes_to_keep = dataset.meta.filter_episodes(combined_predicate)
     if not episodes_to_keep:
