@@ -36,6 +36,7 @@ from .types import (
 )
 from .video import (
     DEFAULT_DEPTH_UNIT,
+    DEPTH_ENCODER_INFO_KEYS,
     DEPTH_METER_UNIT,
     DEPTH_MILLIMETER_UNIT,
     VALID_VIDEO_CODECS,
@@ -78,6 +79,7 @@ __all__ = [
     "is_depth_map",
     # Constants
     "DEFAULT_DEPTH_UNIT",
+    "DEPTH_ENCODER_INFO_KEYS",
     "DEPTH_METER_UNIT",
     "DEPTH_MILLIMETER_UNIT",
     "VALID_VIDEO_CODECS",

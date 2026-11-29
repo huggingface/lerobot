@@ -26,7 +26,11 @@ from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.errors import RevisionNotFoundError
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig, RGBEncoderConfig, VideoEncoderConfig
-from lerobot.configs.video import DEPTH_ENCODER_INFO_FIELD_NAMES, VIDEO_ENCODER_INFO_FIELD_NAMES
+from lerobot.configs.video import (
+    DEPTH_ENCODER_INFO_FIELD_NAMES,
+    DEPTH_ENCODER_INFO_KEYS,
+    VIDEO_ENCODER_INFO_KEYS,
+)
 from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
@@ -447,33 +451,26 @@ class LeRobotDataset(torch.utils.data.Dataset):
     ) -> tuple[RGBEncoderConfig | None, DepthEncoderConfig | None]:
         """Reuse encoders recorded in ``info.json`` when :meth:`resume` is not given one.
 
-        A feature counts as recorded when its ``info`` block contains encoder fields. That includes
-        a crash during episode 0, which writes those fields before ``total_episodes`` increments.
-        ``None`` means nothing is recorded yet (or nothing was passed) and the writer defaults apply.
-        Codec, pixel format, and depth quantization must match the recorded values, the same fields
-        dataset merging refuses to ignore. Tuning fields (GOP, CRF, preset, and the other
-        ``VIDEO_ENCODER_INFO`` keys) may differ and only warn.
+        A ``None`` ``rgb_encoder`` or ``depth_encoder`` keeps that stream's recorded settings,
+        or the writer defaults when nothing is stored. Codec, pixel format, and depth
+        quantization must match. Other encoder fields only warn.
         """
         stored_encoder_keys = (
-            "video.codec",
-            "video.pix_fmt",
-            *(f"video.{name}" for name in VIDEO_ENCODER_INFO_FIELD_NAMES),
-            *(f"video.{name}" for name in DEPTH_ENCODER_INFO_FIELD_NAMES),
+            VIDEO_ENCODER_INFO_KEYS | DEPTH_ENCODER_INFO_KEYS | {"video.codec", "video.pix_fmt"}
         )
 
-        def resolve[EncoderT: VideoEncoderConfig](
+        def resolve(
             keys: list[str],
-            passed: EncoderT | None,
-            config_cls: type[EncoderT],
+            passed: VideoEncoderConfig | None,
             strict: tuple[str, ...],
-            encoder_name: str,
-        ) -> EncoderT | None:
-            stored: EncoderT | None = None
+        ) -> VideoEncoderConfig | None:
+            stored: VideoEncoderConfig | None = None
             for key in keys:
                 info = meta.features[key].get("info") or {}
-                # Absent fields are not a recorded encoder: from_video_info would fill class defaults.
+                # Signal unrecorded encoder when every encoder field is missing, None, or {}.
                 if not any(info.get(name) not in (None, {}) for name in stored_encoder_keys):
                     continue
+                config_cls = DepthEncoderConfig if key in meta.depth_keys else RGBEncoderConfig
                 config = config_cls.from_video_info(info)
                 if stored is None:
                     stored = config
@@ -492,8 +489,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
             differing = [name for name in strict if getattr(stored, name) != getattr(passed, name)]
             if differing:
                 raise ValueError(
-                    f"Cannot resume with {encoder_name} settings that differ on {', '.join(differing)}. "
-                    f"Omit {encoder_name}_encoder to reuse the recorded ones."
+                    f"Cannot resume with {type(passed).__name__} settings that differ on {', '.join(differing)}. "
+                    "Omit it to reuse the recorded ones."
                 )
             if passed != stored:
                 logger.warning("New episodes use encoder settings that differ from the recorded ones.")
@@ -505,8 +502,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
         rgb_keys = [key for key in meta.video_keys if key not in meta.depth_keys]
         depth_keys = [key for key in meta.video_keys if key in meta.depth_keys]
         return (
-            resolve(rgb_keys, rgb_encoder, RGBEncoderConfig, stream_strict, "rgb"),
-            resolve(depth_keys, depth_encoder, DepthEncoderConfig, depth_strict, "depth"),
+            cast(
+                RGBEncoderConfig | None,
+                resolve(rgb_keys, rgb_encoder, stream_strict),
+            ),
+            cast(
+                DepthEncoderConfig | None,
+                resolve(depth_keys, depth_encoder, depth_strict),
+            ),
         )
 
     @staticmethod
