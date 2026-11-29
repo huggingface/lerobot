@@ -130,10 +130,10 @@ lerobot-edit-dataset \
 
 #### Filter Episodes
 
-Keep only episodes matching task names, frame-count bounds, or duration bounds. Use `--operation.dry_run true` to preview matching episodes before writing to disk.
+Keep only episodes matching task names, frame-count bounds, or duration bounds. Use `--operation.dry_run true` to preview matching episodes before writing to disk. Task names passed to `--operation.tasks` or `--operation.exclude_tasks` must exist in the dataset.
 
 ```bash
-# Preview episodes matching task and duration bounds without writing to disk
+# Preview episodes matching duration bounds without writing to disk
 lerobot-edit-dataset \
     --repo_id lerobot/pusht \
     --operation.type filter_episodes \
@@ -141,12 +141,19 @@ lerobot-edit-dataset \
     --operation.max_duration_s 15.0 \
     --operation.dry_run true
 
-# Materialize a filtered dataset excluding specific tasks and short episodes
+# Materialize a filtered dataset keeping episodes with at least 30 frames
 lerobot-edit-dataset \
     --repo_id lerobot/pusht \
     --new_repo_id lerobot/pusht_filtered \
     --operation.type filter_episodes \
-    --operation.min_frames 30 \
+    --operation.min_frames 30
+
+# On a multi-task dataset, filter by existing task names
+lerobot-edit-dataset \
+    --repo_id my_user/my_multitask_dataset \
+    --new_repo_id my_user/my_multitask_dataset_filtered \
+    --operation.type filter_episodes \
+    --operation.tasks "['pick cube']" \
     --operation.exclude_tasks "['aborted']"
 ```
 
