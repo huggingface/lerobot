@@ -32,6 +32,7 @@ from lerobot.policies import PreTrainedPolicy, get_policy_class, make_pre_post_p
 from lerobot.policies.factory import has_peft_adapter_config
 from lerobot.processor import RenderRuntimeMessagesStep
 from lerobot.utils.import_utils import _peft_available, require_package
+from lerobot.utils.random_utils import set_seed
 
 from .configs import ServerConfig
 
@@ -83,6 +84,7 @@ def _inference_identity(cfg: ServerConfig, policy_cfg: PreTrainedConfig) -> dict
             "supported_modes": sorted(cfg.execution.supported_modes),
             "action_fps": cfg.execution.action_fps,
             "rtc": asdict(cfg.execution.rtc) if uses_rtc else None,
+            **({"seed": cfg.execution.seed} if cfg.execution.seed is not None else {}),
         },
         "language": {
             "enabled": cfg.language.enabled,
@@ -143,6 +145,8 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
         # Some RTC-capable policy configs obtain this runtime attribute locally
         # rather than declaring a saved field. The runner still verifies support.
         policy_cfg.rtc_config = deepcopy(cfg.execution.rtc)
+    if cfg.execution.seed is not None:
+        set_seed(cfg.execution.seed)
     policy_class = get_policy_class(policy_cfg.type)
     # A `use_peft=True` config can still point at a base model (see `has_peft_adapter_config`).
     if policy_cfg.use_peft and has_peft_adapter_config(path):

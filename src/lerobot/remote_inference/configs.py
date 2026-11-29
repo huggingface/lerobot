@@ -54,6 +54,8 @@ class ExecutionConfig:
     warmup_calls: int = 2
     # Server-owned plain-chunk slice; never supplied by a connecting robot.
     n_action_steps: int | None = None
+    # Optional reproducible random stream, restarted on a full session reset.
+    seed: int | None = None
 
 
 @dataclass
@@ -99,6 +101,9 @@ class ServerConfig:
             or any(mode.value != f"rtc_{self.execution.rtc.mode}" for mode in rtc_modes)
         ):
             raise ValueError("Requested RTC modes require matching enabled execution.rtc settings")
+        seed = self.execution.seed
+        if seed is not None and (type(seed) is not int or not 0 <= seed < 2**32):
+            raise ValueError("execution.seed must be an integer in [0, 2**32)")
         steps = self.execution.n_action_steps
         if steps is not None:
             if type(steps) is not int or steps <= 0:
