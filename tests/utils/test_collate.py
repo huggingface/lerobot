@@ -84,3 +84,16 @@ def test_lerobot_collate_drops_none_samples():
     assert out["index"].tolist() == [0]
 
     assert lerobot_collate_fn([None, None]) is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_lerobot_collate_rejects_inconsistent_tensor_keys(reverse):
+    batch = [
+        {"index": torch.tensor(0), "language_events": []},
+        {"index": torch.tensor(1), "language_events": [], "action": torch.zeros(2)},
+    ]
+    if reverse:
+        batch.reverse()
+
+    with pytest.raises(ValueError, match="Inconsistent batch.*action"):
+        lerobot_collate_fn(batch)
