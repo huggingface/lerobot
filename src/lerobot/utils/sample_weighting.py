@@ -49,6 +49,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from .hub import validate_dataset_subfolder
+
 if TYPE_CHECKING:
     from lerobot.policies.pretrained import PreTrainedPolicy
 
@@ -173,6 +175,7 @@ def _make_rabc_weighter(
     # Determine progress_path: use explicit config or auto-detect from dataset
     progress_path = config.progress_path
     if progress_path is None:
+        validate_dataset_subfolder(dataset_subfolder)
         if dataset_root:
             progress_path = str(Path(dataset_root, dataset_subfolder or "", "sarm_progress.parquet"))
         elif dataset_repo_id:

@@ -144,7 +144,7 @@ def test_len_matches_num_frames(tmp_path, lerobot_dataset_factory):
     assert len(dataset) == dataset.num_frames
 
 
-@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a/"])
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
 def test_metadata_without_root_uses_hub_cache_snapshot_download(
     subfolder,
     tmp_path,
@@ -164,9 +164,8 @@ def test_metadata_without_root_uses_hub_cache_snapshot_download(
     repo_id = DUMMY_REPO_ID
     cache_root = tmp_path / "lerobot_cache"
     snapshot_root = cache_root / "hub" / "datasets--dummy--repo" / "snapshots" / "commit-main"
-    in_repo = subfolder.rstrip("/") if subfolder else ""
     _write_dataset_tree(
-        snapshot_root / in_repo,
+        snapshot_root / (subfolder or ""),
         motor_features=SNAPSHOT_MAIN_FEATURES,
         info_factory=info_factory,
         stats_factory=stats_factory,
@@ -188,15 +187,15 @@ def test_metadata_without_root_uses_hub_cache_snapshot_download(
         repo_id=repo_id, revision="main", force_cache_sync=True, subfolder=subfolder
     )
 
-    assert meta.subfolder == (in_repo or None)
-    assert meta.root == snapshot_root / in_repo
+    assert meta.subfolder == subfolder
+    assert meta.root == snapshot_root / (subfolder or "")
     assert snapshot_download.call_count == 1
     assert snapshot_download.call_args.args == (repo_id,)
     assert snapshot_download.call_args.kwargs == {
         "repo_type": "dataset",
         "revision": "main",
         "cache_dir": cache_root / "hub",
-        "allow_patterns": f"{in_repo}/meta/" if in_repo else "meta/",
+        "allow_patterns": f"{subfolder}/meta/" if subfolder else "meta/",
         "ignore_patterns": None,
     }
 

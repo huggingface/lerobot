@@ -32,6 +32,7 @@ from lerobot.configs import DEPTH_METER_UNIT, VideoEncoderConfig, is_depth_map
 from lerobot.streaming.location import hf_bucket_uri
 from lerobot.utils.constants import DEFAULT_FEATURES, HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE
 from lerobot.utils.feature_utils import _validate_feature_names
+from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.utils import flatten_dict
 
 from .compute_stats import aggregate_stats
@@ -119,15 +120,10 @@ class LeRobotDatasetMetadata:
         """
         if repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {repo_type!r}")
-        self.subfolder = (subfolder or "").rstrip("/") or None
-        if self.subfolder is not None:
-            if repo_type == "bucket":
-                raise ValueError(f"subfolder={subfolder!r} is not supported with repo_type='bucket'.")
-            if "\\" in self.subfolder or any(part in ("", ".", "..") for part in self.subfolder.split("/")):
-                raise ValueError(
-                    f"subfolder={subfolder!r} must be a relative POSIX path inside the repository, "
-                    "without '.', '..' or empty segments."
-                )
+        validate_dataset_subfolder(subfolder)
+        if subfolder is not None and repo_type == "bucket":
+            raise ValueError(f"subfolder={subfolder!r} is not supported with repo_type='bucket'.")
+        self.subfolder = subfolder
 
         self.repo_id = repo_id
         self.repo_type = repo_type
