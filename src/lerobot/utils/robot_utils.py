@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import platform
 import time
 
@@ -21,13 +22,15 @@ def precise_sleep(seconds: float, spin_threshold: float = 0.010, sleep_margin: f
     Wait for `seconds` with better precision than time.sleep alone at the expense of more CPU usage.
 
     Parameters:
-      - seconds: duration to wait
+      - seconds: finite duration to wait (nonpositive values return immediately)
       - spin_threshold: if remaining <= spin_threshold -> spin; otherwise sleep (seconds). Default 10ms
       - sleep_margin: when sleeping leave this much time before deadline to avoid oversleep. Default 5ms
 
     Note:
         The default parameters are chosen to prioritize timing accuracy over CPU usage for the common 30 FPS use case.
     """
+    if not math.isfinite(seconds):
+        raise ValueError(f"seconds must be finite, got {seconds}")
     if seconds <= 0:
         return
     if spin_threshold < 0:
