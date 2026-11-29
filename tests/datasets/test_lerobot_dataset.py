@@ -332,7 +332,9 @@ def test_without_root_reads_different_revisions_from_distinct_snapshot_roots(
         assert "local_dir" not in download_call.kwargs
 
 
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
 def test_metadata_without_root_ignores_legacy_local_dir_cache(
+    subfolder,
     tmp_path,
     info_factory,
     stats_factory,
@@ -353,7 +355,7 @@ def test_metadata_without_root_ignores_legacy_local_dir_cache(
     snapshot_root = cache_root / "hub" / "datasets--dummy--repo" / "snapshots" / "commit-main"
 
     _write_dataset_tree(
-        legacy_root,
+        legacy_root / (subfolder or ""),
         motor_features=SIMPLE_FEATURES,
         info_factory=info_factory,
         stats_factory=stats_factory,
@@ -368,7 +370,7 @@ def test_metadata_without_root_ignores_legacy_local_dir_cache(
     )
     (legacy_root / ".cache" / "huggingface" / "download").mkdir(parents=True, exist_ok=True)
     _write_dataset_tree(
-        snapshot_root,
+        snapshot_root / (subfolder or ""),
         motor_features=SNAPSHOT_MAIN_FEATURES,
         info_factory=info_factory,
         stats_factory=stats_factory,
@@ -386,9 +388,9 @@ def test_metadata_without_root_ignores_legacy_local_dir_cache(
     snapshot_download = Mock(return_value=str(snapshot_root))
     monkeypatch.setattr(dataset_metadata_module, "snapshot_download", snapshot_download)
 
-    meta = LeRobotDatasetMetadata(repo_id=repo_id, revision="main")
+    meta = LeRobotDatasetMetadata(repo_id=repo_id, revision="main", subfolder=subfolder)
 
-    assert meta.root == snapshot_root
+    assert meta.root == snapshot_root / (subfolder or "")
     assert "test" in meta.features
     assert snapshot_download.call_count == 1
 

@@ -134,11 +134,12 @@ class LeRobotDatasetMetadata:
         self.revision: str | None = revision if revision else CODEBASE_VERSION
         self._requested_root = Path(root) if root is not None else None
         if self._requested_root is not None:
-            self.root = self._requested_root / (self.subfolder or "")
+            repo_root = self._requested_root
         elif self.repo_type == "bucket":
-            self.root = HF_LEROBOT_HUB_CACHE / ("buckets--" + self.repo_id.replace("/", "--"))
+            repo_root = HF_LEROBOT_HUB_CACHE / ("buckets--" + self.repo_id.replace("/", "--"))
         else:
-            self.root = HF_LEROBOT_HOME / repo_id / (self.subfolder or "")
+            repo_root = HF_LEROBOT_HOME / repo_id
+        self.root = repo_root / (self.subfolder or "")
         self._pq_writer: pq.ParquetWriter | None = None
         self.latest_episode: dict | None = None
         self._metadata_buffer: list[dict] = []
@@ -153,7 +154,7 @@ class LeRobotDatasetMetadata:
         with metadata_lock:
             try:
                 if force_cache_sync or (
-                    self._requested_root is None and has_legacy_hub_download_metadata(self.root)
+                    self._requested_root is None and has_legacy_hub_download_metadata(repo_root)
                 ):
                     raise FileNotFoundError
                 self._load_metadata()
