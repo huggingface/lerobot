@@ -834,6 +834,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         encoder_threads: int | None = None,
         video_files_size_in_mb: int | None = None,
         data_files_size_in_mb: int | None = None,
+        subfolder: str | None = None,
     ) -> "LeRobotDataset":
         """Create a new LeRobotDataset from scratch for recording data.
 
@@ -847,7 +848,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
             features: Feature specification dict mapping feature names to their
                 type/shape metadata.
             root: Local directory for dataset storage. Defaults to
-                ``$HF_LEROBOT_HOME/{repo_id}``.
+                ``$HF_LEROBOT_HOME/{repo_id}``. With a ``subfolder``, this is the
+                local copy of the repository and the dataset lives in
+                ``root/subfolder``.
             robot_type: Optional robot type string stored in metadata.
             use_videos: If ``True``, visual modalities are stored as MP4 videos.
                 If ``False``, they are stored as images.
@@ -870,6 +873,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 during capture instead of writing images first.
             encoder_queue_maxsize: Max buffered frames per camera when using
                 streaming encoding.
+            subfolder: Path of the dataset inside its Hub repository, for
+                repositories that hold several datasets.
 
         Returns:
             A new :class:`LeRobotDataset` in write mode.
@@ -885,9 +890,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
             metadata_buffer_size=metadata_buffer_size,
             video_files_size_in_mb=video_files_size_in_mb,
             data_files_size_in_mb=data_files_size_in_mb,
+            subfolder=subfolder,
         )
         obj.repo_id = obj.meta.repo_id
-        obj._requested_root = obj.meta.root
+        obj._requested_root = obj.meta._requested_root
         obj.root = obj.meta.root
         obj.revision = None
         obj.tolerance_s = tolerance_s
@@ -943,6 +949,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         image_writer_threads: int = 0,
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
+        subfolder: str | None = None,
         *,
         token: str | bool | None = None,
     ) -> "LeRobotDataset":
@@ -958,7 +965,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
             root: Local directory of the dataset. When provided, Hub downloads
                 are materialized directly into this directory. When omitted,
                 Hub downloads use a revision-safe snapshot cache under
-                ``$HF_LEROBOT_HOME/hub``.
+                ``$HF_LEROBOT_HOME/hub``. With a ``subfolder``, this is the
+                local copy of the repository and the dataset lives in
+                ``root/subfolder``.
             tolerance_s: Timestamp synchronization tolerance in seconds.
             revision: Git revision (branch, tag, or commit hash). Defaults to
                 current codebase version tag.
@@ -978,6 +987,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
             streaming_encoding: If ``True``, encode video in real-time during
                 capture.
             encoder_queue_maxsize: Max buffered frames per camera for streaming.
+            subfolder: Path of the dataset inside its Hub repository, for
+                repositories that hold several datasets.
             token: Authentication token used if metadata must be downloaded
                 from the Hub. The token is not retained on the dataset instance.
 
@@ -1003,9 +1014,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._depth_output_unit = DEFAULT_DEPTH_UNIT
         obj._batch_encoding_size = batch_encoding_size
 
-        if obj._requested_root is not None:
-            obj._requested_root.mkdir(exist_ok=True, parents=True)
-
         # Load metadata (revision-safe when root is not provided)
         obj.meta = LeRobotDatasetMetadata(
             obj.repo_id,
@@ -1013,6 +1021,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             obj.revision,
             force_cache_sync=force_cache_sync,
             token=token,
+            subfolder=subfolder,
         )
 
         obj._encoder_threads = encoder_threads

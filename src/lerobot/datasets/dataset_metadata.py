@@ -821,6 +821,7 @@ class LeRobotDatasetMetadata:
         chunks_size: int | None = None,
         data_files_size_in_mb: int | None = None,
         video_files_size_in_mb: int | None = None,
+        subfolder: str | None = None,
     ) -> "LeRobotDatasetMetadata":
         """Create metadata for a new LeRobot dataset from scratch.
 
@@ -834,7 +835,9 @@ class LeRobotDatasetMetadata:
                 type/shape metadata.
             robot_type: Optional robot type string stored in metadata.
             root: Local directory for the dataset. Defaults to
-                ``$HF_LEROBOT_HOME/{repo_id}``. Must not already exist.
+                ``$HF_LEROBOT_HOME/{repo_id}``. With a ``subfolder``, this is the
+                local copy of the repository and the dataset lives in
+                ``root/subfolder``. The dataset directory must not already exist.
             use_videos: If ``True``, visual modalities are encoded as MP4 videos.
             metadata_buffer_size: Number of episode metadata records to buffer
                 before flushing to parquet.
@@ -844,15 +847,19 @@ class LeRobotDatasetMetadata:
                 default.
             video_files_size_in_mb: Max video file size in MB. ``None`` uses the
                 default.
+            subfolder: Path of the dataset inside its Hub repository, for
+                repositories that hold several datasets.
 
         Returns:
             A new :class:`LeRobotDatasetMetadata` instance.
         """
+        validate_dataset_subfolder(subfolder)
         obj = cls.__new__(cls)
         obj.repo_id = repo_id
-        obj.subfolder = None
+        obj.subfolder = subfolder
         obj._requested_root = Path(root) if root is not None else None
-        obj.root = obj._requested_root if obj._requested_root is not None else HF_LEROBOT_HOME / repo_id
+        repo_root = obj._requested_root if obj._requested_root is not None else HF_LEROBOT_HOME / repo_id
+        obj.root = repo_root / (obj.subfolder or "")
 
         obj.root.mkdir(parents=True, exist_ok=False)
 

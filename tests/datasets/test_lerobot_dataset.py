@@ -466,9 +466,20 @@ def test_push_to_hub_uploads_into_the_dataset_subfolder(tmp_path, monkeypatch, l
 
     assert dataset.root == tmp_path / subfolder
     assert torch.equal(dataset[5][ACTION], reference[5][ACTION])
+    assert hub_api.upload_folder.call_args.kwargs["folder_path"] == tmp_path / subfolder
     assert hub_api.upload_folder.call_args.kwargs["path_in_repo"] == subfolder
     assert hub_api.upload_file.call_args.kwargs["path_in_repo"] == f"{subfolder}/README.md"
     hub_api.create_tag.assert_called_once()
+
+    hub_api.reset_mock()
+    resumed = LeRobotDataset.resume(DUMMY_REPO_ID, root=tmp_path, subfolder=subfolder)
+    resumed.finalize()
+    resumed.push_to_hub()
+
+    assert resumed.root == tmp_path / subfolder
+    assert hub_api.upload_folder.call_args.kwargs["folder_path"] == tmp_path / subfolder
+    assert hub_api.upload_folder.call_args.kwargs["path_in_repo"] == subfolder
+    assert hub_api.upload_file.call_args.kwargs["path_in_repo"] == f"{subfolder}/README.md"
 
 
 # ── Write-only mode (via create()) ──────────────────────────────────
@@ -559,22 +570,28 @@ def test_resume_preserves_episode_count(tmp_path):
     assert resumed.meta.total_episodes == 1
 
 
-def test_resume_can_add_more_episodes(tmp_path):
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
+def test_resume_can_add_more_episodes(tmp_path, subfolder):
     """After resume(), new episodes can be added."""
     root = tmp_path / "resume_ds"
     dataset = LeRobotDataset.create(
-        repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=root
+        repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=root, subfolder=subfolder
     )
     for _ in range(3):
         dataset.add_frame(_make_frame())
     dataset.save_episode()
     dataset.finalize()
 
-    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root)
+    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root, subfolder=subfolder)
     for _ in range(2):
         resumed.add_frame(_make_frame())
     resumed.save_episode()
+    resumed.finalize()
 
+    assert dataset._requested_root == root
+    assert dataset.root == root / (subfolder or "")
+    assert resumed.root == root / (subfolder or "")
+    assert resumed.meta.subfolder == subfolder
     assert resumed.meta.total_episodes == 2
 
 
