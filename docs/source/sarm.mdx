@@ -372,13 +372,13 @@ uv run lerobot-score \
 
 uv run examples/dataset/create_progress_videos.py \
   --repo-id your-username/your-dataset \
-  --dataset-root ~/.cache/huggingface/lerobot/your-username/your-dataset \
+  --root ~/.cache/huggingface/lerobot/your-username/your-dataset \
   --episodes 0 1 2 3 4 \
   --scores sarm-preview \
   --webp
 ```
 
-Use `--reward_model.head_mode=dense` for the dense head, or `both` to draw both heads of a dual-head model on one plot. For a head with several subtasks, the video also shows SARM's predicted subtask under the task, with a strip under the plot coloring the predicted subtasks over the episode. When the episode has subtask annotations from Step 1, it adds the annotated subtask with its own strip, a dashed line where each annotated subtask starts, and the ground-truth progress SARM is trained toward, computed from the annotations and the subtask time shares saved with the checkpoint. `lerobot-score` writes to `$HF_LEROBOT_HOME/<repo_id>` (by default `~/.cache/huggingface/lerobot/<repo_id>`), which is the folder `--dataset-root` points to here. The script writes one MP4, and with `--webp` an animated WebP, per episode to `./progress_videos`. See [Reward Scoring](./reward_scoring#visualize-scores) for its other options.
+Use `--reward_model.head_mode=dense` for the dense head, or `both` to draw both heads of a dual-head model on one plot. For a head with several subtasks, the video also shows SARM's predicted subtask under the task, with a strip under the plot coloring the predicted subtasks over the episode. When the episode has subtask annotations from Step 1, it adds the annotated subtask with its own strip, a dashed line where each annotated subtask starts, and the ground-truth progress SARM is trained toward, computed from the annotations and the subtask time shares saved with the checkpoint. `lerobot-score` writes to `$HF_LEROBOT_HOME/<repo_id>` (by default `~/.cache/huggingface/lerobot/<repo_id>`), which is the folder `--root` points to here. The script writes one MP4, and with `--webp` an animated WebP, per episode to `./progress_videos`. See [Reward Scoring](./reward_scoring#visualize-scores) for its other options.
 
 ---
 

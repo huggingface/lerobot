@@ -56,8 +56,10 @@ Each model writes its signals to one named score file:
 | TOPReward | `topreward`        | `topreward.progress`            | Task log-probability, min-max normalized per episode and interpolated between scored prefixes. |
 | SARM      | `sarm`             | `sarm.sparse_progress`          | Progress from the sparse head, using a window around this frame.                               |
 | SARM      | `sarm`             | `sarm.dense_progress`           | Progress from the dense head, available for dual-head models.                                  |
+| SARM      | `sarm`             | `sarm.sparse_stage`             | Most likely subtask from the sparse head, as an index into the signal's `labels`.              |
+| SARM      | `sarm`             | `sarm.dense_stage`              | Most likely subtask from the dense head, as an index into the signal's `labels`.               |
 
-These are dense float32 signals with a semantic range of `[0, 1]`. SARM writes the heads selected by `--reward_model.head_mode`; failed predictions can produce NaN values.
+All signals are dense float32 values. The progress and success signals have a semantic range of `[0, 1]`. SARM writes the heads selected by `--reward_model.head_mode`, and a head's stage signal only when that head has several subtasks; failed predictions can produce NaN values.
 
 Scores are stored separately from the frame data. Language annotations instead live in columns inside `data/`, as described in [Language Columns and Recipes](./language_and_recipes).
 
@@ -253,7 +255,7 @@ Appending episodes does not require regenerating existing scores.
 ```bash
 uv run examples/dataset/create_progress_videos.py \
     --repo-id lerobot/libero_10 \
-    --dataset-root /path/to/local/dataset \
+    --root /path/to/local/dataset \
     --episodes 0 1 \
     --scores robometer-4b
 ```

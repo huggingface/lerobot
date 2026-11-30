@@ -31,12 +31,12 @@ directory shared by all workers, with the dataset already downloaded.
 
 Usage:
     python slurm_compute_rabc.py compute \\
-        --repo-id user/dataset --dataset-root /shared/user/dataset \\
+        --repo-id user/dataset --root /shared/user/dataset \\
         --reward-model-path user/sarm_model \\
         --stride 10 --device cpu --workers 50 --partition cpu
 
     python slurm_compute_rabc.py aggregate \\
-        --repo-id user/dataset --dataset-root /shared/user/dataset \\
+        --repo-id user/dataset --root /shared/user/dataset \\
         --partition cpu --push-to-hub
 """
 
@@ -52,11 +52,11 @@ class ComputeWorkerScores(PipelineStep):
     """Each worker scores its assigned episodes as its own dataset score."""
 
     def __init__(
-        self, repo_id, dataset_root, reward_model_path, score_name, stride=1, head_mode="sparse", device="cpu"
+        self, repo_id, root, reward_model_path, score_name, stride=1, head_mode="sparse", device="cpu"
     ):
         super().__init__()
         self.repo_id = repo_id
-        self.dataset_root = dataset_root
+        self.root = root
         self.reward_model_path = reward_model_path
         self.score_name = score_name
         self.stride = stride
@@ -73,7 +73,7 @@ class ComputeWorkerScores(PipelineStep):
 
         init_logging()
 
-        dataset = LeRobotDataset(self.repo_id, root=self.dataset_root)
+        dataset = LeRobotDataset(self.repo_id, root=self.root)
         my_episodes = list(range(dataset.num_episodes))[rank::world_size]
         if not my_episodes:
             logging.info(f"Rank {rank}: no episodes assigned")
@@ -95,10 +95,10 @@ class ComputeWorkerScores(PipelineStep):
 class MergeWorkerScores(PipelineStep):
     """Merge the workers' scores into one dataset score."""
 
-    def __init__(self, repo_id, dataset_root, score_name, push_to_hub=False):
+    def __init__(self, repo_id, root, score_name, push_to_hub=False):
         super().__init__()
         self.repo_id = repo_id
-        self.dataset_root = dataset_root
+        self.root = root
         self.score_name = score_name
         self.push_to_hub = push_to_hub
 
@@ -119,7 +119,7 @@ class MergeWorkerScores(PipelineStep):
         if rank != 0:
             return
 
-        dataset = LeRobotDataset(self.repo_id, root=self.dataset_root)
+        dataset = LeRobotDataset(self.repo_id, root=self.root)
         worker_scores = [name for name in list_scores(dataset) if name.startswith(f"{self.score_name}-rank")]
         if not worker_scores:
             raise ValueError(f"No worker scores named {self.score_name}-rank* in {dataset.root}")
@@ -144,7 +144,7 @@ class MergeWorkerScores(PipelineStep):
 
 def make_compute_executor(
     repo_id,
-    dataset_root,
+    root,
     reward_model_path,
     score_name,
     stride,
@@ -160,9 +160,7 @@ def make_compute_executor(
 ):
     kwargs = {
         "pipeline": [
-            ComputeWorkerScores(
-                repo_id, str(dataset_root), reward_model_path, score_name, stride, head_mode, device
-            ),
+            ComputeWorkerScores(repo_id, str(root), reward_model_path, score_name, stride, head_mode, device),
         ],
         "logging_dir": str(logs_dir / job_name),
     }
@@ -187,7 +185,7 @@ def make_compute_executor(
 
 def make_aggregate_executor(
     repo_id,
-    dataset_root,
+    root,
     score_name,
     logs_dir,
     job_name,
@@ -199,7 +197,7 @@ def make_aggregate_executor(
 ):
     kwargs = {
         "pipeline": [
-            MergeWorkerScores(repo_id, str(dataset_root), score_name, push_to_hub),
+            MergeWorkerScores(repo_id, str(root), score_name, push_to_hub),
         ],
         "logging_dir": str(logs_dir / job_name),
     }
@@ -230,7 +228,7 @@ def _add_shared_args(p):
         help="Hugging Face repository identifier, e.g. 'user/dataset'.",
     )
     p.add_argument(
-        "--dataset-root",
+        "--root",
         type=Path,
         required=True,
         help="Writable dataset root shared by all workers, with the dataset already downloaded.",

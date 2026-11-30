@@ -34,7 +34,7 @@ Usage:
     # One signal of each score, plus a WebP preview.
     python examples/dataset/create_progress_videos.py \
         --repo-id lerobot/libero_10 \
-        --dataset-root /path/to/local/dataset \
+        --root /path/to/local/dataset \
         --episodes 0 \
         --scores topreward robometer:robometer.progress \
         --webp
@@ -170,7 +170,7 @@ def _load_signals(dataset: LeRobotDataset, episode: int, specs: list[str]) -> li
         except FileNotFoundError as error:
             raise FileNotFoundError(
                 f"No score {score!r} in {dataset.root / 'scores'} or on the Hub: run lerobot-score first, "
-                "or pass the --dataset-root it wrote to"
+                "or pass the --root it wrote to"
             ) from error
         names = [only] if only else list(descriptors)
         unknown = [name for name in names if name not in descriptors]
@@ -693,7 +693,7 @@ class ProgressOverlay:
 def _download_videos(dataset: LeRobotDataset, episodes: list[int], camera_key: str, local_root: bool) -> None:
     """Download the episodes' video files of one camera that are not on disk yet.
 
-    ``local_root`` tells whether the dataset lives in a folder passed with ``--dataset-root``
+    ``local_root`` tells whether the dataset lives in a folder passed with ``--root``
     rather than in the Hub cache.
     """
     paths = {str(dataset.meta.get_video_file_path(episode, camera_key)) for episode in episodes}
@@ -817,7 +817,7 @@ def main() -> None:
         "--repo-id", required=True, help="Dataset repository ID, such as 'lerobot/libero_10'."
     )
     parser.add_argument(
-        "--dataset-root",
+        "--root",
         type=Path,
         default=None,
         help="Local dataset folder with the scores (default: the Hub cache).",
@@ -846,9 +846,7 @@ def main() -> None:
         parser.error("--height must be a positive even number, as H.264 requires")
 
     # Check everything before downloading videos or rendering.
-    dataset = LeRobotDataset(
-        args.repo_id, root=args.dataset_root, episodes=args.episodes, download_videos=False
-    )
+    dataset = LeRobotDataset(args.repo_id, root=args.root, episodes=args.episodes, download_videos=False)
     episodes: dict[int, tuple[list[Signal], str]] = {}
     for episode in args.episodes:
         signals = _load_signals(dataset, episode, args.scores)
@@ -865,7 +863,7 @@ def main() -> None:
         raise ValueError(f"No video {camera_key!r}; the dataset's videos are {video_keys}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    _download_videos(dataset, args.episodes, camera_key, local_root=args.dataset_root is not None)
+    _download_videos(dataset, args.episodes, camera_key, local_root=args.root is not None)
     logo = _load_logo()
     scores = "+".join(spec.partition(":")[0] for spec in args.scores)
     for episode, (signals, task) in episodes.items():
