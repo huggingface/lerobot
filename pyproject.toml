@@ -187,8 +187,9 @@ timm-dep = ["timm>=1.0.0,<1.1.0"]
 serial-motors = ["lerobot[rustypot-dep]", "lerobot[pyserial-dep]"]
 feetech = ["lerobot[serial-motors]"]
 dynamixel = ["lerobot[serial-motors]"]
-damiao = ["lerobot[can-dep]"]
-robstride = ["lerobot[can-dep]"]
+# pyserial backs python-can's "slcan" interface, the CAN transport that also works on macOS and Windows.
+damiao = ["lerobot[can-dep]", "lerobot[pyserial-dep]"]
+robstride = ["lerobot[can-dep]", "lerobot[pyserial-dep]"]
 
 # Robots
 openarms = ["lerobot[damiao]"]
@@ -218,6 +219,7 @@ yam = [
     "lerobot[motorbridge-dep]",
     "lerobot[placo-dep]",
 ]
+maker = ["lerobot[robstride]", "lerobot[placo-dep]"]
 kinematics = ["lerobot[placo-dep]"]
 intelrealsense = [
     "pyrealsense2>=2.55.1.6486,<2.57.0 ; sys_platform != 'darwin'",
@@ -360,6 +362,7 @@ all = [
     "lerobot[reachy2]",
     "lerobot[rebot]",
     "lerobot[yam]",
+    "lerobot[maker]",
     "lerobot[kinematics]",
     "lerobot[intelrealsense]",
     "lerobot[diffusion]",

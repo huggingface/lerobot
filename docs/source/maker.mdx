@@ -1,0 +1,105 @@
+# Maker Arm
+
+The Maker Arm v1 from MakerMods is a 6-DOF arm with a gripper. In LeRobot, `maker_follower` drives one arm and `bi_maker_follower` drives two, with `lerobot-calibrate`, `lerobot-teleoperate`, `lerobot-record`, `lerobot-rollout` and `lerobot-replay`. A Star Arm 102 leader drives them through the `rebot_102_leader` teleoperator.
+
+## Hardware and safety
+
+Each arm has seven RobStride motors with IDs 1 to 7 (RS02 for `shoulder_lift` and `elbow_flex`, RS00 for the rest), running RobStride's MIT protocol on classic CAN at 1 Mbit/s. You need one CAN adapter per arm: a SocketCAN interface on Linux, or a serial SLCAN adapter on any OS. The first connection downloads the gravity model from the [`lerobot/robot-urdfs`](https://huggingface.co/datasets/lerobot/robot-urdfs) dataset; `urdf_path` uses a local copy instead.
+
+> [!WARNING]
+> The motors have no brakes and no CAN timeout: if the computer or the CAN link is lost, they keep their last command until power is cut (with `idle_mode=float` that command has no stiffness, so the arm can fall). Disconnecting returns the joints to the pose they started from, at 30°/s, then turns torque off only if new readings from every motor show the arm still within 5° of the folded zero pose. Otherwise the arm is held stiff: at its start pose it keeps holding; if it didn't get there, LeRobot asks you to support it and type `RELEASE`, or cut motor power. After <kbd>Ctrl</kbd>+<kbd>C</kbd> during the return it holds and closes without asking; if a motor doesn't confirm the hold, LeRobot keeps CAN open and says which. Use an emergency stop that cuts motor power.
+
+## Install LeRobot 🤗
+
+Follow the [Installation Guide](./installation), then:
+
+```bash
+pip install -e ".[maker]"         # add ",rebot" for the Star Arm 102 leader
+```
+
+## Connect the hardware
+
+Each arm needs its own CAN interface, because both arms use the same motor IDs. On Linux:
+
+```bash
+lerobot-setup-can --mode=setup --interfaces=can0 --use_fd=false
+```
+
+then use `--robot.port=can0`. A serial SLCAN adapter uses its serial port, such as `/dev/ttyACM0`, or `COM5` with `--robot.can_interface=slcan`.
+
+## Device types
+
+| Type                | Device            |
+| ------------------- | ----------------- |
+| `maker_follower`    | Single follower   |
+| `bi_maker_follower` | Bimanual follower |
+
+With two arms, set each arm's options with `--robot.left_arm_config.<option>` and `--robot.right_arm_config.<option>`.
+
+## Calibration
+
+The motors store their zero, at the zero pose: the arm folded against the base with the gripper fully closed. Calibration keeps that zero (press <kbd>Enter</kbd>), or sets it again (type `z`, then move the arm there by hand with torque off). Setting it needs firmware that reports torque state; on older firmware use the maker-arm SDK (`maker-arm zero --all`). Connecting without a saved calibration runs it.
+
+```bash
+lerobot-calibrate --robot.type=maker_follower --robot.port=can0 --robot.id=maker
+```
+
+Use the same `--robot.id` in later commands. Two arms are zeroed one after the other, into `<id>_left` and `<id>_right` files.
+
+## Observations and actions
+
+One arm has `shoulder_pan.pos`, `shoulder_lift.pos`, `elbow_flex.pos`, `wrist_flex.pos`, `wrist_yaw.pos`, `wrist_roll.pos` and `gripper.pos`. Joints are motor angles from the zero pose in degrees, and the gripper goes from 0 (closed) to 100 (open); `use_degrees=false` gives radians and 0 to 1. `use_velocity_and_torque=true` adds `.vel` and `.torque` observations. Actions are absolute targets, clipped to the joint limits. Two arms add `left_` and `right_` prefixes.
+
+## Teleoperate with a Star Arm 102 leader
+
+Calibrate the leader in the same zero pose, then pass the Maker Arm's mapping:
+
+```bash
+lerobot-teleoperate \
+  --robot.type=maker_follower --robot.port=can0 --robot.id=maker \
+  --teleop.type=rebot_102_leader --teleop.port=/dev/ttyUSB0 --teleop.id=star \
+  --teleop.joint_directions='{"shoulder_pan": 1.446501, "shoulder_lift": -0.859866, "elbow_flex": -0.857332, "wrist_flex": -0.85871, "wrist_yaw": -1.322941, "wrist_roll": 0.954213, "gripper": 2.066264}' \
+  --teleop.joint_ranges='{"shoulder_pan": [-158, 156], "shoulder_lift": [-175, -3], "elbow_flex": [2, 236], "wrist_flex": [-65, 104], "wrist_yaw": [-97, 78], "wrist_roll": [-153, 152], "gripper": [0, 100]}'
+```
+
+For two arms, use `bi_rebot_102_leader` with the same options under `left_arm_config` and `right_arm_config`.
+
+## Run a policy
+
+Put the arm in its zero pose before connecting: LeRobot checks every joint is within 11.5° of it, then holds the measured pose until the first action, which it approaches at most at 90°/s.
+
+```bash
+lerobot-rollout \
+  --robot.type=maker_follower --robot.port=can0 --robot.id=maker \
+  --policy.path=<user>/<policy> --task="Pick up the cube"
+```
+
+A motor fault or stale feedback stops control: every joint with fresh feedback then holds its measured pose, stiff, and the gripper goes limp. With two arms, a fault on either holds both.
+
+## Configuration options
+
+| Option                    | Default   | Description                                                        |
+| ------------------------- | --------- | ------------------------------------------------------------------ |
+| `port`                    | required  | SocketCAN interface or SLCAN serial port                           |
+| `can_interface`           | `auto`    | `socketcan`, `slcan`, or `auto` (`slcan` for ports in `/dev/`)     |
+| `use_degrees`             | `true`    | Degrees and a 0–100 gripper; `false` gives radians and 0–1         |
+| `max_joint_speed_deg_s`   | `90.0`    | Maximum joint speed                                                |
+| `idle_mode`               | `hold`    | `hold` the position or `float` when no action arrives              |
+| `initial_position_deg`    | all zeros | Required initial position; `None` skips the check                  |
+| `gripper_torque_limit_nm` | `1.0`     | Cap on the gripper's closing torque when each command is sent      |
+| `gripper_hold_torque_nm`  | `0.5`     | Gripper motor torque once blocked on an object                     |
+| `return_speed_deg_s`      | `30.0`    | Speed of the return to rest on disconnect; `None` skips the return |
+| `gravity_factors`         | all `1.0` | Per-joint multipliers of the gravity compensation                  |
+| `urdf_path`               | `None`    | Local gravity model instead of the one on the Hub                  |
+| `cameras`                 | `{}`      | Cameras attached to the arm                                        |
+
+## Troubleshooting
+
+| Problem                                                    | Check                                                                                                                                                                                                                            |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `did not answer` or `missing or stale motor feedback`      | Motor power, CAN wiring and termination, motor IDs 1 to 7, 1 Mbit/s, and that `port` is this arm's interface.                                                                                                                    |
+| `reports a fault`                                          | Fix the cause (power, heat, a blocked joint), then reconnect.                                                                                                                                                                    |
+| `not within initial_tolerance_deg`                         | Fold the arm into its zero pose. If it is there, a joint lost its zero (a replaced motor, or a reading a whole turn off): delete `~/.cache/huggingface/lerobot/calibration/robots/maker_follower/<id>.json` and calibrate again. |
+| `already has torque on`                                    | A previous session left the arm holding: support it and cut motor power.                                                                                                                                                         |
+| Old motor firmware (before RS00 0.0.3.27 or RS02 0.2.3.32) | It works, but reports neither run mode nor torque state: LeRobot can't detect an arm left holding by another program, reports its torque off as unknown, and can't set the zero.                                                 |
+| A teleoperated joint moves the wrong way                   | Check the leader's `joint_directions`, and that both arms were zeroed in the same pose.                                                                                                                                          |

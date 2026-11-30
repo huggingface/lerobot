@@ -1,0 +1,170 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Configuration shared by single-arm and bimanual Maker Arm followers."""
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+from lerobot.cameras import CameraConfig
+
+from ..config import RobotConfig
+
+JOINT_NAMES = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw", "wrist_roll")
+MOTOR_NAMES = (*JOINT_NAMES, "gripper")
+MAKER_FEATURE_NAMES = tuple(f"{name}.pos" for name in MOTOR_NAMES)
+# Motor angles in degrees from the maker-arm SDK profile (maker_arm_v1.yaml): the mechanical stops,
+# backed off by 0.05 rad. The zero pose is folded against the base with the gripper fully closed, at the
+# stops of shoulder_lift, elbow_flex and the gripper.
+JOINT_LIMITS_DEG = (
+    (-158.2, 156.1),
+    (-175.3, -3.2),
+    (2.8, 236.1),
+    (-65.2, 104.0),
+    (-97.6, 78.0),
+    (-153.2, 152.0),
+)
+# The gripper's stroke runs from its closed stop, at the zero pose, to fully open; actions stop at the limit.
+GRIPPER_CLOSED_DEG = 0.0
+GRIPPER_LIMIT_DEG = -2.5
+GRIPPER_OPEN_DEG = -96.0
+
+
+@dataclass
+class MakerFollowerConfig:
+    """Settings of one Maker Arm follower, shared by the single-arm and bimanual robots."""
+
+    port: str
+    can_interface: Literal["auto", "socketcan", "slcan"] = "auto"
+    initial_position_deg: list[float] | None = field(default_factory=lambda: [0.0] * 6)
+    initial_tolerance_deg: float = 11.5
+    kp: list[float] = field(default_factory=lambda: [60.0, 150.0, 90.0, 30.0, 30.0, 30.0])
+    kd: list[float] = field(default_factory=lambda: [4.0, 4.5, 3.0, 2.0, 2.0, 2.0])
+    gripper_kp: float = 20.0
+    gripper_kd: float = 0.5
+    gripper_torque_limit_nm: float = 1.0
+    gripper_hold_torque_nm: float = 0.5
+    max_joint_speed_deg_s: float = 90.0
+    max_gripper_speed: float = 3.0
+    max_tracking_error_deg: float = 8.5
+    gravity_compensation: bool = True
+    gravity_factors: list[float] = field(default_factory=lambda: [1.0] * 6)
+    urdf_path: str | None = None
+    idle_mode: Literal["hold", "float"] = "hold"
+    float_kd: list[float] = field(default_factory=lambda: [0.1] * 6)
+    friction_compensation: bool = False
+    coulomb_friction: list[float] = field(default_factory=lambda: [0.145, 0.141, 0.241, 0.23, 0.141, 0.134])
+    return_speed_deg_s: float | None = 30.0
+    cameras: dict[str, CameraConfig] = field(default_factory=dict)
+    use_degrees: bool = True
+    use_velocity_and_torque: bool = False
+    control_frequency: float = 100.0
+    feedback_timeout_s: float = 0.25
+    command_timeout_s: float = 1.0
+
+    def __post_init__(self) -> None:
+        # Fewer gains would make the controller drive a joint as the gripper; a speed or tracking band
+        # below zero inverts the controller's clipping and drives joints away from their target.
+        for name in ("kp", "kd", "gravity_factors", "float_kd", "coulomb_friction"):
+            if len(getattr(self, name)) != 6:
+                raise ValueError(f"{name} must contain six values; got {len(getattr(self, name))}")
+        if any(factor < 0 for factor in self.gravity_factors):
+            raise ValueError(f"gravity_factors must not be negative; got {self.gravity_factors}")
+        for name in ("max_joint_speed_deg_s", "max_gripper_speed", "max_tracking_error_deg"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive; got {getattr(self, name)}")
+        if self.idle_mode == "float" and not self.gravity_compensation:
+            raise ValueError(
+                "idle_mode='float' needs gravity_compensation. "
+                "Enable it with --robot.gravity_compensation=true."
+            )
+
+
+@RobotConfig.register_subclass("maker_follower")
+@dataclass
+class MakerFollowerRobotConfig(RobotConfig, MakerFollowerConfig):
+    """Configuration for a single Maker Arm follower.
+
+    Args:
+        port (`str`):
+            CAN interface of the arm: a SocketCAN name such as `can0`, or the serial port of an SLCAN adapter
+            such as `/dev/ttyACM0` or `COM5`.
+        can_interface (`Literal["auto", "socketcan", "slcan"]`, *optional*, defaults to `"auto"`):
+            python-can interface. `auto` picks `slcan` for ports under `/dev/` and `socketcan` otherwise.
+        initial_position_deg (`list[float] | None`, *optional*):
+            Position, in degrees, the arm must be in before torque is enabled; the arm isn't moved there.
+            Zeros are the zero pose, folded against the base; `None` skips this check. Disconnecting turns torque
+            off on its own only after a start within 5 degrees of the zero pose, whatever this is.
+        initial_tolerance_deg (`float`, *optional*, defaults to 11.5):
+            Allowed distance from `initial_position_deg`, in degrees.
+        kp (`list[float]`, *optional*):
+            MIT position gains of the six arm joints, from the maker-arm SDK.
+        kd (`list[float]`, *optional*):
+            MIT damping gains of the six arm joints, from the maker-arm SDK.
+        gripper_kp (`float`, *optional*, defaults to 20.0):
+            MIT position gain of the gripper.
+        gripper_kd (`float`, *optional*, defaults to 0.5):
+            MIT damping gain of the gripper.
+        gripper_torque_limit_nm (`float`, *optional*, defaults to 1.0):
+            Cap on the gripper motor's closing torque, in newton-metres, when each command is sent; until the next
+            command, it rises by the gripper's position gain times how far the gripper is pushed open.
+        gripper_hold_torque_nm (`float`, *optional*, defaults to 0.5):
+            Gripper motor torque once the gripper is blocked on an object, in newton-metres.
+        max_joint_speed_deg_s (`float`, *optional*, defaults to 90.0):
+            Maximum joint speed, in degrees per second.
+        max_gripper_speed (`float`, *optional*, defaults to 3.0):
+            Maximum gripper speed, in full strokes per second.
+        max_tracking_error_deg (`float`, *optional*, defaults to 8.5):
+            Maximum difference between the measured and commanded joint positions, in degrees.
+        gravity_compensation (`bool`, *optional*, defaults to `True`):
+            Whether to compensate gravity with the Maker Arm v1 model, downloaded on first use.
+        gravity_factors (`list[float]`, *optional*):
+            Per-joint multipliers of the gravity torques. Check them again after adding cameras or a payload,
+            which the model doesn't include.
+        urdf_path (`str | None`, *optional*):
+            Local gravity model to use instead of the one on the Hub.
+        idle_mode (`Literal["hold", "float"]`, *optional*, defaults to `"hold"`):
+            What the arm does before the first action and after `command_timeout_s` without one: `hold`
+            keeps the position, `float` lets you move the arm by hand.
+        float_kd (`list[float]`, *optional*):
+            Damping gains in float mode.
+        friction_compensation (`bool`, *optional*, defaults to `False`):
+            Whether float mode compensates the joints' Coulomb friction.
+        coulomb_friction (`list[float]`, *optional*):
+            Coulomb friction of each joint, in newton-metres, from the identified model.
+        return_speed_deg_s (`float | None`, *optional*, defaults to 30.0):
+            Speed, in degrees per second, at which disconnecting returns the joints to the pose they had when
+            torque was enabled. Torque then goes off only if that pose was a rest pose and the arm settled there;
+            `None` skips the return, with the same check.
+        cameras (`dict[str, CameraConfig]`, *optional*):
+            Cameras attached to this arm.
+        use_degrees (`bool`, *optional*, defaults to `True`):
+            Whether joints use degrees and the gripper 0 to 100. `False` gives radians and 0 to 1.
+        use_velocity_and_torque (`bool`, *optional*, defaults to `False`):
+            Whether observations include motor velocity and torque.
+        control_frequency (`float`, *optional*, defaults to 100.0):
+            Control loop frequency in hertz.
+        feedback_timeout_s (`float`, *optional*, defaults to 0.25):
+            Maximum age of each motor's feedback.
+        command_timeout_s (`float`, *optional*, defaults to 1.0):
+            Time without an action before the arm goes idle, see `idle_mode`.
+        id (`str | None`, *optional*):
+            Robot identifier, used to name the saved calibration.
+        calibration_dir (`pathlib.Path | None`, *optional*):
+            Directory of the calibration file.
+    """
+
+    def __post_init__(self) -> None:
+        RobotConfig.__post_init__(self)
+        MakerFollowerConfig.__post_init__(self)
