@@ -110,6 +110,7 @@ class MotuBrainEncoders:
         dtype,
         *,
         reference_precision=False,
+        encoder_offload=False,
     ):
         self.vae = vae.eval().requires_grad_(False)
         self.tokenizer = tokenizer
@@ -120,7 +121,10 @@ class MotuBrainEncoders:
         self.dtype = dtype
         self.reference_precision = reference_precision
         self.perceptual: VideoPerceptualLoss | None = None
+        self.encoder_offload = encoder_offload
         self.to(device)
+        if encoder_offload:
+            self._enable_offload()
 
     @classmethod
     def from_assets(
@@ -129,11 +133,14 @@ class MotuBrainEncoders:
         *,
         geometry_layers: tuple[int, ...] = (),
         reference_precision: bool = False,
+        encoder_offload: bool = False,
         geometry_image_size: tuple[int, int] = (392, 392),
         text_max_length: int = 4096,
         device: str | torch.device = "cpu",
         dtype: torch.dtype = torch.bfloat16,
     ):
+        if encoder_offload and torch.device(device).type != "cuda":
+            raise ValueError("encoder_offload requires a CUDA policy device")
         require_package("transformers", extra="motubrain")
         from transformers import AutoTokenizer, T5GemmaConfig, T5GemmaEncoderModel
 
@@ -169,14 +176,32 @@ class MotuBrainEncoders:
             device,
             dtype,
             reference_precision=reference_precision,
+            encoder_offload=encoder_offload,
         )
 
-    def to(self, device: str | torch.device):
-        self.device = torch.device(device)
-        self.vae.to(self.device)  # Keep FP32 parameter storage with mixed-precision VAE convolutions.
-        self.text.to(self.device)  # Transformers keeps rotary frequencies in FP32.
+    def _enable_offload(self) -> None:
+        from .offload import with_cpu_weights
+
+        def device():
+            return self.device
+
+        self.encode_video = with_cpu_weights(self.encode_video, device, self.vae.encoder, self.vae.quant_conv)
         if self.geometry is not None:
-            self.geometry.to(self.device, dtype=self.dtype)
+            self.encode_geometry = with_cpu_weights(self.encode_geometry, device, self.geometry)
+        encoder = self.text.encoder
+        for block in (encoder.embed_tokens, encoder.rotary_emb, *encoder.layers, encoder.norm):
+            block.forward = with_cpu_weights(block.forward, device, block)
+
+    def to(self, device: str | torch.device):
+        device = torch.device(device)
+        if self.encoder_offload and device.type != "cuda":
+            raise ValueError("encoder_offload requires a CUDA policy device")
+        self.device = device
+        storage = "cpu" if self.encoder_offload else device
+        self.vae.to(storage)  # Keep FP32 parameter storage with mixed-precision VAE convolutions.
+        self.text.to(storage)  # Transformers keeps rotary frequencies in FP32.
+        if self.geometry is not None:
+            self.geometry.to(storage, dtype=self.dtype)
         if self.perceptual is not None:
             self.perceptual.to(self.device)
         return self

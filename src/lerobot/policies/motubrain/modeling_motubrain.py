@@ -73,6 +73,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
         self._encoders: MotuBrainEncoders | None = None
         self._encoder_device: torch.device | None = None
         self._reference_precision = False
+        self._encoder_offload = False
         self._generator: torch.Generator | None = None
         self._completed_inferences = 0
         if bundle is None and config.pretrained_path is None and config.native_bundle is not None:
@@ -119,6 +120,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
         strict=True,
         trust_remote_code: bool | None = None,
         mxfp8: bool | None = None,
+        encoder_offload: bool | None = None,
         **kwargs,
     ) -> Self:
         if proxies:
@@ -153,6 +155,8 @@ class MotuBrainPolicy(PreTrainedPolicy):
             config = copy(config)
             config.trust_remote_code = trust_remote_code
         config.mxfp8 = use_mxfp8
+        if encoder_offload is not None:
+            config.encoder_offload = encoder_offload
         if device is not None:
             config.device = str(torch.device(device))
         # The released trunk is large. Allocate its storage only once, from safetensors.
@@ -215,7 +219,14 @@ class MotuBrainPolicy(PreTrainedPolicy):
         self._observations.reset()
 
     @torch.no_grad()
-    def _encode(self, views: dict[str, Tensor], tasks: list[str], *, per_camera: bool = False):
+    def _encode(
+        self,
+        views: dict[str, Tensor],
+        tasks: list[str],
+        *,
+        per_camera: bool = False,
+        encoder_offload: bool = False,
+    ):
         cfg = self.config
         weight = next(self.dit.parameters())
         device = weight.device
@@ -223,6 +234,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
             self._encoders is None
             or self._encoder_device != device
             or self._reference_precision != per_camera
+            or self._encoder_offload != encoder_offload
         ):
             if self._asset_dir is None:
                 raise ValueError("The model package must include its frozen encoder assets")
@@ -236,6 +248,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
             self._encoders = MotuBrainEncoders.from_assets(
                 self._asset_dir,
                 reference_precision=per_camera,
+                encoder_offload=encoder_offload,
                 geometry_layers=tuple(sorted(set(cfg.geometry_layer_map.values()))),
                 geometry_image_size=cfg.geometry_image_size,
                 text_max_length=cfg.architecture.get("caption_length", 4096),
@@ -244,6 +257,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
             )
             self._encoder_device = device
             self._reference_precision = per_camera
+            self._encoder_offload = encoder_offload
         encoder = self._encoders
         history = cfg.memory_frames + int(bool(cfg.memory_frames))
         patch = cfg.architecture.get("patch_size", 1)
@@ -446,7 +460,9 @@ class MotuBrainPolicy(PreTrainedPolicy):
                 x = x[-1:]
             views[name] = x.permute(0, 3, 1, 2).unsqueeze(0)
         per_camera = cfg.reference_inference or bool(cfg.inference_camera_areas)
-        video, text, kwargs = self._encode(views, self._tasks(batch, 1), per_camera=per_camera)
+        video, text, kwargs = self._encode(
+            views, self._tasks(batch, 1), per_camera=per_camera, encoder_offload=cfg.encoder_offload
+        )
         device = text.device
         if per_camera and seed is None and (self._generator is None or self._generator.device != device):
             self._generator = torch.Generator(device=device).manual_seed(

@@ -42,6 +42,23 @@ def test_cold_load_without_mxfp8_runtime(tiny_bundle):
     subprocess.run([sys.executable, "-c", script, str(tiny_bundle)], check=True)
 
 
+def test_encoder_offload_config_and_runtime_override(tiny_bundle, tmp_path):
+    config = modeling_motubrain.MotuBrainConfig.from_pretrained(
+        tiny_bundle, cli_overrides=["--encoder_offload=true"]
+    )
+    assert config.encoder_offload is True
+    model = modeling_motubrain.MotuBrainPolicy.from_pretrained(
+        tiny_bundle, device="cpu", encoder_offload=True
+    )
+    assert model.config.encoder_offload is True
+    model.config.save_pretrained(tmp_path)
+    assert modeling_motubrain.MotuBrainConfig.from_pretrained(tmp_path).encoder_offload is True
+    restored = modeling_motubrain.MotuBrainPolicy.from_pretrained(
+        tiny_bundle, config=model.config, encoder_offload=False
+    )
+    assert restored.config.encoder_offload is False
+
+
 def test_discovery_and_processor_factory():
     assert get_policy_class("motubrain") is modeling_motubrain.MotuBrainPolicy
     cfg = make_policy_config("motubrain", device="cpu")

@@ -263,6 +263,7 @@ def export_bundle(
     benchmark: str | None = None,
     astribot_profile: Path | None = None,
     mxfp8: bool = False,
+    encoder_offload: bool = False,
 ) -> None:
     """Create a relocatable LeRobot package with MotuBrain 2.0 DiT weights."""
     if output.exists():
@@ -355,6 +356,8 @@ def export_bundle(
             (bundle / "mxfp8").mkdir()
             for name in BUNDLE_FILES:
                 shutil.copy2(checkpoint.with_name(name), bundle / "mxfp8" / name)
+        if encoder_offload:
+            cfg.encoder_offload = True
         cfg.save_pretrained(bundle)
         for processor in make_motubrain_pre_post_processors(cfg):
             processor.save_pretrained(bundle)
@@ -368,6 +371,11 @@ def main() -> None:
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument(
         "--mxfp8", action="store_true", help="Include the standalone native MXFP8 checkpoint and its manifest"
+    )
+    parser.add_argument(
+        "--encoder-offload",
+        action="store_true",
+        help="Enable on-demand GPU transfer of frozen encoders in the exported policy",
     )
     parser.add_argument("--training-config", type=Path)
     parser.add_argument(

@@ -156,3 +156,30 @@ def test_da3_geometry_batch_and_camera_order():
     torch.testing.assert_close(
         output.reshape(2, 3, 6, 32).flip(1), reversed_views.reshape(2, 3, 6, 32), atol=2e-6, rtol=1e-5
     )
+
+
+def test_encoder_offload_requires_cuda(tmp_path):
+    with pytest.raises(ValueError, match="encoder_offload requires a CUDA policy device"):
+        MotuBrainEncoders.from_assets(tmp_path, device="cpu", encoder_offload=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA encoder offload")
+def test_encoder_offload_releases_weights_even_if_the_forward_raises():
+    from lerobot.policies.motubrain.offload import with_cpu_weights
+
+    block = torch.nn.Linear(3, 2).requires_grad_(False)
+    block.register_buffer("bias_offset", torch.tensor(1.0))
+
+    def forward(x):
+        assert block.weight.is_cuda and block.bias_offset.is_cuda
+        return block(x) + block.bias_offset
+
+    run = with_cpu_weights(forward, lambda: torch.device("cuda"), block)
+    pinned_weight, pinned_offset = block.weight, block.bias_offset
+    expected = block(torch.ones(3)) + pinned_offset
+    assert pinned_weight.is_pinned() and pinned_offset.is_pinned()
+    with pytest.raises(RuntimeError):
+        run(torch.ones(4, device="cuda"))
+    assert block.weight is pinned_weight and block.bias_offset is pinned_offset
+    torch.testing.assert_close(run(torch.ones(3, device="cuda")).cpu(), expected)
+    assert block.weight is pinned_weight and block.bias_offset is pinned_offset

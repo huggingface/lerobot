@@ -19,8 +19,10 @@ def test_training_snapshot_accepts_current_and_legacy_names(tmp_path, model_type
     assert config.architecture == {"action_dim": 7}
 
 
-@pytest.mark.parametrize("sampler", ["euler", "cm4"])
-def test_export_preserves_weights_and_local_processor_contract(tmp_path, tiny_bundle, sampler):
+@pytest.mark.parametrize(("sampler", "encoder_offload"), [("euler", False), ("cm4", True)])
+def test_export_preserves_weights_and_local_processor_contract(
+    tmp_path, tiny_bundle, sampler, encoder_offload
+):
     source = tmp_path / "assets"
     for name in (
         "da3/da3_large_config.json",
@@ -51,9 +53,15 @@ def test_export_preserves_weights_and_local_processor_contract(tmp_path, tiny_bu
     )
     bundle = tmp_path / "export"
     export_bundle(
-        bundle, checkpoint=checkpoint, training_config=training, libero_sampler=sampler, assets=source
+        bundle,
+        checkpoint=checkpoint,
+        training_config=training,
+        libero_sampler=sampler,
+        assets=source,
+        encoder_offload=encoder_offload,
     )
     cfg = MotuBrainConfig.from_pretrained(bundle)
+    assert cfg.encoder_offload is encoder_offload
     assert cfg.sampler == sampler
     assert cfg.inference_steps == (4 if sampler == "cm4" else 30)
     assert cfg.chunk_size == 24 and cfg.action_feature.shape == (7,)

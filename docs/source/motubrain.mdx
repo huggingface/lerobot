@@ -63,6 +63,8 @@ For a Blackwell GPU, obtain a standalone MXFP8 checkpoint with its matching mani
 
 Pass `--mxfp8` to the exporter and point `--checkpoint` to the quantized weights, with the matching manifest, model configuration and sampling configuration alongside them. To load that export, pass `mxfp8=True` to `MotuBrainPolicy.from_pretrained`. The controller inputs and outputs use the same format as BF16.
 
+For inference with limited GPU memory, add `--encoder-offload` when exporting to enable on-demand GPU transfer by default. For an existing bundle, pass `encoder_offload=True` to `MotuBrainPolicy.from_pretrained`, or `--policy.encoder_offload=true` in LeRobot commands. The DiT stays on the GPU. The frozen Wan, DA3 and T5Gemma weights are kept in pinned CPU memory and transferred for each GPU forward, with T5Gemma transferred one layer at a time. Without an explicit opt-in, the encoders stay on the policy device. This option works with BF16 and MXFP8 bundles.
+
 ## Licenses
 
 The three native policy weight releases use CC BY-NC-SA 4.0. This integration includes action conversion, numerical operators and RMS normalization code adapted from Motubrain under the same license. Those modules carry their own [CC BY-NC-SA 4.0 license](https://creativecommons.org/licenses/by-nc-sa/4.0/). The exported encoder assets retain their upstream terms, including the [Google Gemma Terms of Use](https://gemma.ai/resources/terms/).

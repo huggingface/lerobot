@@ -42,6 +42,7 @@ class MotuBrainConfig(PreTrainedConfig):
     action_shift: float = 1.0
     cfg_scale: float | None = None
     mxfp8: bool = False
+    encoder_offload: bool = False
     dit_cache_enabled: bool | None = None
     dit_cache_threshold: float | None = None
     dit_cache_threshold_2: float | None = None
