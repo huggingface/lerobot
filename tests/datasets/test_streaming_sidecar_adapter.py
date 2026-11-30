@@ -34,8 +34,14 @@ from tests.test_streaming_sidecar import _write_valid
 pytestmark = pytest.mark.dataset
 
 
-def test_hub_data_root_is_revision_qualified() -> None:
-    meta = SimpleNamespace(repo_id="owner/dataset", revision="a" * 40)
+def test_hub_data_root_is_revision_qualified(tmp_path: Path) -> None:
+    meta = SimpleNamespace(
+        repo_id="owner/dataset",
+        repo_type="dataset",
+        root=tmp_path,
+        url_root="hf://datasets/owner/dataset",
+        revision="a" * 40,
+    )
 
     root = streaming_data_root(meta, requested_root=None, configured_data_root=None)
 
@@ -106,8 +112,10 @@ def test_default_hub_root_uses_metadata_snapshot_commit(tmp_path: Path) -> None:
     sha = "a" * 40
     meta = SimpleNamespace(
         repo_id="owner/dataset",
-        revision="main",
+        repo_type="dataset",
         root=tmp_path / "snapshots" / sha,
+        url_root="hf://datasets/owner/dataset",
+        revision="main",
     )
     assert streaming_data_root(meta, requested_root=None, configured_data_root=None) == (
         f"hf://datasets/owner/dataset@{sha}"

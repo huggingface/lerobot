@@ -56,15 +56,13 @@ def streaming_data_root(
         return StorageLocation.parse(configured_data_root.rstrip("/")).pinned(token=token).uri
     if requested_root is not None:
         return str(Path(requested_root).expanduser())
-    if getattr(meta, "repo_type", "dataset") == "bucket":
+    if meta.repo_type == "bucket":
         return meta.url_root
     revision = meta.revision
-    metadata_root = Path(meta.root) if hasattr(meta, "root") else None
-    if metadata_root is not None and metadata_root.parent.name == "snapshots":
-        revision = metadata_root.name
+    if meta.root.parent.name == "snapshots":
+        revision = meta.root.name
     # Pin to an immutable commit for both sidecar identity and payload reads.
-    url_root = getattr(meta, "url_root", hf_dataset_uri(meta.repo_id))
-    return StorageLocation.parse(f"{url_root}@{revision}").pinned(token=token).uri
+    return StorageLocation.parse(f"{meta.url_root}@{revision}").pinned(token=token).uri
 
 
 def make_sidecar_spec(
