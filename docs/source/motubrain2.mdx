@@ -1,0 +1,70 @@
+# Motubrain 2.0
+
+Motubrain 2.0 predicts an action chunk and future video latents from synchronized RGB cameras and a task instruction. The LeRobot policy uses a Wan VAE for video, T5Gemma for text and a Depth Anything 3 backbone for camera geometry. A robot profile maps the model's 55 action coordinates to controller commands. [Technical report](https://www.motubrain.com/assets/motubrain-2-tech-report.pdf)
+
+## Export a checkpoint
+
+The public Hugging Face releases provide native BF16 weights. Export the release once to create a LeRobot policy directory with its configuration, processors and encoder assets. The exporter reads the sampling settings from the checkpoint.
+
+| Native checkpoint                                                                                     | Sampling            | Example controller |
+| ----------------------------------------------------------------------------------------------------- | ------------------- | ------------------ |
+| [GensPI/Motubrain2.0-Base](https://huggingface.co/GensPI/Motubrain2.0-Base)                           | 30 Euler steps      | Astribot S1        |
+| [GensPI/Motubrain2.0-Distill](https://huggingface.co/GensPI/Motubrain2.0-Distill)                     | 4 consistency steps | Astribot S1        |
+| [GensPI/Motubrain2.0-Base-AgileX-Piper](https://huggingface.co/GensPI/Motubrain2.0-Base-AgileX-Piper) | 30 Euler steps      | AgileX Piper       |
+
+Install LeRobot from the checkout with the `motubrain2` extra, following the [source installation instructions](./installation). The example below uses `/opt/motubrain2` on the GPU host. Prepare the following inputs before exporting.
+
+| Input                                                                                                          | Location in this example                                                                                                                                                                                                                                                          |
+| -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Wan2.2 TI2V-5B VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/main/vae) in Diffusers format | Copy the VAE configuration and weights into `/opt/motubrain2/assets/wan2.2/vae`.                                                                                                                                                                                                   |
+| [T5Gemma 9B–9B PrefixLM IT](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it)                           | After obtaining access from Google, download the complete model and tokenizer to `/opt/motubrain2/assets/t5_gemma_model_9b`.                                                                                                                                                       |
+| [DA3-LARGE-1.1](https://huggingface.co/depth-anything/DA3-LARGE-1.1)                                           | Place the configuration and weights at `/opt/motubrain2/assets/da3/da3_large_config.json` and `/opt/motubrain2/assets/da3/da3_large.safetensors`.                                                                                                                                   |
+| Robot profile and normalization                                                                                | Obtain the matching three-camera profile and action statistics from the model provider. For Astribot, place the profile at `/opt/motubrain2/controller/astribot.json` with the statistics file it references. The public BF16 releases omit the matching normalization statistics. |
+
+Download the Distill checkpoint and export to a new directory:
+
+```bash
+hf download GensPI/Motubrain2.0-Distill config.json sampling.json model.safetensors \
+  --local-dir /opt/motubrain2/native/distill
+
+python -m lerobot.policies.motubrain2.export \
+  --checkpoint /opt/motubrain2/native/distill/model.safetensors \
+  --assets /opt/motubrain2/assets \
+  --robot-profile /opt/motubrain2/controller/astribot.json \
+  --output /opt/motubrain2/lerobot/distill-astribot
+```
+
+## Predict an action chunk
+
+Prepare a batch for one robot. For the Astribot S1 profile, provide the task as a list containing one instruction, three synchronized RGB tensors under the camera feature names below, the current 25-dimensional controller state, and the calibrated base-from-camera transform. The transform and state must use the conventions of the selected profile.
+
+```python
+from lerobot.policies.motubrain2.modeling_motubrain2 import Motubrain2Policy
+
+policy = Motubrain2Policy.from_pretrained("/opt/motubrain2/lerobot/distill-astribot", device="cuda")
+policy.reset()
+
+batch = {
+    "task": [instruction],
+    "observation.images.head_camera": head_rgb,         # [1, 3, H, W], uint8
+    "observation.images.left_camera": left_wrist_rgb,   # [1, 3, H, W], uint8
+    "observation.images.right_camera": right_wrist_rgb, # [1, 3, H, W], uint8
+    "observation.state": controller_state,             # [1, 25]
+    "observation.camera_extrinsic": base_from_camera,  # [1, 4, 4]
+}
+actions = policy.predict_action_chunk(batch, seed=42)   # [1, 24, 25]
+```
+
+To get all four outputs from one prediction, call `policy.predict_chunk_outputs(batch, seed=42)`. The result contains `video` (video latent tokens), `action` (model-space actions), `decoded_action` (controller commands) and `decoded_valid` (the controller validity mask). All four keep the batch dimension. The corresponding Piper controller chunk has shape `[1, 24, 16]`. Reset the policy at the start of each episode.
+
+## Optional MXFP8 inference
+
+For a Blackwell GPU, obtain a standalone MXFP8 checkpoint with its matching manifest and configuration from the model provider. The public BF16 downloads listed above contain the BF16 checkpoint only. Install the [native Motubrain 2.0 runtime](https://github.com/shengshu-ai/Motubrain-2.0) with its `mxfp8` extra in the policy environment. This requires access to the native source, FlashInfer 0.7.5, and a compatible CUDA compiler or prebuilt kernels.
+
+Pass `--mxfp8` to the exporter and point `--checkpoint` to the quantized weights, with the matching manifest, model configuration and sampling configuration alongside them. To load that export, pass `mxfp8=True` to `Motubrain2Policy.from_pretrained`. The controller inputs and outputs use the same format as BF16.
+
+For inference with limited GPU memory, add `--encoder-offload` when exporting to enable on-demand GPU transfer by default. For an existing bundle, pass `encoder_offload=True` to `Motubrain2Policy.from_pretrained`, or `--policy.encoder_offload=true` in LeRobot commands. The DiT stays on the GPU. The frozen Wan, DA3 and T5Gemma weights are kept in pinned CPU memory and transferred for each GPU forward, with T5Gemma transferred one layer at a time. Without an explicit opt-in, the encoders stay on the policy device. This option works with BF16 and MXFP8 bundles.
+
+## Licenses
+
+The three native policy weight releases use CC BY-NC-SA 4.0. This integration includes action conversion, numerical operators and RMS normalization code adapted from Motubrain 2.0 under the same license. Those modules carry their own [CC BY-NC-SA 4.0 license](https://creativecommons.org/licenses/by-nc-sa/4.0/). The exported encoder assets retain their upstream terms, including the [Google Gemma Terms of Use](https://gemma.ai/resources/terms/).

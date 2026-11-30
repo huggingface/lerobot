@@ -103,6 +103,13 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
             )
             self.use_amp = False
 
+    @classmethod
+    def get_choice_class(cls, name: str) -> builtins.type["PreTrainedConfig"]:
+        # Checkpoints written before the versioned name still decode to the current policy.
+        if name == "motubrain" and name not in cls.get_known_choices():
+            name = "motubrain2"
+        return super().get_choice_class(name)
+
     @property
     def type(self) -> str:
         choice_name = self.get_choice_name(self.__class__)

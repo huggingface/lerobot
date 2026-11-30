@@ -114,7 +114,7 @@ def _publish_converted(pretrained_dir: Path, repo_id: str, private: bool | None)
     allow_patterns = ["*.safetensors", "*.json", "*.yaml", "*.md"]
     try:
         model_cfg = PreTrainedConfig.from_pretrained(pretrained_dir)
-        if model_cfg.type == "motubrain":
+        if model_cfg.type == "motubrain2":
             allow_patterns.append("assets/**")
         card = generate_model_card(model_cfg, cfg=train_cfg, dataset_meta=dataset_meta)
         card.save(str(pretrained_dir / "README.md"))
@@ -164,8 +164,8 @@ def convert_checkpoint(cfg: ConvertDcpConfig) -> Path:
         )
     policy_config = PreTrainedConfig.from_pretrained(pretrained_dir)
     logging.info(f"Merging {dcp_dir} -> {pretrained_dir / SAFE_WEIGHTS_NAME}")
-    if policy_config.type == "motubrain" and not policy_config.use_peft:
-        from lerobot.policies.motubrain.checkpoint import convert_native_dcp
+    if policy_config.type == "motubrain2" and not policy_config.use_peft:
+        from lerobot.policies.motubrain2.checkpoint import convert_native_dcp
 
         safetensors_path = convert_native_dcp(dcp_dir, pretrained_dir, delete_dcp=cfg.delete_dcp)
     else:

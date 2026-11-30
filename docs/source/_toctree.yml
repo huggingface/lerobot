@@ -87,7 +87,7 @@
     title: NAT VLA
   - local: fastwam
     title: FastWAM
-  - local: motubrain
+  - local: motubrain2
     title: Motubrain 2.0
   - local: longwam
     title: Long-WAM

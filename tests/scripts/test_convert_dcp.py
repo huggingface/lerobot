@@ -112,12 +112,12 @@ class TestPublishGracefulDegradation:
         monkeypatch.setattr(mod, "HfApi", FakeApi)
         return calls
 
-    def test_motubrain_upload_includes_native_assets(self, tmp_path, monkeypatch):
-        from lerobot.policies.motubrain.configuration_motubrain import MotuBrainConfig
+    def test_motubrain2_upload_includes_native_assets(self, tmp_path, monkeypatch):
+        from lerobot.policies.motubrain2.configuration_motubrain2 import Motubrain2Config
 
         calls = self._mock_api(monkeypatch)
-        MotuBrainConfig(device="cpu").save_pretrained(tmp_path)
-        _publish_converted(tmp_path, "user/motubrain", private=True)
+        Motubrain2Config(device="cpu").save_pretrained(tmp_path)
+        _publish_converted(tmp_path, "user/motubrain2", private=True)
         assert "assets/**" in calls["allow_patterns"]
 
     def test_missing_train_config_warns_and_uploads_core(self, tmp_path, monkeypatch, caplog):

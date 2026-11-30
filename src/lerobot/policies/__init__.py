@@ -37,7 +37,7 @@ from .lingbot_va.configuration_lingbot_va import LingBotVAConfig as LingBotVACon
 from .lingbot_vla_v2.configuration_lingbot_vla_v2 import LingbotVLAV2Config as LingbotVLAV2Config
 from .longwam.configuration_longwam import LongWAMConfig as LongWAMConfig
 from .molmoact2.configuration_molmoact2 import MolmoAct2Config as MolmoAct2Config
-from .motubrain.configuration_motubrain import MotuBrainConfig as MotuBrainConfig
+from .motubrain2.configuration_motubrain2 import Motubrain2Config as Motubrain2Config
 from .multi_task_dit.configuration_multi_task_dit import MultiTaskDiTConfig as MultiTaskDiTConfig
 from .nat_vla.configuration_nat_vla import NATVLAConfig as NATVLAConfig
 from .pi0.configuration_pi0 import PI0Config as PI0Config
@@ -86,7 +86,7 @@ __all__ = [
     "LingbotVLAV2Config",
     "LongWAMConfig",
     "MolmoAct2Config",
-    "MotuBrainConfig",
+    "Motubrain2Config",
     "MultiTaskDiTConfig",
     "PI0Config",
     "PI0FastConfig",
