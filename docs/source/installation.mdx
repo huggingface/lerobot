@@ -1,6 +1,6 @@
 # Install LeRobot
 
-Installing LeRobot takes three steps and about 10 minutes: create a Python environment, install `ffmpeg`, then install LeRobot with the extras for what you want to do.
+Installing LeRobot takes three steps: create a Python environment, install `ffmpeg`, then install LeRobot with the extras for what you want to do.
 
 > [!TIP]
 > **Which version should I install?** The latest release from PyPI (Step 3), unless you want to contribute to LeRobot. These docs exist for every release: pick yours in the version menu at the top of the sidebar, because commands can change between versions. `lerobot-info` tells you which version you have.
@@ -238,7 +238,8 @@ lerobot-info
 
 It prints your LeRobot version and the parts of your system it depends on: Python, PyTorch, your GPU, `ffmpeg`. Copy this output when you ask for help on [Discord](https://discord.gg/s3KuuzsPFb) or report a bug.
 
-## Troubleshooting[[install-troubleshooting]]
+<details>
+<summary>If something goes wrong</summary>
 
 If you encounter build errors, you may need to install additional system dependencies: `cmake`, `build-essential`, and `ffmpeg libs`.
 To install these for Linux run:
@@ -251,32 +252,7 @@ For other systems, see: [Compiling PyAV](https://pyav.org/docs/develop/overview/
 
 More problems and their fixes are in [Troubleshooting & FAQ](./troubleshooting).
 
-## Experiment tracking
-
-[Trackio](https://huggingface.co/docs/trackio) is included in the `training` extra. Local runs need no account or login: they are stored in a local SQLite database under `~/.cache/huggingface/trackio`. Open the dashboard with:
-
-```bash
-trackio show --project lerobot
-```
-
-To sync runs to a Hugging Face Space (created if missing), run `hf auth login` and pass `--trackio.space_id=<user>/<space>`. Remote jobs (`--job.target`) with tracking enabled require `space_id`, because the pod's local database is lost when the job ends.
-
-Space privacy defaults to `None`: new Spaces are public unless the organization's default is private. Pass `--trackio.private=true` to create a private Space.
-
-Each run records the command that launched it and its console output (prints, logs, tracebacks), both shown on the run's page in the dashboard. On a Space they are as visible as the Space itself; pass `--trackio.capture_console=false` to keep the console output out of the run.
-
-### Migrating from Weights & Biases
-
-| W&B setting                     | Trackio setting                                                                                  |
-| ------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `--wandb.enable=true`           | `--trackio.enable=true`                                                                          |
-| `--wandb.project=<project>`     | `--trackio.project=<project>`                                                                    |
-| `--wandb.disable_artifact=true` | Already the default; use `--trackio.disable_artifact=false` to opt in                            |
-| `--wandb.entity=<team>`         | Choose `--trackio.space_id=<user-or-org>/<space>` for hosted logging                             |
-| `--wandb.run_id=<id>`           | Use `--trackio.run_name=<name>` for an existing **Trackio** run                                  |
-| `--wandb.mode=offline`          | Omit `space_id` for local logging; also unset `TRACKIO_SPACE_ID` and `TRACKIO_SERVER_URL` if set |
-| `--wandb.mode=disabled`         | `--trackio.enable=false`                                                                         |
-| `--wandb.console=off`           | `--trackio.capture_console=false`                                                                |
+</details>
 
 ## Next steps
 
