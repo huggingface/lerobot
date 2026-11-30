@@ -558,7 +558,10 @@ def test_recorded_sim_episodes_can_train_and_reload_a_policy(where, request, tmp
     monkeypatch.setattr(
         lerobot_record,
         "init_keyboard_listener",
-        lambda: (None, {"exit_early": False, "stop_recording": False, "rerecord_episode": False}),
+        lambda *, reserved_keys=(): (
+            None,
+            {"exit_early": False, "stop_recording": False, "rerecord_episode": False},
+        ),
     )
     cfg = lerobot_record.RecordConfig(
         robot=robot.config,
