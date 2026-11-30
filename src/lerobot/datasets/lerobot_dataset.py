@@ -42,8 +42,6 @@ from .storage import (
 from .utils import (
     SCORES_DIR,
     create_lerobot_dataset_card,
-    get_safe_version,
-    is_valid_version,
 )
 from .video_utils import StreamingVideoEncoder
 
@@ -254,7 +252,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self._requested_root = Path(root) if root else None
         self.delta_timestamps = delta_timestamps
         self.tolerance_s = tolerance_s
-        self.revision: str | None = revision if revision else CODEBASE_VERSION
         self._video_backend = video_backend if video_backend else get_safe_default_video_backend()
         self._return_uint8 = return_uint8
         self._depth_output_unit = depth_output_unit
@@ -268,7 +265,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self.meta = LeRobotDatasetMetadata(
             self.repo_id,
             self._requested_root,
-            self.revision,
+            revision,
             # an object-store root already refreshed its meta/ at localization
             force_cache_sync=force_cache_sync and self._storage_root is None,
             token=token,
@@ -351,11 +348,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
         # Load actual data
         if force_cache_sync or not reader.try_load():
-            if self.revision is not None and is_valid_version(self.revision):
-                if token is None:
-                    self.revision = get_safe_version(self.repo_id, self.revision)
-                else:
-                    self.revision = get_safe_version(self.repo_id, self.revision, token=token)
+            self.meta.revision = self.meta._resolve_revision(token=token)
+            self.revision = self.meta.revision
             self._download(download_videos, token=token)
             reader.load_and_activate()
 
@@ -983,7 +977,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj = cls.__new__(cls)
         obj.repo_id = repo_id
         obj._requested_root = Path(root)
-        obj.revision = revision if revision else CODEBASE_VERSION
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
         obj.delta_timestamps = None
@@ -1000,7 +993,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.meta = LeRobotDatasetMetadata(
             obj.repo_id,
             obj._requested_root,
-            obj.revision,
+            revision,
             force_cache_sync=force_cache_sync,
             token=token,
         )
@@ -1008,6 +1001,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._encoder_threads = encoder_threads
         obj._storage_root = None
         obj.root = obj.meta.root
+        obj.revision = obj.meta.revision
 
         # Reader is lazily created on first access (write-only mode)
         obj.reader = None
