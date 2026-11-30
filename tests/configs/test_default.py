@@ -19,6 +19,13 @@ import pytest
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TRAIN_CONFIG_NAME, TrainPipelineConfig
+from lerobot.policies.act.configuration_act import ACTConfig
+
+
+@pytest.mark.parametrize("n_action_steps", [0, -1])
+def test_act_config_rejects_nonpositive_action_steps(n_action_steps: int) -> None:
+    with pytest.raises(ValueError, match=rf"n_action_steps.*at least 1, got {n_action_steps}"):
+        ACTConfig(device="cpu", n_action_steps=n_action_steps)
 
 
 def test_dataset_config_valid():
