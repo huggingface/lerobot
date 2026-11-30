@@ -29,6 +29,8 @@ import draccus
 import numpy as np
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from lerobot.env_server import EnvClient, EnvServerConfig
 from lerobot.envs.configs import EnvConfig
@@ -288,6 +290,20 @@ def test_server_configs_serve_what_their_env_options_describe(path, monkeypatch)
     served = asdict(resolve_without_simulator(SimSettings(**sim), monkeypatch, suite))
     expected = EnvConfig.get_choice_class(sim["type"])(task=sim["task"]).sim_settings()
     check_served(served, expected, str(path))
+
+
+def test_server_requirement_ranges_hold_the_pinned_packages():
+    # In-tree images install the pins, a repository's own image the ranges: both list the same packages.
+    def read(name: str) -> dict[str, Requirement]:
+        lines = (ROOT / "docker/sim" / name).read_text().splitlines()
+        requirements = [Requirement(line) for line in lines if line.strip() and not line.startswith("#")]
+        return {canonicalize_name(requirement.name): requirement for requirement in requirements}
+
+    pins, ranges = read("requirements.txt"), read("requirements-ranges.txt")
+    assert pins.keys() == ranges.keys()
+    for name, pin in pins.items():
+        (version,) = (specifier.version for specifier in pin.specifier)
+        assert version in ranges[name].specifier, f"{name}=={version} is outside {ranges[name].specifier}"
 
 
 def test_client_may_ask_for_one_of_the_tasks_a_server_configures():
