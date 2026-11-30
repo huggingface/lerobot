@@ -280,7 +280,8 @@ def test_rabc_sample_weighter_uses_the_full_action_horizon(monkeypatch):
                 total_frames=40,
                 total_episodes=1,
                 episodes=[{"dataset_from_index": 0, "dataset_to_index": 40}],
-            )
+            ),
+            episodes=None,
         ),
     )
     assert weighter.chunk_size == 16
