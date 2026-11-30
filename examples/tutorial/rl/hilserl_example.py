@@ -321,9 +321,9 @@ def main():
             policy_actor,
             reward_classifier,
             env_cfg,
-            output_directory,
         ),
-        kwargs={"device": "cpu"},  # actor is frozen, can run on CPU or accelerate for inference
+        # Actor is frozen, can run on CPU or accelerate for inference.
+        kwargs={"device": "cpu", "output_directory": output_directory},
     )
 
     learner_process.start()
