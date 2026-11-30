@@ -74,7 +74,8 @@ def convert_native_dcp(dcp_dir: Path, directory: Path, *, delete_dcp: bool) -> P
         state[name.removeprefix("model.")] = torch.empty(
             metadata.size, dtype=metadata.properties.dtype, device="cpu"
         )
-    dcp.load({"model": state}, storage_reader=reader)
+    # The input is a local training checkpoint. Only the validated DiT tensor entries are requested.
+    dcp.load({"model": state}, storage_reader=reader)  # nosec B614
     weights = _native_weights(state)
     names = checkpoint_key_map(weights)
     output = directory / "model.safetensors"

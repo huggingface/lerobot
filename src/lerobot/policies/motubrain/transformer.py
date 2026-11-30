@@ -247,6 +247,7 @@ class _Block(nn.Module):
         super().__init__()
         self.layer_number = index + 1
         self.last = self.layer_number == cfg.num_layers
+        assert cfg.bridge_layer_range is not None  # Resolved by _Architecture.__post_init__.
         start, end = cfg.bridge_layer_range
         self.bridge = start <= index < end
         self.joint = self.bridge and not cfg.v2a

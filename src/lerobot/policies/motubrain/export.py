@@ -33,7 +33,8 @@ _TrainingSnapshot.add_multi_constructor("tag:yaml.org,2002:python/", lambda load
 
 
 def _read_architecture(cfg: MotuBrainConfig, path: Path) -> None:
-    snapshot = yaml.load(path.read_text(), Loader=_TrainingSnapshot)
+    # The SafeLoader subclass above accepts legacy tuple tags and discards other Python tags.
+    snapshot = yaml.load(path.read_text(), Loader=_TrainingSnapshot)  # nosec B506
     model = dict(snapshot["model"])
     if model.pop("type", "motubrain").rsplit(".", 1)[-1] not in {"motubrain", "MotubrainModel"}:
         raise ValueError("Expected a motubrain training snapshot")
@@ -279,8 +280,10 @@ def export_bundle(
                 raise FileNotFoundError(checkpoint.with_name(name))
         if not quantized_only:
             manifest = json.loads(checkpoint.with_name("manifest.json").read_text())
-            with checkpoint.open("rb") as source:
-                if hashlib.file_digest(source, "sha256").hexdigest() != manifest.get("source_model_sha256"):
+            with checkpoint.open("rb") as checkpoint_file:
+                if hashlib.file_digest(checkpoint_file, "sha256").hexdigest() != manifest.get(
+                    "source_model_sha256"
+                ):
                     raise ValueError("MXFP8 manifest does not match the selected source checkpoint")
     if astribot_profile and (policy_config or libero_sampler or benchmark or training_config):
         raise ValueError("Use --astribot-profile with a released model directory and no other preset")

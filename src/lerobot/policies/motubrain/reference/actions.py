@@ -217,9 +217,9 @@ class RobotActionProfile:
                     raise ValueError(f"invalid {name} quantile bounds")
                 mask = torch.as_tensor(data.get("mask", True), dtype=torch.bool)
                 scopes.append(((low + high) / 2, (high - low) / 2, mask))
-            center, scale, mask = [
+            center, scale, mask = (
                 torch.where(relative, step, glob) for glob, step in zip(*scopes, strict=True)
-            ]
+            )
         else:
             center = _cpu(settings["center"])
             scale = _cpu(settings["scale"])

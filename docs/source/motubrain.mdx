@@ -6,20 +6,20 @@ Motubrain 2.0 predicts an action chunk and future video latents from synchronize
 
 The public Hugging Face releases provide native BF16 weights. Export the release once to create a LeRobot policy directory with its configuration, processors and encoder assets. The exporter reads the sampling settings from the checkpoint.
 
-| Native checkpoint | Sampling | Example controller |
-| --- | --- | --- |
-| [GensPI/Motubrain2.0-Base](https://huggingface.co/GensPI/Motubrain2.0-Base) | 30 Euler steps | Astribot S1 |
-| [GensPI/Motubrain2.0-Distill](https://huggingface.co/GensPI/Motubrain2.0-Distill) | 4 consistency steps | Astribot S1 |
-| [GensPI/Motubrain2.0-Base-AgileX-Piper](https://huggingface.co/GensPI/Motubrain2.0-Base-AgileX-Piper) | 30 Euler steps | AgileX Piper |
+| Native checkpoint                                                                                     | Sampling            | Example controller |
+| ----------------------------------------------------------------------------------------------------- | ------------------- | ------------------ |
+| [GensPI/Motubrain2.0-Base](https://huggingface.co/GensPI/Motubrain2.0-Base)                           | 30 Euler steps      | Astribot S1        |
+| [GensPI/Motubrain2.0-Distill](https://huggingface.co/GensPI/Motubrain2.0-Distill)                     | 4 consistency steps | Astribot S1        |
+| [GensPI/Motubrain2.0-Base-AgileX-Piper](https://huggingface.co/GensPI/Motubrain2.0-Base-AgileX-Piper) | 30 Euler steps      | AgileX Piper       |
 
 Install LeRobot from the checkout with the `motubrain` extra, following the [source installation instructions](./installation). The example below uses `/opt/motubrain` on the GPU host. Prepare the following inputs before exporting.
 
-| Input | Location in this example |
-| --- | --- |
-| [Wan2.2 TI2V-5B VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/main/vae) in Diffusers format | Copy the VAE configuration and weights into `/opt/motubrain/assets/wan2.2/vae`. |
-| [T5Gemma 9B–9B PrefixLM IT](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it) | After obtaining access from Google, download the complete model and tokenizer to `/opt/motubrain/assets/t5_gemma_model_9b`. |
-| [DA3-LARGE-1.1](https://huggingface.co/depth-anything/DA3-LARGE-1.1) | Place the configuration and weights at `/opt/motubrain/assets/da3/da3_large_config.json` and `/opt/motubrain/assets/da3/da3_large.safetensors`. |
-| Robot profile and normalization | Obtain the matching three-camera profile and action statistics from the model provider. For Astribot, place the profile at `/opt/motubrain/controller/astribot.json` with the statistics file it references. The public BF16 releases omit the matching normalization statistics. |
+| Input                                                                                                          | Location in this example                                                                                                                                                                                                                                                          |
+| -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Wan2.2 TI2V-5B VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/main/vae) in Diffusers format | Copy the VAE configuration and weights into `/opt/motubrain/assets/wan2.2/vae`.                                                                                                                                                                                                   |
+| [T5Gemma 9B–9B PrefixLM IT](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it)                           | After obtaining access from Google, download the complete model and tokenizer to `/opt/motubrain/assets/t5_gemma_model_9b`.                                                                                                                                                       |
+| [DA3-LARGE-1.1](https://huggingface.co/depth-anything/DA3-LARGE-1.1)                                           | Place the configuration and weights at `/opt/motubrain/assets/da3/da3_large_config.json` and `/opt/motubrain/assets/da3/da3_large.safetensors`.                                                                                                                                   |
+| Robot profile and normalization                                                                                | Obtain the matching three-camera profile and action statistics from the model provider. For Astribot, place the profile at `/opt/motubrain/controller/astribot.json` with the statistics file it references. The public BF16 releases omit the matching normalization statistics. |
 
 Download the Distill checkpoint and export to a new directory:
 

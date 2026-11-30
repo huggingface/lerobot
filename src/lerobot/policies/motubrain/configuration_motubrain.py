@@ -1,5 +1,6 @@
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
@@ -163,7 +164,7 @@ class MotuBrainConfig(PreTrainedConfig):
 
     def checkpoint_sampling_recipe(self, bundle: Path | None) -> dict[str, str | int | float]:
         """Read the checkpoint recipe before runtime overrides, including from legacy exports."""
-        source = vars(self)
+        source: Mapping[str, Any] = vars(self)
         if bundle is not None:
             metadata = bundle / "config.json"
             saved = json.loads(metadata.read_text()) if metadata.is_file() else {}

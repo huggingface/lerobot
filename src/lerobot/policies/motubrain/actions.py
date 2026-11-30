@@ -14,10 +14,12 @@ def load_controller_profile(config: MotuBrainConfig, assets: Path):
     from .reference.actions import RobotActionProfile
 
     directory = assets / "controller"
+    if config.controller_profile is None:
+        raise ValueError("A controller profile is required")
     spec = json.loads((directory / config.controller_profile).read_text())
     with torch.device("cpu"):
         codec = RobotActionProfile(spec, config.architecture["action_dim"], base_dir=directory)
-    if config.action_feature.shape != (codec.wire_dim,):
+    if config.action_feature is None or config.action_feature.shape != (codec.wire_dim,):
         raise ValueError("Output action width must match the controller profile")
     return codec
 

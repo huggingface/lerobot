@@ -201,6 +201,7 @@ def sample_actions(
     *,
     action_mask: Tensor,
     future_frames: int,
+    action_noise: Tensor | None = None,
     text_mask=None,
     action_conditions=None,
     view_ids=None,
@@ -240,6 +241,9 @@ def sample_actions(
         raise ValueError("Expected a nonempty video prefix [B,V,T,H,W,C] and nonnegative future_frames")
     if action_mask.ndim != 3 or action_mask.shape[0] != first.shape[0]:
         raise ValueError("action_mask must have shape [B,H,D]")
+    b, h, d = action_mask.shape
+    if action_noise is not None and (action_noise.shape != (b, d, h) or not action_noise.is_floating_point()):
+        raise ValueError(f"Expected floating-point model action noise with shape {(b, d, h)}")
     if video_steps is None:
         video_steps = steps
     if not 0 <= video_steps <= steps:
@@ -260,12 +264,14 @@ def sample_actions(
         prefix = video[:, observed]
         packed_kwargs["video_positions"] = positions
     else:
-        prefix = video_prefix.float()
+        prefix = first.float()
         video = _initial_video(prefix, future_frames, patch_size, generator)
     action_mask = action_mask.to(device=device, dtype=torch.bool)
-    b, h, d = action_mask.shape
-    # The checkpoint's action trajectory draws and re-noises the [action_dim, horizon] layout.
-    action = torch.randn((b, d, h), device=device, dtype=torch.float32, generator=generator).transpose(1, 2)
+    # Keep the RNG sequence for later video/action steps even when callers supply initial action noise.
+    action = torch.randn((b, d, h), device=device, dtype=torch.float32, generator=generator)
+    if action_noise is not None:
+        action.copy_(action_noise)
+    action = action.transpose(1, 2)
     previous, weights, locked = prepare_rtc(
         action,
         prev_chunk_left_over,

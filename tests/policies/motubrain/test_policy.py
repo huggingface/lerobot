@@ -129,6 +129,13 @@ def test_sync_queue_rtc_reset_and_roundtrip(tiny_bundle, encoders, tmp_path, mon
     chunk = policy.predict_action_chunk(current)
     assert chunk.shape == (1, 4, 4)
     torch.testing.assert_close(post(chunk[:, 1]), second)
+    noise = torch.zeros(1, policy.config.architecture["action_dim"], policy.config.chunk_size)
+    with pytest.raises(ValueError, match="model action noise with shape"):
+        policy.predict_action_chunk(current, noise=noise[0])
+    supplied = policy.predict_action_chunk(current, noise=noise)
+    assert not torch.equal(chunk, supplied)
+    policy.reset()
+    torch.testing.assert_close(policy.select_action(batch(5), noise=noise), supplied[:, 0])
     with pytest.raises(ValueError, match="prev_chunk_left_over"):
         policy.predict_action_chunk(current, inference_delay=1)
     remaining = chunk[0, 1:] + 2

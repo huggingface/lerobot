@@ -123,8 +123,7 @@ class ObservationBuffer:
             history.append(
                 next((frame for tick, frame in reversed(self._recent) if tick <= target), self._anchor)
             )
-        frames = (self._anchor, *history, self._recent[-1][1])
-        return {CAPTURE_KEY: _Capture(frames)}
+        return {CAPTURE_KEY: _Capture((self._anchor, *history, self._recent[-1][1]))}
 
     def images(self, batch: Mapping, *, require_capture: bool = False) -> dict[str, np.ndarray]:
         """Resolve a captured snapshot, a direct visual chunk, or a plain single-frame batch."""

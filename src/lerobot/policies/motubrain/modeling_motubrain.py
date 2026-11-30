@@ -321,6 +321,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
         )
 
     def _action_mask(self, batch: dict[str, Any], like: Tensor) -> Tensor:
+        assert self._layout is not None
         key = self.config.action_mask_feature
         mask = (
             torch.ones_like(like, dtype=torch.bool)
@@ -350,6 +351,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
     def _controller_inputs(
         self, batch: dict[str, Any], previous: Tensor | None, inference_delay: int | None, reference_rtc: bool
     ) -> tuple[Tensor, Tensor | None, int | None, dict[str, Tensor]]:
+        assert self._controller is not None
         cfg = self.config
         use_anchor = (
             previous is not None and cfg.rtc_anchor_feature is not None and cfg.rtc_anchor_feature in batch
@@ -392,13 +394,16 @@ class MotuBrainPolicy(PreTrainedPolicy):
         self,
         batch: dict[str, Any],
         *,
+        noise: Tensor | None = None,
         inference_delay: int | None = None,
         prev_chunk_left_over: Tensor | None = None,
         seed: int | None = None,
         num_inference_steps: int | None = None,
     ) -> Tensor:
+        """Predict a chunk, optionally starting from model action noise of shape [B, action_dim, horizon]."""
         return self._predict_chunk(
             batch,
+            noise=noise,
             inference_delay=inference_delay,
             prev_chunk_left_over=prev_chunk_left_over,
             seed=seed,
@@ -409,7 +414,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
     def predict_chunk_outputs(self, batch: dict[str, Any], **kwargs) -> dict[str, Tensor]:
         """Return batched video tokens, model actions, controller actions and their validity mask.
 
-        Accepts the same seed, step and RTC options as predict_action_chunk.
+        Accepts the same noise, seed, step and RTC options as predict_action_chunk.
         """
         return self._predict_chunk(batch, return_outputs=True, **kwargs)
 
@@ -419,6 +424,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
         batch: dict[str, Any],
         *,
         return_outputs: bool,
+        noise: Tensor | None = None,
         inference_delay: int | None = None,
         prev_chunk_left_over: Tensor | None = None,
         seed: int | None = None,
@@ -448,7 +454,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
             )
         previous = prev_chunk_left_over
         reference_rtc = cfg.reference_rtc and cfg.rtc_config is None
-        if self._controller is None:
+        if self._layout is not None:
             controller = text.new_empty(1, cfg.chunk_size, len(self._layout.indices))
             mask = self._action_mask(batch, controller)
             if previous is not None:
@@ -464,6 +470,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
                 video,
                 text,
                 action_mask=mask,
+                action_noise=noise,
                 future_frames=cfg.chunk_size // (4 * cfg.video_action_freq),
                 sampler=cfg.sampler,
                 steps=steps,
@@ -497,6 +504,7 @@ class MotuBrainPolicy(PreTrainedPolicy):
                 raise ValueError("Controller output contains invalid waypoints")
             actions = values.float().unsqueeze(0).to(device)
         else:
+            assert self._layout is not None
             actions = self._layout.decode(actions.float())
             if return_outputs:
                 outputs["decoded_valid"] = mask[..., self._layout.indices]
@@ -509,16 +517,18 @@ class MotuBrainPolicy(PreTrainedPolicy):
         return outputs
 
     @torch.no_grad()
-    def select_action(self, batch: dict[str, Any], *, seed: int | None = None) -> Tensor:
+    def select_action(
+        self, batch: dict[str, Any], *, noise: Tensor | None = None, seed: int | None = None
+    ) -> Tensor:
         captured = self.capture_observation(batch)
         if not self._action_queue:
-            actions = self.predict_action_chunk({**batch, **captured}, seed=seed)
+            actions = self.predict_action_chunk({**batch, **captured}, noise=noise, seed=seed)
             self._action_queue.extend(actions[:, : self.config.n_action_steps].unbind(1))
         return self._action_queue.popleft()
 
     def forward(self, batch: dict[str, Any], reduction: str = "mean"):
         cfg = self.config
-        if self._controller is not None:
+        if self._layout is None:
             raise ValueError("Controller profiles are for inference; train with model-space actions")
         controller = batch[ACTION].float()
         if controller.ndim != 3 or controller.shape[1] != cfg.chunk_size:

@@ -121,7 +121,8 @@ def test_training_noise_preserves_memory_and_rtc_conditions_only_the_prefix(monk
 
 
 @pytest.mark.parametrize("sampler", ["euler", "cm4"])
-def test_sampler_matches_seeded_video_action_trajectory(sampler):
+@pytest.mark.parametrize("supply_noise", [False, True])
+def test_sampler_matches_seeded_video_action_trajectory(sampler, supply_noise):
     """Use an independent CTHW reference to catch action/video noise order and patch-layout changes."""
     steps, seed, horizon, dims = 4, 17, 3, 2
     prefix = torch.arange(12.0).reshape(1, 1, 3, 1, 1, 4)
@@ -132,7 +133,12 @@ def test_sampler_matches_seeded_video_action_trajectory(sampler):
     raw = torch.randn(1, 2, 2, 2, generator=gen)
     future = raw[:, 1:].permute(1, 2, 3, 0).reshape(1, 1, 1, 1, 1, 4)
     video = torch.cat((prefix, future), dim=2)
-    action = torch.randn(dims, horizon, generator=gen).masked_fill(~mask[0].T, 0)
+    action = torch.randn(dims, horizon, generator=gen)
+    noise = None
+    if supply_noise:
+        noise = torch.arange(dims * horizon, dtype=torch.float32).reshape(1, dims, horizon)
+        action = noise[0]
+    action = action.masked_fill(~mask[0].T, 0)
     grid = torch.linspace(1, 0, steps + 1).bfloat16()
     inputs = []
     for t, s in zip(grid[:-1], grid[1:], strict=True):
@@ -163,6 +169,7 @@ def test_sampler_matches_seeded_video_action_trajectory(sampler):
         prefix,
         text,
         action_mask=mask,
+        action_noise=noise,
         future_frames=1,
         sampler=sampler,
         steps=steps,
