@@ -1,58 +1,21 @@
 # Try LeRobot without a robot
 
-**Goal:** see real robot data and watch a trained policy at work, before you buy or build anything. **Time:** about 15 minutes. **You need:** a computer with Python. A GPU is not required.
+**Goal:** watch a trained policy do a task in simulation, and see the demonstrations it learned from, before you buy or build anything. **Time:** about 15 minutes. **You need:** a computer with Python 3.12 or newer. A GPU is not required.
 
 > [!TIP]
-> **Key idea:** a robot learns from recorded [episodes](./glossary#episode), and a trained [policy](./glossary#policy) uses what it learned to control the robot. Here you look at both, without any hardware. New to these words? Read [How robot learning works](./how_it_works) first.
+> **Key idea:** a robot learns from recorded [episodes](./glossary#episode), and a trained [policy](./glossary#policy) uses what it learned to control the robot. Here you see both: a policy at work, and the episodes it learned from. New to these words? Read [How robot learning works](./how_it_works) first.
 
-## 1. Look at a robot dataset in your browser
-
-Open [`lerobot/svla_so101_pickplace`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/svla_so101_pickplace/episode_0) in the LeRobot Dataset Visualizer. It holds 50 episodes of an SO-101 arm picking up an object and placing it.
-
-<div class="flex justify-center">
-  <img
-    src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/visualizer-episode-v2.webp"
-    alt="The Dataset Visualizer playing an SO-101 episode: two camera views above, joint charts below"
-    width="720"
-  />
-</div>
-
-Press play and look at three things:
-
-- **The cameras:** this is everything a policy trained on this dataset would see.
-- **The `observation.state` chart:** the position of each of the arm's six joints over time.
-- **The `action` chart:** the position the arm was told to go to, at each moment. It closely follows the state, a little ahead of it.
-
-Use the list on the left to switch episodes. Every [dataset tagged LeRobot](https://huggingface.co/datasets?other=LeRobot) on the Hugging Face Hub opens the same way, and so will yours.
-
-## 2. Install LeRobot
+## 1. Install LeRobot
 
 ```bash
 pip install 'lerobot[dataset,pusht,diffusion,evaluation]'
 ```
 
-This installs LeRobot with what this page needs: dataset loading, the PushT simulation, the Diffusion Policy, and the evaluation tools. If anything goes wrong, see [Install LeRobot](./installation) for the full instructions, including setting up a Python environment.
+This installs LeRobot with what this page needs: the PushT simulation, the Diffusion Policy and the evaluation tools. Install it in a Python 3.12 environment: [Install LeRobot](./installation) shows how to create one, and what to do if something goes wrong.
 
-## 3. Load the dataset in Python
+## 2. Run a trained policy in simulation
 
-Run this in Python. It downloads the dataset (about 90 MB) and prints what's inside:
-
-```python
-from lerobot.datasets import LeRobotDataset
-
-dataset = LeRobotDataset("lerobot/svla_so101_pickplace")
-print(f"{dataset.num_episodes} episodes, {dataset.num_frames} frames, {dataset.fps} frames per second")
-
-frame = dataset[0]
-for name, value in frame.items():
-    print(name, getattr(value, "shape", value))
-```
-
-Each item of the dataset is one [frame](./glossary#frame): the camera images (`observation.images.up` and `observation.images.side`), the joint positions (`observation.state`) and the [action](./glossary#action), plus its position in the episode. This is exactly what a policy learns from. [Use datasets in Python](./lerobot-dataset-v3) shows what else you can do with it.
-
-## 4. Watch a trained policy in simulation
-
-PushT is a simple simulated task: a small circle has to push a T-shaped block onto a target. `lerobot/diffusion_pusht` is a policy already trained on it. Run it for 10 episodes:
+PushT is a simple simulated task: a blue dot has to push a T-shaped block onto a T-shaped target. `lerobot/diffusion_pusht` is a [Diffusion Policy](./diffusion) already trained on it. Run it for 10 episodes:
 
 <!-- TODO(docs redesign): lerobot/diffusion_pusht predates the 0.7 processor format, so this command fails until the
 Hub repo gets migrated processor files (python -m lerobot.processor.migrate_policy_normalization). The whole
@@ -65,18 +28,67 @@ lerobot-eval \
   --eval.n_episodes=10
 ```
 
-The policy is downloaded from the Hub and runs on your GPU if you have one, otherwise on the CPU, which takes a few minutes. When it finishes, the last lines show the **success rate**: how many of the 10 episodes ended with the block on its target.
+The policy is downloaded from the Hub (about 1 GB) and runs on your GPU if you have one, otherwise on the CPU. It takes several minutes: about 8 on an Apple Silicon Mac, longer without a GPU. Go on to the next step while it runs.
 
-LeRobot also saves a video of each episode. The output folder is printed near the top of the output (`Output dir:`), for example `outputs/eval/2026-11-13/10-24-51_pusht_diffusion`: open the `videos` folder inside it to watch the policy push the block.
+## 3. While it runs, look at what it learned from
+
+The policy learned PushT from [`lerobot/pusht`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/pusht/episode_0): 206 episodes of a person pushing the block onto its target, recorded 10 times per second. Open it in the LeRobot Dataset Visualizer and press play. Look at:
+
+- **The image** (`observation.image`): a 96×96 view from above. This is all the policy sees.
+- **The chart:** `motor_0` and `motor_1` are the dot's x and y position. For each, one line is the `observation.state`, where the dot is, and the other is the `action`, where the person moved it. The action runs a little ahead of the state: it's where the dot goes next. Untick one in the list below the chart to tell them apart.
+
+Use the list on the left to switch episodes. Everything the policy knows about PushT comes from these 206 episodes.
+
+Real robot datasets open the same way, with more cameras and joints. For example, [`lerobot/svla_so101_pickplace`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/svla_so101_pickplace/episode_0) holds 50 episodes of an SO-101 arm picking up an object and placing it. Every [dataset tagged LeRobot](https://huggingface.co/datasets?other=LeRobot) on the Hugging Face Hub opens in the visualizer, and so will yours.
+
+<div class="flex justify-center">
+  <img
+    src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/visualizer-episode-v2.webp"
+    alt="The Dataset Visualizer playing an SO-101 episode: two camera views above, joint charts below"
+    width="720"
+  />
+</div>
+
+## 4. Watch the result
+
+When `lerobot-eval` finishes, its last lines show the **success rate**: how many of the 10 episodes ended with the block on its target. For example:
+
+```text
+Success rate 50.0% (5/10 episodes, 95% Wilson interval 23.7% to 76.3%)
+```
+
+Expect about half. This policy succeeds in about 65% of episodes when measured over 500 of them, and 10 episodes vary a lot: the range in brackets shows how far off the rate could be.
+
+LeRobot also saves a video of each episode. The output folder is printed near the top of the output (`Output dir:`), for example `outputs/eval/2026-11-30/10-46-22_pusht_diffusion`. Open the `videos/PushT-v0_0` folder inside it to watch the policy push the block, and compare with the person's episodes in the visualizer.
 
 ## Check it worked
 
-- The visualizer played the SO-101 episodes, with the joint charts moving along.
-- Python printed `50 episodes` and the contents of one frame.
-- `lerobot-eval` printed a success rate, and the `videos` folder has short clips of the PushT simulation.
+- `lerobot-eval` printed a success rate.
+- The `videos/PushT-v0_0` folder has 10 short clips of the policy pushing the block.
+- The visualizer played the `lerobot/pusht` episodes, with the chart moving along.
+
+<details>
+<summary>Go further: load the dataset in Python</summary>
+
+The episodes you watched in the visualizer are also a dataset you can use in Python. This downloads `lerobot/pusht` (about 8 MB) and prints what's inside:
+
+```python
+from lerobot.datasets import LeRobotDataset
+
+dataset = LeRobotDataset("lerobot/pusht")
+print(f"{dataset.num_episodes} episodes, {dataset.num_frames} frames, {dataset.fps} frames per second")
+
+frame = dataset[0]
+for name, value in frame.items():
+    print(name, getattr(value, "shape", value))
+```
+
+Each item of the dataset is one [frame](./glossary#frame): the image (`observation.image`), the dot's position (`observation.state`) and the [action](./glossary#action), plus the reward and success flag the simulation recorded, the task in words, and the frame's place in the episode. This is exactly what the policy learned from. [Use datasets in Python](./lerobot-dataset-v3) shows what else you can do with it.
+
+</details>
 
 ## Next steps
 
+- **Train this policy yourself:** [train and evaluate a policy in simulation](./train_in_sim) trains a Diffusion Policy on these same episodes and tests it in the same simulation.
 - **You have a robot:** [teach your robot a task](./il_robots), step by step.
 - **You want a robot:** [choose a robot](./robots).
-- **You want to keep going without one:** [train and evaluate a policy in simulation](./train_in_sim).
