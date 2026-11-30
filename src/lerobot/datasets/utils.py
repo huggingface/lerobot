@@ -86,6 +86,11 @@ class ForwardCompatibilityError(CompatibilityError):
         super().__init__(message)
 
 
+class MissingVersionTagError(RuntimeError):
+    def __init__(self, repo_id: str):
+        super().__init__(MISSING_VERSION_TAG_MESSAGE.format(repo_id=repo_id))
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -464,7 +469,7 @@ def get_safe_version(
         str: The safe version string (e.g., "v1.2.3") to use as a revision.
 
     Raises:
-        RuntimeError: If the repo has no version tags.
+        MissingVersionTagError: If the repo has no version tags.
         BackwardCompatibilityError: If only older major versions are available.
         ForwardCompatibilityError: If only newer major versions are available.
     """
@@ -474,7 +479,7 @@ def get_safe_version(
     hub_versions = get_repo_versions(repo_id) if token is None else get_repo_versions(repo_id, token=token)
 
     if not hub_versions:
-        raise RuntimeError(MISSING_VERSION_TAG_MESSAGE.format(repo_id=repo_id))
+        raise MissingVersionTagError(repo_id)
 
     if target_version in hub_versions:
         return f"v{target_version}"

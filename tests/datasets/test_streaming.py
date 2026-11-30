@@ -57,7 +57,7 @@ def test_streaming_dataset_forwards_token_to_metadata_and_remote_worker_io(
     metadata_cls.assert_called_once_with(
         DUMMY_REPO_ID,
         requested_root,
-        streaming_dataset_module.CODEBASE_VERSION,
+        None,
         force_cache_sync=False,
         repo_type="dataset",
         token=token,

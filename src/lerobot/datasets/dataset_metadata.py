@@ -26,6 +26,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from huggingface_hub import snapshot_download, sync_bucket
+from huggingface_hub.constants import DEFAULT_REVISION
 from huggingface_hub.utils import WeakFileLock
 
 from lerobot.configs import DEPTH_METER_UNIT, VideoEncoderConfig, is_depth_map
@@ -51,6 +52,7 @@ from .language import DEFAULT_TOOLS, LANGUAGE_COLUMNS
 from .storage import DEFAULT_STORAGE_FORMAT, dataset_location
 from .utils import (
     DEFAULT_EPISODES_PATH,
+    MissingVersionTagError,
     check_version_compatibility,
     get_safe_version,
     has_legacy_hub_download_metadata,
@@ -98,7 +100,8 @@ class LeRobotDatasetMetadata:
                 revision-safe snapshot cache under
                 ``$HF_LEROBOT_HOME/hub``.
             revision: Git revision (branch, tag, or commit hash). Defaults to
-                the current codebase version.
+                the current codebase version, falling back to the default Hub
+                branch when the repository has no version tags.
             force_cache_sync: If ``True``, re-download metadata from the Hub
                 even when local files exist.
             metadata_buffer_size: Number of episode metadata records to buffer
@@ -115,7 +118,8 @@ class LeRobotDatasetMetadata:
 
         self.repo_id = repo_id
         self.repo_type = repo_type
-        self.revision: str | None = revision if revision else CODEBASE_VERSION
+        self._requested_revision: str | None = revision or None
+        self.revision: str | None = self._requested_revision or CODEBASE_VERSION
         self._requested_root = Path(root) if root is not None else None
         if self._requested_root is not None:
             self.root = self._requested_root
@@ -142,11 +146,7 @@ class LeRobotDatasetMetadata:
                     raise FileNotFoundError
                 self._load_metadata()
             except (FileNotFoundError, NotADirectoryError):
-                if self.repo_type != "bucket" and is_valid_version(self.revision):
-                    if token is None:
-                        self.revision = get_safe_version(self.repo_id, self.revision)
-                    else:
-                        self.revision = get_safe_version(self.repo_id, self.revision, token=token)
+                self.revision = self._resolve_revision(token=token)
 
                 self._pull_from_repo(allow_patterns="meta/", token=token)
                 self._load_metadata()
@@ -254,6 +254,23 @@ class LeRobotDatasetMetadata:
             combined = predicate
         filtered = self.episodes.filter(combined, keep_in_memory=True, load_from_cache_file=False)
         return sorted(int(idx) for idx in filtered["episode_index"])
+
+    def _resolve_revision(self, *, token: str | bool | None = None) -> str | None:
+        if self.repo_type == "bucket" or self.revision is None or not is_valid_version(self.revision):
+            return self.revision
+        try:
+            if token is None:
+                return get_safe_version(self.repo_id, self.revision)
+            return get_safe_version(self.repo_id, self.revision, token=token)
+        except MissingVersionTagError:
+            if self._requested_revision is not None:
+                raise
+            logger.warning(
+                "No version tags found for %s. Falling back to %r.",
+                self.repo_id,
+                DEFAULT_REVISION,
+            )
+            return DEFAULT_REVISION
 
     def _pull_from_repo(
         self,
@@ -863,6 +880,7 @@ class LeRobotDatasetMetadata:
                 "Either remove video features from the features dict, or set 'use_videos=True'."
             )
         write_info(obj.info, obj.root)
+        obj._requested_revision = None
         obj.revision = None
         obj._pq_writer = None
         obj.latest_episode = None
