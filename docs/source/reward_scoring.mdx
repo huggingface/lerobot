@@ -262,6 +262,19 @@ uv run examples/dataset/create_progress_videos.py \
 
 `--scores` takes score names, each optionally followed by `:<signal>` to draw one signal, such as `robometer-4b:robometer.progress`. Several scores share one plot when their signals have the same unit. The video shows the camera the first score was computed on; pass `--camera-key` for another one. The y-axis follows the signal descriptors: the bounds when the signals have them, otherwise the episode's values in the signal's unit. Categorical signals, such as SARM's predicted subtask, are shown as text under the task and as a colored strip under the plot instead of curves, next to the episode's annotated subtasks when the dataset has subtask annotations. For SARM, the annotations also give the ground-truth progress line.
 
+`lerobot-dataset-viz` plots scores next to an episode's cameras, state and actions, in Rerun or Foxglove. Its `--scores` takes the same names:
+
+```bash
+lerobot-dataset-viz \
+    --repo-id lerobot/libero_10 \
+    --root /path/to/local/dataset \
+    --episode-index 0 \
+    --scores robometer-4b:robometer.progress \
+    --display-mode foxglove
+```
+
+Rerun shows one plot per score. Foxglove publishes each score on `/scores/<score>`, with one entry per signal: plot `/scores/robometer-4b.scalars[:]{label=="robometer.progress"}.value`. Every signal is drawn as a line, including SARM's predicted subtask index.
+
 ### Train with RA-BC
 
 Select the score file and a progress signal in your training configuration:

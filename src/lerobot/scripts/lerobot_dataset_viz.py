@@ -71,6 +71,17 @@ local$ lerobot-dataset-viz \
 This starts a Foxglove WebSocket server that serves the episode on demand from the on-disk dataset,
 so you can play/pause and scrub anywhere in the episode using Foxglove's playback controls.
 
+- Plot the scores written by `lerobot-score` with the episode, in Rerun or Foxglove:
+```
+local$ lerobot-dataset-viz \
+    --repo-id lerobot/libero_10_image \
+    --root path/to/local/dataset \
+    --episode-index 0 \
+    --scores robometer topreward:topreward.progress
+```
+Rerun shows one plot per score. Foxglove publishes each score on `/scores/<score name>`; plot a
+signal with `/scores/robometer.scalars[:]{label=="robometer.progress"}.value`.
+
 """
 
 import argparse
@@ -85,7 +96,7 @@ import torch.utils.data
 import tqdm
 
 from lerobot.configs import DEPTH_MILLIMETER_UNIT
-from lerobot.datasets import LeRobotDataset
+from lerobot.datasets import LeRobotDataset, load_scores, load_scores_info
 from lerobot.utils.constants import ACTION, DONE, OBS_STATE, REWARD, SUCCESS, TASK
 from lerobot.utils.utils import init_logging
 
@@ -132,12 +143,49 @@ def to_hwc_float32_numpy(chw_float32_torch: torch.Tensor) -> np.ndarray:
     return hwc_float32_numpy
 
 
-def build_blueprint_from_dataset(dataset: LeRobotDataset):
+def load_episode_scores(
+    dataset: LeRobotDataset, episode_index: int, specs: list[str]
+) -> dict[str, dict[str, np.ndarray]]:
+    """Load an episode's signals from the scores written by ``lerobot-score``.
+
+    Args:
+        dataset: Dataset the scores belong to.
+        episode_index: Episode to load.
+        specs: Scores to load, such as ``robometer`` for all its signals or
+            ``robometer:robometer.progress`` for one.
+
+    Returns:
+        For each score name, each signal's values indexed by frame index. NaN marks frames
+        without a value.
+
+    Raises:
+        ValueError: If a score has no such signal.
+    """
+    episode = dataset.meta.episodes[episode_index]
+    num_frames = int(episode["dataset_to_index"]) - int(episode["dataset_from_index"])
+    scores: dict[str, dict[str, np.ndarray]] = {}
+    for spec in specs:
+        name, _, only = spec.partition(":")
+        available = list(load_scores_info(dataset, name).get("signals", {}))
+        signals = [only] if only else available
+        unknown = [signal for signal in signals if signal not in available]
+        if not signals or unknown:
+            raise ValueError(f"Scores {name!r} have no signal {unknown or ''}; they have {available}")
+        rows = load_scores(dataset, name, columns=["frame_index", *signals], episodes=[episode_index])
+        rows = rows.with_format("numpy")[:]
+        for signal in signals:
+            values = scores.setdefault(name, {}).setdefault(signal, np.full(num_frames, np.nan))
+            values[rows["frame_index"]] = rows[signal]
+    return scores
+
+
+def build_blueprint_from_dataset(dataset: LeRobotDataset, score_names: list[str] | None = None):
     """Build a Rerun blueprint laying out camera images and time series for the given dataset.
 
     Camera images and scalar signals (action, state, reward, done, success) are arranged in a grid,
     alongside a text view showing the natural-language task. The per-dimension series names for
-    ``action`` and ``state`` are applied directly via blueprint overrides.
+    ``action`` and ``state`` are applied directly via blueprint overrides. Each name in
+    ``score_names`` gets a time series view of its signals, logged under ``scores/<name>``.
     """
     import rerun as rr
     import rerun.blueprint as rrb
@@ -153,6 +201,8 @@ def build_blueprint_from_dataset(dataset: LeRobotDataset):
     for key in (DONE, REWARD, SUCCESS):
         if key in dataset.features:
             views.append(rrb.TimeSeriesView(origin=key, name=key))
+    for name in score_names or []:
+        views.append(rrb.TimeSeriesView(origin=f"scores/{name}", name=name))
 
     # Put the language instruction in a thin banner across the top rather than in the grid: it is a
     # single line of text, so a full grid cell would waste space and break up the camera layout.
@@ -179,8 +229,11 @@ def visualize_dataset(
     display_mode: str = "rerun",
     host: str = "127.0.0.1",
     autoplay: bool = True,
+    scores: list[str] | None = None,
     **kwargs,
 ) -> Path | None:
+    episode_scores = load_episode_scores(dataset, episode_index, scores) if scores else {}
+
     if display_mode == "foxglove":
         from lerobot.utils.foxglove_visualization import serve_foxglove_dataset_playback
 
@@ -192,6 +245,7 @@ def visualize_dataset(
             port=web_port if web_port is not None else DEFAULT_FOXGLOVE_PORT,
             compress_images=display_compressed_images,
             autoplay=autoplay,
+            scores=episode_scores,
         )
         return None
 
@@ -222,7 +276,7 @@ def visualize_dataset(
     import rerun as rr
 
     spawn_local_viewer = mode == "local" and not save
-    blueprint = build_blueprint_from_dataset(dataset)
+    blueprint = build_blueprint_from_dataset(dataset, list(episode_scores))
     rr.init(f"{repo_id}/episode_{episode_index}", spawn=spawn_local_viewer, default_blueprint=blueprint)
 
     # Manually call python garbage collector after `rr.init` to avoid hanging in a blocking flush
@@ -297,6 +351,12 @@ def visualize_dataset(
 
             if SUCCESS in batch:
                 rr.log(SUCCESS, rr.Scalars(batch[SUCCESS][i].item()))
+
+            frame_index = batch["frame_index"][i].item()
+            for name, signals in episode_scores.items():
+                for signal, values in signals.items():
+                    if not np.isnan(values[frame_index]):
+                        rr.log(f"scores/{name}/{signal}", rr.Scalars(values[frame_index]))
 
             # display the natural-language task (re-logged only when it changes)
             # Markdown renders it as a heading in the thin banner.
@@ -446,6 +506,16 @@ def main():
         help=(
             "For `--display-mode foxglove`: don't start playing automatically when a client "
             "connects; wait for play to be pressed in the Foxglove app instead."
+        ),
+    )
+    parser.add_argument(
+        "--scores",
+        nargs="+",
+        default=None,
+        help=(
+            "Scores written by `lerobot-score` to plot with the episode, such as 'robometer' for all its "
+            "signals or 'robometer:robometer.progress' for one. Read from the dataset's `scores/` folder, "
+            "or downloaded from the Hub."
         ),
     )
 

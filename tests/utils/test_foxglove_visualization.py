@@ -22,6 +22,7 @@ the functions that talk to the server, so the helpers below run in the base test
 """
 
 import numpy as np
+import pytest
 
 from lerobot.utils import foxglove_visualization as fv
 from lerobot.utils.constants import ACTION, OBS_STATE
@@ -171,3 +172,60 @@ def test_prediction_logs_the_first_env_on_prediction_topics(monkeypatch):
     assert logged["/prediction/subtask"] == {"text": "reach"}
     assert logged["/observation/images/top/prediction"] == ({"detections": []}, (100, 200))
     assert "/observation/images/wrist/prediction" not in logged
+
+
+@pytest.mark.viz
+def test_dataset_playback_logs_each_score_on_its_own_topic(monkeypatch):
+    pytest.importorskip("foxglove")
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    import foxglove
+    import torch
+
+    class FakeServer:
+        def broadcast_time(self, time_ns):
+            pass
+
+        def broadcast_playback_state(self, state):
+            pass
+
+        def stop(self):
+            pass
+
+    class Dataset:
+        repo_id = "test/dataset"
+        fps = 10
+        meta = SimpleNamespace(camera_keys=[], depth_keys=[], stats={}, features={})
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, index):
+            return {"frame_index": torch.tensor(index)}
+
+    def interrupt(seconds):
+        raise KeyboardInterrupt
+
+    logged = []
+    monkeypatch.setattr(foxglove, "start_server", lambda **kwargs: FakeServer())
+    monkeypatch.setattr(threading.Thread, "start", lambda self: None)
+    monkeypatch.setattr(threading.Thread, "join", lambda self, timeout=None: None)
+    monkeypatch.setattr(time, "sleep", interrupt)
+    monkeypatch.setattr(
+        fv, "_log_foxglove_scalars", lambda topic, values, **k: logged.append((topic, values))
+    )
+
+    fv.serve_foxglove_dataset_playback(
+        Dataset(),
+        0,
+        scores={
+            "robometer-4b": {
+                "robometer.progress": np.asarray([0.25, 0.5]),
+                "robometer.success_probability": np.asarray([np.nan, 1.0]),
+            }
+        },
+    )
+
+    assert ("/scores/robometer-4b", {"robometer.progress": 0.25}) in logged
