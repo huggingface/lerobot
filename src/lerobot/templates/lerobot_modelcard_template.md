@@ -41,6 +41,8 @@ This is a Gaussian Actor policy (Gaussian policy with a tanh squash) — the pol
 [X-VLA](https://huggingface.co/papers/2510.10274) is a soft-prompted, flow-matching Vision-Language-Action framework that treats each robot or hardware setup as a "task" encoded with a small set of learnable Soft Prompt embeddings, letting a single model reconcile diverse robot morphologies, sensors, and action spaces.
 {% elif model_name == "evo1" %}
 [EVO1](https://github.com/MINT-SJTU/Evo-1) is a Vision-Language-Action policy built around an InternVL3 backbone and a continuous flow-matching action head. It embeds camera images and the language instruction with InternVL3 and predicts future action chunks via flow matching.
+{% elif model_name == "motubrain" %}
+[Motubrain 2.0](https://www.motubrain.com/) is a world-action model that predicts a robot action chunk and future video latents from camera observations and a task instruction. The released [GensPI policy weights](https://huggingface.co/GensPI/Motubrain2.0-Base) use CC BY-NC-SA 4.0.
 {% elif model_name == "fastwam" %}
 [FastWAM](https://arxiv.org/abs/2603.16666) is a World Action Model policy that keeps video world-modeling during training but predicts actions directly at inference time, initializing its visual world-model components from the Wan2.2 video-diffusion stack.
 {% elif model_name == "longwam" %}
@@ -116,6 +118,7 @@ This policy has been trained and pushed to the Hub using [LeRobot](https://githu
   "wall_oss_05": "wall_oss_05",
   "evo1": "evo1",
   "fastwam": "fastwam",
+  "motubrain": "motubrain",
   "longwam": "longwam",
   "flux3": "flux3",
   "lingbot_va": "lingbot_va",
