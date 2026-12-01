@@ -85,10 +85,7 @@ lerobot-dataset-viz --help
 
 ## Validate a Dataset
 
-After visualizing a few episodes, you can run an optional dataset-wide check
-with [Kalanos](https://github.com/KalanosAI/kalanos), an external tool that
-runs locally. This example downloads a pinned PushT revision and checks
-numeric signals and video:
+After visualizing a few episodes, you can run an optional dataset-wide check with [Kalanos](https://github.com/KalanosAI/kalanos), an external tool that runs locally. This example downloads a pinned PushT revision and checks numeric signals and video:
 
 ```bash
 pip install "kalanos[hf,video]==0.10.3"
@@ -99,20 +96,9 @@ kalanos grade ./pusht --profile vision-imitation-v1 --tier full \
     --report pusht-audit.html
 ```
 
-On this revision, Kalanos 0.10.3 completed the profile's required numeric and
-video-quality checks for all 206 episodes, examining 25,650 frames from one
-camera. All 206 episodes passed under that profile, and Kalanos reported
-100/100 readiness for the checks it ran. This single-camera run did not
-measure cross-camera sync or assess delivery-spec compliance. A pass
-doesn't establish task success or predict training performance.
+On this revision, Kalanos 0.10.3 completed the profile's required numeric and video-quality checks for all 206 episodes, examining 25,650 frames from one camera. All 206 episodes passed under that profile, and Kalanos reported 100/100 readiness for the checks it ran. This single-camera run did not measure cross-camera sync or assess delivery-spec compliance. A pass doesn't establish task success or predict training performance.
 
-Open `pusht-audit.html` and inspect the evidence before making edits. An
-`unknown` decision means required evidence was missing, so don't treat it as
-a pass. A repeated-value flag can reflect a normal hold, and removing
-flagged episodes doesn't make a dataset ready to train. If you decide to
-exclude episodes after inspection, use [Delete Episodes](#delete-episodes)
-on a new copy. This PushT run had no blocked episodes; `[0, 2, 5]` in the
-editing example below only illustrates the command syntax.
+Open `pusht-audit.html` and inspect the evidence before making edits. An `unknown` decision means required evidence was missing, so don't treat it as a pass. A repeated-value flag can reflect a normal hold, and removing flagged episodes doesn't make a dataset ready to train. If you decide to exclude episodes after inspection, use [Delete Episodes](#delete-episodes) on a new copy. This PushT run had no blocked episodes; `[0, 2, 5]` in the editing example below only illustrates the command syntax.
 
 ## Editing Datasets
 
