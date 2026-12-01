@@ -21,6 +21,7 @@ import draccus
 
 from lerobot.lerobot_types import RobotAction
 from lerobot.processor.base_input_mapping import BaseInputMappingStep
+from lerobot.utils.decorators import check_if_already_connected
 
 from .config import TeleoperatorConfig
 from .teleoperator import Teleoperator
@@ -121,6 +122,7 @@ class CompositeTeleoperator(Teleoperator):
         for device, _ in self.devices:
             device.configure()
 
+    @check_if_already_connected
     def connect(self, calibrate: bool = True) -> None:
         try:
             for device, _ in self.devices:

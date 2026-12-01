@@ -315,12 +315,13 @@ def test_lekiwi_keyboard_cli_drives_the_base_and_holds_the_arm() -> None:
     robot.get_observation.return_value = obs
 
     def connect_keyboard(self, calibrate=True):
+        self.listener = MagicMock()
         self.event_queue.put(("w", True))
 
     with (
         patch("lerobot.scripts.lerobot_teleoperate.make_robot_from_config", return_value=robot),
         patch("lerobot.teleoperators.keyboard.teleop_keyboard.require_package"),
-        patch.object(KeyboardTeleop, "is_connected", new_callable=PropertyMock, return_value=True),
+        patch.object(KeyboardTeleop, "is_connected", property(lambda self: self.listener is not None)),
         patch.object(KeyboardTeleop, "connect", connect_keyboard),
     ):
         teleoperate(cfg)

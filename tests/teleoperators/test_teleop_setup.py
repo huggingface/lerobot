@@ -24,6 +24,7 @@ from lerobot.teleoperators import make_teleoperator_from_config
 from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
 from lerobot.utils.bimanual import BimanualMixin
+from lerobot.utils.errors import DeviceAlreadyConnectedError
 from tests.mocks.mock_teleop import MockTeleop, MockTeleopConfig
 
 
@@ -142,6 +143,19 @@ def bimanual_setup(tmp_path):
     pair.left_arm = MockTeleop(config)
     pair.right_arm = MockTeleop(config)
     return base, pair, CompositeTeleoperator([(base, ""), (pair, "")])
+
+
+def test_repeated_connect_preserves_existing_connections(bimanual_setup):
+    base, pair, teleop = bimanual_setup
+    teleop.connect()
+    try:
+        with pytest.raises(DeviceAlreadyConnectedError):
+            teleop.connect()
+        assert base.is_connected
+        assert pair.left_arm.is_connected
+        assert pair.right_arm.is_connected
+    finally:
+        teleop.disconnect()
 
 
 @pytest.mark.parametrize(

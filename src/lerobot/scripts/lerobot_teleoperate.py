@@ -149,8 +149,8 @@ from lerobot.utils.visualization_utils import (
 
 @dataclass
 class TeleoperateConfig:
-    robot: RobotConfig
     teleop: TeleoperatorConfig
+    robot: RobotConfig
     # Limit the maximum frames per second.
     fps: int = 60
     teleop_time_s: float | None = None
