@@ -63,9 +63,13 @@ To get all four outputs from one prediction, call `policy.predict_chunk_outputs(
 
 ## Optional MXFP8 inference
 
-For a Blackwell GPU, download the standalone MXFP8 weights, manifest, model configuration and sampling configuration from the same model revision. Install the [native Motubrain 2.0 runtime](https://github.com/shengshu-ai/Motubrain-2.0) with its `mxfp8` extra in the policy environment. This requires access to the native source, FlashInfer 0.7.5, and a compatible CUDA compiler or prebuilt kernels.
+For a Blackwell GPU, download the standalone MXFP8 weights, manifest, model configuration and sampling configuration from the same model revision. Install the [native Motubrain 2.0 runtime](https://github.com/shengshu-ai/Motubrain-2.0) with its `mxfp8` extra in the policy environment. For Nano-Base, use a native runtime with Nano architecture support. The example below pins the revision used for the comparison. FlashInfer 0.7.5 requires a compatible CUDA compiler or prebuilt kernels.
 
-Pass `--mxfp8` to the exporter and point `--checkpoint` to the quantized weights, with the matching manifest, model configuration and sampling configuration alongside them. To load that export, pass `mxfp8=True` to `Motubrain2Policy.from_pretrained`. The controller inputs and outputs use the same format as BF16.
+```bash
+python -m pip install 'motubrain2[mxfp8] @ git+https://github.com/shengshu-ai/Motubrain-2.0.git@9caad9f3d3e94e85b4f5acc511eb6f26ab8a1ea9'
+```
+
+Pass `--mxfp8` to the exporter and point `--checkpoint` to the quantized weights, with the matching manifest, model configuration and sampling configuration alongside them. To load that export, pass `mxfp8=True` to `Motubrain2Policy.from_pretrained`. To include both precisions in one export, pass the BF16 checkpoint to the exporter with `--mxfp8`. Loading that bundle selects BF16 by default. Both precisions use the same controller inputs and outputs.
 
 For inference with limited GPU memory, add `--encoder-offload` when exporting to enable on-demand GPU transfer by default. For an existing bundle, pass `encoder_offload=True` to `Motubrain2Policy.from_pretrained`, or `--policy.encoder_offload=true` in LeRobot commands. The DiT stays on the GPU. The frozen Wan, DA3 and T5Gemma weights are kept in pinned CPU memory and transferred for each GPU forward, with T5Gemma transferred one layer at a time. Without an explicit opt-in, the encoders stay on the policy device. This option works with BF16 and MXFP8 bundles.
 
