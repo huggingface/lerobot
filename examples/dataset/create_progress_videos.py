@@ -23,18 +23,18 @@ The progress is one signal of the scores written by ``lerobot-score``, by
 default the score ``sarm`` (configurable via ``--score-name`` and ``--signal-name``).
 
 Usage:
-    python examples/dataset/create_progress_videos.py \
+    uv run examples/dataset/create_progress_videos.py \
         --repo-id lerobot-data-collection/level2_final_quality3 \
         --episode 1100
 
-    python examples/dataset/create_progress_videos.py \
+    uv run examples/dataset/create_progress_videos.py \
         --repo-id lerobot-data-collection/level2_final_quality3 \
         --root /path/to/local/dataset \
         --episode 1100 \
         --score-name robometer \
         --signal-name robometer.progress
 
-    python examples/dataset/create_progress_videos.py \
+    uv run examples/dataset/create_progress_videos.py \
         --repo-id lerobot-data-collection/level2_final_quality3 \
         --episode 1100 \
         --camera-key observation.images.top \

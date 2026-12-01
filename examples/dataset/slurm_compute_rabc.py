@@ -30,17 +30,18 @@ Both subcommands read and write the same dataset root, so it must be a writable
 directory shared by all workers, with the dataset already downloaded.
 
 Usage:
-    python slurm_compute_rabc.py compute \\
+    uv run examples/dataset/slurm_compute_rabc.py compute \\
         --repo-id user/dataset --root /shared/user/dataset \\
         --reward-model-path user/sarm_model \\
         --stride 10 --device cpu --workers 50 --partition cpu
 
-    python slurm_compute_rabc.py aggregate \\
+    uv run examples/dataset/slurm_compute_rabc.py aggregate \\
         --repo-id user/dataset --root /shared/user/dataset \\
         --partition cpu --push-to-hub
 """
 
 import argparse
+import logging
 from pathlib import Path
 
 from datatrove.executor import LocalPipelineExecutor
@@ -64,8 +65,7 @@ class ComputeWorkerScores(PipelineStep):
         self.device = device
 
     def run(self, data=None, rank: int = 0, world_size: int = 1):
-        import logging
-
+        # Imported here, in the SLURM worker that runs the step, not when the job is submitted.
         from lerobot.configs import RewardModelConfig
         from lerobot.datasets import LeRobotDataset
         from lerobot.rewards import make_frame_scorer, make_reward_model, score_dataset
@@ -103,8 +103,6 @@ class MergeWorkerScores(PipelineStep):
         self.push_to_hub = push_to_hub
 
     def run(self, data=None, rank: int = 0, world_size: int = 1):
-        import logging
-
         from lerobot.datasets import (
             LeRobotDataset,
             list_scores,

@@ -69,7 +69,7 @@ class FrameScorer(Protocol):
 
 
 # Config fields that change where or how fast a run executes, or how a model is published, but not
-# the scores. The checkpoint is recorded separately in the provenance.
+# the score's values. The checkpoint is recorded separately in the provenance.
 _RUN_FIELDS = (
     "device",
     "pretrained_path",
@@ -83,16 +83,16 @@ _RUN_FIELDS = (
 
 
 def scoring_options(config: RewardModelConfig) -> dict[str, Any]:
-    """Return the reward model config fields that can change the scores, for score provenance.
+    """Return the reward model config fields that can change a score's values, for its provenance.
 
     Resume and merge only combine scores with the same provenance, so recording every such field
     keeps scores computed with different settings apart.
 
     Args:
-        config: Config of the reward model that computes the scores.
+        config: Config of the reward model that computes the score.
 
     Returns:
-        The encoded config without fields that cannot change the scores.
+        The encoded config without fields that cannot change the score's values.
     """
     options = draccus.encode(config)
     for name in _RUN_FIELDS:
@@ -139,7 +139,7 @@ def score_dataset(
     resume: bool = True,
     overwrite: bool = False,
 ) -> None:
-    """Score selected episodes and store their signals as named scores.
+    """Score selected episodes and store their signals as a score.
 
     Args:
         dataset: Dataset to score.
@@ -147,7 +147,7 @@ def score_dataset(
         name: Score name. Defaults to ``scorer.name``.
         episodes: Global episode indices to score. Defaults to the dataset's selected episodes.
         resume: If ``True``, skip episodes written by an interrupted matching run.
-        overwrite: If ``True``, replace existing scores once scoring succeeds.
+        overwrite: If ``True``, replace an existing score with that name once scoring succeeds.
 
     Raises:
         ImportError: If the dataset extra's dependencies are unavailable.
@@ -199,10 +199,10 @@ def score_dataset(
 
 
 def load_signal_descriptors(dataset: LeRobotDataset, name: str) -> dict[str, SignalDescriptor]:
-    """Load the signal descriptors stored with named scores.
+    """Load the signal descriptors stored with a score.
 
     Args:
-        dataset: Dataset the scores belong to.
+        dataset: Dataset the score belongs to.
         name: Score name.
 
     Returns:
@@ -210,13 +210,13 @@ def load_signal_descriptors(dataset: LeRobotDataset, name: str) -> dict[str, Sig
 
     Raises:
         ImportError: If the dataset extra's dependencies are unavailable.
-        ValueError: If the scores have no signal descriptors from ``score_dataset``.
+        ValueError: If the score has no signal descriptors from ``score_dataset``.
     """
     require_package("datasets", extra="dataset")
     require_package("av", extra="dataset")
     info = load_scores_info(dataset, name)
     if "signals" not in info:
-        raise ValueError(f"Scores {name!r} have no signal descriptors; use scores written by score_dataset")
+        raise ValueError(f"Score {name!r} has no signal descriptors; use a score written by score_dataset")
 
     descriptors = {}
     for signal_name, descriptor in info["signals"].items():
