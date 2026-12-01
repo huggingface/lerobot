@@ -290,6 +290,12 @@ cosmos3 = ["lerobot[transformers-dep]", "lerobot[diffusers-dep]"]
 # The optional kernels of the checkpoint's validation setup (flash-attn-4, causal-conv1d,
 # flash-linear-attention) are documented in docs/source/praxis.mdx; they are not an extra.
 praxis = ["lerobot[transformers-dep]"]
+praxis-nvfp4 = [
+    "lerobot[praxis]",
+    "flashinfer-python[cu13]==0.6.18.post1; sys_platform == 'linux'",
+    "torchao==0.17.0; sys_platform == 'linux'",
+    "ninja>=1.11; sys_platform == 'linux'",
+]
 
 # Features
 # Remote inference transport and serialization.

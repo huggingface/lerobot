@@ -471,8 +471,10 @@ class PraxisPolicy(PreTrainedPolicy):
     _max_shard_size: ClassVar[int | str] = "5GB"
     _action_queue_attrs: ClassVar[tuple[str, ...]] = ()
 
-    def __init__(self, config: PraxisConfig, **kwargs: Any) -> None:
+    def __init__(self, config: PraxisConfig, *, _loading_pretrained: bool = False, **kwargs: Any) -> None:
         super().__init__(config)
+        if config.routed_precision == "nvfp4" and not _loading_pretrained:
+            raise ValueError("Load Praxis routed_precision='nvfp4' with PraxisPolicy.from_pretrained")
         kwargs.pop("dataset_stats", None)
         kwargs.pop("dataset_meta", None)
         config.validate_features()
@@ -658,6 +660,12 @@ class PraxisPolicy(PreTrainedPolicy):
             )
         if not isinstance(config, PraxisConfig):
             raise TypeError(f"PraxisPolicy needs a PraxisConfig, got {type(config).__name__}")
+        # A bare "cuda" refers to the current CUDA device of the rank.
+        device = torch.device(resolve_safetensors_device(config.device or "cpu"))
+        if config.routed_precision == "nvfp4":
+            from .praxis_core.quantization.loading import check_nvfp4_device
+
+            check_nvfp4_device(device)
         weight_files = cls._resolve_weight_files(
             str(pretrained_name_or_path),
             revision=revision,
@@ -668,10 +676,8 @@ class PraxisPolicy(PreTrainedPolicy):
             token=token,
             local_files_only=local_files_only,
         )
-        # "cuda" means the current device of the rank (safetensors maps the bare string to cuda:0)
-        device = torch.device(resolve_safetensors_device(config.device or "cpu"))
         with torch.device("meta"):
-            policy = cls(config)
+            policy = cls(config, _loading_pretrained=True)
         policy._hub_kwargs = {
             "cache_dir": cache_dir,
             "force_download": force_download,
@@ -712,8 +718,21 @@ class PraxisPolicy(PreTrainedPolicy):
         dtype = policy.config.dtype
         parameter_names = {name for name, _ in target.named_parameters()}
         unexpected: list[str] = []
+        routed_weights = {}
+        if policy.config.routed_precision == "nvfp4":
+            from .praxis_core.quantization.loading import routed_weight_files
+
+            routed_weights = routed_weight_files(target, files)
         for file in files:
-            state = load_safetensors_file(str(file), device=str(device))
+            if routed_weights:
+                with safe_open(str(file), framework="pt", device="cpu") as reader:
+                    state = {
+                        name: reader.get_tensor(name).to(device)
+                        for name in reader.keys()  # noqa: SIM118
+                        if name not in routed_weights
+                    }
+            else:
+                state = load_safetensors_file(str(file), device=str(device))
             if dtype is not None:
                 for name, tensor in state.items():
                     if name in parameter_names and tensor.is_floating_point() and tensor.dtype != dtype:
@@ -724,7 +743,11 @@ class PraxisPolicy(PreTrainedPolicy):
         if policy.train_counter.calls.device.type == "meta":
             # A checkpoint from before the counter, or a converted praxis checkpoint: start at zero.
             policy.train_counter.calls = torch.zeros((), dtype=torch.int64, device=device)
-        missing = [name for name, tensor in target.state_dict().items() if tensor.device.type == "meta"]
+        missing = [
+            name
+            for name, tensor in target.state_dict().items()
+            if tensor.is_meta and name not in routed_weights
+        ]
         if unexpected and not strict and not missing:
             logger.warning(
                 "praxis checkpoint: %d tensors the model does not have were skipped (e.g. %s)",
@@ -736,6 +759,20 @@ class PraxisPolicy(PreTrainedPolicy):
                 f"praxis checkpoint does not match the model: {len(missing)} missing tensors "
                 f"(e.g. {missing[:3]}), {len(unexpected)} unexpected (e.g. {unexpected[:3]})"
             )
+        if routed_weights:
+            from .praxis_core.quantization.loading import pack_routed_weights
+
+            pack_routed_weights(target, routed_weights, device, policy.config.nvfp4_cache)
+
+    def train(self, mode: bool = True) -> PraxisPolicy:
+        if mode and self.config.routed_precision == "nvfp4":
+            raise RuntimeError("Praxis routed NVFP4 supports inference only")
+        return super().train(mode)
+
+    def _save_pretrained(self, save_directory: Path) -> None:
+        if self.config.routed_precision == "nvfp4":
+            raise RuntimeError("Praxis NVFP4 requires the original checkpoint and supports a packed cache")
+        super()._save_pretrained(save_directory)
 
     # ------------------------------------------------------------------
     # LeRobot policy surface

@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -136,6 +136,8 @@ class PraxisConfig(PreTrainedConfig):
     seed_stride: int = 1000
 
     attention_backend: str = "auto"
+    routed_precision: Literal["bf16", "nvfp4"] = "bf16"
+    nvfp4_cache: str | None = None
     return_prediction: bool = False
     # Prompt padding of the text encoder: praxis pads the tokens to a multiple of 32 (the validated
     # setting). 1 encodes the prompt without padding; both differ only in the last bits.
@@ -185,6 +187,10 @@ class PraxisConfig(PreTrainedConfig):
             raise ValueError(
                 f"attention_backend must be one of {ATTENTION_BACKENDS}, got {self.attention_backend!r}"
             )
+        if self.routed_precision not in ("bf16", "nvfp4"):
+            raise ValueError(f"Unsupported Praxis routed_precision: {self.routed_precision!r}")
+        if self.routed_precision == "nvfp4" and self.dtype != torch.bfloat16:
+            raise ValueError("Praxis routed_precision='nvfp4' requires dtype='bfloat16'")
         if self.num_steps < 1:
             raise ValueError(f"num_steps must be >= 1, got {self.num_steps}")
         if self.text_pad_to_multiple_of < 1:

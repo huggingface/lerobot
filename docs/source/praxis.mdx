@@ -58,7 +58,16 @@ pip install "flash-linear-attention==0.6.0"       # 0.5.0 does not run on triton
 CAUSAL_CONV1D_FORCE_BUILD=TRUE MAX_JOBS=16 pip install --no-build-isolation "causal-conv1d==1.6.1"   # compiles against torch; the praxis repository's setup
 ```
 
-Inference needs one GPU with 80 GB of memory (the weights are 54 GB in bfloat16).
+BF16 inference needs one GPU with 80 GB of memory (the weights are 54 GB in bfloat16).
+
+On SM120 GPUs (RTX 5090 and RTX PRO 6000 Blackwell), install the CUDA 13 toolkit and
+`lerobot[praxis-nvfp4]`, then pass `--policy.routed_precision=nvfp4` to `lerobot-rollout`
+or `lerobot-eval` when loading a Praxis checkpoint. The loader packs the routed expert
+weights in NVFP4 on the CPU before transferring them to CUDA. The rest of the policy uses
+the requested BF16 configuration. Pass `--policy.nvfp4_cache=/path/to/cache` to reuse
+packed experts on subsequent loads. Keep the source checkpoint for reloading. Use BF16
+for fine-tuning. Measure rollout success with the checkpoint and sampler settings you
+plan to deploy, since NVFP4 changes the model's predictions.
 
 On datacenter Blackwell GPUs (B200 and GB200 are SM100, B300 and GB300 are SM103; Jetson Thor,
 SM110, has the same FlashAttention-4 forward):
