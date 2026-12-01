@@ -162,14 +162,16 @@ class RobotClient:
         """End the active move early; the robot holds the last target sent. Returns whether a move was ended."""
         return self._session_request("stop", {})
 
-    def start_episode(self, task: str, seed: int | None = None) -> dict[str, Any]:
+    def start_episode(self, task: str, seed: int | None = None, clock: str = "real_time") -> dict[str, Any]:
         """Start an attempt at `task`: a sim robot resets, and a recording server records every control step.
 
         Reset a real scene by hand before calling this; only a sim robot takes a `seed`, and the same seed gives
-        the same scene. Returns the `episode_index`, whether it is `recording`, and for a sim robot the `scene`
-        it reset to (environment, task and seed).
+        the same scene. With `clock="stepped"` a sim robot steps only while a move runs, so the world waits
+        while the client thinks; `"real_time"` keeps it running, as a real robot does. Returns the
+        `episode_index`, whether it is `recording`, the `clock`, and for a sim robot the `scene` it reset to
+        (environment, task and seed).
         """
-        return self._session_request("start_episode", {"task": task, "seed": seed})
+        return self._session_request("start_episode", {"task": task, "seed": seed, "clock": clock})
 
     def end_episode(self, success: bool) -> dict[str, Any]:
         """End the attempt with its verdict. A recording server saves it, failed attempts included."""

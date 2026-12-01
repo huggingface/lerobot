@@ -23,7 +23,7 @@ from lerobot.transport.protocol import validate_segment
 
 # The robot server's own version, separate from the env server and envelope versions.
 # Version 2: seeded episodes, observation IDs, replies replayed for a repeated request ID, and moves that
-# answer once the robot settles, with an outcome.
+# answer once the robot settles, with an outcome, and a per-episode clock.
 PROTOCOL_VERSION = 2
 DEFAULT_ENDPOINT = "tcp/127.0.0.1:7450"
 # Largest message, in bytes: a few uncompressed camera frames.
@@ -42,6 +42,15 @@ class MoveStatus(StrEnum):
     CANCELLED = "cancelled"
     # The robot failed; the server sends no further commands until it restarts.
     FAULT = "fault"
+
+
+class Clock(StrEnum):
+    """How time passes during an episode."""
+
+    # The robot moves on at the control rate, as a real robot does: a slow client sees the world change.
+    REAL_TIME = "real_time"
+    # A sim robot steps only while a move runs, so the world waits for the client. Sim robots only.
+    STEPPED = "stepped"
 
 
 class MoveOutcome(StrEnum):

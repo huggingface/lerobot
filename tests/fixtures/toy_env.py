@@ -41,12 +41,16 @@ __all__ = [
 
 
 class ToyEnv:
-    """A 2-D point that starts near the origin and succeeds past x = 1."""
+    """A 2-D point that starts near the origin and succeeds past x = 1.
+
+    Each action moves the point by that much, or with `position` puts it there, as a joint position target does.
+    """
 
     builds = 0
 
-    def __init__(self) -> None:
+    def __init__(self, position: bool = False, max_episode_steps: int = 5) -> None:
         ToyEnv.builds += 1
+        self.position = position
         self.observation_space = spaces.Dict(
             {
                 "agent_pos": spaces.Box(-100, 100, (2,), np.float32),
@@ -54,7 +58,7 @@ class ToyEnv:
             }
         )
         self.action_space = spaces.Box(-1, 1, (2,), np.float32)
-        self._max_episode_steps = 5
+        self._max_episode_steps = max_episode_steps
         self.task = "reach"
         self.task_description = "Move to the target"
         self.state: np.ndarray = np.zeros(2, dtype=np.float32)
@@ -68,8 +72,8 @@ class ToyEnv:
         return self._obs(), {}
 
     def step(self, action: np.ndarray) -> tuple[dict[str, np.ndarray], float, bool, bool, dict]:
-        """Move the point by ``action``."""
-        self.state += action
+        """Move the point by ``action``, or to it with ``position``."""
+        self.state = np.array(action, dtype=np.float32) if self.position else self.state + action
         success = bool(self.state[0] >= 1)
         info = {"is_success": success, "metrics": {"progress": float(self.state[0])}}
         return self._obs(), float(success), success, False, info
@@ -86,12 +90,14 @@ def env_fns(
     task: str,
     n_envs: int,
     task_ids: tuple[int, ...] = (0,),
-    **_: Any,
+    **options: Any,
 ) -> dict[str, dict[int, list[Callable[[], Any]]]]:
     """The toy environments' factories, as a simulator integration returns them."""
     if task != "reach":
         raise ValueError(f"Unknown toy task: {task!r}")
-    return {"reach": {task_id: [ToyEnv] * n_envs for task_id in task_ids}}
+    # Only the options a config sets, so a default toy is built as `ToyEnv()`.
+    factory = partial(ToyEnv, **{k: v for k, v in options.items() if k in ("position", "max_episode_steps")})
+    return {"reach": {task_id: [factory] * n_envs for task_id in task_ids}}
 
 
 class ToyVectorEnv(gym.vector.VectorEnv):
@@ -181,13 +187,16 @@ class ToyEnvConfig(EnvConfig):
     robot_type: str | None = None
     # The suite's task ids, as LIBERO's --env.task_ids selects them.
     task_ids: tuple[int, ...] = (0,)
+    # Take joint position targets, named `x.pos` and `y.pos` like a robot's, instead of deltas.
+    position: bool = False
+    max_episode_steps: int = 5
 
     @property
     def gym_kwargs(self) -> dict:
         return {}
 
     def sim_settings(self) -> dict:
-        return {
+        settings = {
             "type": self.type,
             "task": self.task or "reach",
             "fps": self.fps,
@@ -196,3 +205,11 @@ class ToyEnvConfig(EnvConfig):
             "robot_type": self.robot_type,
             "kwargs": {"task_ids": list(self.task_ids)},
         }
+        if self.max_episode_steps != 5:
+            settings["kwargs"]["max_episode_steps"] = self.max_episode_steps
+        if self.position:
+            names = ("x.pos", "y.pos")
+            settings |= {"control_mode": "position", "semantics": "toy-position-v1"}
+            settings |= {"state_names": names, "action_names": names}
+            settings["kwargs"]["position"] = True
+        return settings

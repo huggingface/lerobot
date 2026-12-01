@@ -20,8 +20,8 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,15 +34,17 @@ import pytest
 pytest.importorskip("datasets")
 
 from lerobot.configs.dataset import DatasetRecordConfig
+from lerobot.envs import EnvClientConfig
 from lerobot.envs.configs import HubEnvConfig
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.robot_server import MoveOutcome, MoveStatus, RobotClient
+from lerobot.robot_server import Clock, MoveOutcome, MoveStatus, RobotClient
 from lerobot.robot_server.server import JointLimit, RobotServer, RobotServerConfig
 from lerobot.robots import Robot, RobotConfig
 from lerobot.robots.sim_robot import SimRobotConfig
 from lerobot.transport.protocol import ErrorCode, ProtocolError
 from lerobot.transport.zenoh import ZenohConfig
-from tests.fixtures.sim_server import free_port
+from tests.fixtures.sim_server import free_port, serve_toy
+from tests.fixtures.toy_env import ToyEnvConfig
 
 pytestmark = pytest.mark.dataset
 
@@ -155,6 +157,14 @@ def running(config: RobotServerConfig):
         thread.join(10)
         assert not thread.is_alive()
         assert not errors, errors
+
+
+# The toy sim taking position targets, at its 20 Hz, for long enough episodes.
+TOY = ToyEnvConfig(position=True, max_episode_steps=1000)
+TOY_FPS = 20
+TOY_LIMITS = {
+    joint: JointLimit(min=-0.9, max=0.9, max_speed=1.0, tolerance=0.01) for joint in ("x.pos", "y.pos")
+}
 
 
 def make_config(endpoint: str, **overrides) -> RobotServerConfig:
@@ -382,7 +392,12 @@ def test_a_robot_fault_stops_commands_and_is_reported(zenoh_endpoint):
 
 def test_without_a_dataset_episodes_record_nothing(zenoh_endpoint):
     with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
-        assert client.start_episode("reach") == {"episode_index": None, "recording": False, "scene": None}
+        assert client.start_episode("reach") == {
+            "episode_index": None,
+            "recording": False,
+            "scene": None,
+            "clock": Clock.REAL_TIME,
+        }
         assert client.end_episode(success=True) == {"episode_index": None, "frames": 0}
         with pytest.raises(ProtocolError) as error:
             client.end_episode(success=True)
@@ -398,7 +413,12 @@ def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endp
     )
     with running(make_config(zenoh_endpoint, dataset=dataset)), RobotClient(zenoh_endpoint) as client:
         assert client.card["records_episodes"]
-        assert client.start_episode("reach") == {"episode_index": 0, "recording": True, "scene": None}
+        assert client.start_episode("reach") == {
+            "episode_index": 0,
+            "recording": True,
+            "scene": None,
+            "clock": Clock.REAL_TIME,
+        }
         moved = client.move({"a.pos": 1.0}, timeout_s=2)
         assert moved["frame_index"] is not None
         # Thinking pauses are recorded too.
@@ -462,3 +482,77 @@ def test_a_repeated_request_runs_once(zenoh_endpoint, monkeypatch):
         assert again == first
         wait_for(lambda: len(server.robot.sent) > 3)
         assert server.robot.position["a.pos"] == 1.0  # the repeat never moved
+
+
+def drive(client: RobotClient, clock: str) -> dict[str, dict]:
+    """One unchanged client script: a move, a second of thinking, a refused move and a stop."""
+    episode = client.start_episode("reach", seed=0, clock=clock)
+    moved = client.move({"x.pos": 0.5}, timeout_s=3)
+    before = client.observe(cameras=[])
+    time.sleep(1.0)
+    after = client.observe(cameras=[])
+    refused = client.move({"x.pos": 5.0})
+    stopped = client.stop()
+    saved = client.end_episode(success=False)
+    return {
+        "episode": episode,
+        "moved": moved,
+        "before": before,
+        "after": after,
+        "refused": refused,
+        "stopped": stopped,
+        "saved": saved,
+    }
+
+
+@pytest.mark.parametrize("clock", [Clock.STEPPED, Clock.REAL_TIME])
+def test_one_client_script_sees_the_same_sim_in_process_and_served(zenoh_endpoint, tmp_path, clock):
+    from lerobot.datasets import LeRobotDataset
+
+    runs, states = {}, {}
+    for where in ("in_process", "served"):
+        with ExitStack() as stack:
+            env = TOY
+            if where == "served":
+                _, env_endpoint = stack.enter_context(serve_toy(TOY))
+                env = replace(TOY, server=EnvClientConfig(env_endpoint))
+            dataset = DatasetRecordConfig(
+                repo_id=f"local/{where}", root=tmp_path / where, video=False, push_to_hub=False, no_stamp=True
+            )
+            endpoint = f"tcp/127.0.0.1:{free_port()}"
+            robot = SimRobotConfig(env=env, calibration_dir=tmp_path)
+            config = make_config(endpoint, robot=robot, limits=TOY_LIMITS, fps=TOY_FPS, dataset=dataset)
+            with running(config), RobotClient(endpoint) as client:
+                runs[where] = drive(client, clock)
+        recorded = LeRobotDataset(f"local/{where}", root=tmp_path / where)
+        states[where] = np.stack(
+            [recorded[i]["observation.state"].numpy() for i in range(recorded.num_frames)]
+        )
+
+    for run in runs.values():
+        assert run["episode"]["clock"] == clock
+        assert run["moved"]["outcome"] == MoveOutcome.REACHED
+        assert run["moved"]["state"]["x.pos"] == pytest.approx(0.5, abs=0.01)
+        assert run["refused"]["status"] == MoveStatus.REFUSED
+        assert run["stopped"] == {"cancelled": False}
+        idle_steps = run["after"]["observation_id"] - run["before"]["observation_id"]
+        if clock == Clock.STEPPED:
+            # The world waited: no step, no observation and no frame while the client thought.
+            assert idle_steps == 0
+        else:
+            assert 0.75 * TOY_FPS <= idle_steps <= 1.25 * TOY_FPS
+    if clock == Clock.STEPPED:
+        # Stepped, the record depends only on the script: in-process and served, the same frames.
+        assert states["in_process"].shape == states["served"].shape
+        np.testing.assert_array_equal(states["in_process"], states["served"])
+
+
+def test_a_real_robot_runs_in_real_time_only(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
+        with pytest.raises(ProtocolError) as error:
+            client.start_episode("reach", clock=Clock.STEPPED)
+        assert error.value.code is ErrorCode.INCOMPATIBLE
+        with pytest.raises(ProtocolError) as error:
+            client.start_episode("reach", clock="paused")
+        assert error.value.code is ErrorCode.MALFORMED
+        assert client.start_episode("reach")["clock"] == Clock.REAL_TIME

@@ -57,6 +57,7 @@ from lerobot.utils.robot_utils import precise_sleep
 from .protocol import (
     DEFAULT_ENDPOINT,
     PROTOCOL_VERSION,
+    Clock,
     MoveOutcome,
     MoveStatus,
     instance_prefix,
@@ -159,7 +160,7 @@ class RobotServer:
 
     While a client is connected, the server sends one target per control step: the next waypoint of the
     active move, otherwise the last target, so the robot holds position while the client thinks. Without a
-    client it sends nothing.
+    client it sends nothing. During a `stepped` episode a sim robot is stepped only while a move runs.
     """
 
     def __init__(self, config: RobotServerConfig):
@@ -200,6 +201,8 @@ class RobotServer:
         self._move_query: PendingQuery | None = None
         self._move_request: Envelope | None = None
         self._waypoints: list[dict[str, float]] = []
+        # How time passes in the active episode; real time outside episodes.
+        self._clock = Clock.REAL_TIME
         # Once its waypoints are sent, the move waits for the robot to settle until this monotonic deadline.
         self._move_deadline = 0.0
         self._still_steps = 0
@@ -247,7 +250,9 @@ class RobotServer:
                             break
                         self._reply(pending)
                 self._watch_client()
-                if self._session_id and self.fault is None:
+                # A stepped sim waits for the client: nothing is sent, observed or recorded between moves.
+                waiting = self._clock is Clock.STEPPED and self._move_query is None
+                if self._session_id and self.fault is None and not waiting:
                     self._step()
                 next_step += period
                 now = time.perf_counter()
@@ -477,7 +482,10 @@ class RobotServer:
             self._end_move({"status": MoveStatus.CANCELLED, "reason": "Stopped by the client"})
             return message.reply(MessageType.ACK, {"cancelled": moving})
         if operation == "start_episode":
-            return message.reply(MessageType.ACK, self._start_episode(body.get("task"), body.get("seed")))
+            episode = self._start_episode(
+                body.get("task"), body.get("seed"), body.get("clock", Clock.REAL_TIME)
+            )
+            return message.reply(MessageType.ACK, episode)
         if operation == "end_episode":
             return message.reply(MessageType.ACK, self._finish_episode(body.get("success")))
         if operation == "close":
@@ -602,16 +610,23 @@ class RobotServer:
             }
         self._send(query, request.reply(MessageType.ACK, result))
 
-    def _start_episode(self, task: Any, seed: Any) -> dict[str, Any]:
-        """Reset a sim robot, to `seed` when given, and start recording an attempt at `task`."""
+    def _start_episode(self, task: Any, seed: Any, clock: Any) -> dict[str, Any]:
+        """Reset a sim robot, to `seed` when given, and start recording an attempt at `task` on `clock`."""
         if not isinstance(task, str) or not task:
             raise ProtocolError(ErrorCode.MALFORMED, "start_episode needs a task description")
         if seed is not None and (type(seed) is not int or seed < 0):
             raise ProtocolError(ErrorCode.MALFORMED, "seed must be a non-negative integer")
+        if clock not in {str(c) for c in Clock}:
+            raise ProtocolError(ErrorCode.MALFORMED, f"clock must be one of {[str(c) for c in Clock]}")
         scene = self._scene(seed)
         if seed is not None and scene is None:
             raise ProtocolError(
                 ErrorCode.INCOMPATIBLE, "Only a sim robot resets to a seed: reset a real scene by hand"
+            )
+        if clock == Clock.STEPPED and scene is None:
+            raise ProtocolError(
+                ErrorCode.INCOMPATIBLE,
+                "Only a sim robot can wait for the client: a real robot runs in real time",
             )
         if self._task is not None:
             raise ProtocolError(ErrorCode.BUSY, "An episode is active: end it first")
@@ -624,10 +639,16 @@ class RobotServer:
         self._observe()
         self._target = self._state()
         self._task = task
+        self._clock = Clock(clock)
         self._last_frame = None
         self._frames = 0
         index = self.dataset.num_episodes if self.dataset is not None else None
-        return {"episode_index": index, "recording": self.dataset is not None, "scene": scene}
+        return {
+            "episode_index": index,
+            "recording": self.dataset is not None,
+            "scene": scene,
+            "clock": self._clock,
+        }
 
     def _scene(self, seed: int | None) -> dict[str, Any] | None:
         """Name what a sim robot resets to: its environment, task and seed. A real robot's scene has no name."""
@@ -659,6 +680,7 @@ class RobotServer:
             return {}
         index = self.dataset.num_episodes if self.dataset is not None else None
         last_frame, self._task, self._last_frame = self._last_frame, None, None
+        self._clock = Clock.REAL_TIME
         if self.dataset is None:
             return {"episode_index": None, "frames": 0}
         if last_frame is None:

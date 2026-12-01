@@ -16,6 +16,9 @@
 
 import socket
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
 
 import pytest
 
@@ -29,18 +32,26 @@ def free_port() -> int:
 
 @pytest.fixture
 def sim_server():
+    from tests.fixtures.toy_env import ToyEnvConfig
+
+    with serve_toy(ToyEnvConfig()) as served:
+        yield served
+
+
+@contextmanager
+def serve_toy(config: Any) -> Iterator[tuple[Any, str]]:
+    """Serve the toy simulator `config` describes; yield the env server and its endpoint."""
     # Live-server tests need the `remote` extra; the base-dependency tier skips them.
     pytest.importorskip("zenoh")
     pytest.importorskip("msgpack")
     from lerobot.env_server import EnvServer, EnvServerConfig
     from lerobot.sim import SimSettings
     from lerobot.transport.zenoh import ZenohConfig
-    from tests.fixtures.toy_env import ToyEnvConfig
 
     endpoint = f"tcp/127.0.0.1:{free_port()}"
     server = EnvServer(
         EnvServerConfig(
-            sim=SimSettings(**ToyEnvConfig().sim_settings()),
+            sim=SimSettings(**config.sim_settings()),
             # Served env configs address the deployment named after their --env.type.
             deployment="toy",
             zenoh=ZenohConfig(listen_endpoints=[endpoint]),
@@ -50,7 +61,9 @@ def sim_server():
     thread = threading.Thread(target=server.serve)
     thread.start()
     assert server.ready.wait(5)
-    yield server, endpoint
-    server.stop()
-    thread.join(5)
+    try:
+        yield server, endpoint
+    finally:
+        server.stop()
+        thread.join(5)
     assert not thread.is_alive()
