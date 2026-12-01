@@ -34,6 +34,7 @@ from lerobot.distributed import (
 )
 from lerobot.distributed.parallel_dims import ParallelDims
 from lerobot.optim.ema import EMA, ConstantEMAConfig
+from lerobot.policies.vqbet.vqbet_utils import VectorQuantize
 from lerobot.utils import logging_utils
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
 
@@ -44,6 +45,8 @@ STUB = SimpleNamespace(is_available=lambda: False)  # no is_initialized, no get_
 def no_distributed(monkeypatch):
     """Mimic a torch without distributed support everywhere lerobot looks."""
     monkeypatch.setattr(torch.distributed, "is_available", lambda: False)
+    monkeypatch.delattr(torch.distributed, "is_initialized")
+    monkeypatch.delattr(torch.distributed, "get_rank")
     for module in (dist_utils, parallel_dims_module, train_utils, logging_utils):
         monkeypatch.setattr(module, "dist", STUB)
 
@@ -108,3 +111,8 @@ def test_metrics_reduce_is_a_no_op(no_distributed):
     tracker.loss = 1.0
     tracker.reduce_across_ranks()
     assert tracker.loss.avg == 1.0
+
+
+def test_vector_quantize_defaults_to_no_codebook_sync(no_distributed):
+    quantizer = VectorQuantize(dim=4, codebook_size=8)
+    assert quantizer(torch.zeros(2, 3, 4))[0].shape == (2, 3, 4)

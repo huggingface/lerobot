@@ -19,6 +19,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from lerobot.distributed.utils import is_distributed_initialized
+
 from .utils import format_big_number
 
 _VALID_REDUCTIONS = ("none", "max", "mean", "sum")
@@ -211,7 +213,7 @@ class MetricsTracker:
         are identical within a context-parallel group, so including CP peers is a weighted
         no-op).
         """
-        if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() <= 1:
+        if not is_distributed_initialized() or dist.get_world_size() <= 1:
             return
 
         buckets: dict[str, list[str]] = defaultdict(list)
