@@ -310,7 +310,7 @@ def test_scores_reject_published_extension_without_overwrite(tmp_path):
     add_scores(dataset, "test", dense(dataset), info=INFO, episodes=[0])
 
     function = dense(dataset)
-    with pytest.raises(FileExistsError, match="Published scores"):
+    with pytest.raises(FileExistsError, match="published score"):
         add_scores(dataset, "test", function, info=INFO, episodes=[0, 1])
 
     assert function.calls == []
@@ -692,7 +692,7 @@ def test_merge_scores_rejects_shared_episodes(tmp_path):
     add_scores(dataset, "a", dense(dataset), info=INFO, episodes=[0, 1])
     add_scores(dataset, "b", dense(dataset), info=INFO, episodes=[1])
 
-    with pytest.raises(ValueError, match="repeat episodes"):
+    with pytest.raises(ValueError, match="repeats episodes"):
         merge_scores(dataset, ["a", "b"], name="test")
 
 
@@ -711,7 +711,7 @@ def test_merge_scores_replaces_existing_scores_only_with_overwrite(tmp_path):
     add_scores(dataset, "b", dense(dataset), info=INFO, episodes=[1])
     merge_scores(dataset, ["a", "b"], name="test")
 
-    with pytest.raises(FileExistsError, match="Published scores"):
+    with pytest.raises(FileExistsError, match="published score"):
         merge_scores(dataset, ["a", "b"], name="test")
     merge_scores(dataset, ["a", "b"], name="test", overwrite=True)
 
@@ -751,7 +751,7 @@ def test_scores_reject_episodes_moved_with_the_same_totals(tmp_path, lengths):
     add_scores(dataset, "test", dense(dataset), info=INFO)
 
     edited = FakeDataset(dataset.root, lengths)
-    with pytest.raises(ValueError, match="no longer align with episode"):
+    with pytest.raises(ValueError, match="no longer aligns with episode"):
         load_scores(edited, "test")
 
 
@@ -830,7 +830,7 @@ def test_load_scores_downloads_only_named_file_at_dataset_revision(
     monkeypatch.setattr(scores, "HF_LEROBOT_HUB_CACHE", cache)
     monkeypatch.setattr(scores, "snapshot_download", download_snapshot)
 
-    with pytest.raises(FileNotFoundError, match="Scores 'test' not found in .*lerobot-score"):
+    with pytest.raises(FileNotFoundError, match="Score 'test' not found in .*lerobot-score"):
         load_scores(dataset, "test", download=False)
     download_snapshot.assert_not_called()
 

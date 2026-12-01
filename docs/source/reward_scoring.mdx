@@ -1,6 +1,6 @@
 # Offline Reward-Model Scoring
 
-`lerobot-score` runs a reward model over dataset episodes and writes frame-aligned signals to a named Parquet file, `scores/<name>.parquet`. Each file joins back to source frames through `(episode_index, frame_index)` and includes an `index` column for the source-global frame index. The source frames are unchanged, and filtering remains a downstream decision.
+`lerobot-score` runs a reward model over dataset episodes and writes frame-aligned signals to a score: a named Parquet file, `scores/<name>.parquet`. Each file joins back to source frames through `(episode_index, frame_index)` and includes an `index` column for the source-global frame index. The source frames are unchanged, and filtering remains a downstream decision.
 
 > [!WARNING]
 > The `compute_rabc_weights.py` scripts of RoboMeter, SARM and TOPReward are removed and their `<model>_progress.parquet` files are no longer read. Score datasets with `lerobot-score`, and convert existing progress files with `examples/dataset/convert_rabc_progress_to_scores.py` (see [Convert Old RA-BC Progress Files](#convert-old-ra-bc-progress-files)).
@@ -47,7 +47,7 @@ Replace `--extra robometer` with `--extra topreward`, `--extra sarm` or `--extra
 
 ## What Scoring Produces
 
-Each model writes its signals to one named score file:
+Each model writes its signals to one score file:
 
 | Model     | Default score name | Signal                          | Meaning                                                                                        |
 | --------- | ------------------ | ------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -56,15 +56,17 @@ Each model writes its signals to one named score file:
 | TOPReward | `topreward`        | `topreward.progress`            | Task log-probability, min-max normalized per episode and interpolated between scored prefixes. |
 | SARM      | `sarm`             | `sarm.sparse_progress`          | Progress from the sparse head, using a window around this frame.                               |
 | SARM      | `sarm`             | `sarm.dense_progress`           | Progress from the dense head, available for dual-head models.                                  |
+| SARM      | `sarm`             | `sarm.sparse_stage`             | Most likely subtask from the sparse head, as an index into the signal's `labels`.              |
+| SARM      | `sarm`             | `sarm.dense_stage`              | Most likely subtask from the dense head, as an index into the signal's `labels`.               |
 | RynnValue | `rynnvalue`        | `rynnvalue.remaining_time_s`    | Seconds until the task is completed, interpolated between scored prefixes. Lower is better.    |
 
-These are dense float32 signals. Progress and success signals have a semantic range of `[0, 1]`; RynnValue's remaining time is in seconds. SARM writes the heads selected by `--reward_model.head_mode`; failed predictions can produce NaN values.
+All signals are dense float32 values. The progress and success signals have a semantic range of `[0, 1]`; RynnValue's remaining time is in seconds. SARM writes the heads selected by `--reward_model.head_mode`, and a head's stage signal only when that head has several subtasks; failed predictions can produce NaN values.
 
 Scores are stored separately from the frame data. Language annotations instead live in columns inside `data/`, as described in [Language Columns and Recipes](./language_and_recipes).
 
 ## Score a Dataset
 
-Scores are written into the dataset folder, which defaults to `$HF_LEROBOT_HOME/<repo_id>`, like `lerobot-record` and `lerobot-edit-dataset`. Missing dataset files are downloaded there. Pass `--root=/path/to/local/dataset` to use another folder. Scores cannot be written into LeRobot's Hub snapshot cache.
+The score is written into the dataset folder, which defaults to `$HF_LEROBOT_HOME/<repo_id>`, like `lerobot-record` and `lerobot-edit-dataset`. Missing dataset files are downloaded there. Pass `--root=/path/to/local/dataset` to use another folder. Scores cannot be written into LeRobot's Hub snapshot cache.
 
 The scoring command supports RoboMeter, RynnValue, SARM and TOPReward. Load a checkpoint with `--reward_model.path`, or build a zero-shot model with `--reward_model.type`. Other `--reward_model.<field>` flags override its config. Set `--reward_model.image_key` to a camera in your dataset.
 
@@ -124,9 +126,9 @@ Run `uv run lerobot-score --help` for the full configuration.
 | `--score_name`  | Model type                   | Name of the score file, without `.parquet`.                                                                           |
 | `--episodes`    | All episodes                 | Episode indices to score, for example `'[0,1]'`. Downloads the files containing these episodes.                       |
 | `--resume`      | `true`                       | Reuse completed episodes from an interrupted matching run.                                                            |
-| `--overwrite`   | `false`                      | Replace existing scores once the new run completes, locally and on the Hub.                                           |
+| `--overwrite`   | `false`                      | Replace a score with the same name once the new run completes, locally and on the Hub.                                |
 | `--push_to_hub` | `false`                      | Upload the completed score file to the dataset repository.                                                            |
-| `--branch`      | Main branch                  | Branch to upload the scores to, created from the dataset's revision if needed.                                        |
+| `--branch`      | Main branch                  | Branch to upload the score to, created from the dataset's revision if needed.                                         |
 | `--tag_version` | `true`                       | Move the dataset's codebase version tag to the upload commit.                                                         |
 
 Use `--score_name=robometer-4b` to keep results from a specific model or configuration.
@@ -141,11 +143,11 @@ Use `--score_name=robometer-4b` to keep results from a specific model or configu
 | `--reward_model.image_key`           | Camera feature to read; defaults to the model's configured key.     |
 | `--reward_model.pretrained_revision` | Checkpoint branch, tag, or commit hash.                             |
 
-For checkpoint-based runs, pass commit hashes through `--revision` and `--reward_model.pretrained_revision` to pin the dataset and checkpoint versions. The requested revisions are stored with the scores and must match when resuming.
+For checkpoint-based runs, pass commit hashes through `--revision` and `--reward_model.pretrained_revision` to pin the dataset and checkpoint versions. The requested revisions are stored with the score and must match when resuming.
 
 ### Scoring Options
 
-Model-specific scoring options are fields of each reward model's config, so they are set with `--reward_model.<field>` like any other model setting and saved with checkpoints like the rest of the config. Options that change the scores are recorded in the provenance of the Parquet file. `--batch_size` is a `lerobot-score` option instead: it changes speed and memory use, not the scores.
+Model-specific scoring options are fields of each reward model's config, so they are set with `--reward_model.<field>` like any other model setting and saved with checkpoints like the rest of the config. Options that change the score's values are recorded in its provenance. `--batch_size` is a `lerobot-score` option instead: it changes speed and memory use, not the values.
 
 | Flag                                   | Model                      | Default             | Description                                                                      |
 | -------------------------------------- | -------------------------- | ------------------- | -------------------------------------------------------------------------------- |
@@ -160,7 +162,7 @@ Model-specific scoring options are fields of each reward model's config, so they
 
 The command is resumable by default. A retry skips completed episodes only when the dataset revision, model revision, scorer options, episode selection, and schema are unchanged. Completed parts are combined into the final score in episode order, with one Parquet row group per episode. To replace a completed score file atomically, pass `--overwrite=true`; otherwise, choose a new name.
 
-To resume an interrupted replacement, retry with `--overwrite=true`; the published scores stay available until their replacement is complete. To discard staged work and start again, pass `--overwrite=true --resume=false`. A changed run configuration requires this explicit restart or a new name.
+To resume an interrupted replacement, retry with `--overwrite=true`; the published score stays available until its replacement is complete. To discard staged work and start again, pass `--overwrite=true --resume=false`. A changed run configuration requires this explicit restart or a new name.
 
 ## Upload Scores
 
@@ -168,13 +170,13 @@ Authenticate with `hf auth login` and make sure you have write access to the dat
 
 ```python
 from lerobot.datasets import LeRobotDataset
-from lerobot.datasets.scores import push_scores_to_hub
+from lerobot.datasets import push_scores_to_hub
 
 dataset = LeRobotDataset("user/my_dataset", root="/path/to/local/dataset")
 push_scores_to_hub(dataset, "robometer-4b")
 ```
 
-Only the score file is uploaded; the other dataset files and the dataset card are left unchanged. Scores with the same name already on the Hub are only replaced with `--overwrite=true`, or `overwrite=True` in Python. Pass `branch=` to upload to a branch, created from the dataset's revision if needed. Like `LeRobotDataset.push_to_hub()`, the upload moves the dataset's codebase-version tag to the uploaded commit, so loading the dataset at that tag finds the scores; pass `tag_version=False` to leave the tag in place. `LeRobotDataset.push_to_hub()` also uploads the completed score files in `scores/` with the rest of the dataset.
+Only the score file is uploaded; the other dataset files and the dataset card are left unchanged. A score with the same name already on the Hub is only replaced with `--overwrite=true`, or `overwrite=True` in Python. Pass `branch=` to upload to a branch, created from the dataset's revision if needed. Like `LeRobotDataset.push_to_hub()`, the upload moves the dataset's codebase-version tag to the uploaded commit, so loading the dataset at that tag finds the score; pass `tag_version=False` to leave the tag in place. `LeRobotDataset.push_to_hub()` also uploads the completed score files in `scores/` with the rest of the dataset.
 
 Loading a dataset does not download its scores; `load_scores()` downloads the named file, at the dataset's revision, when it is requested.
 
@@ -183,7 +185,7 @@ Loading a dataset does not download its scores; `load_scores()` downloads the na
 To score a large dataset in parallel, give each worker its own episodes and score name, then merge the results under one name:
 
 ```python
-from lerobot.datasets.scores import merge_scores
+from lerobot.datasets import merge_scores
 from lerobot.rewards import score_dataset
 
 score_dataset(dataset, scorer, name=f"sarm-rank{rank}", episodes=my_episodes)  # on each worker
@@ -225,7 +227,7 @@ A scorer exposes its descriptors up front through `scorer.descriptors` and retur
 `LeRobotDataset` does not download scores by default. `load_scores()` uses a local score file when available, otherwise downloads the named file from the Hub with `snapshot_download()`. The file is cached locally for later reads. It returns a Hugging Face `datasets.Dataset`. Downloads use the dataset revision; cached snapshots use their exact commit.
 
 ```python
-from lerobot.datasets.scores import list_scores, load_scores, load_scores_info
+from lerobot.datasets import list_scores, load_scores, load_scores_info
 from lerobot.rewards import load_signal_descriptors
 
 scores = load_scores(dataset, "robometer-4b")
@@ -244,9 +246,9 @@ progress = load_scores(
 
 The optional `columns` argument selects the returned columns. Reads include only episodes in the dataset view; pass `episodes=[2, 5, 9]` to select a smaller subset. Set `download=False` for local-only reads. `list_scores()` lists local files without downloading them. `load_signal_descriptors()` restores the typed signal descriptors, and `load_scores_info()` reads the scorer provenance.
 
-Each named score is one Parquet file with one row group per episode. Downloads transfer the complete selected score file, including its other episodes. Episode and column selection happen when reading the local Parquet file. Loaded scores use a memory-mapped Arrow cache on disk. A selection with no matching rows returns an empty dataset.
+Each score is one Parquet file with one row group per episode. Downloads transfer the complete selected score file, including its other episodes. Episode and column selection happen when reading the local Parquet file. A loaded score uses a memory-mapped Arrow cache on disk. A selection with no matching rows returns an empty dataset.
 
-Appending episodes does not require regenerating existing scores.
+Appending episodes does not require scoring the existing episodes again.
 
 ### Train with RA-BC
 
@@ -273,14 +275,14 @@ The script infers the model from the file name, downloads the file and the datas
 
 ## Output Contract
 
-Every Parquet file of scores contains:
+Every score file contains:
 
 - `index`, `episode_index`, and `frame_index` identity columns;
 - namespaced signal columns such as `robometer.progress`;
 - semantic descriptors: a description, `greater_is_better` (`True`, `False`, or `None`), optional unit and bounds, whether NaN is allowed, and, for a categorical signal such as a predicted subtask, the `labels` its values index;
 - provenance for the dataset, model, scorer options, and LeRobot version.
 
-`bounds` describes the signal's theoretical or semantic range, not the minimum and maximum observed in one run; it is metadata for consumers. A frame without a row was not scored. A NaN value marks a frame the scorer could not score, and scoring rejects NaN in signals whose descriptor does not set `allow_nan`. Loading scores rejects files whose rows no longer match the dataset's episodes, for example after episodes were deleted or reordered.
+`bounds` describes the signal's theoretical or semantic range, not the minimum and maximum observed in one run; it is metadata for consumers. A frame without a row was not scored. A NaN value marks a frame the scorer could not score, and scoring rejects NaN in signals whose descriptor does not set `allow_nan`. Loading a score rejects a file whose rows no longer match the dataset's episodes, for example after episodes were deleted or reordered.
 
 Descriptors and scorer provenance are stored in the score file's info. The store records dataset identity and LeRobot version separately. Metadata is encoded once in the Parquet schema rather than repeated on every frame row.
 

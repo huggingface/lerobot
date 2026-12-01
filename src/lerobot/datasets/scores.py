@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Named sets of per-frame scores stored beside a dataset.
+"""Scores: named sets of per-frame values stored beside a dataset.
 
-Scores add columns to some frames of a dataset without modifying its data files. Each named
-set of scores is one Parquet file, ``<root>/scores/<name>.parquet``, that joins the dataset on
+A score adds columns to some frames of a dataset without modifying its data files. Each score is
+one Parquet file, ``<root>/scores/<name>.parquet``, that joins the dataset on
 ``(episode_index, frame_index)``. Each file carries a caller-defined ``info`` dict that the
 store saves and compares but never interprets.
 
@@ -171,7 +171,7 @@ def _write_episode_tables(path: Path, schema: pa.Schema, tables: Iterable[pa.Tab
 
 
 class ScoreWriter:
-    """Write named scores episode by episode, then publish them as one Parquet file.
+    """Write a score episode by episode, then publish it as one Parquet file.
 
     Each written episode is stored as its own part file in a hidden staging folder next to the
     published file. A new writer with the same name, dataset, ``info`` and episode selection
@@ -180,21 +180,21 @@ class ScoreWriter:
     Args:
         dataset: Dataset to score. It must use the default storage format in a writable
             local root.
-        name: Score name. The scores are written to ``<root>/scores/<name>.parquet``.
-        info: JSON-serializable description of the scores, stored with them and compared on
+        name: Score name. The score is written to ``<root>/scores/<name>.parquet``.
+        info: JSON-serializable description of the score, stored with it and compared on
             resume. The store does not interpret it.
         episodes: Global episode indices to score. Defaults to every episode in the dataset
             view.
         resume: If ``True``, keep the episodes written by an interrupted run with the same
             dataset, ``info`` and episode selection, including replacement runs. Combine
             ``resume=False`` with ``overwrite=True`` to discard staged parts and restart.
-        overwrite: If ``True``, allow replacing existing scores once the new ones are published.
+        overwrite: If ``True``, allow replacing an existing score once the new one is published.
 
     Raises:
         TypeError: If ``dataset`` is not a ``LeRobotDataset``.
         RuntimeError: If the dataset is being recorded and not finalized.
         NotImplementedError: If the dataset root cannot hold score files.
-        FileExistsError: If the scores exist and ``overwrite`` is ``False``, or staged parts
+        FileExistsError: If the score exists and ``overwrite`` is ``False``, or staged parts
             exist and both ``resume`` and ``overwrite`` are ``False``.
         ValueError: If staged parts were written for a different dataset, ``info`` or
             episode selection.
@@ -256,7 +256,7 @@ class ScoreWriter:
     def _prepare(self, manifest: dict[str, Any], *, resume: bool, overwrite: bool) -> None:
         if self.output_path.exists() and not overwrite:
             raise FileExistsError(
-                f"Published scores already exist at {self.output_path}; "
+                f"A published score already exists at {self.output_path}; "
                 "choose another name or set overwrite=True"
             )
 
@@ -368,7 +368,7 @@ class ScoreWriter:
             return
         missing = list(self.pending_episodes)
         if missing:
-            raise RuntimeError(f"Cannot publish scores; missing episodes: {missing}")
+            raise RuntimeError(f"Cannot publish the score; missing episodes: {missing}")
 
         schema = pq.read_schema(self._part_path(self.episode_indices[0]))
         tables = (pq.read_table(self._part_path(index)) for index in self.episode_indices)
@@ -378,7 +378,7 @@ class ScoreWriter:
             shutil.rmtree(self.parts_dir)
         except OSError as error:
             logger.warning("Could not remove score staging directory %s: %s", self.parts_dir, error)
-        logger.info("Published scores to %s", self.output_path)
+        logger.info("Published the score to %s", self.output_path)
 
 
 def add_scores(
@@ -400,13 +400,13 @@ def add_scores(
         name: Score name.
         function: Called as ``function(episode_index)``; returns ``(frame_indices, columns)``
             as accepted by :meth:`ScoreWriter.write_episode`.
-        info: JSON-serializable description of the scores, stored with them.
+        info: JSON-serializable description of the score, stored with it.
         episodes: Global episode indices to score. Defaults to every episode in the dataset
             view.
         resume: If ``True``, skip episodes written by an interrupted run with the same
             dataset, ``info`` and episode selection, including replacement runs. Combine
             ``resume=False`` with ``overwrite=True`` to discard staged parts and restart.
-        overwrite: If ``True``, replace existing scores once the new ones are published.
+        overwrite: If ``True``, replace an existing score once the new one is published.
     """
     writer = ScoreWriter(dataset, name, info=info, episodes=episodes, resume=resume, overwrite=overwrite)
     for episode_index in writer.pending_episodes:
@@ -444,7 +444,7 @@ def _validate_rows_match_episodes(dataset: LeRobotDataset, name: str, keys: pa.T
     if misaligned.any():
         episode_index = int(episodes[np.argmax(misaligned)])
         raise ValueError(
-            f"Scores {name!r} no longer align with episode {episode_index} of this dataset; score it again"
+            f"Score {name!r} no longer aligns with episode {episode_index} of this dataset; score it again"
         )
 
 
@@ -472,7 +472,7 @@ def _get_scores_path(dataset: LeRobotDataset, name: str, *, download: bool, toke
         searched += f" or hf://datasets/{dataset.repo_id} at revision {revision}"
     if not path.is_file():
         raise FileNotFoundError(
-            f"Scores {name!r} not found in {searched}. Score the dataset with `lerobot-score`, or convert "
+            f"Score {name!r} not found in {searched}. Score the dataset with `lerobot-score`, or convert "
             "an RA-BC progress file such as sarm_progress.parquet with "
             "examples/dataset/convert_rabc_progress_to_scores.py"
         )
@@ -488,10 +488,10 @@ def load_scores(
     download: bool = True,
     token: str | bool | None = None,
 ) -> datasets.Dataset:
-    """Load named scores.
+    """Load a score.
 
     Args:
-        dataset: Dataset the scores belong to.
+        dataset: Dataset the score belongs to.
         name: Score name.
         columns: Columns to load. Defaults to every column, including ``index``,
             ``episode_index`` and ``frame_index``.
@@ -501,12 +501,12 @@ def load_scores(
         token: Optional authentication token for the download.
 
     Returns:
-        The scores as a Hugging Face dataset backed by a memory-mapped Arrow cache.
+        The score's rows as a Hugging Face dataset backed by a memory-mapped Arrow cache.
         A selection with no matching rows returns an empty dataset.
 
     Raises:
         TypeError: If ``dataset`` is a ``MultiLeRobotDataset``.
-        FileNotFoundError: If the scores are neither local nor, with ``download``, on the Hub.
+        FileNotFoundError: If the score is neither local nor, with ``download``, on the Hub.
         ValueError: If the file is not a score file, or its rows no longer match the dataset's
             episodes, for example after episodes were deleted or reordered.
     """
@@ -518,7 +518,7 @@ def load_scores(
         or identity["total_episodes"] > dataset.meta.total_episodes
         or identity["total_frames"] > dataset.meta.total_frames
     ):
-        raise ValueError(f"Scores {name!r} no longer align with this dataset; score it again")
+        raise ValueError(f"Score {name!r} no longer aligns with this dataset; score it again")
     selected = sorted(_resolve_episode_indices(dataset, episodes))
     requested = schema.names if columns is None else list(columns)
     filters = pa_ds.field("episode_index").isin(selected)
@@ -543,20 +543,20 @@ def load_scores_info(
     download: bool = True,
     token: str | bool | None = None,
 ) -> dict[str, Any]:
-    """Read the info stored with named scores, such as the scorer's provenance.
+    """Read the info stored with a score, such as the scorer's provenance.
 
     Args:
-        dataset: Dataset the scores belong to.
+        dataset: Dataset the score belongs to.
         name: Score name.
         download: Download the named Parquet file if absent locally. Set to ``False`` for
             local-only reads.
         token: Optional authentication token for the download.
 
     Returns:
-        The ``info`` passed when the scores were written.
+        The ``info`` passed when the score was written.
 
     Raises:
-        FileNotFoundError: If the scores are neither local nor, with ``download``, on the Hub.
+        FileNotFoundError: If the score is neither local nor, with ``download``, on the Hub.
     """
     path = _get_scores_path(dataset, name, download=download, token=token)
     return json.loads(_read_schema(path).metadata[_INFO_KEY])
@@ -578,21 +578,21 @@ def list_scores(dataset: LeRobotDataset) -> list[str]:
 def merge_scores(
     dataset: LeRobotDataset, names: Sequence[str], *, name: str, overwrite: bool = False
 ) -> None:
-    """Merge scores of disjoint episodes under one name.
+    """Merge scores of disjoint episodes into one score.
 
-    Useful for parallel scoring and for adding scores for appended episodes without recomputing
-    existing scores.
+    Useful for parallel scoring and for scoring appended episodes without recomputing the
+    existing score.
     Source score files are not deleted.
 
     Args:
         dataset: Dataset the scores belong to.
         names: Score names to merge. They must have the same columns, dataset repository and ``info``,
             and share no episode.
-        name: Name of the merged scores.
-        overwrite: If ``True``, replace existing scores with that name.
+        name: Name of the merged score.
+        overwrite: If ``True``, replace an existing score with that name.
 
     Raises:
-        FileExistsError: If the scores exist and ``overwrite`` is ``False``.
+        FileExistsError: If the score exists and ``overwrite`` is ``False``.
         ValueError: If the scores differ in columns or ``info``, no longer match the dataset's
             episodes, or share an episode.
     """
@@ -602,7 +602,7 @@ def merge_scores(
     _validate_writable_storage(dataset)
     if output_path.exists() and not overwrite:
         raise FileExistsError(
-            f"Published scores already exist at {output_path}; choose another name or set overwrite=True"
+            f"A published score already exists at {output_path}; choose another name or set overwrite=True"
         )
 
     paths = [_scores_path(dataset, part) for part in names]
@@ -620,10 +620,10 @@ def merge_scores(
             or identity["total_episodes"] > dataset.meta.total_episodes
             or identity["total_frames"] > dataset.meta.total_frames
         ):
-            raise ValueError(f"Scores {part!r} no longer align with this dataset; score it again")
+            raise ValueError(f"Score {part!r} no longer aligns with this dataset; score it again")
         _validate_rows_match_episodes(dataset, part, pq.read_table(path, columns=list(RESERVED_COLUMNS)))
         if not schema.equals(reference, check_metadata=False) or metadata != reference_metadata:
-            raise ValueError(f"Scores {part!r} have different columns or info than {names[0]!r}")
+            raise ValueError(f"Score {part!r} has different columns or info than {names[0]!r}")
         parquet_file = pq.ParquetFile(path)
         row_groups = {}
         for row_group in range(parquet_file.num_row_groups):
@@ -631,11 +631,11 @@ def merge_scores(
                 parquet_file.read_row_group(row_group, columns=["episode_index"]).column(0).to_numpy()
             )
             if episodes.size != 1 or int(episodes[0]) in row_groups:
-                raise ValueError(f"Scores {part!r} do not hold one row group per episode; score it again")
+                raise ValueError(f"Score {part!r} does not hold one row group per episode; score it again")
             row_groups[int(episodes[0])] = (parquet_file, row_group)
         shared = sorted(set(row_groups) & set(episode_row_groups))
         if shared:
-            raise ValueError(f"Scores {part!r} repeat episodes of earlier scores: {shared}")
+            raise ValueError(f"Score {part!r} repeats episodes of earlier scores: {shared}")
         episode_row_groups.update(row_groups)
 
     # The merged file describes the current dataset, including any appended episodes.
@@ -653,7 +653,7 @@ def merge_scores(
         for parquet_file, row_group in (episode_row_groups[index] for index in sorted(episode_row_groups))
     )
     _write_episode_tables(output_path, reference, tables)
-    logger.info("Published merged scores %r to %s", name, output_path)
+    logger.info("Published the merged score %r to %s", name, output_path)
 
 
 def push_scores_to_hub(
@@ -664,27 +664,27 @@ def push_scores_to_hub(
     tag_version: bool = True,
     overwrite: bool = False,
 ) -> None:
-    """Upload named scores to the dataset repository.
+    """Upload a score to the dataset repository.
 
     Unlike ``LeRobotDataset.push_to_hub``, this uploads only the score file and leaves the other
     dataset files and the dataset card unchanged. The repository must already exist.
 
     Args:
-        dataset: Dataset the scores belong to.
+        dataset: Dataset the score belongs to.
         name: Score name.
         branch: Branch to upload to. Created from the dataset's revision if it does not exist.
             Defaults to the main branch.
         tag_version: If ``True``, move the codebase version tag to the upload commit, as
-            ``LeRobotDataset.push_to_hub`` does, so loading the dataset at that tag finds the scores.
-        overwrite: If ``True``, replace scores with the same name already on the Hub.
+            ``LeRobotDataset.push_to_hub`` does, so loading the dataset at that tag finds the score.
+        overwrite: If ``True``, replace a score with the same name already on the Hub.
 
     Raises:
-        FileNotFoundError: If the scores do not exist locally.
-        FileExistsError: If the scores already exist on the Hub and ``overwrite`` is ``False``.
+        FileNotFoundError: If the score does not exist locally.
+        FileExistsError: If the score already exists on the Hub and ``overwrite`` is ``False``.
     """
     local_path = _scores_path(dataset, name)
     if not local_path.is_file():
-        raise FileNotFoundError(f"Scores {name!r} do not exist")
+        raise FileNotFoundError(f"Score {name!r} does not exist")
 
     path_in_repo = f"{SCORES_DIR}/{local_path.name}"
     hub_api = HfApi()
@@ -692,7 +692,7 @@ def push_scores_to_hub(
         dataset.repo_id, path_in_repo, repo_type="dataset", revision=branch
     ):
         raise FileExistsError(
-            f"Scores {name!r} already exist in hf://datasets/{dataset.repo_id}; set overwrite=True to replace them"
+            f"Score {name!r} already exists in hf://datasets/{dataset.repo_id}; set overwrite=True to replace it"
         )
     if branch:
         hub_api.create_branch(

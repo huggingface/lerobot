@@ -16,7 +16,7 @@
 
 r"""Score a LeRobot dataset and save frame-aligned signals under ``scores/<name>.parquet``.
 
-The dataset is read from, and the scores are written to, ``--root``, which defaults to
+The dataset is read from, and the score is written to, ``--root``, which defaults to
 ``$HF_LEROBOT_HOME/<repo_id>``. Replace the dataset ID and paths below with your own.
 
 Examples:
@@ -49,9 +49,9 @@ Set ``--reward_model.image_key`` if your camera differs from the checkpoint's co
 Model-specific scoring options belong to each reward model's config, for example
 ``--reward_model.num_subsampled_frames``. ``--batch_size`` sets how many predictions run together.
 Rerun the same command to resume an interrupted run. To discard staged work and replace
-existing scores, add ``--overwrite=true --resume=false``. Add ``--push_to_hub=true`` to
-upload the completed scores to the dataset repository; scores with the same name already on the
-Hub are only replaced with ``--overwrite=true``. ``--branch`` uploads to a branch, and
+an existing score, add ``--overwrite=true --resume=false``. Add ``--push_to_hub=true`` to
+upload the completed score to the dataset repository; a score with the same name already on the
+Hub is only replaced with ``--overwrite=true``. ``--branch`` uploads to a branch, and
 ``--tag_version=false`` leaves the dataset's version tag where it is.
 """
 
@@ -78,7 +78,7 @@ class ScoreConfig:
     repo_id: str
     # Loaded with --reward_model.path=..., or built with --reward_model.type=... for zero-shot models.
     reward_model: RewardModelConfig | None = None
-    # Local dataset directory; scores are written under `<root>/scores/`. If not specified,
+    # Local dataset directory; the score is written under `<root>/scores/`. If not specified,
     # defaults to $HF_LEROBOT_HOME/repo_id. Missing dataset files are downloaded into it.
     root: Path | None = None
     revision: str | None = None
@@ -90,7 +90,7 @@ class ScoreConfig:
     resume: bool = True
     overwrite: bool = False
     push_to_hub: bool = False
-    # Branch to upload the scores to; defaults to the main branch.
+    # Branch to upload the score to; defaults to the main branch.
     branch: str | None = None
     # Move the dataset's codebase version tag to the upload commit, as `LeRobotDataset.push_to_hub` does.
     tag_version: bool = True
@@ -115,7 +115,7 @@ class ScoreConfig:
 
 
 def run_score(cfg: ScoreConfig) -> None:
-    """Load the model and dataset, then score the dataset and save the scores to a Parquet file."""
+    """Load the model and dataset, then score the dataset and save the score to a Parquet file."""
     require_package("datasets", extra="dataset")
     require_package("av", extra="dataset")
     if cfg.reward_model is None:
@@ -130,7 +130,7 @@ def run_score(cfg: ScoreConfig) -> None:
     output_path = root / SCORES_DIR / f"{score_name}.parquet"
     if output_path.exists() and not cfg.overwrite:
         raise FileExistsError(
-            f"Scores {score_name!r} already exist at {output_path}; "
+            f"Score {score_name!r} already exists at {output_path}; "
             "pass --overwrite=true or choose another --score_name"
         )
     if (
@@ -141,7 +141,7 @@ def run_score(cfg: ScoreConfig) -> None:
         )
     ):
         raise FileExistsError(
-            f"Scores {score_name!r} already exist in hf://datasets/{cfg.repo_id}; "
+            f"Score {score_name!r} already exists in hf://datasets/{cfg.repo_id}; "
             "pass --overwrite=true or choose another --score_name"
         )
 

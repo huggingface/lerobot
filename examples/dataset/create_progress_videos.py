@@ -23,18 +23,18 @@ The progress is one signal of the scores written by ``lerobot-score``, by
 default the score ``sarm`` (configurable via ``--score-name`` and ``--signal-name``).
 
 Usage:
-    python examples/dataset/create_progress_videos.py \
+    uv run examples/dataset/create_progress_videos.py \
         --repo-id lerobot-data-collection/level2_final_quality3 \
         --episode 1100
 
-    python examples/dataset/create_progress_videos.py \
+    uv run examples/dataset/create_progress_videos.py \
         --repo-id lerobot-data-collection/level2_final_quality3 \
-        --dataset-root /path/to/local/dataset \
+        --root /path/to/local/dataset \
         --episode 1100 \
         --score-name robometer \
         --signal-name robometer.progress
 
-    python examples/dataset/create_progress_videos.py \
+    uv run examples/dataset/create_progress_videos.py \
         --repo-id lerobot-data-collection/level2_final_quality3 \
         --episode 1100 \
         --camera-key observation.images.top \
@@ -69,19 +69,19 @@ DEFAULT_SCORE_NAME = "sarm"
 TASK_FONT_SCALE = 0.55
 
 
-def load_episode_dataset(repo_id: str, episode: int, dataset_root: Path | None = None) -> LeRobotDataset:
+def load_episode_dataset(repo_id: str, episode: int, root: Path | None = None) -> LeRobotDataset:
     """Load the metadata and the episode's data, without videos.
 
     Args:
         repo_id: HuggingFace dataset repository ID.
         episode: Episode index to download.
-        dataset_root: Local dataset root containing scores, or None to use the Hub cache.
+        root: Local dataset root containing scores, or None to use the Hub cache.
 
     Returns:
         The dataset restricted to that episode.
     """
     logging.info("[1/4] Downloading metadata, episode %d and scores for %s ...", episode, repo_id)
-    return LeRobotDataset(repo_id, root=dataset_root, episodes=[episode], download_videos=False)
+    return LeRobotDataset(repo_id, root=root, episodes=[episode], download_videos=False)
 
 
 def load_episode_meta(local_path: Path, episode: int, camera_key: str | None) -> dict:
@@ -588,7 +588,7 @@ def process_dataset(
     create_gif: bool = False,
     score_name: str = DEFAULT_SCORE_NAME,
     signal_name: str | None = None,
-    dataset_root: Path | None = None,
+    root: Path | None = None,
 ) -> Path | None:
     """Full pipeline: download, extract metadata, composite progress, write output.
 
@@ -600,7 +600,7 @@ def process_dataset(
         create_gif: If True, also generate a GIF from the MP4.
         score_name: Name of the dataset score holding the progress.
         signal_name: Signal of that score to draw, or None for its first signal.
-        dataset_root: Local dataset root containing scores, or None to use the Hub cache.
+        root: Local dataset root containing scores, or None to use the Hub cache.
 
     Returns:
         Path to the final output file, or None on failure.
@@ -608,7 +608,7 @@ def process_dataset(
     safe_name = repo_id.replace("/", "_")
     logging.info("Processing: %s  |  episode %d", repo_id, episode)
 
-    dataset = load_episode_dataset(repo_id, episode, dataset_root)
+    dataset = load_episode_dataset(repo_id, episode, root)
     local_path = Path(dataset.root)
     logging.info("   Local cache: %s", local_path)
 
@@ -653,7 +653,7 @@ def main() -> None:
         help="HuggingFace dataset repository ID (e.g. 'lerobot-data-collection/level2_final_quality3').",
     )
     parser.add_argument(
-        "--dataset-root",
+        "--root",
         type=Path,
         default=None,
         help="Local dataset root containing scores (default: use the Hub cache).",
@@ -707,7 +707,7 @@ def main() -> None:
         create_gif=args.gif,
         score_name=args.score_name,
         signal_name=args.signal_name,
-        dataset_root=args.dataset_root,
+        root=args.root,
     )
 
     if result:
