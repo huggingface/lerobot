@@ -25,6 +25,7 @@ import pytest
 
 from lerobot.cameras import DepthCamera
 from lerobot.processor import make_default_teleop_action_processor
+from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.robots import RobotConfig, make_robot_from_config
 from lerobot.robots.asimov import Asimov, AsimovConfig, asimov as module
 from lerobot.robots.asimov.asimov import ASIMOV_JOINTS, BASE_ACTIONS
@@ -229,7 +230,7 @@ def test_shared_keyboard_pipeline_drives_asimov(setup_robot, monkeypatch, tmp_pa
     robot = setup_robot.make()
     robot.connect()
     keyboard = KeyboardTeleop(KeyboardTeleopConfig(calibration_dir=tmp_path))
-    teleop = CompositeTeleoperator([(keyboard, "")])
+    teleop = CompositeTeleoperator([(keyboard, "")], mapping=KeyboardToBaseActionProcessorStep())
     pipeline = make_default_teleop_action_processor(teleop, robot)
 
     observation = robot.get_observation()
