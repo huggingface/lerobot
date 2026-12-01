@@ -49,6 +49,8 @@ LIMITS = {
 class FollowerStubConfig(RobotConfig):
     # Raise on every command, as a robot whose bus stopped answering.
     fail: bool = False
+    # False: each action is a change of position, as in a delta-action simulator.
+    position_hold: bool = True
 
 
 class FollowerStub(Robot):
@@ -60,6 +62,7 @@ class FollowerStub(Robot):
     def __init__(self, config: FollowerStubConfig):
         super().__init__(config)
         self.config = config
+        self.supports_position_hold = config.position_hold
         self.position = {"a.pos": 0.0, "b.pos": 0.0}
         self.sent: list[dict[str, float]] = []
         self._connected = False
@@ -176,6 +179,14 @@ def test_the_server_needs_one_limit_per_action(zenoh_endpoint, limits, message):
     with pytest.raises(ValueError, match=message):
         server.serve()
     assert not server.robot.is_connected
+
+
+def test_the_server_refuses_a_robot_that_takes_no_position_targets(zenoh_endpoint):
+    server = RobotServer(make_config(zenoh_endpoint, robot=FollowerStubConfig(position_hold=False)))
+    with pytest.raises(ValueError, match="supports_position_hold"):
+        server.serve()
+    assert not server.robot.is_connected
+    assert server.robot.sent == []
 
 
 def test_limits_must_be_a_range_with_a_positive_speed():

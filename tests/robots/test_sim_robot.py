@@ -206,6 +206,22 @@ def test_sim_robot_names_the_actions_it_takes(tmp_path):
         robot.disconnect()
 
 
+@pytest.mark.parametrize("control_mode, holds", [("delta", False), ("position", True)])
+def test_sim_robot_holds_position_only_when_its_actions_are_positions(
+    control_mode, holds, tmp_path, monkeypatch
+):
+    sim_settings = ToyEnvConfig.sim_settings
+    monkeypatch.setattr(
+        ToyEnvConfig, "sim_settings", lambda self: {**sim_settings(self), "control_mode": control_mode}
+    )
+    robot = SimRobot(SimRobotConfig(env=ToyEnvConfig(), calibration_dir=tmp_path))
+    try:
+        assert robot.descriptor.control_mode == control_mode
+        assert robot.supports_position_hold is holds
+    finally:
+        robot.disconnect()
+
+
 def test_sim_robot_actions_follow_controller_order(tmp_path):
     robot = SimRobot(SimRobotConfig(env=ToyEnvConfig(), calibration_dir=tmp_path))
     try:

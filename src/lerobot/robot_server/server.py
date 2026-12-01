@@ -85,8 +85,8 @@ class RobotServerConfig:
 
     Args:
         robot (`RobotConfig`):
-            The robot, real or `sim`. It must be position-controlled: each action has an observation of the
-            same name.
+            The robot, real or `sim`. It must take position targets (`supports_position_hold`), each with an
+            observation of the same name: the server holds the robot by sending its last target every step.
         limits (`dict[str, JointLimit]`, *optional*):
             One limit per action name. Required for every action; no client call can change them.
         fps (`int`, *optional*, defaults to `30`):
@@ -263,6 +263,12 @@ class RobotServer:
     def _check_robot(self) -> None:
         """Refuse a robot the server cannot hold or limit: each action needs a measured position and a limit."""
         check_control_rate(self.robot, self.config.fps, "--fps")
+        if not self.robot.supports_position_hold:
+            raise ValueError(
+                f"The robot server drives robots that take position targets, and {self.robot} does not declare "
+                "`supports_position_hold`: it holds the robot by sending the last target every step, which "
+                "would move a robot that takes each action as a change of position"
+            )
         features = self.robot.observation_features
         unmeasured = [joint for joint in self.joints if features.get(joint) is not float]
         if unmeasured:

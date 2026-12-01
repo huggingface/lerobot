@@ -59,6 +59,8 @@ class SimRobot(Robot):
         self._env: LocalVectorEnv | RemoteVectorEnv = make_task_env(config.env, task_group, config.task_id)
         descriptor = self._env.descriptor
         self.robot_type = descriptor.robot_type or self.name
+        # Sending the last action again keeps the robot still only when actions are position targets.
+        self.supports_position_hold = descriptor.control_mode == "position"
         state = next((feature for feature in descriptor.features if feature.name == OBS_STATE), None)
         if state is None or not state.names:
             self._env.close()
