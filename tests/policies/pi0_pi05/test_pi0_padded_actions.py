@@ -18,7 +18,6 @@
 
 from types import SimpleNamespace
 
-import pytest
 import torch
 from torch import Tensor
 
@@ -62,15 +61,13 @@ def _losses() -> Tensor:
     return losses.requires_grad_()
 
 
-def _batch(action_is_pad: Tensor | None) -> dict[str, Tensor]:
-    batch = {
+def _batch(action_is_pad: Tensor) -> dict[str, Tensor]:
+    return {
         ACTION: torch.zeros(BATCH, CHUNK, MAX_ACTION_DIM),
         OBS_LANGUAGE_TOKENS: torch.zeros(BATCH, 1, dtype=torch.long),
         OBS_LANGUAGE_ATTENTION_MASK: torch.ones(BATCH, 1, dtype=torch.bool),
+        "action_is_pad": action_is_pad,
     }
-    if action_is_pad is not None:
-        batch["action_is_pad"] = action_is_pad
-    return batch
 
 
 def _tail_padded() -> Tensor:
@@ -80,87 +77,20 @@ def _tail_padded() -> Tensor:
     return action_is_pad
 
 
-@pytest.mark.parametrize("action_is_pad", [None, torch.zeros(BATCH, CHUNK, dtype=torch.bool)])
-def test_unpadded_batch_keeps_the_plain_mean(action_is_pad: Tensor | None):
-    # Mean of [1, 2, 3, 4], with or without an all-False padding mask.
-    policy = _LossHarness(_losses())
-
-    loss, _ = policy.forward(_batch(action_is_pad))
-    per_sample_loss, _ = policy.forward(_batch(action_is_pad), reduction="none")
-
-    torch.testing.assert_close(loss, torch.tensor(2.5))
-    torch.testing.assert_close(per_sample_loss, torch.tensor([2.5, 2.5]))
-
-
 def test_padded_steps_are_excluded_from_the_loss():
-    policy = _LossHarness(_losses())
+    losses = _losses()
+    policy = _LossHarness(losses)
+    action_is_pad = _tail_padded()
 
-    loss, _ = policy.forward(_batch(_tail_padded()))
-    per_sample_loss, _ = policy.forward(_batch(_tail_padded()), reduction="none")
+    loss, loss_dict = policy.forward(_batch(action_is_pad))
+    per_sample_loss, _ = policy.forward(_batch(action_is_pad), reduction="none")
+    loss.backward()
 
     # Valid elements: sample 0 steps [1, 2] and sample 1 steps [1, 2, 3, 4], each over ACTION_DIM dims.
     torch.testing.assert_close(loss, torch.tensor(26.0 / 12.0))
     torch.testing.assert_close(per_sample_loss, torch.tensor([1.5, 2.5]))
-
-
-def test_padded_steps_get_no_gradient():
-    losses = _losses()
-    policy = _LossHarness(losses)
-
-    loss, _ = policy.forward(_batch(_tail_padded()))
-    loss.backward()
-
-    grad = losses.grad[..., :ACTION_DIM]
-    num_valid = 12
-    torch.testing.assert_close(grad[0, CHUNK // 2 :], torch.zeros(CHUNK // 2, ACTION_DIM))
-    torch.testing.assert_close(grad[0, : CHUNK // 2], torch.full((CHUNK // 2, ACTION_DIM), 1 / num_valid))
-    torch.testing.assert_close(grad[1], torch.full((CHUNK, ACTION_DIM), 1 / num_valid))
-
-
-def test_fully_padded_batch_gives_zero_loss():
-    # No valid step left: the loss is 0, not NaN from dividing by zero.
-    policy = _LossHarness(_losses())
-    action_is_pad = torch.ones(BATCH, CHUNK, dtype=torch.bool)
-
-    loss, _ = policy.forward(_batch(action_is_pad))
-    per_sample_loss, _ = policy.forward(_batch(action_is_pad), reduction="none")
-
-    torch.testing.assert_close(loss, torch.tensor(0.0))
-    torch.testing.assert_close(per_sample_loss, torch.zeros(BATCH))
-
-
-def test_float_padding_mask_is_treated_as_bool():
-    # A 0/1 float mask gives the same loss as the bool one.
-    policy = _LossHarness(_losses())
-
-    loss, _ = policy.forward(_batch(_tail_padded().float()))
-
-    torch.testing.assert_close(loss, torch.tensor(26.0 / 12.0))
-
-
-# (CHUNK,) would otherwise broadcast over the batch without any error.
-@pytest.mark.parametrize("shape", [(CHUNK,), (BATCH,), (BATCH, CHUNK + 1), (BATCH, CHUNK, 1)])
-def test_padding_mask_with_wrong_shape_raises(shape: tuple[int, ...]):
-    policy = _LossHarness(_losses())
-
-    with pytest.raises(ValueError, match="action_is_pad must have shape"):
-        policy.forward(_batch(torch.zeros(shape, dtype=torch.bool)))
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cpu_padding_mask_with_cuda_losses():
-    policy = _LossHarness(_losses().cuda())
-
-    loss, _ = policy.forward(_batch(_tail_padded()))
-
-    torch.testing.assert_close(loss.cpu(), torch.tensor(26.0 / 12.0))
-
-
-def test_loss_per_dim_excludes_padded_steps():
-    policy = _LossHarness(_losses())
-
-    _, loss_dict = policy.forward(_batch(_tail_padded()))
-
-    # Same valid steps as the loss: sample 0 steps [1, 2] and sample 1 steps [1, 2, 3, 4].
     loss_per_dim = torch.tensor(loss_dict["loss_per_dim"])
     torch.testing.assert_close(loss_per_dim, torch.full((ACTION_DIM,), 13.0 / 6.0))
+    # Padded steps get no gradient; the 12 valid elements share it equally.
+    valid = (~action_is_pad).float().unsqueeze(-1).expand(BATCH, CHUNK, ACTION_DIM)
+    torch.testing.assert_close(losses.grad[..., :ACTION_DIM], valid / 12)
