@@ -46,6 +46,7 @@ from lerobot.utils.constants import (
     POLICY_PREPROCESSOR_DEFAULT_NAME,
 )
 from lerobot.utils.feature_utils import dataset_to_policy_features
+from lerobot.utils.hub import hub_safe_id
 from lerobot.utils.import_utils import _peft_available, require_package
 
 from .pretrained import PreTrainedPolicy
@@ -249,7 +250,7 @@ def has_peft_adapter_config(
     a cached adapter is recognised offline. Only a missing ``adapter_config.json`` means "not an
     adapter": any other Hub error (unknown repo, auth, network) is raised as-is.
     """
-    pretrained_path = str(pretrained_path)
+    pretrained_path = hub_safe_id(pretrained_path)
     if os.path.isdir(pretrained_path):
         return os.path.isfile(os.path.join(pretrained_path, PEFT_ADAPTER_CONFIG_NAME))
 
@@ -423,7 +424,8 @@ def make_policy(
 
         logging.info("Loading policy's PEFT adapter.")
 
-        peft_pretrained_path = str(cfg.pretrained_path)
+        assert cfg.pretrained_path is not None  # implied by load_existing_adapter
+        peft_pretrained_path = hub_safe_id(cfg.pretrained_path)
         peft_config = PeftConfig.from_pretrained(
             peft_pretrained_path,
             revision=cfg.pretrained_revision,

@@ -73,6 +73,7 @@ from lerobot.robots.utils import check_control_rate
 from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
 from lerobot.utils.constants import OBS_STATE
 from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features
+from lerobot.utils.hub import hub_safe_id
 from lerobot.utils.import_utils import _peft_available, require_package
 
 from .configs import RolloutConfig
@@ -294,7 +295,8 @@ def _load_pretrained_policy(policy_config: PreTrainedConfig) -> PreTrainedPolicy
 
     require_package("peft", extra="peft")
 
-    peft_config = PeftConfig.from_pretrained(pretrained_path, revision=pretrained_revision)
+    adapter_id = hub_safe_id(pretrained_path)
+    peft_config = PeftConfig.from_pretrained(adapter_id, revision=pretrained_revision)
     policy = policy_class.from_pretrained(
         pretrained_name_or_path=peft_config.base_model_name_or_path,
         config=policy_config,
@@ -302,7 +304,7 @@ def _load_pretrained_policy(policy_config: PreTrainedConfig) -> PreTrainedPolicy
     )
     return PeftModel.from_pretrained(
         policy,
-        pretrained_path,
+        adapter_id,
         config=peft_config,
         revision=pretrained_revision,
     )

@@ -33,7 +33,12 @@ from lerobot.configs.parallelism import ParallelismConfig
 from lerobot.optim import LRSchedulerConfig, OptimizerConfig
 from lerobot.optim.ema import EMAConfig
 from lerobot.utils.constants import PRETRAINED_MODEL_DIR, TRAIN_CONFIG_NAME as TRAIN_CONFIG_NAME
-from lerobot.utils.hub import HubMixin, find_latest_hub_checkpoint, sanitize_checkpoint_consent
+from lerobot.utils.hub import (
+    HubMixin,
+    find_latest_hub_checkpoint,
+    hub_safe_id,
+    sanitize_checkpoint_consent,
+)
 from lerobot.utils.sample_weighting import SampleWeightingConfig
 
 from . import parser
@@ -232,7 +237,7 @@ class TrainPipelineConfig(HubMixin):
                 revision=parser.get_pretrained_revision("reward_model"),
                 cli_overrides=cli_overrides,
             )
-            self.reward_model.pretrained_path = str(Path(reward_model_path))
+            self.reward_model.pretrained_path = hub_safe_id(reward_model_path)
         elif policy_path:
             overrides = parser.get_yaml_overrides("policy") + (parser.get_cli_overrides("policy") or [])
             self.policy = PreTrainedConfig.from_pretrained(
@@ -464,7 +469,7 @@ class TrainPipelineConfig(HubMixin):
         revision: str | None = None,
         **kwargs: Any,
     ) -> "TrainPipelineConfig":
-        model_id = str(pretrained_name_or_path)
+        model_id = hub_safe_id(pretrained_name_or_path)
         # Explicit recipe files may contain caller consent. Hub/directory loads and
         # the canonical checkpoint filename must require fresh consent on reload.
         is_checkpoint = not Path(model_id).is_file() or Path(model_id).name == TRAIN_CONFIG_NAME

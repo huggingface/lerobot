@@ -53,6 +53,7 @@ from lerobot.utils.constants import (
     POLICY_POSTPROCESSOR_DEFAULT_NAME,
     POLICY_PREPROCESSOR_DEFAULT_NAME,
 )
+from lerobot.utils.hub import hub_safe_id
 from lerobot.utils.language import (
     last_semantic_message_text,
     require_single_semantic_conversation,
@@ -1193,7 +1194,7 @@ def _sidecar_root(config: G05Config) -> Path:
         return root
     return Path(
         snapshot_download(
-            repo_id=str(config.pretrained_path),
+            repo_id=hub_safe_id(config.pretrained_path),
             revision=config.pretrained_revision,
             allow_patterns=["hf_processor/**", "action_tokenizer.safetensors"],
         )

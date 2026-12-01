@@ -561,7 +561,7 @@ def test_groot_from_pretrained_keeps_matching_caller_config(tmp_path, monkeypatc
 
     policy = GrootPolicy.from_pretrained(model_path, config=config)
 
-    assert policy.config.base_model_path == str(model_path)
+    assert policy.config.base_model_path == model_path.as_posix()
 
 
 def test_groot_from_pretrained_infers_n1_7_from_ambiguous_local_config(tmp_path, monkeypatch):
@@ -577,7 +577,7 @@ def test_groot_from_pretrained_infers_n1_7_from_ambiguous_local_config(tmp_path,
 
     policy = GrootPolicy.from_pretrained(model_path)
 
-    assert policy.config.base_model_path == str(model_path)
+    assert policy.config.base_model_path == model_path.as_posix()
 
 
 def test_raw_n1_7_libero_checkpoint_processors_use_checkpoint_assets(tmp_path):

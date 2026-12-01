@@ -22,6 +22,7 @@ made by ``lerobot.policies.factory.has_peft_adapter_config``, the branch it driv
 """
 
 import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -47,9 +48,10 @@ def test_local_adapter_dir_has_adapter_config(tmp_path):
     assert has_peft_adapter_config(tmp_path) is True
 
 
-def test_hub_adapter_repo_has_adapter_config():
+@pytest.mark.parametrize("repo", ["some/adapter-repo", Path("some/adapter-repo")])
+def test_hub_adapter_repo_has_adapter_config(repo):
     with patch("lerobot.policies.factory.hf_hub_download", return_value="/cache/adapter_config.json") as dl:
-        assert has_peft_adapter_config("some/adapter-repo", revision="main") is True
+        assert has_peft_adapter_config(repo, revision="main") is True
     dl.assert_called_once_with("some/adapter-repo", "adapter_config.json", revision="main")
 
 
