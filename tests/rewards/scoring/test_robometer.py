@@ -61,6 +61,10 @@ def _make_preprocessor(task_key: str = "task") -> PolicyProcessorPipeline:
     )
 
 
+# Without a `vlm_config`, `RobometerConfig` downloads it from the Hub, which needs `transformers`.
+FAKE_VLM_CONFIG = {"model_type": "fake", "text_config": {"vocab_size": 10}}
+
+
 def test_build_subsample_indices_matches_upstream_frame_steps():
     actual = _build_subsample_indices(6, 4)
 
@@ -89,9 +93,7 @@ def test_make_robometer_frame_scorer_builds_processor_without_frame_cap(monkeypa
     import lerobot.rewards.robometer.scoring_robometer as scoring_robometer
     from lerobot.rewards.robometer import RobometerConfig
 
-    config = RobometerConfig(
-        device="cpu", vlm_config={"model_type": "fake", "text_config": {"vocab_size": 10}}
-    )
+    config = RobometerConfig(device="cpu", vlm_config=FAKE_VLM_CONFIG)
     model = SimpleNamespace(config=config)
     preprocessor = object()
     received = {}
@@ -201,6 +203,7 @@ def test_robometer_frame_scorer_provenance_records_settings_that_change_the_scor
         pretrained_path="test/robometer",
         pretrained_revision="model-revision",
         num_subsampled_frames=2,
+        vlm_config=FAKE_VLM_CONFIG,
     )
 
     provenance = RobometerFrameScorer(SimpleNamespace(config=config), _make_preprocessor()).provenance
@@ -291,6 +294,7 @@ def test_robometer_frame_scorer_publishes_a_dataset_score(tmp_path):
             pretrained_path="test/robometer",
             pretrained_revision="model-revision",
             num_subsampled_frames=2,
+            vlm_config=FAKE_VLM_CONFIG,
         )
 
         def eval(self):
