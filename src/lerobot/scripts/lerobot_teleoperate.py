@@ -281,7 +281,9 @@ def teleoperate(cfg: TeleoperateConfig):
 
     robot = make_robot_from_config(cfg.robot)
     check_control_rate(robot, cfg.fps, "--fps")
-    teleop = make_teleoperator_from_config(cfg.teleop)
+    teleop = make_teleoperator_from_config(
+        cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", "")
+    )
     teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors(
         teleop, robot
     )

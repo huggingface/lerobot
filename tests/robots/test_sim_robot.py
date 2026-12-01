@@ -551,7 +551,7 @@ def test_recorded_sim_episodes_can_train_and_reload_a_policy(where, request, tmp
     teleop = MagicMock(spec=Teleoperator)
     teleop.get_action.return_value = {"command_0": 2.0, "command_1": 0.0}
     monkeypatch.setattr(lerobot_record, "make_robot_from_config", lambda _: robot)
-    monkeypatch.setattr(lerobot_record, "make_teleoperator_from_config", lambda _: teleop)
+    monkeypatch.setattr(lerobot_record, "make_teleoperator_from_config", lambda _, **kwargs: teleop)
     monkeypatch.setattr(lerobot_record, "init_logging", lambda: None)
     monkeypatch.setattr(lerobot_record, "log_say", lambda *args, **kwargs: None)
     monkeypatch.setattr(lerobot_record, "time", clock)

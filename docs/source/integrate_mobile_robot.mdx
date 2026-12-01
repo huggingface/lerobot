@@ -37,9 +37,9 @@ Keyboard (+ optional leader arm)
     → Robot.send_action()
 ```
 
-`CompositeTeleoperator` combines a `base` input and an optional `arm`. The base mapping converts raw input into the three velocity features. `make_default_teleop_action_processor()` selects the mapping registered for the base input, or uses the explicitly configured `teleop.mapping`. The robot receives velocities and joint targets, not key names.
+`CompositeTeleoperator` combines a nonempty list of devices with explicit action prefixes. The CLI's `base` and optional `arm` are a shortcut for constructing that list. `make_teleoperator_from_config()` selects the mapping registered for the base input, or uses the explicitly configured `teleop.mapping`. The processor factory copies that mapping into the action pipeline and adds joint holding without modifying the devices. The robot receives velocities and joint targets, not key names.
 
-For a robot whose arm features have a prefix, expose `arm_action_prefix`, for example `arm_action_prefix = "arm_"`. The default processor setup applies it to the leader's action names. Leave it empty if the names already match.
+For a robot whose arm features have a prefix, expose `arm_action_prefix`, for example `arm_action_prefix = "arm_"`. The CLI passes this string to the teleoperator factory, which applies it before the composite's features are read. Leave it empty if the names already match. When constructing a composite directly in Python, supply the prefixes and `mapping` explicitly; devices can appear in any order, including multiple arms.
 
 Without a leader arm, `HoldUncommandedJointsProcessorStep` fills missing `.pos` commands using the position observed the first time each joint is uncommanded. It retains that target across subsequent observations and recording phases; resetting the processor clears the targets. This requires valid joint observations and position control that can support the arm. It does not implement a base stop or a balancing controller.
 

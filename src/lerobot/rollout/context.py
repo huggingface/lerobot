@@ -368,7 +368,13 @@ def _prepare_rollout_devices(
                 )
         if require_hold:
             wrapper.configure_hold()
-        teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
+        teleop = (
+            make_teleoperator_from_config(
+                cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", "")
+            )
+            if cfg.teleop is not None
+            else None
+        )
         if processors is not None:
             processors.teleop_action_processor = make_default_teleop_action_processor(
                 teleop, robot, processors.teleop_action_processor

@@ -33,16 +33,27 @@ class TeleopEvents(Enum):
     TERMINATE_EPISODE = "terminate_episode"
 
 
-def make_teleoperator_from_config(config: TeleoperatorConfig) -> "Teleoperator":
+def make_teleoperator_from_config(
+    config: TeleoperatorConfig, *, arm_action_prefix: str = ""
+) -> "Teleoperator":
     # TODO(Steven): Consider just using the make_device_from_device_class for all types
     if config.type == "composite":
+        from lerobot.processor.base_input_mapping import BaseInputMappingStep
+
         from .composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 
         config = cast(CompositeTeleoperatorConfig, config)
-        devices = [(make_teleoperator_from_config(config.base), "")]
+        base = make_teleoperator_from_config(config.base)
+        mapping_type = BaseInputMappingStep.get_known_choices().get(base.name)
+        mapping = config.mapping
+        if mapping is None:
+            mapping = mapping_type() if mapping_type is not None else None
+        elif mapping_type is None or not isinstance(mapping, mapping_type):
+            raise ValueError(f"The base mapping must match the {base.name!r} base input.")
+        devices = [(base, "")]
         if config.arm is not None:
-            devices.append((make_teleoperator_from_config(config.arm), ""))
-        return CompositeTeleoperator(devices, config)
+            devices.append((make_teleoperator_from_config(config.arm), arm_action_prefix))
+        return CompositeTeleoperator(devices, config, mapping=mapping)
     elif config.type == "keyboard":
         from .keyboard import KeyboardTeleop
 

@@ -70,12 +70,14 @@ class CompositeTeleoperator(Teleoperator):
         self,
         devices: Sequence[tuple[Teleoperator, str]],
         config: CompositeTeleoperatorConfig | None = None,
+        *,
+        mapping: BaseInputMappingStep | None = None,
     ) -> None:
         self.devices = list(devices)
-        if not 1 <= len(self.devices) <= 2:
-            raise ValueError("A composite requires a base and optionally an arm.")
+        if not self.devices:
+            raise ValueError("A composite requires at least one device.")
         super().__init__(config or TeleoperatorConfig())
-        self.mapping = config.mapping if config is not None else None
+        self.mapping = mapping
 
     @staticmethod
     def _merge(target: dict, values: dict, prefix: str) -> None:

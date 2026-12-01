@@ -15,7 +15,7 @@
 # limitations under the License.
 
 from lerobot.datasets import LeRobotDataset
-from lerobot.processor import make_default_processors
+from lerobot.processor import KeyboardToBaseActionProcessorStep, make_default_processors
 from lerobot.robots.lekiwi import LeKiwiClient, LeKiwiClientConfig
 from lerobot.scripts.lerobot_record import record_loop
 from lerobot.teleoperators.composite import CompositeTeleoperator
@@ -75,7 +75,9 @@ def main():
         if not robot.is_connected or not leader_arm.is_connected or not keyboard.is_connected:
             raise ValueError("Robot or teleop is not connected!")
 
-        teleop = CompositeTeleoperator([(keyboard, ""), (leader_arm, "arm_")])
+        teleop = CompositeTeleoperator(
+            [(keyboard, ""), (leader_arm, "arm_")], mapping=KeyboardToBaseActionProcessorStep()
+        )
         teleop_action_processor, robot_action_processor, robot_observation_processor = (
             make_default_processors(teleop, robot)
         )

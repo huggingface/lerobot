@@ -20,6 +20,7 @@ import pytest
 
 from lerobot.processor import make_default_processors, make_default_teleop_action_processor
 from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
+from lerobot.teleoperators import make_teleoperator_from_config
 from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
 from tests.mocks.mock_teleop import MockTeleop, MockTeleopConfig
@@ -46,20 +47,30 @@ def arm(tmp_path):
         arm.disconnect()
 
 
-def test_keyboard_and_prefixed_arm_are_combined_and_feedback_is_routed(keyboard, arm):
-    robot = SimpleNamespace(arm_action_prefix="arm_", action_features={"arm_shoulder.pos": float})
-    teleop = CompositeTeleoperator([(keyboard, ""), (arm, "")])
+def test_three_devices_are_combined_without_assuming_base_order(keyboard, arm):
+    right_arm = MagicMock(
+        spec=MockTeleop,
+        action_features={"shoulder.pos": float},
+        feedback_features={"shoulder.pos": float},
+    )
+    right_arm.get_action.return_value = {"shoulder.pos": 20.0}
+    robot = SimpleNamespace(action_features={"left_shoulder.pos": float, "right_shoulder.pos": float})
+    devices = [(arm, "left_"), (keyboard, ""), (right_arm, "right_")]
+    teleop = CompositeTeleoperator(devices, mapping=KeyboardToBaseActionProcessorStep())
     pipeline = make_default_teleop_action_processor(teleop, robot)
+    assert teleop.devices == devices
     keyboard.event_queue.put(("w", True))
     assert pipeline((teleop.get_action(), {})) == {
-        "arm_shoulder.pos": 12.0,
+        "left_shoulder.pos": 12.0,
+        "right_shoulder.pos": 20.0,
         "x.vel": 0.1,
         "y.vel": 0.0,
         "theta.vel": 0.0,
     }
     with patch.object(arm, "send_feedback") as send_feedback:
-        teleop.send_feedback({"arm_shoulder.pos": 5.0})
+        teleop.send_feedback({"left_shoulder.pos": 5.0, "right_shoulder.pos": 6.0})
     send_feedback.assert_called_once_with({"shoulder.pos": 5.0})
+    right_arm.send_feedback.assert_called_once_with({"shoulder.pos": 6.0})
 
 
 def test_overlapping_device_keys_are_rejected(keyboard, arm):
@@ -71,7 +82,7 @@ def test_overlapping_device_keys_are_rejected(keyboard, arm):
 
 def test_escaped_keyboard_stops_the_base_and_the_arm_is_still_cleaned_up(keyboard, arm):
     robot = SimpleNamespace(action_features={})
-    teleop = CompositeTeleoperator([(keyboard, ""), (arm, "")])
+    teleop = CompositeTeleoperator([(keyboard, ""), (arm, "")], mapping=KeyboardToBaseActionProcessorStep())
     pipeline = make_default_teleop_action_processor(teleop, robot)
     keyboard.event_queue.put(("w", True))
     assert pipeline((teleop.get_action(), {}))["x.vel"] == 0.1
@@ -85,8 +96,7 @@ def test_escaped_keyboard_stops_the_base_and_the_arm_is_still_cleaned_up(keyboar
 def test_setup_copies_mapping_state_and_keeps_custom_pipeline_hooks(keyboard):
     robot = SimpleNamespace(action_features={})
     mapping = KeyboardToBaseActionProcessorStep()
-    teleop = CompositeTeleoperator([(keyboard, "")])
-    teleop.mapping = mapping
+    teleop = CompositeTeleoperator([(keyboard, "")], mapping=mapping)
     first = make_default_teleop_action_processor(teleop, robot)
     assert first(({"w": None, "+": None}, {}))["x.vel"] == 0.2
     custom = make_default_processors()[0]
@@ -112,5 +122,9 @@ def test_composite_config_round_trip_keeps_child_types_and_mapping():
     assert isinstance(restored.arm, MockTeleopConfig)
     assert restored.arm.n_motors == 2
     assert restored.mapping.layout == "azerty"
+    with patch("lerobot.teleoperators.keyboard.teleop_keyboard.require_package"):
+        teleop = make_teleoperator_from_config(restored, arm_action_prefix="arm_")
+    assert teleop.devices[1][1] == "arm_"
+    assert teleop.mapping.layout == "azerty"
     with pytest.raises(draccus.utils.DecodingError):
         draccus.decode(CompositeTeleoperatorConfig, {"base": {"type": "composite"}})

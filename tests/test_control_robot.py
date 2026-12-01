@@ -27,6 +27,7 @@ pytest.importorskip("deepdiff", reason="deepdiff is required (install lerobot[ha
 
 from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.processor import make_default_processors, make_default_teleop_action_processor
+from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.robots import make_robot_from_config
 from lerobot.robots.lekiwi import LeKiwiClient
 from lerobot.scripts.lerobot_calibrate import CalibrateConfig, calibrate
@@ -357,7 +358,9 @@ def test_keyboard_pipeline_speed_survives_recording_and_reset_phases():
     ):
         keyboard = KeyboardTeleop(KeyboardTeleopConfig())
         keyboard.event_queue.put(("w", True))
-        teleop = CompositeTeleoperator([(keyboard, ""), (arm, "")])
+        teleop = CompositeTeleoperator(
+            [(keyboard, ""), (arm, robot.arm_action_prefix)], mapping=KeyboardToBaseActionProcessorStep()
+        )
         teleop_processor = make_default_teleop_action_processor(teleop, robot, processors[0])
         for phase, speed_key_pressed in enumerate((True, False, True, True)):
             keyboard.event_queue.put(("+", speed_key_pressed))

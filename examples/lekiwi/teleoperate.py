@@ -16,7 +16,7 @@
 
 import time
 
-from lerobot.processor import make_default_processors
+from lerobot.processor import KeyboardToBaseActionProcessorStep, make_default_processors
 from lerobot.robots.lekiwi import LeKiwiClient, LeKiwiClientConfig
 from lerobot.teleoperators.composite import CompositeTeleoperator
 from lerobot.teleoperators.keyboard.teleop_keyboard import KeyboardTeleop, KeyboardTeleopConfig
@@ -38,7 +38,9 @@ def main():
     leader_arm = SO100Leader(teleop_arm_config)
     keyboard = KeyboardTeleop(keyboard_config)
     # Omit the leader arm for keyboard-only control; the arm then holds its position.
-    teleop = CompositeTeleoperator([(keyboard, ""), (leader_arm, "arm_")])
+    teleop = CompositeTeleoperator(
+        [(keyboard, ""), (leader_arm, "arm_")], mapping=KeyboardToBaseActionProcessorStep()
+    )
     action_processor, _, _ = make_default_processors(teleop, robot)
 
     # Connect to the robot and teleoperator

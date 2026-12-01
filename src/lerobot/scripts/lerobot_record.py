@@ -377,7 +377,11 @@ def record(
 
     robot = make_robot_from_config(cfg.robot)
     check_control_rate(robot, cfg.dataset.fps, "--dataset.fps")
-    teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
+    teleop = (
+        make_teleoperator_from_config(cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", ""))
+        if cfg.teleop is not None
+        else None
+    )
 
     # Fall back to identity pipelines when the caller doesn't supply processors.
     if (

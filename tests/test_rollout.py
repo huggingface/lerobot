@@ -1857,7 +1857,7 @@ def test_rollout_connects_and_cleans_up_mobile_teleoperator(monkeypatch, with_ar
     monkeypatch.setattr("lerobot.rollout.context.make_robot_from_config", lambda _: robot)
     monkeypatch.setattr(
         "lerobot.rollout.context.make_teleoperator_from_config",
-        lambda config: CompositeTeleoperator([(base, "")] + ([(arm, "")] if arm else [])),
+        lambda config, **kwargs: CompositeTeleoperator([(base, "")] + ([(arm, "")] if arm else [])),
     )
     processors = _resolve_robot_processors(None, None, None)
     wrapper, teleop = _prepare_rollout_devices(cfg, processors=processors)

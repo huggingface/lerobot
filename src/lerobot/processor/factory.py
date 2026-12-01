@@ -24,7 +24,6 @@ from lerobot.configs.policies import PreTrainedConfig
 from lerobot.lerobot_types import PolicyAction, RobotAction, RobotObservation
 from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PREPROCESSOR_DEFAULT_NAME
 
-from .base_input_mapping import BaseInputMappingStep
 from .batch_processor import AddBatchDimensionProcessorStep
 from .converters import (
     batch_to_transition,
@@ -69,19 +68,9 @@ def make_default_teleop_action_processor(
     if isinstance(teleop, CompositeTeleoperator):
         if robot is None:
             raise ValueError("A robot is required to configure composite action processors.")
-        if len(teleop.devices) == 2:
-            arm, prefix = teleop.devices[1]
-            teleop.devices[1] = (arm, prefix or getattr(robot, "arm_action_prefix", ""))
-        base = teleop.devices[0][0]
-        mapping_type = BaseInputMappingStep.get_known_choices().get(base.name)
-        mapping = teleop.mapping
-        if mapping is None:
-            mapping = mapping_type() if mapping_type is not None else None
-        elif mapping_type is None or not isinstance(mapping, mapping_type):
-            raise ValueError(f"The base mapping must match the {base.name!r} base input.")
         steps = list(pipeline.steps)
-        if mapping is not None:
-            steps.insert(0, replace(mapping))
+        if teleop.mapping is not None:
+            steps.insert(0, replace(teleop.mapping))
         steps.append(
             HoldUncommandedJointsProcessorStep(
                 tuple(key for key in robot.action_features if key.endswith(".pos"))
