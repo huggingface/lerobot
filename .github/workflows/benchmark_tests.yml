@@ -81,3 +81,23 @@ jobs:
       LEROBOT_HF_USER: ${{ secrets.LEROBOT_HF_USER }}
       DOCKERHUB_LEROBOT_USERNAME: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
       DOCKERHUB_LEROBOT_PASSWORD: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
+  # The benchmarks build in-tree images only; this builds the server on an EnvHub repository's own image.
+  envhub_image:
+    name: EnvHub repository image
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A minimal envhub.Dockerfile; the build only copies the repository's files, so an empty one stands in.
+      - name: Build the server on a repository's own image
+        run: |
+          docker build -t envhub-simulator - <<'EOF'
+          FROM python:3.12-slim
+          ENV VIRTUAL_ENV=/opt/sim PATH=/opt/sim/bin:$PATH
+          RUN python -m venv "$VIRTUAL_ENV" && pip install --no-cache-dir gymnasium numpy
+          EOF
+          docker build -f docker/Dockerfile.sim --build-arg SIM=envhub --build-arg ENVHUB_IMAGE=envhub-simulator \
+            --build-context envhub="$(mktemp -d)" .
