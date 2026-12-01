@@ -862,6 +862,12 @@ class PI0FastPolicy(PreTrainedPolicy):
             config = copy(config)
             config.trust_remote_code = trust_remote_code
 
+        # `__init__` decodes with the FAST tokenizer saved at `config.pretrained_path`.
+        if config.pretrained_path is None:
+            config = copy(config)
+            config.pretrained_path = Path(pretrained_name_or_path)
+            config.pretrained_revision = revision
+
         # Initialize model without loading weights
         # Check if dataset_stats were provided in kwargs
         model = cls(config, **kwargs)

@@ -232,10 +232,11 @@ def make_pi0_fast_pre_post_processors_from_pretrained(
     for step, key, name in (
         ("tokenizer_processor", "tokenizer_name", config.text_tokenizer_name),
         ("action_tokenizer_processor", "paligemma_tokenizer_name", config.text_tokenizer_name),
-        ("action_tokenizer_processor", "action_tokenizer_name", config.action_tokenizer_name),
     ):
         if split_hub_reference(name)[1] is not None:
             overrides.setdefault(step, {}).setdefault(key, name)
+    # A pinned action_tokenizer_name is applied below only without a saved copy, so a checkpoint
+    # never downloads the tokenizer it already holds.
     saved_tokenizer = find_saved_action_tokenizer(
         pretrained_path, config.action_tokenizer_name, revision=kwargs.get("revision")
     )

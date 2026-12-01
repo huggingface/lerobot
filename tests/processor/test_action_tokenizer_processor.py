@@ -189,6 +189,27 @@ def test_encode_fast_actions_matches_backend(fast_backend: Any) -> None:
     assert encode_fast_actions(fast_backend, torch.from_numpy(ACTION_CHUNKS)) == EXPECTED_TOKENS
 
 
+def test_fast_coefficients_take_at_most_four_tokens(fast_backend: Any) -> None:
+    from scipy.fft import idct
+
+    # The BPE is byte-level: a rare coefficient takes one token per UTF-8 byte of its character.
+    bpe = fast_backend.bpe_tokenizer
+    costs = {code: len(bpe(chr(code), add_special_tokens=False)["input_ids"]) for code in range(3000)}
+    assert max(costs.values()) > 1
+    assert all(cost <= len(chr(code).encode()) <= 4 for code, cost in costs.items())
+
+    # A (4, 2) chunk built from the costliest coefficients needs more than one token per coefficient,
+    # but stays within the 4 tokens per coefficient that WALL-X allows when generating.
+    horizon, action_dim = 4, 2
+    codes = sorted(costs, key=costs.get, reverse=True)[: horizon * action_dim]
+    coefficients = (np.array(codes) + fast_backend.min_token) / fast_backend.scale
+    actions = idct(coefficients.reshape(horizon, action_dim), axis=0, norm="ortho")[None]
+
+    tokens = encode_fast_actions(fast_backend, actions)[0]
+
+    assert horizon * action_dim < len(tokens) <= 4 * horizon * action_dim
+
+
 @pytest.mark.parametrize("shape", [(10, 3), (1, 1, 10, 3)])
 def test_encode_fast_actions_rejects_non_batched_chunks(shape: tuple[int, ...]) -> None:
     tokenizer = Mock()

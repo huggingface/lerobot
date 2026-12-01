@@ -452,7 +452,10 @@ def test_explicit_policy_consent_overrides_supplied_config(
         pytest.importorskip("transformers")
         pytest.importorskip("scipy")
     model_cls = factory.get_policy_class(policy_type)
-    config = factory.make_policy_config(policy_type, device="cpu", trust_remote_code=config_consent)
+    # pretrained_path is set as in a loaded config: PI0FastPolicy fills it in otherwise.
+    config = factory.make_policy_config(
+        policy_type, device="cpu", trust_remote_code=config_consent, pretrained_path=tmp_path
+    )
 
     class ConstructionReachedError(Exception):
         pass

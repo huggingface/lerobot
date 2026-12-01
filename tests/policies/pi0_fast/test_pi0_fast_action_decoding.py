@@ -92,21 +92,27 @@ def _write_checkpoint(root: Path, action_tokenizer_name: str, *, with_tokenizer:
     return root
 
 
-# (checkpoint saves its tokenizer, configured tokenizer, decoding and encoding use the saved copy)
+PINNED_NAME = "lerobot/fast-action-tokenizer@" + "a" * 40
+
+# (checkpoint's tokenizer, it saved a copy, configured tokenizer, decoding and encoding use the saved copy)
 TOKENIZER_CASES = [
-    (True, SAVED_NAME, True),
+    (SAVED_NAME, True, SAVED_NAME, True),
+    # A pinned tokenizer still loads from the checkpoint, not from the Hub.
+    (PINNED_NAME, True, PINNED_NAME, True),
     # Checkpoints saved before the processor stored its tokenizer.
-    (False, SAVED_NAME, False),
+    (SAVED_NAME, False, SAVED_NAME, False),
     # Fine-tuning with another tokenizer keeps the configured one.
-    (True, "lerobot/fast-action-tokenizer", False),
+    (SAVED_NAME, True, "lerobot/fast-action-tokenizer", False),
 ]
 
 
-@pytest.mark.parametrize(("with_tokenizer", "configured_name", "uses_saved_copy"), TOKENIZER_CASES)
+@pytest.mark.parametrize(
+    ("saved_name", "with_tokenizer", "configured_name", "uses_saved_copy"), TOKENIZER_CASES
+)
 def test_saved_tokenizer_is_used_only_when_the_checkpoint_was_trained_with_it(
-    tmp_path: Path, with_tokenizer: bool, configured_name: str, uses_saved_copy: bool
+    tmp_path: Path, saved_name: str, with_tokenizer: bool, configured_name: str, uses_saved_copy: bool
 ) -> None:
-    checkpoint = _write_checkpoint(tmp_path / "checkpoint", SAVED_NAME, with_tokenizer=with_tokenizer)
+    checkpoint = _write_checkpoint(tmp_path / "checkpoint", saved_name, with_tokenizer=with_tokenizer)
 
     folder = processor_pi0_fast.find_saved_action_tokenizer(checkpoint, configured_name)
 
@@ -124,15 +130,18 @@ def test_saved_tokenizer_lookup_falls_back_when_the_hub_checkpoint_is_unavailabl
     assert processor_pi0_fast.find_saved_action_tokenizer("user/checkpoint", SAVED_NAME) is None
 
 
-@pytest.mark.parametrize(("with_tokenizer", "configured_name", "uses_saved_copy"), TOKENIZER_CASES)
+@pytest.mark.parametrize(
+    ("saved_name", "with_tokenizer", "configured_name", "uses_saved_copy"), TOKENIZER_CASES
+)
 def test_policy_decodes_with_the_tokenizer_of_its_pretrained_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    saved_name: str,
     with_tokenizer: bool,
     configured_name: str,
     uses_saved_copy: bool,
 ) -> None:
-    checkpoint = _write_checkpoint(tmp_path / "checkpoint", SAVED_NAME, with_tokenizer=with_tokenizer)
+    checkpoint = _write_checkpoint(tmp_path / "checkpoint", saved_name, with_tokenizer=with_tokenizer)
     loaded = []
 
     def from_pretrained(name, **kwargs):
@@ -149,15 +158,18 @@ def test_policy_decodes_with_the_tokenizer_of_its_pretrained_path(
     assert loaded == [str(checkpoint / ACTION_TOKENIZER_DIR) if uses_saved_copy else configured_name]
 
 
-@pytest.mark.parametrize(("with_tokenizer", "configured_name", "uses_saved_copy"), TOKENIZER_CASES)
+@pytest.mark.parametrize(
+    ("saved_name", "with_tokenizer", "configured_name", "uses_saved_copy"), TOKENIZER_CASES
+)
 def test_pretrained_processor_encodes_with_the_policy_decoding_tokenizer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    saved_name: str,
     with_tokenizer: bool,
     configured_name: str,
     uses_saved_copy: bool,
 ) -> None:
-    checkpoint = _write_checkpoint(tmp_path / "checkpoint", SAVED_NAME, with_tokenizer=with_tokenizer)
+    checkpoint = _write_checkpoint(tmp_path / "checkpoint", saved_name, with_tokenizer=with_tokenizer)
     load = Mock(return_value=(None, None))
     monkeypatch.setattr(processor_pi0_fast, "load_pretrained_policy_processors", load)
 
@@ -169,3 +181,24 @@ def test_pretrained_processor_encodes_with_the_policy_decoding_tokenizer(
     overrides = load.call_args.kwargs["preprocessor_overrides"]
     override = overrides.get("action_tokenizer_processor", {}).get("action_tokenizer_name")
     assert override == (None if uses_saved_copy else configured_name)
+
+
+def test_from_pretrained_with_a_config_decodes_with_the_saved_tokenizer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkpoint = _write_checkpoint(tmp_path / "checkpoint", SAVED_NAME, with_tokenizer=True)
+    loaded = []
+
+    def from_pretrained(name, **kwargs):
+        loaded.append(name)
+        raise RuntimeError("stop after choosing the tokenizer")
+
+    monkeypatch.setattr(modeling_pi0_fast, "AutoProcessor", SimpleNamespace(from_pretrained=from_pretrained))
+    # A config built in code has no pretrained_path; from_pretrained fills it in from the checkpoint.
+    config = PI0FastConfig(action_tokenizer_name=SAVED_NAME)
+
+    with pytest.raises(RuntimeError, match="Failed to load required tokenizers"):
+        PI0FastPolicy.from_pretrained(checkpoint, config=config)
+
+    assert loaded == [str(checkpoint / ACTION_TOKENIZER_DIR)]
+    assert config.pretrained_path is None

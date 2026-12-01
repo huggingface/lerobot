@@ -1322,10 +1322,10 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                 "proprioception": proprioception,
             }
 
-            # A FAST token covers at least one DCT coefficient, so a whole action chunk fits in
-            # pred_horizon * action_dim tokens, plus the end-of-sequence token.
+            # FAST writes each DCT coefficient as one character and its BPE is byte-level, so a
+            # coefficient takes at most 4 tokens (UTF-8 bytes); add one for end-of-sequence.
             if predict_mode == "fast" and pred_horizon is not None and action_dim is not None:
-                max_new_tokens = pred_horizon * action_dim + 1
+                max_new_tokens = 4 * pred_horizon * action_dim + 1
             else:
                 max_new_tokens = 100
 
