@@ -233,7 +233,7 @@ class TextEncoder:
             "input_ids": input_ids.to(self.device),
             "attention_mask": attention_mask.to(self.device),
         }
-        hidden = self.model(**batch, output_hidden_states=True).hidden_states
+        hidden = self.model(**batch, output_hidden_states=True, use_cache=False).hidden_states
         states = hidden[self.hidden_layer]
         lengths = batch["attention_mask"].sum(dim=-1).cpu().tolist()
         return [states[j : j + 1, : lengths[j]] for j in range(states.shape[0])]

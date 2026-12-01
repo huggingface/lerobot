@@ -37,7 +37,7 @@ PRAXIS_POSE_DIM = 8
 # The command the policy emits: the praxis wire pose ``[x, y, z, rotation matrix (9, row-major)]`` and
 # the gripper (the command processor step converts it back to the 7 values).
 PRAXIS_COMMAND_DIM = 13
-ATTENTION_BACKENDS: tuple[str, ...] = ("auto", "flash", "triton", "eager")
+ATTENTION_BACKENDS = ("auto", "eager", "triton", "flash", "cudnn")
 #: The arms of each rig (``embodiment`` of the checkpoint config). A bimanual rig stacks the two
 #: arms (left, then right): 14 state and action values, 16 pose values, 26 command values.
 EMBODIMENT_ARMS: dict[str, int] = {"single_arm": 1, "bimanual": 2}
@@ -138,6 +138,14 @@ class PraxisConfig(PreTrainedConfig):
     attention_backend: str = "auto"
     routed_precision: Literal["bf16", "nvfp4"] = "bf16"
     nvfp4_cache: str | None = None
+    encoder_attention_backend: Literal["triton", "flash", "cudnn"] | None = None
+    decoder_attention_backend: Literal["triton", "flash", "cudnn"] | None = None
+    cache_encoder_context: bool = True
+    pair_cfg: bool = False
+    overlap_expert: bool = True
+    action_cuda_graphs: bool = False
+    nvfp4_moe_cuda_graphs: bool = False
+    vae_decoder_impl: Literal["reference", "fused"] = "reference"
     return_prediction: bool = False
     # Prompt padding of the text encoder: praxis pads the tokens to a multiple of 32 (the validated
     # setting). 1 encodes the prompt without padding; both differ only in the last bits.
@@ -187,6 +195,10 @@ class PraxisConfig(PreTrainedConfig):
             raise ValueError(
                 f"attention_backend must be one of {ATTENTION_BACKENDS}, got {self.attention_backend!r}"
             )
+        if self.vae_decoder_impl not in ("reference", "fused"):
+            raise ValueError(f"Unsupported Praxis VAE decoder: {self.vae_decoder_impl!r}")
+        if self.nvfp4_moe_cuda_graphs and self.routed_precision != "nvfp4":
+            raise ValueError("nvfp4_moe_cuda_graphs requires routed_precision='nvfp4'")
         if self.routed_precision not in ("bf16", "nvfp4"):
             raise ValueError(f"Unsupported Praxis routed_precision: {self.routed_precision!r}")
         if self.routed_precision == "nvfp4" and self.dtype != torch.bfloat16:

@@ -1,4 +1,4 @@
-# Adapted from runwayml/praxis-1-oss at commit ccf2d12, original path praxis/quantization/loading.py.
+# Adapted from runwayml/praxis-1-oss at commit e89c1bc, original path praxis/quantization/loading.py.
 """Pack routed expert weights without materializing the BF16 banks on the GPU."""
 
 import hashlib
@@ -15,7 +15,13 @@ from safetensors import safe_open
 from torch import Tensor, nn
 
 from ..layers import MoEFeedForward, RoutedExperts
-from .nvfp4 import PACKING_RECIPE, NVFP4RoutedExperts, pack_routed_experts
+from .nvfp4 import (
+    FUSED_SWIGLU_FP4,
+    PACKING_RECIPE,
+    NVFP4RoutedExperts,
+    backend_for_device,
+    pack_routed_experts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,11 +31,16 @@ _CACHE_VERSION = 1
 
 def check_nvfp4_device(device: torch.device) -> None:
     """Validate the inference backend before resolving any weight files."""
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 0):
-        raise RuntimeError("Praxis routed_precision='nvfp4' requires an SM120 CUDA GPU")
-    for package in ("flashinfer", "torchao"):
+    if device.type != "cuda":
+        raise RuntimeError(
+            "Praxis routed_precision='nvfp4' requires an SM100, SM103, SM110 or SM120 CUDA GPU"
+        )
+    backend = backend_for_device(device)
+    thor = backend.startswith("quack")
+    extra = "praxis-thor" if thor else "praxis-nvfp4"
+    for package in ("quack" if thor else "flashinfer", "torchao"):
         if importlib.util.find_spec(package) is None:
-            raise ImportError(f"Praxis routed NVFP4 requires {package}. Install 'lerobot[praxis-nvfp4]'.")
+            raise ImportError(f"Praxis routed NVFP4 requires {package}. Install 'lerobot[{extra}]'.")
 
 
 def routed_weight_files(target: nn.Module, files: list[Path]) -> dict[str, Path]:
@@ -115,24 +126,52 @@ def _cached_bank(gate_up: Tensor, down: Tensor, cache: Path) -> NVFP4RoutedExper
     return bank
 
 
+def _read_routed_weight(files: dict[str, Path], key: str) -> Tensor:
+    with safe_open(str(files[key]), framework="pt", device="cpu") as reader:
+        weight = reader.get_tensor(key)
+    if not weight.is_floating_point():
+        raise ValueError(f"Expected floating-point routed weight: {key}")
+    return weight.to(torch.bfloat16)
+
+
+def _fc1_scales(files: dict[str, Path], banks: dict[str, MoEFeedForward]) -> dict[str, float]:
+    from .nvfp4_calibration import FC1_OUTPUT_SCALES, FC1_SOURCE_DIGESTS
+
+    # LeRobot's converted and saved checkpoints can have different manifests.
+    # Match the full routed tensor set by source digest across either layout.
+    names = {name.removeprefix("model."): name for name in banks}
+    for checkpoint, expected in FC1_SOURCE_DIGESTS.items():
+        if names.keys() != expected.keys():
+            continue
+        if all(
+            all(
+                _digest(_read_routed_weight(files, f"{names[name]}.routed.{projection}")) == digest
+                for projection, digest in zip(_PROJECTIONS, digests, strict=True)
+            )
+            for name, digests in expected.items()
+        ):
+            return {names[name]: scale for name, scale in FC1_OUTPUT_SCALES[checkpoint].items()}
+    return {}
+
+
 def pack_routed_weights(
     target: nn.Module, files: dict[str, Path], device: torch.device, cache: str | None
 ) -> None:
     """Read, pack and install one routed bank at a time."""
-    for name, layer in target.named_modules():
-        if not isinstance(layer, MoEFeedForward):
-            continue
-        weights = []
-        for projection in _PROJECTIONS:
-            key = f"{name}.routed.{projection}"
-            with safe_open(str(files[key]), framework="pt", device="cpu") as reader:
-                weight = reader.get_tensor(key)
-            if not weight.is_floating_point():
-                raise ValueError(f"Expected floating-point routed weight: {key}")
-            weights.append(weight.to(torch.bfloat16))
+    banks = {name: layer for name, layer in target.named_modules() if isinstance(layer, MoEFeedForward)}
+    backend = backend_for_device(device) if device.type == "cuda" else None
+    scales = (
+        _fc1_scales(files, banks)
+        if backend == "flashinfer_sm100_contiguous_nvfp4" and FUSED_SWIGLU_FP4
+        else {}
+    )
+    for name, layer in banks.items():
+        weights = [_read_routed_weight(files, f"{name}.routed.{projection}") for projection in _PROJECTIONS]
         gate_up, down = weights
         bank = (
             pack_routed_experts(gate_up, down) if cache is None else _cached_bank(gate_up, down, Path(cache))
         )
         layer.routed = bank.to(device=device)
-        logger.info("Loaded packed Praxis NVFP4 bank %s", name)
+        if name in scales:
+            bank.set_fused_swiglu_scale(scales[name])
+        logger.info("Loaded packed Praxis NVFP4 bank %s (%s)", name, backend)

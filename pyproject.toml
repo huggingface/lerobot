@@ -297,6 +297,12 @@ praxis-nvfp4 = [
     "ninja>=1.11; sys_platform == 'linux'",
 ]
 
+praxis-thor = [
+    "lerobot[praxis]",
+    "quack-kernels[cu13]==0.6.5; sys_platform == 'linux'",
+    "torchao==0.17.0; sys_platform == 'linux'",
+]
+
 # Features
 # Remote inference transport and serialization.
 remote = ["eclipse-zenoh>=1.9.0,<1.11.0", "msgpack>=1.1.0,<2.0.0"]

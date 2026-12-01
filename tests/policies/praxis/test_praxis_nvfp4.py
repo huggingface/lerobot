@@ -75,17 +75,19 @@ def test_load_packed_banks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layo
 
 def test_nvfp4_device_checked_before_resolving_weights(tmp_path: Path) -> None:
     config = tiny_lerobot_config(routed_precision="nvfp4")
-    with pytest.raises(RuntimeError, match="requires an SM120 CUDA GPU"):
+    with pytest.raises(RuntimeError, match="requires an SM100, SM103, SM110 or SM120 CUDA GPU"):
         PraxisPolicy.from_pretrained(tmp_path, config=config, load_frozen_parts=False)
 
 
 @pytest.mark.gpu
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
-    reason="requires SM120 CUDA",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (11, 0), (12, 0)),
+    reason="requires SM100, SM103, SM110 or SM120 CUDA",
 )
-def test_sm120_nvfp4_predicts_action_chunk(tmp_path: Path) -> None:
-    pytest.importorskip("flashinfer")
+def test_cuda_nvfp4_predicts_action_chunk(tmp_path: Path) -> None:
+    package = "quack" if torch.cuda.get_device_capability() == (11, 0) else "flashinfer"
+    pytest.importorskip(package)
     pytest.importorskip("torchao")
     source = make_checkpoint()
     save_file(source.model.state_dict(), str(tmp_path / "model.safetensors"))
