@@ -18,6 +18,7 @@ import logging
 import math
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from queue import Empty
@@ -53,10 +54,19 @@ from lerobot.utils.constants import ACTION, OBS_STR, SUCCESS
 from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
 from lerobot.utils.robot_utils import precise_sleep
 
-from .protocol import DEFAULT_ENDPOINT, MoveStatus, instance_prefix, server_prefix, session_prefix
+from .protocol import (
+    DEFAULT_ENDPOINT,
+    PROTOCOL_VERSION,
+    MoveStatus,
+    instance_prefix,
+    server_prefix,
+    session_prefix,
+)
 
 logger = logging.getLogger(__name__)
 
+# Replies kept for clients that repeat a request; a repeat older than this many replies runs again.
+_REMEMBERED_REPLIES = 128
 # Time a move's reply may take beyond its own duration: one control step, and the episode save it may wait behind.
 _MOVE_REPLY_MARGIN_S = 30.0
 
@@ -167,10 +177,15 @@ class RobotServer:
         self._token: PresenceToken | None = None
         self._presence_established = False
         self._opened_at = 0.0
-        # The target sent at every step, and the latest observation with its capture time.
+        # The target sent at every step, and the latest observation with its number, capture time and, once
+        # recorded, its frame in the active episode.
         self._target: dict[str, float] = {}
         self._observation: RobotObservation = {}
+        self._observation_id = 0
         self._observed_at = 0.0
+        self._observation_frame: int | None = None
+        # Replies by (session, request ID), sent again when a client repeats a request instead of running it twice.
+        self._replies: OrderedDict[tuple[str, str], Envelope] = OrderedDict()
         # The active move: its waiting query and the waypoints not yet sent.
         self._move_query: PendingQuery | None = None
         self._move_request: Envelope | None = None
@@ -248,6 +263,7 @@ class RobotServer:
         return {
             "name": self.config.name,
             "instance_id": self.instance_id,
+            "interface_version": PROTOCOL_VERSION,
             "robot_type": self.robot.robot_type,
             "fps": self.config.fps,
             "joints": self.joints,
@@ -321,15 +337,16 @@ class RobotServer:
         """Observe, send the next target and record the frame. A robot error is a fault."""
         try:
             self._observe()
-            if self._move_query is not None:
-                if self._waypoints:
-                    self._target = self._waypoints.pop(0)
-                else:
-                    # The last waypoint was sent one step ago; report the state it led to.
-                    self._end_move({"status": MoveStatus.COMPLETED, "reason": ""})
+            # The last waypoint was sent one step ago: the move ends with the state it led to.
+            completed = self._move_query is not None and not self._waypoints
+            if self._waypoints:
+                self._target = self._waypoints.pop(0)
             sent = self.robot.send_action(dict(self._target))
             if self._task is not None and self.dataset is not None:
                 self._record(self.dataset, self._task, sent)
+            if completed:
+                # After recording, so the reply names the frame its observation was saved as.
+                self._end_move({"status": MoveStatus.COMPLETED, "reason": ""})
         except Exception as exc:
             logger.exception("Robot failed; the server sends no further commands")
             self.fault = f"Robot failed: {exc}"
@@ -341,7 +358,17 @@ class RobotServer:
 
     def _observe(self) -> None:
         self._observation = self.robot.get_observation()
+        self._observation_id += 1
         self._observed_at = time.time()
+        self._observation_frame = None
+
+    def _observation_ref(self) -> dict[str, Any]:
+        """Identify the latest observation: its number, capture time and frame in the active episode, if recorded."""
+        return {
+            "observation_id": self._observation_id,
+            "timestamp": self._observed_at,
+            "frame_index": self._observation_frame,
+        }
 
     def _state(self) -> dict[str, float]:
         return {joint: float(self._observation[joint]) for joint in self.joints}
@@ -357,12 +384,15 @@ class RobotServer:
             SUCCESS: np.array([False]),
             "task": task,
         }
+        self._observation_frame = self._frames
 
     def _reply(self, pending: PendingQuery) -> None:
         """Decode one request and answer it, unless it is a move that answers when it ends."""
         message = None
         try:
             message = decode_message(pending.payload, self.limits)
+            if self._replay(pending, message):
+                return
             reply = self._dispatch(pending, message)
         except Exception as exc:
             if isinstance(exc, ProtocolError):
@@ -375,7 +405,25 @@ class RobotServer:
         if reply is not None:
             self._send(pending, reply)
 
+    def _replay(self, pending: PendingQuery, message: Envelope) -> bool:
+        """Answer a repeated request without running it again: send its reply, or attach it to its running move."""
+        if not message.request_id:
+            return False
+        key = (message.session_id, message.request_id)
+        if key in self._replies:
+            self._send(pending, self._replies[key])
+            return True
+        move = self._move_request
+        if move is not None and (move.session_id, move.request_id) == key:
+            self._move_query = pending  # the move answers the latest copy of its request
+            return True
+        return False
+
     def _send(self, pending: PendingQuery, reply: Envelope) -> None:
+        if reply.request_id and reply.message_type is not MessageType.DESCRIPTOR:
+            self._replies[(reply.session_id, reply.request_id)] = reply
+            while len(self._replies) > _REMEMBERED_REPLIES:
+                self._replies.popitem(last=False)
         if not pending.reply(encode_message(reply, self.limits)):
             logger.warning("Reply %s for %s was not sent: the query expired", reply.message_type, pending.key)
 
@@ -408,7 +456,7 @@ class RobotServer:
             self._end_move({"status": MoveStatus.CANCELLED, "reason": "Stopped by the client"})
             return message.reply(MessageType.ACK, {"cancelled": moving})
         if operation == "start_episode":
-            return message.reply(MessageType.ACK, self._start_episode(body.get("task")))
+            return message.reply(MessageType.ACK, self._start_episode(body.get("task"), body.get("seed")))
         if operation == "end_episode":
             return message.reply(MessageType.ACK, self._finish_episode(body.get("success")))
         if operation == "close":
@@ -443,8 +491,8 @@ class RobotServer:
             "state": self._state(),
             "target": dict(self._target),
             "images": {camera: self._observation[camera] for camera in cameras},
-            "timestamp": self._observed_at,
             "moving": self._move_query is not None,
+            **self._observation_ref(),
         }
 
     def _start_move(self, body: dict[str, Any]) -> dict[str, Any] | None:
@@ -490,13 +538,25 @@ class RobotServer:
         if query is None or request is None:
             return
         if self._observation:
-            result = {**result, "state": self._state(), "target": dict(self._target)}
+            result = {
+                **result,
+                "state": self._state(),
+                "target": dict(self._target),
+                **self._observation_ref(),
+            }
         self._send(query, request.reply(MessageType.ACK, result))
 
-    def _start_episode(self, task: Any) -> dict[str, Any]:
-        """Reset a sim robot and start recording an attempt at `task`."""
+    def _start_episode(self, task: Any, seed: Any) -> dict[str, Any]:
+        """Reset a sim robot, to `seed` when given, and start recording an attempt at `task`."""
         if not isinstance(task, str) or not task:
             raise ProtocolError(ErrorCode.MALFORMED, "start_episode needs a task description")
+        if seed is not None and (type(seed) is not int or seed < 0):
+            raise ProtocolError(ErrorCode.MALFORMED, "seed must be a non-negative integer")
+        scene = self._scene(seed)
+        if seed is not None and scene is None:
+            raise ProtocolError(
+                ErrorCode.INCOMPATIBLE, "Only a sim robot resets to a seed: reset a real scene by hand"
+            )
         if self._task is not None:
             raise ProtocolError(ErrorCode.BUSY, "An episode is active: end it first")
         if self._move_query is not None:
@@ -504,14 +564,29 @@ class RobotServer:
         if self.fault is not None:
             raise ProtocolError(ErrorCode.EXECUTION, self.fault)
         # A sim robot resets; a real scene is reset by hand before this call.
-        start_episode(self.robot)
+        start_episode(self.robot, seed)
         self._observe()
         self._target = self._state()
         self._task = task
         self._last_frame = None
         self._frames = 0
         index = self.dataset.num_episodes if self.dataset is not None else None
-        return {"episode_index": index, "recording": self.dataset is not None}
+        return {"episode_index": index, "recording": self.dataset is not None, "scene": scene}
+
+    def _scene(self, seed: int | None) -> dict[str, Any] | None:
+        """Name what a sim robot resets to: its environment, task and seed. A real robot's scene has no name."""
+        from lerobot.robots.sim_robot import SimRobot
+
+        if not isinstance(self.robot, SimRobot):
+            return None
+        env = self.robot.config.env
+        return {
+            "env": env.type,
+            "hub_path": getattr(env, "hub_path", None),
+            "task": env.task,
+            "task_id": self.robot.config.task_id,
+            "seed": seed,
+        }
 
     def _finish_episode(self, success: Any) -> dict[str, Any]:
         if type(success) is not bool:

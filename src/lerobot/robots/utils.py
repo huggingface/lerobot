@@ -118,12 +118,14 @@ def check_control_rate(robot: Robot, fps: float, flag: str | None = None, multip
         )
 
 
-def start_episode(robot: Robot) -> None:
-    """Start a new episode. A sim robot resets its environment; a real robot's scene is reset by hand."""
+def start_episode(robot: Robot, seed: int | None = None) -> None:
+    """Start a new episode: a sim robot resets, to `seed` when given; a real scene is reset by hand, without one."""
     from .sim_robot import SimRobot
 
     if isinstance(robot, SimRobot):
-        robot.start_episode()
+        robot.start_episode(seed)
+    elif seed is not None:
+        raise ValueError(f"{robot} is a real robot: only a sim robot resets to a seed")
 
 
 def episode_ended(robot: Robot) -> bool:

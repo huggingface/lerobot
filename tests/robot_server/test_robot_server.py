@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
+from types import SimpleNamespace
 
 import draccus
 import numpy as np
@@ -216,6 +217,7 @@ def test_limits_must_be_a_range_with_a_positive_speed():
 def test_a_move_stays_under_the_speed_limits_and_holds_its_target(zenoh_endpoint):
     with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
         card = client.card
+        assert card["interface_version"] == 2
         assert card["joints"] == ["a.pos", "b.pos"]
         assert card["cameras"] == {"front": [4, 4, 3]}
         assert card["limits"]["a.pos"] == {"min": -10, "max": 10, "max_speed": 10}
@@ -319,7 +321,7 @@ def test_a_robot_fault_stops_commands_and_is_reported(zenoh_endpoint):
 
 def test_without_a_dataset_episodes_record_nothing(zenoh_endpoint):
     with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
-        assert client.start_episode("reach") == {"episode_index": None, "recording": False}
+        assert client.start_episode("reach") == {"episode_index": None, "recording": False, "scene": None}
         assert client.end_episode(success=True) == {"episode_index": None, "frames": 0}
         with pytest.raises(ProtocolError) as error:
             client.end_episode(success=True)
@@ -335,8 +337,9 @@ def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endp
     )
     with running(make_config(zenoh_endpoint, dataset=dataset)), RobotClient(zenoh_endpoint) as client:
         assert client.card["records_episodes"]
-        assert client.start_episode("reach") == {"episode_index": 0, "recording": True}
-        client.move({"a.pos": 1.0}, timeout_s=2)
+        assert client.start_episode("reach") == {"episode_index": 0, "recording": True, "scene": None}
+        moved = client.move({"a.pos": 1.0}, timeout_s=2)
+        assert moved["frame_index"] is not None
         # Thinking pauses are recorded too.
         time.sleep(0.1)
         first = client.end_episode(success=True)
@@ -360,3 +363,41 @@ def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endp
         assert by_episode[episode][0]["task"] == "reach"
     # The action recorded is the target sent, so the first episode ends holding a.pos = 1.
     assert float(by_episode[0][-1]["action"][0]) == pytest.approx(1.0)
+    # A reply's frame_index is the frame its observation was saved as.
+    state = by_episode[0][moved["frame_index"]]["observation.state"]
+    assert state.tolist() == pytest.approx([moved["state"]["a.pos"], moved["state"]["b.pos"]])
+
+
+def test_observations_are_numbered_in_capture_order(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
+        first = client.observe(cameras=[])
+        time.sleep(0.05)
+        second = client.observe(cameras=[])
+        assert second["observation_id"] > first["observation_id"] > 0
+        assert second["timestamp"] > first["timestamp"]
+        assert first["frame_index"] is None  # not in a recorded episode
+        moved = client.move({"a.pos": 1.0}, timeout_s=2)
+        assert moved["observation_id"] > second["observation_id"]
+
+
+def test_only_a_sim_robot_takes_a_seed(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
+        with pytest.raises(ProtocolError) as error:
+            client.start_episode("reach", seed=3)
+        assert error.value.code is ErrorCode.INCOMPATIBLE
+        for seed in (-1, True, 1.5):
+            with pytest.raises(ProtocolError) as error:
+                client.start_episode("reach", seed=seed)
+            assert error.value.code is ErrorCode.MALFORMED
+        assert client.start_episode("reach")["scene"] is None
+
+
+def test_a_repeated_request_runs_once(zenoh_endpoint, monkeypatch):
+    with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
+        # A client that repeats a request sends it again under the same request ID.
+        monkeypatch.setattr("lerobot.robot_server.client.uuid.uuid4", lambda: SimpleNamespace(hex="repeated"))
+        first = client.move({"a.pos": 1.0}, timeout_s=2)
+        again = client.move({"a.pos": 5.0}, timeout_s=2)
+        assert again == first
+        wait_for(lambda: len(server.robot.sent) > 3)
+        assert server.robot.position["a.pos"] == 1.0  # the repeat never moved

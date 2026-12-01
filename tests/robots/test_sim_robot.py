@@ -153,6 +153,21 @@ def test_episode_functions_leave_real_robots_alone():
     start_episode(robot)
     assert not episode_ended(robot)
     assert not robot.method_calls
+    with pytest.raises(ValueError, match="only a sim robot resets to a seed"):
+        start_episode(robot, seed=3)
+
+
+def test_the_same_seed_gives_the_same_sim_scene(tmp_path):
+    robot = SimRobot(SimRobotConfig(env=ToyEnvConfig(), calibration_dir=tmp_path))
+    try:
+        robot.connect()
+        scenes = []
+        for seed in (3, 3, 4):
+            start_episode(robot, seed)
+            scenes.append(_state(robot, robot.get_observation()))
+        assert scenes[0] == scenes[1] != scenes[2]
+    finally:
+        robot.disconnect()
 
 
 @pytest.mark.dataset

@@ -89,16 +89,16 @@ with RobotClient() as robot:  # takes the robot; no other client can until this 
 
 ## The calls
 
-| Call                         | What it does                                                                                                                                                               |
-| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `describe()`                 | The robot card: `robot_type`, `fps`, `joints`, `cameras` and their shapes, the `limits` in force, `max_move_s`, and whether the server records episodes. Needs no session. |
-| `connect()`                  | Takes the robot. Another client gets an error until this one closes. Returns the robot card. The `with` block calls it.                                                    |
-| `observe(cameras=None)`      | The latest joint `state`, the `target` held, camera `images`, their `timestamp` and whether a move is running. `cameras=[]` returns joint state only.                      |
-| `move(target, timeout_s=10)` | Moves to `target`, a dictionary of positions by action name. Joints left out keep their target. Blocks until the move ends.                                                |
-| `stop()`                     | Ends the active move early, from any thread; the robot holds the last target sent.                                                                                         |
-| `start_episode(task)`        | Starts an attempt at `task`. A sim robot resets; reset a real scene by hand first. A recording server records every control step.                                          |
-| `end_episode(success)`       | Ends the attempt with its verdict. A recording server saves it, failed attempts included.                                                                                  |
-| `close()`                    | Releases the robot. The `with` block calls it.                                                                                                                             |
+| Call                             | What it does                                                                                                                                                                                                                                                  |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `describe()`                     | The robot card: `interface_version`, `robot_type`, `fps`, `joints`, `cameras` and their shapes, the `limits` in force, `max_move_s`, and whether the server records episodes. Needs no session.                                                               |
+| `connect()`                      | Takes the robot. Another client gets an error until this one closes. Returns the robot card. The `with` block calls it.                                                                                                                                       |
+| `observe(cameras=None)`          | The latest joint `state`, the `target` held, camera `images` and whether a move is running, with the observation's `observation_id`, capture `timestamp` and, in a recorded episode, the `frame_index` it is saved as. `cameras=[]` returns joint state only. |
+| `move(target, timeout_s=10)`     | Moves to `target`, a dictionary of positions by action name. Joints left out keep their target. Blocks until the move ends.                                                                                                                                   |
+| `stop()`                         | Ends the active move early, from any thread; the robot holds the last target sent.                                                                                                                                                                            |
+| `start_episode(task, seed=None)` | Starts an attempt at `task`. A sim robot resets, to the same scene for the same `seed`, and the reply names that `scene`; reset a real scene by hand first, without a seed. A recording server records every control step.                                    |
+| `end_episode(success)`           | Ends the attempt with its verdict. A recording server saves it, failed attempts included.                                                                                                                                                                     |
+| `close()`                        | Releases the robot. The `with` block calls it.                                                                                                                                                                                                                |
 
 A move ends with one of four statuses:
 
@@ -109,7 +109,9 @@ A move ends with one of four statuses:
 | `cancelled` | A `stop`, the session closing or the server shutting down ended the move. The robot holds the last waypoint. |
 | `fault`     | The robot failed. The server sends no further commands until it restarts.                                    |
 
-Requests are never retried, so a `move` runs at most once.
+Every observation is numbered: a reply's `observation_id` says which one it reports, and its `frame_index` finds the same moment in the recorded episode. A started move's reply carries them too.
+
+The client never retries a request. A client that does must send it again with the same request ID: the server then answers with its first reply instead of running it twice, so a `move` runs at most once.
 
 ## Safety
 

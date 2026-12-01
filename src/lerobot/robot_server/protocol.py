@@ -22,7 +22,8 @@ from enum import StrEnum
 from lerobot.transport.protocol import validate_segment
 
 # The robot server's own version, separate from the env server and envelope versions.
-PROTOCOL_VERSION = 1
+# Version 2: seeded episodes, observation IDs, and replies replayed for a repeated request ID.
+PROTOCOL_VERSION = 2
 DEFAULT_ENDPOINT = "tcp/127.0.0.1:7450"
 # Largest message, in bytes: a few uncompressed camera frames.
 DEFAULT_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
