@@ -22,7 +22,14 @@ from lerobot.streaming.location import StorageLocation
 class HubRateLimitError(OSError):
     """A dataset read from the Hugging Face Hub was rate-limited (HTTP 429)."""
 
-    def __init__(self, repo_id: str | None, uri: str):
+    def __init__(self, repo_id: str | None = None, uri: str | None = None):
+        if uri is None:
+            # DataLoader's ExceptionWrapper reconstructs worker errors with the
+            # formatted message as the only argument. Keep that message verbatim.
+            self.repo_id = None
+            self.uri = None
+            super().__init__(repo_id)
+            return
         self.repo_id = repo_id
         self.uri = uri
         dataset = f"dataset {repo_id!r}" if repo_id else f"dataset at {uri!r}"
@@ -35,6 +42,8 @@ class HubRateLimitError(OSError):
     def __reduce__(self):
         # OSError pickles by args, which would lose the dataset fields this error is
         # meant to carry across DataLoader worker boundaries.
+        if self.uri is None:
+            return (type(self), (str(self),))
         return (type(self), (self.repo_id, self.uri))
 
 
