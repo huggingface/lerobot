@@ -27,6 +27,7 @@ import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from lerobot.utils.hub import hub_safe_id
 from lerobot.utils.import_utils import _transformers_available, require_package
 
 # Conditional import for type checking and lazy loading
@@ -1163,7 +1164,7 @@ class PI05Policy(PreTrainedPolicy):
                 from transformers.utils import cached_file
 
                 resolved_file = cached_file(
-                    pretrained_name_or_path,
+                    hub_safe_id(pretrained_name_or_path),
                     "model.safetensors",
                     cache_dir=cache_dir,
                     force_download=force_download,

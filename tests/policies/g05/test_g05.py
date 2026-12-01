@@ -845,7 +845,8 @@ def test_recipe_finetune_loads_the_saved_pipeline_and_turns_the_renderer_on(tmp_
     )
 
 
-def test_pipelines_built_from_a_hub_repo_id_download_the_sidecars(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pretrained_path", ["lerobot/g05_so101", Path("lerobot/g05_so101")])
+def test_pipelines_built_from_a_hub_repo_id_download_the_sidecars(tmp_path, monkeypatch, pretrained_path):
     """`lerobot-train` rebuilds G0.5 pipelines from the config with `pretrained_path` set to
     the `--policy.path` repo id; the tokenizer step must point at a local download."""
     downloads = []
@@ -856,7 +857,7 @@ def test_pipelines_built_from_a_hub_repo_id_download_the_sidecars(tmp_path, monk
 
     monkeypatch.setattr("lerobot.policies.g05.processor_g05.snapshot_download", fake_snapshot_download)
     config = _config()
-    config.pretrained_path = "lerobot/g05_so101"
+    config.pretrained_path = pretrained_path
     config.pretrained_revision = "main"
     preprocessor, _ = make_pre_post_processors(config)
 

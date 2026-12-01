@@ -250,7 +250,7 @@ def has_peft_adapter_config(
     a cached adapter is recognised offline. Only a missing ``adapter_config.json`` means "not an
     adapter": any other Hub error (unknown repo, auth, network) is raised as-is.
     """
-    pretrained_path = str(pretrained_path)
+    pretrained_path = hub_safe_id(pretrained_path)
     if os.path.isdir(pretrained_path):
         return os.path.isfile(os.path.join(pretrained_path, PEFT_ADAPTER_CONFIG_NAME))
 
