@@ -57,6 +57,7 @@ from lerobot.utils.robot_utils import precise_sleep
 from .protocol import (
     DEFAULT_ENDPOINT,
     PROTOCOL_VERSION,
+    MoveOutcome,
     MoveStatus,
     instance_prefix,
     server_prefix,
@@ -67,6 +68,9 @@ logger = logging.getLogger(__name__)
 
 # Replies kept for clients that repeat a request; a repeat older than this many replies runs again.
 _REMEMBERED_REPLIES = 128
+# The robot has settled once every joint moves slower than this fraction of its max_speed for this many steps.
+_STILL_FRACTION = 0.05
+_STILL_STEPS = 3
 # Time a move's reply may take beyond its own duration: one control step, and the episode save it may wait behind.
 _MOVE_REPLY_MARGIN_S = 30.0
 
@@ -82,11 +86,14 @@ class JointLimit:
             Highest target the server sends.
         max_speed (`float`):
             Largest change of target per second.
+        tolerance (`float`, *optional*, defaults to `2.0`):
+            Largest distance from its target at which a settled joint counts as having reached it.
     """
 
     min: float
     max: float
     max_speed: float
+    tolerance: float = 2.0
 
 
 @dataclass
@@ -131,10 +138,13 @@ class RobotServerConfig:
         if not self.fps > 0 or not self.max_move_s > 0:
             raise ValueError("fps and max_move_s must be positive")
         for joint, limit in self.limits.items():
-            if not all(math.isfinite(value) for value in (limit.min, limit.max, limit.max_speed)):
+            values = (limit.min, limit.max, limit.max_speed, limit.tolerance)
+            if not all(math.isfinite(value) for value in values):
                 raise ValueError(f"Limits of {joint} must be finite")
-            if not limit.min < limit.max or not limit.max_speed > 0:
-                raise ValueError(f"Limits of {joint} need min < max and a positive max_speed")
+            if not limit.min < limit.max or not limit.max_speed > 0 or not limit.tolerance > 0:
+                raise ValueError(
+                    f"Limits of {joint} need min < max, a positive max_speed and a positive tolerance"
+                )
         if self.dataset is not None and not self.dataset.repo_id:
             raise ValueError("--dataset.repo_id is required to record episodes")
         self.zenoh.validate()
@@ -190,6 +200,9 @@ class RobotServer:
         self._move_query: PendingQuery | None = None
         self._move_request: Envelope | None = None
         self._waypoints: list[dict[str, float]] = []
+        # Once its waypoints are sent, the move waits for the robot to settle until this monotonic deadline.
+        self._move_deadline = 0.0
+        self._still_steps = 0
         # The active episode's task; its last frame waits for the verdict before it is added.
         self._task: str | None = None
         self._last_frame: dict[str, Any] | None = None
@@ -269,7 +282,12 @@ class RobotServer:
             "joints": self.joints,
             "cameras": {camera: list(features[camera]) for camera in self.cameras},
             "limits": {
-                joint: {"min": limit.min, "max": limit.max, "max_speed": limit.max_speed}
+                joint: {
+                    "min": limit.min,
+                    "max": limit.max,
+                    "max_speed": limit.max_speed,
+                    "tolerance": limit.tolerance,
+                }
                 for joint, limit in self.config.limits.items()
             },
             "max_move_s": self.config.max_move_s,
@@ -336,17 +354,20 @@ class RobotServer:
     def _step(self) -> None:
         """Observe, send the next target and record the frame. A robot error is a fault."""
         try:
+            previous = self._state() if self._observation else None
             self._observe()
-            # The last waypoint was sent one step ago: the move ends with the state it led to.
-            completed = self._move_query is not None and not self._waypoints
+            # Every waypoint was sent: the move waits for the robot to settle on the last one.
+            settling = self._move_query is not None and not self._waypoints
             if self._waypoints:
                 self._target = self._waypoints.pop(0)
             sent = self.robot.send_action(dict(self._target))
             if self._task is not None and self.dataset is not None:
                 self._record(self.dataset, self._task, sent)
-            if completed:
-                # After recording, so the reply names the frame its observation was saved as.
-                self._end_move({"status": MoveStatus.COMPLETED, "reason": ""})
+            if settling and previous is not None:
+                result = self._settle(previous)
+                if result is not None:
+                    # After recording, so the reply names the frame its observation was saved as.
+                    self._end_move({"status": MoveStatus.COMPLETED, **result})
         except Exception as exc:
             logger.exception("Robot failed; the server sends no further commands")
             self.fault = f"Robot failed: {exc}"
@@ -529,6 +550,41 @@ class RobotServer:
             {j: start[j] + (goal[j] - start[j]) * step / steps for j in self.joints}
             for step in range(1, steps + 1)
         ]
+        self._move_deadline = time.monotonic() + timeout_s
+        self._still_steps = 0
+        return None
+
+    def _settle(self, previous: dict[str, float]) -> dict[str, Any] | None:
+        """Return the move's outcome once the robot has settled or its time is up, else None."""
+        state = self._state()
+        moving = [
+            joint
+            for joint in self.joints
+            if abs(state[joint] - previous[joint]) * self.config.fps
+            > _STILL_FRACTION * self.config.limits[joint].max_speed
+        ]
+        self._still_steps = 0 if moving else self._still_steps + 1
+        if self._still_steps >= _STILL_STEPS:
+            short = {
+                joint: state[joint] - self._target[joint]
+                for joint in self.joints
+                if abs(state[joint] - self._target[joint]) > self.config.limits[joint].tolerance
+            }
+            if not short:
+                return {"outcome": MoveOutcome.REACHED, "reason": ""}
+            reason = ", ".join(
+                f"{joint} stopped {abs(error):g} from its target" for joint, error in short.items()
+            )
+            # A gripper that stops short has closed on something; any other joint that does is blocked.
+            outcome = (
+                MoveOutcome.CONTACT if all("gripper" in joint for joint in short) else MoveOutcome.STALLED
+            )
+            return {"outcome": outcome, "reason": reason}
+        if time.monotonic() >= self._move_deadline:
+            return {
+                "outcome": MoveOutcome.TIMED_OUT,
+                "reason": f"Still moving when timeout_s ran out: {moving}",
+            }
         return None
 
     def _end_move(self, result: dict[str, Any]) -> None:

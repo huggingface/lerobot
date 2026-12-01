@@ -26,7 +26,7 @@ flowchart LR
 
 While a client is connected, the server sends one target to the robot at every control step (`fps`, 30 by default): the next waypoint of the active move, or else the last target again. Sending the last target again is how the robot holds its position between calls, however long the agent takes to answer. Without a client the server sends nothing.
 
-A `move` is checked whole before anything moves. If any target is outside its limit, names an unknown joint, or cannot be reached within `timeout_s` at the speed caps, the move is refused and the reply says why. An accepted move is interpolated at the control rate so that no joint changes faster than its `max_speed`, and the reply comes once every waypoint was sent, with the measured state.
+A `move` is checked whole before anything moves. If any target is outside its limit, names an unknown joint, or cannot be reached within `timeout_s` at the speed caps, the move is refused and the reply says why. An accepted move is interpolated at the control rate so that no joint changes faster than its `max_speed`. The reply comes once the robot has settled on the target, with the measured state and where the robot ended up: on the target, with a gripper stopped on an object, blocked short of it, or still moving when `timeout_s` ran out.
 
 ## Quick start
 
@@ -58,7 +58,7 @@ limits:
   gripper.pos: { min: 0, max: 100, max_speed: 100 }
 ```
 
-`max_speed` is the largest change of target per second. The server refuses to start if an action has no limit, if a limit names an unknown action, or if the robot is not calibrated: run `lerobot-calibrate` first.
+`max_speed` is the largest change of target per second. An optional `tolerance`, 2 by default, is how far from its target a settled joint may stop and still count as having reached it. The server refuses to start if an action has no limit, if a limit names an unknown action, or if the robot is not calibrated: run `lerobot-calibrate` first.
 
 ### 3. Start the server
 
@@ -102,12 +102,21 @@ with RobotClient() as robot:  # takes the robot; no other client can until this 
 
 A move ends with one of four statuses:
 
-| Status      | Meaning                                                                                                      |
-| ----------- | ------------------------------------------------------------------------------------------------------------ |
-| `completed` | Every waypoint was sent. The reply carries the state measured one control step later.                        |
-| `refused`   | Nothing moved. `reason` names the limit or the field at fault.                                               |
-| `cancelled` | A `stop`, the session closing or the server shutting down ended the move. The robot holds the last waypoint. |
-| `fault`     | The robot failed. The server sends no further commands until it restarts.                                    |
+| Status      | Meaning                                                                                                                                             |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `completed` | Every waypoint was sent and the robot settled, or ran out of time. `outcome` says where it ended up, and the reply carries the state measured then. |
+| `refused`   | Nothing moved. `reason` names the limit or the field at fault.                                                                                      |
+| `cancelled` | A `stop`, the session closing or the server shutting down ended the move. The robot holds the last waypoint.                                        |
+| `fault`     | The robot failed. The server sends no further commands until it restarts.                                                                           |
+
+A completed move has one of four outcomes. The robot has settled when every joint moves slower than 5% of its `max_speed` for 3 control steps in a row.
+
+| Outcome     | Meaning                                                                                                                                                                                                                     |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reached`   | Every joint settled within its `tolerance` of the target.                                                                                                                                                                   |
+| `contact`   | Only gripper joints settled short of the target, as when a gripper closes on an object.                                                                                                                                     |
+| `stalled`   | Another joint settled short of the target: something blocks the arm. A blocked arm is never reported as a grasp, even when the gripper stopped short too. `reason` names each joint and how far it stopped from its target. |
+| `timed_out` | The robot was still moving when the move's `timeout_s` ran out. Give a move time to settle beyond its motion.                                                                                                               |
 
 Every observation is numbered: a reply's `observation_id` says which one it reports, and its `frame_index` finds the same moment in the recorded episode. A started move's reply carries them too.
 
@@ -154,7 +163,7 @@ Set `fps` to the simulator's control rate: each target sent advances the simulat
 | Field                        | Default                         | Meaning                                                                                       |
 | ---------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------- |
 | `robot`                      | required                        | The robot, real or `sim`.                                                                     |
-| `limits`                     | required                        | One `{min, max, max_speed}` per action.                                                       |
+| `limits`                     | required                        | One `{min, max, max_speed}` per action, and optionally its `tolerance` (default `2`).         |
 | `fps`                        | `30`                            | Control rate: one target per step, and one recorded frame per step of an episode.             |
 | `name`                       | `robot`                         | Name clients find the server under: `RobotClient(name=...)`.                                  |
 | `max_move_s`                 | `30`                            | Longest a single move may take.                                                               |

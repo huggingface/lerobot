@@ -137,16 +137,20 @@ class RobotClient:
         """Move to `target` within the server's limits and return how the move ended.
 
         Actions left out of `target` keep their current target. The server interpolates at its control rate,
-        no faster than each action's `max_speed`.
+        no faster than each action's `max_speed`, and answers once the robot has settled: `outcome` says
+        whether every joint reached its target, a gripper stopped on an object, another joint was blocked, or
+        the robot was still moving when `timeout_s` ran out.
 
         Args:
             target (`dict[str, float]`):
                 Positions by action name, in the robot's action units.
             timeout_s (`float`, *optional*, defaults to `10`):
-                Longest the move may take. A move that would take longer at the speed limits is refused.
+                Longest the move may take, settling included. A move that would take longer at the speed
+                limits is refused.
 
         Returns:
-            `dict`: `status` (`completed`, `refused`, `cancelled` or `fault`), `reason`, and after a started
+            `dict`: `status` (`completed`, `refused`, `cancelled` or `fault`), `reason`, for a completed move
+            its `outcome` (`reached`, `contact`, `stalled` or `timed_out`), and after a started
             move the measured `state`, the `target` the robot holds and that observation's `observation_id`,
             `timestamp` and `frame_index`.
         """

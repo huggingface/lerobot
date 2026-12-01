@@ -14,13 +14,14 @@
 
 """Robot server: limits, control ownership, holding, client loss, faults and episode recording."""
 
+import math
 import re
 import subprocess
 import sys
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,7 +36,7 @@ pytest.importorskip("datasets")
 from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.envs.configs import HubEnvConfig
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.robot_server import MoveStatus, RobotClient
+from lerobot.robot_server import MoveOutcome, MoveStatus, RobotClient
 from lerobot.robot_server.server import JointLimit, RobotServer, RobotServerConfig
 from lerobot.robots import Robot, RobotConfig
 from lerobot.robots.sim_robot import SimRobotConfig
@@ -59,6 +60,11 @@ class FollowerStubConfig(RobotConfig):
     fail: bool = False
     # False: each action is a change of position, as in a delta-action simulator.
     position_hold: bool = True
+    joints: tuple[str, ...] = ("a.pos", "b.pos")
+    # The range a joint can physically reach, as when an object is in its way.
+    reach: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # Added to the first joint at every command, as a joint that never settles.
+    creep: float = 0.0
 
 
 class FollowerStub(Robot):
@@ -71,17 +77,18 @@ class FollowerStub(Robot):
         super().__init__(config)
         self.config = config
         self.supports_position_hold = config.position_hold
-        self.position = {"a.pos": 0.0, "b.pos": 0.0}
+        self.position = dict.fromkeys(config.joints, 0.0)
+        self.drift = 0.0
         self.sent: list[dict[str, float]] = []
         self._connected = False
 
     @cached_property
     def observation_features(self) -> dict:
-        return {"a.pos": float, "b.pos": float, "front": (4, 4, 3)}
+        return {**dict.fromkeys(self.config.joints, float), "front": (4, 4, 3)}
 
     @cached_property
     def action_features(self) -> dict:
-        return {"a.pos": float, "b.pos": float}
+        return dict.fromkeys(self.config.joints, float)
 
     @property
     def is_connected(self) -> bool:
@@ -107,7 +114,11 @@ class FollowerStub(Robot):
         if self.config.fail:
             raise RuntimeError("bus timeout")
         self.sent.append(dict(action))
-        self.position.update(action)
+        for joint, value in action.items():
+            low, high = self.config.reach.get(joint, (-math.inf, math.inf))
+            self.position[joint] = min(max(value, low), high)
+        self.drift += self.config.creep
+        self.position[self.config.joints[0]] += self.drift
         return action
 
     def disconnect(self) -> None:
@@ -207,11 +218,60 @@ def test_the_so101_tabletop_sim_example_config_parses():
     assert list(config.limits) == [f"{joint}.pos" for joint in joints]
 
 
+@pytest.mark.parametrize(
+    "joints, reach, target, outcome, reason",
+    [
+        # Within the default tolerance of 2.
+        (("a.pos", "b.pos"), {"a.pos": (-10, 3)}, {"a.pos": 4.0}, MoveOutcome.REACHED, ""),
+        (("a.pos", "b.pos"), {"a.pos": (-10, 0.5)}, {"a.pos": 4.0}, MoveOutcome.STALLED, "a.pos stopped 3.5"),
+        (
+            ("a.pos", "gripper.pos"),
+            {"gripper.pos": (-10, 0.5)},
+            {"gripper.pos": 4.0},
+            MoveOutcome.CONTACT,
+            "",
+        ),
+        # A blocked joint is never reported as a grasp, even when the gripper stopped short too.
+        (
+            ("a.pos", "gripper.pos"),
+            {"a.pos": (-10, 0.5), "gripper.pos": (-10, 0.5)},
+            {"a.pos": 4.0, "gripper.pos": 4.0},
+            MoveOutcome.STALLED,
+            "a.pos stopped 3.5",
+        ),
+    ],
+)
+def test_a_move_answers_once_the_robot_settles_and_says_where(
+    zenoh_endpoint, joints, reach, target, outcome, reason
+):
+    limits = {joint: JointLimit(min=-10, max=10, max_speed=10) for joint in joints}
+    config = make_config(zenoh_endpoint, robot=FollowerStubConfig(joints=joints, reach=reach), limits=limits)
+    with running(config), RobotClient(zenoh_endpoint) as client:
+        result = client.move(target, timeout_s=2)
+    assert result["status"] == MoveStatus.COMPLETED
+    assert result["outcome"] == outcome
+    assert reason in result["reason"]
+
+
+def test_a_robot_still_moving_when_the_move_runs_out_of_time_times_out(zenoh_endpoint):
+    config = make_config(zenoh_endpoint, robot=FollowerStubConfig(creep=0.05))
+    with running(config), RobotClient(zenoh_endpoint) as client:
+        started = time.monotonic()
+        result = client.move({"b.pos": 1.0}, timeout_s=0.5)
+        elapsed = time.monotonic() - started
+    assert result["status"] == MoveStatus.COMPLETED
+    assert result["outcome"] == MoveOutcome.TIMED_OUT
+    assert "a.pos" in result["reason"]
+    assert 0.5 <= elapsed < 1.5
+
+
 def test_limits_must_be_a_range_with_a_positive_speed():
     with pytest.raises(ValueError, match="min < max"):
         RobotServerConfig(robot=FollowerStubConfig(), limits={"a.pos": JointLimit(1, 0, 1)})
     with pytest.raises(ValueError, match="min < max"):
         RobotServerConfig(robot=FollowerStubConfig(), limits={"a.pos": JointLimit(0, 1, 0)})
+    with pytest.raises(ValueError, match="positive tolerance"):
+        RobotServerConfig(robot=FollowerStubConfig(), limits={"a.pos": JointLimit(0, 1, 1, tolerance=0)})
 
 
 def test_a_move_stays_under_the_speed_limits_and_holds_its_target(zenoh_endpoint):
@@ -220,10 +280,11 @@ def test_a_move_stays_under_the_speed_limits_and_holds_its_target(zenoh_endpoint
         assert card["interface_version"] == 2
         assert card["joints"] == ["a.pos", "b.pos"]
         assert card["cameras"] == {"front": [4, 4, 3]}
-        assert card["limits"]["a.pos"] == {"min": -10, "max": 10, "max_speed": 10}
+        assert card["limits"]["a.pos"] == {"min": -10, "max": 10, "max_speed": 10, "tolerance": 2.0}
 
         result = client.move({"a.pos": 1.0, "b.pos": -1.0}, timeout_s=2)
         assert result["status"] == MoveStatus.COMPLETED
+        assert result["outcome"] == MoveOutcome.REACHED
         assert result["state"] == {"a.pos": 1.0, "b.pos": -1.0}
         # a.pos needs 0.1 s at 10 units/s, so both joints move together over five steps at 50 Hz.
         sent = np.array([[action["a.pos"], action["b.pos"]] for action in server.robot.sent])

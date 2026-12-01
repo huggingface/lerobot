@@ -22,7 +22,8 @@ from enum import StrEnum
 from lerobot.transport.protocol import validate_segment
 
 # The robot server's own version, separate from the env server and envelope versions.
-# Version 2: seeded episodes, observation IDs, and replies replayed for a repeated request ID.
+# Version 2: seeded episodes, observation IDs, replies replayed for a repeated request ID, and moves that
+# answer once the robot settles, with an outcome.
 PROTOCOL_VERSION = 2
 DEFAULT_ENDPOINT = "tcp/127.0.0.1:7450"
 # Largest message, in bytes: a few uncompressed camera frames.
@@ -32,7 +33,8 @@ DEFAULT_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
 class MoveStatus(StrEnum):
     """How a move ended."""
 
-    # Every waypoint was sent; the reply carries the state measured one control step later.
+    # Every waypoint was sent and the robot settled or ran out of time: `outcome` says which, and the reply
+    # carries the state measured then.
     COMPLETED = "completed"
     # Nothing moved: the reason names the limit or the request field at fault.
     REFUSED = "refused"
@@ -40,6 +42,19 @@ class MoveStatus(StrEnum):
     CANCELLED = "cancelled"
     # The robot failed; the server sends no further commands until it restarts.
     FAULT = "fault"
+
+
+class MoveOutcome(StrEnum):
+    """Where a completed move left the robot."""
+
+    # Every joint settled within its tolerance of the target.
+    REACHED = "reached"
+    # Only gripper joints settled short of their target, as when a gripper closes on an object.
+    CONTACT = "contact"
+    # Another joint settled short of its target: something blocks the arm. Never reported as a grasp.
+    STALLED = "stalled"
+    # The robot was still moving when the move's timeout_s ran out.
+    TIMED_OUT = "timed_out"
 
 
 def server_prefix(name: str) -> str:
