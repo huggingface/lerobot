@@ -63,12 +63,19 @@ def is_remote_uri(root: str | Path) -> bool:
 
 
 def dataset_location(
-    repo_id: str, root: str | Path | None = None, repo_type: str = "dataset"
+    repo_id: str,
+    root: str | Path | None = None,
+    repo_type: Literal["dataset", "bucket"] = "dataset",
+    subfolder: str | None = None,
 ) -> StorageLocation:
     """Where a dataset's files live: an explicit ``root``, else its Hub repository or bucket."""
     if root is not None:
         return StorageLocation.parse(root)
-    return StorageLocation.parse(hf_bucket_uri(repo_id) if repo_type == "bucket" else hf_dataset_uri(repo_id))
+    return StorageLocation.parse(
+        hf_bucket_uri(repo_id, subfolder)
+        if repo_type == "bucket"
+        else hf_dataset_uri(repo_id, path=subfolder)
+    )
 
 
 def is_bucket_root(repo_id: str, root: str | Path | None) -> bool:
@@ -85,7 +92,7 @@ def is_bucket_root(repo_id: str, root: str | Path | None) -> bool:
     if location.path_in_repo:
         raise ValueError(
             f"Expected a bucket root of the form {hf_bucket_uri('OWNER/BUCKET')}, got {str(root)!r}. "
-            "Datasets stored under a bucket sub-directory are not supported yet."
+            f"Pass the path inside the bucket as subfolder={location.path_in_repo!r}."
         )
     if location.repo_id != repo_id:
         raise ValueError(f"Bucket root {str(root)!r} does not match repo_id {repo_id!r}.")
@@ -164,10 +171,11 @@ def load_dataset_metadata(
     from .dataset_metadata import LeRobotDatasetMetadata  # noqa: PLC0415  (import cycle)
 
     if root is not None and is_remote_uri(root):
-        if subfolder:
+        if subfolder is not None:
             raise ValueError(
-                f"subfolder={subfolder!r} cannot be combined with the object-store root {str(root)!r}. "
-                "Write the subfolder into the root URI instead."
+                f"subfolder={subfolder!r} cannot be combined with object-store root {str(root)!r}. "
+                "Include the subfolder in root for remote map-style loading, or use StreamingLeRobotDataset "
+                "for default-format buckets."
             )
         root = localize_remote_root(
             repo_id,
