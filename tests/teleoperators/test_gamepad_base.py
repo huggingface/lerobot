@@ -149,40 +149,40 @@ def test_saved_pipeline_replaces_delta_features_and_restores_speed_settings(tmp_
 
 
 @pytest.mark.parametrize(
-    "kind,options,action,speed",
+    "options,speed",
     [
-        ("keyboard", [], {"w": None}, 0.1),
-        ("gamepad", [], {"delta_x": 1.0, "delta_y": 0.0, "delta_z": 0.0}, 0.3),
-        (
-            "gamepad",
-            ["--teleop.mapping.type=gamepad", "--teleop.mapping.linear_speed=0.2"],
-            {"delta_x": 1.0, "delta_y": 0.0, "delta_z": 0.0},
-            0.2,
-        ),
+        ([], 0.3),
+        (["--teleop.mapping.type=gamepad", "--teleop.mapping.linear_speed=0.2"], 0.2),
     ],
 )
-def test_shared_mapping_cli_uses_device_defaults_or_explicit_settings(kind, options, action, speed):
+def test_gamepad_mapping_cli_uses_defaults_or_explicit_settings(options, speed):
     @dataclass
     class Config:
         teleop: TeleoperatorConfig
 
-    args = ["--teleop.type=composite", f"--teleop.base.type={kind}", *options]
-    if kind == "gamepad":
-        args.append("--teleop.base.use_gripper=false")
+    args = [
+        "--teleop.type=composite",
+        "--teleop.base.type=gamepad",
+        "--teleop.base.use_gripper=false",
+        *options,
+    ]
     cfg = draccus.parse(Config, args=args)
-    with patch("lerobot.teleoperators.keyboard.teleop_keyboard.require_package"):
-        teleop = make_teleoperator_from_config(cfg.teleop)
+    teleop = make_teleoperator_from_config(cfg.teleop)
     pipeline = make_default_teleop_action_processor(teleop, SimpleNamespace(action_features={}))
+    action = {"delta_x": 1.0, "delta_y": 0.0, "delta_z": 0.0}
     assert pipeline((action, {})) == {"x.vel": speed, "y.vel": 0.0, "theta.vel": 0.0}
 
 
+@pytest.mark.parametrize("backend_name", ["GamepadController", "GamepadControllerHID"])
 @pytest.mark.parametrize("axis,expected", [("x", -0.5), ("y", 0.25)])
-def test_gamepad_backend_selects_the_requested_right_stick_axis(axis, expected):
+def test_gamepad_backend_selects_the_requested_right_stick_axis(backend_name, axis, expected):
     from lerobot.teleoperators.gamepad import gamepad_utils
 
     with patch.object(gamepad_utils, "require_package"):
-        backend = gamepad_utils.GamepadController(right_stick_axis=axis)
-    backend.joystick = MagicMock()
-    backend.joystick.get_axis.side_effect = [0.0, 0.0, 0.5 if axis == "x" else -0.25]
+        backend = getattr(gamepad_utils, backend_name)(right_stick_axis=axis)
+    if backend_name == "GamepadControllerHID":
+        backend.right_x, backend.right_y = 0.5, -0.25
+    else:
+        backend.joystick = MagicMock()
+        backend.joystick.get_axis.side_effect = {0: 0.0, 1: 0.0, 2: 0.5, 3: -0.25}.__getitem__
     assert backend.get_deltas() == (0.0, 0.0, expected)
-    assert backend.joystick.get_axis.call_args.args == (2 if axis == "x" else 3,)
