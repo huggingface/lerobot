@@ -17,7 +17,6 @@
 import os
 import sys
 import types
-from dataclasses import replace
 
 import gymnasium as gym
 import numpy as np
@@ -27,10 +26,11 @@ from gymnasium.wrappers.vector import RecordEpisodeStatistics
 
 from lerobot.env_server import EnvClient, RemoteVectorEnv
 from lerobot.envs import EnvClientConfig
-from lerobot.sim import SimConfig
+from lerobot.envs.factory import descriptor_features, make_env, make_task_env
+from lerobot.sim import SimConfig, SimSettings
 from lerobot.sim.integrations.utils import canonical_observation
 from lerobot.sim.local_vector_env import LocalVectorEnv, _ProcessEnv
-from tests.fixtures.toy_env import ToyEnv, ToyEnvConfig
+from tests.fixtures.toy_env import ToyEnv, ToyEnvConfig, ToyVectorEnv
 
 
 def _register_integration(monkeypatch, name, env_fns, adapter=canonical_observation):
@@ -46,11 +46,15 @@ def test_env_config_creates_vector_envs_locally_or_served(where, request):
     config = ToyEnvConfig(
         server=EnvClientConfig(request.getfixturevalue("sim_server")[1]) if where == "served" else None
     )
-    env = config.create_envs(n_envs=2)["reach"][0]
+    env = make_env(config, n_envs=2)["reach"][0]
     try:
         assert isinstance(env, RemoteVectorEnv if where == "served" else LocalVectorEnv)
         # Canonical observation names, as the server describes them.
-        assert set(config.features) == {"observation.state", "observation.image", "action"}
+        assert set(descriptor_features(env.descriptor)) == {
+            "observation.state",
+            "observation.image",
+            "action",
+        }
         obs, _ = env.reset(seed=[1, 2])
         assert obs["observation.state"].shape == (2, 2)
         env.step(np.zeros((2, 2), np.float32))
@@ -61,7 +65,7 @@ def test_env_config_creates_vector_envs_locally_or_served(where, request):
 
 
 def test_a_finished_env_keeps_its_terminal_observation_with_zero_reward():
-    env = ToyEnvConfig().create_envs(n_envs=1)["reach"][0]
+    env = make_env(ToyEnvConfig(), n_envs=1)["reach"][0]
     try:
         _, info = env.reset(seed=3)
         assert info["elapsed_steps"].tolist() == [0]
@@ -81,12 +85,12 @@ def test_every_run_mode_takes_the_same_steps():
     # Env 0 succeeds on the first step, env 1 on the third, and env 2 is truncated after five.
     actions = [[[2, 0], [0.1, 0], [0, 0]], [[0.3, 0.1], [0.3, 0.1], [0, 0]], [[1, 0], [1, 0], [0, 0]]]
     actions += [[[0, 0]] * 3] * 2
-    per_env = ToyEnvConfig().sim_config()
+    per_env = ToyEnvConfig().sim_settings()
     # A GPU simulator steps its whole batch, finished envs included; they must still look finished.
-    batched = replace(per_env, type="toy_vector")
+    batched = {**per_env, "type": "toy_vector"}
     runs = []
     for config, use_async_envs in ((per_env, False), (per_env, True), (batched, False), (batched, True)):
-        env = LocalVectorEnv(config, num_envs=3, use_async_envs=use_async_envs)
+        env = LocalVectorEnv(SimSettings(**config), num_envs=3, use_async_envs=use_async_envs)
         try:
             env.reset(seed=[4, 5, 6])
             steps = [env.latest]
@@ -101,7 +105,7 @@ def test_every_run_mode_takes_the_same_steps():
     assert expected_steps[-1].terminated.tolist() == [True, True, False]
     assert expected_steps[-1].truncated.tolist() == [False, False, True]
     for other_descriptor, other_limits, steps in runs[1:]:
-        assert other_descriptor.same_schema(descriptor) and other_limits == limits
+        assert not descriptor.schema_difference(other_descriptor) and other_limits == limits
         for expected, step in zip(expected_steps, steps, strict=True):
             for key in expected.obs:
                 np.testing.assert_array_equal(step.obs[key], expected.obs[key])
@@ -114,7 +118,7 @@ def test_every_run_mode_takes_the_same_steps():
 
 
 def test_simulator_metrics_freeze_with_the_env_that_reported_them():
-    env = LocalVectorEnv(ToyEnvConfig().sim_config(), num_envs=2)
+    env = LocalVectorEnv(SimSettings(**ToyEnvConfig().sim_settings()), num_envs=2)
     try:
         # A reset reports no metric; the simulator fills them on its steps.
         assert env.reset(seed=[4, 5])[1]["metrics"] == {}
@@ -132,15 +136,19 @@ def test_simulator_metrics_freeze_with_the_env_that_reported_them():
 
 
 def test_a_batched_simulator_that_autoresets_is_rejected():
-    config = replace(ToyEnvConfig().sim_config(), type="toy_vector", kwargs={"autoreset_mode": "NEXT_STEP"})
+    config = {
+        **ToyEnvConfig().sim_settings(),
+        "type": "toy_vector",
+        "kwargs": {"autoreset_mode": "NEXT_STEP"},
+    }
     with pytest.raises(ValueError, match="must not autoreset"):
-        LocalVectorEnv(config, num_envs=2)
+        LocalVectorEnv(SimSettings(**config), num_envs=2)
 
 
 @pytest.mark.parametrize("where", ["local", "served"])
 def test_misuse_is_rejected_locally_and_served(where, request):
     server = EnvClientConfig(request.getfixturevalue("sim_server")[1]) if where == "served" else None
-    env = ToyEnvConfig(server=server).create_env()
+    env = make_task_env(ToyEnvConfig(server=server))
     try:
         with pytest.raises(RuntimeError, match="Reset before stepping"):
             env.step(np.zeros((1, 2), np.float32))
@@ -157,7 +165,7 @@ def test_misuse_is_rejected_locally_and_served(where, request):
 def test_env_config_builds_each_simulator_once():
     # The environments built to read the description are the ones used, not built again.
     before = ToyEnv.builds
-    env = ToyEnvConfig().create_envs(n_envs=2)["reach"][0]
+    env = make_env(ToyEnvConfig(), n_envs=2)["reach"][0]
     try:
         env.reset(seed=[1, 2])
         env.step(np.zeros((2, 2), np.float32))
@@ -169,7 +177,7 @@ def test_env_config_builds_each_simulator_once():
 def test_a_named_task_builds_its_simulators_once():
     # A sim robot runs one named task: the environment built to read the description must be that task's.
     before = ToyEnv.builds
-    env = ToyEnvConfig(task_ids=(0, 3)).create_env(task_id=3)
+    env = make_task_env(ToyEnvConfig(task_ids=(0, 3)), task_id=3)
     try:
         env.reset(seed=1)
         assert env.task_id == 3 and ToyEnv.builds - before == 1
@@ -180,9 +188,9 @@ def test_a_named_task_builds_its_simulators_once():
 def test_other_tasks_build_their_simulators_on_first_use():
     # lerobot-eval creates every task's environment up front; each builds its simulator on its first reset.
     config = ToyEnvConfig()
-    first = config.create_env(n_envs=2)
+    first = make_task_env(config, n_envs=2)
     before = ToyEnv.builds
-    env = LocalVectorEnv(config.sim_config(), 2, descriptor=first.descriptor)
+    env = LocalVectorEnv(SimSettings(**config.sim_settings()), 2, descriptor=first.descriptor)
     try:
         assert ToyEnv.builds == before
         env.reset(seed=[1, 2])
@@ -194,13 +202,13 @@ def test_other_tasks_build_their_simulators_on_first_use():
 
 def test_a_filtered_suite_starts_with_its_first_task():
     # LIBERO's --env.task_ids may leave out task 0.
-    envs = ToyEnvConfig(task_ids=(3, 5)).create_envs(n_envs=1)["reach"]
+    envs = make_env(ToyEnvConfig(task_ids=(3, 5)), n_envs=1)["reach"]
     try:
         assert list(envs) == [3, 5] and envs[3].task_id == 3
     finally:
         for env in envs.values():
             env.close()
-    env = ToyEnvConfig(task_ids=(3, 5)).create_env()
+    env = make_task_env(ToyEnvConfig(task_ids=(3, 5)))
     try:
         assert env.task_id == 3
     finally:
@@ -208,14 +216,15 @@ def test_a_filtered_suite_starts_with_its_first_task():
 
 
 def test_local_and_served_environments_agree_on_tasks():
-    local = LocalVectorEnv(ToyEnvConfig(task_ids=(3, 5)).sim_config())
+    settings = SimSettings(**ToyEnvConfig(task_ids=(3, 5)).sim_settings())
+    local = LocalVectorEnv(settings)
     try:
         # Nothing is opened before the first reset, so no server is needed.
         served = RemoteVectorEnv(EnvClient("tcp/127.0.0.1:7448"), descriptor=local.descriptor)
         assert local.task_id == served.task_id == 3
         # Both reject a task the filtered suite doesn't have.
         with pytest.raises(ValueError, match="Unknown task"):
-            LocalVectorEnv(local.config, task_id=0, descriptor=local.descriptor)
+            LocalVectorEnv(settings, task_id=0, descriptor=local.descriptor)
         with pytest.raises(ValueError, match="Unknown task"):
             RemoteVectorEnv(EnvClient("tcp/127.0.0.1:7448"), task_id=0, descriptor=local.descriptor)
     finally:
@@ -223,7 +232,7 @@ def test_local_and_served_environments_agree_on_tasks():
 
 
 def test_batched_env_works_under_gymnasium_vector_wrappers():
-    env = RecordEpisodeStatistics(ToyEnvConfig().create_envs(n_envs=2)["reach"][0])
+    env = RecordEpisodeStatistics(make_env(ToyEnvConfig(), n_envs=2)["reach"][0])
     try:
         env.reset(seed=[1, 2])
         env.step(np.zeros((2, 2), np.float32))
@@ -248,7 +257,7 @@ def test_episode_limit_is_found_through_wrappers(monkeypatch):
         return {task: {0: [lambda: gym.wrappers.ClipAction(gym.wrappers.TimeLimit(_Reach(), 1000))]}}
 
     _register_integration(monkeypatch, "wrapped", env_fns)
-    env = LocalVectorEnv(SimConfig(type="wrapped", task="reach"))
+    env = LocalVectorEnv(SimSettings(type="wrapped", task="reach"))
     try:
         assert env.call("_max_episode_steps") == (1000,)
         assert env.descriptor.max_episode_steps == 1000
@@ -280,7 +289,7 @@ def test_a_missing_simulator_says_how_to_get_it(monkeypatch):
     monkeypatch.setitem(sys.modules, "libero", None)
     monkeypatch.delitem(sys.modules, "lerobot.sim.integrations.libero", raising=False)
     with pytest.raises(ModuleNotFoundError, match=r"pip install 'lerobot\[libero\]', or serve it"):
-        SimConfig.resolve({"type": "libero", "task": "libero_10"})
+        SimConfig.resolve(SimSettings(type="libero", task="libero_10"), "libero_10")
 
     # Others import their simulator only when building an environment, possibly in a worker process.
     def build():
@@ -291,9 +300,9 @@ def test_a_missing_simulator_says_how_to_get_it(monkeypatch):
     )
     expected = r"some_sim simulator is not installed \('some_simulator' is missing\): install it, or serve it"
     with pytest.raises(ModuleNotFoundError, match=expected):
-        LocalVectorEnv(SimConfig(type="some_sim", task="reach"))
+        LocalVectorEnv(SimSettings(type="some_sim", task="reach"))
     with pytest.raises(RuntimeError, match=expected):
-        LocalVectorEnv(SimConfig(type="some_sim", task="reach"), num_envs=2, use_async_envs=True)
+        LocalVectorEnv(SimSettings(type="some_sim", task="reach"), num_envs=2, use_async_envs=True)
 
 
 class _NativeEnv:
@@ -324,12 +333,48 @@ def test_a_new_simulator_needs_only_its_factories_and_observation_adapter(monkey
     _register_integration(
         monkeypatch, "new_engine", lambda task, n_envs: {task: {0: [_NativeEnv] * n_envs}}, adapter
     )
-    env = LocalVectorEnv(SimConfig(type="new_engine", task="pick", semantics="new-engine-v1"))
+    env = LocalVectorEnv(SimSettings(type="new_engine", task="pick", semantics="new-engine-v1"))
     try:
         assert env.single_observation_space["observation.state"].shape == (1,)
         obs, _ = env.reset(seed=[7])
         np.testing.assert_array_equal(obs["observation.state"], [[0.25]])
         # Once to describe the observations, once for the reset.
         assert len(adapted) == 2
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("end", ["terminated", "truncated"])
+def test_batched_simulator_can_reuse_observation_storage(monkeypatch, end):
+    # A native vector simulator can step finished rows because it steps the whole batch.
+    # Its output array may also be a reusable buffer.
+    def observe(self):
+        return {"agent_pos": self.state}
+
+    monkeypatch.setattr(ToyVectorEnv, "_obs", observe)
+    if end == "truncated":
+        step = ToyVectorEnv.step
+
+        def truncate(self, actions):
+            obs, reward, done, _, info = step(self, actions)
+            return obs, reward, np.zeros_like(done), done, info
+
+        monkeypatch.setattr(ToyVectorEnv, "step", truncate)
+    config = {**ToyEnvConfig().sim_settings(), "type": "toy_vector"}
+    env = LocalVectorEnv(SimSettings(**config), num_envs=2)
+    try:
+        env.reset(seed=[4, 5])
+        terminal_obs, _, terminated, truncated, _ = env.step(np.array([[2, 0], [0, 0]], np.float32))
+        assert terminated.tolist() == [end == "terminated", False]
+        assert truncated.tolist() == [end == "truncated", False]
+
+        obs, reward, terminated, truncated, _ = env.step(np.array([[-1, 0], [0.25, 0]], np.float32))
+        actual = obs["observation.state"]
+        previous = terminal_obs["observation.state"]
+        np.testing.assert_array_equal(actual[0], previous[0])
+        assert actual[1, 0] == pytest.approx(previous[1, 0] + 0.25)
+        assert reward[0] == 0.0
+        assert terminated.tolist() == [end == "terminated", False]
+        assert truncated.tolist() == [end == "truncated", False]
     finally:
         env.close()
