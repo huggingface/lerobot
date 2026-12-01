@@ -400,7 +400,13 @@ def submit_to_hf(cfg: TrainPipelineConfig) -> None:
     tags = resolve_job_tags(cfg.job.tags)
     # The dataset must be reachable from the pod for both fresh and resumed runs; a local-only
     # dataset is pushed PRIVATE here. Hoisted before the resume/fresh branch since it applies to both.
-    ensure_dataset_available(cfg.dataset.repo_id, api=api, tags=tags)
+    ensure_dataset_available(
+        cfg.dataset.repo_id,
+        api=api,
+        tags=tags,
+        root=cfg.dataset.root,
+        subfolder=cfg.dataset.subfolder,
+    )
 
     if fresh_repo_id is None:
         # Resuming (fresh_repo_id is only set for fresh runs): the model repo comes from the checkpoint.
