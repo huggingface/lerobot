@@ -29,10 +29,10 @@ from lerobot.processor.converters import robot_action_observation_to_transition,
 from lerobot.processor.gamepad_base_processor import GamepadToBaseActionProcessorStep
 from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.teleoperators import TeleoperatorConfig, make_teleoperator_from_config
-from lerobot.teleoperators.composite import CompositeTeleoperator
+from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.gamepad import GamepadTeleop, GamepadTeleopConfig
 from lerobot.utils.errors import DeviceNotConnectedError
-from tests.mocks.mock_teleop import MockTeleop, MockTeleopConfig
+from tests.mocks.mock_teleop import MockTeleopConfig
 
 
 @pytest.mark.parametrize(
@@ -59,16 +59,20 @@ def test_invalid_speed_is_rejected(kwargs):
 
 
 def test_gamepad_and_leader_commands_are_combined_and_sticks_return_to_neutral(tmp_path):
-    base = GamepadTeleop(GamepadTeleopConfig(use_gripper=False, calibration_dir=tmp_path))
     backend = MagicMock(running=True)
     backend.get_deltas.side_effect = [(1.0, 0.0, -0.5), (0.0, 0.0, 0.0)]
-    arm = MockTeleop(
-        MockTeleopConfig(n_motors=1, random_values=False, static_values=[12.0], calibration_dir=tmp_path)
+    teleop = make_teleoperator_from_config(
+        CompositeTeleoperatorConfig(
+            base=GamepadTeleopConfig(use_gripper=False, calibration_dir=tmp_path),
+            arm=MockTeleopConfig(
+                n_motors=1, random_values=False, static_values=[12.0], calibration_dir=tmp_path
+            ),
+            mapping=GamepadToBaseActionProcessorStep(linear_speed=0.2),
+        ),
+        arm_action_prefix="arm_",
     )
-    arm.motors = ["joint"]
+    teleop.devices[1][0].motors = ["joint"]
     robot = SimpleNamespace(arm_action_prefix="arm_", action_features={"arm_joint.pos": float})
-    teleop = CompositeTeleoperator([(base, ""), (arm, "")])
-    teleop.mapping = GamepadToBaseActionProcessorStep(linear_speed=0.2)
     pipeline = make_default_teleop_action_processor(teleop, robot)
     with patch(
         "lerobot.teleoperators.gamepad.gamepad_utils.GamepadController", return_value=backend
@@ -107,22 +111,23 @@ def test_missing_controller_fails_connection_and_releases_backend(tmp_path):
 
 
 def test_gamepad_rejects_incompatible_base_configuration(tmp_path):
-    base = GamepadTeleop(GamepadTeleopConfig(calibration_dir=tmp_path))
+    config = CompositeTeleoperatorConfig(base=GamepadTeleopConfig(calibration_dir=tmp_path))
+    base = GamepadTeleop(config.base)
     assert base.action_features["gripper"] is int
     assert base.right_stick_axis == "y"
-    teleop = CompositeTeleoperator([(base, "")])
     with pytest.raises(ValueError, match="use_gripper=false"):
-        make_default_teleop_action_processor(teleop, SimpleNamespace(action_features={}))
-    base.config.use_gripper = False
+        make_teleoperator_from_config(config)
+    config.base.use_gripper = False
+    config.mapping = KeyboardToBaseActionProcessorStep()
     with pytest.raises(ValueError, match="must match"):
-        teleop.mapping = KeyboardToBaseActionProcessorStep()
-        make_default_teleop_action_processor(teleop, SimpleNamespace(action_features={}))
+        make_teleoperator_from_config(config)
 
 
 def test_saved_pipeline_replaces_delta_features_and_restores_speed_settings(tmp_path):
     base = GamepadTeleop(GamepadTeleopConfig(use_gripper=False, calibration_dir=tmp_path))
-    teleop = CompositeTeleoperator([(base, "")])
-    teleop.mapping = GamepadToBaseActionProcessorStep(linear_speed=0.2, angular_speed=60.0)
+    teleop = CompositeTeleoperator(
+        [(base, "")], mapping=GamepadToBaseActionProcessorStep(linear_speed=0.2, angular_speed=60.0)
+    )
     pipeline = make_default_teleop_action_processor(
         teleop, SimpleNamespace(action_features={"joint.pos": float})
     )
