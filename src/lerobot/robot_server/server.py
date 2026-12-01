@@ -1,0 +1,567 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Serve one robot to one client at a time. One thread owns the robot, its limits and its recording."""
+
+import logging
+import math
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from queue import Empty
+from threading import Event
+from typing import Any
+
+import numpy as np
+
+from lerobot.configs.dataset import DatasetRecordConfig
+from lerobot.datasets import LeRobotDataset
+from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.robots import Robot, RobotConfig, make_robot_from_config
+from lerobot.robots.utils import check_control_rate, start_episode
+from lerobot.transport.protocol import (
+    CodecLimits,
+    Envelope,
+    ErrorCode,
+    MessageType,
+    ProtocolError,
+    decode_message,
+    encode_message,
+    validate_segment,
+)
+from lerobot.transport.zenoh import (
+    BoundedSubscriber,
+    PendingQuery,
+    PresenceEvent,
+    PresenceToken,
+    ZenohConfig,
+    ZenohTransport,
+)
+from lerobot.utils.constants import ACTION, OBS_STR, SUCCESS
+from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
+from lerobot.utils.robot_utils import precise_sleep
+
+from .protocol import DEFAULT_ENDPOINT, MoveStatus, instance_prefix, server_prefix, session_prefix
+
+logger = logging.getLogger(__name__)
+
+# Time a move's reply may take beyond its own duration: one control step, and the episode save it may wait behind.
+_MOVE_REPLY_MARGIN_S = 30.0
+
+
+@dataclass
+class JointLimit:
+    """Position range and speed cap of one action, in the robot's own action units.
+
+    Args:
+        min (`float`):
+            Lowest target the server sends.
+        max (`float`):
+            Highest target the server sends.
+        max_speed (`float`):
+            Largest change of target per second.
+    """
+
+    min: float
+    max: float
+    max_speed: float
+
+
+@dataclass
+class RobotServerConfig:
+    """Robot to serve, its limits, the control rate and where attempts are recorded.
+
+    Args:
+        robot (`RobotConfig`):
+            The robot, real or `sim`. It must be position-controlled: each action has an observation of the
+            same name.
+        limits (`dict[str, JointLimit]`, *optional*):
+            One limit per action name. Required for every action; no client call can change them.
+        fps (`int`, *optional*, defaults to `30`):
+            Control rate: while a client is connected, the server sends one target per step and records one
+            frame per step of an episode.
+        name (`str`, *optional*, defaults to `"robot"`):
+            Name clients find this server under.
+        zenoh (`ZenohConfig`, *optional*):
+            Network settings. Listens on `tcp/127.0.0.1:7450` by default.
+        dataset (`DatasetRecordConfig`, *optional*):
+            Where episodes are recorded. Uses `repo_id`, `root`, `video`, `push_to_hub`, `private`, `tags`
+            and the encoder and image-writer settings; episodes are recorded at `fps`, and their task comes
+            from the client. Without it, episodes only reset a sim robot.
+        max_move_s (`float`, *optional*, defaults to `30`):
+            Longest a single move may take.
+        initial_presence_timeout_s (`float`, *optional*, defaults to `10`):
+            How long a new session waits for its client to announce itself before it is closed.
+    """
+
+    robot: RobotConfig
+    limits: dict[str, JointLimit] = field(default_factory=dict)
+    fps: int = 30
+    name: str = "robot"
+    zenoh: ZenohConfig = field(default_factory=lambda: ZenohConfig(listen_endpoints=[DEFAULT_ENDPOINT]))
+    dataset: DatasetRecordConfig | None = None
+    max_move_s: float = 30
+    initial_presence_timeout_s: float = 10
+
+    def __post_init__(self) -> None:
+        """Reject a bad name, rate, move bound, limits or endpoint before the robot connects."""
+        validate_segment(self.name, "name")
+        if not self.fps > 0 or not self.max_move_s > 0:
+            raise ValueError("fps and max_move_s must be positive")
+        for joint, limit in self.limits.items():
+            if not all(math.isfinite(value) for value in (limit.min, limit.max, limit.max_speed)):
+                raise ValueError(f"Limits of {joint} must be finite")
+            if not limit.min < limit.max or not limit.max_speed > 0:
+                raise ValueError(f"Limits of {joint} need min < max and a positive max_speed")
+        if self.dataset is not None and not self.dataset.repo_id:
+            raise ValueError("--dataset.repo_id is required to record episodes")
+        self.zenoh.validate()
+
+
+def _refused(reason: str) -> dict[str, Any]:
+    return {"status": MoveStatus.REFUSED, "reason": reason}
+
+
+class RobotServer:
+    """Serve one robot. Only the thread running `serve` touches the robot and the dataset.
+
+    While a client is connected, the server sends one target per control step: the next waypoint of the
+    active move, otherwise the last target, so the robot holds position while the client thinks. Without a
+    client it sends nothing.
+    """
+
+    def __init__(self, config: RobotServerConfig):
+        """Build the robot and the transport. Nothing connects until `serve`."""
+        self.config = config
+        self.instance_id = uuid.uuid4().hex
+        self.limits = CodecLimits(
+            max_payload_bytes=config.zenoh.max_payload_bytes,
+            max_tensor_bytes=config.zenoh.max_payload_bytes,
+            max_decoded_bytes=2 * config.zenoh.max_payload_bytes,
+        )
+        self.robot: Robot = make_robot_from_config(config.robot)
+        self.transport = ZenohTransport(config.zenoh)
+        self.ready = Event()
+        self._stop = Event()
+        self.joints = list(self.robot.action_features)
+        self.cameras = [key for key, ft in self.robot.observation_features.items() if isinstance(ft, tuple)]
+        self.dataset: LeRobotDataset | None = None
+        # Set when the robot fails; after that the server sends nothing and refuses every move.
+        self.fault: str | None = None
+        # The connected client's session, its key prefix and presence signals.
+        self._session_id = ""
+        self._session_prefix = ""
+        self._presence: BoundedSubscriber[PresenceEvent] | None = None
+        self._token: PresenceToken | None = None
+        self._presence_established = False
+        self._opened_at = 0.0
+        # The target sent at every step, and the latest observation with its capture time.
+        self._target: dict[str, float] = {}
+        self._observation: RobotObservation = {}
+        self._observed_at = 0.0
+        # The active move: its waiting query and the waypoints not yet sent.
+        self._move_query: PendingQuery | None = None
+        self._move_request: Envelope | None = None
+        self._waypoints: list[dict[str, float]] = []
+        # The active episode's task; its last frame waits for the verdict before it is added.
+        self._task: str | None = None
+        self._last_frame: dict[str, Any] | None = None
+        self._frames = 0
+
+    def serve(self, should_stop: Callable[[], bool] | None = None) -> None:
+        """Connect the robot and answer requests until stopped. Every robot call happens on this thread."""
+        try:
+            self.transport.open()
+            self._check_robot()
+            self.robot.connect(calibrate=False)
+            if not self.robot.is_calibrated:
+                raise RuntimeError(
+                    f"{self.robot}'s motors do not match its calibration file: run lerobot-calibrate first. "
+                    "The robot server never prompts for calibration."
+                )
+            if self.config.dataset is not None:
+                self.dataset = self._create_dataset(self.config.dataset)
+            prefix = server_prefix(self.config.name)
+            instance = instance_prefix(self.config.name, self.instance_id)
+            describe = self.transport.declare_queryable(prefix + "/describe", reply_timeout=10)
+            requests = self.transport.declare_queryable(
+                instance + "/**", reply_timeout=self.config.max_move_s + _MOVE_REPLY_MARGIN_S
+            )
+            self.transport.declare_token(instance + "/alive")
+            logger.info(
+                "Serving %s as %r at %d Hz on %s",
+                self.robot,
+                self.config.name,
+                self.config.fps,
+                ", ".join(self.config.zenoh.listen_endpoints or self.config.zenoh.connect_endpoints),
+            )
+            self.ready.set()
+            period = 1 / self.config.fps
+            next_step = time.perf_counter()
+            while not self._stop.is_set() and not (should_stop is not None and should_stop()):
+                for channel in (describe, requests):
+                    for _ in range(8):
+                        try:
+                            pending = channel.get()
+                        except Empty:
+                            break
+                        self._reply(pending)
+                self._watch_client()
+                if self._session_id and self.fault is None:
+                    self._step()
+                next_step += period
+                now = time.perf_counter()
+                # A late step starts the schedule again rather than rushing to catch up.
+                next_step = max(next_step, now)
+                precise_sleep(next_step - now)
+        finally:
+            try:
+                if self._session_id:
+                    self._close_session()
+            finally:
+                try:
+                    if self.robot.is_connected:
+                        self.robot.disconnect()
+                finally:
+                    self._finalize_dataset()
+                    self.transport.close()
+
+    def stop(self) -> None:
+        """Ask `serve` to end the session, disconnect the robot and return. Safe to call from another thread."""
+        self._stop.set()
+
+    def describe(self) -> dict[str, Any]:
+        """Return the robot card: what the robot is, how it is driven and the limits in force."""
+        features = self.robot.observation_features
+        return {
+            "name": self.config.name,
+            "instance_id": self.instance_id,
+            "robot_type": self.robot.robot_type,
+            "fps": self.config.fps,
+            "joints": self.joints,
+            "cameras": {camera: list(features[camera]) for camera in self.cameras},
+            "limits": {
+                joint: {"min": limit.min, "max": limit.max, "max_speed": limit.max_speed}
+                for joint, limit in self.config.limits.items()
+            },
+            "max_move_s": self.config.max_move_s,
+            "records_episodes": self.dataset is not None,
+        }
+
+    def _check_robot(self) -> None:
+        """Refuse a robot the server cannot hold or limit: each action needs a measured position and a limit."""
+        check_control_rate(self.robot, self.config.fps, "--fps")
+        features = self.robot.observation_features
+        unmeasured = [joint for joint in self.joints if features.get(joint) is not float]
+        if unmeasured:
+            raise ValueError(
+                f"The robot server drives position-controlled robots: actions {unmeasured} have no observation "
+                "of the same name"
+            )
+        missing = sorted(set(self.joints) - set(self.config.limits))
+        unknown = sorted(set(self.config.limits) - set(self.joints))
+        if missing or unknown:
+            raise ValueError(
+                f"Give exactly one limit per action of {self.robot}: missing {missing}, unknown {unknown}"
+            )
+
+    def _create_dataset(self, cfg: DatasetRecordConfig) -> LeRobotDataset:
+        """Create the dataset episodes are recorded into: robot observations, sent actions and the verdict."""
+        features = {
+            **hw_to_dataset_features(self.robot.observation_features, OBS_STR, cfg.video),
+            **hw_to_dataset_features(self.robot.action_features, ACTION),
+            # The last frame of an episode carries its verdict, as lerobot-eval records success.
+            SUCCESS: {"dtype": "bool", "shape": (1,), "names": None},
+        }
+        cfg.stamp_repo_id()
+        return LeRobotDataset.create(
+            cfg.repo_id,
+            self.config.fps,
+            root=cfg.root,
+            robot_type=self.robot.robot_type,
+            features=features,
+            use_videos=cfg.video,
+            image_writer_processes=cfg.num_image_writer_processes,
+            image_writer_threads=cfg.num_image_writer_threads_per_camera * len(self.cameras),
+            batch_encoding_size=cfg.video_encoding_batch_size,
+            rgb_encoder=cfg.rgb_encoder,
+            depth_encoder=cfg.depth_encoder,
+            encoder_threads=cfg.encoder_threads,
+            streaming_encoding=cfg.streaming_encoding,
+            encoder_queue_maxsize=cfg.encoder_queue_maxsize,
+        )
+
+    def _finalize_dataset(self) -> None:
+        """Close the dataset files and push it if configured."""
+        if self.dataset is None or self.config.dataset is None:
+            return
+        self.dataset.finalize()
+        if self.config.dataset.push_to_hub and self.dataset.num_episodes > 0:
+            self.dataset.push_to_hub(tags=self.config.dataset.tags, private=self.config.dataset.private)
+
+    def _step(self) -> None:
+        """Observe, send the next target and record the frame. A robot error is a fault."""
+        try:
+            self._observe()
+            if self._move_query is not None:
+                if self._waypoints:
+                    self._target = self._waypoints.pop(0)
+                else:
+                    # The last waypoint was sent one step ago; report the state it led to.
+                    self._end_move({"status": MoveStatus.COMPLETED, "reason": ""})
+            sent = self.robot.send_action(dict(self._target))
+            if self._task is not None and self.dataset is not None:
+                self._record(self.dataset, self._task, sent)
+        except Exception as exc:
+            logger.exception("Robot failed; the server sends no further commands")
+            self.fault = f"Robot failed: {exc}"
+            self._end_move({"status": MoveStatus.FAULT, "reason": self.fault})
+            try:
+                self._end_episode(success=False)
+            except Exception:
+                logger.exception("Could not save the episode the fault interrupted")
+
+    def _observe(self) -> None:
+        self._observation = self.robot.get_observation()
+        self._observed_at = time.time()
+
+    def _state(self) -> dict[str, float]:
+        return {joint: float(self._observation[joint]) for joint in self.joints}
+
+    def _record(self, dataset: LeRobotDataset, task: str, sent: RobotAction) -> None:
+        """Add the previous frame and keep this one: the last frame of an episode waits for its verdict."""
+        if self._last_frame is not None:
+            dataset.add_frame(self._last_frame)
+            self._frames += 1
+        self._last_frame = {
+            **build_dataset_frame(dataset.features, self._observation, prefix=OBS_STR),
+            **build_dataset_frame(dataset.features, sent, prefix=ACTION),
+            SUCCESS: np.array([False]),
+            "task": task,
+        }
+
+    def _reply(self, pending: PendingQuery) -> None:
+        """Decode one request and answer it, unless it is a move that answers when it ends."""
+        message = None
+        try:
+            message = decode_message(pending.payload, self.limits)
+            reply = self._dispatch(pending, message)
+        except Exception as exc:
+            if isinstance(exc, ProtocolError):
+                code = exc.code
+                logger.debug("Request %s rejected: %s", pending.key, exc)
+            else:
+                code = ErrorCode.EXECUTION
+                logger.exception("Request %s failed", pending.key)
+            reply = (message or Envelope(MessageType.DESCRIBE)).error(code, str(exc))
+        if reply is not None:
+            self._send(pending, reply)
+
+    def _send(self, pending: PendingQuery, reply: Envelope) -> None:
+        if not pending.reply(encode_message(reply, self.limits)):
+            logger.warning("Reply %s for %s was not sent: the query expired", reply.message_type, pending.key)
+
+    def _dispatch(self, pending: PendingQuery, message: Envelope) -> Envelope | None:
+        """Answer a request by its key: describe, open, or a session operation."""
+        if pending.key == server_prefix(self.config.name) + "/describe":
+            return message.reply(MessageType.DESCRIPTOR, self.describe())
+        if message.instance_id != self.instance_id:
+            raise ProtocolError(ErrorCode.STALE, "Server instance does not match")
+        if pending.key == instance_prefix(self.config.name, self.instance_id) + "/open":
+            return message.reply(MessageType.ACCEPTED, self._open())
+        if message.message_type is not MessageType.CONTROL:
+            raise ProtocolError(
+                ErrorCode.MALFORMED, f"Session keys take control requests, not {message.message_type}"
+            )
+        if not self._session_id or message.session_id != self._session_id:
+            raise ProtocolError(ErrorCode.STALE, "Unknown robot session")
+        operation = pending.key.removeprefix(self._session_prefix + "/")
+        body = message.body
+        if operation == "move":
+            result = self._start_move(body)
+            if result is not None:
+                return message.reply(MessageType.ACK, result)
+            self._move_query, self._move_request = pending, message
+            return None
+        if operation == "observe":
+            return message.reply(MessageType.ACK, self._observation_reply(body.get("cameras")))
+        if operation == "stop":
+            moving = self._move_query is not None
+            self._end_move({"status": MoveStatus.CANCELLED, "reason": "Stopped by the client"})
+            return message.reply(MessageType.ACK, {"cancelled": moving})
+        if operation == "start_episode":
+            return message.reply(MessageType.ACK, self._start_episode(body.get("task")))
+        if operation == "end_episode":
+            return message.reply(MessageType.ACK, self._finish_episode(body.get("success")))
+        if operation == "close":
+            self._close_session()
+            return message.reply(MessageType.ACK, {})
+        raise ProtocolError(ErrorCode.UNSUPPORTED, f"Unsupported operation: {operation}")
+
+    def _open(self) -> dict[str, Any]:
+        """Give the robot to a new client, holding the position it is measured at."""
+        if self.fault is not None:
+            raise ProtocolError(ErrorCode.EXECUTION, self.fault)
+        if self._session_id:
+            raise ProtocolError(ErrorCode.BUSY, "Another client holds the robot")
+        self._observe()
+        self._target = self._state()
+        self._session_id = uuid.uuid4().hex
+        self._session_prefix = session_prefix(self.config.name, self.instance_id, self._session_id)
+        self._presence = self.transport.subscribe_liveliness(self._session_prefix + "/client_alive")
+        self._token = self.transport.declare_token(self._session_prefix + "/alive")
+        self._presence_established = False
+        self._opened_at = time.monotonic()
+        return {"session_id": self._session_id, "card": self.describe()}
+
+    def _observation_reply(self, cameras: Any) -> dict[str, Any]:
+        if self.fault is not None:
+            raise ProtocolError(ErrorCode.EXECUTION, self.fault)
+        if cameras is None:
+            cameras = self.cameras
+        if not isinstance(cameras, list) or not set(cameras) <= set(self.cameras):
+            raise ProtocolError(ErrorCode.INCOMPATIBLE, f"Cameras must be a list drawn from {self.cameras}")
+        return {
+            "state": self._state(),
+            "target": dict(self._target),
+            "images": {camera: self._observation[camera] for camera in cameras},
+            "timestamp": self._observed_at,
+            "moving": self._move_query is not None,
+        }
+
+    def _start_move(self, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Plan a move to `body["target"]` under the limits; return a result now, or None once it starts."""
+        if self.fault is not None:
+            return {"status": MoveStatus.FAULT, "reason": self.fault}
+        if self._move_query is not None:
+            return _refused("Another move is executing: stop it or wait for its result")
+        target, timeout_s = body.get("target"), body.get("timeout_s", self.config.max_move_s)
+        if not isinstance(target, dict) or not target:
+            return _refused("target must map action names to positions")
+        if not isinstance(timeout_s, int | float) or not 0 < timeout_s <= self.config.max_move_s:
+            return _refused(f"timeout_s must be in (0, {self.config.max_move_s:g}]")
+        for joint, value in target.items():
+            if joint not in self.config.limits:
+                return _refused(f"Unknown action {joint!r}; the robot takes {self.joints}")
+            limit = self.config.limits[joint]
+            if not isinstance(value, int | float) or not math.isfinite(value):
+                return _refused(f"{joint} target must be a finite number")
+            if not limit.min <= value <= limit.max:
+                return _refused(
+                    f"{joint} target {value:g} is outside its limit [{limit.min:g}, {limit.max:g}]"
+                )
+        start = self._target
+        goal = {**start, **{joint: float(value) for joint, value in target.items()}}
+        # Enough steps that no action changes faster than its max_speed.
+        duration = max(abs(goal[j] - start[j]) / self.config.limits[j].max_speed for j in self.joints)
+        steps = max(1, math.ceil(duration * self.config.fps - 1e-9))
+        if steps / self.config.fps > timeout_s:
+            return _refused(
+                f"The move takes {steps / self.config.fps:.2f} s at the speed limits, more than timeout_s"
+            )
+        self._waypoints = [
+            {j: start[j] + (goal[j] - start[j]) * step / steps for j in self.joints}
+            for step in range(1, steps + 1)
+        ]
+        return None
+
+    def _end_move(self, result: dict[str, Any]) -> None:
+        """Answer the active move, if any, and hold the last target sent."""
+        query, request = self._move_query, self._move_request
+        self._move_query, self._move_request, self._waypoints = None, None, []
+        if query is None or request is None:
+            return
+        if self._observation:
+            result = {**result, "state": self._state(), "target": dict(self._target)}
+        self._send(query, request.reply(MessageType.ACK, result))
+
+    def _start_episode(self, task: Any) -> dict[str, Any]:
+        """Reset a sim robot and start recording an attempt at `task`."""
+        if not isinstance(task, str) or not task:
+            raise ProtocolError(ErrorCode.MALFORMED, "start_episode needs a task description")
+        if self._task is not None:
+            raise ProtocolError(ErrorCode.BUSY, "An episode is active: end it first")
+        if self._move_query is not None:
+            raise ProtocolError(ErrorCode.BUSY, "A move is executing: stop it or wait for its result")
+        if self.fault is not None:
+            raise ProtocolError(ErrorCode.EXECUTION, self.fault)
+        # A sim robot resets; a real scene is reset by hand before this call.
+        start_episode(self.robot)
+        self._observe()
+        self._target = self._state()
+        self._task = task
+        self._last_frame = None
+        self._frames = 0
+        index = self.dataset.num_episodes if self.dataset is not None else None
+        return {"episode_index": index, "recording": self.dataset is not None}
+
+    def _finish_episode(self, success: Any) -> dict[str, Any]:
+        if type(success) is not bool:
+            raise ProtocolError(ErrorCode.MALFORMED, "end_episode needs success: true or false")
+        if self._task is None:
+            raise ProtocolError(ErrorCode.INCOMPATIBLE, "No episode is active")
+        if self._move_query is not None:
+            raise ProtocolError(ErrorCode.BUSY, "A move is executing: stop it or wait for its result")
+        return self._end_episode(success)
+
+    def _end_episode(self, success: bool) -> dict[str, Any]:
+        """Save the active episode with its verdict on its last frame. Failed attempts are kept."""
+        if self._task is None:
+            return {}
+        index = self.dataset.num_episodes if self.dataset is not None else None
+        last_frame, self._task, self._last_frame = self._last_frame, None, None
+        if self.dataset is None:
+            return {"episode_index": None, "frames": 0}
+        if last_frame is None:
+            self.dataset.clear_episode_buffer()
+            return {"episode_index": None, "frames": 0}
+        last_frame[SUCCESS] = np.array([success])
+        self.dataset.add_frame(last_frame)
+        self.dataset.save_episode()
+        return {"episode_index": index, "frames": self._frames + 1}
+
+    def _watch_client(self) -> None:
+        """Close the session if its client left or never announced itself."""
+        if not self._session_id or self._presence is None:
+            return
+        lost = self._presence.dropped > 0
+        while True:
+            try:
+                event = self._presence.get()
+            except Empty:
+                break
+            if event.alive:
+                self._presence_established = True
+            elif self._presence_established:
+                lost = True
+        late = not self._presence_established and (
+            time.monotonic() - self._opened_at > self.config.initial_presence_timeout_s
+        )
+        if lost or late:
+            logger.warning("Client of session %s is gone: holding position and closing it", self._session_id)
+            self._close_session()
+
+    def _close_session(self) -> None:
+        """End the move and the episode, then free the robot. The robot keeps its last target."""
+        try:
+            self._end_move({"status": MoveStatus.CANCELLED, "reason": "The session closed"})
+            self._end_episode(success=False)
+        finally:
+            self._session_id = ""
+            if self._presence is not None:
+                self._presence.close()
+            if self._token is not None:
+                self._token.undeclare()
+            self._presence, self._token = None, None

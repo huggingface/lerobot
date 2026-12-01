@@ -1,0 +1,221 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Client for the robot server: the calls an agent uses to drive a robot it never holds itself."""
+
+import logging
+import uuid
+from typing import Any
+
+from lerobot.transport.protocol import CodecLimits, Envelope, MessageType, query_reply
+from lerobot.transport.zenoh import ZenohConfig, ZenohTransport
+
+from .protocol import (
+    DEFAULT_ENDPOINT,
+    DEFAULT_MAX_PAYLOAD_BYTES,
+    instance_prefix,
+    server_prefix,
+    session_prefix,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class RobotClient:
+    """One session with a robot server. Requests are never retried.
+
+    `move` blocks until the move ends; `stop` may be called from another thread to end it early.
+
+    Example:
+        ```python
+        with RobotClient() as robot:
+            card = robot.describe()
+            obs = robot.observe(cameras=["front"])
+            result = robot.move({"shoulder_pan.pos": 10.0}, timeout_s=5)
+            # {"status": "refused", "reason": "shoulder_pan.pos target 120 is outside its limit [-90, 90]"}
+        ```
+    """
+
+    def __init__(
+        self,
+        endpoint: str = DEFAULT_ENDPOINT,
+        name: str = "robot",
+        timeout_s: float = 10,
+        zenoh_config_path: str | None = None,
+        max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES,
+    ):
+        """Store the settings; nothing connects until `connect`.
+
+        Args:
+            endpoint (`str`, *optional*, defaults to `DEFAULT_ENDPOINT`):
+                Zenoh endpoint of the server, e.g. `tcp/127.0.0.1:7450`.
+            name (`str`, *optional*, defaults to `"robot"`):
+                Name the server serves its robot under.
+            timeout_s (`float`, *optional*, defaults to `10`):
+                Time limit for each request other than `move`, and for the time a move's reply may take
+                beyond its own `timeout_s`.
+            zenoh_config_path (`str`, *optional*):
+                Zenoh JSON5 file with TLS and access-control settings.
+            max_payload_bytes (`int`, *optional*, defaults to `DEFAULT_MAX_PAYLOAD_BYTES`):
+                Largest reply in bytes.
+        """
+        self.endpoint = endpoint
+        self.name = name
+        self.timeout_s = timeout_s
+        self.transport = ZenohTransport(
+            ZenohConfig(
+                connect_endpoints=[endpoint],
+                config_file=zenoh_config_path,
+                max_payload_bytes=max_payload_bytes,
+                open_timeout_s=timeout_s,
+            )
+        )
+        self.limits = CodecLimits(
+            max_payload_bytes=max_payload_bytes,
+            max_tensor_bytes=max_payload_bytes,
+            max_decoded_bytes=2 * max_payload_bytes,
+        )
+        self.instance_id = ""
+        self.session_id = ""
+        self.card: dict[str, Any] = {}
+
+    def connect(self) -> dict[str, Any]:
+        """Take the robot: open a session, which no other client can open until this one closes.
+
+        Returns:
+            `dict`: The robot card, as `describe` returns it.
+        """
+        if self.session_id:
+            raise RuntimeError("Robot session already open")
+        self.instance_id = self.describe()["instance_id"]
+        body = self._request(
+            instance_prefix(self.name, self.instance_id) + "/open", MessageType.OPEN, {}, MessageType.ACCEPTED
+        )
+        self.session_id = body["session_id"]
+        self.card = body["card"]
+        # The server holds the robot for this client while this token lives, and frees it when it disappears.
+        self.transport.declare_token(self._prefix + "/client_alive")
+        return self.card
+
+    def describe(self) -> dict[str, Any]:
+        """Return the robot card: robot type, control rate, joints, cameras and the limits in force."""
+        try:
+            self.transport.open()
+        except Exception as error:  # Zenoh reports an unreachable endpoint with its own error type.
+            raise ConnectionError(
+                f"Could not connect to a robot server at {self.endpoint} ({error}): start one with "
+                "lerobot-robot-server, or check the endpoint"
+            ) from error
+        return self._request(
+            server_prefix(self.name) + "/describe", MessageType.DESCRIBE, {}, MessageType.DESCRIPTOR
+        )
+
+    def observe(self, cameras: list[str] | None = None) -> dict[str, Any]:
+        """Return the latest observation: joint `state`, the `target` held, camera `images` and a `timestamp`.
+
+        Args:
+            cameras (`list[str]`, *optional*):
+                Cameras to include. `None` includes every camera; `[]` returns joint state only.
+        """
+        return self._session_request("observe", {"cameras": cameras})
+
+    def move(self, target: dict[str, float], timeout_s: float = 10) -> dict[str, Any]:
+        """Move to `target` within the server's limits and return how the move ended.
+
+        Actions left out of `target` keep their current target. The server interpolates at its control rate,
+        no faster than each action's `max_speed`.
+
+        Args:
+            target (`dict[str, float]`):
+                Positions by action name, in the robot's action units.
+            timeout_s (`float`, *optional*, defaults to `10`):
+                Longest the move may take. A move that would take longer at the speed limits is refused.
+
+        Returns:
+            `dict`: `status` (`completed`, `refused`, `cancelled` or `fault`), `reason`, and after a started
+            move the measured `state` and the `target` the robot holds.
+        """
+        return self._session_request(
+            "move", {"target": target, "timeout_s": timeout_s}, timeout=timeout_s + self.timeout_s
+        )
+
+    def stop(self) -> dict[str, Any]:
+        """End the active move early; the robot holds the last target sent. Returns whether a move was ended."""
+        return self._session_request("stop", {})
+
+    def start_episode(self, task: str) -> dict[str, Any]:
+        """Start an attempt at `task`: a sim robot resets, and a recording server records every control step.
+
+        Reset a real scene by hand before calling this.
+        """
+        return self._session_request("start_episode", {"task": task})
+
+    def end_episode(self, success: bool) -> dict[str, Any]:
+        """End the attempt with its verdict. A recording server saves it, failed attempts included."""
+        return self._session_request("end_episode", {"success": success})
+
+    def close(self) -> None:
+        """Release the robot and close the connection. If the server doesn't answer, log a warning instead."""
+        try:
+            if self.session_id:
+                self._session_request("close", {})
+        except Exception as error:
+            logger.warning("Could not close the robot session cleanly: %s", error)
+        finally:
+            self.transport.close()
+            self.session_id = ""
+            self.instance_id = ""
+
+    def __enter__(self) -> "RobotClient":
+        """Connect and take the robot."""
+        self.connect()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        """Release the robot."""
+        self.close()
+
+    @property
+    def _prefix(self) -> str:
+        if not self.session_id:
+            raise RuntimeError("Robot session is not open: call connect() first")
+        return session_prefix(self.name, self.instance_id, self.session_id)
+
+    def _session_request(
+        self, operation: str, body: dict[str, Any], timeout: float | None = None
+    ) -> dict[str, Any]:
+        return self._request(
+            f"{self._prefix}/{operation}", MessageType.CONTROL, body, MessageType.ACK, timeout
+        )
+
+    def _request(
+        self,
+        key: str,
+        kind: MessageType,
+        body: dict[str, Any],
+        expected: MessageType,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        request = Envelope(kind, self.instance_id, self.session_id, 0, uuid.uuid4().hex, body)
+        reply = query_reply(
+            self.transport,
+            key,
+            request,
+            timeout or self.timeout_s,
+            expected,
+            limits=self.limits,
+            check_instance=bool(self.instance_id),
+            check_session=bool(self.session_id),
+        )
+        return reply.body

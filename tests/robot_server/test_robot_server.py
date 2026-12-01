@@ -1,0 +1,334 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Robot server: limits, control ownership, holding, client loss, faults and episode recording."""
+
+import re
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import cached_property
+
+import numpy as np
+import pytest
+
+from lerobot.configs.dataset import DatasetRecordConfig
+from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.robot_server import MoveStatus, RobotClient
+from lerobot.robot_server.server import JointLimit, RobotServer, RobotServerConfig
+from lerobot.robots import Robot, RobotConfig
+from lerobot.transport.protocol import ErrorCode, ProtocolError
+from lerobot.transport.zenoh import ZenohConfig
+from tests.fixtures.sim_server import free_port
+
+pytestmark = pytest.mark.dataset
+
+FPS = 50
+LIMITS = {
+    "a.pos": JointLimit(min=-10, max=10, max_speed=10),
+    "b.pos": JointLimit(min=-10, max=10, max_speed=20),
+}
+
+
+@RobotConfig.register_subclass("follower_stub")
+@dataclass
+class FollowerStubConfig(RobotConfig):
+    # Raise on every command, as a robot whose bus stopped answering.
+    fail: bool = False
+
+
+class FollowerStub(Robot):
+    """A two-joint arm that reaches each position target at once, with one tiny camera."""
+
+    config_class = FollowerStubConfig
+    name = "follower_stub"
+
+    def __init__(self, config: FollowerStubConfig):
+        super().__init__(config)
+        self.config = config
+        self.position = {"a.pos": 0.0, "b.pos": 0.0}
+        self.sent: list[dict[str, float]] = []
+        self._connected = False
+
+    @cached_property
+    def observation_features(self) -> dict:
+        return {"a.pos": float, "b.pos": float, "front": (4, 4, 3)}
+
+    @cached_property
+    def action_features(self) -> dict:
+        return {"a.pos": float, "b.pos": float}
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def connect(self, calibrate: bool = True) -> None:
+        self._connected = True
+
+    @property
+    def is_calibrated(self) -> bool:
+        return True
+
+    def calibrate(self) -> None:
+        pass
+
+    def configure(self) -> None:
+        pass
+
+    def get_observation(self) -> RobotObservation:
+        return {**self.position, "front": np.full((4, 4, 3), 7, dtype=np.uint8)}
+
+    def send_action(self, action: RobotAction) -> RobotAction:
+        if self.config.fail:
+            raise RuntimeError("bus timeout")
+        self.sent.append(dict(action))
+        self.position.update(action)
+        return action
+
+    def disconnect(self) -> None:
+        self._connected = False
+
+
+@pytest.fixture
+def zenoh_endpoint():
+    # Live-server tests need the `remote` extra.
+    pytest.importorskip("zenoh")
+    pytest.importorskip("msgpack")
+    return f"tcp/127.0.0.1:{free_port()}"
+
+
+@contextmanager
+def running(config: RobotServerConfig):
+    """Serve `config` on a background thread until the block ends."""
+    server = RobotServer(config)
+    errors: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            server.serve()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    assert server.ready.wait(5), errors
+    try:
+        yield server
+    finally:
+        server.stop()
+        thread.join(10)
+        assert not thread.is_alive()
+        assert not errors, errors
+
+
+def make_config(endpoint: str, **overrides) -> RobotServerConfig:
+    values = {
+        "robot": FollowerStubConfig(),
+        "limits": dict(LIMITS),
+        "fps": FPS,
+        "zenoh": ZenohConfig(listen_endpoints=[endpoint]),
+        "initial_presence_timeout_s": 1,
+    }
+    return RobotServerConfig(**{**values, **overrides})
+
+
+def wait_for(condition, timeout_s: float = 3) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        time.sleep(0.01)
+
+
+def test_client_import_needs_no_torch():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['torch'] = None; from lerobot.robot_server import RobotClient",
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "limits, message",
+    [
+        ({"a.pos": LIMITS["a.pos"]}, "missing \\['b.pos'\\]"),
+        ({**LIMITS, "c.pos": LIMITS["a.pos"]}, "unknown \\['c.pos'\\]"),
+    ],
+)
+def test_the_server_needs_one_limit_per_action(zenoh_endpoint, limits, message):
+    server = RobotServer(make_config(zenoh_endpoint, limits=limits))
+    with pytest.raises(ValueError, match=message):
+        server.serve()
+    assert not server.robot.is_connected
+
+
+def test_limits_must_be_a_range_with_a_positive_speed():
+    with pytest.raises(ValueError, match="min < max"):
+        RobotServerConfig(robot=FollowerStubConfig(), limits={"a.pos": JointLimit(1, 0, 1)})
+    with pytest.raises(ValueError, match="min < max"):
+        RobotServerConfig(robot=FollowerStubConfig(), limits={"a.pos": JointLimit(0, 1, 0)})
+
+
+def test_a_move_stays_under_the_speed_limits_and_holds_its_target(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
+        card = client.card
+        assert card["joints"] == ["a.pos", "b.pos"]
+        assert card["cameras"] == {"front": [4, 4, 3]}
+        assert card["limits"]["a.pos"] == {"min": -10, "max": 10, "max_speed": 10}
+
+        result = client.move({"a.pos": 1.0, "b.pos": -1.0}, timeout_s=2)
+        assert result["status"] == MoveStatus.COMPLETED
+        assert result["state"] == {"a.pos": 1.0, "b.pos": -1.0}
+        # a.pos needs 0.1 s at 10 units/s, so both joints move together over five steps at 50 Hz.
+        sent = np.array([[action["a.pos"], action["b.pos"]] for action in server.robot.sent])
+        steps = np.abs(np.diff(sent, axis=0))
+        assert steps.max(axis=0) == pytest.approx([10 / FPS, 1 / 5], abs=1e-9)
+        assert (steps <= np.array([10, 20]) / FPS + 1e-9).all()
+
+        # Between calls the robot keeps receiving the last target.
+        count = len(server.robot.sent)
+        wait_for(lambda: len(server.robot.sent) > count + 5)
+        assert server.robot.sent[-1] == {"a.pos": 1.0, "b.pos": -1.0}
+
+        obs = client.observe()
+        assert obs["state"] == {"a.pos": 1.0, "b.pos": -1.0}
+        assert obs["images"]["front"].shape == (4, 4, 3)
+        assert client.observe(cameras=[])["images"] == {}
+
+
+@pytest.mark.parametrize(
+    "target, timeout_s, reason",
+    [
+        ({"a.pos": 11.0}, 2, "a.pos target 11 is outside its limit \\[-10, 10\\]"),
+        ({"c.pos": 0.0}, 2, "Unknown action 'c.pos'"),
+        ({"a.pos": "up"}, 2, "must be a finite number"),
+        ({"a.pos": 10.0}, 0.5, "takes 1.00 s at the speed limits"),
+    ],
+)
+def test_a_refused_move_names_its_reason_and_moves_nothing(zenoh_endpoint, target, timeout_s, reason):
+    with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
+        result = client.move(target, timeout_s=timeout_s)
+        assert result["status"] == MoveStatus.REFUSED
+        assert re.search(reason, result["reason"]), result["reason"]
+        assert all(action == {"a.pos": 0.0, "b.pos": 0.0} for action in server.robot.sent)
+
+
+def test_one_client_holds_the_robot_until_it_closes(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)):
+        first = RobotClient(zenoh_endpoint)
+        first.connect()
+        second = RobotClient(zenoh_endpoint)
+        with pytest.raises(ProtocolError) as error:
+            second.connect()
+        assert error.value.code is ErrorCode.BUSY
+        second.close()
+        first.close()
+        with RobotClient(zenoh_endpoint) as third:
+            assert third.observe(cameras=[])["state"] == {"a.pos": 0.0, "b.pos": 0.0}
+
+
+def test_stop_ends_a_move_and_the_robot_holds_the_last_waypoint(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
+        results = []
+        mover = threading.Thread(target=lambda: results.append(client.move({"a.pos": 10.0}, timeout_s=5)))
+        mover.start()
+        wait_for(lambda: len(server.robot.sent) > 0 and server.robot.sent[-1]["a.pos"] > 0.5)
+        assert client.stop() == {"cancelled": True}
+        mover.join(5)
+        assert results[0]["status"] == MoveStatus.CANCELLED
+        held = results[0]["target"]
+        assert 0 < held["a.pos"] < 10
+        count = len(server.robot.sent)
+        wait_for(lambda: len(server.robot.sent) > count + 5)
+        assert server.robot.sent[-1] == held
+        assert client.stop() == {"cancelled": False}
+
+
+def test_a_lost_client_frees_the_robot_and_it_stops_receiving_commands(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)) as server:
+        lost = RobotClient(zenoh_endpoint)
+        lost.connect()
+        wait_for(lambda: len(server.robot.sent) > 3)
+        # The client goes away without closing its session.
+        lost.transport.close()
+        wait_for(lambda: not server._session_id)
+        count = len(server.robot.sent)
+        time.sleep(0.2)
+        assert len(server.robot.sent) == count
+        with RobotClient(zenoh_endpoint) as client:
+            assert client.session_id
+
+
+def test_a_robot_fault_stops_commands_and_is_reported(zenoh_endpoint):
+    with (
+        running(make_config(zenoh_endpoint, robot=FollowerStubConfig(fail=True))) as server,
+        RobotClient(zenoh_endpoint) as client,
+    ):
+        wait_for(lambda: server.fault is not None)
+        result = client.move({"a.pos": 1.0}, timeout_s=2)
+        assert result["status"] == MoveStatus.FAULT
+        assert "bus timeout" in result["reason"]
+        with pytest.raises(ProtocolError) as error:
+            client.observe()
+        assert error.value.code is ErrorCode.EXECUTION
+
+
+def test_without_a_dataset_episodes_record_nothing(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
+        assert client.start_episode("reach") == {"episode_index": None, "recording": False}
+        assert client.end_episode(success=True) == {"episode_index": None, "frames": 0}
+        with pytest.raises(ProtocolError) as error:
+            client.end_episode(success=True)
+        assert error.value.code is ErrorCode.INCOMPATIBLE
+
+
+def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endpoint, tmp_path):
+    from lerobot.datasets import LeRobotDataset
+
+    root = tmp_path / "attempts"
+    dataset = DatasetRecordConfig(
+        repo_id="local/attempts", root=root, video=False, push_to_hub=False, no_stamp=True
+    )
+    with running(make_config(zenoh_endpoint, dataset=dataset)), RobotClient(zenoh_endpoint) as client:
+        assert client.card["records_episodes"]
+        assert client.start_episode("reach") == {"episode_index": 0, "recording": True}
+        client.move({"a.pos": 1.0}, timeout_s=2)
+        # Thinking pauses are recorded too.
+        time.sleep(0.1)
+        first = client.end_episode(success=True)
+        assert first["episode_index"] == 0
+        assert first["frames"] >= 5 + 0.1 * FPS / 2
+        client.start_episode("reach")
+        client.move({"b.pos": 1.0}, timeout_s=2)
+        # A session that closes during an episode keeps it as a failed attempt.
+
+    recorded = LeRobotDataset("local/attempts", root=root)
+    assert recorded.num_episodes == 2
+    assert recorded.meta.features["action"]["names"] == ["a.pos", "b.pos"]
+    frames = [recorded[i] for i in range(recorded.num_frames)]
+    by_episode: dict[int, list] = {}
+    for frame in frames:
+        by_episode.setdefault(int(frame["episode_index"]), []).append(frame)
+    assert len(by_episode[0]) == first["frames"]
+    for episode, verdict in ((0, True), (1, False)):
+        successes = [bool(frame["next.success"]) for frame in by_episode[episode]]
+        assert successes == [False] * (len(successes) - 1) + [verdict]
+        assert by_episode[episode][0]["task"] == "reach"
+    # The action recorded is the target sent, so the first episode ends holding a.pos = 1.
+    assert float(by_episode[0][-1]["action"][0]) == pytest.approx(1.0)
