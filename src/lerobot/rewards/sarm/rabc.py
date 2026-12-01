@@ -58,7 +58,7 @@ class RABCWeights(SampleWeighter):
         - rabc_weight based on the delta (paper Eq. 8-9)
 
     Args:
-        dataset: Dataset containing the scores.
+        dataset: Dataset containing the score.
         score_name: Name of the dataset scores.
         signal_name: Progress signal selected from the Parquet file of scores.
         chunk_size: Number of frames ahead for computing progress delta.
@@ -94,7 +94,7 @@ class RABCWeights(SampleWeighter):
 
         if signal_name not in descriptors:
             raise ValueError(
-                f"Signal '{signal_name}' not found in scores '{score_name}'. "
+                f"Signal '{signal_name}' not found in score '{score_name}'. "
                 f"Available signals: {sorted(descriptors)}"
             )
         descriptor = descriptors[signal_name]
@@ -116,7 +116,7 @@ class RABCWeights(SampleWeighter):
             raise ValueError(f"RA-BC signal {signal_name!r} must be numeric")
         # NaN marks a missing value, but one infinite value would make every weight NaN.
         if np.isinf(progress_values).any():
-            raise ValueError(f"RA-BC signal {signal_name!r} in scores {score_name!r} has infinite values")
+            raise ValueError(f"RA-BC signal {signal_name!r} in score {score_name!r} has infinite values")
 
         self.progress_lookup: dict[int, float] = {}
         self.episode_lookup: dict[int, int] = {}
@@ -143,12 +143,12 @@ class RABCWeights(SampleWeighter):
         }
 
         # Frames of unscored episodes get `fallback_weight`, for example after appending episodes
-        # without scoring them and merging their scores.
+        # without scoring them and merging their score.
         selected = range(dataset.meta.total_episodes) if dataset.episodes is None else dataset.episodes
         unscored = sorted(set(selected) - set(self.episode_boundaries))
         if unscored:
             logging.warning(
-                "Scores %r have no values for %d episode(s) %s; their frames get weight %s",
+                "Score %r has no values for %d episode(s) %s; their frames get weight %s",
                 score_name,
                 len(unscored),
                 unscored[:10],

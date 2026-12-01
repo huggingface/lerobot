@@ -36,6 +36,7 @@ from lerobot.datasets.scores import (
     ScoreWriter,
     add_scores,
     list_scores,
+    load_episode_scores,
     load_scores,
     load_scores_info,
     merge_scores,
@@ -132,6 +133,26 @@ def test_scores_write_load_and_list_by_name(tmp_path):
 
     add_scores(dataset, "other", dense(dataset), info=INFO)
     assert list_scores(dataset) == ["experiment", "other"]
+
+
+def test_load_episode_scores_returns_one_value_per_frame(tmp_path):
+    dataset = FakeDataset(tmp_path / "dataset", [3, 4])
+
+    def function(episode_index: int):
+        frames = np.asarray([0, 2], dtype=np.int64)
+        return frames, {COLUMN: np.asarray([0.25, 0.75]), "success": np.asarray([0.0, 1.0])}
+
+    add_scores(dataset, "experiment", function, info=INFO)
+
+    every = load_episode_scores(dataset, "experiment", 1)
+    one = load_episode_scores(dataset, "experiment", 1, ["success"])
+
+    assert list(every) == [COLUMN, "success"]
+    np.testing.assert_array_equal(every[COLUMN], [0.25, np.nan, 0.75, np.nan])
+    assert list(one) == ["success"]
+    np.testing.assert_array_equal(one["success"], [0.0, np.nan, 1.0, np.nan])
+    with pytest.raises(ValueError, match="no column"):
+        load_episode_scores(dataset, "experiment", 1, ["missing"])
 
 
 def test_scores_load_selected_columns(tmp_path):
@@ -310,7 +331,7 @@ def test_scores_reject_published_extension_without_overwrite(tmp_path):
     add_scores(dataset, "test", dense(dataset), info=INFO, episodes=[0])
 
     function = dense(dataset)
-    with pytest.raises(FileExistsError, match="Published scores"):
+    with pytest.raises(FileExistsError, match="published score"):
         add_scores(dataset, "test", function, info=INFO, episodes=[0, 1])
 
     assert function.calls == []
@@ -692,7 +713,7 @@ def test_merge_scores_rejects_shared_episodes(tmp_path):
     add_scores(dataset, "a", dense(dataset), info=INFO, episodes=[0, 1])
     add_scores(dataset, "b", dense(dataset), info=INFO, episodes=[1])
 
-    with pytest.raises(ValueError, match="repeat episodes"):
+    with pytest.raises(ValueError, match="repeats episodes"):
         merge_scores(dataset, ["a", "b"], name="test")
 
 
@@ -711,7 +732,7 @@ def test_merge_scores_replaces_existing_scores_only_with_overwrite(tmp_path):
     add_scores(dataset, "b", dense(dataset), info=INFO, episodes=[1])
     merge_scores(dataset, ["a", "b"], name="test")
 
-    with pytest.raises(FileExistsError, match="Published scores"):
+    with pytest.raises(FileExistsError, match="published score"):
         merge_scores(dataset, ["a", "b"], name="test")
     merge_scores(dataset, ["a", "b"], name="test", overwrite=True)
 
@@ -751,7 +772,7 @@ def test_scores_reject_episodes_moved_with_the_same_totals(tmp_path, lengths):
     add_scores(dataset, "test", dense(dataset), info=INFO)
 
     edited = FakeDataset(dataset.root, lengths)
-    with pytest.raises(ValueError, match="no longer align with episode"):
+    with pytest.raises(ValueError, match="no longer aligns with episode"):
         load_scores(edited, "test")
 
 
@@ -830,7 +851,7 @@ def test_load_scores_downloads_only_named_file_at_dataset_revision(
     monkeypatch.setattr(scores, "HF_LEROBOT_HUB_CACHE", cache)
     monkeypatch.setattr(scores, "snapshot_download", download_snapshot)
 
-    with pytest.raises(FileNotFoundError, match="Scores 'test' not found in .*lerobot-score"):
+    with pytest.raises(FileNotFoundError, match="Score 'test' not found in .*lerobot-score"):
         load_scores(dataset, "test", download=False)
     download_snapshot.assert_not_called()
 

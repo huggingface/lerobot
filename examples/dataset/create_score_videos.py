@@ -16,8 +16,8 @@
 
 """Draw the scores written by ``lerobot-score`` over episode videos.
 
-For each episode, the script reads the named scores from ``<dataset root>/scores/`` (or from the
-Hub, if they were pushed), draws them over one camera's video and writes
+For each episode, the script reads each score given with ``--scores`` from ``<dataset root>/scores/``
+(or from the Hub, if it was pushed), draws their signals over one camera's video and writes
 ``<output-dir>/<repo>_ep<episode>_<scores>.mp4``, plus an animated ``.webp`` preview with
 ``--webp``. The y-axis follows each signal's descriptor: its bounds when it has them, such as
 ``[0, 1]`` for progress, otherwise the episode's values in the signal's unit, such as seconds.
@@ -26,13 +26,13 @@ Every score is checked for every episode before any video is downloaded or rende
 
 Usage:
     # Every signal of one score.
-    python examples/dataset/create_progress_videos.py \
+    uv run examples/dataset/create_score_videos.py \
         --repo-id lerobot/libero_10 \
         --episodes 0 1 \
         --scores robometer
 
     # One signal of each score, plus a WebP preview.
-    python examples/dataset/create_progress_videos.py \
+    uv run examples/dataset/create_score_videos.py \
         --repo-id lerobot/libero_10 \
         --root /path/to/local/dataset \
         --episodes 0 \
@@ -69,7 +69,7 @@ if TYPE_CHECKING or (_datasets_available and _av_available):
     import av
     from av.video.reformatter import ColorRange, Colorspace
 
-    from lerobot.datasets import LeRobotDataset, load_scores, load_scores_info
+    from lerobot.datasets import LeRobotDataset, load_episode_scores, load_scores_info
     from lerobot.datasets.utils import task_name
     from lerobot.datasets.video_utils import decode_video_frames
 
@@ -161,7 +161,6 @@ class SubtaskTrack:
 
 def _load_signals(dataset: LeRobotDataset, episode: int, specs: list[str]) -> list[Signal]:
     """Load an episode's signals from ``specs`` such as ``robometer`` or ``robometer:<signal>``."""
-    num_frames = int(dataset.meta.episodes[episode]["length"])
     signals: list[Signal] = []
     for spec in specs:
         score, _, only = spec.partition(":")
@@ -172,22 +171,15 @@ def _load_signals(dataset: LeRobotDataset, episode: int, specs: list[str]) -> li
                 f"No score {score!r} in {dataset.root / 'scores'} or on the Hub: run lerobot-score first, "
                 "or pass the --root it wrote to"
             ) from error
-        names = [only] if only else list(descriptors)
-        unknown = [name for name in names if name not in descriptors]
-        if unknown:
-            raise ValueError(f"Score {score!r} has no signal {unknown}; it has {list(descriptors)}")
+        episode_values = load_episode_scores(dataset, score, episode, [only] if only else list(descriptors))
+        if all(np.isnan(values).all() for values in episode_values.values()):
+            raise ValueError(f"Score {score!r} has no values for episode {episode}")
 
         provenance = load_scores_info(dataset, score).get("provenance", {})
         model = provenance.get("model", {})
         model_name = Path(model["id"]).name if model.get("id") else model.get("type") or score
 
-        rows = load_scores(dataset, score, columns=["frame_index", *names], episodes=[episode])
-        rows = rows.with_format("numpy")[:]
-        if len(rows["frame_index"]) == 0:
-            raise ValueError(f"Score {score!r} has no rows for episode {episode}")
-        for name in names:
-            values = np.full(num_frames, np.nan)
-            values[rows["frame_index"]] = rows[name]
+        for name, values in episode_values.items():
             descriptor = descriptors[name]
             label = name.rsplit(".", 1)[-1]
             if descriptor.unit:
@@ -355,7 +347,7 @@ def _supersampled(size: tuple[int, int], draw: Callable[[ImageDraw.ImageDraw, in
     return canvas.resize(size, Image.Resampling.LANCZOS)
 
 
-class ProgressOverlay:
+class ScoreOverlay:
     """Draw an episode's signals over its frames.
 
     Static parts are drawn once; ``render`` adds the marker, values and time to each frame.
@@ -542,8 +534,9 @@ class ProgressOverlay:
             _draw_text(layer, (left + self._px(6), y - self._px(5)), tick, label, _CREAM, anchor="ls")
         time_y = bottom + self._px(20 + _TRACK_ROW * len(self.tracks))
         _draw_text(layer, (left, time_y), "0 s", label, _CREAM, anchor="ls")
-        duration = f"{self.num_frames / self.fps:.1f} s"
-        _draw_text(layer, (right, time_y), duration, label, _CREAM, anchor="rs")
+        # The plot ends at the last frame's time, a frame short of the episode's duration.
+        last_time = f"{(self.num_frames - 1) / self.fps:.1f} s"
+        _draw_text(layer, (right, time_y), last_time, label, _CREAM, anchor="rs")
         layer.alpha_composite(self._draw_tracks(alpha=70))
         for row, track in enumerate(self.tracks):
             _draw_text(layer, (left, self._track_top(row) + self._px(9)), track.label, label, _MUTED, "ls")
@@ -761,7 +754,7 @@ def render_episode(
         label = "PREDICTED" if len(stages) == 1 else f"PREDICTED {stage.name.split()[0].upper()}"
         index = np.where(np.isfinite(stage.values), stage.values, -1).astype(int)
         tracks.append(SubtaskTrack(label, list(stage.descriptor.labels or ()), index))
-    overlay = ProgressOverlay(
+    overlay = ScoreOverlay(
         curves,
         size,
         fps,
@@ -836,7 +829,7 @@ def main() -> None:
         default=None,
         help="Camera to draw on (default: the camera the first score was computed on, else the first camera).",
     )
-    parser.add_argument("--output-dir", type=Path, default=Path("progress_videos"), help="Output folder.")
+    parser.add_argument("--output-dir", type=Path, default=Path("score_videos"), help="Output folder.")
     parser.add_argument(
         "--height", type=int, default=1080, help="Output height in pixels, even (default: 1080)."
     )

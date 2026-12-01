@@ -434,7 +434,7 @@ def test_rabc_accepts_namespaced_signal():
 def test_rabc_rejects_a_signal_missing_from_the_scores(sample_score_dataset):
     from lerobot.rewards.sarm.rabc import RABCWeights
 
-    with pytest.raises(ValueError, match="not found in scores 'sarm'"):
+    with pytest.raises(ValueError, match="not found in score 'sarm'"):
         RABCWeights(
             dataset=sample_score_dataset,
             score_name="sarm",

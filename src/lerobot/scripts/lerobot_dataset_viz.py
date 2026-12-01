@@ -74,13 +74,14 @@ so you can play/pause and scrub anywhere in the episode using Foxglove's playbac
 - Plot the scores written by `lerobot-score` with the episode, in Rerun or Foxglove:
 ```
 local$ lerobot-dataset-viz \
-    --repo-id lerobot/libero_10_image \
+    --repo-id lerobot/libero_10 \
     --root path/to/local/dataset \
     --episode-index 0 \
-    --scores robometer topreward:topreward.progress
+    --scores robometer-4b topreward:topreward.progress
 ```
-Rerun shows one plot per score. Foxglove publishes each score on `/scores/<score name>`; plot a
-signal with `/scores/robometer.scalars[:]{label=="robometer.progress"}.value`.
+`--scores` takes score names, each optionally followed by `:<signal>` for one signal. Rerun shows one
+plot per score. Foxglove publishes each score on `/scores/<score>`; plot a signal with
+`/scores/robometer-4b.scalars[:]{label=="robometer.progress"}.value`.
 
 """
 
@@ -96,7 +97,7 @@ import torch.utils.data
 import tqdm
 
 from lerobot.configs import DEPTH_MILLIMETER_UNIT
-from lerobot.datasets import LeRobotDataset, load_scores, load_scores_info
+from lerobot.datasets import LeRobotDataset, load_episode_scores
 from lerobot.utils.constants import ACTION, DONE, OBS_STATE, REWARD, SUCCESS, TASK
 from lerobot.utils.utils import init_logging
 
@@ -141,42 +142,6 @@ def to_hwc_float32_numpy(chw_float32_torch: torch.Tensor) -> np.ndarray:
     check_chw_float32(chw_float32_torch)
     hwc_float32_numpy = chw_float32_torch.permute(1, 2, 0).numpy()
     return hwc_float32_numpy
-
-
-def load_episode_scores(
-    dataset: LeRobotDataset, episode_index: int, specs: list[str]
-) -> dict[str, dict[str, np.ndarray]]:
-    """Load an episode's signals from the scores written by ``lerobot-score``.
-
-    Args:
-        dataset: Dataset the scores belong to.
-        episode_index: Episode to load.
-        specs: Scores to load, such as ``robometer`` for all its signals or
-            ``robometer:robometer.progress`` for one.
-
-    Returns:
-        For each score name, each signal's values indexed by frame index. NaN marks frames
-        without a value.
-
-    Raises:
-        ValueError: If a score has no such signal.
-    """
-    episode = dataset.meta.episodes[episode_index]
-    num_frames = int(episode["dataset_to_index"]) - int(episode["dataset_from_index"])
-    scores: dict[str, dict[str, np.ndarray]] = {}
-    for spec in specs:
-        name, _, only = spec.partition(":")
-        available = list(load_scores_info(dataset, name).get("signals", {}))
-        signals = [only] if only else available
-        unknown = [signal for signal in signals if signal not in available]
-        if not signals or unknown:
-            raise ValueError(f"Scores {name!r} have no signal {unknown or ''}; they have {available}")
-        rows = load_scores(dataset, name, columns=["frame_index", *signals], episodes=[episode_index])
-        rows = rows.with_format("numpy")[:]
-        for signal in signals:
-            values = scores.setdefault(name, {}).setdefault(signal, np.full(num_frames, np.nan))
-            values[rows["frame_index"]] = rows[signal]
-    return scores
 
 
 def build_blueprint_from_dataset(dataset: LeRobotDataset, score_names: list[str] | None = None):
@@ -232,7 +197,13 @@ def visualize_dataset(
     scores: list[str] | None = None,
     **kwargs,
 ) -> Path | None:
-    episode_scores = load_episode_scores(dataset, episode_index, scores) if scores else {}
+    # Each score's signals, one value per frame: `--scores robometer` loads every signal of the
+    # score `robometer`, `--scores robometer:robometer.progress` only that one.
+    episode_scores: dict[str, dict[str, np.ndarray]] = {}
+    for spec in scores or []:
+        name, _, signal = spec.partition(":")
+        signals = load_episode_scores(dataset, name, episode_index, [signal] if signal else None)
+        episode_scores.setdefault(name, {}).update(signals)
 
     if display_mode == "foxglove":
         from lerobot.utils.foxglove_visualization import serve_foxglove_dataset_playback
