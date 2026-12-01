@@ -1,0 +1,472 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Fresh-process contracts for installed dataset plugins and CLI/library discovery."""
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
+import torch
+
+from tests.fixtures.constants import DUMMY_REPO_ID
+
+pytestmark = pytest.mark.dataset
+
+
+def _install(directory: Path, name: str, source: str) -> None:
+    """Write an importable package with genuine installed-distribution metadata."""
+    package = directory / name
+    package.mkdir()
+    (package / "__init__.py").write_text(textwrap.dedent(source))
+    metadata = directory / f"{name}-2.3.4.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 2.3.4\n")
+
+
+def _run(directory: Path, source: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """Execute the real discovery path with no inherited module/registry state."""
+    repository = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(directory), str(repository / "src"), str(repository)])
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(source), *args],
+        cwd=directory,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    return result
+
+
+@pytest.mark.parametrize("entry", ["library", "cli", "preimport", "preimport_all", "library_then_cli"])
+@pytest.mark.parametrize("choice", ["none", "before", "after"])
+def test_conflicts_and_override_across_entry_paths(tmp_path: Path, entry: str, choice: str) -> None:
+    """Every entry order rejects two claims, or honors the application's explicit choice."""
+    for suffix in ("a", "b"):
+        _install(
+            tmp_path,
+            f"lerobot_dataset_{suffix}",
+            f"""
+            from pathlib import Path
+            from lerobot.datasets.storage import register_dataset_reader
+            with Path("imports.txt").open("a") as log:
+                log.write("{suffix}\\n")
+            register_dataset_reader("rivalfmt", "backend_{suffix}")
+            """,
+        )
+        (tmp_path / f"backend_{suffix}.py").write_text(f"SELECTED = {suffix!r}\n")
+    result = _run(
+        tmp_path,
+        """
+        import importlib, json, sys
+        from pathlib import Path
+        from lerobot.datasets import storage
+        from lerobot.utils.import_utils import register_third_party_plugins
+
+        entry, choice = sys.argv[1:]
+        if entry in ("preimport", "preimport_all"):
+            importlib.import_module("lerobot_dataset_a")
+        if entry == "preimport_all":
+            importlib.import_module("lerobot_dataset_b")
+        if choice == "before":
+            storage.register_dataset_reader("rivalfmt", "backend_b")
+        if entry == "cli":
+            register_third_party_plugins()
+        else:
+            storage._discover_plugin_readers()
+        if choice == "after":
+            storage.register_dataset_reader("rivalfmt", "backend_b")
+        if entry == "library_then_cli":
+            register_third_party_plugins()
+        register_third_party_plugins()
+        if choice == "none":
+            try:
+                storage._reader_module("rivalfmt")
+            except ValueError as error:
+                print(json.dumps({"conflict": str(error)}))
+            else:
+                raise AssertionError("the first plugin silently won")
+        else:
+            assert storage._reader_module("rivalfmt").SELECTED == "b"
+            assert "rivalfmt" not in storage._AMBIGUOUS_READER_PROVIDERS
+            print(json.dumps({"selected": "b"}))
+        assert sorted(Path("imports.txt").read_text().splitlines()) == ["a", "b"]
+        """,
+        entry,
+        choice,
+    )
+    output = json.loads(result.stdout)
+    if choice == "none":
+        for expected in ("lerobot_dataset_a 2.3.4 -> backend_a", "lerobot_dataset_b 2.3.4 -> backend_b"):
+            assert expected in output["conflict"]
+    else:
+        assert output == {"selected": "b"}
+
+
+def test_plugin_imported_before_lerobot_cannot_claim_builtins(tmp_path: Path) -> None:
+    """Cold plugin import must not misattribute the library's own Lance registration."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_cold",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("lance", "hijack_backend")\n'
+        'register_dataset_reader("lerobot", "hijack_backend")\n'
+        'register_dataset_reader("coldfmt", "good_backend")\n',
+    )
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    _run(
+        tmp_path,
+        """
+        import lerobot_dataset_cold
+        from lerobot.datasets import storage
+        assert storage._reader_module("coldfmt").ANSWER == 42
+        assert storage._DATASET_READER_MODULES["lance"] == "lerobot.datasets.lance_backend"
+        assert "lerobot" not in storage._DATASET_READER_MODULES
+        assert not storage._AMBIGUOUS_READER_PROVIDERS
+        """,
+    )
+
+
+@pytest.mark.parametrize("after_registration", [False, True])
+@pytest.mark.parametrize("preimport", [False, True])
+def test_failed_initializers_leave_no_claims_or_secrets(
+    tmp_path: Path, after_registration: bool, preimport: bool
+) -> None:
+    """A failed initializer cannot shadow a working reader, even if imported before discovery."""
+    declaration = (
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("healthyfmt", "bad_backend")\n'
+        'register_dataset_reader("orphanfmt", "bad_backend")\n'
+    )
+    _install(
+        tmp_path,
+        "lerobot_dataset_bad",
+        (declaration if after_registration else "") + 'raise OSError("private-credential-marker")\n',
+    )
+    _install(
+        tmp_path,
+        "lerobot_dataset_good",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("healthyfmt", "good_backend")\n',
+    )
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    result = _run(
+        tmp_path,
+        """
+        import importlib, logging, sys
+        from lerobot.datasets import storage
+        logging.basicConfig(level=logging.WARNING)
+        if sys.argv[1] == "True":
+            try:
+                importlib.import_module("lerobot_dataset_bad")
+            except OSError:
+                pass
+        assert storage._reader_module("healthyfmt").ANSWER == 42
+        assert "orphanfmt" not in storage._DATASET_READER_MODULES
+        assert not storage._AMBIGUOUS_READER_PROVIDERS
+        assert "lerobot_dataset_bad" not in storage._PLUGIN_READER_CLAIMS
+        assert all(module == "good_backend" for name, module in storage._DATASET_READER_MODULES.items()
+                   if name != "lance")
+        print("healthy")
+        """,
+        str(preimport),
+    )
+    assert result.stdout.strip() == "healthy"
+    assert "lerobot_dataset_bad: import raised OSError" in result.stderr
+    assert "private-credential-marker" not in result.stdout + result.stderr
+
+
+def test_failed_early_import_cannot_leave_claims_in_a_successful_retry(tmp_path: Path) -> None:
+    """Only the successful module instance contributes claims after a transient import failure."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_retry",
+        """
+        from pathlib import Path
+        from lerobot.datasets.storage import register_dataset_reader
+        if not Path("failed-once").exists():
+            Path("failed-once").touch()
+            register_dataset_reader("stalefmt", "missing_backend")
+            raise RuntimeError("first import failed after registration")
+        """,
+    )
+    _run(
+        tmp_path,
+        """
+        import importlib
+        try:
+            importlib.import_module("lerobot_dataset_retry")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the initial import should fail")
+        from lerobot.datasets import storage
+        storage._discover_plugin_readers()
+        assert "stalefmt" not in storage._DATASET_READER_MODULES
+        assert "stalefmt" not in storage._AMBIGUOUS_READER_PROVIDERS
+        """,
+    )
+
+
+@pytest.mark.parametrize("interrupt", ["KeyboardInterrupt", "SystemExit"])
+def test_initializer_does_not_swallow_process_control(tmp_path: Path, interrupt: str) -> None:
+    """Discovery cleans up partial claims but propagates process-control exceptions."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_interrupt",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("partialfmt", "missing_backend")\n'
+        f'raise {interrupt}("stop")\n',
+    )
+    _run(
+        tmp_path,
+        """
+        import builtins, sys
+        from lerobot.datasets import storage
+        try:
+            storage._discover_plugin_readers()
+        except BaseException as error:
+            assert type(error) is getattr(builtins, sys.argv[1])
+        else:
+            raise AssertionError("process control was swallowed")
+        assert "partialfmt" not in storage._DATASET_READER_MODULES
+        assert "lerobot_dataset_interrupt" not in storage._PLUGIN_READER_CLAIMS
+        """,
+        interrupt,
+    )
+
+
+def test_thin_shim_defers_backend_and_ignores_other_package_names(tmp_path: Path) -> None:
+    """Discovery imports only matching dataset initializers; reader loading remains deferred."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_thin",
+        """
+        from pathlib import Path
+        from lerobot.datasets.storage import register_dataset_reader
+        Path("initializer-ran").touch()
+        register_dataset_reader("firstfmt", "heavy_backend")
+        register_dataset_reader("secondfmt", "heavy_backend")
+        """,
+    )
+    for name in (
+        "unrelated_dataset",
+        "lerobot_robot_unused",
+        "lerobot-dataset-hyphenated",
+        "LeRobot_dataset_case",
+    ):
+        _install(tmp_path, name, 'raise AssertionError("unrelated plugin imported")\n')
+    (tmp_path / "heavy_backend.py").write_text(
+        'from pathlib import Path\nPath("heavy-import-ran").touch()\nANSWER = 42\n'
+    )
+    _run(
+        tmp_path,
+        """
+        import sys
+        from pathlib import Path
+        from lerobot.datasets import storage
+        storage._discover_plugin_readers()
+        assert Path("initializer-ran").exists()
+        assert not Path("heavy-import-ran").exists()
+        assert "heavy_backend" not in sys.modules
+        for name in ("firstfmt", "secondfmt"):
+            assert storage._DATASET_READER_MODULES[name] == "heavy_backend"
+        assert "lerobot_robot_unused" not in sys.modules
+        assert storage._reader_module("secondfmt").ANSWER == 42
+        assert Path("heavy-import-ran").exists()
+        """,
+    )
+
+
+def test_recursive_initializer_is_isolated_without_hanging(tmp_path: Path) -> None:
+    """Opening a dataset inside an initializer fails safely, rather than deadlocking the scan."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_recursive",
+        """
+        from lerobot.datasets import storage
+        storage.register_dataset_reader("reentrantfmt", "missing_backend")
+        storage._reader_module("reentrantfmt")
+        """,
+    )
+    _install(
+        tmp_path,
+        "lerobot_dataset_good",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("healthyfmt", "good_backend")\n',
+    )
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    _run(
+        tmp_path,
+        """
+        from lerobot.datasets import storage
+        assert storage._reader_module("healthyfmt").ANSWER == 42
+        assert "reentrantfmt" not in storage._DATASET_READER_MODULES
+        """,
+    )
+
+
+def test_discovery_can_wait_for_an_import_in_another_thread(tmp_path: Path) -> None:
+    """A simultaneous direct import can register while discovery waits for its import lock."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_concurrent",
+        """
+        import coordination
+        from lerobot.datasets.storage import register_dataset_reader
+        coordination.importing.set()
+        assert coordination.scanning.wait(10)
+        register_dataset_reader("concurrentfmt", "good_backend")
+        """,
+    )
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    _run(
+        tmp_path,
+        """
+        import importlib, sys, threading, types
+        from lerobot.datasets import storage
+        coordination = types.ModuleType("coordination")
+        coordination.importing = threading.Event()
+        coordination.scanning = threading.Event()
+        sys.modules["coordination"] = coordination
+        original = storage.distributions
+        def distributions():
+            coordination.scanning.set()
+            return original()
+        storage.distributions = distributions
+        outcomes, failures = [], []
+        def run(operation):
+            try:
+                outcomes.append(operation())
+            except BaseException as error:
+                failures.append(error)
+        importer = threading.Thread(target=run,
+            args=(lambda: importlib.import_module("lerobot_dataset_concurrent"),), daemon=True)
+        importer.start()
+        assert coordination.importing.wait(10)
+        lookup = threading.Thread(target=run,
+            args=(lambda: storage._reader_module("concurrentfmt").ANSWER,), daemon=True)
+        lookup.start()
+        importer.join(10)
+        lookup.join(10)
+        assert not importer.is_alive() and not lookup.is_alive(), "import/discovery lock inversion"
+        assert not failures, failures
+        assert 42 in outcomes
+        """,
+    )
+
+
+@pytest.mark.parametrize("entry", ["local", "remote", "metadata", "factory", "viz"])
+def test_installed_plugin_reads_product_dataset(tmp_path: Path, lerobot_dataset_factory, entry: str) -> None:
+    """Library, metadata factory and dataset-viz paths agree with all eight ordinary-reader samples."""
+    root = tmp_path / "dataset"
+    plain = lerobot_dataset_factory(
+        root=root, total_episodes=1, total_frames=8, use_videos=False, camera_features={}
+    )
+    torch.save([plain[index] for index in range(8)], tmp_path / "expected.pt")
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["storage_format"] = "realfmt"
+    info_path.write_text(json.dumps(info))
+    _install(
+        tmp_path,
+        "lerobot_dataset_live",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("realfmt", "live_backend")\n',
+    )
+    (tmp_path / "live_backend.py").write_text(
+        textwrap.dedent(
+            """
+            from pathlib import Path
+            from lerobot.datasets.dataset_reader import DatasetReader
+            OPTIONS, HOOK_OPTIONS = [], []
+            class Reader(DatasetReader):
+                def __init__(self, revision=None, token=None, storage_options=None, **kwargs):
+                    OPTIONS.append(storage_options)
+                    kwargs["root"] = Path(str(kwargs["root"]).removeprefix("file://"))
+                    super().__init__(video_backend="pyav", **kwargs)
+            DATASET_READER = Reader
+            def localize_root(repo_id, root, revision, **kwargs):
+                HOOK_OPTIONS.append(kwargs.get("storage_options"))
+                return Path(str(root).removeprefix("file://"))
+            """
+        )
+    )
+    _run(
+        tmp_path,
+        """
+        import sys, torch
+        from pathlib import Path
+        from types import SimpleNamespace
+        from lerobot.datasets import LeRobotDataset, storage
+        from lerobot.configs.default import DatasetConfig
+        from lerobot.datasets.factory import make_dataset
+        root, repo_id, entry = sys.argv[1:]
+        options = {"endpoint": "https://store.example"}
+        expected = torch.load("expected.pt", weights_only=True)
+        def check(dataset):
+            assert len(dataset) == 8
+            for index, reference in enumerate(expected):
+                actual = dataset[index]
+                assert actual.keys() == reference.keys()
+                for key, value in reference.items():
+                    if isinstance(value, torch.Tensor):
+                        torch.testing.assert_close(actual[key], value, rtol=0, atol=0)
+                    else:
+                        assert actual[key] == value
+        if entry == "metadata":
+            meta = storage.load_dataset_metadata(repo_id, root="file://" + root, storage_options=options)
+            assert meta.total_frames == 8 and meta.storage_format == "realfmt"
+            assert meta.root == Path(root)
+        elif entry == "factory":
+            cfg = SimpleNamespace(
+                dataset=DatasetConfig(repo_id=repo_id, root="file://" + root, storage_options=options,
+                                      video_backend="pyav"),
+                trainable_config=SimpleNamespace(observation_delta_indices=None, action_delta_indices=None,
+                                                reward_delta_indices=None),
+                rename_map={}, tolerance_s=1e-4,
+            )
+            check(make_dataset(cfg))
+        elif entry == "viz":
+            from lerobot.scripts import lerobot_dataset_viz
+            observed = []
+            def display(dataset, **kwargs):
+                check(dataset)
+                observed.append(len(dataset))
+            lerobot_dataset_viz.visualize_dataset = display
+            sys.argv = ["lerobot-dataset-viz", "--repo-id", repo_id, "--root", root, "--episode-index", "0"]
+            lerobot_dataset_viz.main()
+            assert observed == [8]
+        else:
+            check(LeRobotDataset(repo_id, root=("file://" + root if entry == "remote" else root),
+                                 storage_options=options))
+        import live_backend
+        if entry != "viz":
+            assert all(value == options for value in live_backend.OPTIONS)
+        if entry in ("remote", "metadata", "factory"):
+            assert live_backend.HOOK_OPTIONS and all(value == options for value in live_backend.HOOK_OPTIONS)
+        print("verified", entry)
+        """,
+        str(root),
+        DUMMY_REPO_ID,
+        entry,
+    )

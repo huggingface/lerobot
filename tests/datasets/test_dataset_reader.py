@@ -24,7 +24,9 @@ import textwrap
 import threading
 import time
 import types
-from importlib.metadata import EntryPoint
+from collections.abc import Callable, Iterator
+from importlib.metadata import Distribution
+from pathlib import Path
 
 import pytest
 import torch
@@ -36,7 +38,6 @@ from lerobot.datasets.dataset_reader import DatasetReader
 from lerobot.datasets.io_utils import hf_transform_to_torch
 from lerobot.datasets.storage import (
     _DATASET_READER_MODULES,
-    DATASET_READER_ENTRY_POINT_GROUP,
     DEFAULT_STORAGE_FORMAT,
     localize_remote_root,
 )
@@ -267,39 +268,61 @@ def test_register_dataset_reader(tmp_path, lerobot_dataset_factory, monkeypatch)
         _DATASET_READER_MODULES.pop("toyfmt", None)
 
 
-# ── Reader registry: entry point discovery ───────────────────────────
+# ── Reader registry: installed plugin discovery ──────────────────────
 
 
-def _fake_entry_points(monkeypatch, *entries):
-    """Make discovery see exactly ``entries``, on a scratch registry.
+@pytest.fixture
+def plugin_packages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., list[str]]]:
+    """Install real prefixed packages and metadata on an isolated import path."""
+    real_distributions = importlib.metadata.distributions
+    written: set[str] = set()
+    calls = 0
 
-    Each entry is ``(name, value)`` or ``(name, value, distribution)``; the
-    distribution is what the messages about a contested format have to name.
-    Returns the list the fake appends to on every scan, so a test can assert how
-    many times the entry points were read.
-    """
-    points = []
-    for name, value, *dist in entries:
-        point = EntryPoint(name=name, value=value, group=DATASET_READER_ENTRY_POINT_GROUP)
-        if dist:
-            # EntryPoint is immutable; this is how importlib.metadata itself
-            # attaches the distribution (see EntryPoint._for).
-            vars(point).update(dist=types.SimpleNamespace(name=dist[0], version="1.0"))
-        points.append(point)
-    scans = []
+    def install(*entries: tuple[str, ...], initializers: dict[str, str] | None = None) -> list[str]:
+        nonlocal calls
+        directory = tmp_path / f"installed-{calls}"
+        calls += 1
+        directory.mkdir()
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        for index, (storage_format, module, *provider) in enumerate(entries):
+            suffix = provider[0].replace("-", "_") if provider else f"plugin_{index}"
+            name = f"lerobot_dataset_{suffix}"
+            grouped.setdefault(name, []).append((storage_format, module))
+        for name, claims in grouped.items():
+            package = directory / name
+            package.mkdir()
+            body = "from lerobot.datasets.storage import register_dataset_reader\n"
+            for storage_format, module in claims:
+                body += f"register_dataset_reader({storage_format!r}, {module!r})\n"
+            (package / "__init__.py").write_text((initializers or {}).get(name, body))
+            metadata = directory / f"{name}-1.0.dist-info"
+            metadata.mkdir()
+            (metadata / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n")
+            written.add(name)
+            monkeypatch.delitem(sys.modules, name, raising=False)
+        monkeypatch.syspath_prepend(str(directory))
+        importlib.invalidate_caches()
+        scans: list[str] = []
 
-    def fake_entry_points(group=None):
-        scans.append(group)
-        return points if group == DATASET_READER_ENTRY_POINT_GROUP else []
+        def distributions() -> list[Distribution]:
+            scans.append("dataset")
+            order = {name: index for index, name in enumerate(grouped)}
+            return sorted(real_distributions(path=[str(directory)]), key=lambda dist: order[dist.name])
 
-    monkeypatch.setattr(storage_module, "entry_points", fake_entry_points)
-    monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", dict(_DATASET_READER_MODULES))
-    monkeypatch.setattr(storage_module, "_AMBIGUOUS_READER_PROVIDERS", {})
-    monkeypatch.setattr(storage_module, "_PLUGINS_DISCOVERED", False)
-    return scans
+        monkeypatch.setattr(storage_module, "distributions", distributions)
+        monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", dict(_DATASET_READER_MODULES))
+        monkeypatch.setattr(storage_module, "_AMBIGUOUS_READER_PROVIDERS", {})
+        monkeypatch.setattr(storage_module, "_PLUGIN_READER_CLAIMS", {})
+        monkeypatch.setattr(storage_module, "_PLUGINS_DISCOVERED", False)
+        monkeypatch.setattr(storage_module, "_DISCOVERY_THREAD", None)
+        return scans
+
+    yield install
+    for name in written:
+        sys.modules.pop(name, None)
 
 
-def test_entry_point_plugin_serves_a_dataset(tmp_path, lerobot_dataset_factory, monkeypatch):
+def test_installed_plugin_serves_a_dataset(plugin_packages, tmp_path, lerobot_dataset_factory, monkeypatch):
     """An installed package's storage format loads without the caller importing it."""
     root = tmp_path / "src"
     lerobot_dataset_factory(
@@ -310,7 +333,7 @@ def test_entry_point_plugin_serves_a_dataset(tmp_path, lerobot_dataset_factory, 
     module = types.ModuleType("plugin_reader")
     module.DATASET_READER = ToyDatasetReader
     monkeypatch.setitem(sys.modules, "plugin_reader", module)
-    _fake_entry_points(monkeypatch, ("plugfmt", "plugin_reader"))
+    plugin_packages(("plugfmt", "plugin_reader"))
 
     info_path = root / "meta" / "info.json"
     info = json.loads(info_path.read_text())
@@ -318,7 +341,7 @@ def test_entry_point_plugin_serves_a_dataset(tmp_path, lerobot_dataset_factory, 
     info_path.write_text(json.dumps(info))
 
     # Note there is no register_dataset_reader() call and no import of the
-    # plugin anywhere in this test: declaring the entry point is the whole setup.
+    # plugin anywhere in this test: installing its package is the whole setup.
     ds = LeRobotDataset(DUMMY_REPO_ID, root=root)
 
     assert isinstance(ds.reader, ToyDatasetReader)
@@ -328,9 +351,9 @@ def test_entry_point_plugin_serves_a_dataset(tmp_path, lerobot_dataset_factory, 
             torch.testing.assert_close(item[key], expected, rtol=0, atol=0)
 
 
-def test_entry_points_cannot_shadow_builtin_formats(monkeypatch):
+def test_plugins_cannot_shadow_builtin_formats(plugin_packages, monkeypatch):
     """Installing a package cannot change how built-in formats are read."""
-    _fake_entry_points(monkeypatch, ("lerobot", "hijack_reader"), ("lance", "hijack_reader"))
+    plugin_packages(("lerobot", "hijack_reader"), ("lance", "hijack_reader"))
 
     storage_module._discover_plugin_readers()
 
@@ -338,14 +361,14 @@ def test_entry_points_cannot_shadow_builtin_formats(monkeypatch):
     assert storage_module._DATASET_READER_MODULES["lance"] == "lerobot.datasets.lance_backend"
 
 
-def test_broken_entry_point_does_not_block_the_others(monkeypatch):
+def test_broken_initializer_does_not_block_the_others(plugin_packages, monkeypatch):
     """One unusable plugin is skipped; the rest still register."""
-    _fake_entry_points(
-        monkeypatch,
+    plugin_packages(
         ("brokenfmt", "not a module path!"),
         ("contestedfmt", "first_reader", "pkg-a"),
         ("contestedfmt", "second_reader", "pkg-b"),
         ("goodfmt", "good_reader"),
+        initializers={"lerobot_dataset_plugin_0": 'raise ValueError("broken initializer")'},
     )
 
     storage_module._discover_plugin_readers()
@@ -356,12 +379,12 @@ def test_broken_entry_point_does_not_block_the_others(monkeypatch):
     assert registry["goodfmt"] == "good_reader"
 
 
-def test_contested_format_is_an_error_naming_every_claimant(monkeypatch):
+@pytest.mark.parametrize("second_provider", ["pkg-a", "pkg-b"])
+def test_contested_format_is_an_error_naming_every_claimant(plugin_packages, second_provider):
     """Two packages claiming one format fails loudly instead of picking a winner."""
-    _fake_entry_points(
-        monkeypatch,
+    plugin_packages(
         ("contestedfmt", "a_pkg.reader", "pkg-a"),
-        ("contestedfmt", "b_pkg.reader", "pkg-b"),
+        ("contestedfmt", "b_pkg.reader", second_provider),
     )
 
     with pytest.raises(ValueError) as caught:
@@ -369,13 +392,19 @@ def test_contested_format_is_an_error_naming_every_claimant(monkeypatch):
 
     message = str(caught.value)
     # Every claimant, by distribution and module, or the user cannot tell what to uninstall.
-    for expected in ("contestedfmt", "pkg-a 1.0", "a_pkg.reader", "pkg-b 1.0", "b_pkg.reader"):
+    for expected in (
+        "contestedfmt",
+        "lerobot_dataset_pkg_a 1.0",
+        "a_pkg.reader",
+        f"lerobot_dataset_{second_provider.replace('-', '_')} 1.0",
+        "b_pkg.reader",
+    ):
         assert expected in message
     assert "register_dataset_reader" in message  # and how to settle it
 
 
-def test_contested_format_does_not_depend_on_scan_order(monkeypatch):
-    """Which package entry_points() lists first must not change the outcome.
+def test_contested_format_does_not_depend_on_scan_order(plugin_packages, monkeypatch):
+    """Which package metadata lists first must not change the outcome.
 
     Ordering follows sys.path, so a first-wins rule would read the same install
     differently on different machines -- the failure this test exists to prevent.
@@ -383,7 +412,7 @@ def test_contested_format_does_not_depend_on_scan_order(monkeypatch):
     claims = [("contestedfmt", "a_pkg.reader", "pkg-a"), ("contestedfmt", "b_pkg.reader", "pkg-b")]
     messages = []
     for ordered in (claims, list(reversed(claims))):
-        _fake_entry_points(monkeypatch, *ordered)
+        plugin_packages(*ordered)
         with pytest.raises(ValueError) as caught:
             storage_module._reader_module("contestedfmt")
         messages.append(str(caught.value))
@@ -391,10 +420,9 @@ def test_contested_format_does_not_depend_on_scan_order(monkeypatch):
     assert messages[0] == messages[1]
 
 
-def test_contested_format_does_not_disturb_the_others(monkeypatch):
+def test_contested_format_does_not_disturb_the_others(plugin_packages, monkeypatch):
     """A conflict over one format leaves every other format loadable."""
-    _fake_entry_points(
-        monkeypatch,
+    plugin_packages(
         ("contestedfmt", "a_pkg.reader", "pkg-a"),
         ("contestedfmt", "b_pkg.reader", "pkg-b"),
         ("goodfmt", "good_reader", "pkg-c"),
@@ -406,12 +434,11 @@ def test_contested_format_does_not_disturb_the_others(monkeypatch):
     assert storage_module._DATASET_READER_MODULES["lance"] == "lerobot.datasets.lance_backend"
 
 
-def test_two_packages_naming_the_same_module_is_not_a_conflict(monkeypatch):
+def test_two_packages_naming_the_same_module_is_not_a_conflict(plugin_packages, monkeypatch):
     """Nothing is ambiguous when the claims agree -- e.g. a package and its meta-package."""
-    _fake_entry_points(
-        monkeypatch,
+    plugin_packages(
         ("sharedfmt", "shared_reader", "pkg-a"),
-        ("sharedfmt", "shared_reader:DATASET_READER", "pkg-b"),
+        ("sharedfmt", "shared_reader", "pkg-b"),
     )
 
     storage_module._discover_plugin_readers()
@@ -420,10 +447,9 @@ def test_two_packages_naming_the_same_module_is_not_a_conflict(monkeypatch):
 
 
 @pytest.mark.parametrize("register_first", [True, False])
-def test_explicit_registration_settles_a_contested_format(monkeypatch, register_first):
+def test_explicit_registration_settles_a_contested_format(plugin_packages, monkeypatch, register_first):
     """The documented way out of a conflict works whichever side of discovery it lands on."""
-    scans = _fake_entry_points(
-        monkeypatch,
+    scans = plugin_packages(
         ("contestedfmt", "a_pkg.reader", "pkg-a"),
         ("contestedfmt", "b_pkg.reader", "pkg-b"),
     )
@@ -433,18 +459,20 @@ def test_explicit_registration_settles_a_contested_format(monkeypatch, register_
     register_dataset_reader("contestedfmt", "a_pkg.reader")
     storage_module._discover_plugin_readers()  # the scan itself, when registration came first
 
-    assert scans == [DATASET_READER_ENTRY_POINT_GROUP]
+    assert scans == ["dataset"]
     assert storage_module._DATASET_READER_MODULES["contestedfmt"] == "a_pkg.reader"
     assert "contestedfmt" not in storage_module._AMBIGUOUS_READER_PROVIDERS
 
 
 @pytest.mark.parametrize("competing", [False, True])
-def test_plugin_matching_an_explicit_registration_is_not_reported_ignored(monkeypatch, caplog, competing):
+def test_plugin_matching_an_explicit_registration_is_not_reported_ignored(
+    plugin_packages, monkeypatch, caplog, competing
+):
     """Only plugins that lose to the registered module are reported as ignored."""
     entries = [("selffmt", "self_reader", "pkg-self")]
     if competing:
         entries.append(("selffmt", "rival_reader", "pkg-rival"))
-    _fake_entry_points(monkeypatch, *entries)
+    plugin_packages(*entries)
     register_dataset_reader("selffmt", "self_reader")
 
     with caplog.at_level(logging.WARNING, logger=storage_module.__name__):
@@ -454,8 +482,8 @@ def test_plugin_matching_an_explicit_registration_is_not_reported_ignored(monkey
     warnings = [record.getMessage() for record in caplog.records if "selffmt" in record.getMessage()]
     if competing:
         assert len(warnings) == 1
-        assert "pkg-rival" in warnings[0]
-        assert "pkg-self" not in warnings[0]
+        assert "lerobot_dataset_pkg_rival" in warnings[0]
+        assert "lerobot_dataset_pkg_self" not in warnings[0]
     else:
         assert warnings == []
 
@@ -561,14 +589,13 @@ _BROKEN_BACKENDS = {
 }
 
 
-def _set_up_remote_probe(monkeypatch, plugin_dir, broken_source, owner_source):
+def _set_up_remote_probe(plugin_packages, monkeypatch, plugin_dir, broken_source, owner_source):
     """Discover a broken backend, then a second one, as two installed packages."""
     plugin_dir("lr_probe_log", "attempts = []\ncalls = []\n")
     prelude = f"import lr_probe_log\nSECRET = {SECRET!r}\n"
     plugin_dir("lr_probe_broken", prelude + textwrap.dedent(broken_source))
     plugin_dir("lr_probe_owner", prelude + textwrap.dedent(owner_source))
-    _fake_entry_points(
-        monkeypatch,
+    plugin_packages(
         ("brokenfmt", "lr_probe_broken", "pkg-broken"),
         ("ownerfmt", "lr_probe_owner", "pkg-owner"),
     )
@@ -582,7 +609,9 @@ def _secret_options():
 
 
 @pytest.mark.parametrize("kind", list(_BROKEN_BACKENDS))
-def test_remote_probe_reaches_the_owner_past_a_broken_backend(tmp_path, monkeypatch, plugin_dir, kind):
+def test_remote_probe_reaches_the_owner_past_a_broken_backend(
+    plugin_packages, tmp_path, monkeypatch, plugin_dir, kind
+):
     """An unrelated backend failing in any ordinary way does not stop the owner being probed."""
     local_root = tmp_path / "localized"
     (local_root / "meta").mkdir(parents=True)
@@ -596,7 +625,9 @@ def test_remote_probe_reaches_the_owner_past_a_broken_backend(tmp_path, monkeypa
             lr_probe_log.calls.append((repo_id, root, revision, kwargs))
             return Path({str(local_root)!r})
         """
-    log = _set_up_remote_probe(monkeypatch, plugin_dir, _BROKEN_BACKENDS[kind][0], owner_source)
+    log = _set_up_remote_probe(
+        plugin_packages, monkeypatch, plugin_dir, _BROKEN_BACKENDS[kind][0], owner_source
+    )
 
     result = localize_remote_root(
         DUMMY_REPO_ID, SIGNED_ROOT, token=f"{SECRET}-token", storage_options=_secret_options()
@@ -613,7 +644,9 @@ def test_remote_probe_reaches_the_owner_past_a_broken_backend(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("kind", list(_BROKEN_BACKENDS))
-def test_remote_probe_failure_is_not_reported_as_missing_data(monkeypatch, plugin_dir, caplog, kind):
+def test_remote_probe_failure_is_not_reported_as_missing_data(
+    plugin_packages, monkeypatch, plugin_dir, caplog, kind
+):
     """Only a probe that failed reads as inconclusive rather than "not found"; nothing secret is echoed."""
     broken_source, stage, error_type, note, raised = _BROKEN_BACKENDS[kind]
     nonowner_source = """
@@ -621,7 +654,7 @@ def test_remote_probe_failure_is_not_reported_as_missing_data(monkeypatch, plugi
             lr_probe_log.attempts.append("owner")
             raise FileNotFoundError(f"nothing at {root} {kwargs} " + SECRET)
         """
-    log = _set_up_remote_probe(monkeypatch, plugin_dir, broken_source, nonowner_source)
+    log = _set_up_remote_probe(plugin_packages, monkeypatch, plugin_dir, broken_source, nonowner_source)
     disowned = raised is FileNotFoundError
 
     with caplog.at_level(logging.DEBUG), pytest.raises(raised) as caught:
@@ -642,12 +675,12 @@ def test_remote_probe_failure_is_not_reported_as_missing_data(monkeypatch, plugi
 
 
 @pytest.mark.parametrize("case", ["lancedb missing", "revision in storage_options"])
-def test_builtin_lance_failures_keep_a_fixed_hint(tmp_path, monkeypatch, caplog, case):
+def test_builtin_lance_failures_keep_a_fixed_hint(plugin_packages, tmp_path, monkeypatch, caplog, case):
     """The built-in Lance backend's known mistakes still say how to fix them, without secrets."""
     from lerobot.datasets import lance_utils
     from lerobot.utils import import_utils
 
-    _fake_entry_points(monkeypatch)
+    plugin_packages()
     monkeypatch.setattr(
         storage_module, "_DATASET_READER_MODULES", {"lance": "lerobot.datasets.lance_backend"}
     )
@@ -679,7 +712,7 @@ def test_builtin_lance_failures_keep_a_fixed_hint(tmp_path, monkeypatch, caplog,
 
 @pytest.mark.parametrize("stage", ["import", "localize_root"])
 @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
-def test_remote_probe_does_not_swallow_interrupts(monkeypatch, plugin_dir, stage, interrupt):
+def test_remote_probe_does_not_swallow_interrupts(plugin_packages, monkeypatch, plugin_dir, stage, interrupt):
     """Ctrl-C or an exit request during a probe stops it; no later backend runs."""
     raise_it = f'lr_probe_log.attempts.append("broken")\nraise {interrupt.__name__}()\n'
     if stage == "localize_root":
@@ -688,7 +721,7 @@ def test_remote_probe_does_not_swallow_interrupts(monkeypatch, plugin_dir, stage
         def localize_root(*args, **kwargs):
             lr_probe_log.attempts.append("owner")
         """
-    log = _set_up_remote_probe(monkeypatch, plugin_dir, raise_it, owner_source)
+    log = _set_up_remote_probe(plugin_packages, monkeypatch, plugin_dir, raise_it, owner_source)
 
     with pytest.raises(interrupt):
         localize_remote_root(DUMMY_REPO_ID, "s3://bucket/ds")
@@ -714,11 +747,11 @@ _CONTESTED_CLAIMS = (("contestedfmt", "a_pkg.reader", "pkg-a"), ("contestedfmt",
 )
 @pytest.mark.parametrize("entry", ["load_dataset_metadata", "LeRobotDataset"])
 def test_contested_format_makes_a_remote_probe_inconclusive(
-    monkeypatch, plugin_dir, other_source, stage, error_type, entry
+    plugin_packages, monkeypatch, plugin_dir, other_source, stage, error_type, entry
 ):
     """An unprobed contested format could hold the dataset, so it never reads as 'no dataset found'."""
     plugin_dir("lr_probe_other", f"SECRET = {SECRET!r}\n{other_source}\n")
-    _fake_entry_points(monkeypatch, *_CONTESTED_CLAIMS, ("otherfmt", "lr_probe_other", "pkg-other"))
+    plugin_packages(*_CONTESTED_CLAIMS, ("otherfmt", "lr_probe_other", "pkg-other"))
     monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", {})
     open_dataset = (
         storage_module.load_dataset_metadata if entry == "load_dataset_metadata" else LeRobotDataset
@@ -733,14 +766,17 @@ def test_contested_format_makes_a_remote_probe_inconclusive(
     # The backends that were probed are still reported next to the conflict and its claimants.
     assert f"otherfmt (lr_probe_other): {stage} raised {error_type}" in message
     assert "contestedfmt: not probed" in message
-    for claimant in ("pkg-a 1.0 -> a_pkg.reader", "pkg-b 1.0 -> b_pkg.reader"):
+    for claimant in (
+        "lerobot_dataset_pkg_a 1.0 -> a_pkg.reader",
+        "lerobot_dataset_pkg_b 1.0 -> b_pkg.reader",
+    ):
         assert claimant in message
     assert 'register_dataset_reader("contestedfmt", "<module>")' in message
     assert SECRET not in message
 
 
 def test_contested_format_does_not_block_another_owner(
-    tmp_path, lerobot_dataset_factory, monkeypatch, plugin_dir
+    plugin_packages, tmp_path, lerobot_dataset_factory, monkeypatch, plugin_dir
 ):
     """A conflict over one format does not stop a dataset in another format from opening."""
     dataset = lerobot_dataset_factory(
@@ -755,7 +791,7 @@ def test_contested_format_does_not_block_another_owner(
             return Path({str(dataset.root)!r})
         """,
     )
-    _fake_entry_points(monkeypatch, *_CONTESTED_CLAIMS, ("ownerfmt", "lr_probe_owner", "pkg-owner"))
+    plugin_packages(*_CONTESTED_CLAIMS, ("ownerfmt", "lr_probe_owner", "pkg-owner"))
     monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", {})
 
     meta = storage_module.load_dataset_metadata(DUMMY_REPO_ID, root="s3://bucket/ds")
@@ -767,13 +803,13 @@ def test_contested_format_does_not_block_another_owner(
 
 @pytest.mark.parametrize("storage_options", [None, {}, {"endpoint": "https://store.example"}])
 def test_metadata_loading_discovers_remote_plugin(
-    tmp_path, lerobot_dataset_factory, monkeypatch, storage_options
+    plugin_packages, tmp_path, lerobot_dataset_factory, monkeypatch, storage_options
 ):
     """Metadata loading discovers before probing and forwards connection settings."""
     dataset = lerobot_dataset_factory(
         root=tmp_path / "ds", total_episodes=1, total_frames=8, use_videos=False, camera_features={}
     )
-    scans = _fake_entry_points(monkeypatch, ("remotefmt", "remote_reader"))
+    scans = plugin_packages(("remotefmt", "remote_reader"))
     monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", {})
     calls = []
     module = types.ModuleType("remote_reader")
@@ -798,20 +834,22 @@ def test_metadata_loading_discovers_remote_plugin(
     if storage_options:
         expected_kwargs["storage_options"] = storage_options
     assert calls == [(DUMMY_REPO_ID, "s3://bucket/ds", "test-revision", expected_kwargs)]
-    assert scans == [DATASET_READER_ENTRY_POINT_GROUP]
+    assert scans == ["dataset"]
     assert meta.root == dataset.root
     assert meta.total_frames == 8
     assert meta.features == dataset.meta.features
 
 
-def test_discovered_reader_receives_storage_options(tmp_path, lerobot_dataset_factory, monkeypatch):
+def test_discovered_reader_receives_storage_options(
+    plugin_packages, tmp_path, lerobot_dataset_factory, monkeypatch
+):
     """A discovered reader receives options while preserving the dataset's samples."""
     root = tmp_path / "ds"
     plain = lerobot_dataset_factory(
         root=root, total_episodes=1, total_frames=8, use_videos=False, camera_features={}
     )
     expected = [plain[index] for index in range(8)]
-    _fake_entry_points(monkeypatch, ("optionsfmt", "options_reader"))
+    plugin_packages(("optionsfmt", "options_reader"))
     received = []
 
     class OptionsReader(ToyDatasetReader):
@@ -842,7 +880,7 @@ def test_discovered_reader_receives_storage_options(tmp_path, lerobot_dataset_fa
 
 @pytest.mark.parametrize("context", ["spawn", "forkserver"])
 def test_parent_resolved_reader_survives_dataloader_workers(
-    tmp_path, lerobot_dataset_factory, monkeypatch, context
+    plugin_packages, tmp_path, lerobot_dataset_factory, monkeypatch, context
 ):
     """Workers use the reader chosen in the parent without rediscovering plugins."""
     if context not in multiprocessing.get_all_start_methods():
@@ -852,8 +890,7 @@ def test_parent_resolved_reader_survives_dataloader_workers(
         root=root, total_episodes=1, total_frames=8, use_videos=False, camera_features={}
     )
     expected = [plain[index] for index in range(8)]
-    _fake_entry_points(
-        monkeypatch,
+    plugin_packages(
         ("workerfmt", "worker_reader_a", "pkg-a"),
         ("workerfmt", "worker_reader_b", "pkg-b"),
     )
@@ -882,29 +919,30 @@ def test_parent_resolved_reader_survives_dataloader_workers(
                 assert item[key] == value
 
 
-def test_discovery_does_not_import_plugin_modules(monkeypatch):
-    """Registration records the module name only, so plugin deps stay optional."""
+def test_discovery_imports_registration_shim_but_not_reader(plugin_packages, monkeypatch):
+    """The initializer runs, but a thin shim keeps reader dependencies deferred."""
     module_name = "lerobot_absent_plugin_module"
     assert module_name not in sys.modules
-    _fake_entry_points(monkeypatch, ("lazyfmt", module_name))
+    plugin_packages(("lazyfmt", module_name))
 
     storage_module._discover_plugin_readers()
 
     assert storage_module._DATASET_READER_MODULES["lazyfmt"] == module_name
+    assert "lerobot_dataset_plugin_0" in sys.modules
     assert module_name not in sys.modules
 
 
-def test_entry_points_are_scanned_once(monkeypatch):
+def test_plugins_are_scanned_once(plugin_packages, monkeypatch):
     """Discovery runs on first lookup and is not repeated on later ones."""
-    scans = _fake_entry_points(monkeypatch, ("oncefmt", "once_reader"))
+    scans = plugin_packages(("oncefmt", "once_reader"))
 
     for _ in range(3):
         storage_module._discover_plugin_readers()
 
-    assert scans == [DATASET_READER_ENTRY_POINT_GROUP]
+    assert scans == ["dataset"]
 
 
-def test_discovery_is_safe_under_concurrent_first_use(monkeypatch):
+def test_discovery_is_safe_under_concurrent_first_use(plugin_packages, monkeypatch):
     """Threads opening datasets at once all see a fully built registry.
 
     Discovery is triggered by first use, so two threads reach it together. The
@@ -912,15 +950,15 @@ def test_discovery_is_safe_under_concurrent_first_use(monkeypatch):
     that did not run it gets "Unknown storage_format" for a format that is in
     the middle of being registered.
     """
-    scans = _fake_entry_points(monkeypatch, ("racefmt", "race_reader"))
-    scanning = storage_module.entry_points
+    scans = plugin_packages(("racefmt", "race_reader"))
+    scanning = storage_module.distributions
 
-    def slow_entry_points(group=None):
-        points = scanning(group=group)
+    def slow_distributions():
+        points = scanning()
         time.sleep(0.05)  # widen the window a correct implementation has to close
         return points
 
-    monkeypatch.setattr(storage_module, "entry_points", slow_entry_points)
+    monkeypatch.setattr(storage_module, "distributions", slow_distributions)
     monkeypatch.setitem(sys.modules, "race_reader", types.ModuleType("race_reader"))
 
     started = threading.Barrier(8)
@@ -944,61 +982,9 @@ def test_discovery_is_safe_under_concurrent_first_use(monkeypatch):
     assert len(scans) == 1  # and the scan still ran exactly once
 
 
-def test_discovery_reads_real_distribution_metadata(tmp_path, monkeypatch):
-    """The scan goes through importlib.metadata, so a pip-installed package is found.
-
-    Every other test here fakes ``entry_points``; this one puts a real
-    ``.dist-info`` on ``sys.path`` and lets importlib find it, which is what
-    actually happens for an installed plugin.
-    """
-    dist_info = tmp_path / "lerobot_fake_plugin-0.1.0.dist-info"
-    dist_info.mkdir()
-    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: lerobot-fake-plugin\nVersion: 0.1.0\n")
-    (dist_info / "entry_points.txt").write_text(
-        f"[{DATASET_READER_ENTRY_POINT_GROUP}]\nrealfmt = lerobot_fake_plugin.reader\n"
-    )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    importlib.invalidate_caches()
-    monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", dict(_DATASET_READER_MODULES))
-    monkeypatch.setattr(storage_module, "_PLUGINS_DISCOVERED", False)
-
-    storage_module._discover_plugin_readers()
-
-    assert storage_module._DATASET_READER_MODULES["realfmt"] == "lerobot_fake_plugin.reader"
-    assert "lerobot_fake_plugin.reader" not in sys.modules
-
-
-def test_real_conflicting_distributions_are_named_in_the_error(tmp_path, monkeypatch):
-    """The conflict message reads real ``.dist-info``, so it names installed packages.
-
-    Companion to the test above: two genuine distributions on ``sys.path``
-    claiming one format, which is the situation a user actually hits.
-    """
-    for dist_name, module in (("lerobot-fake-a", "fake_a.reader"), ("lerobot-fake-b", "fake_b.reader")):
-        dist_info = tmp_path / f"{dist_name.replace('-', '_')}-2.3.4.dist-info"
-        dist_info.mkdir()
-        (dist_info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {dist_name}\nVersion: 2.3.4\n")
-        (dist_info / "entry_points.txt").write_text(
-            f"[{DATASET_READER_ENTRY_POINT_GROUP}]\nrivalfmt = {module}\n"
-        )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    importlib.invalidate_caches()
-    monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", dict(_DATASET_READER_MODULES))
-    monkeypatch.setattr(storage_module, "_AMBIGUOUS_READER_PROVIDERS", {})
-    monkeypatch.setattr(storage_module, "_PLUGINS_DISCOVERED", False)
-
-    with pytest.raises(ValueError) as caught:
-        storage_module._reader_module("rivalfmt")
-
-    message = str(caught.value)
-    for expected in ("lerobot-fake-a 2.3.4", "fake_a.reader", "lerobot-fake-b 2.3.4", "fake_b.reader"):
-        assert expected in message
-    assert "rivalfmt" not in storage_module._DATASET_READER_MODULES
-
-
-def test_unknown_storage_format_lists_discovered_plugins(monkeypatch):
+def test_unknown_storage_format_lists_discovered_plugins(plugin_packages, monkeypatch):
     """The 'unknown format' error names plugin formats, so a typo is diagnosable."""
-    _fake_entry_points(monkeypatch, ("plugfmt", "plugin_reader"))
+    plugin_packages(("plugfmt", "plugin_reader"))
 
     with pytest.raises(ValueError, match="plugfmt"):
         storage_module._reader_module("nosuchfmt")

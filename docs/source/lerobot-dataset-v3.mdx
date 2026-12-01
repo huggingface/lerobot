@@ -475,15 +475,33 @@ A backend is a module exposing two names:
   the reader, this hook receives `storage_options` only when nonempty; give it a default such
   as `None` so calls without connection settings also work.
 
-Declare an entry point so your format is available as soon as your package is installed:
+Publish an installable `lerobot_dataset_*` package, following LeRobot's other plugin
+conventions. Its distribution name in `pyproject.toml` and its importable top-level package
+must match and start with the literal `lerobot_dataset_` prefix (including underscores):
 
 ```toml
-# in your package's pyproject.toml
-[project.entry-points."lerobot.dataset_readers"]
-my_format = "my_package.my_reader"
+[project]
+name = "lerobot_dataset_my_format"
+version = "0.1.0"
+dependencies = ["lerobot[dataset]"]
 ```
 
-That's the whole integration — users need no import and no configuration:
+Register from the package's `__init__.py` using the existing string-based API:
+
+```python
+# lerobot_dataset_my_format/__init__.py
+from lerobot.datasets.storage import register_dataset_reader
+
+register_dataset_reader("my_format", "lerobot_dataset_my_format.reader")
+```
+
+Keep this initializer a thin registration shim: put `DATASET_READER`, `localize_root`, and
+heavy SDK imports in `reader.py`. Discovery imports every matching package's initializer
+and its transitive imports, so importing the reader from `__init__.py` makes its dependencies
+load even when another backend is selected. Initializers should only register their formats;
+they must not open datasets during discovery.
+
+Once the package is installed, callers need no plugin import and no additional configuration:
 
 ```python
 from lerobot.datasets import LeRobotDataset
@@ -494,37 +512,41 @@ dataset = LeRobotDataset("me/my-dataset", root="s3://bucket/my-dataset")
 
 Notes on the mechanism:
 
-- Entry points are read for their names only; discovery imports nothing. A local dataset
-  imports only the reader its `storage_format` names, so your backend's dependencies stay
-  optional for everyone who doesn't use it.
+- Discovery runs once, under synchronization, before library registry lookups. Direct
+  `LeRobotDataset` construction, metadata loading and `lerobot-dataset-viz` work without a
+  separate CLI registration step. CLI plugin registration uses the same discovery path;
+  packages imported earlier still contribute their claims. Dataset loading does not scan
+  other plugin kinds.
+- Discovery executes the installed dataset packages' initializers. A thin shim defers the
+  implementation module until its format is used; discovery itself is not import-free.
 - An object-store root is different: its format is unknown until `meta/` is local, so each
   registered backend's module is imported and its `localize_root` called in turn until one
   succeeds. Every backend tried receives the caller's `token` and `storage_options`.
 - Installed plugins are trusted code. They run as ordinary Python in the same process, with no
   sandbox or credential isolation, so install only packages you would trust with those
   credentials.
-- Entry point names are the format's public identity — pick one specific to your project, the
-  way a package name is. Two installed packages claiming the same name with different modules
-  is treated as an error, below. Claims that name the same module, such as a package and its
-  meta-package, are compatible.
-- Built-in formats win. An entry point cannot claim `lerobot` or `lance`, so installing a
+- The `storage_format` passed to `register_dataset_reader` is the format's public identity —
+  pick one specific to your project. Two installed packages claiming the same format with
+  different modules are treated as a conflict, below. Claims naming the same module are compatible.
+- Built-in formats win. A plugin cannot claim `lerobot` or `lance`, so installing a
   package can never silently change how existing datasets are read.
-- A plugin that fails to register is skipped with a warning, and a backend that fails to import
+- An initializer that fails is skipped with a warning naming the package and exception type,
+  with any claims it already made discarded. A backend that fails to import
   or raises while probing an object-store root is reported by exception type and the next one
   is tried; one broken package does not stop the others.
 
 If two installed packages claim the same `storage_format` with different modules, neither is
-used. Which one `entry_points()` lists first depends on `sys.path`, so picking it would mean
+used. The distribution scan order can depend on `sys.path`, so picking the first would mean
 the same set of installed packages reading a dataset differently on different machines.
 Opening a dataset in that format raises instead, naming every claimant (for an object-store
 root, the probe cannot check that format, so its error says the root could not be localized
 and includes the same text):
 
 ```
-storage_format 'my_format' is claimed by more than one installed package, so which reader
+storage_format 'my_format' is claimed by more than one reader module, so which reader
 serves it is ambiguous:
-  acme-lerobot-store 1.2.0 -> acme.store.reader
-  robolake-reader 0.4.1 -> robolake.lerobot_reader
+  lerobot_dataset_acme 1.2.0 -> lerobot_dataset_acme.reader
+  lerobot_dataset_robolake 0.4.1 -> lerobot_dataset_robolake.reader
 Uninstall all but one, or choose explicitly before opening the dataset:
   from lerobot.datasets.storage import register_dataset_reader
   register_dataset_reader("my_format", "<module>")
@@ -534,6 +556,6 @@ Only that format is affected — every other format, built-in ones included, kee
 
 If you would rather register explicitly — for a format defined in the same application that
 consumes it — call `register_dataset_reader("my_format", "my_package.my_reader")` before
-constructing the dataset. Entry points exist for the case where the code opening the dataset
+constructing the dataset. Automatic discovery covers the case where the code opening the dataset
 (`lerobot-dataset-viz`, `lerobot-train`, someone else's training script) has no reason to know
 your package exists.

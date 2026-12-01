@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import importlib
 import logging
+import sys
 import threading
-from importlib.metadata import EntryPoint, entry_points
+from importlib.metadata import distributions
 from pathlib import Path
+from types import FrameType, ModuleType
 from typing import TYPE_CHECKING, Literal
 
 # Root parsing is shared with the streaming primitives, which cannot depend on this package.
@@ -39,16 +41,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_STORAGE_FORMAT = "lerobot"
 
-# Entry point group an installed package declares to serve a storage format
-# without the application having to import it first::
-#
-#     [project.entry-points."lerobot.dataset_readers"]
-#     my_format = "my_package.my_reader"
-#
-# The value names the module implementing the contract below. Entry points are
-# read for their names only -- the module is still imported lazily, on first
-# use -- so a plugin's optional dependencies stay optional.
-DATASET_READER_ENTRY_POINT_GROUP = "lerobot.dataset_readers"
+DATASET_PLUGIN_PREFIX = "lerobot_dataset_"
 
 # Supported non-default storage formats and the module implementing each.
 # Modules are imported lazily so their optional dependencies stay optional;
@@ -60,7 +53,7 @@ DATASET_READER_ENTRY_POINT_GROUP = "lerobot.dataset_readers"
 # the caller sets it) and a ``localize_root`` hook for object-store roots.
 # Non-empty ``storage_options`` are forwarded to both the reader and the hook
 # when supplied by the caller.
-_DATASET_READER_MODULES: dict[str, str] = {}
+_DATASET_READER_MODULES: dict[str, str] = {"lance": "lerobot.datasets.lance_backend"}
 
 # Formats two or more installed packages disagree over, mapped to a description
 # of each claimant. Such a format is deliberately absent from the registry
@@ -68,102 +61,125 @@ _DATASET_READER_MODULES: dict[str, str] = {}
 # :func:`_discover_plugin_readers`.
 _AMBIGUOUS_READER_PROVIDERS: dict[str, list[str]] = {}
 _PLUGINS_DISCOVERED = False
-_DISCOVERY_LOCK = threading.Lock()
+_DISCOVERY_LOCK = threading.Condition(threading.RLock())
+_DISCOVERY_THREAD: int | None = None
+# Import-time calls are claims, not explicit application choices. Keep them even
+# before discovery, so a package imported by the application is still counted.
+_PLUGIN_READER_CLAIMS: dict[str, tuple[ModuleType, dict[str, set[str]]]] = {}
+
+
+def _importing_dataset_plugin() -> str | None:
+    """Identify registration through an importing plugin, including helper calls."""
+    frame: FrameType | None = sys._getframe(1)
+    try:
+        while frame is not None:
+            name: str = frame.f_globals.get("__name__", "").partition(".")[0]
+            spec = getattr(sys.modules.get(name), "__spec__", None)
+            if name.startswith(DATASET_PLUGIN_PREFIX) and getattr(spec, "_initializing", False):
+                return name
+            frame = frame.f_back
+    finally:
+        del frame
+    return None
 
 
 def register_dataset_reader(storage_format: str, module: str) -> None:
-    """Register ``module`` (implementing the contract above) to serve ``storage_format``."""
-    existing = _DATASET_READER_MODULES.get(storage_format, module)
-    if storage_format == DEFAULT_STORAGE_FORMAT or existing != module:
-        raise ValueError(f"storage_format {storage_format!r} is already registered.")
-    _DATASET_READER_MODULES[storage_format] = module
-    # An explicit call is how a user settles a format installed plugins disagree
-    # over, so it has to clear the conflict -- whichever order the two happen in.
-    _AMBIGUOUS_READER_PROVIDERS.pop(storage_format, None)
+    """Register a reader module, or declare a claim from a plugin's ``__init__.py``.
 
-
-register_dataset_reader("lance", "lerobot.datasets.lance_backend")
-
-
-def _plugin_provider(entry_point: EntryPoint) -> str:
-    """Name the installed package behind ``entry_point``, for error messages."""
-    dist = getattr(entry_point, "dist", None)
-    name = getattr(dist, "name", None) or "unknown distribution"
-    version = getattr(dist, "version", None)
-    origin = f"{name} {version}" if version else name
-    return f"{origin} -> {entry_point.value}"
+    Installed ``lerobot_dataset_*`` packages call this while importing. Their
+    claims are resolved together at discovery; an application call outside a
+    plugin import explicitly selects a module and clears any conflict.
+    """
+    caller = _importing_dataset_plugin()
+    with _DISCOVERY_LOCK:
+        if caller is not None:
+            package = sys.modules[caller]
+            record = _PLUGIN_READER_CLAIMS.get(caller)
+            if record is None or record[0] is not package:
+                record = (package, {})
+                _PLUGIN_READER_CLAIMS[caller] = record
+            record[1].setdefault(storage_format, set()).add(module)
+            return
+        existing = _DATASET_READER_MODULES.get(storage_format, module)
+        if storage_format == DEFAULT_STORAGE_FORMAT or existing != module:
+            raise ValueError(f"storage_format {storage_format!r} is already registered.")
+        _DATASET_READER_MODULES[storage_format] = module
+        _AMBIGUOUS_READER_PROVIDERS.pop(storage_format, None)
 
 
 def _discover_plugin_readers() -> None:
-    """Register storage formats advertised by installed packages, once.
+    """Import installed dataset plugins and resolve their claims once.
 
-    Called before every registry lookup rather than at import, so the scan costs
-    nothing until a dataset is actually opened.
-
-    The scan is order-independent by construction: claims are collected per
-    format first, and only a format claimed by exactly one module is registered.
-    Two packages claiming the same format is an error the user has to resolve,
-    not a race the loader settles for them -- which package ``entry_points()``
-    lists first depends on ``sys.path``, so silently taking it would mean the
-    same install reading datasets differently on different machines. The
-    conflict is logged here and raised, naming both packages, if that format is
-    ever asked for.
-
-    Built-in formats win outright: an entry point may not take ``lerobot`` or
-    ``lance``, so installing a package cannot change how they are read. An
-    explicit :func:`register_dataset_reader` call wins the same way, which is
-    what makes it the documented way out of a conflict.
-
-    A plugin that fails to register is skipped with a warning -- one broken
-    package must not stop the others, nor stop datasets loading at all.
-
-    Because the trigger is first use, two threads can arrive together; the scan
-    runs once and the second waits for it, rather than reading a registry that
-    is still being built.
+    Used by both CLI startup and library lookups. Concurrent callers wait for
+    the complete registry. Imports run outside the condition lock: an import
+    started in another thread may itself need to call register_dataset_reader.
     """
-    global _PLUGINS_DISCOVERED
-    if _PLUGINS_DISCOVERED:
-        return
+    global _PLUGINS_DISCOVERED, _DISCOVERY_THREAD
+    if _importing_dataset_plugin() is not None:
+        raise RuntimeError("Dataset plugin initializers must not open datasets during discovery.")
     with _DISCOVERY_LOCK:
+        while _DISCOVERY_THREAD is not None:
+            if threading.get_ident() == _DISCOVERY_THREAD:
+                raise RuntimeError("Dataset plugin initializers must not open datasets during discovery.")
+            _DISCOVERY_LOCK.wait()
         if _PLUGINS_DISCOVERED:
             return
-        try:
-            _scan_plugin_readers()
-        finally:
-            # Set after the scan, under the lock, so a thread that arrives while
-            # the scan is running waits for it rather than reading a half-built
-            # registry. The finally is what keeps a failing scan from being
-            # retried on every subsequent lookup.
+        _DISCOVERY_THREAD = threading.get_ident()
+    try:
+        _scan_plugin_readers()
+    finally:
+        with _DISCOVERY_LOCK:
             _PLUGINS_DISCOVERED = True
+            _DISCOVERY_THREAD = None
+            _DISCOVERY_LOCK.notify_all()
 
 
 def _scan_plugin_readers() -> None:
-    """Read the entry point group and register what it unambiguously advertises."""
+    """Import prefixed distributions, then register only unambiguous claims."""
     try:
-        discovered = list(entry_points(group=DATASET_READER_ENTRY_POINT_GROUP))
+        discovered = list(distributions())
     except Exception as error:  # pragma: no cover -- importlib.metadata is robust
-        logger.warning("Could not read %r entry points: %s", DATASET_READER_ENTRY_POINT_GROUP, error)
+        logger.warning("Could not discover dataset plugins: %s", type(error).__name__)
         return
 
-    # Collect first, register second, so no claim depends on scan order.
     claims: dict[str, dict[str, list[str]]] = {}  # format -> module -> providers
-    for entry_point in discovered:
-        try:
-            # ``.module`` (not ``.value``) so a "pkg.mod:attr" spelling still
-            # resolves to the module the contract is defined on.
-            module = entry_point.module
-        except Exception as error:
-            logger.warning(
-                "Ignoring malformed dataset reader entry point %r (%r): %s",
-                entry_point.name,
-                entry_point.value,
-                error,
-            )
+    for dist in discovered:
+        name = dist.metadata.get("Name", "")
+        if not name.startswith(DATASET_PLUGIN_PREFIX):
             continue
-        claims.setdefault(entry_point.name, {}).setdefault(module, []).append(_plugin_provider(entry_point))
+        try:
+            package = importlib.import_module(name)
+        except BaseException as error:
+            # A failed initializer may already have declared some formats. None
+            # of those claims may survive to shadow a working package.
+            with _DISCOVERY_LOCK:
+                _PLUGIN_READER_CLAIMS.pop(name, None)
+            if not isinstance(error, Exception):
+                raise
+            logger.warning("Ignoring dataset plugin %s: import raised %s", name, type(error).__name__)
+            continue
+        with _DISCOVERY_LOCK:
+            record = _PLUGIN_READER_CLAIMS.get(name)
+            # A manual import may have failed before discovery and then retried
+            # successfully without declaring the same formats. Its old module
+            # instance must not contribute claims to the successful import.
+            if record is None or record[0] is not package:
+                _PLUGIN_READER_CLAIMS.pop(name, None)
+                continue
+            for storage_format, modules in record[1].items():
+                for module in modules:
+                    provider = f"{name} {dist.version} -> {module}"
+                    claims.setdefault(storage_format, {}).setdefault(module, []).append(provider)
+
+    with _DISCOVERY_LOCK:
+        _register_plugin_claims(claims)
+
+
+def _register_plugin_claims(claims: dict[str, dict[str, list[str]]]) -> None:
+    """Finalize collected claims while holding the discovery condition lock."""
 
     for storage_format, by_module in claims.items():
-        providers = sorted(provider for group in by_module.values() for provider in group)
+        providers = sorted({provider for group in by_module.values() for provider in group})
         if storage_format == DEFAULT_STORAGE_FORMAT or storage_format in _DATASET_READER_MODULES:
             incumbent = _DATASET_READER_MODULES.get(storage_format, "lerobot.datasets.dataset_reader")
             ignored = sorted(
@@ -184,10 +200,10 @@ def _scan_plugin_readers() -> None:
             # raises when this format is the one actually asked for.
             _AMBIGUOUS_READER_PROVIDERS[storage_format] = providers
             logger.warning(
-                "storage_format %r is claimed by %d installed packages [%s]; it will not be "
+                "storage_format %r is claimed by %d reader modules [%s]; it will not be "
                 "loaded until one is uninstalled or register_dataset_reader() picks one.",
                 storage_format,
-                len(providers),
+                len(by_module),
                 "; ".join(providers),
             )
             continue
@@ -198,7 +214,10 @@ def _scan_plugin_readers() -> None:
             register_dataset_reader(storage_format, next(iter(by_module)))
         except Exception as error:
             logger.warning(
-                "Ignoring dataset reader plugin %r [%s]: %s", storage_format, "; ".join(providers), error
+                "Ignoring dataset reader plugin %r [%s]: %s",
+                storage_format,
+                "; ".join(providers),
+                type(error).__name__,
             )
 
 
@@ -241,7 +260,7 @@ def _ambiguous_format_error(storage_format: str) -> ValueError:
     """Explain a format two installed packages claim, and how to settle it."""
     providers = "\n  ".join(_AMBIGUOUS_READER_PROVIDERS[storage_format])
     return ValueError(
-        f"storage_format {storage_format!r} is claimed by more than one installed package, so "
+        f"storage_format {storage_format!r} is claimed by more than one reader module, so "
         f"which reader serves it is ambiguous:\n  {providers}\n"
         f"Uninstall all but one, or choose explicitly before opening the dataset:\n"
         f"  from lerobot.datasets.storage import register_dataset_reader\n"
