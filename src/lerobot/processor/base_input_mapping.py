@@ -20,7 +20,7 @@ from .pipeline import RobotActionProcessorStep
 
 
 @dataclass
-class BaseActionProcessorStep(RobotActionProcessorStep, draccus.ChoiceRegistry):
+class BaseInputMappingStep(RobotActionProcessorStep, draccus.ChoiceRegistry):
     """Base mappings registered under their teleoperator names for CLI selection and defaults."""
 
     @classmethod

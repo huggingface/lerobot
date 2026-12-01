@@ -23,7 +23,7 @@ from lerobot.lerobot_types import (
     TransitionKey,
 )
 
-from .base_action_processor import BaseActionProcessorStep
+from .base_input_mapping import BaseInputMappingStep
 from .batch_processor import AddBatchDimensionProcessorStep
 from .converters import (
     batch_to_transition,
@@ -110,7 +110,7 @@ from .render_messages_processor import RenderRuntimeMessagesStep, RenderTraining
 from .tokenizer_processor import ActionTokenizerProcessorStep, TokenizerProcessorStep
 
 __all__ = [
-    "BaseActionProcessorStep",
+    "BaseInputMappingStep",
     "HoldUncommandedJointsProcessorStep",
     "KeyboardToBaseActionProcessorStep",
     "ActionProcessorStep",

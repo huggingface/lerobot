@@ -43,7 +43,7 @@ For a robot whose arm features have a prefix, expose `arm_action_prefix`, for ex
 
 Without a leader arm, `HoldUncommandedJointsProcessorStep` fills missing `.pos` commands using the position observed the first time each joint is uncommanded. It retains that target across subsequent observations and recording phases; resetting the processor clears the targets. This requires valid joint observations and position control that can support the arm. It does not implement a base stop or a balancing controller.
 
-New base input devices can reuse this path by implementing a `Teleoperator` and registering a `BaseActionProcessorStep` under the same choice name as the device. The mapping must declare its output features as well as convert actions. No robot-specific mobile factory or extra top-level CLI flags are needed.
+New base input devices can reuse this path by implementing a `Teleoperator` and registering a `BaseInputMappingStep` under the same choice name as the device. The mapping must declare its output features as well as convert actions. No robot-specific mobile factory or extra top-level CLI flags are needed.
 
 ## Set speeds and enforce robot limits
 

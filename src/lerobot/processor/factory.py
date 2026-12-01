@@ -24,7 +24,7 @@ from lerobot.configs.policies import PreTrainedConfig
 from lerobot.lerobot_types import PolicyAction, RobotAction, RobotObservation
 from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PREPROCESSOR_DEFAULT_NAME
 
-from .base_action_processor import BaseActionProcessorStep
+from .base_input_mapping import BaseInputMappingStep
 from .batch_processor import AddBatchDimensionProcessorStep
 from .converters import (
     batch_to_transition,
@@ -73,7 +73,7 @@ def make_default_teleop_action_processor(
             arm, prefix = teleop.devices[1]
             teleop.devices[1] = (arm, prefix or getattr(robot, "arm_action_prefix", ""))
         base = teleop.devices[0][0]
-        mapping_type = BaseActionProcessorStep.get_known_choices().get(base.name)
+        mapping_type = BaseInputMappingStep.get_known_choices().get(base.name)
         mapping = teleop.mapping
         if mapping is None:
             mapping = mapping_type() if mapping_type is not None else None

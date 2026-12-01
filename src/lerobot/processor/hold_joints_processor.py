@@ -30,12 +30,12 @@ class HoldUncommandedJointsProcessorStep(RobotActionProcessorStep):
     Targets persist across recording/reset phases; ``reset()`` re-latches, e.g. after policy control.
     """
 
-    joint_names: tuple[str, ...] = ()
+    joint_position_keys: tuple[str, ...] = ()
     _targets: RobotAction = field(default_factory=dict, init=False, repr=False)
 
     def action(self, action: RobotAction) -> RobotAction:
         observation = self.transition.get(TransitionKey.OBSERVATION) or {}
-        for name in self.joint_names:
+        for name in self.joint_position_keys:
             if name not in action:
                 action[name] = self._targets.setdefault(name, observation[name])
         return action
@@ -44,7 +44,7 @@ class HoldUncommandedJointsProcessorStep(RobotActionProcessorStep):
         self._targets.clear()
 
     def get_config(self) -> dict[str, Any]:
-        return {"joint_names": list(self.joint_names)}
+        return {"joint_position_keys": list(self.joint_position_keys)}
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
@@ -53,6 +53,9 @@ class HoldUncommandedJointsProcessorStep(RobotActionProcessorStep):
             **features,
             PipelineFeatureType.ACTION: {
                 **features.get(PipelineFeatureType.ACTION, {}),
-                **{name: PolicyFeature(type=FeatureType.ACTION, shape=(1,)) for name in self.joint_names},
+                **{
+                    name: PolicyFeature(type=FeatureType.ACTION, shape=(1,))
+                    for name in self.joint_position_keys
+                },
             },
         }

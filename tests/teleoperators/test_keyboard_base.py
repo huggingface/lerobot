@@ -18,7 +18,7 @@ import draccus
 import pytest
 
 from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
-from lerobot.processor import BaseActionProcessorStep, RobotProcessorPipeline
+from lerobot.processor import BaseInputMappingStep, RobotProcessorPipeline
 from lerobot.processor.converters import robot_action_observation_to_transition, transition_to_robot_action
 from lerobot.processor.hold_joints_processor import HoldUncommandedJointsProcessorStep
 from lerobot.processor.keyboard_base_processor import (
@@ -89,7 +89,7 @@ def test_features_and_serialization_preserve_arm_and_held_channels(tmp_path):
         KeyboardToBaseActionProcessorStep(
             layout="azerty", key_bindings={**default_base_key_bindings("azerty"), "forward": "i"}
         ),
-        HoldUncommandedJointsProcessorStep(("arm_joint.pos", "gripper.pos")),
+        HoldUncommandedJointsProcessorStep(joint_position_keys=("arm_joint.pos", "gripper.pos")),
     )
     feature = PolicyFeature(type=FeatureType.ACTION, shape=(1,))
     features = pipeline.transform_features({PipelineFeatureType.ACTION: {"arm_joint.pos": feature}})
@@ -117,7 +117,7 @@ def test_features_and_serialization_preserve_arm_and_held_channels(tmp_path):
 def test_layout_cli_mapping_and_session_copy(layout, keys):
     @dataclass
     class Config:
-        mapping: BaseActionProcessorStep = field(default_factory=KeyboardToBaseActionProcessorStep)
+        mapping: BaseInputMappingStep = field(default_factory=KeyboardToBaseActionProcessorStep)
 
     config = draccus.parse(Config, args=[f"--mapping.layout={layout}"])
     mapping = replace(config.mapping)

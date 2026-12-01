@@ -19,19 +19,19 @@ from typing import Any
 import draccus
 
 from lerobot.lerobot_types import RobotAction
-from lerobot.processor.base_action_processor import BaseActionProcessorStep
+from lerobot.processor.base_input_mapping import BaseInputMappingStep
 
 from .config import TeleoperatorConfig
 from .teleoperator import Teleoperator
 
 
-class DeviceConfig(TeleoperatorConfig, draccus.ChoiceRegistry):
+class _LeafTeleoperatorConfig(TeleoperatorConfig, draccus.ChoiceRegistry):
     """Exclude composites from child choices to keep Draccus CLI expansion finite."""
 
     @classmethod
     def __subclasshook__(cls, subclass: type) -> bool:
         # Draccus uses isinstance to encode optional child configs with their type tags.
-        if cls is DeviceConfig:
+        if cls is _LeafTeleoperatorConfig:
             return TeleoperatorConfig in subclass.__mro__ and subclass is not CompositeTeleoperatorConfig
         return NotImplemented
 
@@ -51,10 +51,10 @@ class DeviceConfig(TeleoperatorConfig, draccus.ChoiceRegistry):
 @TeleoperatorConfig.register_subclass("composite")
 @dataclass(kw_only=True)
 class CompositeTeleoperatorConfig(TeleoperatorConfig):
-    base: DeviceConfig
-    arm: DeviceConfig | None = None
+    base: _LeafTeleoperatorConfig
+    arm: _LeafTeleoperatorConfig | None = None
     # Defaults to the mapping registered for the base input.
-    mapping: BaseActionProcessorStep | None = None
+    mapping: BaseInputMappingStep | None = None
 
 
 class CompositeTeleoperator(Teleoperator):
