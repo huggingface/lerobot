@@ -26,6 +26,9 @@ from functools import cached_property
 import numpy as np
 import pytest
 
+# The server records episodes with LeRobotDataset: without the `dataset` extra this module is skipped, not an error.
+pytest.importorskip("datasets")
+
 from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.robot_server import MoveStatus, RobotClient
