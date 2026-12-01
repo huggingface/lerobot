@@ -25,6 +25,8 @@ class _Architecture:
     ffn_hidden_size: int
     num_layers: int
     num_attention_heads: int
+    ffn_activation: str = "swiglu"
+    zero_condition_time: bool = False
     hidden_size_per_attention_head: int = 128
     patch_size: int = 1
     v_in_channels: int = 48
@@ -56,6 +58,10 @@ class _Architecture:
         return cls(**values)
 
     def __post_init__(self):
+        if self.ffn_activation not in ("swiglu", "reglu"):
+            raise ValueError("ffn_activation must be swiglu or reglu")
+        if type(self.zero_condition_time) is not bool:
+            raise ValueError("zero_condition_time must be a boolean")
         d = self.hidden_size_per_attention_head
         if self.hidden_size != self.num_attention_heads * d:
             raise ValueError("hidden_size must equal num_attention_heads * hidden_size_per_attention_head")
@@ -175,7 +181,7 @@ def _rtc_qk(x, norm, rotary):
     tokens = x.transpose(1, 2)
     if rotary is None:
         return operators.affine_rms(tokens, norm.weight, norm.eps).transpose(1, 2)
-    if operators.use_triton_rms(tokens):
+    if not torch.is_grad_enabled() and operators.use_triton_rms(tokens):
         from .reference.rms import scaled_rms_forward
 
         cos, sin, partner = rotary
@@ -187,6 +193,7 @@ def _rtc_qk(x, norm, rotary):
 class _Stream(nn.Module):
     def __init__(self, cfg: _Architecture, *, output: bool, reference_inference: bool):
         super().__init__()
+        self.ffn_activation = cfg.ffn_activation
         self._inference_swiglu = reference_swiglu if reference_inference else inference_swiglu
         self.num_heads = cfg.num_attention_heads
         self.qkv = nn.Linear(cfg.hidden_size, 3 * cfg.hidden_size, bias=False)
@@ -210,6 +217,9 @@ class _Stream(nn.Module):
 
     def mlp(self, x: Tensor) -> Tensor:
         packed = self.up(x)
+        if self.ffn_activation == "reglu":
+            gate, content = packed.chunk(2, dim=-1)
+            return self.down(torch.where(gate > 0, gate.float() * content.float(), 0.0).to(packed.dtype))
         if not self.training and packed.dtype in (torch.float16, torch.bfloat16):
             return self.down(self._inference_swiglu(packed))
         gate, content = packed.chunk(2, dim=-1)
@@ -241,6 +251,11 @@ def _residual(x, attended, modulation, mlp, trained_rtc=False):
         offset=0,
         trained_rtc=trained_rtc,
     )
+
+
+def _video_time_projection(layer, time, frame_ids):
+    values = layer(time)
+    return values if frame_ids is None else values[:, frame_ids]
 
 
 class _Block(nn.Module):
@@ -323,11 +338,25 @@ class _Block(nn.Module):
             )
         return video.projection(dx), action.projection(da), dc if self.last else text.projection(dc)
 
-    def forward(self, x, a, c, tv, ta, video_rope, action_rope, caption_mask, conditions, trained_rtc=False):
+    def forward(
+        self,
+        x,
+        a,
+        c,
+        tv,
+        ta,
+        tc,
+        frame_ids,
+        video_rope,
+        action_rope,
+        caption_mask,
+        conditions,
+        trained_rtc=False,
+    ):
         video, action, text = self.streams
-        xm = video.modulation(tv).chunk(4, dim=-1)
+        xm = _video_time_projection(video.modulation, tv, frame_ids).chunk(4, dim=-1)
         am = action.modulation(ta).chunk(4, dim=-1)
-        cm = text.modulation(tv).chunk(4, dim=-1)
+        cm = text.modulation(tc).chunk(4, dim=-1)
         dx, da, dc = self._attention(
             _modulate(x, xm[0], trained_rtc=trained_rtc),
             _modulate(a, am[0], trained_rtc=trained_rtc),
@@ -352,8 +381,9 @@ class _OutputHead(nn.Module):
             nn.init.zeros_(linear.weight)
             nn.init.zeros_(linear.bias)
 
-    def forward(self, x: Tensor, time: Tensor, trained_rtc=False) -> Tensor:
-        return self.output(_modulate(x, self.scale(time), trained_rtc=trained_rtc))
+    def forward(self, x: Tensor, time: Tensor, trained_rtc=False, frame_ids=None) -> Tensor:
+        scale = _video_time_projection(self.scale, time, frame_ids)
+        return self.output(_modulate(x, scale, trained_rtc=trained_rtc))
 
 
 class Motubrain2Transformer(nn.Module):
@@ -467,18 +497,25 @@ class Motubrain2Transformer(nn.Module):
         force_drop_ids: bool | Tensor | None = None,
         video_frame_positions: Tensor | None = None,
         video_positions: Tensor | None = None,
+        video_frame_ids: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Use [B,V,T,H,W,P²C] video, [B,A,Din] actions, and [B,L,E] captions.
 
         Packed inference uses [B,N,P²C] tokens with explicit [N,3] positions and token-level view IDs.
-        Times are in [0,1]. Video and captions share a per-example time. Action times
+        Times are in [0,1]. With zero_condition_time, video uses one time per camera frame
+        and text uses time zero. Otherwise video and text share a per-example time. Action times
         may also be [B,A] for checkpoints trained with clean RTC prefixes. Boolean
         caption masks mark valid tokens; geometry features are keyed by one-based layer.
         """
         if video.ndim != (6 if video_positions is None else 3) or action.ndim != 3 or caption.ndim != 3:
             raise ValueError("Expected video [B,V,T,H,W,P²C], action [B,A,Din], caption [B,L,E]")
         batch, views = video.shape[:2]
-        if caption.shape[0] != batch or action.shape[0] != batch or video_time.shape != (batch,):
+        if self.config.zero_condition_time:
+            if video_time.ndim != 2 or video_time.shape[0] != batch or video_frame_ids is None:
+                raise ValueError("Frame conditioning requires video_time [B,F] and video_frame_ids [N]")
+        elif video_time.shape != (batch,) or video_frame_ids is not None:
+            raise ValueError("Sample conditioning requires one video time per example")
+        if caption.shape[0] != batch or action.shape[0] != batch:
             raise ValueError("Video, action, caption and video_time must have the same batch size")
         if action_time.shape not in ((batch,), action.shape[:2]):
             raise ValueError("action_time must be [B] or [B,A]")
@@ -506,7 +543,9 @@ class Motubrain2Transformer(nn.Module):
         action_rope = _rope(
             (action_positions,), self.config.audio_rope_axes, self.config.hidden_size_per_attention_head
         )
-        trained_rtc = video_positions is not None and action_time.ndim == 2 and not self.training
+        trained_rtc = not self.training and (
+            self.config.zero_condition_time or (video_positions is not None and action_time.ndim == 2)
+        )
 
         def embed(layer, values):
             values = values.to(layer[0].weight.dtype)
@@ -523,14 +562,37 @@ class Motubrain2Transformer(nn.Module):
         x = x.reshape(batch, -1, x.shape[-1])
         a = embed(self.action_input, action)
         c = self._embed_caption(caption, force_drop_ids)
-        if action_time.ndim == 1:
+        if video_frame_ids is not None:
+            if video_frame_ids.shape != (x.shape[1],) or video_frame_ids.dtype != torch.long:
+                raise ValueError("video_frame_ids must contain one int64 frame index per video token")
+            tv = self._embed_time(video_time.flatten()).reshape(batch, video_time.shape[1], -1)
+            tc = self._embed_time(video_time.new_zeros(batch)).unsqueeze(1)
+            if action_time.ndim == 1:
+                action_time = action_time[:, None].expand(-1, action.shape[1])
+            ta = self._embed_time(action_time.reshape(-1)).reshape(batch, action.shape[1], -1)
+        elif action_time.ndim == 1:
             times = torch.stack((video_time, action_time), dim=1)
             embeddings = self._embed_time(times.flatten()).unflatten(0, (batch, 2))
             tv, ta = embeddings.split(1, dim=1)
+            tc = tv
         else:
             tv = self._embed_time(video_time[:, None])
             ta = self._embed_time(action_time)
+            tc = tv
         for block in self.blocks:
-            x, a, c = block(x, a, c, tv, ta, video_rope, action_rope, caption_mask, conditions, trained_rtc)
-        x, a = self.video_output(x, tv, trained_rtc), self.action_output(a, ta, trained_rtc)
+            x, a, c = block(
+                x,
+                a,
+                c,
+                tv,
+                ta,
+                tc,
+                video_frame_ids,
+                video_rope,
+                action_rope,
+                caption_mask,
+                conditions,
+                trained_rtc,
+            )
+        x, a = self.video_output(x, tv, trained_rtc, video_frame_ids), self.action_output(a, ta, trained_rtc)
         return x.reshape(video.shape).float(), a.float()

@@ -157,3 +157,41 @@ def test_reject_unknown_model_or_rope_options():
         Motubrain2Transformer(
             architecture(audio_rope_axes=[{"dim_range": [0, 16], "base": 256, "pairs": [0, 4]}])
         )
+
+
+def test_frame_conditioning_uses_camera_frames_and_zero_text_time():
+    from lerobot.policies.motubrain2.training import _frame_layout
+
+    clips = [torch.empty(2, 1, 1, 2, 4), torch.empty(2, 1, 1, 1, 4)]
+    ids, observed = _frame_layout(clips, 1)
+    assert ids.tolist() == [0, 0, 1, 1, 2, 3]
+    assert observed.tolist() == [True, False, True, False]
+    model = Motubrain2Transformer(architecture(zero_condition_time=True, action_conditions={})).eval()
+    times = torch.tensor([[0.0, 1.0, 0.0, 1.0], [0.0, 0.5, 0.0, 0.5]])
+    actions = torch.tensor([0.25, 0.75])
+    embeddings = []
+    for stream in model.blocks[0].streams:
+        stream.modulation.register_forward_pre_hook(lambda _, args: embeddings.append(args[0]))
+    with torch.no_grad():
+        model(
+            torch.randn(2, 6, 4),
+            torch.randn(2, 3, 14),
+            torch.randn(2, 4, 8),
+            times,
+            actions,
+            video_positions=torch.zeros(6, 3, dtype=torch.long),
+            video_frame_ids=ids,
+            view_ids=torch.tensor([0, 0, 0, 0, 1, 1]),
+        )
+        tv, ta, tc = embeddings
+        torch.testing.assert_close(tv, model._embed_time(times.flatten()).reshape(2, 4, -1))
+        torch.testing.assert_close(ta, model._embed_time(actions.repeat_interleave(3)).reshape(2, 3, -1))
+        torch.testing.assert_close(tc, model._embed_time(torch.zeros(2))[:, None])
+
+
+def test_reglu_preserves_checkpoint_gates():
+    stream = Motubrain2Transformer(architecture(ffn_activation="reglu")).blocks[0].streams[0]
+    stream.up = stream.down = torch.nn.Identity()
+    packed = torch.tensor([[-1.0, 0.0, 0.5, -3.0, -4.0, -2.0]])
+    expected = torch.tensor([[0.0, 0.0, -1.0]])
+    assert torch.equal(stream.mlp(packed).view(torch.uint8), expected.view(torch.uint8))

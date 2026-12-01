@@ -54,7 +54,7 @@ def use_triton_rms(x):
 
 def scaled_rms(x, scale, offset, *, packed):
     # Packed RTC tokens add the offset in FP32 before rounding to the compute dtype.
-    if packed and use_triton_rms(x):
+    if packed and not torch.is_grad_enabled() and use_triton_rms(x):
         from .rms import scaled_rms_forward
 
         return scaled_rms_forward(x, scale, offset)

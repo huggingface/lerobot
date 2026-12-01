@@ -18,6 +18,21 @@ def _model_action(action: Tensor, mask: Tensor, concat: bool) -> Tensor:
     return torch.cat((action, mask.to(action.dtype)), dim=-1) if concat else action
 
 
+def _frame_layout(prefixes, future_frames):
+    """Index tokens by camera and frame so AdaLN projects once per actual frame."""
+    device = prefixes[0].device
+    sizes, observed = [], []
+    for clip in prefixes:
+        prefix, height, width = clip.shape[1:4]
+        frames = prefix + future_frames
+        sizes.extend([height * width] * frames)
+        observed.extend([True] * prefix + [False] * future_frames)
+    frame_ids = torch.arange(len(sizes), device=device).repeat_interleave(
+        torch.tensor(sizes, device=device), output_size=sum(sizes)
+    )
+    return frame_ids, torch.tensor(observed, device=device)
+
+
 def flow_loss(
     dit: nn.Module,
     video: Tensor,
@@ -88,16 +103,23 @@ def flow_loss(
         action_time = action_time[:, None] * suffix
         action_valid = action_mask & suffix.unsqueeze(-1)
     noisy_action = torch.lerp(actions, action_noise, action_time.reshape(b, -1, 1))
+    model_video_time = video_time
+    frame_args = {}
+    if getattr(getattr(dit, "config", None), "zero_condition_time", False) is True:
+        ids, observed = _frame_layout(video[:, :, :prefix_frames].unbind(1), t - prefix_frames)
+        frame_args["video_frame_ids"] = ids
+        model_video_time = video_time[:, None].expand(-1, len(observed)).masked_fill(observed, 0)
     pred_video, pred_action = dit(
         noisy_video,
         _model_action(noisy_action, action_mask, action_mask_concat),
         text,
-        video_time,
+        model_video_time,
         action_time,
         caption_mask=text_mask,
         action_conditions=action_conditions,
         view_ids=view_ids,
         video_frame_positions=video_frame_positions,
+        **frame_args,
     )
     frame_mask = future
     if video_valid is not None:
@@ -253,10 +275,15 @@ def sample_actions(
         generator = torch.Generator(device=device).manual_seed(seed)
     vg, ag = _grid(steps, video_shift, device), _grid(steps, action_shift, device)
     uniform_steps = None
-    if packed and sampler == "euler" and video_shift == action_shift == 1:
+    frame_conditioned = getattr(getattr(dit, "config", None), "zero_condition_time", False) is True
+    if packed and not frame_conditioned and sampler == "euler" and video_shift == action_shift == 1:
         uniform_steps = steps
         vg = ag = torch.tensor([1 - i / steps for i in range(steps + 1)], device=device)
     packed_kwargs = {}
+    frame_observed = None
+    if frame_conditioned:
+        prefixes = video_prefix if packed else first.unbind(1)
+        packed_kwargs["video_frame_ids"], frame_observed = _frame_layout(prefixes, future_frames)
     if packed:
         video, positions, observed, query, view_ids = _pack_views(
             video_prefix, future_frames, view_ids, dit.config.multiview_rope_mode, generator
@@ -300,6 +327,8 @@ def sample_actions(
 
     for i in range(steps):
         video_time = (vg[i] if i < video_steps else vg[0]).expand(b)
+        if frame_observed is not None:
+            video_time = video_time[:, None].expand(-1, len(frame_observed)).masked_fill(frame_observed, 0)
         action_time = ag[i].expand(b)
         if locked:
             action_time = action_time[:, None].expand(b, h).clone()

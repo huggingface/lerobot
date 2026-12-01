@@ -143,6 +143,8 @@ def _read_benchmark_architecture(cfg: Motubrain2Config, path: Path) -> None:
         "v_in_channels": model["video_dim"],
         "action_dim": model["action_dim"],
         "action_mask_concat": model["mask_embedding"],
+        "ffn_activation": model.get("ffn_activation", "swiglu"),
+        "zero_condition_time": model.get("zero_condition_time", False),
         "bridge_layer_range": [model["bridge_start"], model["bridge_end"]],
         "v2a": model["directional"],
         "view_embed_names": names,

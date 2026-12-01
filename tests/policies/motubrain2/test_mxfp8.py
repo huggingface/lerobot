@@ -53,7 +53,8 @@ def test_quantized_only_bundle_requires_explicit_opt_in(tiny_bundle):
         Motubrain2Policy.from_pretrained(tiny_bundle, device="cpu")
 
 
-def test_factory_preserves_native_quantized_storage(tiny_bundle, monkeypatch):
+@pytest.mark.parametrize("matching_architecture", [True, False])
+def test_factory_preserves_native_quantized_storage(tiny_bundle, monkeypatch, matching_architecture):
     native = pytest.importorskip("motubrain2.inference.mxfp8_bundle")
     cfg = PreTrainedConfig.from_pretrained(tiny_bundle, cli_overrides=["--mxfp8=true"])
     cfg.architecture.update(hidden_size=128, hidden_size_per_attention_head=128)
@@ -79,8 +80,15 @@ def test_factory_preserves_native_quantized_storage(tiny_bundle, monkeypatch):
         assert path == directory and device == "cpu"
         return trunk
 
+    if not matching_architecture:
+        trunk.config.ffn_activation = "reglu"
+        trunk.config.zero_condition_time = True
     monkeypatch.setattr(native, "load_bundle", load_bundle)
     env = SimpleNamespace(features=cfg.input_features | cfg.output_features, features_map={})
+    if not matching_architecture:
+        with pytest.raises(ValueError, match="Re-export the native checkpoint"):
+            make_policy(cfg, env_cfg=env)
+        return
     expected = {key: value.view(torch.uint8).clone() for key, value in layer.named_buffers()}
     policy = make_policy(cfg, env_cfg=env)
     policy.to(dtype=torch.bfloat16)

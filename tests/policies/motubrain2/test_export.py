@@ -91,8 +91,12 @@ def test_published_benchmark_memory_profile(name, horizon, dim):
         assert cfg.image_size == (512, 512) and cfg.inference_steps == 4
 
 
-@pytest.mark.parametrize("wire_dim", [25, 16], ids=["astribot", "piper"])
-def test_export_robot_from_release(tmp_path, wire_dim):
+@pytest.mark.parametrize(
+    ("wire_dim", "conditioning"),
+    [(25, {}), (16, {}), (25, {"ffn_activation": "reglu", "zero_condition_time": True})],
+    ids=["astribot", "piper", "nano-astribot"],
+)
+def test_export_robot_from_release(tmp_path, wire_dim, conditioning):
     names = ["cam_high", "cam_left_wrist", "cam_right_wrist"]
     views = [
         {"name": name, "view_id": index, "source": f"camera{index}", "area": 120000 if index == 0 else 30000}
@@ -133,6 +137,7 @@ def test_export_robot_from_release(tmp_path, wire_dim):
         "bridge_start": 0,
         "bridge_end": 1,
         "action_frequency_scale": 0.125,
+        **conditioning,
     }
     recipe = {"solver": "cm", "steps": 4, "video_shift": 6.0, "action_shift": 1.0}
     for name, contents in (("config", metadata), ("sampling", recipe), ("profile", profile), ("norm", stats)):
@@ -163,6 +168,8 @@ def test_export_robot_from_release(tmp_path, wire_dim):
     assert restored.geometry_layer_map == {1: 10} and restored.inference_steps == 4
     assert restored.reference_rtc and restored.rtc_config is None
     assert restored.input_features["observation.state"].shape == restored.action_feature.shape == (wire_dim,)
+    assert restored.architecture["ffn_activation"] == conditioning.get("ffn_activation", "swiglu")
+    assert restored.architecture["zero_condition_time"] == conditioning.get("zero_condition_time", False)
     assert restored.architecture["action_dim"] == 55
     controller = destination / "assets/controller"
     assert json.loads((controller / restored.controller_profile).read_text()) == action

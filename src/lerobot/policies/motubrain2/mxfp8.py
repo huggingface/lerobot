@@ -19,6 +19,13 @@ def load_mxfp8(dit: nn.Module, directory: Path, *, device, recipe) -> None:
         raise ImportError("Install Motubrain 2.0 with its mxfp8 extra for offline MXFP8 inference") from exc
 
     native = load_bundle(directory, device=device)
+    if (dit.config.ffn_activation, dit.config.zero_condition_time) != (
+        getattr(native.config, "ffn_activation", "swiglu"),
+        getattr(native.config, "zero_condition_time", False),
+    ):
+        raise ValueError(
+            "MXFP8 architecture differs from the LeRobot policy. Re-export the native checkpoint."
+        )
     sampling = json.loads((directory / "sampling.json").read_text())
     if recipe != {
         "sampler": {"cm": "cm4", "euler": "euler"}[sampling["solver"]],
