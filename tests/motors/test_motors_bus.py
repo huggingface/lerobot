@@ -578,6 +578,18 @@ def test_unnormalize_degrees_is_bounded_to_the_calibrated_range(degrees_bus, deg
     assert degrees_bus._unnormalize({1: degrees}) == {1: step}
 
 
+@pytest.mark.parametrize("degrees", [float("nan"), float("inf"), float("-inf")])
+def test_unnormalize_degrees_refuses_a_non_finite_goal(degrees_bus, degrees):
+    with pytest.raises(ValueError, match=r"motor 'dummy' must be finite"):
+        degrees_bus._unnormalize({1: degrees})
+
+
+def test_sync_write_refuses_a_non_finite_degrees_goal(degrees_bus):
+    with pytest.raises(ValueError):
+        degrees_bus.sync_write("Goal_Position", {"dummy": float("nan")})
+    assert degrees_bus._bus.sync_writes == []
+
+
 def test_normalize_degrees_reports_a_position_outside_the_range(degrees_bus):
     """Reading is not bounded: a joint pushed past its calibrated stop reports its true angle."""
     assert degrees_bus._normalize({1: 3300})[1] == pytest.approx((3300 - 2000) * 360 / 4095)

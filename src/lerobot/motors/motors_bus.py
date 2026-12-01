@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import abc
 import logging
+import math
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -1058,6 +1059,8 @@ class SerialMotorsBus(MotorsBusBase):
                 bounded_val = min(100.0, max(0.0, val))
                 unnormalized_values[id_] = int((bounded_val / 100) * (max_ - min_) + min_)
             elif self.motors[motor].norm_mode is MotorNormMode.DEGREES:
+                if not math.isfinite(val):
+                    raise ValueError(f"Goal for motor '{motor}' must be finite, got {val}.")
                 mid = (min_ + max_) / 2
                 max_res = self.resolution(self._id_to_model(id_)) - 1
                 # Bounded to the calibrated range like the two range modes: a goal past a
