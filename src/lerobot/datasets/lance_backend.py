@@ -43,6 +43,7 @@ import torch
 
 from lerobot.configs.video import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
 from lerobot.streaming.location import hf_dataset_uri
+from lerobot.utils.errors import HubRateLimitError, _translate_hub_rate_limit  # noqa: F401
 from lerobot.utils.import_utils import _lancedb_available, require_package
 
 if TYPE_CHECKING or _lancedb_available:
@@ -63,12 +64,10 @@ from .lance_utils import (  # noqa: F401
     VIDEO_BLOB_COLUMN,
     VIDEO_INDEX_COLUMNS,
     VIDEOS_TABLE,
-    HubRateLimitError,
     _connect,
     _merge_spans,
     _RangeReader,
     _SparseBlobSource,
-    _translate_hub_rate_limit,
     _VideoDecoderLRU,
     build_video_byte_index,
     lance_mp_context,

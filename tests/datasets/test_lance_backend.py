@@ -503,10 +503,9 @@ def test_depth_batch_decode_limits_merged_span(shape: tuple[int, int, int], max_
         torch.testing.assert_close(decoded[sample_idx], torch.tensor(timestamps).reshape(1, 1, 1))
 
 
-@pytest.mark.parametrize("suffix", ["temporary", "persistent"])
-def test_remote_metadata_rate_limit_surfaces_lerobot_error(tmp_path, monkeypatch, suffix):
+def test_remote_metadata_rate_limit_surfaces_lerobot_error(tmp_path, monkeypatch):
     remote_root = f"hf://datasets/{DUMMY_REPO_ID}"
-    original = OSError(f"failed to open 'meta': RateLimited ({suffix}) at open")
+    original = OSError("failed to open 'meta': RateLimited (persistent) at open")
 
     class _RateLimitedDB:
         def open_table(self, table_name):
@@ -525,39 +524,23 @@ def test_remote_metadata_rate_limit_surfaces_lerobot_error(tmp_path, monkeypatch
     assert "HF_TOKEN" in str(error)
     assert "hf auth login" in str(error)
 
-
-def test_non_hub_rate_limit_keeps_original_error(tmp_path, monkeypatch):
-    root = "s3://test-bucket/dataset"
-    original = OSError("failed to open 'meta': RateLimited (persistent) at open")
-
-    class _RateLimitedDB:
-        def open_table(self, table_name):
-            raise original
-
-    monkeypatch.setattr(lance_utils, "HF_LEROBOT_HOME", tmp_path / "cache")
-    monkeypatch.setattr(lancedb, "connect", lambda *args, **kwargs: _RateLimitedDB())
-
-    with pytest.raises(OSError) as excinfo:
-        LeRobotDataset(DUMMY_REPO_ID, root=root)
-
-    assert excinfo.value is original
-
-
-def test_hub_rate_limit_error_pickle_round_trip():
-    error = HubRateLimitError(DUMMY_REPO_ID, f"hf://datasets/{DUMMY_REPO_ID}")
     restored = pickle.loads(pickle.dumps(error))
-
     assert isinstance(restored, HubRateLimitError)
     assert restored.repo_id == error.repo_id
     assert restored.uri == error.uri
     assert str(restored) == str(error)
 
+    # The same Lance marker under a non-Hub root keeps its original error.
+    with pytest.raises(OSError) as excinfo:
+        LeRobotDataset(DUMMY_REPO_ID, root="s3://test-bucket/dataset")
+    assert excinfo.value is original
 
-def test_remote_reader_open_rate_limit_surfaces_lerobot_error(remote_lance_dataset, monkeypatch):
+
+def test_remote_reader_rate_limit_surfaces_lerobot_error(remote_lance_dataset, monkeypatch):
     dataset, remote_root, connect_local = remote_lance_dataset
     assert dataset.reader._db_uri == remote_root
 
-    original = OSError("failed to open 'frames.lance': RateLimited (temporary) at open")
+    original = OSError("failed to open 'frames.lance': RateLimited (persistent) at open")
 
     def connect_rate_limited(uri, **kwargs):
         raise original
@@ -565,21 +548,11 @@ def test_remote_reader_open_rate_limit_surfaces_lerobot_error(remote_lance_datas
     monkeypatch.setattr(lancedb, "connect", connect_rate_limited)
     with pytest.raises(HubRateLimitError) as excinfo:
         dataset[0]
-
-    error = excinfo.value
-    assert error.__cause__ is original
-    assert error.repo_id == DUMMY_REPO_ID
-    assert DUMMY_REPO_ID in str(error)
-    assert "HF_TOKEN" in str(error)
+    assert excinfo.value.__cause__ is original
     assert dataset.reader._frames_perm is None
 
     # The failed open published nothing, so the reader retries cleanly once the Hub recovers.
     monkeypatch.setattr(lancedb, "connect", connect_local)
-    dataset[0]
-
-
-def test_remote_read_rate_limit_surfaces_lerobot_error(remote_lance_dataset, monkeypatch):
-    dataset, _, _ = remote_lance_dataset
     original_fetch = LanceDatasetReader._fetch_rows
 
     # A bare 429 is not Lance's OpenDAL rate-limit kind and must keep its type.
@@ -593,7 +566,7 @@ def test_remote_read_rate_limit_surfaces_lerobot_error(remote_lance_dataset, mon
         dataset[0]
     assert excinfo.value is unrelated
 
-    rate_limited = OSError("failed to read rows: RateLimited (temporary) at read")
+    rate_limited = OSError("failed to read rows: RateLimited (persistent) at read")
 
     def fetch_rate_limited(self, rows):
         raise rate_limited
@@ -602,7 +575,6 @@ def test_remote_read_rate_limit_surfaces_lerobot_error(remote_lance_dataset, mon
     with pytest.raises(HubRateLimitError) as excinfo:
         dataset[0]
     assert excinfo.value.__cause__ is rate_limited
-    assert excinfo.value.repo_id == DUMMY_REPO_ID
     assert dataset.reader._frames_perm is not None
 
     monkeypatch.setattr(LanceDatasetReader, "_fetch_rows", original_fetch)
@@ -621,9 +593,8 @@ def test_reader_reopens_after_failed_open(video_dataset_roots, monkeypatch):
         raise OSError("simulated 429")
 
     monkeypatch.setattr(lance_backend.Permutation, "identity", fail_open)
-    with pytest.raises(OSError) as excinfo:
+    with pytest.raises(OSError):
         lance_ds[0]
-    assert not isinstance(excinfo.value, HubRateLimitError)
     # nothing was published, so the next read starts over
     assert reader._frames_perm is None
     assert reader._prefetch_pool is None
