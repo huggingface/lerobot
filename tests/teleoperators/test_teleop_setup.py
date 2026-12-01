@@ -23,6 +23,7 @@ from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProces
 from lerobot.teleoperators import make_teleoperator_from_config
 from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
+from lerobot.utils.bimanual import BimanualMixin
 from tests.mocks.mock_teleop import MockTeleop, MockTeleopConfig
 
 
@@ -128,3 +129,54 @@ def test_composite_config_round_trip_keeps_child_types_and_mapping():
     assert teleop.mapping.layout == "azerty"
     with pytest.raises(draccus.utils.DecodingError):
         draccus.decode(CompositeTeleoperatorConfig, {"base": {"type": "composite"}})
+
+
+@pytest.fixture
+def bimanual_setup(tmp_path):
+    class BimanualTeleop(BimanualMixin, MockTeleop):
+        pass
+
+    config = MockTeleopConfig(calibration_dir=tmp_path)
+    base = MockTeleop(config)
+    pair = BimanualTeleop(config)
+    pair.left_arm = MockTeleop(config)
+    pair.right_arm = MockTeleop(config)
+    return base, pair, CompositeTeleoperator([(base, ""), (pair, "")])
+
+
+@pytest.mark.parametrize(
+    "opens_right,error_type", [(False, OSError), (True, OSError), (True, KeyboardInterrupt)]
+)
+def test_failed_bimanual_connection_closes_arms_and_base(
+    bimanual_setup, monkeypatch, opens_right, error_type
+):
+    base, pair, teleop = bimanual_setup
+    error = error_type("right arm setup failed")
+
+    def fail_connect(calibrate=True):
+        pair.right_arm._is_connected = opens_right
+        raise error
+
+    monkeypatch.setattr(pair.right_arm, "connect", fail_connect)
+    with pytest.raises(error_type) as caught:
+        teleop.connect()
+    assert caught.value is error
+    assert not base.is_connected
+    assert not pair.left_arm.is_connected
+    assert not pair.right_arm.is_connected
+    teleop.disconnect()
+
+
+def test_bimanual_disconnect_failure_still_closes_other_devices(bimanual_setup):
+    base, pair, teleop = bimanual_setup
+    teleop.connect()
+    with (
+        patch.object(pair.left_arm, "disconnect", side_effect=OSError("left arm close failed")),
+        pytest.raises(OSError, match="left arm close failed"),
+    ):
+        teleop.disconnect()
+    assert not base.is_connected
+    assert not pair.right_arm.is_connected
+    assert pair.left_arm.is_connected and not pair.is_connected
+    pair.disconnect()
+    assert not pair.left_arm.is_connected

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -23,6 +24,8 @@ from lerobot.processor.base_input_mapping import BaseInputMappingStep
 
 from .config import TeleoperatorConfig
 from .teleoperator import Teleoperator
+
+logger = logging.getLogger(__name__)
 
 
 class _LeafTeleoperatorConfig(TeleoperatorConfig, draccus.ChoiceRegistry):
@@ -119,13 +122,26 @@ class CompositeTeleoperator(Teleoperator):
             device.configure()
 
     def connect(self, calibrate: bool = True) -> None:
-        for device, _ in self.devices:
-            device.connect(calibrate=calibrate)
+        try:
+            for device, _ in self.devices:
+                device.connect(calibrate=calibrate)
+        except BaseException:
+            try:
+                self.disconnect()
+            except Exception:
+                logger.exception("Failed to clean up composite connection")
+            raise
 
     def disconnect(self) -> None:
+        errors: list[Exception] = []
         for device, _ in reversed(self.devices):
             if device.is_connected:
-                device.disconnect()
+                try:
+                    device.disconnect()
+                except Exception as exc:
+                    errors.append(exc)
+        if errors:
+            raise errors[0]
 
     def get_action(self) -> RobotAction:
         action: RobotAction = {}
