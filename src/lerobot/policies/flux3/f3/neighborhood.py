@@ -52,7 +52,9 @@ def _neighbors(x: Tensor, windows: list[Tensor]) -> Tensor:
         shape[axis], shape[n + 1 + axis] = windows[axis].shape
         row = row + windows[axis].view(shape) * stride
         stride *= spatial[axis]
-    return x.reshape(batch, -1, dim)[:, row].flatten(n + 2, 2 * n + 1)
+    # ExecuTorch's portable index kernel takes its fast path only for a 1-D index.
+    gathered = x.reshape(batch, -1, dim)[:, row.reshape(-1)]
+    return gathered.reshape(batch, *row.shape, dim).flatten(n + 2, 2 * n + 1)
 
 
 def neighborhood_attention(
