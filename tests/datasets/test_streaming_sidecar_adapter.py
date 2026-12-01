@@ -34,12 +34,21 @@ from tests.test_streaming_sidecar import _write_valid
 pytestmark = pytest.mark.dataset
 
 
-def test_hub_data_root_is_revision_qualified() -> None:
-    meta = SimpleNamespace(repo_id="owner/dataset", revision="a" * 40, subfolder=None)
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
+def test_hub_data_root_is_revision_qualified(tmp_path: Path, subfolder: str | None) -> None:
+    suffix = f"/{subfolder}" if subfolder else ""
+    meta = SimpleNamespace(
+        repo_id="owner/dataset",
+        repo_type="dataset",
+        root=tmp_path / (subfolder or ""),
+        url_root=f"hf://datasets/owner/dataset{suffix}",
+        revision="a" * 40,
+        subfolder=subfolder,
+    )
 
     root = streaming_data_root(meta, requested_root=None, configured_data_root=None)
 
-    assert root == f"hf://datasets/owner/dataset@{'a' * 40}"
+    assert root == f"hf://datasets/owner/dataset@{'a' * 40}{suffix}"
     assert StorageLocation.parse(root).range_backend == "native-http"
 
 
@@ -53,23 +62,39 @@ def test_explicit_bucket_root_is_preserved() -> None:
     assert StorageLocation.parse(root).range_backend == "native-http"
 
 
-def test_bucket_root_is_derived_without_an_override() -> None:
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
+@pytest.mark.parametrize("use_local_cache", [False, True])
+def test_bucket_root_is_derived_without_an_override(
+    tmp_path: Path, subfolder: str | None, use_local_cache: bool
+) -> None:
+    suffix = f"/{subfolder}" if subfolder else ""
+    expected = f"hf://buckets/owner/bucket{suffix}"
     meta = SimpleNamespace(
         repo_id="owner/bucket",
         repo_type="bucket",
-        url_root="hf://buckets/owner/bucket",
+        root=tmp_path / (subfolder or ""),
+        url_root=expected,
         revision="v3.0",
-        subfolder=None,
+        subfolder=subfolder,
     )
 
-    root = streaming_data_root(meta, requested_root=None, configured_data_root=None)
+    root = streaming_data_root(
+        meta, requested_root=tmp_path if use_local_cache else None, configured_data_root=None
+    )
 
-    assert root == "hf://buckets/owner/bucket"
+    assert root == expected
     assert StorageLocation.parse(root).range_backend == "native-http"
 
 
 def test_local_and_generic_remote_roots_use_fsspec(tmp_path: Path) -> None:
-    meta = SimpleNamespace(repo_id="owner/dataset", revision="commit-sha", subfolder=None)
+    meta = SimpleNamespace(
+        repo_id="owner/dataset",
+        repo_type="dataset",
+        root=tmp_path,
+        url_root="hf://datasets/owner/dataset",
+        revision="commit-sha",
+        subfolder=None,
+    )
 
     local = streaming_data_root(meta, requested_root=tmp_path, configured_data_root=None)
 
@@ -106,16 +131,20 @@ def test_bucket_replacement_invalidates_sidecar_even_at_same_size(monkeypatch: p
     assert not second.matches(first)
 
 
-def test_default_hub_root_uses_metadata_snapshot_commit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
+def test_default_hub_root_uses_metadata_snapshot_commit(tmp_path: Path, subfolder: str | None) -> None:
     sha = "a" * 40
+    suffix = f"/{subfolder}" if subfolder else ""
     meta = SimpleNamespace(
         repo_id="owner/dataset",
+        repo_type="dataset",
+        root=tmp_path / "snapshots" / sha / (subfolder or ""),
+        url_root=f"hf://datasets/owner/dataset{suffix}",
         revision="main",
-        root=tmp_path / "snapshots" / sha,
-        subfolder=None,
+        subfolder=subfolder,
     )
     assert streaming_data_root(meta, requested_root=None, configured_data_root=None) == (
-        f"hf://datasets/owner/dataset@{sha}"
+        f"hf://datasets/owner/dataset@{sha}{suffix}"
     )
 
 
