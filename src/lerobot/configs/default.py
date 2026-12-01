@@ -16,9 +16,11 @@
 
 import logging
 from dataclasses import dataclass, field
+from typing import Literal
 
 from lerobot.streaming.episode_pool import StreamingSamplingStrategy
 from lerobot.transforms import ImageTransformsConfig
+from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .video import DEFAULT_DEPTH_UNIT, DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT
@@ -36,14 +38,14 @@ class DatasetConfig:
     # Hub repository type: "dataset" (default) or "bucket" for an HF Storage Bucket
     # (hf://buckets/). Whether a bucket needs streaming=true depends on the dataset's
     # storage format, so that is checked at load time in the dataset factory.
-    repo_type: str = "dataset"
+    repo_type: Literal["dataset", "bucket"] = "dataset"
     # Root directory for a concrete local dataset tree (e.g. 'dataset/path'). If None, local datasets are
     # looked up under $HF_LEROBOT_HOME/repo_id and Hub downloads use a revision-safe cache under $HF_LEROBOT_HOME/hub.
     # With streaming=true, an 'hf://buckets/OWNER/BUCKET' URI is also accepted and implies repo_type="bucket".
-    # With a subfolder, this is the local copy of the repository and the dataset lives in root/subfolder.
+    # With a subfolder, this is the local copy of the repository or local metadata cache and the dataset lives in root/subfolder.
     root: str | None = None
-    # Path of the dataset inside its Hub repository, for repositories that hold several datasets.
-    # Only this folder of the repository is downloaded.
+    # Path of the dataset inside its Hub repository or Storage Bucket, for repositories or buckets that hold several datasets.
+    # Only this folder is downloaded or synced.
     subfolder: str | None = None
     episodes: list[int] | None = None
     # Episode indices to drop (e.g. corrupt or heterogeneous ones). Applied on top of `episodes`.
@@ -89,6 +91,7 @@ class DatasetConfig:
     def __post_init__(self) -> None:
         if self.repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {self.repo_type!r}")
+        validate_dataset_subfolder(self.subfolder)
         if self.streaming and self.storage_options is not None:
             raise ValueError("dataset.storage_options is not supported with dataset.streaming=true.")
         if self.storage_options and any(key.lower() == "revision" for key in self.storage_options):

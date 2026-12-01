@@ -88,6 +88,10 @@ def test_pinned_resolves_dataset_branches_only(monkeypatch: pytest.MonkeyPatch) 
 
 def test_uri_builders() -> None:
     assert hf_dataset_uri("o/d") == "hf://datasets/o/d"
+    assert hf_dataset_uri("o/d", path=None) == "hf://datasets/o/d"
     assert hf_dataset_uri("o/d", SHA) == f"hf://datasets/o/d@{SHA}"
+    assert hf_dataset_uri("o/d", path="a/b") == "hf://datasets/o/d/a/b"
+    assert hf_dataset_uri("o/d", SHA, "/a/b/") == f"hf://datasets/o/d@{SHA}/a/b"
     assert hf_bucket_uri("o/b") == "hf://buckets/o/b"
+    assert hf_bucket_uri("o/b", None) == "hf://buckets/o/b"
     assert hf_bucket_uri("o/b", "/meta/") == "hf://buckets/o/b/meta"
