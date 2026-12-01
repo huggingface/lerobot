@@ -637,6 +637,33 @@ class TestConcatenateVideoFiles:
         assert info["video.codec"] == "av1"
         assert info["video.pix_fmt"] == "yuv420p"
 
+    @pytest.mark.parametrize("retimed_index", [0, 1])
+    def test_inputs_with_different_time_bases(self, tmp_path, retimed_index):
+        """A later input with another time base keeps correct timestamps (#5576)."""
+        inputs = [TEST_ARTIFACTS_DIR / "clip_6frames.mp4", TEST_ARTIFACTS_DIR / "clip_4frames.mp4"]
+        retimed = tmp_path / "retimed.mp4"
+        with (
+            av.open(str(inputs[retimed_index])) as src,
+            av.open(str(retimed), mode="w", options={"video_track_timescale": "90000"}) as dst,
+        ):
+            out_stream = dst.add_stream_from_template(template=src.streams.video[0], opaque=True)
+            for packet in src.demux(video=0):
+                if packet.dts is None:
+                    continue
+                packet.stream = out_stream
+                dst.mux(packet)
+        inputs[retimed_index] = retimed
+        with av.open(str(retimed)) as container:
+            assert container.streams.video[0].time_base == Fraction(1, 90000)
+
+        out = tmp_path / "out.mp4"
+        concatenate_video_files(inputs, out)
+
+        with av.open(str(out)) as container:
+            frames = list(container.decode(video=0))
+        assert len(frames) == 10
+        assert [frame.time for frame in frames] == pytest.approx([i / 30 for i in range(10)], abs=1e-3)
+
     def test_compatibility_check_raises_on_different_codec(self, tmp_path):
         with pytest.raises(ValueError):
             concatenate_video_files(
