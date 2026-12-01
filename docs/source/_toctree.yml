@@ -121,6 +121,8 @@
     title: Policy Deployment (lerobot-rollout)
   - local: remote_inference
     title: Remote Inference
+  - local: robot_server
+    title: Robot Server
   - local: rtc
     title: Real-Time Chunking (RTC)
   title: "Inference"
