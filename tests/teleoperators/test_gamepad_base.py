@@ -84,7 +84,7 @@ def test_gamepad_and_leader_commands_are_combined_and_sticks_return_to_neutral(t
             assert pipeline((teleop.get_action(), {"arm_joint.pos": 8.0})) == {
                 "x.vel": 0.2,
                 "y.vel": 0.0,
-                "theta.vel": -15.0,
+                "theta.vel": -20.0,
                 "arm_joint.pos": 12.0,
             }
             assert pipeline((teleop.get_action(), {"arm_joint.pos": 5.0})) == {
@@ -152,7 +152,7 @@ def test_saved_pipeline_replaces_delta_features_and_restores_speed_settings(tmp_
     "kind,options,action,speed",
     [
         ("keyboard", [], {"w": None}, 0.1),
-        ("gamepad", [], {"delta_x": 1.0, "delta_y": 0.0, "delta_z": 0.0}, 0.1),
+        ("gamepad", [], {"delta_x": 1.0, "delta_y": 0.0, "delta_z": 0.0}, 0.3),
         (
             "gamepad",
             ["--teleop.mapping.type=gamepad", "--teleop.mapping.linear_speed=0.2"],

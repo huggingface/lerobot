@@ -35,8 +35,8 @@ class GamepadToBaseActionProcessorStep(BaseInputMappingStep):
     bounded by linear_speed even when both axes are fully deflected.
     """
 
-    linear_speed: float = 0.1
-    angular_speed: float = 30.0
+    linear_speed: float = 0.3
+    angular_speed: float = 40.0
 
     def __post_init__(self) -> None:
         if any(not math.isfinite(speed) or speed < 0 for speed in (self.linear_speed, self.angular_speed)):
