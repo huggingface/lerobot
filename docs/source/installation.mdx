@@ -137,7 +137,7 @@ The base `lerobot` package is small on purpose. You add **extras**, named in squ
 | Follow the tutorial with an SO-100 or SO-101 | `pip install 'lerobot[core_scripts,training,feetech]'`                                                                                         |
 | Follow the tutorial with a Koch or OMX arm   | `pip install 'lerobot[core_scripts,training,dynamixel]'`                                                                                       |
 | Follow the tutorial with another robot       | `pip install 'lerobot[core_scripts,training]'`, plus your robot's extra from [Your robot's settings](./setup_your_robot)                       |
-| Try LeRobot without a robot                  | `pip install 'lerobot[dataset,pusht,diffusion,evaluation]'` (see [Try it without a robot](./quickstart))                                       |
+| Try LeRobot without a robot                  | `pip install 'lerobot[dataset,evaluation]' 'mujoco==4.0.1'` (see [Try it without a robot](./quickstart))                                       |
 | Train a policy on a dataset from the Hub     | `pip install 'lerobot[training]'`, plus the policy's extra if its page lists one (for example `smolvla`)                                       |
 | Evaluate policies on a simulation benchmark  | `pip install 'lerobot[evaluation]'`, plus the benchmark's extra and the policy's extra (for example `'lerobot[evaluation,metaworld,smolvla]'`) |
 | Everything                                   | `pip install 'lerobot[all]'`                                                                                                                   |

@@ -19,11 +19,12 @@ What does carry over is everything you learn about the workflow: recording, trai
 
 | If you want to…                                       | Use                                                                                                      |
 | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Watch a trained policy work, in 15 minutes            | **SO-101 blue cube**, in [Try it without a robot](./quickstart)                                          |
 | Train and evaluate your first policy, without a robot | **PushT**, in [Train and evaluate in simulation](./train_in_sim)                                         |
 | Evaluate a pretrained VLA, or reproduce a paper       | **[LIBERO](./libero)**: most policy pages show results on it                                             |
 | Test a policy on two-arm tasks                        | **ALOHA** for a quick start, **[RoboTwin 2.0](./robotwin)** for a large benchmark                        |
 | Practise reinforcement learning                       | **gym_hil**, in [Practice RL in simulation](./hilserl_sim)                                               |
-| Use your SO-101 leader arm with a simulated SO-101    | The **SO-101 tabletop** simulation on the Hub, in [Share a simulation on the Hub (EnvHub)](./envhub)     |
+| Use your SO-101 leader arm with a simulated SO-101    | **SO-101 blue cube**, in [Try it without a robot](./quickstart) ("Go further")                           |
 | Evaluate on real robots instead                       | **[RoboColosseum](./robocolosseum)**, a benchmark run on real robots                                     |
 | Add your own simulation                               | [Share a simulation on the Hub (EnvHub)](./envhub), or [Add a simulation benchmark](./adding_benchmarks) |
 
@@ -34,12 +35,13 @@ What does carry over is everything you learn about the workflow: recording, trai
 
 ### To learn and practise
 
-| Simulation                  | Robot and task                                                        | Install          | Requirements                    |
-| --------------------------- | --------------------------------------------------------------------- | ---------------- | ------------------------------- |
-| PushT                       | A dot pushes a T-shaped block onto a target, in 2D                    | `pusht`          | Any computer (a GPU to train)   |
-| ALOHA                       | Two arms insert a peg into a socket, or pass a cube between them      | `aloha`          | -                               |
-| [gym_hil](./hilserl_sim)    | A Franka arm picks up a cube, for reinforcement learning              | `hilserl`        | NVIDIA GPU, gamepad or keyboard |
-| [SO-101 tabletop](./envhub) | An SO-101 arm with cubes and a box; your real leader arm can drive it | `remote`, Docker | Docker with GPU access          |
+| Simulation                       | Robot and task                                                                    | Install                   | Requirements                    |
+| -------------------------------- | --------------------------------------------------------------------------------- | ------------------------- | ------------------------------- |
+| [SO-101 blue cube](./quickstart) | An SO-101 arm puts a blue cube in a box, in 3D; your real leader arm can drive it | none: add `mujoco==4.0.1` | LeRobot 0.7.1 or newer          |
+| PushT                            | A dot pushes a T-shaped block onto a target, in 2D                                | `pusht`                   | Any computer (a GPU to train)   |
+| ALOHA                            | Two arms insert a peg into a socket, or pass a cube between them                  | `aloha`                   | -                               |
+| [gym_hil](./hilserl_sim)         | A Franka arm picks up a cube, for reinforcement learning                          | `hilserl`                 | NVIDIA GPU, gamepad or keyboard |
+| [SO-101 tabletop](./envhub)      | An SO-101 arm with cubes and a box; your real leader arm can drive it             | `remote`, Docker          | Docker with GPU access          |
 
 ### Benchmarks
 
