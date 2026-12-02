@@ -289,8 +289,12 @@ def register_third_party_plugins() -> None:
             attempt_import(dist_name)
 
     if dataset_plugins:
-        from lerobot.datasets.storage import _discover_plugin_readers  # noqa: PLC0415
+        try:
+            from lerobot.datasets.storage import _discover_plugin_readers  # noqa: PLC0415
 
-        _discover_plugin_readers()
+            _discover_plugin_readers()
+        except Exception:
+            logging.exception("Could not discover third-party dataset plugins")
+            failed.append("lerobot_dataset_*")
 
     logging.debug("Third-party plugin import summary: imported=%s failed=%s", imported, failed)

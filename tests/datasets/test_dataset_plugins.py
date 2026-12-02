@@ -30,14 +30,21 @@ from tests.fixtures.constants import DUMMY_REPO_ID
 pytestmark = pytest.mark.dataset
 
 
-def _install(directory: Path, name: str, source: str) -> None:
-    """Write an importable package with genuine installed-distribution metadata."""
+def _write_package(directory: Path, name: str, source: str) -> None:
+    """Write an importable package with no distribution metadata, like a source checkout."""
     package = directory / name
-    package.mkdir()
+    package.mkdir(parents=True)
     (package / "__init__.py").write_text(textwrap.dedent(source))
+
+
+def _install(directory: Path, name: str, source: str, distribution: str | None = None) -> None:
+    """Write an importable package with genuine installed-distribution metadata."""
+    _write_package(directory, name, source)
     metadata = directory / f"{name}-2.3.4.dist-info"
     metadata.mkdir()
-    (metadata / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 2.3.4\n")
+    (metadata / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {distribution or name}\nVersion: 2.3.4\n"
+    )
 
 
 def _run(directory: Path, source: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -253,6 +260,194 @@ def test_initializer_does_not_swallow_process_control(tmp_path: Path, interrupt:
         """,
         interrupt,
     )
+
+
+@pytest.mark.parametrize("interrupt", ["KeyboardInterrupt", "SystemExit"])
+def test_interrupted_discovery_runs_again(tmp_path: Path, interrupt: str) -> None:
+    """An interrupted scan is not final: the next lookup still serves already imported packages."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_good",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("healthyfmt", "good_backend")\n',
+    )
+    _install(
+        tmp_path,
+        "lerobot_dataset_interrupt",
+        f"""
+        from pathlib import Path
+        if not Path("interrupted-once").exists():
+            Path("interrupted-once").touch()
+            raise {interrupt}("stop")
+        """,
+    )
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    _run(
+        tmp_path,
+        """
+        import builtins, sys
+        import lerobot_dataset_good
+        from lerobot.datasets import storage
+        try:
+            storage._discover_plugin_readers()
+        except BaseException as error:
+            assert type(error) is getattr(builtins, sys.argv[1])
+        else:
+            raise AssertionError("the scan was not interrupted")
+        assert storage._reader_module("healthyfmt").ANSWER == 42
+        """,
+        interrupt,
+    )
+
+
+def test_package_imported_after_discovery_registers(tmp_path: Path) -> None:
+    """A package installed and imported after discovery serves its format without a rescan."""
+    _install(
+        tmp_path / "installed-later",
+        "lerobot_dataset_late",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("latefmt", "late_backend")\n'
+        'register_dataset_reader("lance", "late_backend")\n',
+    )
+    (tmp_path / "late_backend.py").write_text("ANSWER = 42\n")
+    _run(
+        tmp_path,
+        """
+        import importlib, sys
+        from lerobot.datasets import storage
+        storage._discover_plugin_readers()
+        sys.path.append("installed-later")
+        importlib.invalidate_caches()
+        import lerobot_dataset_late
+        assert storage._reader_module("latefmt").ANSWER == 42
+        assert storage._DATASET_READER_MODULES["lance"] == "lerobot.datasets.lance_backend"
+        """,
+    )
+
+
+@pytest.mark.parametrize("late_module", ["backend_a", "backend_b"])
+def test_late_claim_follows_the_discovery_rules(tmp_path: Path, late_module: str) -> None:
+    """A late claim on a discovered format conflicts unless it names the same module."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_a",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("rivalfmt", "backend_a")\n',
+    )
+    _install(
+        tmp_path / "installed-later",
+        "lerobot_dataset_b",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        f'register_dataset_reader("rivalfmt", "{late_module}")\n',
+    )
+    for suffix in ("a", "b"):
+        (tmp_path / f"backend_{suffix}.py").write_text(f"SELECTED = {suffix!r}\n")
+    result = _run(
+        tmp_path,
+        """
+        import importlib, json, sys
+        from lerobot.datasets import storage
+        assert storage._reader_module("rivalfmt").SELECTED == "a"
+        sys.path.append("installed-later")
+        importlib.invalidate_caches()
+        import lerobot_dataset_b
+        try:
+            selected = storage._reader_module("rivalfmt").SELECTED
+        except ValueError as error:
+            storage.register_dataset_reader("rivalfmt", "backend_b")
+            resolved = storage._reader_module("rivalfmt").SELECTED
+            print(json.dumps({"conflict": str(error), "resolved": resolved}))
+        else:
+            print(json.dumps({"selected": selected}))
+        """,
+    )
+    output = json.loads(result.stdout)
+    if late_module == "backend_a":
+        assert output == {"selected": "a"}
+    else:
+        for expected in ("lerobot_dataset_a 2.3.4 -> backend_a", "lerobot_dataset_b", "backend_b"):
+            assert expected in output["conflict"]
+        assert output["resolved"] == "b"
+
+
+@pytest.mark.parametrize("layout", ["hyphenated", "source"])
+def test_imported_package_the_scan_cannot_find_registers(tmp_path: Path, layout: str) -> None:
+    """An application import of a prefixed package counts even if no scanned distribution names it."""
+    source = (
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("unlistedfmt", "good_backend")\n'
+    )
+    if layout == "hyphenated":
+        _install(tmp_path, "lerobot_dataset_unlisted", source, distribution="lerobot-dataset-unlisted")
+    else:
+        _write_package(tmp_path, "lerobot_dataset_unlisted", source)
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    _run(
+        tmp_path,
+        """
+        import lerobot_dataset_unlisted
+        from lerobot.datasets import storage
+        assert storage._reader_module("unlistedfmt").ANSWER == 42
+        """,
+    )
+
+
+@pytest.mark.parametrize("discovered_first", [False, True])
+def test_prefix_named_application_module_registers_and_opens_datasets(
+    tmp_path: Path, discovered_first: bool
+) -> None:
+    """A prefix-named application module registers, and may open datasets while no scan runs."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_good",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("healthyfmt", "good_backend")\n',
+    )
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    (tmp_path / "app_backend.py").write_text("ANSWER = 7\n")
+    (tmp_path / "lerobot_dataset_utils.py").write_text(
+        "from lerobot.datasets import storage\n"
+        'storage.register_dataset_reader("appfmt", "app_backend")\n'
+        'OPENED = storage._reader_module("healthyfmt").ANSWER\n'
+    )
+    _run(
+        tmp_path,
+        """
+        import sys
+        from lerobot.datasets import storage
+        if sys.argv[1] == "True":
+            storage._discover_plugin_readers()
+        import lerobot_dataset_utils
+        assert lerobot_dataset_utils.OPENED == 42
+        assert storage._reader_module("appfmt").ANSWER == 7
+        """,
+        str(discovered_first),
+    )
+
+
+def test_cli_startup_survives_missing_dataset_support(tmp_path: Path) -> None:
+    """An installed dataset plugin cannot abort CLI startup where lerobot.datasets cannot import."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_present",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("presentfmt", "missing_backend")\n',
+    )
+    _install(tmp_path, "lerobot_robot_present", 'from pathlib import Path\nPath("robot-imported").touch()\n')
+    result = _run(
+        tmp_path,
+        """
+        import sys
+        from pathlib import Path
+        sys.modules["lerobot.datasets"] = None
+        from lerobot.utils.import_utils import register_third_party_plugins
+        register_third_party_plugins()
+        assert Path("robot-imported").exists()
+        print("started")
+        """,
+    )
+    assert result.stdout.strip() == "started"
+    assert "Could not discover third-party dataset plugins" in result.stderr
 
 
 def test_thin_shim_defers_backend_and_ignores_other_package_names(tmp_path: Path) -> None:

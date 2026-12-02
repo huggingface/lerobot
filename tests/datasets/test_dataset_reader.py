@@ -312,6 +312,7 @@ def plugin_packages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator
         monkeypatch.setattr(storage_module, "distributions", distributions)
         monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", dict(_DATASET_READER_MODULES))
         monkeypatch.setattr(storage_module, "_AMBIGUOUS_READER_PROVIDERS", {})
+        monkeypatch.setattr(storage_module, "_PLUGIN_READER_PROVIDERS", {})
         monkeypatch.setattr(storage_module, "_PLUGIN_READER_CLAIMS", {})
         monkeypatch.setattr(storage_module, "_PLUGINS_DISCOVERED", False)
         monkeypatch.setattr(storage_module, "_DISCOVERY_THREAD", None)

@@ -514,9 +514,17 @@ Notes on the mechanism:
 
 - Discovery runs once, under synchronization, before library registry lookups. Direct
   `LeRobotDataset` construction, metadata loading and `lerobot-dataset-viz` work without a
-  separate CLI registration step. CLI plugin registration uses the same discovery path;
-  packages imported earlier still contribute their claims. Dataset loading does not scan
-  other plugin kinds.
+  separate CLI registration step. CLI plugin registration uses the same discovery path.
+  Dataset loading does not scan other plugin kinds.
+- A call to `register_dataset_reader` made while a module whose top-level name starts with
+  `lerobot_dataset_` is being imported is that package's claim. Claims made before discovery
+  are resolved together when it runs, including those from packages the scan cannot find
+  (a source checkout on `PYTHONPATH`, or a distribution named with hyphens) as long as the
+  application imported them first. A claim made after discovery, for example by a package
+  installed and imported later in a notebook, is resolved at once by the same rules: it serves
+  a format nobody else claims, it makes a format another package already serves with a
+  different module a conflict (below), and it never overrides a built-in format or an
+  explicit registration. Readers already constructed are not changed.
 - Discovery executes the installed dataset packages' initializers. A thin shim defers the
   implementation module until its format is used; discovery itself is not import-free.
 - An object-store root is different: its format is unknown until `meta/` is local, so each
@@ -530,10 +538,10 @@ Notes on the mechanism:
   different modules are treated as a conflict, below. Claims naming the same module are compatible.
 - Built-in formats win. A plugin cannot claim `lerobot` or `lance`, so installing a
   package can never silently change how existing datasets are read.
-- An initializer that fails is skipped with a warning naming the package and exception type,
-  with any claims it already made discarded. A backend that fails to import
-  or raises while probing an object-store root is reported by exception type and the next one
-  is tried; one broken package does not stop the others.
+- An initializer that fails before discovery completes contributes none of its claims;
+  discovery skips it with a warning naming the package and exception type. A backend that
+  fails to import or raises while probing an object-store root is reported by exception type
+  and the next one is tried; one broken package does not stop the others.
 
 If two installed packages claim the same `storage_format` with different modules, neither is
 used. The distribution scan order can depend on `sys.path`, so picking the first would mean
@@ -556,6 +564,7 @@ Only that format is affected — every other format, built-in ones included, kee
 
 If you would rather register explicitly — for a format defined in the same application that
 consumes it — call `register_dataset_reader("my_format", "my_package.my_reader")` before
-constructing the dataset. Automatic discovery covers the case where the code opening the dataset
-(`lerobot-dataset-viz`, `lerobot-train`, someone else's training script) has no reason to know
-your package exists.
+constructing the dataset, from code outside a `lerobot_dataset_*` module (a call made while
+such a module is imported is a claim, as described above). Automatic discovery covers the case
+where the code opening the dataset (`lerobot-dataset-viz`, `lerobot-train`, someone else's
+training script) has no reason to know your package exists.
