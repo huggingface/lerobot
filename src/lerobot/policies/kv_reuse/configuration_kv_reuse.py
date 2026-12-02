@@ -54,11 +54,12 @@ class KVReuseConfig:
         strict_tau_default: Threshold for cameras absent from ``strict_tau``. ``tau`` must be at
             most the camera's own noise floor, or the gate stops bounding anything: a camera
             drifting by just under ``tau`` on every call would be reused forever while its true
-            deviation from the cached features grew without bound. Measure the floor on a
-            stationary scene (the mean absolute inter-frame difference of a ``patch_size`` block,
-            which is what :func:`~lerobot.policies.kv_reuse.frame_check.patch_delta` returns) and
-            do not exceed it. It is ``0`` for a lossless source and was measured at ``0.46`` and
-            ``0.50`` levels for the two cameras of an H.264-encoded teleoperation recording.
+            deviation from the cached features grew without bound. On a lossless source the floor
+            is ``0`` and ``"exact"`` already admits everything ``"strict"`` could; on a compressed
+            source it is not what :func:`~lerobot.policies.kv_reuse.frame_check.patch_delta`
+            returns over a stationary scene, since block refresh and exposure drift are spatially
+            correlated and survive a patch mean. ``docs/source/kv_reuse.mdx`` has the procedure
+            and the trap.
         refresh_every: Force a full recompute every ``refresh_every`` calls, so no cache entry
             can be chained indefinitely. ``0`` disables the forced refresh, which is only sound
             in ``"exact"`` mode.
