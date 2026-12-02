@@ -66,8 +66,8 @@ _PLUGIN_READER_PROVIDERS: dict[str, dict[str, set[str]]] = {}
 _PLUGINS_DISCOVERED = False
 _DISCOVERY_LOCK = threading.Condition(threading.RLock())
 _DISCOVERY_THREAD: int | None = None
-# Import-time calls are claims, not explicit application choices. Keep them even
-# before discovery, so a package imported by the application is still counted.
+# Import-time calls are claims, not explicit application choices. Keep them, with
+# the module that made them, until a lookup after that module finished importing.
 _PLUGIN_READER_CLAIMS: dict[str, tuple[ModuleType, dict[str, set[str]]]] = {}
 
 
@@ -89,17 +89,15 @@ def _importing_dataset_plugin() -> str | None:
 def register_dataset_reader(storage_format: str, module: str) -> None:
     """Register a reader module, or declare a claim from a plugin's ``__init__.py``.
 
-    Installed ``lerobot_dataset_*`` packages call this while importing. Claims
-    made before discovery are resolved together when it runs; a claim made
-    after it is resolved at once, by the same rules. An application call
-    outside a plugin import explicitly selects a module and clears any conflict.
+    Installed ``lerobot_dataset_*`` packages call this while importing. Their
+    claims are recorded and resolved together, by the same rules, at the first
+    registry lookup after the package has finished importing; a package whose
+    import fails contributes none. An application call outside a plugin import
+    explicitly selects a module and clears any conflict.
     """
     caller = _importing_dataset_plugin()
     with _DISCOVERY_LOCK:
         if caller is not None:
-            if _PLUGINS_DISCOVERED:
-                _register_plugin_claims({storage_format: {module: {f"{caller} -> {module}"}}})
-                return
             package = sys.modules[caller]
             record = _PLUGIN_READER_CLAIMS.get(caller)
             if record is None or record[0] is not package:
@@ -116,13 +114,14 @@ def register_dataset_reader(storage_format: str, module: str) -> None:
 
 
 def _discover_plugin_readers() -> None:
-    """Import installed dataset plugins and resolve their claims once.
+    """Import installed dataset plugins once, then resolve recorded claims.
 
     Used by both CLI startup and library lookups. Concurrent callers wait for
     the complete registry. Imports run outside the condition lock: an import
     started in another thread may itself need to call register_dataset_reader.
     A scan interrupted by ``KeyboardInterrupt`` or ``SystemExit`` is not
-    recorded as complete, so the next lookup scans again.
+    recorded as complete, so the next lookup scans again. Every call resolves
+    the claims of packages that have finished importing since the last one.
     """
     global _PLUGINS_DISCOVERED, _DISCOVERY_THREAD
     with _DISCOVERY_LOCK:
@@ -131,6 +130,7 @@ def _discover_plugin_readers() -> None:
                 raise RuntimeError("Dataset plugin initializers must not open datasets during discovery.")
             _DISCOVERY_LOCK.wait()
         if _PLUGINS_DISCOVERED:
+            _resolve_plugin_claims({})
             return
         _DISCOVERY_THREAD = threading.get_ident()
     versions: dict[str, str] = {}
@@ -142,11 +142,13 @@ def _discover_plugin_readers() -> None:
         raise
     finally:
         with _DISCOVERY_LOCK:
-            if not interrupted:
-                _register_plugin_claims(_recorded_plugin_claims(versions))
-                _PLUGINS_DISCOVERED = True
-            _DISCOVERY_THREAD = None
-            _DISCOVERY_LOCK.notify_all()
+            try:
+                if not interrupted:
+                    _resolve_plugin_claims(versions)
+                    _PLUGINS_DISCOVERED = True
+            finally:
+                _DISCOVERY_THREAD = None
+                _DISCOVERY_LOCK.notify_all()
 
 
 def _import_plugin_packages(versions: dict[str, str]) -> None:
@@ -175,29 +177,36 @@ def _import_plugin_packages(versions: dict[str, str]) -> None:
         versions[name] = dist.version
 
 
-def _recorded_plugin_claims(versions: dict[str, str]) -> dict[str, dict[str, set[str]]]:
-    """Collect every recorded claim, from scanned or directly imported packages.
+def _resolve_plugin_claims(versions: dict[str, str]) -> None:
+    """Resolve the recorded claims of every package that has finished importing.
 
-    Called with the discovery condition lock held. Returns format -> module ->
-    providers.
+    Called with the discovery condition lock held, whether the package was
+    scanned or imported directly, before or after discovery. A package still
+    initializing keeps its claims recorded: its import can still fail.
     """
-    claims: dict[str, dict[str, set[str]]] = {}
+    claims: dict[str, dict[str, set[str]]] = {}  # format -> module -> providers
+    finished: list[str] = []
     for name, (package, declared) in list(_PLUGIN_READER_CLAIMS.items()):
-        # A manual import may have failed before discovery and then retried
-        # successfully without declaring the same formats. Its old module
-        # instance must not contribute claims to the successful import.
+        # A manual import may have failed and then been retried successfully
+        # without declaring the same formats. Its old module instance must not
+        # contribute claims to the successful import.
         if sys.modules.get(name) is not package:
             del _PLUGIN_READER_CLAIMS[name]
             continue
+        if getattr(package.__spec__, "_initializing", False):
+            continue
+        finished.append(name)
         label = f"{name} {versions[name]}" if name in versions else name
         for storage_format, modules in declared.items():
             for module in modules:
                 claims.setdefault(storage_format, {}).setdefault(module, set()).add(f"{label} -> {module}")
-    return claims
+    _register_plugin_claims(claims)
+    for name in finished:
+        del _PLUGIN_READER_CLAIMS[name]
 
 
 def _register_plugin_claims(claims: dict[str, dict[str, set[str]]]) -> None:
-    """Resolve plugin claims, from discovery or a later import, holding the condition lock."""
+    """Apply collected plugin claims while holding the discovery condition lock."""
 
     for storage_format, by_module in claims.items():
         if storage_format == DEFAULT_STORAGE_FORMAT or (

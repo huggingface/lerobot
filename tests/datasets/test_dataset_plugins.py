@@ -370,6 +370,207 @@ def test_late_claim_follows_the_discovery_rules(tmp_path: Path, late_module: str
         assert output["resolved"] == "b"
 
 
+def test_late_failing_package_contributes_no_claims(tmp_path: Path) -> None:
+    """A package failing after discovery cannot contest a format a working package serves."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_acme",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("robofmt", "acme_backend")\n',
+    )
+    _install(
+        tmp_path / "installed-later",
+        "lerobot_dataset_robolake",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("robofmt", "robolake_backend")\n'
+        'register_dataset_reader("orphanfmt", "robolake_backend")\n'
+        'raise OSError("native library missing")\n',
+    )
+    (tmp_path / "acme_backend.py").write_text(
+        "from pathlib import Path\n"
+        "ANSWER = 42\n"
+        "def localize_root(repo_id, root, revision, **kwargs):\n"
+        '    return Path("localized-by-acme")\n'
+    )
+    (tmp_path / "empty-root").mkdir()
+    _run(
+        tmp_path,
+        """
+        import importlib, sys
+        from pathlib import Path
+        from lerobot.datasets import storage
+        assert storage._reader_module("robofmt").ANSWER == 42
+        sys.path.append("installed-later")
+        importlib.invalidate_caches()
+        try:
+            import lerobot_dataset_robolake
+        except OSError:
+            pass
+        else:
+            raise AssertionError("the late import should fail")
+        assert storage._reader_module("robofmt").ANSWER == 42
+        root = Path("empty-root").resolve().as_uri()
+        assert storage.localize_remote_root("me/ds", root) == Path("localized-by-acme")
+        try:
+            storage._reader_module("orphanfmt")
+        except ValueError as error:
+            assert "Unknown storage_format" in str(error)
+        else:
+            raise AssertionError("a failed package's claim was applied")
+        """,
+    )
+
+
+def test_late_failed_import_claims_do_not_survive_a_retry(tmp_path: Path) -> None:
+    """After discovery too, only a successful retry's own claims count."""
+    _write_package(
+        tmp_path,
+        "lerobot_dataset_retry",
+        """
+        from pathlib import Path
+        from lerobot.datasets.storage import register_dataset_reader
+        if not Path("failed-once").exists():
+            Path("failed-once").touch()
+            register_dataset_reader("stalefmt", "missing_backend")
+            raise RuntimeError("first import failed after registration")
+        register_dataset_reader("retryfmt", "good_backend")
+        """,
+    )
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    _run(
+        tmp_path,
+        """
+        import importlib
+        from lerobot.datasets import storage
+        storage._discover_plugin_readers()
+        try:
+            importlib.import_module("lerobot_dataset_retry")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("the initial import should fail")
+        importlib.import_module("lerobot_dataset_retry")
+        assert storage._reader_module("retryfmt").ANSWER == 42
+        try:
+            storage._reader_module("stalefmt")
+        except ValueError as error:
+            assert "Unknown storage_format" in str(error)
+        else:
+            raise AssertionError("the failed import's claim survived the retry")
+        """,
+    )
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_claims_wait_for_an_import_in_progress(tmp_path: Path, succeeds: bool) -> None:
+    """A claim is not applied while its package's import, on another thread, can still fail."""
+    _write_package(
+        tmp_path,
+        "lerobot_dataset_slow",
+        """
+        import coordination
+        from lerobot.datasets.storage import register_dataset_reader
+        register_dataset_reader("slowfmt", "good_backend")
+        coordination.registered.set()
+        assert coordination.finish.wait(10)
+        if not coordination.succeeds:
+            raise OSError("native library missing")
+        """,
+    )
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    _run(
+        tmp_path,
+        """
+        import importlib, sys, threading, types
+        from lerobot.datasets import storage
+        coordination = types.ModuleType("coordination")
+        coordination.registered = threading.Event()
+        coordination.finish = threading.Event()
+        coordination.succeeds = sys.argv[1] == "True"
+        sys.modules["coordination"] = coordination
+        storage._discover_plugin_readers()
+        failures = []
+        def run():
+            try:
+                importlib.import_module("lerobot_dataset_slow")
+            except OSError as error:
+                failures.append(error)
+        importer = threading.Thread(target=run, daemon=True)
+        importer.start()
+        assert coordination.registered.wait(10)
+        def unknown():
+            try:
+                storage._reader_module("slowfmt")
+            except ValueError as error:
+                return "Unknown storage_format" in str(error)
+            return False
+        assert unknown(), "a claim was applied while its import could still fail"
+        coordination.finish.set()
+        importer.join(10)
+        assert not importer.is_alive()
+        if coordination.succeeds:
+            assert not failures
+            assert storage._reader_module("slowfmt").ANSWER == 42
+        else:
+            assert failures
+            assert unknown()
+        """,
+        str(succeeds),
+    )
+
+
+def test_interrupted_claim_resolution_releases_discovery(tmp_path: Path) -> None:
+    """An interrupt while claims are resolved neither blocks other threads nor loses claims."""
+    for suffix in ("a", "b"):
+        _install(
+            tmp_path,
+            f"lerobot_dataset_{suffix}",
+            "from lerobot.datasets.storage import register_dataset_reader\n"
+            f'register_dataset_reader("rivalfmt", "backend_{suffix}")\n',
+        )
+    _install(
+        tmp_path,
+        "lerobot_dataset_good",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("healthyfmt", "good_backend")\n',
+    )
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    _run(
+        tmp_path,
+        """
+        import logging, threading
+        from lerobot.datasets import storage
+        class Interrupting(logging.Handler):
+            fired = False
+            def emit(self, record):
+                if not Interrupting.fired:
+                    Interrupting.fired = True
+                    raise KeyboardInterrupt
+        logging.getLogger(storage.__name__).addHandler(Interrupting())
+        try:
+            storage._discover_plugin_readers()
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("the conflict warning was not interrupted")
+        outcomes = []
+        lookup = threading.Thread(
+            target=lambda: outcomes.append(storage._reader_module("healthyfmt").ANSWER), daemon=True
+        )
+        lookup.start()
+        lookup.join(10)
+        assert not lookup.is_alive(), "discovery was never released"
+        assert outcomes == [42]
+        try:
+            storage._reader_module("rivalfmt")
+        except ValueError as error:
+            assert "lerobot_dataset_a" in str(error) and "lerobot_dataset_b" in str(error)
+        else:
+            raise AssertionError("the conflict was lost")
+        """,
+    )
+
+
 @pytest.mark.parametrize("layout", ["hyphenated", "source"])
 def test_imported_package_the_scan_cannot_find_registers(tmp_path: Path, layout: str) -> None:
     """An application import of a prefixed package counts even if no scanned distribution names it."""

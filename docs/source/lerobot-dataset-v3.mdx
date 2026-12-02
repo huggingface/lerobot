@@ -517,12 +517,13 @@ Notes on the mechanism:
   separate CLI registration step. CLI plugin registration uses the same discovery path.
   Dataset loading does not scan other plugin kinds.
 - A call to `register_dataset_reader` made while a module whose top-level name starts with
-  `lerobot_dataset_` is being imported is that package's claim. Claims made before discovery
-  are resolved together when it runs, including those from packages the scan cannot find
-  (a source checkout on `PYTHONPATH`, or a distribution named with hyphens) as long as the
-  application imported them first. A claim made after discovery, for example by a package
-  installed and imported later in a notebook, is resolved at once by the same rules: it serves
-  a format nobody else claims, it makes a format another package already serves with a
+  `lerobot_dataset_` is being imported is that package's claim. Claims are recorded and
+  resolved at the first dataset lookup after the package has finished importing, whether
+  that is before or after discovery. This includes packages the scan cannot find (a source
+  checkout on `PYTHONPATH`, or a distribution named with hyphens) that the application
+  imports itself, and a package installed and imported later, for example in a notebook,
+  which serves the next dataset opened. Every claim follows the same rules: it serves a
+  format nobody else claims, it makes a format another package already serves with a
   different module a conflict (below), and it never overrides a built-in format or an
   explicit registration. Readers already constructed are not changed.
 - Discovery executes the installed dataset packages' initializers. A thin shim defers the
@@ -538,10 +539,11 @@ Notes on the mechanism:
   different modules are treated as a conflict, below. Claims naming the same module are compatible.
 - Built-in formats win. A plugin cannot claim `lerobot` or `lance`, so installing a
   package can never silently change how existing datasets are read.
-- An initializer that fails before discovery completes contributes none of its claims;
-  discovery skips it with a warning naming the package and exception type. A backend that
-  fails to import or raises while probing an object-store root is reported by exception type
-  and the next one is tried; one broken package does not stop the others.
+- A package whose initializer fails contributes none of its claims, whether it is imported
+  before or after discovery; discovery skips a failing package it imports with a warning naming
+  the package and exception type. A backend that fails to import or raises while probing an
+  object-store root is reported by exception type and the next one is tried; one broken
+  package does not stop the others.
 
 If two installed packages claim the same `storage_format` with different modules, neither is
 used. The distribution scan order can depend on `sys.path`, so picking the first would mean
