@@ -42,26 +42,23 @@ def test_cold_load_without_mxfp8_runtime(tiny_bundle):
     subprocess.run([sys.executable, "-c", script, str(tiny_bundle)], check=True)
 
 
-def test_loads_legacy_policy_bundle_and_saves_versioned_types(tiny_bundle, tmp_path):
-    import draccus
+def test_checkpoint_recipe_uses_saved_steps(tiny_bundle):
+    config = modeling_motubrain2.Motubrain2Config.from_pretrained(tiny_bundle)
+    saved_steps = config.inference_steps
+    config.inference_steps += 1
+    assert config.checkpoint_sampling_recipe(tiny_bundle)["steps"] == saved_steps
 
+
+def test_unversioned_policy_type_is_unregistered(tiny_bundle):
     from lerobot.configs.policies import PreTrainedConfig
 
     metadata = tiny_bundle / "config.json"
     saved = json.loads(metadata.read_text())
+    assert saved["type"] == "motubrain2"
     saved["type"] = "motubrain"
-    saved["architecture"]["type"] = "legacy.MotuBrainTransformer"
     metadata.write_text(json.dumps(saved))
-    config = draccus.decode(PreTrainedConfig, saved)
-    assert config.type == "motubrain2"
-    assert "motubrain" not in PreTrainedConfig.get_known_choices()
-    policy = get_policy_class("motubrain2").from_pretrained(tiny_bundle, device="cpu")
-    make_pre_post_processors(policy.config, pretrained_path=tiny_bundle)
-    policy.config.inference_steps += 1
-    assert policy.config.checkpoint_sampling_recipe(tiny_bundle)["steps"] == saved["inference_steps"]
-    policy.config.save_pretrained(tmp_path)
-    exported = json.loads((tmp_path / "config.json").read_text())
-    assert exported["type"] == exported["architecture"]["type"] == "motubrain2"
+    with pytest.raises(ValueError, match="Policy type 'motubrain'.*is not registered"):
+        PreTrainedConfig.from_pretrained(tiny_bundle)
 
 
 def test_encoder_offload_config_and_runtime_override(tiny_bundle, tmp_path):
@@ -96,23 +93,6 @@ def test_training_entrypoints_report_inference_only(tiny_bundle):
     for entrypoint in (lambda: policy({}), policy.get_optim_params, policy.config.get_optimizer_preset):
         with pytest.raises(NotImplementedError, match=r"inference.only"):
             entrypoint()
-
-
-def test_loads_old_export_with_training_options(tiny_bundle, tmp_path):
-    from lerobot.configs.policies import PreTrainedConfig
-
-    metadata = tiny_bundle / "config.json"
-    saved = json.loads(metadata.read_text())
-    saved.update(type="motubrain", optimizer_lr=0.001, lpips_weight=2.0, rtc_training_max_delay=2)
-    metadata.write_text(json.dumps(saved))
-    cfg = PreTrainedConfig.from_pretrained(tiny_bundle)
-    policy = get_policy_class("motubrain2").from_pretrained(tiny_bundle, device="cpu")
-    assert type(cfg) is type(policy.config) is modeling_motubrain2.Motubrain2Config
-    assert policy.config.rtc_training_max_delay == 2
-    policy.config.save_pretrained(tmp_path)
-    exported = json.loads((tmp_path / "config.json").read_text())
-    assert exported["type"] == "motubrain2" and exported["rtc_training_max_delay"] == 2
-    assert "optimizer_lr" not in exported and "lpips_weight" not in exported
 
 
 def test_sync_queue_rtc_reset_and_roundtrip(tiny_bundle, encoders, tmp_path, monkeypatch):

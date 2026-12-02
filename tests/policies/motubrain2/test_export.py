@@ -9,8 +9,8 @@ from lerobot.policies.motubrain2.export import _read_architecture, astribot_conf
 from lerobot.policies.motubrain2.transformer import Motubrain2Transformer
 
 
-@pytest.mark.parametrize("model_type", ["motubrain2", "motubrain", "legacy.MotubrainModel"])
-def test_training_snapshot_accepts_current_and_legacy_names(tmp_path, model_type):
+@pytest.mark.parametrize("model_type", ["motubrain2", "native.MotubrainModel"])
+def test_training_snapshot_reads_native_architecture(tmp_path, model_type):
     snapshot = tmp_path / "config.yaml"
     snapshot.write_text(yaml.safe_dump({"model": {"type": model_type, "action_dim": 7, "p_uncond": 0.1}}))
     config = Motubrain2Config(device="cpu")

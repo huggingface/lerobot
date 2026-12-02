@@ -292,9 +292,8 @@ def export_bundle(
         cfg = _benchmark_config(benchmark)
     elif policy_config is not None:
         saved = json.loads(policy_config.read_text())
-        if saved.pop("type", None) not in ("motubrain", "motubrain2"):
+        if saved.pop("type", None) != "motubrain2":
             raise ValueError("The policy configuration must declare type motubrain2")
-        Motubrain2Config._drop_deprecated_checkpoint_fields(saved)
         cfg = draccus.decode(Motubrain2Config, saved)
     elif libero_sampler:
         cameras = ("cam_high", "cam_right_wrist")

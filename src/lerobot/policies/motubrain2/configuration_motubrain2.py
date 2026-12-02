@@ -2,7 +2,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import NormalizationMode
@@ -10,10 +10,9 @@ from lerobot.policies.rtc.configuration_rtc import RTCConfig
 
 
 def architecture_type(value: str) -> str:
-    """Normalize the architecture tags used by released LeRobot and native training checkpoints."""
+    """Normalize native model class names used in architecture metadata."""
     kind = value.rsplit(".", 1)[-1]
     if kind in {
-        "motubrain",
         "MotubrainModel",
         "MotuBrainTransformer",
         "Motubrain2Model",
@@ -27,23 +26,6 @@ def architecture_type(value: str) -> str:
 @dataclass
 class Motubrain2Config(PreTrainedConfig):
     """Model architecture, controller layout and visual sampling in control ticks."""
-
-    # Earlier LeRobot bundles serialized training settings alongside the inference config.
-    _deprecated_checkpoint_fields: ClassVar[tuple[str, ...]] = (
-        "rf_mu",
-        "rf_sigma",
-        "action_rf_mu",
-        "video_loss_weight",
-        "action_loss_weight",
-        "lpips_weight",
-        "vggt_weight",
-        "dino_patch_weight",
-        "perceptual_frame_ratio",
-        "vggt_weights",
-        "cond_noise_prob",
-        "cond_noise_range",
-        "optimizer_lr",
-    )
 
     architecture: dict[str, Any] = field(default_factory=dict)
     chunk_size: int = 24
@@ -182,7 +164,7 @@ class Motubrain2Config(PreTrainedConfig):
             metadata = bundle / "config.json"
             saved = json.loads(metadata.read_text()) if metadata.is_file() else {}
             legacy_sampler = bundle / "libero_sampler.json"
-            if saved.get("type") in ("motubrain2", "motubrain") and (
+            if saved.get("type") == "motubrain2" and (
                 saved.get("architecture") or not legacy_sampler.is_file()
             ):
                 source = saved
