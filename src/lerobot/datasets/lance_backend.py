@@ -28,9 +28,7 @@ the public entry point is ``LeRobotDataset`` (see :mod:`lerobot.datasets.storage
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
-import logging
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -44,7 +42,7 @@ import torch
 
 from lerobot.configs.video import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
 from lerobot.streaming.location import hf_dataset_uri
-from lerobot.utils.import_utils import _lancedb_available, get_safe_default_video_backend, require_package
+from lerobot.utils.import_utils import _lancedb_available, is_torchcodec_available, require_package
 
 if TYPE_CHECKING or _lancedb_available:
     from lancedb.permutation import Permutation
@@ -76,7 +74,7 @@ from .lance_utils import (  # noqa: F401
     to_lance_column,
 )
 from .utils import resolve_episode_indices
-from .video_utils import FrameTimestampError, decode_video_frames_pyav
+from .video_utils import FrameTimestampError, decode_video_frames_pyav, resolve_video_backend
 
 # Per-call limits for multi-sample RGB decoding within each DataLoader worker.
 # Concurrent file decodes have independent budgets; final sample outputs,
@@ -92,27 +90,6 @@ _DEPTH_DECODE_MAX_BYTES = 64 << 20
 # PyAV retains decoded uint16 frames while dequantization creates float32 output.
 # Leave extra headroom for the selected-frame stack and allocator overhead.
 _DEPTH_DECODE_BYTES_PER_VALUE = 8
-
-logger = logging.getLogger(__name__)
-
-
-def _resolve_rgb_video_backend(video_backend: str | None) -> str:
-    """Pick the RGB decoder: the requested one, else the best one this platform can load.
-
-    An explicit ``video_backend`` is honored. ``None`` asks
-    :func:`get_safe_default_video_backend`, which also detects a TorchCodec that is
-    installed but cannot load the FFmpeg shared libraries. That detection is the
-    automatic fallback: only a backend that cannot run is skipped, a decode error
-    from the selected backend always propagates.
-    """
-    if video_backend is None:
-        return get_safe_default_video_backend()
-    if video_backend == "video_reader":
-        logger.warning("video_backend='video_reader' is deprecated and now aliases to 'pyav'.")
-        return "pyav"
-    if video_backend not in ("torchcodec", "pyav"):
-        raise ValueError(f"Unsupported video backend: {video_backend}")
-    return video_backend
 
 
 def _decode_frame_limit(
@@ -258,19 +235,18 @@ class LanceDatasetReader(BaseDatasetReader):
                 f"Image-backed features are not supported by the lance backend: {self.meta.image_keys}. "
                 "Re-encode them as video."
             )
-        self._video_backend = _resolve_rgb_video_backend(video_backend)
+        self._video_backend = resolve_video_backend(video_backend)
         # Depth videos always decode through pyav and never need torchcodec, so only
-        # an RGB camera backed by an explicitly requested torchcodec has to fail early.
-        if self._video_backend == "torchcodec" and any(
-            key not in self.meta.depth_keys for key in self.meta.video_keys
+        # an RGB camera backed by torchcodec has to prove the decoder can load.
+        if (
+            self._video_backend == "torchcodec"
+            and any(key not in self.meta.depth_keys for key in self.meta.video_keys)
+            and not is_torchcodec_available()
         ):
-            try:
-                importlib.import_module("torchcodec")
-            except Exception as error:
-                raise ImportError(
-                    "video_backend='torchcodec' was requested, but torchcodec cannot be imported "
-                    "on this platform. Pass video_backend='pyav' to decode RGB video with PyAV."
-                ) from error
+            raise ImportError(
+                "video_backend='torchcodec' was requested, but TorchCodec cannot decode videos "
+                "on this platform. Pass video_backend='pyav' to decode RGB video with PyAV."
+            )
         # Depth videos decode through pyav over the same prefetched sources.
         self._depth_output_unit = depth_output_unit
         self._depth_encoder_configs = {

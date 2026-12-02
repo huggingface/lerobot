@@ -28,7 +28,7 @@ import torch
 
 from lerobot.sim import SimConfig
 from lerobot.utils.device_utils import auto_select_torch_device
-from lerobot.utils.import_utils import is_package_available
+from lerobot.utils.import_utils import is_package_available, is_torchcodec_available
 
 DEVICE = os.environ.get("LEROBOT_TEST_DEVICE", str(auto_select_torch_device()))
 
@@ -101,6 +101,20 @@ def require_cuda(func):
         return func(*args, **kwargs)
 
     wrapper.requires_cuda = True  # read by tests/conftest.py to mark the test `gpu`
+    return wrapper
+
+
+def require_torchcodec(func):
+    """
+    Decorator that skips the test if torchcodec cannot decode video on this platform.
+    """
+
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        if not is_torchcodec_available():
+            pytest.skip("requires a torchcodec that can load the FFmpeg libraries")
+        return func(*args, **kwargs)
+
     return wrapper
 
 

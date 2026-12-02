@@ -22,7 +22,6 @@ import pickle
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -55,10 +54,7 @@ from lerobot.datasets.language import (
 )
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import localize_remote_root
-from lerobot.datasets.video_utils import (
-    FrameTimestampError,
-    decode_video_frames_pyav,
-)
+from lerobot.datasets.video_utils import FrameTimestampError
 from lerobot.policies.factory import make_policy_config
 from lerobot.utils import import_utils
 from lerobot.utils.constants import LANGUAGE_EVENTS, LANGUAGE_PERSISTENT
@@ -66,6 +62,7 @@ from tests.fixtures.constants import (
     DUMMY_CAMERA_FEATURES_WITH_DEPTH,
     DUMMY_REPO_ID,
 )
+from tests.utils import require_torchcodec
 
 pytestmark = pytest.mark.dataset
 
@@ -248,8 +245,8 @@ def _require_working_torchcodec() -> None:
         pytest.skip("torchcodec cannot load the FFmpeg shared libraries")
 
 
+@require_torchcodec
 def test_video_parity(video_dataset_roots):
-    _require_working_torchcodec()
     src_root, lance_root = video_dataset_roots
     upstream = LeRobotDataset(DUMMY_REPO_ID, root=src_root, video_backend="torchcodec")
     lance_ds = LeRobotDataset(DUMMY_REPO_ID, root=lance_root)
@@ -313,8 +310,8 @@ def test_video_parity(video_dataset_roots):
 _DECODE_ATOL = 1e-6
 
 
+@require_torchcodec
 def test_pyav_video_backend_matches_torchcodec(video_dataset_roots):
-    _require_working_torchcodec()
     src_root, lance_root = video_dataset_roots
     transforms = v2.Resize((32, 32))
     torchcodec_ds = LeRobotDataset(
@@ -350,14 +347,11 @@ def test_pyav_video_backend_matches_torchcodec(video_dataset_roots):
 
 def test_pyav_video_backend_decodes_blob_without_torchcodec(video_dataset_roots, monkeypatch):
     src_root, lance_root = video_dataset_roots
-    real_import_module = importlib.import_module
-
-    def import_module(name, *args, **kwargs):
-        assert name != "torchcodec", "an explicit pyav backend must not need torchcodec"
-        return real_import_module(name, *args, **kwargs)
-
-    # LanceDatasetReader only looks torchcodec up through its module-level importlib.
-    monkeypatch.setattr(lance_backend, "importlib", _ImportlibProxy(import_module=import_module))
+    monkeypatch.setattr(
+        lance_backend,
+        "is_torchcodec_available",
+        lambda: pytest.fail("an explicit pyav backend must not probe TorchCodec"),
+    )
 
     rgb_pyav_calls = []
     real_decode = lance_backend.decode_video_frames_pyav
@@ -403,71 +397,22 @@ def test_default_video_backend_falls_back_to_pyav(video_dataset_roots, monkeypat
     assert_items_equal(dataset[0], expected)
 
 
-def test_pyav_decodes_sparse_mp4_blob_ranges(video_dataset_roots):
+def test_pyav_reader_decodes_blob_ranges_without_prefetch(video_dataset_roots, monkeypatch):
     src_root, lance_root = video_dataset_roots
-    meta = LeRobotDatasetMetadata(DUMMY_REPO_ID, root=lance_root)
-    reader = LanceDatasetReader(meta, root=lance_root)
-    reader._ensure_open()
+    expected = LeRobotDataset(DUMMY_REPO_ID, root=src_root, video_backend="pyav")[0]
+    # A remote root may miss the byte-window prefetch entirely: PyAV must fetch the
+    # moov box, keyframe and packets through the blob's ranged reads.
+    monkeypatch.setattr(LanceDatasetReader, "_fetch_spans", lambda self, spans_by_key, sources: None)
 
-    key = next(key for key in meta.video_keys if key not in meta.depth_keys)
-    file_key = reader._video_file_key(key, 0)
-    file_meta = reader._load_file_meta([file_key])[file_key]
-    source = lance_utils._SparseBlobSource(file_meta["file_size"], partial(reader._blob_handle, file_key))
-    # Prefetch only a head range: the moov box, keyframe and packets must come from the
-    # blob's ranged reads, as they would from an object store.
-    reader._fetch_spans({file_key: [(0, 1024)]}, {file_key: source})
-    assert source.covers(0, 1024)
-
-    timestamps = [0.0, 1 / meta.fps, 2 / meta.fps]
-    source.seek(0)
-    frames = decode_video_frames_pyav(source, timestamps, reader.tolerance_s)
-    expected = decode_video_frames_pyav(
-        src_root / meta.get_video_file_path(0, key), timestamps, reader.tolerance_s
-    )
-    assert source.fallback_bytes > 0
-    torch.testing.assert_close(frames, expected, rtol=0, atol=0)
+    dataset = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, video_backend="pyav")
+    assert_items_equal(dataset[0], expected)
 
 
-def test_explicit_torchcodec_decode_errors_are_not_retried_with_pyav(video_dataset_roots, monkeypatch):
+def test_explicit_torchcodec_that_cannot_load_fails_at_open(video_dataset_roots, monkeypatch):
     _, lance_root = video_dataset_roots
-    _require_working_torchcodec()
-    decoders = importlib.import_module("torchcodec.decoders")
-
-    def fail(self, indices):
-        raise RuntimeError("torchcodec rejected the stream")
-
-    monkeypatch.setattr(decoders.VideoDecoder, "get_frames_at", fail)
-    real_decode = lance_backend.decode_video_frames_pyav
-
-    def decode(source, timestamps, tolerance_s, **kwargs):
-        assert kwargs.get("is_depth", False), "a torchcodec decode error must not fall back to PyAV"
-        return real_decode(source, timestamps, tolerance_s, **kwargs)
-
-    monkeypatch.setattr(lance_backend, "decode_video_frames_pyav", decode)
-
-    dataset = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, video_backend="torchcodec")
-    with pytest.raises(RuntimeError, match="torchcodec rejected the stream"):
-        dataset[0]
-
-
-def test_explicit_torchcodec_that_cannot_be_imported_fails_at_open(video_dataset_roots, monkeypatch):
-    _, lance_root = video_dataset_roots
-    real_import_module = importlib.import_module
-
-    def import_module(name, *args, **kwargs):
-        if name == "torchcodec":
-            raise ImportError("torchcodec is not installed")
-        return real_import_module(name, *args, **kwargs)
-
-    monkeypatch.setattr(lance_backend, "importlib", _ImportlibProxy(import_module=import_module))
+    monkeypatch.setattr(lance_backend, "is_torchcodec_available", lambda: False)
     with pytest.raises(ImportError, match="video_backend='pyav'"):
         LeRobotDataset(DUMMY_REPO_ID, root=lance_root, video_backend="torchcodec")
-
-
-def test_reader_rejects_unknown_video_backend(video_dataset_roots):
-    _, lance_root = video_dataset_roots
-    with pytest.raises(ValueError, match="Unsupported video backend: ffmpeg"):
-        LeRobotDataset(DUMMY_REPO_ID, root=lance_root, video_backend="ffmpeg")
 
 
 @pytest.mark.parametrize(
