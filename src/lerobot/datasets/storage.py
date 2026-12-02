@@ -105,6 +105,8 @@ def register_dataset_reader(storage_format: str, module: str) -> None:
                 _PLUGIN_READER_CLAIMS[caller] = record
             record[1].setdefault(storage_format, set()).add(module)
             return
+        if _PLUGINS_DISCOVERED:
+            _resolve_plugin_claims({})
         existing = _DATASET_READER_MODULES.get(storage_format, module)
         if storage_format == DEFAULT_STORAGE_FORMAT or existing != module:
             raise ValueError(f"storage_format {storage_format!r} is already registered.")

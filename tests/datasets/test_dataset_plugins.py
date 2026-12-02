@@ -264,21 +264,17 @@ def test_initializer_does_not_swallow_process_control(tmp_path: Path, interrupt:
 
 @pytest.mark.parametrize("interrupt", ["KeyboardInterrupt", "SystemExit"])
 def test_interrupted_discovery_runs_again(tmp_path: Path, interrupt: str) -> None:
-    """An interrupted scan is not final: the next lookup still serves already imported packages."""
-    _install(
-        tmp_path,
-        "lerobot_dataset_good",
-        "from lerobot.datasets.storage import register_dataset_reader\n"
-        'register_dataset_reader("healthyfmt", "good_backend")\n',
-    )
+    """An interrupted scan is not final: the next lookup scans and imports the package again."""
     _install(
         tmp_path,
         "lerobot_dataset_interrupt",
         f"""
         from pathlib import Path
+        from lerobot.datasets.storage import register_dataset_reader
         if not Path("interrupted-once").exists():
             Path("interrupted-once").touch()
             raise {interrupt}("stop")
+        register_dataset_reader("afterfmt", "good_backend")
         """,
     )
     (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
@@ -286,7 +282,6 @@ def test_interrupted_discovery_runs_again(tmp_path: Path, interrupt: str) -> Non
         tmp_path,
         """
         import builtins, sys
-        import lerobot_dataset_good
         from lerobot.datasets import storage
         try:
             storage._discover_plugin_readers()
@@ -294,7 +289,7 @@ def test_interrupted_discovery_runs_again(tmp_path: Path, interrupt: str) -> Non
             assert type(error) is getattr(builtins, sys.argv[1])
         else:
             raise AssertionError("the scan was not interrupted")
-        assert storage._reader_module("healthyfmt").ANSWER == 42
+        assert storage._reader_module("afterfmt").ANSWER == 42
         """,
         interrupt,
     )
@@ -368,6 +363,37 @@ def test_late_claim_follows_the_discovery_rules(tmp_path: Path, late_module: str
         for expected in ("lerobot_dataset_a 2.3.4 -> backend_a", "lerobot_dataset_b", "backend_b"):
             assert expected in output["conflict"]
         assert output["resolved"] == "b"
+
+
+def test_explicit_choice_right_after_a_late_conflicting_import(tmp_path: Path) -> None:
+    """Choosing a module settles a late conflict even before any lookup has reported it."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_a",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("rivalfmt", "backend_a")\n',
+    )
+    _install(
+        tmp_path / "installed-later",
+        "lerobot_dataset_b",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("rivalfmt", "backend_b")\n',
+    )
+    for suffix in ("a", "b"):
+        (tmp_path / f"backend_{suffix}.py").write_text(f"SELECTED = {suffix!r}\n")
+    _run(
+        tmp_path,
+        """
+        import importlib, sys
+        from lerobot.datasets import storage
+        assert storage._reader_module("rivalfmt").SELECTED == "a"
+        sys.path.append("installed-later")
+        importlib.invalidate_caches()
+        import lerobot_dataset_b
+        storage.register_dataset_reader("rivalfmt", "backend_b")
+        assert storage._reader_module("rivalfmt").SELECTED == "b"
+        """,
+    )
 
 
 def test_late_failing_package_contributes_no_claims(tmp_path: Path) -> None:
