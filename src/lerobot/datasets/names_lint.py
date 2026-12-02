@@ -164,9 +164,9 @@ def lint_feature_names(features: Mapping[str, Any]) -> dict[str, Any]:
         if len(names) == 1 and size > 1 and not has_index_mapping:
             # e.g. LIBERO state=[8], names=["state"], or Metaworld ["keypoints"].
             # Do not classify these as a definite error: their granularity may be vector-wide.
+            # Skip only the count check; the placeholder heuristic below still applies.
             feature_classes[feature_name] = "possible_whole_vector"
-            continue
-        if len(names) != size:
+        elif len(names) != size:
             feature_classes[feature_name] = "mismatch"
             warn(
                 "name_shape_mismatch",

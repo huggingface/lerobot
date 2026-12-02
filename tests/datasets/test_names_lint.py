@@ -183,6 +183,14 @@ def test_libero_whole_vector_label_is_not_a_count_error(names):
     assert report["issue_count"] == 0
 
 
+@pytest.mark.parametrize("names", ["motor_0", ["motor_0"], {"axes": ["motor_0"]}])
+def test_whole_vector_placeholder_label_still_warns(names):
+    report = lint_feature_names({"action": _feature([4], names)})
+    assert report["feature_classes"] == {"action": "possible_whole_vector"}
+    assert report["warnings_by_code"] == {"placeholder_names": 1}
+    assert report["issues"][0]["details"] == {"names": ["motor_0"]}
+
+
 def test_metaworld_null_group_is_an_empty_declaration():
     report = lint_feature_names({"observation.state": _feature([4], {"axes": None})})
     assert report["feature_classes"]["observation.state"] == "empty_declaration"
