@@ -12,7 +12,7 @@ from lerobot.policies.motubrain2.transformer import Motubrain2Transformer
 @pytest.mark.parametrize("model_type", ["motubrain2", "motubrain", "legacy.MotubrainModel"])
 def test_training_snapshot_accepts_current_and_legacy_names(tmp_path, model_type):
     snapshot = tmp_path / "config.yaml"
-    snapshot.write_text(yaml.safe_dump({"model": {"type": model_type, "action_dim": 7}}))
+    snapshot.write_text(yaml.safe_dump({"model": {"type": model_type, "action_dim": 7, "p_uncond": 0.1}}))
     config = Motubrain2Config(device="cpu")
     _read_architecture(config, snapshot)
     assert config.type == "motubrain2"
@@ -81,7 +81,7 @@ def test_published_benchmark_memory_profile(name, horizon, dim):
 
     cfg = _benchmark_config(name)
     assert cfg.chunk_size == horizon and cfg.action_feature.shape == (dim,)
-    assert cfg.image_observation_delta_indices[:5] == [-12, -9, -6, -3, 0]
+    assert (cfg.memory_frames, cfg.memory_frame_stride) == (4, 3)
     assert cfg.reference_inference and cfg.rtc_config is None and not cfg.reference_rtc
     if name == "ebench":
         assert cfg.camera_keys["cam_high"] == "observation.images.cam_overlook"
@@ -168,6 +168,7 @@ def test_export_robot_from_release(tmp_path, wire_dim, conditioning):
     assert restored.geometry_layer_map == {1: 10} and restored.inference_steps == 4
     assert restored.reference_rtc and restored.rtc_config is None
     assert restored.input_features["observation.state"].shape == restored.action_feature.shape == (wire_dim,)
+    assert "p_uncond" not in restored.architecture
     assert restored.architecture["ffn_activation"] == conditioning.get("ffn_activation", "swiglu")
     assert restored.architecture["zero_condition_time"] == conditioning.get("zero_condition_time", False)
     assert restored.architecture["action_dim"] == 55

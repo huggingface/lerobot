@@ -1,13 +1,11 @@
 import json
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import NormalizationMode
-from lerobot.optim.optimizers import AdamWConfig
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 
 
@@ -29,6 +27,23 @@ def architecture_type(value: str) -> str:
 @dataclass
 class Motubrain2Config(PreTrainedConfig):
     """Model architecture, controller layout and visual sampling in control ticks."""
+
+    # Earlier LeRobot bundles serialized training settings alongside the inference config.
+    _deprecated_checkpoint_fields: ClassVar[tuple[str, ...]] = (
+        "rf_mu",
+        "rf_sigma",
+        "action_rf_mu",
+        "video_loss_weight",
+        "action_loss_weight",
+        "lpips_weight",
+        "vggt_weight",
+        "dino_patch_weight",
+        "perceptual_frame_ratio",
+        "vggt_weights",
+        "cond_noise_prob",
+        "cond_noise_range",
+        "optimizer_lr",
+    )
 
     architecture: dict[str, Any] = field(default_factory=dict)
     chunk_size: int = 24
@@ -73,19 +88,6 @@ class Motubrain2Config(PreTrainedConfig):
     action_center: list[float] = field(default_factory=list)
     action_scale: list[float] = field(default_factory=list)
     action_mask_feature: str | None = None
-    rf_mu: float = 1.791759469228055
-    rf_sigma: float = 1.0
-    action_rf_mu: float | None = 0.0
-    video_loss_weight: float = 2.0
-    action_loss_weight: float = 1.0
-    lpips_weight: float = 0.0
-    vggt_weight: float = 0.0
-    dino_patch_weight: float = 0.0
-    perceptual_frame_ratio: float = 0.25
-    vggt_weights: str | None = None
-    cond_noise_prob: float = 0.0
-    cond_noise_range: tuple[float, float] = (0.0, 0.0)
-    optimizer_lr: float = 1e-5
     # Local initialization path, including packages created by the original LIBERO exporter.
     native_bundle: str | None = None
     extrinsic_feature: str | None = None
@@ -95,9 +97,8 @@ class Motubrain2Config(PreTrainedConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        self._asset_dir: Path | None = None
         if self.native_bundle and not self.architecture:
-            # Resolve a legacy local initialization flag before the dataset chooses its temporal windows.
+            # Older local bundles can provide the architecture and controller configuration.
             bundle = Path(self.native_bundle)
             metadata = bundle / "config.json"
             if metadata.is_file() and json.loads(metadata.read_text()).get("architecture"):
@@ -135,12 +136,6 @@ class Motubrain2Config(PreTrainedConfig):
             raise ValueError("CM4 requires four inference steps")
         if self.n_obs_steps != 1 or not 0 <= self.rtc_training_max_delay < self.chunk_size:
             raise ValueError("Use n_obs_steps=1 and an RTC training delay smaller than the action chunk")
-        if any(not math.isfinite(w) or w < 0 for w in self.perceptual_weights.values()):
-            raise ValueError("Perceptual loss weights must be finite and nonnegative")
-        if not 0 < self.perceptual_frame_ratio <= 1:
-            raise ValueError("perceptual_frame_ratio must lie in (0, 1]")
-        if (self.vggt_weight or self.dino_patch_weight) and not self.vggt_weights:
-            raise ValueError("Set vggt_weights to a local VGGT checkpoint for VGGT or DINO patch loss")
         if self.memory_frame_stride is not None and self.memory_frame_stride < 1:
             raise ValueError("memory_frame_stride must be a positive interval in control ticks")
         if self.controller_profile and (
@@ -205,34 +200,13 @@ class Motubrain2Config(PreTrainedConfig):
         }
 
     def _save_pretrained(self, save_directory: Path) -> None:
-        from .checkpoint import copy_assets
-
-        if self._asset_dir is not None and (save_directory / "pytorch_model_fsdp_0").is_dir():
-            copy_assets(self._asset_dir, save_directory)
         config = replace(self, pretrained_path=None, native_bundle=None, mxfp8=False)
         config.device = None  # The deployment host selects its own device.
         PreTrainedConfig._save_pretrained(config, save_directory)
 
     @property
-    def perceptual_weights(self) -> dict[str, float]:
-        weights = {"lpips": self.lpips_weight, "vggt": self.vggt_weight, "dino_patch": self.dino_patch_weight}
-        return {name: weight for name, weight in weights.items() if weight}
-
-    @property
     def observation_delta_indices(self):
         return None
-
-    @property
-    def include_episode_start_image(self) -> bool:
-        return self.memory_frames > 0
-
-    @property
-    def image_observation_delta_indices(self) -> list[int]:
-        stride = self.memory_frame_stride or self.memory_stride * self.video_action_freq
-        return [
-            *range(-self.memory_frames * stride, 0, stride),
-            *range(0, self.chunk_size + 1, self.video_action_freq),
-        ]
 
     @property
     def action_delta_indices(self):
@@ -243,7 +217,7 @@ class Motubrain2Config(PreTrainedConfig):
         return None
 
     def get_optimizer_preset(self):
-        return AdamWConfig(lr=self.optimizer_lr)
+        raise NotImplementedError("Motubrain 2.0 is inference-only in LeRobot.")
 
     def get_scheduler_preset(self):
         return None

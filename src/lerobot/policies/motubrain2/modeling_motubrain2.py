@@ -1,5 +1,4 @@
 from collections import deque
-from collections.abc import Iterator
 from copy import copy
 from pathlib import Path
 from typing import Any, Self
@@ -13,7 +12,6 @@ from torch.nn import functional as F  # noqa: N812
 from torch.nn.utils.rnn import pad_sequence
 
 from lerobot.policies.pretrained import PreTrainedPolicy
-from lerobot.utils.constants import ACTION
 
 from .actions import ActionLayout, load_controller_profile
 from .checkpoint import save_policy_bundle
@@ -23,9 +21,8 @@ from .dit_cache import DiTCacheConfig
 from .encoders import Motubrain2Encoders, resize_camera
 from .mxfp8 import BUNDLE_FILES, load_mxfp8
 from .observation import ObservationBuffer
-from .perceptual import VideoPerceptualLoss
 from .rtc import chunk_spec
-from .training import flow_loss, sample_actions
+from .sampling import sample_actions
 from .transformer import Motubrain2Transformer
 
 
@@ -36,7 +33,6 @@ class Motubrain2Policy(PreTrainedPolicy):
     config_class = Motubrain2Config
     config: Motubrain2Config
     requires_serial_rollouts = True
-    _fsdp_wrap_modules = ["_Block"]
     _mxfp8 = False
 
     def __init__(
@@ -64,7 +60,6 @@ class Motubrain2Policy(PreTrainedPolicy):
         config.camera_keys = self._camera_keys
         self._layout = None if config.controller_profile else ActionLayout(config)
         self._asset_dir = self._bundle / "assets" if self._bundle is not None else None
-        config._asset_dir = self._asset_dir
         self._controller = None
         if config.controller_profile:
             if self._asset_dir is None:
@@ -543,83 +538,7 @@ class Motubrain2Policy(PreTrainedPolicy):
         return self._action_queue.popleft()
 
     def forward(self, batch: dict[str, Any], reduction: str = "mean"):
-        cfg = self.config
-        if self._layout is None:
-            raise ValueError("Controller profiles are for inference; train with model-space actions")
-        controller = batch[ACTION].float()
-        if controller.ndim != 3 or controller.shape[1] != cfg.chunk_size:
-            raise ValueError("Expected a full action chunk [B,chunk_size,D]")
-        views = {name: batch[key] for name, key in self._camera_keys.items()}
-        history = cfg.memory_frames + int(bool(cfg.memory_frames))
-        if any(
-            rgb.shape[1] != history + 1 + cfg.chunk_size // cfg.video_action_freq for rgb in views.values()
-        ):
-            raise ValueError(
-                "Camera windows must include the configured Memory, current frame and future clip"
-            )
-        video, text, kwargs = self._encode(views, self._tasks(batch, len(controller)))
-        if weights := cfg.perceptual_weights:
-            encoders = self._encoders
-            if encoders is None:
-                raise RuntimeError("Perceptual training requires the frozen Wan VAE")
-            if encoders.perceptual is None:
-                encoders.perceptual = VideoPerceptualLoss.from_assets(
-                    encoders.vae,
-                    patch_size=cfg.architecture.get("patch_size", 1),
-                    stats_dtype=encoders.dtype,
-                    weights=weights,
-                    vggt_weights=cfg.vggt_weights,
-                    frame_ratio=cfg.perceptual_frame_ratio,
-                )
-            kwargs["perceptual_loss"] = encoders.perceptual
-        prefix = 1 + (1 + cfg.memory_frames // 4 if history else 0)
-        valid = []
-        for key in self._camera_keys.values():
-            pad = batch.get(key + "_is_pad")
-            future = torch.ones(
-                (len(controller), video.shape[2] - prefix), device=video.device, dtype=torch.bool
-            )
-            if pad is not None:
-                future = ~pad[:, history + 1 :].to(device=video.device, dtype=torch.bool).reshape(
-                    *future.shape, 4
-                ).any(-1)
-            valid.append(F.pad(future, (prefix, 0), value=True))
-        with torch.autocast(video.device.type, dtype=torch.bfloat16, enabled=video.is_cuda):
-            return flow_loss(
-                self.dit,
-                video,
-                self._layout.encode(controller),
-                text,
-                action_mask=self._action_mask(batch, controller),
-                prefix_frames=prefix,
-                video_valid=torch.stack(valid, dim=1),
-                reduction=reduction,
-                rf_mu=cfg.rf_mu,
-                rf_sigma=cfg.rf_sigma,
-                action_rf_mu=cfg.action_rf_mu,
-                action_weight=cfg.action_loss_weight,
-                video_weight=cfg.video_loss_weight,
-                cond_noise_prob=cfg.cond_noise_prob,
-                cond_noise_range=cfg.cond_noise_range,
-                rtc_training_max_delay=cfg.rtc_training_max_delay,
-                **kwargs,
-            )
-
-    def named_parameters(
-        self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True
-    ) -> Iterator[tuple[str, torch.nn.Parameter]]:
-        named = super().named_parameters(prefix, recurse, remove_duplicate)
-        if not recurse or not remove_duplicate or not isinstance(self.dit, Motubrain2Transformer):
-            yield from named
-            return
-        # Optimizer checkpoints index parameters by position. Keep that order for both
-        # the policy preset and an explicitly configured optimizer.
-        by_parameter = {parameter: name for name, parameter in named}
-        for parameter in self.dit.optim_parameters():
-            if parameter in by_parameter:
-                yield by_parameter.pop(parameter), parameter
-        for parameter, name in by_parameter.items():
-            yield name, parameter
+        raise NotImplementedError("Motubrain 2.0 supports inference only. Use predict_action_chunk().")
 
     def get_optim_params(self):
-        return self.dit.optim_parameters()
+        raise NotImplementedError("Motubrain 2.0 supports inference only.")

@@ -1,10 +1,9 @@
-"""Frozen, local-only encoders used for both Motubrain 2.0 training and inference."""
+"""Frozen, local-only encoders for Motubrain 2.0 inference."""
 
 import math
 from collections.abc import Sequence
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -13,10 +12,6 @@ from torch import Tensor, nn
 from lerobot.utils.import_utils import require_package
 
 from .geometry import DA3Backbone
-
-if TYPE_CHECKING:
-    from .perceptual import VideoPerceptualLoss
-
 
 _text_precision_lock = RLock()
 
@@ -54,7 +49,7 @@ def resize_camera(clip: Tensor, area: int, multiple: int) -> Tensor:
 
 
 class _WanChannelNorm(nn.Module):
-    """Preserve Wan training's channel normalization under autocast, including the scale multiply."""
+    """Preserve Wan's channel normalization under autocast, including the scale multiply."""
 
     def __init__(self, norm):
         super().__init__()
@@ -96,7 +91,7 @@ def _load_wan_vae(directory: Path, *, reference_precision: bool = False):
 
 
 class Motubrain2Encoders:
-    """Bundle-owned assets. Only the policy's DiT belongs in its optimizer and state dictionary."""
+    """Frozen encoder assets loaded separately from the policy's DiT weights."""
 
     def __init__(
         self,
@@ -120,7 +115,6 @@ class Motubrain2Encoders:
         self.text_max_length = text_max_length
         self.dtype = dtype
         self.reference_precision = reference_precision
-        self.perceptual: VideoPerceptualLoss | None = None
         self.encoder_offload = encoder_offload
         self.to(device)
         if encoder_offload:
@@ -202,8 +196,6 @@ class Motubrain2Encoders:
         self.text.to(storage)  # Transformers keeps rotary frequencies in FP32.
         if self.geometry is not None:
             self.geometry.to(storage, dtype=self.dtype)
-        if self.perceptual is not None:
-            self.perceptual.to(self.device)
         return self
 
     @torch.no_grad()

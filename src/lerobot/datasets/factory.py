@@ -64,9 +64,6 @@ def resolve_delta_timestamps(
     image_indices = (
         explicit_image_indices if explicit_image_indices is not None else cfg.observation_delta_indices
     )
-    if getattr(cfg, "include_episode_start_image", False):
-        # Every dataset backend clamps out-of-episode indices to the episode boundary.
-        image_indices = [-ds_meta.total_frames, *(image_indices or [])]
     explicit_state_indices = getattr(cfg, "state_observation_delta_indices", None)
     state_indices = (
         explicit_state_indices if explicit_state_indices is not None else cfg.observation_delta_indices
@@ -86,8 +83,6 @@ def resolve_delta_timestamps(
         if policy_key.startswith(OBS_IMAGE):
             indices = image_indices
             matched_image_keys.append(key)
-        elif policy_key == getattr(cfg, "action_mask_feature", None):
-            indices = cfg.action_delta_indices
         elif policy_key == OBS_STATE:
             indices = state_indices
         else:

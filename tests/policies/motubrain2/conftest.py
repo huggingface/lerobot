@@ -46,7 +46,6 @@ def tiny_bundle(tmp_path):
         memory_stride=1,
         inference_steps=2,
         seed=1234,
-        optimizer_lr=1e-3,
         push_to_hub=False,
     )
     bundle = tmp_path / "source"
@@ -61,7 +60,7 @@ def tiny_bundle(tmp_path):
 
 @pytest.fixture
 def encoders(monkeypatch):
-    """Freeze only the RGB/text frontends; the trunk, loss, solver and action queue run normally."""
+    """Stub the RGB and text encoders while exercising the transformer, sampler and action queue."""
 
     class Encoders:
         def __init__(self):

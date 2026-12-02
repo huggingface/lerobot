@@ -238,8 +238,6 @@ dm05 = ["lerobot[transformers-dep]"]
 molmoact2 = ["lerobot[transformers-dep]", "lerobot[peft-dep]", "lerobot[scipy-dep]"]
 smolvla = ["lerobot[transformers-dep]", "num2words>=0.5.14,<0.6.0", "lerobot[accelerate-dep]"]
 motubrain2 = ["lerobot[transformers-dep]", "lerobot[diffusers-dep]", "lerobot[scipy-dep]"]
-# The optional perceptual loss loads the separately installed VGGT aggregator.
-motubrain2-perceptual = ["lerobot[motubrain2]", "lpips>=0.1.4,<0.2"]
 multi_task_dit = ["lerobot[transformers-dep]", "lerobot[diffusers-dep]"]
 groot = [
     "lerobot[transformers-dep]",

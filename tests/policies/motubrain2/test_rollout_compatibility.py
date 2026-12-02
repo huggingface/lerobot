@@ -12,17 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Replay a two-camera episode through the evaluator, from a fine-tuned checkpoint."""
+"""Replay a two-camera episode through the evaluator, from an exported policy bundle."""
 
 import json
 import sys
-from types import SimpleNamespace
 
 import gymnasium as gym
 import numpy as np
 import pytest
 import torch
-from safetensors.torch import load_file
 
 
 class _MemoryEnv(gym.Env):
@@ -64,81 +62,14 @@ class _MemoryEnv(gym.Env):
 
 
 @pytest.mark.dataset
-def test_train_save_load_and_eval(tmp_path, monkeypatch, restore_torch_backend_flags, tiny_bundle, encoders):
+def test_exported_policy_replays_episode_through_eval(
+    tmp_path, monkeypatch, restore_torch_backend_flags, tiny_bundle, encoders
+):
     pytest.importorskip("datasets")
-    pytest.importorskip("accelerate")
-    from lerobot.configs.accelerator import FSDPConfig
-    from lerobot.datasets import LeRobotDataset
-    from lerobot.distributed import set_fsdp_wrap_modules
     from lerobot.policies.motubrain2.modeling_motubrain2 import Motubrain2Policy
     from lerobot.scripts import lerobot_eval
-    from lerobot.scripts.lerobot_train import train
     from tests.fixtures.toy_env import ToyEnvConfig
 
-    def check_wrap_units(accelerator, policy):
-        plugin = FSDPConfig().build_plugin()
-        set_fsdp_wrap_modules(SimpleNamespace(state=SimpleNamespace(fsdp_plugin=plugin)), policy)
-        plugin.set_auto_wrap_policy(policy)
-        assert plugin.transformer_cls_names_to_wrap == [type(policy.dit.blocks[0]).__name__]
-        set_fsdp_wrap_modules(accelerator, policy)
-
-    monkeypatch.setattr("lerobot.scripts.lerobot_train.set_fsdp_wrap_modules", check_wrap_units)
-    root = tmp_path / "dataset"
-    images = {
-        f"observation.images.{v}": {
-            "dtype": "image",
-            "shape": (4, 4, 3),
-            "names": ["height", "width", "channels"],
-        }
-        for v in _MemoryEnv.cameras
-    }
-    data = LeRobotDataset.create(
-        "test/motubrain2",
-        fps=10,
-        root=root,
-        use_videos=False,
-        features={**images, "action": {"dtype": "float32", "shape": (4,), "names": ["a", "b", "c", "d"]}},
-    )
-    for tick in range(8):
-        data.add_frame(
-            {
-                **{key: np.full((4, 4, 3), tick, np.uint8) for key in images},
-                "task": _MemoryEnv.task_description,
-                "action": np.ones(4, np.float32),
-            }
-        )
-    data.save_episode()
-    data.finalize()
-
-    output = tmp_path / "train"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "lerobot-train",
-            f"--policy.path={tiny_bundle}",
-            "--policy.device=cpu",
-            "--policy.push_to_hub=false",
-            f"--dataset.root={root}",
-            "--dataset.repo_id=test/motubrain2",
-            f"--output_dir={output}",
-            "--num_workers=0",
-            "--batch_size=2",
-            "--steps=2",
-            "--save_freq=2",
-            "--env_eval_freq=0",
-        ],
-    )
-    train()
-    saved = output / "checkpoints/last/pretrained_model"
-    initial = load_file(tiny_bundle / "model.safetensors")["action_output.output.weight"]
-    learned = load_file(saved / "model.safetensors")["action_output.output.weight"]
-    assert not torch.equal(initial, learned)
-    assert encoders.tasks and set(encoders.tasks) == {_MemoryEnv.task_description}
-    # The dataset provides a current + future clip and a separate anchor + history clip.
-    assert all(clip.shape == (2, 3, 5, 4, 4) for clip in encoders.videos)
-    encoders.videos.clear()
-    encoders.tasks.clear()
     sim = _MemoryEnv()
     monkeypatch.setattr(
         lerobot_eval, "make_env", lambda *a, **kw: {"reach": {0: gym.vector.SyncVectorEnv([lambda: sim])}}
@@ -149,7 +80,7 @@ def test_train_save_load_and_eval(tmp_path, monkeypatch, restore_torch_backend_f
         "argv",
         [
             "lerobot-eval",
-            f"--policy.path={saved}",
+            f"--policy.path={tiny_bundle}",
             "--policy.device=cpu",
             f"--env.type={ToyEnvConfig().type}",
             "--eval.batch_size=1",
@@ -172,8 +103,8 @@ def test_train_save_load_and_eval(tmp_path, monkeypatch, restore_torch_backend_f
                 assert frames == [base] + [base + max(0, tick + offset) for offset in (-4, -3, -2, -1)]
                 assert round((current[0, 0, 0, 0, 0].item() + 1) * 127.5) == base + tick
 
-    # Replay through the saved policy with the same seed, controller units, queue and episode reset.
-    restored = Motubrain2Policy.from_pretrained(saved, device="cpu")
+    # Replay through the same exported policy with the same seed, controller units, queue and episode reset.
+    restored = Motubrain2Policy.from_pretrained(tiny_bundle, device="cpu")
     for seed in (4, 5):
         restored.reset()
         for tick, actual_action in enumerate(sim.actions[str(seed)]):

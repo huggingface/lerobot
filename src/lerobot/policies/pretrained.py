@@ -114,8 +114,6 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
     _fsdp_forward_methods: ClassVar[tuple[str, ...]] = ("select_action", "predict_action_chunk")
     # Capability gate for the (future) activation-checkpointing wiring.
     supports_gradient_checkpointing: ClassVar[bool] = False
-    # An instance with one episode history cannot be shared across concurrent rollouts.
-    requires_serial_rollouts: ClassVar[bool] = False
     # Declarative context-parallel plan (diffusers `ContextParallelModelPlan` semantics:
     # module FQN -> sequence split/gather spec). Reserved for the CP engine round.
     _cp_plan: ClassVar[dict[str, Any] | None] = None

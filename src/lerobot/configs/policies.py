@@ -19,7 +19,7 @@ import tempfile
 from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, ClassVar, TypeVar
 
 import draccus
 import torch
@@ -102,6 +102,13 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
                 f"Automatic Mixed Precision (amp) is not available on device '{self.device}'. Deactivating AMP."
             )
             self.use_amp = False
+
+    _deprecated_checkpoint_fields: ClassVar[tuple[str, ...]] = ()
+
+    @classmethod
+    def _drop_deprecated_checkpoint_fields(cls, config: dict[str, Any]) -> None:
+        for name in cls._deprecated_checkpoint_fields:
+            config.pop(name, None)
 
     @classmethod
     def get_choice_class(cls, name: str) -> builtins.type["PreTrainedConfig"]:
@@ -247,6 +254,7 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
                 f"Available policy types: {cls.get_known_choices()}"
             ) from e
 
+        config_cls._drop_deprecated_checkpoint_fields(config)
         with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".json") as f:
             json.dump(config, f)
             config_file = f.name

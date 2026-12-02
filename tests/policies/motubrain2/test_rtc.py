@@ -8,7 +8,7 @@ import torch
 
 from lerobot.policies.chunk import ExecutionMode
 from lerobot.policies.motubrain2.rtc import chunk_spec, prepare_rtc
-from lerobot.policies.motubrain2.training import sample_actions
+from lerobot.policies.motubrain2.sampling import sample_actions
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 
 

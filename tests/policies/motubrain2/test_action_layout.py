@@ -8,7 +8,7 @@ from lerobot.policies.motubrain2.configuration_motubrain2 import Motubrain2Confi
 from lerobot.policies.motubrain2.modeling_motubrain2 import Motubrain2Policy
 
 
-def test_three_camera_joint_controller_training_and_rtc(tiny_bundle, encoders):
+def test_three_camera_joint_controller_layout_and_rtc(tiny_bundle, encoders):
     cfg = Motubrain2Config.from_pretrained(tiny_bundle)
     cameras = ("cam_left_wrist", "cam_high", "cam_right_wrist")
     cfg.camera_keys = {name: f"observation.images.{name}" for name in cameras}
@@ -36,16 +36,9 @@ def test_three_camera_joint_controller_training_and_rtc(tiny_bundle, encoders):
     assert not policy._layout.mask(valid)[..., 33].any()
     assert policy._layout.mask(valid)[..., 16].all()
 
-    batch = {"task": ["lift"], "action": controller, cfg.action_mask_feature: valid}
-    for key in cfg.camera_keys.values():
-        batch[key] = torch.rand(1, 18, 3, 4, 4)
-    loss, _ = policy(batch)
-    loss.backward()
-    assert torch.isfinite(loss)
-    assert policy.dit.action_output.output.weight.grad is not None
-
     policy.eval()
-    batch = {key: batch[key][:, :5] for key in cfg.camera_keys.values()} | {
+    batch = {
+        **{key: torch.rand(1, 5, 3, 4, 4) for key in cfg.camera_keys.values()},
         "task": ["lift"],
         cfg.action_mask_feature: valid[:, 0],
     }

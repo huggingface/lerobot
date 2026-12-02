@@ -37,7 +37,6 @@ def test_embedding_residual_matches_deployment_rmsnorm():
     with torch.autocast("cuda", dtype=torch.bfloat16):
         expected = torch.nn.RMSNorm.forward(norm, values)
         torch.testing.assert_close(norm.eval()(values), expected)
-        torch.testing.assert_close(norm.train()(values), expected.to(values.dtype))
 
 
 @pytest.mark.parametrize(
@@ -96,6 +95,7 @@ def test_residual_gates_normalize_attention_and_mlp_outputs():
 
 
 @pytest.mark.parametrize("v2a,with_geometry", [(True, True), (False, False)])
+@torch.inference_mode()
 def test_caption_padding_and_dense_batch_match_trimmed_examples(v2a, with_geometry):
     torch.manual_seed(7)
     config = architecture(v2a=v2a)
@@ -135,10 +135,6 @@ def test_caption_padding_and_dense_batch_match_trimmed_examples(v2a, with_geomet
         )
         torch.testing.assert_close(pv[i : i + 1], v)
         torch.testing.assert_close(pa[i : i + 1], a)
-    (pv.square().mean() + pa.square().mean()).backward()
-    assert model.blocks[0].streams[1].qkv.weight.grad.abs().sum() > 0
-    if with_geometry:
-        assert model.blocks[1].features.input.weight.grad.abs().sum() > 0
 
 
 @pytest.mark.parametrize("mode", ["per_view", "hw_offset"])
@@ -160,7 +156,7 @@ def test_reject_unknown_model_or_rope_options():
 
 
 def test_frame_conditioning_uses_camera_frames_and_zero_text_time():
-    from lerobot.policies.motubrain2.training import _frame_layout
+    from lerobot.policies.motubrain2.sampling import _frame_layout
 
     clips = [torch.empty(2, 1, 1, 2, 4), torch.empty(2, 1, 1, 1, 4)]
     ids, observed = _frame_layout(clips, 1)

@@ -7,7 +7,6 @@ Module names and head-major QKV packing are part of the pretrained checkpoint fo
 """
 
 import math
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import torch
@@ -32,7 +31,6 @@ class _Architecture:
     v_in_channels: int = 48
     text_dim: int = 3584
     caption_length: int = 4096
-    p_uncond: float = 0.1
     action_dim: int = 55
     action_mask_concat: bool = False
     bridge_layer_range: tuple[int, int] | None = None
@@ -54,6 +52,7 @@ class _Architecture:
         if values.pop("adaln_hidden_size", None) not in (None, values.get("hidden_size")):
             raise ValueError("Motubrain 2.0 requires the same AdaLN and transformer hidden size")
         values.pop("action_loss_weight", None)
+        values.pop("p_uncond", None)  # Earlier exports included the caption dropout probability.
         values.pop("frames", None)
         return cls(**values)
 
@@ -65,8 +64,8 @@ class _Architecture:
         d = self.hidden_size_per_attention_head
         if self.hidden_size != self.num_attention_heads * d:
             raise ValueError("hidden_size must equal num_attention_heads * hidden_size_per_attention_head")
-        if self.num_layers < 1 or not 0 <= self.p_uncond <= 1:
-            raise ValueError("Expected positive num_layers and 0 <= p_uncond <= 1")
+        if self.num_layers < 1:
+            raise ValueError("Expected positive num_layers")
         if self.bridge_layer_range is None:
             self.bridge_layer_range = (0, self.num_layers)
         start, end = self.bridge_layer_range
@@ -149,14 +148,6 @@ def _rotate(x, rotary):
     return (x.float() * cos + x.index_select(-1, partner).float() * sin).to(x.dtype)
 
 
-class _InputRMSNorm(nn.RMSNorm):
-    def forward(self, x):
-        # Training uses fused low-precision RMSNorm. Deployment keeps the
-        # PyTorch autocast result as the initial video/action residual.
-        normalized = super().forward(x)
-        return normalized.to(x.dtype) if self.training else normalized
-
-
 class _ActionCondition(nn.Module):
     def __init__(self, cfg: _Architecture, width: int):
         super().__init__()
@@ -210,8 +201,6 @@ class _Stream(nn.Module):
             return q, k, v
         q, k = self.query_norm(q), self.key_norm(k)
         if rotary is not None:
-            if self.training:
-                q, k = q.to(v.dtype), k.to(v.dtype)
             q, k = _rotate(q, rotary), _rotate(k, rotary)
         return q.to(v.dtype), k.to(v.dtype), v
 
@@ -220,7 +209,7 @@ class _Stream(nn.Module):
         if self.ffn_activation == "reglu":
             gate, content = packed.chunk(2, dim=-1)
             return self.down(torch.where(gate > 0, gate.float() * content.float(), 0.0).to(packed.dtype))
-        if not self.training and packed.dtype in (torch.float16, torch.bfloat16):
+        if packed.dtype in (torch.float16, torch.bfloat16):
             return self.down(self._inference_swiglu(packed))
         gate, content = packed.chunk(2, dim=-1)
         return self.down(F.silu(gate) * content)
@@ -279,7 +268,6 @@ class _Block(nn.Module):
         self.feature_name = next(iter(proxies)) if len(proxies) == 1 else None
         self.features = proxies.pop(self.feature_name) if self.feature_name is not None else None
         self.extra_features = nn.ModuleDict(proxies)
-        # Keep the initialization order used by existing LeRobot training runs.
         for module in self.modules():
             if isinstance(module, nn.Linear):
                 nn.init.xavier_normal_(module.weight)
@@ -293,21 +281,6 @@ class _Block(nn.Module):
                 stream.down = nn.Linear(cfg.ffn_hidden_size, cfg.hidden_size, bias=False)
                 nn.init.xavier_normal_(stream.up.weight)
                 nn.init.xavier_normal_(stream.down.weight)
-
-    def optim_parameters(self) -> Iterator[nn.Parameter]:
-        for stream in self.streams:
-            for module in (stream.qkv, stream.query_norm, stream.key_norm, stream.projection):
-                if module is not None:
-                    yield from module.parameters()
-        if self.features is not None:
-            yield from self.features.parameters()
-        yield from self.extra_features.parameters()
-        for stream in self.streams:
-            yield from stream.modulation.parameters()
-        for stream in self.streams:
-            if stream.projection is not None:
-                yield from stream.up.parameters()
-                yield from stream.down.parameters()
 
     def _attention(self, x, a, c, video_rope, action_rope, caption_mask, conditions, trained_rtc=False):
         video, action, text = self.streams
@@ -395,10 +368,10 @@ class Motubrain2Transformer(nn.Module):
         video_width = cfg.v_in_channels * cfg.patch_size**2
         action_width = cfg.action_dim * (2 if cfg.action_mask_concat else 1)
         self.video_input = nn.Sequential(
-            nn.Linear(video_width, cfg.hidden_size), _InputRMSNorm(cfg.hidden_size, eps=1e-6)
+            nn.Linear(video_width, cfg.hidden_size), nn.RMSNorm(cfg.hidden_size, eps=1e-6)
         )
         self.action_input = nn.Sequential(
-            nn.Linear(action_width, cfg.hidden_size), _InputRMSNorm(cfg.hidden_size, eps=1e-6)
+            nn.Linear(action_width, cfg.hidden_size), nn.RMSNorm(cfg.hidden_size, eps=1e-6)
         )
         for embedding in (self.video_input, self.action_input):
             nn.init.xavier_normal_(embedding[0].weight)
@@ -427,22 +400,6 @@ class Motubrain2Transformer(nn.Module):
             self.views = nn.Embedding(len(cfg.view_embed_names), cfg.hidden_size)
             nn.init.zeros_(self.views.weight)
 
-    def optim_parameters(self) -> Iterator[nn.Parameter]:
-        """Keep Adam state IDs stable across the Motubrain 2.0 parameter rename."""
-        for module in (self.video_input, self.action_input, self.text_input, self.time_mlp):
-            yield from module.parameters()
-        for block in self.blocks:
-            yield from block.optim_parameters()
-        for module in (
-            self.video_output.scale,
-            self.action_output.scale,
-            self.video_output.output,
-            self.action_output.output,
-        ):
-            yield from module.parameters()
-        if self.views is not None:
-            yield from self.views.parameters()
-
     def _embed_time(self, time: Tensor) -> Tensor:
         # The pretrained sinusoidal frequencies use BF16 time indices, including the 1000x scaling.
         time = time.to(torch.bfloat16)
@@ -454,8 +411,6 @@ class Motubrain2Transformer(nn.Module):
     def _embed_caption(self, caption: Tensor, force_drop_ids: bool | Tensor | None) -> Tensor:
         if caption.shape[1] > self.null_text.shape[0]:
             raise ValueError("Caption exceeds the configured caption_length")
-        if force_drop_ids is None and self.training and self.config.p_uncond:
-            force_drop_ids = torch.rand(caption.shape[0], device=caption.device) < self.config.p_uncond
         if force_drop_ids is not None:
             drop = torch.as_tensor(force_drop_ids, device=caption.device, dtype=torch.bool).reshape(-1, 1, 1)
             caption = torch.where(drop, self.null_text[: caption.shape[1]], caption)
@@ -543,8 +498,8 @@ class Motubrain2Transformer(nn.Module):
         action_rope = _rope(
             (action_positions,), self.config.audio_rope_axes, self.config.hidden_size_per_attention_head
         )
-        trained_rtc = not self.training and (
-            self.config.zero_condition_time or (video_positions is not None and action_time.ndim == 2)
+        trained_rtc = self.config.zero_condition_time or (
+            video_positions is not None and action_time.ndim == 2
         )
 
         def embed(layer, values):

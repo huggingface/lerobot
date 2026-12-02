@@ -101,7 +101,11 @@ running on your robot, upload it to this repo, and embed it here:
 </p>
 -->
 
+{% if model_name == "motubrain2" %}
+This checkpoint was exported for inference with [LeRobot](https://github.com/huggingface/lerobot).
+{% else %}
 This policy has been trained and pushed to the Hub using [LeRobot](https://github.com/huggingface/lerobot).
+{% endif %}
 {% set policy_docs = {
   "act": "act",
   "smolvla": "smolvla",

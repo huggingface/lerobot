@@ -12,7 +12,6 @@ import torch
 import yaml
 from safetensors import safe_open
 
-from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
 
 from .actions import ActionLayout, load_controller_profile
@@ -40,7 +39,8 @@ def _read_architecture(cfg: Motubrain2Config, path: Path) -> None:
         raise ValueError("Expected a motubrain2 training snapshot")
     if not model.get("action_dim"):
         raise ValueError("Training YAML is missing model.action_dim")
-    cfg.action_loss_weight = model.pop("action_loss_weight", cfg.action_loss_weight)
+    model.pop("action_loss_weight", None)
+    model.pop("p_uncond", None)
     for key in ("action_component_weights", "action_norm_path", "action_norm_dims", "action_component_sizes"):
         if model.pop(key, None):
             raise ValueError(
@@ -50,16 +50,10 @@ def _read_architecture(cfg: Motubrain2Config, path: Path) -> None:
     model.pop("a_in_channels", None)
     cfg.architecture = model
     noise = snapshot.get("noise_scheduler", {})
-    for key in ("rf_mu", "rf_sigma", "action_rf_mu"):
-        setattr(cfg, key, noise.get(key, getattr(cfg, key)))
-    cfg.video_loss_weight = noise.get("loss_weight_video", cfg.video_loss_weight)
     cfg.video_shift = noise.get("timeshift", cfg.video_shift)
     for step in snapshot.get("data", {}).get("batch_preprocessors", []):
         if not isinstance(step, dict):
             continue
-        if "head_mask_num" in step:
-            cfg.cond_noise_prob = step.get("cond_noise_prob", cfg.cond_noise_prob)
-            cfg.cond_noise_range = tuple(step.get("cond_noise_range", cfg.cond_noise_range))
         if "layer_map" in step:
             cfg.geometry_layer_map = dict(step["layer_map"])
             cfg.geometry_image_size = tuple(step["image_size"])
@@ -132,7 +126,6 @@ def _read_benchmark_architecture(cfg: Motubrain2Config, path: Path) -> None:
     cfg.geometry_layer_map = {i: i for i in layers}
     cfg.architecture = {
         "patch_size": 1,
-        "p_uncond": 0.1 if len(names) == 4 else 0.0,
         "hidden_size": model["width"],
         "hidden_size_per_attention_head": model["width"] // model["heads"],
         "ffn_hidden_size": model["ffn_dim"],
@@ -298,9 +291,11 @@ def export_bundle(
     elif benchmark:
         cfg = _benchmark_config(benchmark)
     elif policy_config is not None:
-        cfg = draccus.decode(PreTrainedConfig, json.loads(policy_config.read_text()))
-        if not isinstance(cfg, Motubrain2Config):
+        saved = json.loads(policy_config.read_text())
+        if saved.pop("type", None) not in ("motubrain", "motubrain2"):
             raise ValueError("The policy configuration must declare type motubrain2")
+        Motubrain2Config._drop_deprecated_checkpoint_fields(saved)
+        cfg = draccus.decode(Motubrain2Config, saved)
     elif libero_sampler:
         cameras = ("cam_high", "cam_right_wrist")
         cfg = Motubrain2Config(

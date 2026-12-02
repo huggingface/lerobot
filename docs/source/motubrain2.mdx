@@ -1,6 +1,6 @@
 # Motubrain 2.0
 
-Motubrain 2.0 predicts an action chunk and future video latents from synchronized RGB cameras and a task instruction. The LeRobot policy uses a Wan VAE for video, T5Gemma for text and a Depth Anything 3 backbone for camera geometry. A robot profile maps the model's 55 action coordinates to controller commands. [Technical report](https://www.motubrain.com/assets/motubrain-2-tech-report.pdf)
+Motubrain 2.0 predicts an action chunk and future video latents from synchronized RGB cameras and a task instruction. This LeRobot integration supports inference. The policy uses a Wan VAE for video, T5Gemma for text and a Depth Anything 3 backbone for camera geometry. A robot profile maps the model's 55 action coordinates to controller commands. [Technical report](https://www.motubrain.com/assets/motubrain-2-tech-report.pdf)
 
 ## Export a checkpoint
 
@@ -80,4 +80,4 @@ For inference with limited GPU memory, add `--encoder-offload` when exporting to
 
 ## Licenses
 
-The three native policy weight releases use CC BY-NC-SA 4.0. This integration includes action conversion, numerical operators and RMS normalization code adapted from Motubrain 2.0 under the same license. Those modules carry their own [CC BY-NC-SA 4.0 license](https://creativecommons.org/licenses/by-nc-sa/4.0/). The exported encoder assets retain their upstream terms, including the [Google Gemma Terms of Use](https://gemma.ai/resources/terms/).
+The native policy weight releases listed above use CC BY-NC-SA 4.0. This integration includes action conversion, numerical operators and RMS normalization code adapted from Motubrain 2.0 under the same license. Those modules carry their own [CC BY-NC-SA 4.0 license](https://creativecommons.org/licenses/by-nc-sa/4.0/). The exported encoder assets retain their upstream terms, including the [Google Gemma Terms of Use](https://gemma.ai/resources/terms/).

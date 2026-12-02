@@ -91,41 +91,28 @@ def test_discovery_and_processor_factory():
     torch.testing.assert_close(post(torch.tensor([[2.0]])), torch.tensor([[2.0]]))
 
 
-def test_perceptual_assets_load_only_for_training_and_stay_outside_policy(tiny_bundle, encoders, monkeypatch):
-    class Metric(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.register_buffer("calibration", torch.tensor(2.0))
-
-        def forward(self, prediction, target, mask):
-            err = (prediction - target).square().flatten(3).mean(-1)
-            return {"lpips": self.calibration * err.masked_fill(~mask, 0).flatten(1).mean(1)}
-
-    build = Mock(return_value=Metric())
-    monkeypatch.setattr(modeling_motubrain2.VideoPerceptualLoss, "from_assets", build)
-    encoders.vae, encoders.dtype, encoders.perceptual = torch.nn.Identity(), torch.float32, None
+def test_training_entrypoints_report_inference_only(tiny_bundle):
     policy = get_policy_class("motubrain2").from_pretrained(tiny_bundle, device="cpu")
-    policy.config.lpips_weight = 2.0
-    cameras = policy.config.camera_keys.values()
-    single = {key: torch.zeros(1, 3, 4, 4) for key in cameras}
-    policy.select_action({**single, "task": ["lift"]})
-    build.assert_not_called()
-    before = set(policy.state_dict())
-    batch = {key: image.unsqueeze(1).expand(-1, 10, -1, -1, -1) for key, image in single.items()}
-    batch.update(task=["lift"], action=torch.zeros(1, 4, 4))
-    policy.train()
-    for _ in range(2):
-        _, logs = policy(batch)
-        assert "loss_lpips" in logs
-    build.assert_called_once_with(
-        encoders.vae,
-        patch_size=1,
-        stats_dtype=torch.float32,
-        weights={"lpips": 2.0},
-        vggt_weights=None,
-        frame_ratio=0.25,
-    )
-    assert set(policy.state_dict()) == before
+    for entrypoint in (lambda: policy({}), policy.get_optim_params, policy.config.get_optimizer_preset):
+        with pytest.raises(NotImplementedError, match=r"inference.only"):
+            entrypoint()
+
+
+def test_loads_old_export_with_training_options(tiny_bundle, tmp_path):
+    from lerobot.configs.policies import PreTrainedConfig
+
+    metadata = tiny_bundle / "config.json"
+    saved = json.loads(metadata.read_text())
+    saved.update(type="motubrain", optimizer_lr=0.001, lpips_weight=2.0, rtc_training_max_delay=2)
+    metadata.write_text(json.dumps(saved))
+    cfg = PreTrainedConfig.from_pretrained(tiny_bundle)
+    policy = get_policy_class("motubrain2").from_pretrained(tiny_bundle, device="cpu")
+    assert type(cfg) is type(policy.config) is modeling_motubrain2.Motubrain2Config
+    assert policy.config.rtc_training_max_delay == 2
+    policy.config.save_pretrained(tmp_path)
+    exported = json.loads((tmp_path / "config.json").read_text())
+    assert exported["type"] == "motubrain2" and exported["rtc_training_max_delay"] == 2
+    assert "optimizer_lr" not in exported and "lpips_weight" not in exported
 
 
 def test_sync_queue_rtc_reset_and_roundtrip(tiny_bundle, encoders, tmp_path, monkeypatch):

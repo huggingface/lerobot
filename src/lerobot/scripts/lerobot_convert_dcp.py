@@ -111,11 +111,8 @@ def _publish_converted(pretrained_dir: Path, repo_id: str, private: bool | None)
             logging.warning(
                 f"Dataset '{train_cfg.dataset.repo_id}' unreachable ({e}); README will lack dataset metadata."
             )
-    allow_patterns = ["*.safetensors", "*.json", "*.yaml", "*.md"]
     try:
         model_cfg = PreTrainedConfig.from_pretrained(pretrained_dir)
-        if model_cfg.type == "motubrain2":
-            allow_patterns.append("assets/**")
         card = generate_model_card(model_cfg, cfg=train_cfg, dataset_meta=dataset_meta)
         card.save(str(pretrained_dir / "README.md"))
     except Exception as e:  # noqa: BLE001
@@ -128,7 +125,7 @@ def _publish_converted(pretrained_dir: Path, repo_id: str, private: bool | None)
         repo_type="model",
         folder_path=str(pretrained_dir),
         commit_message="Upload converted policy (DCP -> safetensors)",
-        allow_patterns=allow_patterns,
+        allow_patterns=["*.safetensors", "*.json", "*.yaml", "*.md"],
         # The checkpoint keeps its DCP shard directory unless --delete_dcp was passed; the
         # allow list above admits neither `.distcp` shards nor their `.metadata` sidecar.
         ignore_patterns=["*.tmp", "*.log"],
@@ -162,15 +159,10 @@ def convert_checkpoint(cfg: ConvertDcpConfig) -> Path:
             f"No DCP shard directory at {dcp_dir}. Point --checkpoint_dir at a checkpoint "
             "saved with checkpoint_format=dcp (or safetensors_dcp)."
         )
-    policy_config = PreTrainedConfig.from_pretrained(pretrained_dir)
+    use_peft = PreTrainedConfig.from_pretrained(pretrained_dir).use_peft
     logging.info(f"Merging {dcp_dir} -> {pretrained_dir / SAFE_WEIGHTS_NAME}")
-    if policy_config.type == "motubrain2" and not policy_config.use_peft:
-        from lerobot.policies.motubrain2.checkpoint import convert_native_dcp
-
-        safetensors_path = convert_native_dcp(dcp_dir, pretrained_dir, delete_dcp=cfg.delete_dcp)
-    else:
-        safetensors_path = dcp_to_safetensors(dcp_dir, pretrained_dir, delete_dcp=cfg.delete_dcp)
-    if policy_config.use_peft:
+    safetensors_path = dcp_to_safetensors(dcp_dir, pretrained_dir, delete_dcp=cfg.delete_dcp)
+    if use_peft:
         # The shards of a PEFT run hold its adapter, which PEFT loads from adapter_model.safetensors.
         require_package("peft", extra="peft")
         from peft.utils.constants import SAFETENSORS_WEIGHTS_NAME
