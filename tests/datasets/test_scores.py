@@ -36,6 +36,7 @@ from lerobot.datasets.scores import (
     ScoreWriter,
     add_scores,
     list_scores,
+    load_episode_scores,
     load_scores,
     load_scores_info,
     merge_scores,
@@ -132,6 +133,26 @@ def test_scores_write_load_and_list_by_name(tmp_path):
 
     add_scores(dataset, "other", dense(dataset), info=INFO)
     assert list_scores(dataset) == ["experiment", "other"]
+
+
+def test_load_episode_scores_returns_one_value_per_frame(tmp_path):
+    dataset = FakeDataset(tmp_path / "dataset", [3, 4])
+
+    def function(episode_index: int):
+        frames = np.asarray([0, 2], dtype=np.int64)
+        return frames, {COLUMN: np.asarray([0.25, 0.75]), "success": np.asarray([0.0, 1.0])}
+
+    add_scores(dataset, "experiment", function, info=INFO)
+
+    every = load_episode_scores(dataset, "experiment", 1)
+    one = load_episode_scores(dataset, "experiment", 1, ["success"])
+
+    assert list(every) == [COLUMN, "success"]
+    np.testing.assert_array_equal(every[COLUMN], [0.25, np.nan, 0.75, np.nan])
+    assert list(one) == ["success"]
+    np.testing.assert_array_equal(one["success"], [0.0, np.nan, 1.0, np.nan])
+    with pytest.raises(ValueError, match="no column"):
+        load_episode_scores(dataset, "experiment", 1, ["missing"])
 
 
 def test_scores_load_selected_columns(tmp_path):

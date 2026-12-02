@@ -242,11 +242,38 @@ progress = load_scores(
 )
 ```
 
-The optional `columns` argument selects the returned columns. Reads include only episodes in the dataset view; pass `episodes=[2, 5, 9]` to select a smaller subset. Set `download=False` for local-only reads. `list_scores()` lists local files without downloading them. `load_signal_descriptors()` restores the typed signal descriptors, and `load_scores_info()` reads the scorer provenance.
+The optional `columns` argument selects the returned columns. Reads include only episodes in the dataset view; pass `episodes=[2, 5, 9]` to select a smaller subset. Set `download=False` for local-only reads. `list_scores()` lists local files without downloading them. `load_signal_descriptors()` restores the typed signal descriptors, and `load_scores_info()` reads the scorer provenance. `load_episode_scores(dataset, name, episode_index)` returns one episode's signals as arrays with one value per frame, NaN where a frame has no score, as the visualizers below plot them.
 
 Each score is one Parquet file with one row group per episode. Downloads transfer the complete selected score file, including its other episodes. Episode and column selection happen when reading the local Parquet file. A loaded score uses a memory-mapped Arrow cache on disk. A selection with no matching rows returns an empty dataset.
 
 Appending episodes does not require scoring the existing episodes again.
+
+### Visualize Scores
+
+`examples/dataset/create_score_videos.py` draws scores over an episode's camera video and writes a 1080p MP4, plus an animated WebP preview with `--webp`:
+
+```bash
+uv run examples/dataset/create_score_videos.py \
+    --repo-id lerobot/libero_10 \
+    --root /path/to/local/dataset \
+    --episodes 0 1 \
+    --scores robometer-4b
+```
+
+`--scores` takes score names, each optionally followed by `:<signal>` to draw one signal, such as `robometer-4b:robometer.progress`. Several scores share one plot when their signals have the same unit. The video shows the camera the first score was computed on; pass `--camera-key` for another one. The y-axis follows the signal descriptors: the bounds when the signals have them, otherwise the episode's values in the signal's unit. Categorical signals, such as SARM's predicted subtask, are shown as text under the task and as a colored strip under the plot instead of curves, next to the episode's annotated subtasks when the dataset has subtask annotations. For SARM, the annotations also give the ground-truth progress line.
+
+`lerobot-dataset-viz` plots scores next to an episode's cameras, state and actions, in Rerun or Foxglove. Its `--scores` takes the same names:
+
+```bash
+uv run lerobot-dataset-viz \
+    --repo-id lerobot/libero_10 \
+    --root /path/to/local/dataset \
+    --episode-index 0 \
+    --scores robometer-4b:robometer.progress \
+    --display-mode foxglove
+```
+
+Rerun shows one plot per score. Foxglove publishes each score on `/scores/<score>`, with one entry per signal: plot `/scores/robometer-4b.scalars[:]{label=="robometer.progress"}.value`. Every signal is drawn as a line, including SARM's predicted subtask index.
 
 ### Train with RA-BC
 

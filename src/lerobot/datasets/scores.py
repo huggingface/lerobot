@@ -536,6 +536,55 @@ def load_scores(
     return scores.select_columns(requested)
 
 
+def load_episode_scores(
+    dataset: LeRobotDataset,
+    name: str,
+    episode_index: int,
+    columns: Sequence[str] | None = None,
+    *,
+    download: bool = True,
+    token: str | bool | None = None,
+) -> dict[str, np.ndarray]:
+    """Load one episode of a score, with one value per frame, for plotting.
+
+    Args:
+        dataset: Dataset the score belongs to.
+        name: Score name.
+        episode_index: Global episode to read, within the dataset view.
+        columns: Score columns to load. Defaults to every column except ``index``,
+            ``episode_index`` and ``frame_index``.
+        download: Download the named Parquet file if absent locally. Set to ``False`` for
+            local-only reads.
+        token: Optional authentication token for the download.
+
+    Returns:
+        Each column's values as a float array of the episode's length, indexed by frame
+        index. NaN marks frames without a value.
+
+    Raises:
+        FileNotFoundError: If the score is neither local nor, with ``download``, on the Hub.
+        ValueError: If the score has no such column.
+    """
+    path = _get_scores_path(dataset, name, download=download, token=token)
+    available = [column for column in _read_schema(path).names if column not in RESERVED_COLUMNS]
+    columns = available if columns is None else list(columns)
+    unknown = [column for column in columns if column not in available]
+    if unknown:
+        raise ValueError(f"Score {name!r} has no column {unknown}; it has {available}")
+
+    rows = load_scores(
+        dataset, name, ["frame_index", *columns], episodes=[episode_index], download=download, token=token
+    )
+    rows = rows.with_format("numpy")[:]
+    episode = dataset.meta.episodes[episode_index]
+    num_frames = int(episode["dataset_to_index"]) - int(episode["dataset_from_index"])
+    values = {}
+    for column in columns:
+        values[column] = np.full(num_frames, np.nan)
+        values[column][rows["frame_index"]] = rows[column]
+    return values
+
+
 def load_scores_info(
     dataset: LeRobotDataset,
     name: str,
