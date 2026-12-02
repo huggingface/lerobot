@@ -1,0 +1,211 @@
+# Inter-frame KV cache reuse
+
+A VLA rebuilds its entire prefix on every decision. Most of that prefix is image tokens, and between
+two consecutive decisions most cameras have barely moved — a wrist camera at 10 fps driving a
+control loop at 20 Hz delivers the _same frame_ to every second decision. Inter-frame KV reuse
+detects that and skips the work: a camera whose image is unchanged keeps its vision features, and a
+prefix whose every input is unchanged is replayed instead of rebuilt.
+
+It is an inference-time wrapper, not a policy, and it is **off unless you ask for it**. It changes
+nothing about training, checkpoints or the processor pipeline.
+
+Currently supported: [π₀.₅](./pi05). Other policies need an adapter — see
+[Supporting another policy](#supporting-another-policy).
+
+## Quick start
+
+```python
+from lerobot.policies.kv_reuse import KVReuseConfig, KVReusePolicy
+from lerobot.policies.pi05.modeling_pi05 import PI05Policy
+
+policy = PI05Policy.from_pretrained("lerobot/pi05_libero")
+policy = KVReusePolicy(policy, KVReuseConfig(reuse_mode="exact"))
+
+# Then use it exactly as before: select_action, predict_action_chunk, reset, to, eval.
+action = policy.select_action(batch)
+print(policy.stats.summary())
+```
+
+`KVReusePolicy` forwards every attribute it does not define to the wrapped policy, so it can stand
+in for one in an existing control loop.
+
+<Tip warning={true}>
+
+Call `policy.reset()` at every episode boundary, as you already do for a chunked policy. Without it
+the first frame of a new episode is compared against the last frame of the previous one — a
+different scene, and often a visually similar one, so the reuse hit would be plausible and wrong.
+
+</Tip>
+
+## Modes
+
+| `reuse_mode` | When a camera counts as unchanged                                   | Accuracy                                                     |
+| ------------ | ------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `"off"`      | never                                                               | identical to no wrapper at all; the wrapper is a pure bypass |
+| `"exact"`    | the image buffer is byte-identical                                  | **bit-identical actions**                                    |
+| `"strict"`   | every patch of the image moved by at most `strict_tau` uint8 levels | approximate, bounded by `strict_tau`                         |
+
+`"exact"` is the default and the mode to reach for first. It needs no calibration and cannot change
+what the policy does: it reuses features only when the tensor they were computed from is unchanged,
+which is exactly what happens when the camera is slower than the control loop. So the default
+configuration never approximates — opting into `"strict"` is opting into a calibrated tolerance.
+
+`"strict"` is only worth selecting alongside a τ you have measured. At the default `strict_tau` of
+`0.0` it admits exactly what `"exact"` admits, for the cost of one extra per-patch comparison.
+
+<Tip>
+
+`"exact"` reproduces the policy's _computation_, not its kernel selection. Some accelerator
+backends are free to pick a different reduction order between two identical calls — on an Intel Arc
+B60 the unmodified π₀.₅ moved by ~3e-7 between two identical `predict_action_chunk` calls, with no
+reuse involved. Under `torch.use_deterministic_algorithms(True)` the outputs are byte-equal; without
+it, expect the backend's own noise floor rather than exact equality.
+
+</Tip>
+
+## What each decision gets to skip
+
+| Level  | Vision tower | Prefix forward | Taken when                                                       |
+| ------ | ------------ | -------------- | ---------------------------------------------------------------- |
+| `L0`   | skipped      | skipped        | every camera and every prefix input is unchanged                 |
+| `L1`   | skipped      | runs           | every camera is unchanged, but the robot state or prompt changed |
+| `FULL` | runs         | runs           | any camera moved, the task changed, or a refresh is due          |
+
+`L1` rather than `L0` is the common case for π₀.₅, because it formats its discretised robot state
+into the prompt string: the state therefore sits inside the bidirectional prefix, and a moving robot
+invalidates every prefix layer while leaving the image tokens intact. Architectures that feed state
+only to the action expert reach `L0` on a moving robot.
+
+Reuse is per _call_, not per camera: one camera that moved re-encodes all of them. A VLA runs its
+vision tower as a single batched call over every camera, because one 224×224 image underfills an
+accelerator, so re-encoding a subset trades one large call for several small ones — which measured
+_slower_ than the batched call it replaces once more than about a third of the cameras had moved.
+
+## Measured on π₀.₅
+
+Setup: `lerobot/pi05_libero_finetuned_v044` (bf16, 10 flow-matching steps, 968-token prefix),
+LeRobot v0.7.0, `lerobot/libero_10_image` episode 0 (214 frames, 10 fps, lossless PNG, 2 cameras +
+language + proprioception), 1 × Intel Arc Pro B60 (XPU), `torch 2.9.1+xpu`, eager. 20 consecutive
+chunk calls per arm, forced refresh every 10 calls included in the cost. The baseline was run twice,
+before and after, so every number is read against the baseline's own measured drift of 0.2–4.1%.
+
+| Window     | What it models                      | `exact` | `strict`, τ=0 | FLOPs saved  | Action error (p99 rel-RMS) |
+| ---------- | ----------------------------------- | ------- | ------------- | ------------ | -------------------------- |
+| `onset`    | episode start, arm settling         | 0.98×   | 0.99×         | 0 – 3.8%     | 0 / 0.28%                  |
+| `motion`   | mid-manipulation at 10 fps          | 0.99×   | 1.02×         | 0 – 3.8%     | 0 / 0.35%                  |
+| `cam_half` | control loop at 2× camera rate      | 1.04×   | **1.08×**     | 6.4 – 8.1%   | 0 / 0.37%                  |
+| `obs_hold` | camera _and_ proprioception stalled | 1.13×   | **1.14×**     | **46 – 48%** | 0 / 0.32%                  |
+
+`exact` was bit-identical to the unwrapped policy in all 80 calls. At the shipped `n_action_steps`
+these chunk-call figures are worth 1.01–1.09× of end-to-end wall time.
+
+Read this honestly:
+
+- **The win is where the camera is slower than the control loop**, which is the common case on real
+  hardware and the whole point. Where every frame is genuinely new there is nothing to reuse, and
+  the frame check costs 1–2%.
+- **FLOPs saved is the robust number; the time saved is smaller.** On π₀.₅ the action expert is 70%
+  of the latency and only 8% of the arithmetic, so even skipping the entire prefix and vision tower
+  — which is what `L0` does — caps out near 29% of a call. Measured per level, on one fixed
+  observation: `L0` −29.6%, `L1` −14.0%.
+- **The small window gains sit close to the baseline's own drift.** Treat 1.02× as "no regression",
+  and `obs_hold`'s 46% FLOPs reduction as the result.
+
+## Calibrating `strict_tau`
+
+`strict_tau` is **in uint8 levels**, which is the unit a camera's noise floor is quoted in and the
+only one comparable across policies. It must be **at most the camera's own noise floor**. Above
+that, the gate stops bounding anything: a camera drifting by just under τ on every decision would be
+reused forever while its true deviation from the cached features grew without limit.
+
+Measure it on a _stationary_ scene, through the policy's own camera pipeline, using the statistic
+the gate actually thresholds:
+
+```python
+from lerobot.policies.kv_reuse.frame_check import patch_delta
+
+# Two consecutive frames of a scene that is not moving, in the policy's image space.
+delta = patch_delta(previous, current, patch=14, level_scale=127.5)  # 127.5 for [-1, 1] images
+print(float(delta.max()))  # what a genuinely unchanged pair of frames scores
+```
+
+On a lossless source this is **0**, and `exact` already admits everything `strict` could.
+
+On a compressed source it is not a noise measurement, and must not be used as one. Decoded video
+carries block refresh and exposure drift, which are spatially correlated and so are not averaged
+away by a patch mean. Over the idle stretches of `lerobot/svla_so101_pickplace` (H.264) this
+statistic's 99th percentile was **14.1 and 4.2 levels** for the two cameras, while those sensors'
+own per-pixel noise floors (0.51 and 0.55 levels) cap τ at **0.46 and 0.50**. Take the smaller of
+the two: a τ read off the compressed measurement sits 30× above the floor, and would call a real
+14-level shift across an entire patch "noise". At the capped τ, none of that dataset's idle pairs
+passed the gate — so on compressed video a correctly calibrated `strict` collapses into `exact`,
+which is a result rather than a defect.
+
+A τ is only meaningful next to the `patch_size` it was measured at, because the statistic is a
+patch mean and shrinks with patch area.
+
+Having set one, justify it rather than assuming it:
+
+```python
+config = KVReuseConfig(
+    reuse_mode="strict",
+    strict_tau={"observation.images.wrist": 0.46, "observation.images.top": 0.50},
+    verify_every=10,  # re-run the unmodified policy on the same noise and record the deviation
+)
+...
+print(policy.stats.summary()["rel_rms_max"])
+```
+
+`verify_every` roughly triples the cost of the calls it runs on, so it is a calibration tool, not a
+production setting. If the recorded deviation is larger than your task tolerates, **lower τ** — the
+alternative is a bound that does not bound.
+
+## Staleness
+
+Two mechanisms keep a cache entry from being chained indefinitely:
+
+- The comparison reference is the frame the cached features were actually computed from, never the
+  most recent frame seen. Sub-threshold drift therefore accumulates and eventually trips the gate.
+- `refresh_every` (default 10) forces a full recompute periodically whatever the frame check says.
+  `0` disables it, which is only sound in `"exact"` mode.
+
+The forced refresh is deliberately unconditional rather than gated on an accuracy detector: an
+action-level detector cannot see the drift that chained reuse causes, because each decision looks
+like the last one, which is exactly what reuse was asked to assume.
+
+## Limitations
+
+- Rejected for checkpoints that keep an observation history (`use_visual_memory`,
+  `use_proprioceptive_memory`) and for [real-time chunking](./rtc), because in both cases a single
+  frame is no longer the unit of inference. The adapter raises rather than silently caching the
+  wrong thing.
+- Rejected for `compile_model=True`, which fuses away the per-stage entry points reuse needs.
+- Reuse is all-or-nothing per decision, never per batch element: the prefix KV is one tensor for the
+  whole batch, so any element that moved forces the whole call to recompute. This is a wrapper for
+  batch-1 serving.
+- A camera dropping out or changing resolution mid-episode is treated as a change, never as a reuse
+  hit. A change in camera _order_ is refused outright, since cached tokens are positional.
+
+## Supporting another policy
+
+Write a [`KVReuseAdapter`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/policies/kv_reuse/adapter.py)
+— six methods that express the policy's own call graph in stages — and register it:
+
+```python
+from lerobot.policies.kv_reuse import register_kv_reuse_adapter
+
+register_kv_reuse_adapter("my_policy", MyPolicyKVReuseAdapter)
+```
+
+Delegate each stage to the policy's own methods rather than reimplementing them. A hand-rolled
+reference path that is slower than the one the policy ships would inflate every speedup, and
+`"exact"` mode has to be bit-identical to no reuse at all — sharing the primitives is the only
+reliable way to get that.
+
+Two attributes carry the model-specific facts the machinery cannot infer: `state_in_prefix`
+(whether a state change invalidates the prefix KV) and `image_level_scale` (the multiplier taking
+the policy's image space into uint8 levels — `255` for `[0, 1]`, `127.5` for `[-1, 1]`).
+
+## License
+
+Apache 2.0, consistent with the LeRobot project.
