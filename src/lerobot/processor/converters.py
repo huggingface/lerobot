@@ -97,7 +97,7 @@ def _(
             return torch.tensor(value.item(), dtype=dtype, device=device)
         # Retain the NumPy dtype when preserving it, using native byte order
         # because torch cannot consume non-native-endian arrays directly.
-        native_value = value.astype(value.dtype.newbyteorder("="), copy=False)
+        native_value: np.ndarray = value.astype(value.dtype.newbyteorder("="), copy=False)
         return torch.tensor(native_value, device=device)
 
     # Create tensor from numpy array.
