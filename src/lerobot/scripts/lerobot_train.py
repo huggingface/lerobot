@@ -624,8 +624,8 @@ def train(cfg: TrainPipelineConfig) -> None:
         )
         if not policy.is_trainable:
             raise ValueError(
-                f"Reward model '{policy.name}' is zero-shot and cannot be trained via lerobot-train. "
-                "Use it directly for inference via compute_reward() (e.g. offline precompute)."
+                f"Reward model '{policy.name}' is zero-shot and can't be trained with lerobot-train: "
+                "use it for inference only, for example to label a dataset offline."
             )
     else:
         if is_main_process():
@@ -778,8 +778,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             cfg.sample_weighting,
             accelerator.unwrap_model(policy),
             device,
-            dataset_root=cfg.dataset.root,
-            dataset_repo_id=cfg.dataset.repo_id,
+            dataset=dataset,
             normalization_stats_reducer=(
                 partial(accelerator.reduce, reduction="sum") if accelerator.num_processes > 1 else None
             ),

@@ -17,20 +17,21 @@ import os
 import socket
 import time
 from functools import partial
-from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
-pd = pytest.importorskip("pandas", reason="pandas is required (install lerobot[dataset])")
+datasets = pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 pytest.importorskip("accelerate", reason="accelerate is required (install lerobot[training])")
 
 from accelerate import Accelerator  # noqa: E402
 
+from lerobot.rewards.sarm import rabc  # noqa: E402
+from lerobot.rewards.scoring import SignalDescriptor  # noqa: E402
 from lerobot.scripts.lerobot_train import update_policy  # noqa: E402
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker  # noqa: E402
 from lerobot.utils.sample_weighting import SampleWeightingConfig, make_sample_weighter  # noqa: E402
@@ -49,7 +50,7 @@ class _ScalarPolicy(torch.nn.Module):
         return (loss if reduction == "none" else loss.mean()), {}
 
 
-def _weighted_worker(rank: int, port: int, directory: str) -> None:
+def _weighted_worker(rank: int, port: int) -> None:
     os.environ.update(
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
@@ -60,7 +61,14 @@ def _weighted_worker(rank: int, port: int, directory: str) -> None:
         ACCELERATE_USE_CPU="true",
     )
     torch.set_num_threads(1)
-    root = Path(directory)
+    # Spawned workers do not inherit pytest monkeypatches: serve scores from an in-memory dataset.
+    descriptors = {"progress": SignalDescriptor(description="Progress.", greater_is_better=True)}
+    score_loaders = mock.patch.multiple(
+        rabc,
+        load_signal_descriptors=lambda dataset, name: descriptors,
+        load_scores=lambda dataset, name, columns: dataset.scores.select_columns(columns),
+    )
+    score_loaders.start()
     # Cases vary data/assignment, not the policy, learning rate, or optimizer state.
     for name, deltas, order, epsilon, fallback in [
         ("mixed", [0.2, 0.2, 0.2, -0.2], [0, 1, 2, 3], 1e-6, 1.0),
@@ -78,17 +86,21 @@ def _weighted_worker(rank: int, port: int, directory: str) -> None:
         torch.set_default_dtype(torch.float64 if name == "mixed_index" else torch.float32)
         for accumulation in [1, 2]:
             accelerator = Accelerator(cpu=True, gradient_accumulation_steps=accumulation)
-            path = root / f"{name}-{accumulation}-{rank}.parquet"
-            pd.DataFrame(
-                {
-                    "index": list(range(8)),
-                    "episode_index": [i // 2 for i in range(8)],
-                    "progress_sparse": [p for delta in deltas for p in [0.4, 0.4 + delta]],
-                }
-            ).to_parquet(path)
+            dataset = SimpleNamespace(
+                scores=datasets.Dataset.from_dict(
+                    {
+                        "index": list(range(8)),
+                        "episode_index": [i // 2 for i in range(8)],
+                        "progress": [p for delta in deltas for p in [0.4, 0.4 + delta]],
+                    }
+                ),
+                episodes=None,
+                meta=SimpleNamespace(total_episodes=4),
+            )
             config = SampleWeightingConfig(
                 type="uniform" if name == "uniform" else "rabc",
-                progress_path=str(path),
+                score_name="sarm",
+                signal_name="progress",
                 epsilon=epsilon,
                 extra_params={"fallback_weight": fallback},
             )
@@ -100,9 +112,10 @@ def _weighted_worker(rank: int, port: int, directory: str) -> None:
                 config,
                 accelerator.unwrap_model(policy),
                 torch.device("cpu"),
+                dataset=dataset,
                 normalization_stats_reducer=partial(accelerator.reduce, reduction="sum"),
             )
-            reference_weighter = make_sample_weighter(config, reference, torch.device("cpu"))
+            reference_weighter = make_sample_weighter(config, reference, torch.device("cpu"), dataset=dataset)
             for microbatch in range(accumulation):
                 indices = torch.tensor(order) * 2
                 targets = torch.tensor([1.0, 1.0, 3.0, 7.0])[order] + microbatch
@@ -146,15 +159,16 @@ def _weighted_worker(rank: int, port: int, directory: str) -> None:
                 flush=True,
             )
             torch.testing.assert_close(actual, reference.weight, rtol=2e-6, atol=1e-7)
+    score_loaders.stop()
     dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="Gloo required")
-def test_weighted_updates_match_the_combined_microbatch(tmp_path: Path) -> None:
+def test_weighted_updates_match_the_combined_microbatch() -> None:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    context = mp.spawn(_weighted_worker, args=(port, str(tmp_path)), nprocs=2, join=False)
+    context = mp.spawn(_weighted_worker, args=(port,), nprocs=2, join=False)
     deadline = time.monotonic() + 120
     while not context.join(timeout=1):
         if time.monotonic() >= deadline:
