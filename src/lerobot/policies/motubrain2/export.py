@@ -334,7 +334,7 @@ def export_bundle(
             codec = RobotActionProfile(
                 profile["action"], cfg.architecture["action_dim"], base_dir=profile_path.parent
             )
-            if codec.wire_dim != cfg.action_feature.shape[0]:
+            if cfg.action_feature is None or cfg.action_feature.shape != (codec.wire_dim,):
                 raise ValueError("Output action width must match the EBench controller profile")
     else:
         ActionLayout(cfg)
