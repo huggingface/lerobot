@@ -86,30 +86,38 @@ _slower_ than the batched call it replaces once more than about a third of the c
 Setup: `lerobot/pi05_libero_finetuned_v044` (bf16, 10 flow-matching steps, 968-token prefix),
 LeRobot v0.7.0, `lerobot/libero_10_image` episode 0 (214 frames, 10 fps, lossless PNG, 2 cameras +
 language + proprioception), 1 × Intel Arc Pro B60 (XPU), `torch 2.9.1+xpu`, eager. 20 consecutive
-chunk calls per arm, forced refresh every 10 calls included in the cost. The baseline was run twice,
-before and after, so every number is read against the baseline's own measured drift of 0.2–4.1%.
+chunk calls per arm, forced refresh every 10 calls included in the cost. The baseline was re-run
+after every treatment arm as well as before it, and each speedup is quoted as the range across both
+baselines, because on this machine the baseline's own drift (0.1–1.5% once warm) is the same size as
+the smaller effects. Three independent repetitions of the whole matrix.
 
-| Window     | What it models                      | `exact` | `strict`, τ=0 | FLOPs saved  | Action error (p99 rel-RMS) |
-| ---------- | ----------------------------------- | ------- | ------------- | ------------ | -------------------------- |
-| `onset`    | episode start, arm settling         | 0.98×   | 0.99×         | 0 – 3.8%     | 0 / 0.28%                  |
-| `motion`   | mid-manipulation at 10 fps          | 0.99×   | 1.02×         | 0 – 3.8%     | 0 / 0.35%                  |
-| `cam_half` | control loop at 2× camera rate      | 1.04×   | **1.08×**     | 6.4 – 8.1%   | 0 / 0.37%                  |
-| `obs_hold` | camera _and_ proprioception stalled | 1.13×   | **1.14×**     | **46 – 48%** | 0 / 0.32%                  |
+| Window     | What it models                      | `exact`    | `strict`, τ=0 | FLOPs saved | Action error (p99 rel-RMS) |
+| ---------- | ----------------------------------- | ---------- | ------------- | ----------- | -------------------------- |
+| `onset`    | episode start, arm settling         | 1.00×      | 1.00×         | 0%          | 0                          |
+| `motion`   | mid-manipulation at 10 fps          | 1.00×      | 1.00×         | 0%          | 0                          |
+| `cam_half` | control loop at 2× camera rate      | 1.03×      | 1.03×         | 6.4%        | 0                          |
+| `obs_hold` | camera _and_ proprioception stalled | 1.10–1.14× | 1.10–1.14×    | **46.1%**   | 0                          |
 
-`exact` was bit-identical to the unwrapped policy in all 80 calls. At the shipped `n_action_steps`
-these chunk-call figures are worth 1.01–1.09× of end-to-end wall time.
+`exact` was bit-identical to the unwrapped policy in all 80 calls of all three repetitions. At the
+shipped `n_action_steps` these chunk-call figures are worth 1.00–1.09× of end-to-end wall time.
+
+`strict` at τ=0 took the _identical_ level sequence to `exact` in every window, saved the identical
+FLOPs, and was likewise bit-identical — which is the claim the [Modes](#modes) table makes, measured.
+On a lossless source τ=0 buys nothing over `exact` except one extra comparison, and `strict` is only
+worth selecting with a τ you have calibrated.
 
 Read this honestly:
 
 - **The win is where the camera is slower than the control loop**, which is the common case on real
   hardware and the whole point. Where every frame is genuinely new there is nothing to reuse, and
-  the frame check costs 1–2%.
+  the frame check costs under 1% — below this machine's measurement floor.
 - **FLOPs saved is the robust number; the time saved is smaller.** On π₀.₅ the action expert is 70%
   of the latency and only 8% of the arithmetic, so even skipping the entire prefix and vision tower
-  — which is what `L0` does — caps out near 29% of a call. Measured per level, on one fixed
-  observation: `L0` −29.6%, `L1` −14.0%.
-- **The small window gains sit close to the baseline's own drift.** Treat 1.02× as "no regression",
-  and `obs_hold`'s 46% FLOPs reduction as the result.
+  — which is what `L0` does — caps out near 28% of a call. Measured per level, on one fixed
+  observation: `L0` −27.9%, `L1` −10.0%.
+- **Only `obs_hold` clears the noise.** `cam_half`'s 1.03× is a real but marginal gain whose FLOPs
+  saving (6.4%) is the more trustworthy half; treat `onset` and `motion` as "no regression", and
+  `obs_hold`'s 46% FLOPs reduction as the result.
 
 ## Calibrating `strict_tau`
 
