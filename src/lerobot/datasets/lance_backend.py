@@ -196,7 +196,7 @@ class LanceDatasetReader(BaseDatasetReader):
             Depth decodes through pyav (16-bit planes torchcodec cannot emit).
         video_backend: RGB decoder, ``'torchcodec'`` or ``'pyav'``. ``None`` uses
             torchcodec when it can load FFmpeg and pyav otherwise. An explicitly
-            requested torchcodec that cannot be imported fails at open.
+            requested torchcodec that cannot decode on this platform fails at open.
         storage_options: Extra options forwarded to ``lancedb.connect``.
         video_decoder_cache_size: Max open video decoders per worker (default 256, also
             bounded by a 2 GiB per-worker byte budget). Each cached decoder costs a few MB, so
