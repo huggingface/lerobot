@@ -146,9 +146,10 @@ class Motubrain2Policy(PreTrainedPolicy):
             )
         if config is None:
             config = Motubrain2Config.from_pretrained(bundle, trust_remote_code=bool(trust_remote_code))
-        elif trust_remote_code is not None:
+        else:
             config = copy(config)
-            config.trust_remote_code = trust_remote_code
+            if trust_remote_code is not None:
+                config.trust_remote_code = trust_remote_code
         config.mxfp8 = use_mxfp8
         if encoder_offload is not None:
             config.encoder_offload = encoder_offload

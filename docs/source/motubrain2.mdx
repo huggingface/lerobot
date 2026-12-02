@@ -39,7 +39,7 @@ For Nano-Base, use its weights, configuration, Astribot S1 profile and statistic
 
 ## Predict an action chunk
 
-Prepare a batch for one robot. For the Astribot S1 profile, provide the task as a list containing one instruction, three synchronized RGB tensors under the camera feature names below, the current 25-dimensional controller state, and the calibrated base-from-camera transform. The transform and state must use the conventions of the selected profile.
+Prepare a batch for one robot. For the Astribot S1 profile, provide the task as a list containing one instruction, three synchronized RGB tensors under the camera feature names below, the current 25-dimensional controller state, and the calibrated base-from-camera transform. The transform and state must use the conventions of the selected profile. For Base, Distill and Nano-Base, format the instruction once with the embodiment’s `prompt_template` in the native checkpoint’s `sampling.json`. LeRobot encodes the supplied string as-is.
 
 ```python
 from lerobot.policies.motubrain2.modeling_motubrain2 import Motubrain2Policy
@@ -59,6 +59,8 @@ actions = policy.predict_action_chunk(batch, seed=42)   # [1, 24, 25]
 ```
 
 To get all four outputs from one prediction, call `policy.predict_chunk_outputs(batch, seed=42)`. The result contains `video` (video latent tokens), `action` (model-space actions), `decoded_action` (controller commands) and `decoded_valid` (the controller validity mask). All four keep the batch dimension. The selected controller profile determines the decoded action width. Reset the policy at the start of each episode.
+
+For an EBench export, download the released `profile.json` and its normalization statistics alongside the checkpoint. Pass the 19-dimensional observed state in `observation.state`, with end-effector quaternions in XYZW order. The decoder returns 36 × 19 controller actions. Re-export earlier EBench bundles that return 22 model channels. LIBERO-Plus predicts 24 actions and `select_action` replans after 12. Callers using `predict_action_chunk` should execute the first 12 actions before supplying the next observation. For older LIBERO-Plus exports, re-export or set `n_action_steps=12` for stepped execution.
 
 ### Sparse visual history in RTC
 

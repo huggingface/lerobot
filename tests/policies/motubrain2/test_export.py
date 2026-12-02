@@ -5,7 +5,13 @@ import yaml
 from safetensors.torch import save_file
 
 from lerobot.policies.motubrain2.configuration_motubrain2 import Motubrain2Config
-from lerobot.policies.motubrain2.export import _read_architecture, astribot_config, export_bundle
+from lerobot.policies.motubrain2.export import (
+    _benchmark_config,
+    _read_architecture,
+    _read_benchmark_architecture,
+    astribot_config,
+    export_bundle,
+)
 from lerobot.policies.motubrain2.transformer import Motubrain2Transformer
 
 
@@ -75,10 +81,8 @@ def test_export_preserves_weights_and_local_processor_contract(
     assert (bundle / "model.safetensors").read_bytes() == checkpoint.read_bytes()
 
 
-@pytest.mark.parametrize(("name", "horizon", "dim"), [("ebench", 36, 22), ("libero-plus", 24, 7)])
+@pytest.mark.parametrize(("name", "horizon", "dim"), [("ebench", 36, 19), ("libero-plus", 24, 7)])
 def test_published_benchmark_memory_profile(name, horizon, dim):
-    from lerobot.policies.motubrain2.export import _benchmark_config
-
     cfg = _benchmark_config(name)
     assert cfg.chunk_size == horizon and cfg.action_feature.shape == (dim,)
     assert (cfg.memory_frames, cfg.memory_frame_stride) == (4, 3)
@@ -86,18 +90,22 @@ def test_published_benchmark_memory_profile(name, horizon, dim):
     if name == "ebench":
         assert cfg.camera_keys["cam_high"] == "observation.images.cam_overlook"
         assert cfg.camera_keys["cam_high_original"] == "observation.images.cam_high"
-        assert cfg.action_indices == [*range(7, 17), *range(24, 34), 52, 53]
+        assert cfg.controller_profile == "profile.json"
+        assert cfg.input_features["observation.state"].shape == (19,)
     else:
-        assert cfg.image_size == (512, 512) and cfg.inference_steps == 4
+        assert cfg.image_size == (512, 512) and cfg.inference_steps == 4 and cfg.n_action_steps == 12
 
 
 @pytest.mark.parametrize(
     ("wire_dim", "conditioning"),
-    [(25, {}), (16, {}), (25, {"ffn_activation": "reglu", "zero_condition_time": True})],
-    ids=["astribot", "piper", "nano-astribot"],
+    [(25, {}), (16, {}), (25, {"ffn_activation": "reglu", "zero_condition_time": True}), (19, {})],
+    ids=["astribot", "piper", "nano-astribot", "ebench"],
 )
 def test_export_robot_from_release(tmp_path, wire_dim, conditioning):
+    ebench = wire_dim == 19
     names = ["cam_high", "cam_left_wrist", "cam_right_wrist"]
+    if ebench:
+        names.append("cam_high_original")
     views = [
         {"name": name, "view_id": index, "source": f"camera{index}", "area": 120000 if index == 0 else 30000}
         for index, name in enumerate(names)
@@ -128,7 +136,7 @@ def test_export_robot_from_release(tmp_path, wire_dim, conditioning):
         "video_dim": 48,
         "text_dim": 8,
         "action_dim": 55,
-        "view_count": 3,
+        "view_count": len(names),
         "feature_layers": [0],
         "feature_dim": 8,
         "null_text_length": 8,
@@ -151,7 +159,11 @@ def test_export_robot_from_release(tmp_path, wire_dim, conditioning):
         path = tmp_path / "encoders" / asset
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
-    config = astribot_config(tmp_path, profile)
+    if ebench:
+        config = _benchmark_config("ebench")
+        _read_benchmark_architecture(config, tmp_path / "config.json")
+    else:
+        config = astribot_config(tmp_path, profile)
     checkpoint = tmp_path / "model.safetensors"
     save_file(Motubrain2Transformer(config.architecture).state_dict(), checkpoint)
     destination = tmp_path / "lerobot"
@@ -159,14 +171,15 @@ def test_export_robot_from_release(tmp_path, wire_dim, conditioning):
         destination,
         checkpoint=checkpoint,
         assets=tmp_path / "encoders",
-        astribot_profile=tmp_path / "profile.json",
+        **({"benchmark": "ebench"} if ebench else {"astribot_profile": tmp_path / "profile.json"}),
     )
     restored = Motubrain2Config.from_pretrained(destination)
-    assert restored.camera_keys == dict(
-        zip(names, [f"observation.images.camera{i}" for i in range(3)], strict=True)
-    )
-    assert restored.geometry_layer_map == {1: 10} and restored.inference_steps == 4
-    assert restored.reference_rtc and restored.rtc_config is None
+    if not ebench:
+        assert restored.camera_keys == dict(
+            zip(names, [f"observation.images.camera{i}" for i in range(3)], strict=True)
+        )
+        assert restored.geometry_layer_map == {1: 10} and restored.inference_steps == 4
+        assert restored.reference_rtc and restored.rtc_config is None
     assert restored.input_features["observation.state"].shape == restored.action_feature.shape == (wire_dim,)
     assert "p_uncond" not in restored.architecture
     assert restored.architecture["ffn_activation"] == conditioning.get("ffn_activation", "swiglu")

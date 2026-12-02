@@ -92,9 +92,13 @@ def _benchmark_config(name: str) -> Motubrain2Config:
         dtype=torch.bfloat16,
         reference_inference=True,
         camera_keys=keys,
-        input_features={key: PolicyFeature(FeatureType.VISUAL, (3, *size)) for key in keys.values()},
-        output_features={"action": PolicyFeature(FeatureType.ACTION, (7 if libero else 22,))},
-        action_indices=[] if libero else [*range(7, 17), *range(24, 34), 52, 53],
+        input_features={
+            **{key: PolicyFeature(FeatureType.VISUAL, (3, *size)) for key in keys.values()},
+            **({} if libero else {"observation.state": PolicyFeature(FeatureType.STATE, (19,))}),
+        },
+        output_features={"action": PolicyFeature(FeatureType.ACTION, (7 if libero else 19,))},
+        controller_profile=None if libero else "profile.json",
+        n_action_steps=12 if libero else None,
         inference_camera_areas={}
         if libero
         else {cam: 30000 if "wrist" in cam else 120000 for cam in cameras},
@@ -285,8 +289,10 @@ def export_bundle(
         raise ValueError("Use --astribot-profile with a released model directory and no other preset")
     if benchmark and (policy_config or libero_sampler):
         raise ValueError("Use --benchmark alone or supply a custom --policy-config")
+    profile_path = checkpoint.with_name("profile.json") if benchmark == "ebench" else astribot_profile
+    if profile_path is not None:
+        profile = json.loads(profile_path.read_text())
     if astribot_profile:
-        profile = json.loads(astribot_profile.read_text())
         cfg, codec = released_robot_config(checkpoint.parent, profile, astribot_profile)
     elif benchmark:
         cfg = _benchmark_config(benchmark)
@@ -321,11 +327,17 @@ def export_bundle(
         _set_sampler(cfg, libero_sampler)
     cfg.validate_features()
     # Verify every DiT key and shape without allocating its weights or running inference.
-    if not astribot_profile:
-        if cfg.controller_profile:
+    if cfg.controller_profile:
+        if profile_path is None:
             codec = load_controller_profile(cfg, assets)
-        else:
-            ActionLayout(cfg)
+        elif benchmark == "ebench":
+            codec = RobotActionProfile(
+                profile["action"], cfg.architecture["action_dim"], base_dir=profile_path.parent
+            )
+            if codec.wire_dim != cfg.action_feature.shape[0]:
+                raise ValueError("Output action width must match the EBench controller profile")
+    else:
+        ActionLayout(cfg)
     if not quantized_only:
         _validate_bf16_checkpoint(cfg, checkpoint)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -337,8 +349,8 @@ def export_bundle(
             target = bundle / "assets" / "controller"
             target.mkdir()
             source = assets / "controller"
-            if astribot_profile:
-                source = astribot_profile.parent
+            if profile_path is not None:
+                source = profile_path.parent
                 (target / cfg.controller_profile).write_text(json.dumps(profile["action"], indent=2) + "\n")
             else:
                 shutil.copy2(source / cfg.controller_profile, target / cfg.controller_profile)

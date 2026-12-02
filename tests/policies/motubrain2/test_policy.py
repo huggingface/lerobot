@@ -76,6 +76,7 @@ def test_encoder_offload_config_and_runtime_override(tiny_bundle, tmp_path):
         tiny_bundle, config=model.config, encoder_offload=False
     )
     assert restored.config.encoder_offload is False
+    assert model.config.encoder_offload is True
 
 
 def test_discovery_and_processor_factory():
