@@ -100,6 +100,35 @@ def test_to_tensor_zero_dimensional_array_dtype_override(dtype: torch.dtype) -> 
     assert to_tensor(array).dtype == torch.float32
 
 
+@pytest.mark.parametrize(
+    "numpy_dtype,value,preserved_dtype",
+    [(np.float64, 16_777_217.0, torch.float64), (np.int16, 42, torch.int16)],
+)
+@pytest.mark.parametrize("dtype", [None, torch.float32, torch.float64])
+def test_to_tensor_non_native_zero_dimensional_array(
+    numpy_dtype: type, value: float, preserved_dtype: torch.dtype, dtype: torch.dtype | None
+) -> None:
+    array = np.array(value, dtype=np.dtype(numpy_dtype).newbyteorder("S"))
+    original_bytes = array.tobytes()
+    assert not array.dtype.isnative
+
+    result = to_tensor(array, dtype=dtype, device="cpu")
+
+    expected_dtype = preserved_dtype if dtype is None else dtype
+    torch.testing.assert_close(result, torch.tensor(value, dtype=expected_dtype))
+    assert result.ndim == 0
+    assert result.device.type == "cpu"
+    assert array.tobytes() == original_bytes
+    assert not array.dtype.isnative
+
+
+@pytest.mark.parametrize("numpy_dtype", [np.float64, np.int16])
+def test_to_tensor_non_native_zero_dimensional_array_default_dtype(numpy_dtype: type) -> None:
+    array = np.array(42, dtype=np.dtype(numpy_dtype).newbyteorder("S"))
+
+    torch.testing.assert_close(to_tensor(array), torch.tensor(42.0))
+
+
 def test_to_tensor_python_scalars():
     """Test to_tensor with Python scalars."""
     # Python int

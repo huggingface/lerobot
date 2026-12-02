@@ -92,10 +92,13 @@ def _(
     """Handle conversion for numpy arrays."""
     # Check for numpy scalars (0-dimensional arrays) and treat them as scalars.
     if value.ndim == 0:
-        # Numpy scalars should be converted to 0-dimensional tensors.
-        # Keep the NumPy dtype available when dtype=None instead of inferring
-        # a new dtype from a Python scalar returned by value.item().
-        return torch.tensor(value, dtype=dtype, device=device)
+        if dtype is not None:
+            # Preserve explicit conversion, including non-native byte order.
+            return torch.tensor(value.item(), dtype=dtype, device=device)
+        # Retain the NumPy dtype when preserving it, using native byte order
+        # because torch cannot consume non-native-endian arrays directly.
+        native_value = value.astype(value.dtype.newbyteorder("="), copy=False)
+        return torch.tensor(native_value, device=device)
 
     # Create tensor from numpy array.
     tensor = torch.from_numpy(value)
