@@ -1,6 +1,6 @@
 # Simulation: when and why
 
-A [simulation](./glossary#simulator) is a robot and its surroundings in software. **No robot? Start with [Train and evaluate in simulation](./train_in_sim):** it trains a policy in PushT, a small simulation that runs on any computer, and measures how well it works.
+A [simulation](./glossary#simulator) is a robot and its surroundings in software. **No robot? Start with [Try it without a robot](./quickstart):** it runs a trained policy on a simulated SO-101 arm. Then [Train and evaluate in simulation](./train_in_sim) trains that policy yourself, and measures how well it works.
 
 ## What simulation is good for
 
@@ -20,7 +20,7 @@ What does carry over is everything you learn about the workflow: recording, trai
 | If you want to…                                       | Use                                                                                                      |
 | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | Watch a trained policy work, in 15 minutes            | **SO-101 blue cube**, in [Try it without a robot](./quickstart)                                          |
-| Train and evaluate your first policy, without a robot | **PushT**, in [Train and evaluate in simulation](./train_in_sim)                                         |
+| Train and evaluate your first policy, without a robot | **SO-101 blue cube**, in [Train and evaluate in simulation](./train_in_sim)                              |
 | Evaluate a pretrained VLA, or reproduce a paper       | **[LIBERO](./libero)**: most policy pages show results on it                                             |
 | Test a policy on two-arm tasks                        | **ALOHA** for a quick start, **[RoboTwin 2.0](./robotwin)** for a large benchmark                        |
 | Practise reinforcement learning                       | **gym_hil**, in [Practice RL in simulation](./hilserl_sim)                                               |
@@ -35,13 +35,13 @@ What does carry over is everything you learn about the workflow: recording, trai
 
 ### To learn and practise
 
-| Simulation                       | Robot and task                                                                    | Install                   | Requirements                    |
-| -------------------------------- | --------------------------------------------------------------------------------- | ------------------------- | ------------------------------- |
-| [SO-101 blue cube](./quickstart) | An SO-101 arm puts a blue cube in a box, in 3D; your real leader arm can drive it | none: add `mujoco==4.0.1` | LeRobot 0.7.1 or newer          |
-| PushT                            | A dot pushes a T-shaped block onto a target, in 2D                                | `pusht`                   | Any computer (a GPU to train)   |
-| ALOHA                            | Two arms insert a peg into a socket, or pass a cube between them                  | `aloha`                   | -                               |
-| [gym_hil](./hilserl_sim)         | A Franka arm picks up a cube, for reinforcement learning                          | `hilserl`                 | NVIDIA GPU, gamepad or keyboard |
-| [SO-101 tabletop](./envhub)      | An SO-101 arm with cubes and a box; your real leader arm can drive it             | `remote`, Docker          | Docker with GPU access          |
+| Simulation                       | Robot and task                                                                    | Install                   | Requirements                            |
+| -------------------------------- | --------------------------------------------------------------------------------- | ------------------------- | --------------------------------------- |
+| [SO-101 blue cube](./quickstart) | An SO-101 arm puts a blue cube in a box, in 3D; your real leader arm can drive it | none: add `mujoco==4.0.1` | LeRobot 0.7.1 or newer (a GPU to train) |
+| PushT                            | A dot pushes a T-shaped block onto a target, in 2D                                | `pusht`                   | Any computer (a GPU to train)           |
+| ALOHA                            | Two arms insert a peg into a socket, or pass a cube between them                  | `aloha`                   | -                                       |
+| [gym_hil](./hilserl_sim)         | A Franka arm picks up a cube, for reinforcement learning                          | `hilserl`                 | NVIDIA GPU, gamepad or keyboard         |
+| [SO-101 tabletop](./envhub)      | An SO-101 arm with cubes and a box; your real leader arm can drive it             | `remote`, Docker          | Docker with GPU access                  |
 
 ### Benchmarks
 

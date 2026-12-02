@@ -48,7 +48,7 @@ Go to §4 (SO-101 end-to-end), then §5 (data tips), then §6 (pick a policy —
 
 ### Path B — "No hardware, I want to train on an existing dataset"
 
-Skip §4. Pick a policy in §6, pick a duration in §7, then run `lerobot-train` per §4.9 with a Hub `--dataset.repo_id` and an `--env.type` for eval. Finish with §8. For a first run with no robot, [`train_in_sim.mdx`](./docs/source/train_in_sim.mdx) walks through PushT end to end (it needs a GPU to train).
+Skip §4. Pick a policy in §6, pick a duration in §7, then run `lerobot-train` per §4.9 with a Hub `--dataset.repo_id` and an `--env.type` for eval. Finish with §8. For a first run with no robot, [`quickstart.mdx`](./docs/source/quickstart.mdx) runs a trained ACT policy on a simulated SO-101 (`lerobot/so101_sim_blue_cube_act`, EnvHub Space `lerobot/so101-blue-cube-mujoco`), and [`train_in_sim.mdx`](./docs/source/train_in_sim.mdx) trains it again from `lerobot/so101_sim_blue_cube` end to end (it needs an NVIDIA GPU with 16 GB, or Hugging Face Jobs).
 
 ### Path C — "I just want to understand the codebase"
 

@@ -32,7 +32,7 @@ This installs LeRobot with the evaluation tools, and MuJoCo, the physics engine 
 > pip install 'lerobot[dataset,evaluation] @ git+https://github.com/huggingface/lerobot.git' 'mujoco==4.0.1'
 > ```
 
-## 2. Run the trained policy in simulation
+## 2. Run the trained policy in simulation[[run-the-policy]]
 
 Run the policy for 10 episodes:
 
@@ -155,6 +155,6 @@ The simulated arm follows your leader arm, and a [Rerun](https://rerun.io) windo
 
 ## Next steps
 
-- **Train a policy yourself:** [train and evaluate a policy in simulation](./train_in_sim), without a robot.
+- **Train this policy yourself:** [train and evaluate a policy in simulation](./train_in_sim) trains the same ACT policy on the same episodes, then measures its success rate.
 - **You have a robot:** [teach your robot a task](./il_robots), step by step.
 - **You want a robot:** [choose a robot](./robots). The SO-101 on this page is a good place to start.

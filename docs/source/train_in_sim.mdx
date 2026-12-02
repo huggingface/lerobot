@@ -1,27 +1,174 @@
 # Train and evaluate a policy in simulation
 
-**Goal:** a policy that solves a simulated task, and its success rate. **Time:** 10 minutes to set up, then several hours of training on a GPU. **You need:** LeRobot [installed](./installation), and an NVIDIA GPU, on your computer or in the cloud. No robot.
+**Goal:** train your own policy for the simulated SO-101 arm, and measure its success rate. **Time:** 10 minutes to set up, then about 1¼ hours of training on a cloud GPU. **You need:** LeRobot [installed](./installation), and an NVIDIA GPU with at least 16 GB of memory, on your computer or in the cloud. No robot.
 
 > [!TIP]
 > **Key idea:** in [simulation](./glossary#simulator), the computer can run your policy over and over, from the same starting positions, and check each time whether it succeeded. That gives you its [success rate](./glossary#success-rate): one number that says how good the policy is, and lets you compare policies fairly.
 
-This page uses **PushT**, a small 2D simulation that runs on any computer. A blue dot pushes a grey T-shaped block onto the green T-shaped target. The policy sees a 96×96 image from above and the position of the dot, and decides where the dot moves next (the red cross). An episode succeeds when the block covers at least 95% of the target, within 300 steps (30 seconds).
+This page uses the simulation from [Try it without a robot](./quickstart): an SO-101 arm has to put a blue cube in a green box. You train an [ACT](./act) policy on the same episodes as the policy you watched there, then measure whether yours does as well.
 
-![A trained policy pushing the T-shaped block onto the green target in PushT](https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/docs/pusht_diffusion.gif)
+![A trained policy picks up the blue cube and puts it in the green box, in the SO-101 simulation](https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/docs/so101_blue_cube_act.webp)
 
-## Step 1: Install the simulation
+## Step 1: Install
+
+```bash
+pip install 'lerobot[training,evaluation]' 'mujoco==4.0.1'
+```
+
+This adds the training tools (`training`), video saving (`evaluation`) and MuJoCo, the physics engine the simulation runs on. ACT needs nothing more.
+
+> [!NOTE]
+> Loading the simulation from its Space needs LeRobot 0.7.1 or newer. If `pip show lerobot` says 0.7.0, install the latest LeRobot from GitHub instead:
+>
+> ```bash
+> pip install 'lerobot[training,evaluation] @ git+https://github.com/huggingface/lerobot.git' 'mujoco==4.0.1'
+> ```
+
+## Step 2: Look at the data
+
+Open [`lerobot/so101_sim_blue_cube`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/so101_sim_blue_cube/episode_0) in the dataset visualizer. It holds 200 [episodes](./glossary#episode) of the task, recorded 30 times per second: the front and wrist cameras, the positions of the arm's 6 joints, and where they were told to go. Episodes 0 to 99 were recorded by a person with an SO-101 leader arm. Episodes 100 to 199 are clean successful runs of an earlier policy. Your policy learns from all 200.
+
+## Step 3: Train
+
+Training needs an NVIDIA GPU: ACT uses about 13 GB of GPU memory with these settings. Without one, train on Hugging Face Jobs. On an Apple Silicon Mac (`--policy.device=mps`), one step takes about 4 seconds, so the full run would take about 33 hours.
+
+### On your own GPU
+
+```bash
+lerobot-train \
+    --dataset.repo_id=lerobot/so101_sim_blue_cube \
+    --policy.type=act \
+    --policy.device=cuda \
+    --policy.push_to_hub=false \
+    --policy.optimizer_lr=2e-5 \
+    --policy.optimizer_lr_backbone=2e-5 \
+    --batch_size=32 \
+    --steps=30000 \
+    --save_freq=10000 \
+    --num_workers=8 \
+    --output_dir=outputs/train/act_so101_sim_blue_cube \
+    --job_name=act_so101_sim_blue_cube \
+    --trackio.enable=true
+```
+
+What the options mean:
+
+- `--dataset.repo_id`: the episodes from Step 2. They're downloaded the first time (about 670 MB).
+- `--policy.type=act`: train a new ACT policy, from scratch.
+- `--policy.push_to_hub=false`: keep the policy on your computer. To upload it to the Hub, see "Go further" below.
+- `--policy.optimizer_lr` and `--policy.optimizer_lr_backbone`: how big a step the policy takes each time it learns. These are twice ACT's defaults, to go with batches 4 times the default size (8).
+- `--batch_size` and `--steps`: 30,000 steps of 32 frames each. That's about 16 passes over the 61,339 frames of the dataset ([epochs](./glossary#epoch)).
+- `--save_freq`: save a [checkpoint](./glossary#checkpoint) every 10,000 steps.
+- `--num_workers`: 8 processes read the videos in parallel, so the GPU doesn't wait for frames.
+- `--output_dir` and `--job_name`: where the checkpoints are saved, and the name of the run.
+
+### Train on Hugging Face Jobs
+
+[Hugging Face Jobs](https://huggingface.co/docs/hub/jobs) runs the training on a rented cloud GPU, billed per second (`hf jobs hardware` lists the GPUs and their prices). Log in with a [token](https://huggingface.co/settings/tokens) that has **write** access, and save your username in `HF_USER`:
+
+```bash
+hf auth login
+HF_USER=$(hf auth whoami --quiet)
+```
+
+Then start the same training on an RTX PRO 6000 GPU, with a Hub name for the policy:
+
+```bash
+lerobot-train \
+    --dataset.repo_id=lerobot/so101_sim_blue_cube \
+    --policy.type=act \
+    --policy.repo_id=${HF_USER}/act_so101_sim_blue_cube \
+    --policy.optimizer_lr=2e-5 \
+    --policy.optimizer_lr_backbone=2e-5 \
+    --batch_size=32 \
+    --steps=30000 \
+    --save_freq=10000 \
+    --num_workers=8 \
+    --job.target=rtx-pro-6000
+```
+
+The job takes about 1¼ hours, which costs about $3.50. The training logs stream to your terminal. Pressing <kbd>Ctrl</kbd> + <kbd>C</kbd> only stops showing them: the job keeps running in the cloud. When it ends, the policy is uploaded to `${HF_USER}/act_so101_sim_blue_cube`, as a private repository. See [5. Train a policy](./train_policy) for more about jobs.
+
+## Step 4: Watch the loss go down
+
+Every 200 steps, the training log prints a line with the `loss`: how far the actions the policy predicts are from the ones in the dataset. With `--trackio.enable=true`, `trackio show --project lerobot` draws it as a curve. In our run, it went like this:
+
+| Step   | 200 | 2,000 | 10,000 | 20,000 | 30,000 |
+| ------ | --- | ----- | ------ | ------ | ------ |
+| `loss` | 4.7 | 0.34  | 0.12   | 0.08   | 0.065  |
+
+A low loss means the policy copies the dataset well. It doesn't tell you whether the policy puts the cube in the box: for that, test it in the simulation.
+
+## Step 5: Evaluate the final policy
+
+```bash
+lerobot-eval \
+    --policy.path=outputs/train/act_so101_sim_blue_cube/checkpoints/last/pretrained_model \
+    --env.type=envhub \
+    --env.hub_path=lerobot/so101-blue-cube-mujoco \
+    --env.trust_remote_code=true \
+    --eval.n_episodes=50 \
+    --eval.use_async_envs=false \
+    --output_dir=outputs/eval/act_so101_sim_blue_cube
+```
+
+If you trained on Hugging Face Jobs, use `--policy.path=${HF_USER}/act_so101_sim_blue_cube`. [Try it without a robot](./quickstart#run-the-policy) explains the other options.
+
+`lerobot-eval` runs the policy for 50 episodes, which takes about 13 minutes on an Apple Silicon Mac, and prints the result. The policy you watched in [Try it without a robot](./quickstart), trained with this same recipe, scores:
+
+```text
+Success rate 80.0% (40/50 episodes, 95% Wilson interval 67.0% to 88.8%)
+```
+
+`lerobot-eval` starts every run from the same 50 positions of the cube and the box, so you can compare your policy with it fairly: run the same command with `--policy.path=lerobot/so101_sim_blue_cube_act`. It also saves the numbers in `outputs/eval/act_so101_sim_blue_cube/eval_info.json`, and videos of the first 10 episodes in `outputs/eval/act_so101_sim_blue_cube/videos/so101_blue_cube_0/`.
+
+## Check it worked
+
+- The loss fell below 0.1.
+- `lerobot-eval` prints a success rate, and its videos show the arm putting the cube in the box.
+- The success rate is close to the reference policy's 80%. Training isn't exactly repeatable, especially on a different GPU, so a few points up or down is normal.
+
+The **95% interval** is the range the true success rate is likely in. With 50 episodes, it is about ±12 points wide, so two policies whose scores differ by a few points may be equally good. Run more episodes (`--eval.n_episodes`) when you compare policies.
+
+<details>
+<summary>If something goes wrong</summary>
+
+- **`Device 'cuda' is not available. Switching to 'mps'`** (or `cpu`) when you train: there's no NVIDIA GPU on this computer, and training will be very slow. Train on [Hugging Face Jobs](#train-on-hugging-face-jobs) instead. When you evaluate, this warning is harmless: the simulation takes most of the time.
+- **CUDA out of memory:** lower `--batch_size`, for example to `16`. The result may differ from the reference.
+- **`RepositoryNotFoundError` with `api/models/lerobot/so101-blue-cube-mujoco` in the URL:** your LeRobot is 0.7.0. Install a newer one, as in the note in Step 1.
+- **`HF_USER` is empty** (`echo $HF_USER` prints nothing): run `hf auth login`, then the `HF_USER=` line again. `HF_USER` only lasts until you close the terminal.
+- **Problems running the simulation** (no display, crashes on macOS): see "If something goes wrong" in [Try it without a robot](./quickstart).
+
+</details>
+
+<details>
+<summary>Go further</summary>
+
+### Watch the success rate grow
+
+With `--save_freq=10000`, your training saved checkpoints after 10,000, 20,000 and 30,000 steps, in `outputs/train/act_so101_sim_blue_cube/checkpoints/`. Evaluate the earlier ones too, by replacing `last` with `010000` or `020000` in `--policy.path`, to see how the success rate grows with training.
+
+### Does more data help?
+
+The dataset mixes 100 episodes recorded by a person with 100 successful runs of an earlier policy. To train on the person's episodes only, add this setting to the training command:
+
+```bash
+    --dataset.episodes="[$(seq -s, 0 99)]" \
+```
+
+Trained with the same recipe on those 100 episodes, our policy scored 66% (33/50) on the same 50 episodes, against 80% with all 200. Adding a policy's clean successes to its dataset is a cheap way to get more training data.
+
+### Share your policy on the Hub
+
+Replace `--policy.push_to_hub=false` with `--policy.repo_id=${HF_USER}/act_so101_sim_blue_cube` in Step 3: the policy is uploaded when training ends.
+
+### Try other simulations
+
+**PushT** is a small 2D simulation: a blue dot pushes a T-shaped block onto a target. Train a [Diffusion Policy](./diffusion) on it, with the recipe from the Diffusion Policy paper. It takes several hours on a GPU:
 
 ```bash
 pip install 'lerobot[training,pusht,diffusion,evaluation]'
 ```
-
-This adds the PushT simulation (`pusht`), the training tools, [Diffusion Policy](./diffusion), the policy you'll train (`diffusion`), and video saving (`evaluation`).
-
-## Step 2: Look at the data
-
-Open [`lerobot/pusht`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/pusht/episode_0) in the dataset visualizer. It holds 206 [episodes](./glossary#episode) of a person doing the task: the image, the position of the dot, and where they moved it at each step, 10 times per second. Your policy learns from these episodes.
-
-## Step 3: Train
 
 ```bash
 lerobot-train \
@@ -36,98 +183,12 @@ lerobot-train \
     --batch_size=64 \
     --steps=200000 \
     --output_dir=outputs/train/diffusion_pusht \
-    --job_name=diffusion_pusht \
-    --trackio.enable=true
+    --job_name=diffusion_pusht
 ```
 
-What the options mean:
+With `--env.type=pusht`, LeRobot also evaluates the policy in PushT every 20,000 steps, and logs its success rate (`pc_success`) while it trains.
 
-- `--dataset.repo_id`: the PushT episodes from Step 2.
-- `--policy.type=diffusion` and the three `--policy.*` settings after it: the PushT recipe from the Diffusion Policy paper. The policy plans 16 steps (1.6 seconds) ahead and carries out 8 of them before planning again, and it learns from random 84×84 crops of the image, which makes it more robust.
-- `--policy.push_to_hub=false`: keep the policy on your computer. To upload it to the Hub, see "Go further" below.
-- `--env.type=pusht`: the simulation to evaluate the policy in during training.
-- `--batch_size` and `--steps`: 200,000 steps of 64 samples each, as for the reference policy [`lerobot/diffusion_pusht`](https://huggingface.co/lerobot/diffusion_pusht).
-
-<!-- TODO(docs redesign): time a full run on one NVIDIA GPU (or on Hugging Face Jobs) and give the duration here. -->
-
-Training needs a GPU. On an Apple silicon Mac (`--policy.device=mps`), one step takes about 1.6 seconds, so the full run would take almost four days. Without a GPU, train on [Hugging Face Jobs](#train-on-hugging-face-jobs) instead.
-
-## Step 4: Watch the success rate grow
-
-Every 20,000 steps, LeRobot saves a [checkpoint](./glossary#checkpoint) and evaluates it: it runs 50 episodes in the simulation and logs the success rate.
-
-- **In the training log**, look for the line `Suite overall aggregated`: its `pc_success` value is the success rate, in percent.
-- **In Trackio** (`trackio show --project lerobot`), the `eval/pc_success` curve shows it over time.
-- **In videos**: each evaluation saves a few episodes in `outputs/train/diffusion_pusht/eval/videos_step_020000/` (then `040000`, and so on). Watch them to see how the policy behaves.
-
-The success rate is 0% at first and grows as the policy learns.
-
-## Step 5: Evaluate the final policy
-
-```bash
-lerobot-eval \
-    --policy.path=outputs/train/diffusion_pusht/checkpoints/last/pretrained_model \
-    --policy.device=cuda \
-    --env.type=pusht \
-    --eval.n_episodes=100 \
-    --output_dir=outputs/eval/diffusion_pusht
-```
-
-`lerobot-eval` runs the policy for 100 episodes and prints the result, for example:
-
-```text
-Success rate 64.0% (64/100 episodes, 95% Wilson interval 54.2% to 72.7%)
-```
-
-It also saves the numbers in `outputs/eval/diffusion_pusht/eval_info.json`, and videos of the first 10 episodes in `outputs/eval/diffusion_pusht/videos/`.
-
-## Check it worked
-
-- `lerobot-eval` prints a success rate, and its videos show the policy pushing the block toward the target.
-- After the full 200,000 steps, the success rate is close to the reference policy's: **65%** over 500 episodes.
-
-The **95% interval** is the range the true success rate is likely in. With 100 episodes, it is about ±10 points wide, so two policies whose scores differ by a few points may be equally good. Run more episodes (`--eval.n_episodes`) when you compare policies.
-
-<details>
-<summary>If something goes wrong</summary>
-
-- **`Device 'cuda' is not available. Switching to 'mps'`** (or `cpu`): there's no NVIDIA GPU on this computer, and training will be very slow. Train on [Hugging Face Jobs](#train-on-hugging-face-jobs).
-- **`No module named 'gym_pusht'`**: the simulation isn't installed. Run the command from Step 1.
-- **CUDA out of memory**: lower `--batch_size`, for example to `32`.
-- **The success rate stays at 0%** after the first evaluations: check that you used the three `--policy.*` settings from Step 3. Without them, the policy plans 64 steps ahead, which suits robots recording 30 frames per second, not PushT's 10.
-
-</details>
-
-<details>
-<summary>Go further</summary>
-
-### Train on Hugging Face Jobs
-
-[Hugging Face Jobs](https://huggingface.co/docs/hub/jobs) runs the training on a rented cloud GPU, billed per second (`hf jobs hardware` lists the GPUs and their prices). Log in first, as in [3. Record a dataset](./record_dataset), then add `--job.target` and a Hub name for the policy:
-
-```bash
-lerobot-train \
-    --dataset.repo_id=lerobot/pusht \
-    --policy.type=diffusion \
-    --policy.horizon=16 \
-    --policy.n_action_steps=8 \
-    --policy.crop_shape='[84,84]' \
-    --policy.repo_id=${HF_USER}/diffusion_pusht \
-    --env.type=pusht \
-    --batch_size=64 \
-    --steps=200000 \
-    --job.target=a10g-small
-```
-
-The policy is uploaded to `${HF_USER}/diffusion_pusht` when the job ends. Evaluate it with `--policy.path=${HF_USER}/diffusion_pusht` in Step 5. See [5. Train a policy](./train_policy) for more about jobs.
-
-### Share your policy on the Hub
-
-Replace `--policy.push_to_hub=false` with `--policy.repo_id=${HF_USER}/diffusion_pusht` in Step 3: the policy is uploaded when training ends.
-
-### Try ACT on a two-arm task
-
-The [ALOHA](https://tonyzhaozh.github.io/aloha/) simulation has two arms that pass a cube from one to the other. Train [ACT](./act) on it:
+**ALOHA** has two arms that pass a cube from one to the other. Train ACT on it:
 
 ```bash
 pip install 'lerobot[training,aloha,evaluation]'
@@ -144,6 +205,8 @@ lerobot-train \
     --output_dir=outputs/train/act_aloha_transfer_cube \
     --job_name=act_aloha_transfer_cube
 ```
+
+ALOHA needs an older MuJoCo than the SO-101 simulation, so install it in a separate Python environment.
 
 ### Evaluate a pretrained policy on a benchmark
 
