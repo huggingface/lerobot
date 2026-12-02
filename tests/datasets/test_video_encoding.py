@@ -18,6 +18,7 @@
 
 import json
 import shutil
+import tempfile
 from fractions import Fraction
 from pathlib import Path
 
@@ -29,6 +30,7 @@ pytest.importorskip("av", reason="av is required (install lerobot[dataset])")
 import av  # noqa: E402
 
 from lerobot.configs import VALID_VIDEO_CODECS, DepthEncoderConfig, RGBEncoderConfig, VideoEncoderConfig
+from lerobot.datasets import video_utils
 from lerobot.datasets.image_writer import write_image
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.pyav_utils import get_codec
@@ -637,14 +639,12 @@ class TestConcatenateVideoFiles:
         assert info["video.codec"] == "av1"
         assert info["video.pix_fmt"] == "yuv420p"
 
-    @pytest.mark.parametrize("retimed_index", [0, 1])
-    def test_inputs_with_different_time_bases(self, tmp_path, retimed_index):
-        """A later input with another time base keeps correct timestamps (#5576)."""
-        inputs = [TEST_ARTIFACTS_DIR / "clip_6frames.mp4", TEST_ARTIFACTS_DIR / "clip_4frames.mp4"]
-        retimed = tmp_path / "retimed.mp4"
+    @staticmethod
+    def _stream_copy_to_90khz(src_path, dst_path):
+        """Stream-copy ``src_path`` into ``dst_path`` with a 1/90000 video time base."""
         with (
-            av.open(str(inputs[retimed_index])) as src,
-            av.open(str(retimed), mode="w", options={"video_track_timescale": "90000"}) as dst,
+            av.open(str(src_path)) as src,
+            av.open(str(dst_path), mode="w", options={"video_track_timescale": "90000"}) as dst,
         ):
             out_stream = dst.add_stream_from_template(template=src.streams.video[0], opaque=True)
             for packet in src.demux(video=0):
@@ -652,9 +652,28 @@ class TestConcatenateVideoFiles:
                     continue
                 packet.stream = out_stream
                 dst.mux(packet)
-        inputs[retimed_index] = retimed
-        with av.open(str(retimed)) as container:
+        with av.open(str(dst_path)) as container:
             assert container.streams.video[0].time_base == Fraction(1, 90000)
+
+    @staticmethod
+    def _record_mkdtemp(monkeypatch):
+        created = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def recording_mkdtemp(*args, **kwargs):
+            created.append(Path(real_mkdtemp(*args, **kwargs)))
+            return str(created[-1])
+
+        monkeypatch.setattr(tempfile, "mkdtemp", recording_mkdtemp)
+        return created
+
+    @pytest.mark.parametrize("retimed_index", [0, 1])
+    def test_inputs_with_different_time_bases(self, tmp_path, retimed_index):
+        """A later input with another time base keeps correct timestamps (#5576)."""
+        inputs = [TEST_ARTIFACTS_DIR / "clip_6frames.mp4", TEST_ARTIFACTS_DIR / "clip_4frames.mp4"]
+        retimed = tmp_path / "retimed.mp4"
+        self._stream_copy_to_90khz(inputs[retimed_index], retimed)
+        inputs[retimed_index] = retimed
 
         out = tmp_path / "out.mp4"
         concatenate_video_files(inputs, out)
@@ -663,6 +682,41 @@ class TestConcatenateVideoFiles:
             frames = list(container.decode(video=0))
         assert len(frames) == 10
         assert [frame.time for frame in frames] == pytest.approx([i / 30 for i in range(10)], abs=1e-3)
+
+    def test_remux_dir_removed_when_later_input_is_invalid(self, tmp_path, monkeypatch):
+        created = self._record_mkdtemp(monkeypatch)
+        retimed = tmp_path / "retimed.mp4"
+        self._stream_copy_to_90khz(TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed)
+        invalid = tmp_path / "invalid.mp4"
+        invalid.write_bytes(b"not a video")
+        inputs = [TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed, invalid]
+
+        with pytest.raises(av.error.FFmpegError):
+            concatenate_video_files(inputs, tmp_path / "out.mp4")
+
+        assert len(created) == 1
+        assert not created[0].exists()
+        assert all(Path(path).exists() for path in inputs)
+
+    def test_remux_dir_removed_when_remux_fails(self, tmp_path, monkeypatch):
+        created = self._record_mkdtemp(monkeypatch)
+        real_remux = video_utils._remux_with_time_bases
+
+        def failing_remux(input_path, output_path, time_bases):
+            real_remux(input_path, output_path, time_bases)
+            raise OSError("disk full")
+
+        monkeypatch.setattr(video_utils, "_remux_with_time_bases", failing_remux)
+        retimed = tmp_path / "retimed.mp4"
+        self._stream_copy_to_90khz(TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed)
+        inputs = [TEST_ARTIFACTS_DIR / "clip_6frames.mp4", retimed]
+
+        with pytest.raises(OSError, match="disk full"):
+            concatenate_video_files(inputs, tmp_path / "out.mp4")
+
+        assert len(created) == 1
+        assert not created[0].exists()
+        assert all(Path(path).exists() for path in inputs)
 
     def test_compatibility_check_raises_on_different_codec(self, tmp_path):
         with pytest.raises(ValueError):
