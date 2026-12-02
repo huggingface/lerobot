@@ -55,11 +55,16 @@ batch = {
     "observation.state": controller_state,             # [1, 25]
     "observation.camera_extrinsic": base_from_camera,  # [1, 4, 4]
 }
-batch.update(policy.capture_observation(batch))
 actions = policy.predict_action_chunk(batch, seed=42)   # [1, 24, 25]
 ```
 
 To get all four outputs from one prediction, call `policy.predict_chunk_outputs(batch, seed=42)`. The result contains `video` (video latent tokens), `action` (model-space actions), `decoded_action` (controller commands) and `decoded_valid` (the controller validity mask). All four keep the batch dimension. The selected controller profile determines the decoded action width. Reset the policy at the start of each episode.
+
+### Sparse visual history in RTC
+
+Base, Distill, Nano-Base and Base-AgileX-Piper use current camera images with their released three-camera profiles. For EBench and LIBERO-Plus, the caller supplies the camera history for each chunk request. The standard LeRobot RTC engine keeps the latest observation and does not collect intermediate camera frames for the policy.
+
+With the EBench and LIBERO-Plus export presets, put the current images in their usual observation features. Set `batch["history_cameras"]` to a dictionary keyed by **model camera name** (the keys of `policy.config.camera_keys`). For a request at control tick `t`, each value holds the episode's first image followed by the images at `t-12`, `t-9`, `t-6` and `t-3`, in that order. Use the episode's first image for negative indices. Each history can be a NumPy RGB array of shape `[5, H, W, 3]` or a PyTorch tensor of shape `[1, 5, 3, H, W]`. Pass that batch directly to `predict_action_chunk` or `predict_chunk_outputs`. Reset the policy and the caller's history at each episode boundary.
 
 ## Optional MXFP8 inference
 

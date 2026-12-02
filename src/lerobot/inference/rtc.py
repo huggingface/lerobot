@@ -33,7 +33,6 @@ from lerobot.processor import (
     NormalizerProcessorStep,
     PolicyProcessorPipeline,
     RelativeActionsProcessorStep,
-    RenameObservationsProcessorStep,
     create_transition,
 )
 from lerobot.utils.feature_utils import build_dataset_frame
@@ -150,15 +149,6 @@ class RTCInferenceEngine(InferenceEngine):
         self._rtc_config = rtc_config
         # Same feature spec sync uses, so both engines order observation.state identically.
         self._obs_features = dataset_features
-        # Temporal policies may keep a control-thread capture buffer. The worker
-        # receives an immutable snapshot paired with the exact observation it chose.
-        make_buffer = getattr(policy, "make_observation_buffer", None)
-        self._capture_buffer = make_buffer() if callable(make_buffer) else None
-        self._capture_rename = {}
-        if self._capture_buffer is not None and self._capture_buffer.enabled:
-            for step in preprocessor.steps:
-                if isinstance(step, RenameObservationsProcessorStep):
-                    self._capture_rename.update(step.rename_map)
         self._fps = fps
         self._device = device or "cpu"
         self._use_torch_compile = use_torch_compile
@@ -272,21 +262,13 @@ class RTCInferenceEngine(InferenceEngine):
         """The shared action queue between the RTC thread and the main loop."""
         return self._runtime.queue
 
-    def _reset_capture(self) -> None:
-        """Forget the capture window and its last published snapshot under the observation lock."""
-        if self._capture_buffer is not None and self._capture_buffer.enabled:
-            self._capture_buffer.reset()
-            self._obs_holder.clear()
-
     def start(self) -> None:
         """Launch the RTC background thread."""
         if self._started:
             raise RuntimeError("RTC inference engines cannot be restarted; create a new session")
         self._started = True
         self._runtime.invalidate()
-        with self._obs_lock:
-            self._reset_capture()
-            self._obs_holder = {"obs": None}
+        self._obs_holder = {"obs": None}
         self._shutdown_event.clear()
         self._rtc_thread = Thread(
             target=self._rtc_loop,
@@ -302,8 +284,6 @@ class RTCInferenceEngine(InferenceEngine):
         self._shutdown_event.set()
         self._policy_active.clear()
         self._runtime.deactivate()
-        with self._obs_lock:
-            self._reset_capture()
         if self._rtc_thread is not None and self._rtc_thread.is_alive():
             self._rtc_thread.join(timeout=_RTC_JOIN_TIMEOUT_S)
             if self._rtc_thread.is_alive():
@@ -377,7 +357,6 @@ class RTCInferenceEngine(InferenceEngine):
             self._obs_holder["obs"] = None
             self._reset_epoch += 1
             self._reset_pending = True
-            self._reset_capture()
             self._hold.clear()
         # The queue is empty, so a pending task change has nothing stale to blend against.
         self._discard_task_change()
@@ -409,10 +388,6 @@ class RTCInferenceEngine(InferenceEngine):
             captured_at = time.monotonic()
         owned = deepcopy(obs)
         with self._obs_lock:
-            if self._capture_buffer is not None and self._capture_buffer.enabled:
-                frame = build_dataset_frame(self._obs_features, owned, prefix="observation")
-                frame = {self._capture_rename.get(key, key): value for key, value in frame.items()}
-                self._obs_holder["policy_inputs"] = self._capture_buffer.capture(frame)
             self._obs_holder["obs"] = owned
             self._obs_holder["capture_time"] = captured_at
 
@@ -600,7 +575,6 @@ class RTCInferenceEngine(InferenceEngine):
                 with self._obs_lock:
                     obs = self._obs_holder.get("obs")
                     capture_time = self._obs_holder.get("capture_time")
-                    policy_inputs = self._obs_holder.get("policy_inputs", {})
                     epoch_before = self._reset_epoch
                 if obs is None or capture_time is None:
                     time.sleep(_RTC_IDLE_SLEEP_S)
@@ -634,7 +608,6 @@ class RTCInferenceEngine(InferenceEngine):
                 batch["task"] = [task]
                 with chunk_inference_context(request.mode):
                     preprocessed = self._preprocessor(batch)
-                    preprocessed.update(policy_inputs)
                     prediction = predict_chunk(
                         self._policy,
                         self._postprocessor,
@@ -669,8 +642,6 @@ class RTCInferenceEngine(InferenceEngine):
                         with self._runtime.lock:
                             self._runtime.action_timeout = self._action_timeout_s
                         warmup_previous = None
-                        with self._obs_lock:
-                            self._reset_capture()
                         self._compile_warmup_done.set()
                     continue
                 chunk = ActionChunk(

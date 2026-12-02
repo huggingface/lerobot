@@ -111,12 +111,21 @@ def test_chunk_accepts_episode_reader_history(tiny_bundle, encoders):
 
     cfg = Motubrain2Config.from_pretrained(tiny_bundle)
     cfg.reference_inference = True
+    cfg.reference_rtc = True
     policy = Motubrain2Policy.from_pretrained(tiny_bundle, config=cfg)
     for i in range(7):
         current = {**batch(i), "task": ["lift"]}
         captured = policy.capture_observation(current)
-    reference = policy.predict_action_chunk({**current, **captured}, seed=42)
+    prefix = torch.full((1, 1, 4), 0.25)
+    options = {"seed": 42, "prev_chunk_left_over": prefix, "inference_delay": 1}
+    reference = policy.predict_chunk_outputs({**current, **captured}, **options)
     past = batch(0, 2, 3, 4, 5, temporal=True)
     policy.reset()
     current["history_cameras"] = {name: past[key] for name, key in cfg.camera_keys.items()}
-    torch.testing.assert_close(policy.predict_action_chunk(current, seed=42), reference, atol=0, rtol=0)
+    outputs = policy.predict_chunk_outputs(current, **options)
+    assert outputs.keys() == reference.keys() == {"video", "action", "decoded_action", "decoded_valid"}
+    for key, expected in reference.items():
+        torch.testing.assert_close(outputs[key], expected, atol=0, rtol=0)
+    chunk = policy.predict_action_chunk(current, **options)
+    torch.testing.assert_close(chunk, outputs["decoded_action"], atol=0, rtol=0)
+    torch.testing.assert_close(chunk[:, :1], prefix.to(chunk.device), atol=0, rtol=0)

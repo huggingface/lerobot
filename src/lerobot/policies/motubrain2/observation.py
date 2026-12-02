@@ -136,7 +136,7 @@ class ObservationBuffer:
             value = batch[next(iter(self.camera_keys.values()))]
             if value.ndim != (5 if isinstance(value, Tensor) else 4):
                 raise ValueError(
-                    "Chunk inference with visual Memory requires capture_observation() on each control tick "
-                    "or an aligned sequence of new visual frames for every camera"
+                    "Chunk inference with visual Memory requires history_cameras, a snapshot from "
+                    "capture_observation() on each control tick, or aligned new frames for every camera"
                 )
         return self.capture(batch)[CAPTURE_KEY].images()
