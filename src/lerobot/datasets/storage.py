@@ -93,7 +93,8 @@ def register_dataset_reader(storage_format: str, module: str) -> None:
     claims are recorded and resolved together, by the same rules, at the first
     registry lookup after the package has finished importing; a package whose
     import fails contributes none. An application call outside a plugin import
-    explicitly selects a module and clears any conflict.
+    explicitly selects a module and clears any conflict; once discovery has
+    run, it first resolves the claims of packages that have finished importing.
     """
     caller = _importing_dataset_plugin()
     with _DISCOVERY_LOCK:
