@@ -129,6 +129,8 @@
     title: Real-Time Chunking (RTC)
   - local: kv_reuse
     title: Inter-Frame KV Cache Reuse
+  - local: unified_cache
+    title: Unified KV Cache
   title: "Inference"
 - sections:
   - local: simulation

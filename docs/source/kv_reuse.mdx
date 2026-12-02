@@ -214,6 +214,13 @@ Two attributes carry the model-specific facts the machinery cannot infer: `state
 (whether a state change invalidates the prefix KV) and `image_level_scale` (the multiplier taking
 the policy's image space into uint8 levels — `255` for `[0, 1]`, `127.5` for `[-1, 1]`).
 
+## A second consumer of the same prefix
+
+Reuse across _frames_ is one way to stop rebuilding a prefix. The other is sharing one frame's
+prefix across _consumers_, so a text query about what the robot is looking at reads the prefix the
+action head just built instead of building its own — see [Unified KV cache](./unified_cache), which
+composes with this wrapper and reuses its adapter.
+
 ## License
 
 Apache 2.0, consistent with the LeRobot project.
