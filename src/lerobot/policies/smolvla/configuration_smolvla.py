@@ -111,6 +111,8 @@ class SmolVLAConfig(PreTrainedConfig):
         super().__post_init__()
 
         """Input validation (not exhaustive)."""
+        if self.n_action_steps <= 0:
+            raise ValueError(f"n_action_steps must be positive, got {self.n_action_steps}")
         if self.n_action_steps > self.chunk_size:
             raise ValueError(
                 f"The chunk size is the upper bound for the number of action steps per model invocation. Got "
