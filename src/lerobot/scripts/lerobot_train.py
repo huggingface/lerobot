@@ -257,6 +257,11 @@ def update_policy(
                 weight_sum = sample_weights.sum()
                 if accelerator.num_processes > 1:
                     weight_sum = accelerator.reduce(weight_sum, reduction="sum")
+                if per_sample_loss.ndim != 1 or sample_weights.shape != per_sample_loss.shape:
+                    raise ValueError(
+                        "Expected 1D per-sample losses and sample weights with matching shapes, "
+                        f"got {tuple(per_sample_loss.shape)} and {tuple(sample_weights.shape)}."
+                    )
                 loss = (per_sample_loss * sample_weights).sum() / (weight_sum + epsilon)
                 loss = loss * accelerator.num_processes
 

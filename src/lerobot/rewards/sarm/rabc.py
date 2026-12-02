@@ -224,11 +224,10 @@ class RABCWeights(SampleWeighter):
             logging.warning("RA-BC: Batch missing 'index' key, using uniform weights")
             batch_size = self._get_batch_size(batch)
             stats = {"mean_weight": 1.0, "num_zero_weight": 0, "num_full_weight": batch_size}
-            weights_tensor = torch.ones(batch_size, device=self.device)
+            weights_tensor = torch.ones(batch_size, device=self.device, dtype=torch.float32)
             # All distributed ranks must take part even when one has no frame indices.
             if self._normalization_stats_reducer is not None:
-                # Match the float32 statistics from ranks with frame indices.
-                weights_tensor = self._normalize_weights(weights_tensor.float(), missing_indices=True)
+                weights_tensor = self._normalize_weights(weights_tensor, missing_indices=True)
             return weights_tensor, stats
 
         # Convert to list of ints
