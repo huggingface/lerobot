@@ -191,3 +191,27 @@ def test_native_loader_cannot_silently_replace_requested_slice(deployment, monke
         serving.load_deployment(
             replace(deployment, execution=replace(deployment.execution, n_action_steps=2))
         )
+
+
+def test_artifact_pin_distinguishes_effective_tf32_settings(deployment):
+    # Check the configured flags and artifact pin, not CUDA kernels.
+    matmul, cudnn = torch.backends.cuda.matmul, torch.backends.cudnn
+    original = matmul.allow_tf32, cudnn.allow_tf32
+    try:
+        enabled = replace(deployment, model=replace(deployment.model, tf32=True))
+        disabled = replace(deployment, model=replace(deployment.model, tf32=False))
+        _, enabled_identity = serving.load_deployment(enabled)
+        _, disabled_identity = serving.load_deployment(disabled)
+
+        assert not matmul.allow_tf32
+        assert not cudnn.allow_tf32
+        assert enabled_identity != disabled_identity
+
+        # None leaves the process precision settings unchanged.
+        _, inherited_identity = serving.load_deployment(deployment)
+        assert inherited_identity == disabled_identity
+        cudnn.allow_tf32 = True
+        _, mixed_identity = serving.load_deployment(deployment)
+        assert mixed_identity not in {enabled_identity, disabled_identity}
+    finally:
+        matmul.allow_tf32, cudnn.allow_tf32 = original
