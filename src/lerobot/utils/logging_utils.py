@@ -19,6 +19,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from lerobot.distributed.utils import is_distributed_initialized
+
 from .utils import format_big_number
 
 _VALID_REDUCTIONS = ("none", "max", "mean", "sum")
@@ -214,7 +216,7 @@ class MetricsTracker:
 
         All ranks must call this collective. Outside distributed runs it is a no-op.
         """
-        if not dist.is_initialized() or dist.get_world_size() <= 1:
+        if not is_distributed_initialized() or dist.get_world_size() <= 1:
             return
 
         # A mixed-supervision batch can produce different sub-losses on each rank.
