@@ -541,6 +541,11 @@ Let's explain the command:
 
 Training should take several hours. You will find checkpoints in `outputs/train/act_so101_test/checkpoints`.
 
+> [!NOTE]
+> A lower `eval_loss` is not evidence that the policy will complete the task. It is an average action-prediction error over held-out transitions, while task success is a closed-loop outcome. A policy can reduce that error and still fail to move the arm correctly, especially in single-task fine-tuning where held-out episodes may differ from the conditions seen at deployment.
+>
+> Use `lerobot-eval` (simulation) or `lerobot-rollout` (real robot) to report task success over enough episodes, and pin the dataset revision, checkpoint revision, and simulator/controller versions in the report. Treat `eval_loss` as a training diagnostic only; do not select checkpoints by it alone. See [#2853](https://github.com/huggingface/lerobot/issues/2853) for a discussion where validation loss did not track robot behavior.
+
 To resume training from a checkpoint, below is an example command to resume from `last` checkpoint of the `act_so101_test` policy:
 
 ```bash
