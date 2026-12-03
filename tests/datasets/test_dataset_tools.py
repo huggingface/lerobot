@@ -40,6 +40,7 @@ from lerobot.datasets.dataset_tools import (
     merge_datasets,
     modify_features,
     modify_tasks,
+    recompute_stats,
     reencode_dataset,
     remove_feature,
     split_dataset,
@@ -1892,3 +1893,237 @@ def test_remove_camera_then_split_dataset(sample_dataset, tmp_path):
             assert not any(column.startswith(f"stats/{camera}/") for column in pq.read_schema(path).names)
     assert camera in sample_dataset.meta.features
     assert camera in sample_dataset.meta.stats
+
+
+def _make_compact_dataset(
+    root: Path,
+    repo_id: str,
+    subfolder: str | None = None,
+    *,
+    num_episodes: int = 4,
+    frames_per_episode: int = 3,
+    task: str = "pick cube",
+    state_offset: float = 0.0,
+    with_image: bool = False,
+) -> LeRobotDataset:
+    features: dict[str, dict] = {
+        "action": {"dtype": "float32", "shape": (2,), "names": None},
+        "observation.state": {"dtype": "float32", "shape": (2,), "names": None},
+    }
+    if with_image:
+        features["observation.images.top"] = {"dtype": "image", "shape": (32, 32, 3), "names": None}
+    ds = LeRobotDataset.create(
+        repo_id=repo_id,
+        fps=10,
+        features=features,
+        root=root,
+        use_videos=False,
+        subfolder=subfolder,
+    )
+    for ep in range(num_episodes):
+        for frame_i in range(frames_per_episode):
+            val = state_offset + float(ep * 10 + frame_i)
+            frame: dict = {
+                "action": np.full((2,), val, dtype=np.float32),
+                "observation.state": np.full((2,), val, dtype=np.float32),
+                "task": task,
+            }
+            if with_image:
+                frame["observation.images.top"] = np.full((32, 32, 3), int(val) % 255, dtype=np.uint8)
+            ds.add_frame(frame)
+        ds.save_episode()
+    ds.finalize()
+    return LeRobotDataset(repo_id=repo_id, root=root, subfolder=subfolder)
+
+
+@pytest.mark.parametrize(
+    "repo_id_arg, output_subfolder_arg, use_output_dir, expected_repo_id, expected_subfolder, expected_rel_dir",
+    [
+        (
+            None,
+            None,
+            False,
+            "my-org/my-datasets",
+            "sets/a_modified",
+            "home/my-org/my-datasets/sets/a_modified",
+        ),
+        ("my-org/my-datasets", None, True, "my-org/my-datasets", "sets/a", "other/sets/a"),
+        ("my-org/extracted", None, False, "my-org/extracted", None, "home/my-org/extracted"),
+        (None, "sets/a_clean", True, "my-org/my-datasets", "sets/a_clean", "other/sets/a_clean"),
+        ("my-org/other", "custom/out", True, "my-org/other", "custom/out", "other/custom/out"),
+    ],
+)
+def test_delete_episodes_subfolder_output_matrix(
+    tmp_path,
+    monkeypatch,
+    repo_id_arg,
+    output_subfolder_arg,
+    use_output_dir,
+    expected_repo_id,
+    expected_subfolder,
+    expected_rel_dir,
+):
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr("lerobot.datasets.dataset_tools.HF_LEROBOT_HOME", fake_home)
+    monkeypatch.setattr("lerobot.datasets.dataset_metadata.HF_LEROBOT_HOME", fake_home)
+
+    repo_root = tmp_path / "src_repo"
+    other_root = tmp_path / "other"
+    src_ds = _make_compact_dataset(repo_root, "my-org/my-datasets", subfolder="sets/a")
+
+    out_ds = delete_episodes(
+        src_ds,
+        episode_indices=[1],
+        output_dir=other_root if use_output_dir else None,
+        repo_id=repo_id_arg,
+        output_subfolder=output_subfolder_arg,
+    )
+    assert out_ds.repo_id == expected_repo_id
+    assert out_ds.meta.subfolder == expected_subfolder
+    assert out_ds.root == tmp_path / expected_rel_dir
+    assert out_ds.num_episodes == 3
+
+
+def test_dataset_tools_subfolder_features_merge_and_overlap(tmp_path):
+    repo_id = "my-org/my-datasets"
+    repo_root = tmp_path / "repo"
+    ds_a = _make_compact_dataset(repo_root, repo_id, subfolder="sets/a", task="pick cube", state_offset=0.0)
+    ds_b = _make_compact_dataset(repo_root, repo_id, subfolder="sets/b", task="place mug", state_offset=100.0)
+
+    with pytest.raises(ValueError, match="overlaps with source dataset directory"):
+        delete_episodes(ds_a, episode_indices=[0], output_dir=repo_root, repo_id=repo_id)
+    with pytest.raises(ValueError, match="overlaps with source dataset directory"):
+        delete_episodes(ds_a, episode_indices=[0], output_dir=repo_root, output_subfolder="sets/a/child")
+
+    with_reward = add_features(
+        ds_a,
+        features={
+            "reward": (
+                np.ones((len(ds_a), 1), dtype=np.float32),
+                {"dtype": "float32", "shape": [1], "names": None},
+            )
+        },
+        output_dir=repo_root,
+        output_subfolder="sets/a_reward",
+    )
+    assert with_reward.meta.subfolder == "sets/a_reward"
+    assert "reward" in with_reward.meta.features
+
+    trimmed = remove_feature(with_reward, "reward", output_dir=repo_root, output_subfolder="sets/a_trimmed")
+    assert trimmed.meta.subfolder == "sets/a_trimmed"
+    assert "reward" not in trimmed.meta.features
+
+    merged = merge_datasets(
+        [ds_a, ds_b],
+        output_repo_id=repo_id,
+        output_dir=repo_root,
+        output_subfolder="sets/merged",
+    )
+    assert merged.meta.subfolder == "sets/merged"
+    assert merged.num_episodes == ds_a.num_episodes + ds_b.num_episodes
+    assert set(merged.meta.tasks.index) == {"pick cube", "place mug"}
+    assert torch.allclose(merged[0]["observation.state"], torch.zeros(2))
+    assert torch.allclose(merged[len(ds_a)]["observation.state"], torch.full((2,), 100.0))
+
+
+@pytest.mark.parametrize(
+    "src_subfolder, output_repo_id, output_subfolder, expected_repo_id, expected_train_sf, expected_val_sf",
+    [
+        ("sets/a", None, None, "my-org/my-datasets", "sets/a_train", "sets/a_val"),
+        ("sets/a", "my-org/my-datasets", None, "my-org/my-datasets", "sets/a_train", "sets/a_val"),
+        ("sets/a", "my-org/a_splits", None, "my-org/a_splits", "train", "val"),
+        ("sets/a", "my-org/a_splits", "splits/a", "my-org/a_splits", "splits/a/train", "splits/a/val"),
+        (None, None, "splits/root", "my-org/my-datasets", "splits/root/train", "splits/root/val"),
+    ],
+)
+def test_split_dataset_subfolder_matrix(
+    tmp_path,
+    src_subfolder,
+    output_repo_id,
+    output_subfolder,
+    expected_repo_id,
+    expected_train_sf,
+    expected_val_sf,
+):
+    src_root = tmp_path / "src_repo"
+    out_root = tmp_path / "out_repo"
+    src_ds = _make_compact_dataset(src_root, "my-org/my-datasets", subfolder=src_subfolder)
+
+    splits = split_dataset(
+        src_ds,
+        splits={"train": [0, 1], "val": [2, 3]},
+        output_dir=out_root,
+        output_repo_id=output_repo_id,
+        output_subfolder=output_subfolder,
+    )
+    assert splits["train"].repo_id == expected_repo_id
+    assert splits["train"].meta.subfolder == expected_train_sf
+    assert splits["train"].root == out_root / expected_train_sf
+    assert splits["val"].meta.subfolder == expected_val_sf
+    assert splits["val"].root == out_root / expected_val_sf
+
+
+def test_split_dataset_subfolder_guards_are_atomic(tmp_path):
+    repo_root = tmp_path / "repo"
+    root_ds = _make_compact_dataset(tmp_path / "root_src", "my-org/root")
+    with pytest.raises(ValueError, match="output_repo_id requires output_subfolder"):
+        split_dataset(root_ds, splits={"train": [0, 1], "val": [2, 3]}, output_repo_id="my-org/other")
+
+    sub_ds = _make_compact_dataset(repo_root, "my-org/my-datasets", subfolder="sets/a")
+    with pytest.raises(ValueError, match="overlaps with source dataset directory"):
+        split_dataset(
+            sub_ds,
+            splits={"train": [0, 1], "val": [2, 3]},
+            output_dir=repo_root,
+            output_subfolder="sets/a",
+        )
+    assert not (repo_root / "sets/a/train").exists()
+
+    with pytest.raises(ValueError, match="single path segment"):
+        split_dataset(sub_ds, splits={"bad/name": [0, 1], "val": [2, 3]}, output_dir=repo_root)
+
+    (repo_root / "sets/a_val").mkdir(parents=True)
+    with pytest.raises(FileExistsError, match="already exists"):
+        split_dataset(sub_ds, splits={"train": [0, 1], "val": [2, 3]}, output_dir=repo_root)
+    assert not (repo_root / "sets/a_train").exists()
+
+
+def test_convert_image_to_video_dataset_subfolder_isolates_temp_dir(tmp_path):
+    repo_root = tmp_path / "repo"
+    src_ds = _make_compact_dataset(
+        repo_root,
+        "my-org/my-datasets",
+        subfolder="sets/img_a",
+        num_episodes=1,
+        frames_per_episode=4,
+        with_image=True,
+    )
+    video_ds = convert_image_to_video_dataset(
+        dataset=src_ds,
+        output_dir=repo_root,
+        rgb_encoder=RGBEncoderConfig(vcodec="libsvtav1", pix_fmt="yuv420p", g=2, crf=30, preset=12),
+        num_workers=1,
+    )
+    assert video_ds.repo_id == "my-org/my-datasets"
+    assert video_ds.meta.subfolder == "sets/img_a_video"
+    assert video_ds.root == repo_root / "sets/img_a_video"
+    assert "observation.images.top" in video_ds.meta.video_keys
+    assert not (repo_root / "temp_images").exists()
+    assert not list(video_ds.root.glob(".temp_images_*"))
+
+
+def test_in_place_dataset_tools_reject_hub_snapshot_cache(tmp_path):
+    snapshot_repo = tmp_path / "datasets--my-org--my-datasets" / "snapshots" / "0123abcd"
+    snapshot_ds = _make_compact_dataset(
+        snapshot_repo,
+        "my-org/my-datasets",
+        subfolder="sets/a",
+        num_episodes=1,
+        frames_per_episode=2,
+    )
+    with pytest.raises(ValueError, match="read-only Hub snapshot cache"):
+        modify_tasks(snapshot_ds, new_task="new task")
+    with pytest.raises(ValueError, match="read-only Hub snapshot cache"):
+        recompute_stats(snapshot_ds)
+    with pytest.raises(ValueError, match="read-only Hub snapshot cache"):
+        reencode_dataset(snapshot_ds, rgb_encoder=RGBEncoderConfig(vcodec="h264"))

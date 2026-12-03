@@ -26,6 +26,7 @@ This module provides utilities for:
 import logging
 import math
 import shutil
+import tempfile
 from collections import Counter
 from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
@@ -49,6 +50,7 @@ from lerobot.configs import (
 )
 from lerobot.configs.video import DEPTH_ENCODER_INFO_FIELD_NAMES
 from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME, OBS_IMAGE, OBS_STATE
+from lerobot.utils.hub import is_hub_snapshot_cache_path, validate_dataset_subfolder
 from lerobot.utils.utils import flatten_dict
 
 from .aggregate import aggregate_datasets
@@ -109,11 +111,49 @@ def _load_episode_with_stats(src_dataset: LeRobotDataset, episode_idx: int) -> d
     return episode_row.to_dict()
 
 
+def _resolve_derived_output(
+    dataset: LeRobotDataset,
+    repo_id: str | None,
+    output_subfolder: str | None,
+    output_dir: str | Path | None,
+    default_suffix: str,
+) -> tuple[str, str | None, Path]:
+    validate_dataset_subfolder(output_subfolder)
+    src_subfolder = dataset.meta.subfolder
+    if output_subfolder is not None:
+        resolved_repo_id = repo_id if repo_id is not None else dataset.repo_id
+        resolved_subfolder: str | None = output_subfolder
+    elif repo_id is None:
+        if src_subfolder is not None:
+            resolved_repo_id = dataset.repo_id
+            resolved_subfolder = f"{src_subfolder}{default_suffix}"
+        else:
+            resolved_repo_id = f"{dataset.repo_id}{default_suffix}"
+            resolved_subfolder = None
+    elif repo_id == dataset.repo_id:
+        resolved_repo_id = repo_id
+        resolved_subfolder = src_subfolder
+    else:
+        resolved_repo_id = repo_id
+        resolved_subfolder = None
+
+    resolved_output_dir = Path(output_dir) if output_dir is not None else HF_LEROBOT_HOME / resolved_repo_id
+    src_dir = dataset.root.resolve()
+    dst_dir = (resolved_output_dir / (resolved_subfolder or "")).resolve()
+    if dst_dir == src_dir or src_dir in dst_dir.parents or dst_dir in src_dir.parents:
+        raise ValueError(
+            f"Output dataset directory {dst_dir} overlaps with source dataset directory {src_dir}. "
+            "Specify a different output_dir, repo_id, or output_subfolder."
+        )
+    return resolved_repo_id, resolved_subfolder, resolved_output_dir
+
+
 def delete_episodes(
     dataset: LeRobotDataset,
     episode_indices: list[int],
     output_dir: str | Path | None = None,
     repo_id: str | None = None,
+    output_subfolder: str | None = None,
 ) -> LeRobotDataset:
     """Delete episodes from a LeRobotDataset and create a new dataset.
 
@@ -127,6 +167,7 @@ def delete_episodes(
         episode_indices: List of episode indices to delete.
         output_dir: Root directory where the edited dataset will be stored. If not specified, defaults to $HF_LEROBOT_HOME/repo_id. Equivalent to new_root in EditDatasetConfig.
         repo_id: Edited dataset identifier. Equivalent to new_repo_id in EditDatasetConfig.
+        output_subfolder: Optional subfolder inside the output repository. Equivalent to new_subfolder in EditDatasetConfig.
     """
     if not episode_indices:
         raise ValueError("No episodes to delete")
@@ -136,15 +177,15 @@ def delete_episodes(
     if invalid:
         raise ValueError(f"Invalid episode indices: {invalid}")
 
-    logger.info(f"Deleting {len(episode_indices)} episodes from dataset")
-
-    if repo_id is None:
-        repo_id = f"{dataset.repo_id}_modified"
-    output_dir = Path(output_dir) if output_dir is not None else HF_LEROBOT_HOME / repo_id
-
     episodes_to_keep = [i for i in range(dataset.meta.total_episodes) if i not in episode_indices]
     if not episodes_to_keep:
         raise ValueError("Cannot delete all episodes from dataset")
+
+    logger.info(f"Deleting {len(episode_indices)} episodes from dataset")
+
+    repo_id, output_subfolder, output_dir = _resolve_derived_output(
+        dataset, repo_id, output_subfolder, output_dir, "_modified"
+    )
 
     new_meta = LeRobotDatasetMetadata.create(
         repo_id=repo_id,
@@ -153,6 +194,7 @@ def delete_episodes(
         robot_type=dataset.meta.robot_type,
         root=output_dir,
         use_videos=len(dataset.meta.video_keys) > 0,
+        subfolder=output_subfolder,
     )
 
     episode_mapping = {old_idx: new_idx for new_idx, old_idx in enumerate(episodes_to_keep)}
@@ -171,6 +213,7 @@ def delete_episodes(
         image_transforms=dataset.image_transforms,
         delta_timestamps=dataset.delta_timestamps,
         tolerance_s=dataset.tolerance_s,
+        subfolder=output_subfolder,
     )
 
     logger.info(f"Created new dataset with {len(episodes_to_keep)} episodes")
@@ -181,6 +224,8 @@ def split_dataset(
     dataset: LeRobotDataset,
     splits: dict[str, float | list[int]],
     output_dir: str | Path | None = None,
+    output_repo_id: str | None = None,
+    output_subfolder: str | None = None,
 ) -> dict[str, LeRobotDataset]:
     """Split a LeRobotDataset into multiple smaller datasets.
 
@@ -194,6 +239,8 @@ def split_dataset(
         splits: Either a dict mapping split names to episode indices, or a dict mapping
                 split names to fractions (must sum to <= 1.0).
         output_dir: Root directory where the split datasets will be stored. If not specified, defaults to $HF_LEROBOT_HOME/repo_id.
+        output_repo_id: Optional target repository ID when splitting into subfolders of one repository.
+        output_subfolder: Optional parent subfolder inside the target repository for split datasets.
 
     Examples:
       Split by specific episodes
@@ -204,6 +251,8 @@ def split_dataset(
         splits = {"train": 0.8, "val": 0.2}
         datasets = split_dataset(dataset, splits)
     """
+    validate_dataset_subfolder(output_subfolder)
+
     if not splits:
         raise ValueError("No splits provided")
 
@@ -232,19 +281,72 @@ def split_dataset(
     if invalid:
         raise ValueError(f"Invalid episode indices: {invalid}")
 
-    if output_dir is not None:
-        output_dir = Path(output_dir)
+    src_subfolder = dataset.meta.subfolder
+    subfolder_mode = src_subfolder is not None or output_subfolder is not None
+    if not subfolder_mode and output_repo_id is not None:
+        raise ValueError(
+            "output_repo_id requires output_subfolder when splitting a root dataset. "
+            "Omit output_repo_id to use per-repo split naming, or pass output_subfolder to group splits in one repository."
+        )
+
+    base_output_dir = Path(output_dir) if output_dir is not None else None
+    src_dir = dataset.root.resolve()
+    split_targets: list[tuple[str, list[int], str, str | None, Path]] = []
+    seen_dirs: set[Path] = set()
+
+    for split_name, episodes in episode_splits.items():
+        split_subfolder: str | None
+        if subfolder_mode:
+            if not isinstance(split_name, str) or "/" in split_name:
+                raise ValueError(f"Split name must be a single path segment, got {split_name!r}")
+            validate_dataset_subfolder(split_name)
+
+            if output_subfolder is not None:
+                split_repo_id = output_repo_id if output_repo_id is not None else dataset.repo_id
+                target_subfolder = f"{output_subfolder}/{split_name}"
+            elif output_repo_id is None or output_repo_id == dataset.repo_id:
+                assert src_subfolder is not None
+                split_repo_id = dataset.repo_id
+                target_subfolder = f"{src_subfolder}_{split_name}"
+            else:
+                split_repo_id = output_repo_id
+                target_subfolder = split_name
+            validate_dataset_subfolder(target_subfolder)
+            split_subfolder = target_subfolder
+            split_root = base_output_dir if base_output_dir is not None else HF_LEROBOT_HOME / split_repo_id
+            split_dataset_dir = (split_root / target_subfolder).resolve()
+        else:
+            split_repo_id = f"{dataset.repo_id}_{split_name}"
+            split_subfolder = None
+            split_root = (
+                base_output_dir / split_name
+                if base_output_dir is not None
+                else HF_LEROBOT_HOME / split_repo_id
+            )
+            split_dataset_dir = split_root.resolve()
+
+        if (
+            split_dataset_dir == src_dir
+            or src_dir in split_dataset_dir.parents
+            or split_dataset_dir in src_dir.parents
+        ):
+            raise ValueError(
+                f"Split '{split_name}' output directory {split_dataset_dir} overlaps with source dataset directory {src_dir}. "
+                "Use a different output_dir or output_subfolder (or omit output_subfolder to create sibling splits)."
+            )
+        if split_dataset_dir in seen_dirs:
+            raise ValueError(f"Duplicate output directory for split '{split_name}': {split_dataset_dir}")
+        if split_dataset_dir.exists():
+            raise FileExistsError(
+                f"Output directory for split '{split_name}' already exists: {split_dataset_dir}"
+            )
+        seen_dirs.add(split_dataset_dir)
+        split_targets.append((split_name, episodes, split_repo_id, split_subfolder, split_root))
 
     result_datasets = {}
 
-    for split_name, episodes in episode_splits.items():
+    for split_name, episodes, split_repo_id, split_subfolder, split_root in split_targets:
         logger.info(f"Creating split '{split_name}' with {len(episodes)} episodes")
-
-        split_repo_id = f"{dataset.repo_id}_{split_name}"
-
-        split_output_dir = (
-            output_dir / split_name if output_dir is not None else HF_LEROBOT_HOME / split_repo_id
-        )
 
         episode_mapping = {old_idx: new_idx for new_idx, old_idx in enumerate(sorted(episodes))}
 
@@ -253,11 +355,12 @@ def split_dataset(
             fps=dataset.meta.fps,
             features=dataset.meta.features,
             robot_type=dataset.meta.robot_type,
-            root=split_output_dir,
+            root=split_root,
             use_videos=len(dataset.meta.video_keys) > 0,
             chunks_size=dataset.meta.chunks_size,
             data_files_size_in_mb=dataset.meta.data_files_size_in_mb,
             video_files_size_in_mb=dataset.meta.video_files_size_in_mb,
+            subfolder=split_subfolder,
         )
 
         video_metadata = None
@@ -270,10 +373,11 @@ def split_dataset(
 
         new_dataset = LeRobotDataset(
             repo_id=split_repo_id,
-            root=split_output_dir,
+            root=split_root,
             image_transforms=dataset.image_transforms,
             delta_timestamps=dataset.delta_timestamps,
             tolerance_s=dataset.tolerance_s,
+            subfolder=split_subfolder,
         )
 
         result_datasets[split_name] = new_dataset
@@ -287,6 +391,7 @@ def merge_datasets(
     output_dir: str | Path | None = None,
     concatenate_videos: bool = True,
     concatenate_data: bool = True,
+    output_subfolder: str | None = None,
 ) -> LeRobotDataset:
     """Merge multiple LeRobotDatasets into a single dataset.
 
@@ -298,9 +403,11 @@ def merge_datasets(
         output_dir: Root directory where the merged dataset will be stored. If not specified, defaults to $HF_LEROBOT_HOME/output_repo_id.
         concatenate_videos: When False, keep one mp4 per source file instead of packing into shards.
         concatenate_data: When False, keep one parquet per source file instead of packing into shards.
+        output_subfolder: Optional subfolder inside the output repository.
     """
     if not datasets:
         raise ValueError("No datasets to merge")
+    validate_dataset_subfolder(output_subfolder)
 
     output_dir = Path(output_dir) if output_dir is not None else HF_LEROBOT_HOME / output_repo_id
 
@@ -314,6 +421,7 @@ def merge_datasets(
         aggr_root=output_dir,
         concatenate_videos=concatenate_videos,
         concatenate_data=concatenate_data,
+        aggr_subfolder=output_subfolder,
     )
 
     merged_dataset = LeRobotDataset(
@@ -322,6 +430,7 @@ def merge_datasets(
         image_transforms=datasets[0].image_transforms,
         delta_timestamps=datasets[0].delta_timestamps,
         tolerance_s=datasets[0].tolerance_s,
+        subfolder=output_subfolder,
     )
 
     return merged_dataset
@@ -333,6 +442,7 @@ def modify_features(
     remove_features: str | list[str] | None = None,
     output_dir: str | Path | None = None,
     repo_id: str | None = None,
+    output_subfolder: str | None = None,
 ) -> LeRobotDataset:
     """Modify a LeRobotDataset by adding and/or removing features in a single pass.
 
@@ -345,6 +455,7 @@ def modify_features(
         remove_features: Optional feature name(s) to remove. Can be a single string or list.
         output_dir: Root directory where the edited dataset will be stored. If not specified, defaults to $HF_LEROBOT_HOME/repo_id. Equivalent to new_root in EditDatasetConfig.
         repo_id: Edited dataset identifier. Equivalent to new_repo_id in EditDatasetConfig.
+        output_subfolder: Optional subfolder inside the output repository. Equivalent to new_subfolder in EditDatasetConfig.
 
     Returns:
         New dataset with features modified.
@@ -384,9 +495,9 @@ def modify_features(
         if any(name in required_features for name in remove_features_list):
             raise ValueError(f"Cannot remove required features: {required_features}")
 
-    if repo_id is None:
-        repo_id = f"{dataset.repo_id}_modified"
-    output_dir = Path(output_dir) if output_dir is not None else HF_LEROBOT_HOME / repo_id
+    repo_id, output_subfolder, output_dir = _resolve_derived_output(
+        dataset, repo_id, output_subfolder, output_dir, "_modified"
+    )
 
     new_features = dataset.meta.features.copy()
 
@@ -408,6 +519,7 @@ def modify_features(
         robot_type=dataset.meta.robot_type,
         root=output_dir,
         use_videos=len(remaining_video_keys) > 0,
+        subfolder=output_subfolder,
     )
 
     _copy_data_with_feature_changes(
@@ -426,6 +538,7 @@ def modify_features(
         image_transforms=dataset.image_transforms,
         delta_timestamps=dataset.delta_timestamps,
         tolerance_s=dataset.tolerance_s,
+        subfolder=output_subfolder,
     )
 
     return new_dataset
@@ -436,6 +549,7 @@ def add_features(
     features: dict[str, tuple[np.ndarray | torch.Tensor | Callable, dict]],
     output_dir: str | Path | None = None,
     repo_id: str | None = None,
+    output_subfolder: str | None = None,
 ) -> LeRobotDataset:
     """Add multiple features to a LeRobotDataset in a single pass.
 
@@ -447,6 +561,7 @@ def add_features(
         features: Dictionary mapping feature names to (feature_values, feature_info) tuples.
         output_dir: Root directory where the edited dataset will be stored. If not specified, defaults to $HF_LEROBOT_HOME/repo_id. Equivalent to new_root in EditDatasetConfig.
         repo_id: Edited dataset identifier. Equivalent to new_repo_id in EditDatasetConfig.
+        output_subfolder: Optional subfolder inside the output repository. Equivalent to new_subfolder in EditDatasetConfig.
 
     Returns:
         New dataset with all features added.
@@ -468,6 +583,7 @@ def add_features(
         remove_features=None,
         output_dir=output_dir,
         repo_id=repo_id,
+        output_subfolder=output_subfolder,
     )
 
 
@@ -476,6 +592,7 @@ def remove_feature(
     feature_names: str | list[str],
     output_dir: str | Path | None = None,
     repo_id: str | None = None,
+    output_subfolder: str | None = None,
 ) -> LeRobotDataset:
     """Remove features from a LeRobotDataset.
 
@@ -484,6 +601,7 @@ def remove_feature(
         feature_names: Name(s) of features to remove. Can be a single string or list.
         output_dir: Root directory where the edited dataset will be stored. If not specified, defaults to $HF_LEROBOT_HOME/repo_id. Equivalent to new_root in EditDatasetConfig.
         repo_id: Edited dataset identifier. Equivalent to new_repo_id in EditDatasetConfig.
+        output_subfolder: Optional subfolder inside the output repository. Equivalent to new_subfolder in EditDatasetConfig.
 
     Returns:
         New dataset with features removed.
@@ -494,6 +612,7 @@ def remove_feature(
         remove_features=feature_names,
         output_dir=output_dir,
         repo_id=repo_id,
+        output_subfolder=output_subfolder,
     )
 
 
@@ -1694,6 +1813,12 @@ def modify_tasks(
     if not new_task and not episode_tasks and not task_replacements:
         raise ValueError("Must specify at least one of new_task, episode_tasks, or task_replacements")
 
+    if is_hub_snapshot_cache_path(dataset.root):
+        raise ValueError(
+            f"Cannot modify tasks in-place inside the read-only Hub snapshot cache at {dataset.root}. "
+            "Load the dataset from a writable local root directory instead."
+        )
+
     if episode_tasks:
         valid_indices = set(range(dataset.meta.total_episodes))
         invalid = set(episode_tasks.keys()) - valid_indices
@@ -1815,6 +1940,11 @@ def recompute_stats(
     Returns:
         The same dataset with updated stats.
     """
+    if is_hub_snapshot_cache_path(dataset.root):
+        raise ValueError(
+            f"Cannot recompute stats in-place inside the read-only Hub snapshot cache at {dataset.root}. "
+            "Load the dataset from a writable local root directory instead."
+        )
     features = dataset.meta.features
     meta_keys = {"index", "episode_index", "task_index", "frame_index", "timestamp"}
     numeric_features = {
@@ -1898,7 +2028,7 @@ def recompute_stats(
 
 def convert_image_to_video_dataset(
     dataset: LeRobotDataset,
-    output_dir: Path | None = None,
+    output_dir: str | Path | None = None,
     repo_id: str | None = None,
     rgb_encoder: RGBEncoderConfig | None = None,
     depth_encoder: DepthEncoderConfig | None = None,
@@ -1906,6 +2036,7 @@ def convert_image_to_video_dataset(
     num_workers: int = 4,
     max_episodes_per_batch: int | None = None,
     max_frames_per_batch: int | None = None,
+    output_subfolder: str | None = None,
 ) -> LeRobotDataset:
     """Convert image-to-video dataset.
 
@@ -1931,6 +2062,8 @@ def convert_image_to_video_dataset(
             ``None`` means no limit.
         max_frames_per_batch: Maximum frames per video batch, to bound memory use.
             ``None`` means no limit.
+        output_subfolder: Optional subfolder inside the output repository. Equivalent to
+            ``new_subfolder`` in ``EditDatasetConfig``.
 
     Returns:
         A new :class:`LeRobotDataset` with images encoded as videos.
@@ -1957,8 +2090,9 @@ def convert_image_to_video_dataset(
     if episode_indices is None:
         episode_indices = list(range(dataset.meta.total_episodes))
 
-    if repo_id is None:
-        repo_id = f"{dataset.repo_id}_video"
+    repo_id, output_subfolder, output_dir = _resolve_derived_output(
+        dataset, repo_id, output_subfolder, output_dir, "_video"
+    )
 
     logger.info(
         f"Converting {len(episode_indices)} episodes with {len(img_keys)} cameras from {dataset.repo_id}"
@@ -1977,7 +2111,6 @@ def convert_image_to_video_dataset(
             # Video info will be updated after episodes are encoded
 
     # Create new metadata for video dataset
-    output_dir = Path(output_dir) if output_dir is not None else HF_LEROBOT_HOME / repo_id
     new_meta = LeRobotDatasetMetadata.create(
         repo_id=repo_id,
         fps=dataset.meta.fps,
@@ -1988,14 +2121,13 @@ def convert_image_to_video_dataset(
         chunks_size=dataset.meta.chunks_size,
         data_files_size_in_mb=dataset.meta.data_files_size_in_mb,
         video_files_size_in_mb=dataset.meta.video_files_size_in_mb,
+        subfolder=output_subfolder,
     )
     video_path_template = new_meta.video_path
     if video_path_template is None:
         raise ValueError("Destination metadata has no video_path defined")
 
-    # Create temporary directory for image extraction
-    temp_dir = output_dir / "temp_images"
-    temp_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = Path(tempfile.mkdtemp(prefix=".temp_images_", dir=new_meta.root))
 
     # Process all episodes and batch encode videos
     # Use dictionary for O(1) episode metadata lookups instead of O(n) linear search
@@ -2142,10 +2274,9 @@ def convert_image_to_video_dataset(
             shutil.rmtree(temp_dir)
 
     logger.info(f"Completed converting {dataset.repo_id} to video format")
-    logger.info(f"New dataset saved to: {output_dir}")
+    logger.info(f"New dataset saved to: {new_meta.root}")
 
-    # Return new dataset
-    return LeRobotDataset(repo_id=repo_id, root=output_dir)
+    return LeRobotDataset(repo_id=repo_id, root=output_dir, subfolder=output_subfolder)
 
 
 def _reencode_video_worker(args: tuple) -> Path:
@@ -2196,6 +2327,12 @@ def reencode_dataset(
 
     if rgb_encoder is None and depth_encoder is None:
         raise ValueError("Either rgb_encoder or depth_encoder must be provided")
+
+    if is_hub_snapshot_cache_path(dataset.root):
+        raise ValueError(
+            f"Cannot re-encode videos in-place inside the read-only Hub snapshot cache at {dataset.root}. "
+            "Load the dataset from a writable local root directory instead."
+        )
 
     # Only re-encode if the videos are not already encoded with the given video encoding parameters
     for video_key in meta.video_keys:
