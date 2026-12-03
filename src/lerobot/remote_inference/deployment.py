@@ -136,7 +136,8 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
     if cfg.model.compile_model is not None:
         if "compile_model" not in {field.name for field in fields(policy_cfg)}:
             raise ValueError("This checkpoint config has no configurable compile_model setting")
-        policy_cfg = replace(policy_cfg, compile_model=cfg.model.compile_model)
+        compile_overrides: dict[str, Any] = {"compile_model": cfg.model.compile_model}
+        policy_cfg = replace(policy_cfg, **compile_overrides)
     policy_cfg.pretrained_path = path
     policy_cfg.device = cfg.model.device
     if cfg.model.tf32 is not None:
