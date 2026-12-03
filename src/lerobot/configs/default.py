@@ -76,7 +76,11 @@ class DatasetConfig:
     # Maximum open video decoders. Streaming: per rank, None covers every camera in the episode pool.
     # Map-style: only for non-default storage formats (e.g. lance), per DataLoader worker.
     video_decoder_cache_size: int | None = None
-    # Fraction of episodes held out per task for offline evaluation (0.0 = disabled).
+    # Fraction of episodes held out per task for offline evaluation (0.0 = disabled). The held-out
+    # episodes are the last ones of each task in the order the episodes are listed (ascending episode
+    # index unless `episodes` says otherwise), not a random sample. If the dataset was recorded in
+    # blocks (e.g. one block of episodes per start position), the last block may be entirely unseen
+    # in training.
     eval_split: float = 0.0
     # Storage connection options (string keys and values) for Lance dataset backends.
     # Configs are logged and saved; credential-like entries are removed in __post_init__.
