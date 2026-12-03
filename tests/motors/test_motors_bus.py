@@ -578,10 +578,19 @@ def test_unnormalize_degrees_is_bounded_to_the_calibrated_range(degrees_bus, deg
     assert degrees_bus._unnormalize({1: degrees}) == {1: step}
 
 
-@pytest.mark.parametrize("degrees", [float("nan"), float("inf"), float("-inf")])
-def test_unnormalize_degrees_refuses_a_non_finite_goal(degrees_bus, degrees):
+@pytest.mark.parametrize(
+    "norm_mode", [MotorNormMode.RANGE_M100_100, MotorNormMode.RANGE_0_100, MotorNormMode.DEGREES]
+)
+@pytest.mark.parametrize("goal", [float("nan"), float("inf"), float("-inf")])
+def test_unnormalize_refuses_a_non_finite_goal_in_every_mode(norm_mode, goal):
+    bus = MockMotorsBus(
+        "/dev/dummy-port",
+        {"dummy": Motor(1, "model_4", norm_mode)},
+        {"dummy": MotorCalibration(id=1, drive_mode=0, homing_offset=0, range_min=800, range_max=3200)},
+    )
+    bus.connect(handshake=False)
     with pytest.raises(ValueError, match=r"motor 'dummy' must be finite"):
-        degrees_bus._unnormalize({1: degrees})
+        bus._unnormalize({1: goal})
 
 
 def test_sync_write_refuses_a_non_finite_degrees_goal(degrees_bus):
