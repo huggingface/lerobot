@@ -138,25 +138,38 @@ class OpenArmFollower(Robot):
         and torque can be safely disabled to run calibration if needed.
         """
 
-        # Connect to CAN bus
         logger.info(f"Connecting arm on {self.config.port}...")
-        self.bus.connect()
+        try:
+            self.bus.connect()
+            if not self.is_calibrated and calibrate:
+                logger.info(
+                    "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+                )
+                self.calibrate()
 
-        # Run calibration if needed
-        if not self.is_calibrated and calibrate:
-            logger.info(
-                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
-            )
-            self.calibrate()
+            for cam in self.cameras.values():
+                cam.connect()
 
-        for cam in self.cameras.values():
-            cam.connect()
-
-        self.configure()
-
-        self.bus.enable_torque()
+            self.configure()
+        except BaseException:
+            self._disconnect_after_failed_connect()
+            raise
 
         logger.info(f"{self} connected.")
+
+    def _disconnect_after_failed_connect(self) -> None:
+        """Release resources opened during setup, including a partially configured arm."""
+        if self.bus.is_connected:
+            try:
+                self.bus.disconnect(disable_torque=True)
+            except Exception:
+                logger.exception("Failed to disconnect the OpenArm motor bus during setup cleanup")
+        for name, cam in self.cameras.items():
+            if cam.is_connected:
+                try:
+                    cam.disconnect()
+                except Exception:
+                    logger.exception("Failed to disconnect camera %s during setup cleanup", name)
 
     @property
     def is_calibrated(self) -> bool:
@@ -215,10 +228,18 @@ class OpenArmFollower(Robot):
         print(f"Calibration saved to {self.calibration_fpath}")
 
     def configure(self) -> None:
-        """Configure motors with appropriate settings."""
-        # TODO(Steven, Pepijn): Slightly different from what it is happening in the leader
-        with self.bus.torque_disabled():
+        """Enable follower torque only after every motor confirms MIT mode."""
+        try:
+            self.bus.disable_torque()
             self.bus.configure_motors()
+            self.bus.enable_torque()
+        except BaseException:
+            # An interrupted enable can leave some motors on. Preserve the setup error.
+            try:
+                self.bus.disable_torque()
+            except Exception:
+                logger.exception("Failed to disable torque after OpenArm configuration failed")
+            raise
 
     def setup_motors(self) -> None:
         raise NotImplementedError(

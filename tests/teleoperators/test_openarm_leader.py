@@ -16,7 +16,7 @@
 
 import math
 from contextlib import contextmanager
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, call, patch, sentinel
 
 import pytest
 
@@ -65,7 +65,7 @@ def _connected(*, positions_deg, use_can_fd=True, **config_kwargs):
         patch(f"{_LEADER}.require_package", lambda *a, **kw: None),
         patch(f"{_ADAPTER}.require_package", lambda *a, **kw: None),
         patch(f"{_ADAPTER}.MotorBridgeController") as controller_cls,
-        patch(f"{_ADAPTER}.MotorBridgeMode", MagicMock()),
+        patch(f"{_ADAPTER}.MotorBridgeMode", MIT=sentinel.mit),
     ):
         controller_cls.from_socketcanfd.return_value = controller
         controller_cls.return_value = controller
@@ -85,8 +85,24 @@ def test_connect_maps_models_and_ids():
 
 
 def test_manual_control_disables_torque_on_connect():
-    with _connected(positions_deg=list(range(8)), manual_control=True) as (_teleop, controller, _cls):
-        controller.disable_all.assert_called()
+    with _connected(positions_deg=list(range(8)), manual_control=True) as (teleop, controller, _cls):
+        controller.disable_all.assert_called_once()
+        controller.enable_all.assert_not_called()
+        for handle in teleop.bus._handles.values():
+            handle.ensure_mode.assert_not_called()
+
+
+def test_calibrated_nonmanual_leader_confirms_mode_and_zeros_without_enabling():
+    with (
+        patch.object(OpenArmLeader, "is_calibrated", new_callable=PropertyMock, return_value=True),
+        _connected(positions_deg=list(range(8)), manual_control=False) as (teleop, controller, _cls),
+    ):
+        handles = list(teleop.bus._handles.values())
+        for handle in handles:
+            assert handle.method_calls == [call.ensure_mode(sentinel.mit), call.set_zero_position()]
+    controller.enable_all.assert_not_called()
+    for handle in handles:
+        handle.disable.assert_not_called()  # preserve nonmanual disconnect behavior
 
 
 def test_get_action_is_reported_in_degrees():

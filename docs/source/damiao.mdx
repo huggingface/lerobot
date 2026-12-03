@@ -70,14 +70,14 @@ can0: UP (CAN FD)
 ### Basic Setup
 
 ```python
-from lerobot.motors import Motor
+from lerobot.motors import Motor, MotorNormMode
 from lerobot.motors.damiao import DamiaoMotorsBus
 
 # Define your motors with send/receive CAN IDs
 motors = {
-    "joint_1": Motor(id=0x01, motor_type_str="dm8009", recv_id=0x11),
-    "joint_2": Motor(id=0x02, motor_type_str="dm4340", recv_id=0x12),
-    "joint_3": Motor(id=0x03, motor_type_str="dm4310", recv_id=0x13),
+    "joint_1": Motor(0x01, "damiao", MotorNormMode.DEGREES, motor_type_str="dm8009", recv_id=0x11),
+    "joint_2": Motor(0x02, "damiao", MotorNormMode.DEGREES, motor_type_str="dm4340", recv_id=0x12),
+    "joint_3": Motor(0x03, "damiao", MotorNormMode.DEGREES, motor_type_str="dm4310", recv_id=0x13),
 }
 
 # Create the bus
@@ -108,8 +108,9 @@ states = bus.sync_read_all_states()
 ### Writing Motor Commands
 
 ```python
-# Enable torque
-bus.enable_torque()
+# After each connection, configure with the arm supported in its rest position.
+# This disables torque, confirms MIT mode on every motor, then enables torque.
+bus.configure_motors()
 
 # Set goal position (degrees)
 bus.write("Goal_Position", "joint_1", 45.0)
@@ -124,6 +125,10 @@ bus.sync_write("Goal_Position", {
 # Disable torque
 bus.disable_torque()
 ```
+
+If a motor loses power or resets while the bus is connected, reconnect and call
+`configure_motors()` before sending more position commands. The driver caches the
+confirmed mode for the current connection.
 
 ## Configuration Options
 

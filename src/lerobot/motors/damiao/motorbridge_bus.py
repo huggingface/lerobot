@@ -90,6 +90,7 @@ class MotorBridgeDamiaoBus(MotorsBusBase):
 
         self._controller: MotorBridgeController | None = None
         self._handles: dict[str, Any] = {}
+        self._mit_mode_confirmed = False
 
     @staticmethod
     def _model(motor: Motor) -> str:
@@ -122,6 +123,7 @@ class MotorBridgeDamiaoBus(MotorsBusBase):
 
     @check_if_not_connected
     def disconnect(self, disable_torque: bool = True) -> None:
+        self._mit_mode_confirmed = False
         for handle in self._handles.values():
             try:
                 if disable_torque:
@@ -140,8 +142,10 @@ class MotorBridgeDamiaoBus(MotorsBusBase):
     @check_if_not_connected
     def configure_motors(self) -> None:
         """Ensure every motor is in MIT control mode."""
+        self._mit_mode_confirmed = False
         for handle in self._handles.values():
             handle.ensure_mode(MotorBridgeMode.MIT)
+        self._mit_mode_confirmed = True
 
     @check_if_not_connected
     def enable_torque(self, motors: str | list[str] | None = None, num_retry: int = 0) -> None:
@@ -151,7 +155,16 @@ class MotorBridgeDamiaoBus(MotorsBusBase):
     @check_if_not_connected
     def disable_torque(self, motors: str | list[str] | None = None, num_retry: int = 0) -> None:
         assert self._controller is not None
-        self._controller.disable_all()
+        try:
+            self._controller.disable_all()
+        except Exception:
+            # The native bulk operation stops at the first transport error.
+            for name, handle in self._handles.items():
+                try:
+                    handle.disable()
+                except Exception:
+                    logger.exception("Failed to disable Damiao motor %s", name)
+            raise
 
     @contextmanager
     def torque_disabled(self, motors: str | list[str] | None = None):
@@ -224,6 +237,8 @@ class MotorBridgeDamiaoBus(MotorsBusBase):
             commands: Mapping of motor name to
                 ``(kp, kd, position_deg, velocity_deg_per_sec, torque)``.
         """
+        if commands and not self._mit_mode_confirmed:
+            raise RuntimeError("MIT mode has not been confirmed. Call configure_motors() after connect().")
         for motor, (kp, kd, position_degrees, velocity_deg_per_sec, torque) in commands.items():
             self._handles[cast(str, motor)].send_mit(
                 math.radians(position_degrees),

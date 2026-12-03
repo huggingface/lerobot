@@ -30,8 +30,8 @@ def test_damiao_motor():
         bus.connect()
         print("✓ Connected")
 
-        print("Enabling torque...")
-        bus.enable_torque()
+        print("Configuring MIT mode and enabling torque...")
+        bus.configure_motors()
         print("✓ Torque enabled")
 
         print("Reading all states...")
@@ -57,9 +57,10 @@ def test_damiao_motor():
         print("✓ Zero position set")
 
     finally:
-        print("Disconnecting...")
-        bus.disconnect(disable_torque=True)
-        print("✓ Disconnected")
+        if bus.is_connected:
+            print("Disconnecting...")
+            bus.disconnect(disable_torque=True)
+            print("✓ Disconnected")
 
 
 if __name__ == "__main__":

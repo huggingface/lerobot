@@ -15,12 +15,15 @@
 # limitations under the License.
 
 import math
+import os
 from contextlib import contextmanager
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch, sentinel
 
 import pytest
 
+from lerobot.robots.bi_openarm_follower import BiOpenArmFollower, BiOpenArmFollowerConfig
 from lerobot.robots.openarm_follower import OpenArmFollower, OpenArmFollowerConfig
+from lerobot.robots.openarm_follower.config_openarm_follower import OpenArmFollowerConfigBase
 
 _ADAPTER = "lerobot.motors.damiao.motorbridge_bus"
 _FOLLOWER = "lerobot.robots.openarm_follower.openarm_follower"
@@ -64,19 +67,24 @@ def _make_controller_mock(positions_deg=None):
 
 
 @contextmanager
-def _connected(*, positions_deg=None, use_can_fd=True, **config_kwargs):
+def _follower(*, positions_deg=None, use_can_fd=True, **config_kwargs):
     controller = _make_controller_mock(positions_deg)
     config_kwargs.setdefault("joint_limits", _WIDE_LIMITS)
     with (
         patch(f"{_FOLLOWER}.require_package", lambda *a, **kw: None),
         patch(f"{_ADAPTER}.require_package", lambda *a, **kw: None),
         patch(f"{_ADAPTER}.MotorBridgeController") as controller_cls,
-        patch(f"{_ADAPTER}.MotorBridgeMode", MagicMock()),
+        patch(f"{_ADAPTER}.MotorBridgeMode", MIT=sentinel.mit),
     ):
         controller_cls.from_socketcanfd.return_value = controller
         controller_cls.return_value = controller
         config = OpenArmFollowerConfig(port="can0", use_can_fd=use_can_fd, **config_kwargs)
-        robot = OpenArmFollower(config)
+        yield OpenArmFollower(config), controller, controller_cls
+
+
+@contextmanager
+def _connected(**config_kwargs):
+    with _follower(**config_kwargs) as (robot, controller, controller_cls):
         robot.connect(calibrate=False)
         try:
             yield robot, controller, controller_cls
@@ -86,11 +94,10 @@ def _connected(*, positions_deg=None, use_can_fd=True, **config_kwargs):
 
 
 def test_features_match_joints():
-    with patch(f"{_FOLLOWER}.require_package", lambda *a, **kw: None):
-        robot = OpenArmFollower(OpenArmFollowerConfig(port="can0"))
-    expected = {f"{motor}.pos" for motor in _EXPECTED_MOTORS}
-    assert set(robot.action_features) == expected
-    assert set(robot.observation_features) == expected
+    with _follower() as (robot, _controller, _cls):
+        expected = {f"{motor}.pos" for motor in _EXPECTED_MOTORS}
+        assert set(robot.action_features) == expected
+        assert set(robot.observation_features) == expected
 
 
 def test_connect_maps_models_and_ids():
@@ -152,3 +159,124 @@ def test_disconnect_disables_and_closes():
             handle.close.assert_called_once()
         controller.close.assert_called_once()
         assert not robot.is_connected
+
+
+@pytest.mark.parametrize("failure", [None, "first_mode", "second_mode", "enable"])
+def test_connect_enables_only_after_both_modes_are_confirmed(failure):
+    with _follower(motor_config={k: _EXPECTED_MOTORS[k] for k in ("joint_1", "joint_2")}) as (robot, ctrl, _):
+        events = MagicMock()
+        handles = [MagicMock(), MagicMock()]
+        ctrl.add_damiao_motor.side_effect = handles
+        events.attach_mock(ctrl.disable_all, "disable")
+        events.attach_mock(handles[0].ensure_mode, "first_mode")
+        events.attach_mock(handles[1].ensure_mode, "second_mode")
+        events.attach_mock(ctrl.enable_all, "enable")
+        successful = [
+            call.disable(),
+            call.first_mode(sentinel.mit),
+            call.second_mode(sentinel.mit),
+            call.enable(),
+        ]
+
+        if failure is None:
+            robot.connect(calibrate=False)
+            try:
+                assert events.mock_calls == successful
+            finally:
+                robot.disconnect()
+            return
+
+        error = RuntimeError(f"failed at {failure}")
+        getattr(events, failure).side_effect = error
+        with pytest.raises(RuntimeError) as caught:
+            robot.connect(calibrate=False)
+        assert caught.value is error
+        stop = {"first_mode": 2, "second_mode": 3, "enable": 4}[failure]
+        assert events.mock_calls == [*successful[:stop], call.disable()]
+        assert not robot.is_connected
+        ctrl.close.assert_called_once()
+        for handle in handles:
+            handle.close.assert_called_once()
+
+
+def test_failed_reconfiguration_invalidates_previous_modes_and_preserves_error(caplog):
+    with _connected() as (robot, ctrl, _):
+        handles = list(robot.bus._handles.values())
+        error = TimeoutError("second motor did not confirm MIT")
+        handles[1].ensure_mode.side_effect = error
+        ctrl.disable_all.side_effect = [None, OSError("bulk disable failed")]
+        handles[0].disable.side_effect = OSError("first motor disable failed")
+
+        with pytest.raises(TimeoutError) as caught:
+            robot.configure()
+        assert caught.value is error
+        ctrl.enable_all.assert_called_once()  # only the successful initial connection
+        for handle in handles:
+            handle.disable.assert_called_once()
+        assert "first motor disable failed" in caplog.text
+        assert "bulk disable failed" in caplog.text
+        with pytest.raises(RuntimeError, match="configure_motors"):
+            robot.send_action({"joint_1.pos": 0, "joint_2.pos": 0})
+        for handle in handles:
+            handle.send_mit.assert_not_called()
+
+
+def test_native_motorbridge_missing_ack_never_enables(tmp_path):
+    """Drive the actual SDK against a silent pseudo-terminal instead of a CAN adapter."""
+    motorbridge = pytest.importorskip("motorbridge")
+    pty = pytest.importorskip("pty", reason="requires a POSIX pseudo-terminal")
+    master, slave = pty.openpty()
+    try:
+        # Zero leaves the pseudo-terminal's baud rate unchanged (required on macOS).
+        with (
+            patch.object(
+                motorbridge.Controller,
+                "from_socketcanfd",
+                side_effect=lambda _: motorbridge.Controller.from_dm_serial(os.ttyname(slave), 0),
+            ),
+            patch.object(motorbridge.Controller, "enable_all", autospec=True) as enable,
+        ):
+            robot = OpenArmFollower(
+                OpenArmFollowerConfig(
+                    port="virtual", calibration_dir=tmp_path, motor_config={"joint_1": (1, 17, "dm4310")}
+                )
+            )
+            with pytest.raises(motorbridge.errors.CallError, match="ensure_mode"):
+                robot.connect(calibrate=False)
+            enable.assert_not_called()
+            assert not robot.is_connected
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+def test_right_arm_failure_disables_and_closes_both_arms():
+    with _follower() as (_, left, controller_cls):
+        left_handles = [MagicMock() for _ in _EXPECTED_MOTORS]
+        left.add_damiao_motor.side_effect = left_handles
+        right = MagicMock()
+        error = TimeoutError("right arm mode timed out")
+        right.add_damiao_motor.return_value.ensure_mode.side_effect = error
+        controller_cls.from_socketcanfd.side_effect = [left, right]
+        robot = BiOpenArmFollower(
+            BiOpenArmFollowerConfig(
+                left_arm_config=OpenArmFollowerConfigBase(port="left", disable_torque_on_disconnect=False),
+                right_arm_config=OpenArmFollowerConfigBase(port="right"),
+            )
+        )
+        camera = MagicMock()
+        camera.is_connected = False
+        camera.connect.side_effect = lambda: setattr(camera, "is_connected", True)
+        robot.left_arm.cameras["wrist"] = camera
+        with pytest.raises(TimeoutError) as caught:
+            robot.connect(calibrate=False)
+        assert caught.value is error
+        left.enable_all.assert_called_once()
+        right.enable_all.assert_not_called()
+        # Rollback must disable even if normal disconnect was configured to leave torque on.
+        for handle in left_handles:
+            handle.disable.assert_called_once()
+        camera.disconnect.assert_called_once()
+        left.close.assert_called_once()
+        right.close.assert_called_once()
+        assert not robot.left_arm.bus.is_connected and not robot.right_arm.bus.is_connected
