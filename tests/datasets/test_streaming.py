@@ -37,7 +37,9 @@ def test_streaming_dataset_forwards_token_to_metadata_and_remote_worker_io(
     requested_root = tmp_path / "local" if from_local else None
     metadata = SimpleNamespace(
         repo_id=DUMMY_REPO_ID,
+        repo_type="dataset",
         root=requested_root or tmp_path / "snapshots" / ("a" * 40),
+        url_root=f"hf://datasets/{DUMMY_REPO_ID}",
         revision=streaming_dataset_module.CODEBASE_VERSION,
         _version=streaming_dataset_module.CODEBASE_VERSION,
         features={},
