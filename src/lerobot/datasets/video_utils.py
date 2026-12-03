@@ -690,6 +690,30 @@ def reencode_video(
         raise OSError(f"Video re-encoding did not work. File not found: {output_video_path}.")
 
 
+_CONCAT_STREAM_TYPES = ("video", "audio", "subtitle")
+
+
+def _remux_with_time_bases(input_path: Path | str, output_path: Path, time_bases: Mapping[int, Fraction]):
+    """Copy the packets of ``input_path`` into ``output_path``, rescaled to the given stream time bases.
+
+    Streams whose index is not in ``time_bases`` keep their own time base.
+    """
+    with av.open(str(input_path)) as input_container, av.open(str(output_path), mode="w") as output_container:
+        stream_map = {}
+        for input_stream in input_container.streams:
+            if input_stream.type in _CONCAT_STREAM_TYPES:
+                output_stream = output_container.add_stream_from_template(template=input_stream, opaque=True)
+                output_stream.time_base = time_bases.get(input_stream.index, input_stream.time_base)
+                stream_map[input_stream.index] = output_stream
+
+        for packet in input_container.demux():
+            if packet.stream.index not in stream_map or packet.dts is None:
+                continue
+            # The muxer rescales the packet from its source time base to the output stream time base.
+            packet.stream = stream_map[packet.stream.index]
+            output_container.mux(packet)
+
+
 def concatenate_video_files(
     input_video_paths: Sequence[Path | str],
     output_video_path: Path,
@@ -742,59 +766,91 @@ def concatenate_video_files(
                     f"Input video {input_path} is not compatible with the reference video {input_video_paths[0]}."
                 )
 
-    # Create a temporary .ffconcat file to list the input video paths
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", suffix=".ffconcat", delete=False
-    ) as tmp_concatenate_file:
-        tmp_concatenate_file.write("ffconcat version 1.0\n")
-        for input_path in input_video_paths:
-            # FFmpeg single-quoted tokens require quotes to be escaped outside the token.
-            path = Path(input_path).resolve().as_posix().replace("'", "'\\''")
-            tmp_concatenate_file.write(f"file '{path}'\n")
-        tmp_concatenate_file.flush()
-        tmp_concatenate_path = tmp_concatenate_file.name
+    # The concat demuxer requires every input to share the stream time bases of the first one: it
+    # passes the packets of a later input through in that input's own time base. Remux mismatched
+    # inputs to the first input's time bases so their timestamps stay correct in the output.
+    tmp_remux_dir = None
+    try:
+        with av.open(str(input_video_paths[0])) as reference_container:
+            reference_time_bases = {
+                stream.index: stream.time_base
+                for stream in reference_container.streams
+                if stream.type in _CONCAT_STREAM_TYPES
+            }
+        matched_input_paths = [input_video_paths[0]]
+        for index, input_path in enumerate(input_video_paths[1:], start=1):
+            with av.open(str(input_path)) as container:
+                time_bases_match = all(
+                    stream.time_base == reference_time_bases.get(stream.index, stream.time_base)
+                    for stream in container.streams
+                    if stream.type in _CONCAT_STREAM_TYPES
+                )
+            if time_bases_match:
+                matched_input_paths.append(input_path)
+                continue
+            if tmp_remux_dir is None:
+                tmp_remux_dir = Path(tempfile.mkdtemp())
+            remuxed_path = tmp_remux_dir / f"{index}.mp4"
+            _remux_with_time_bases(input_path, remuxed_path, reference_time_bases)
+            matched_input_paths.append(remuxed_path)
 
-    # Create input and output containers
-    input_container = av.open(
-        tmp_concatenate_path, mode="r", format="concat", options={"safe": "0"}
-    )  # safe = 0 allows absolute paths as well as relative paths
+        # Create a temporary .ffconcat file to list the input video paths
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".ffconcat", delete=False
+        ) as tmp_concatenate_file:
+            tmp_concatenate_file.write("ffconcat version 1.0\n")
+            for input_path in matched_input_paths:
+                # FFmpeg single-quoted tokens require quotes to be escaped outside the token.
+                path = Path(input_path).resolve().as_posix().replace("'", "'\\''")
+                tmp_concatenate_file.write(f"file '{path}'\n")
+            tmp_concatenate_file.flush()
+            tmp_concatenate_path = tmp_concatenate_file.name
 
-    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_named_file:
-        tmp_output_video_path = tmp_named_file.name
+        # Create input and output containers
+        input_container = av.open(
+            tmp_concatenate_path, mode="r", format="concat", options={"safe": "0"}
+        )  # safe = 0 allows absolute paths as well as relative paths
 
-    output_container = av.open(
-        tmp_output_video_path, mode="w", options={"movflags": "faststart"}
-    )  # faststart is to move the metadata to the beginning of the file to speed up loading
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_named_file:
+            tmp_output_video_path = tmp_named_file.name
 
-    # Replicate input streams in output container
-    stream_map = {}
-    for input_stream in input_container.streams:
-        if input_stream.type in ("video", "audio", "subtitle"):  # only copy compatible streams
-            stream_map[input_stream.index] = output_container.add_stream_from_template(
-                template=input_stream, opaque=True
-            )
+        output_container = av.open(
+            tmp_output_video_path, mode="w", options={"movflags": "faststart"}
+        )  # faststart is to move the metadata to the beginning of the file to speed up loading
 
-            # set the time base to the input stream time base (missing in the codec context)
-            stream_map[input_stream.index].time_base = input_stream.time_base
+        # Replicate input streams in output container
+        stream_map = {}
+        for input_stream in input_container.streams:
+            if input_stream.type in _CONCAT_STREAM_TYPES:  # only copy compatible streams
+                stream_map[input_stream.index] = output_container.add_stream_from_template(
+                    template=input_stream, opaque=True
+                )
 
-    # Demux + remux packets (no re-encode)
-    for packet in input_container.demux():
-        # Skip packets from un-mapped streams
-        if packet.stream.index not in stream_map:
-            continue
+                # set the time base to the input stream time base (missing in the codec context)
+                stream_map[input_stream.index].time_base = input_stream.time_base
 
-        # Skip demux flushing packets
-        if packet.dts is None:
-            continue
+        # Demux + remux packets (no re-encode)
+        for packet in input_container.demux():
+            # Skip packets from un-mapped streams
+            if packet.stream.index not in stream_map:
+                continue
 
-        output_stream = stream_map[packet.stream.index]
-        packet.stream = output_stream
-        output_container.mux(packet)
+            # Skip demux flushing packets
+            if packet.dts is None:
+                continue
 
-    input_container.close()
-    output_container.close()
-    shutil.move(tmp_output_video_path, output_video_path)
-    Path(tmp_concatenate_path).unlink()
+            output_stream = stream_map[packet.stream.index]
+            packet.stream = output_stream
+            output_container.mux(packet)
+
+        input_container.close()
+        output_container.close()
+        shutil.move(tmp_output_video_path, output_video_path)
+        Path(tmp_concatenate_path).unlink()
+    finally:
+        # Remove remuxed copies even when preparation or concatenation fails.
+        if tmp_remux_dir is not None:
+            shutil.rmtree(tmp_remux_dir, ignore_errors=True)
 
 
 class _CameraEncoderThread(threading.Thread):
