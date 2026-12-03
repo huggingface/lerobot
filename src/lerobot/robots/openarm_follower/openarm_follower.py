@@ -138,24 +138,30 @@ class OpenArmFollower(Robot):
         and torque can be safely disabled to run calibration if needed.
         """
 
-        logger.info(f"Connecting arm on {self.config.port}...")
         try:
-            self.bus.connect()
-            if not self.is_calibrated and calibrate:
-                logger.info(
-                    "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
-                )
-                self.calibrate()
-
-            for cam in self.cameras.values():
-                cam.connect()
-
-            self.configure()
+            self._connect_and_configure(calibrate)
         except BaseException:
             self._disconnect_after_failed_connect()
             raise
 
         logger.info(f"{self} connected.")
+
+    def _connect_and_configure(self, calibrate: bool) -> None:
+        # Connect to CAN bus
+        logger.info(f"Connecting arm on {self.config.port}...")
+        self.bus.connect()
+
+        # Run calibration if needed
+        if not self.is_calibrated and calibrate:
+            logger.info(
+                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+            )
+            self.calibrate()
+
+        for cam in self.cameras.values():
+            cam.connect()
+
+        self.configure()
 
     def _disconnect_after_failed_connect(self) -> None:
         """Release resources opened during setup, including a partially configured arm."""

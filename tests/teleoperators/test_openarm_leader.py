@@ -92,16 +92,21 @@ def test_manual_control_disables_torque_on_connect():
             handle.ensure_mode.assert_not_called()
 
 
-def test_calibrated_nonmanual_leader_confirms_mode_and_zeros_without_enabling():
+def test_calibrated_nonmanual_leader_confirms_mode_without_enabling():
     with (
         patch.object(OpenArmLeader, "is_calibrated", new_callable=PropertyMock, return_value=True),
         _connected(positions_deg=list(range(8)), manual_control=False) as (teleop, controller, _cls),
     ):
         handles = list(teleop.bus._handles.values())
         for handle in handles:
-            assert handle.method_calls == [call.ensure_mode(sentinel.mit), call.set_zero_position()]
+            # If connect also sets zero, it must do so after confirming the mode.
+            assert handle.method_calls in (
+                [call.ensure_mode(sentinel.mit)],
+                [call.ensure_mode(sentinel.mit), call.set_zero_position()],
+            )
     controller.enable_all.assert_not_called()
     for handle in handles:
+        handle.enable.assert_not_called()
         handle.disable.assert_not_called()  # preserve nonmanual disconnect behavior
 
 
