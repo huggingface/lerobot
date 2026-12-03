@@ -52,6 +52,7 @@ else:
 from lerobot.configs import PreTrainedConfig
 from lerobot.utils.constants import (
     ACTION,
+    OBS_IMAGES,
     OBS_LANGUAGE_ATTENTION_MASK,
     OBS_LANGUAGE_TOKENS,
     OBS_STATE,
@@ -1358,6 +1359,10 @@ class PI05Policy(PreTrainedPolicy):
 
     def _rtc_enabled(self) -> bool:
         return self.config.rtc_config is not None and self.config.rtc_config.enabled
+
+    def _optional_chunk_image_features(self) -> set[str]:
+        """Leave generated empty-camera slots to the policy's image masking."""
+        return {f"{OBS_IMAGES}.empty_camera_{index}" for index in range(self.config.empty_cameras)}
 
     def _preprocess_images(self, batch: dict[str, Tensor]) -> tuple[list[Tensor], list[Tensor]]:
         """Preprocess images for the model.
