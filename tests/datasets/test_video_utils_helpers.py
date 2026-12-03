@@ -15,9 +15,20 @@ from lerobot.datasets.video_utils import (  # noqa: E402
     apply_rgb_transforms,
     convert_image_depth_units,
     normalize_rgb_frames,
+    resolve_video_backend,
 )
 
 pytestmark = pytest.mark.dataset
+
+
+def test_resolve_video_backend(monkeypatch):
+    monkeypatch.setattr("lerobot.datasets.video_utils.get_safe_default_video_backend", lambda: "torchcodec")
+    assert resolve_video_backend(None) == "torchcodec"
+    assert resolve_video_backend("torchcodec") == "torchcodec"
+    assert resolve_video_backend("pyav") == "pyav"
+    assert resolve_video_backend("video_reader") == "pyav"
+    with pytest.raises(ValueError, match="Unsupported video backend: ffmpeg"):
+        resolve_video_backend("ffmpeg")
 
 
 def test_normalize_rgb_frames():
