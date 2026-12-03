@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -242,6 +243,66 @@ def test_forward_returns_per_sample_losses_under_reduction_none(monkeypatch):
 
     assert scalar_loss.shape == ()
     assert per_sample_loss.shape == (2,)
+
+
+def test_forward_masks_padded_video_frames_with_the_camera_padding(monkeypatch):
+    """Frames past the end of the episode (camera `*_is_pad` from delta-timestamp loading) reach the core
+    as `image_is_pad`, which drops them from the video loss."""
+    samples = []
+
+    class CapturingCore(FakeFastWAMCore):
+        def training_loss(self, sample, reduction="mean"):
+            samples.append(sample)
+            return super().training_loss(sample, reduction=reduction)
+
+    monkeypatch.setattr(FastWAMPolicy, "_build_core_model", lambda self, config: CapturingCore())
+    cfg = FastWAMConfig(
+        action_dim=3,
+        proprio_dim=2,
+        action_horizon=4,
+        n_action_steps=2,
+        num_video_frames=5,
+        action_video_freq_ratio=1,
+        image_size=(16, 32),
+        input_features={
+            "observation.images.image": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 16, 16)),
+            "observation.images.wrist": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 16, 16)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(2,)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(3,))},
+        base_model_id=None,
+    )
+    policy = FastWAMPolicy(cfg)
+    is_pad = torch.tensor([[False] * 5, [False, False, False, True, True]])
+    batch = {
+        "observation.images.image": torch.zeros(2, 5, 3, 16, 16),
+        "observation.images.wrist": torch.zeros(2, 5, 3, 16, 16),
+        "observation.images.image_is_pad": is_pad,
+        "observation.images.wrist_is_pad": is_pad,
+        OBS_STATE: torch.zeros(2, 2),
+        ACTION: torch.zeros(2, 4, 3),
+        "context": torch.zeros(2, 5, 4096),
+        "context_mask": torch.ones(2, 5, dtype=torch.bool),
+    }
+    policy.forward(batch)
+    assert samples[-1]["video"].shape == (2, 3, 5, 16, 32)
+    assert torch.equal(samples[-1]["image_is_pad"], is_pad)
+    # A single-frame batch (no per-frame padding) and a precomputed mask are left as they are.
+    policy.forward({**batch, "observation.images.image_is_pad": torch.zeros(2, dtype=torch.bool)})
+    assert "image_is_pad" not in samples[-1]
+    own = torch.zeros(2, 5, dtype=torch.bool)
+    policy.forward({**batch, "image_is_pad": own})
+    assert samples[-1]["image_is_pad"] is own
+
+    # The core drops padded frames from the video loss. With 2 frames per latent step, the steps are
+    # [frame 0, frames 1-2, frames 3-4]; the second sample's last step is padding and is left out.
+    core = SimpleNamespace(vae=SimpleNamespace(temporal_downsample_factor=2))
+    loss_tokens = torch.tensor([[1.0, 2.0, 3.0], [1.0, 2.0, 30.0]])
+    pred = loss_tokens.sqrt()[:, None, :, None, None]
+    target = torch.zeros_like(pred)
+    pad = torch.tensor([[False] * 5, [False, False, False, True, True]])
+    per_sample = FastWAM._compute_video_loss_per_sample(core, pred, target, pad, True)
+    torch.testing.assert_close(per_sample, torch.tensor([2.0, 1.5]))
 
 
 @pytest.mark.dataset
