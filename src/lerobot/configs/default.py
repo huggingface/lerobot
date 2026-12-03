@@ -81,6 +81,8 @@ class DatasetConfig:
     # Storage connection options (string keys and values) for Lance dataset backends.
     # Configs are logged and saved; credential-like entries are removed in __post_init__.
     storage_options: dict[str, str] | None = None
+    # With eval_split, fit normalization for both splits from the recorded training episodes.
+    use_train_split_stats: bool = False
 
     def __post_init__(self) -> None:
         if self.repo_type not in ("dataset", "bucket"):
