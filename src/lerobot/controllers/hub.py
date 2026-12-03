@@ -48,7 +48,7 @@ def load_onnx_policy(
     path = hf_hub_download(repo_id=repo_id, filename=filename)
     options = ort.SessionOptions()
     options.log_severity_level = 3
-    # Controllers are small MLPs stepped from a background thread next to the torch policy. One
+    # ONNX controllers are small MLPs stepped from a background thread next to the torch policy. One
     # thread is the lowest latency, and an ORT pool spanning every core starves both loops.
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
