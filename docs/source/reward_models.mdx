@@ -18,10 +18,10 @@ Real demonstrations contain hesitations, mistakes and corrections, and a policy 
 
 It takes two steps:
 
-1. **Score your dataset:** each reward model's `compute_rabc_weights` script computes the progress of every frame, and saves it in the dataset's folder: `sarm_progress.parquet`, `robometer_progress.parquet` or `topreward_progress.parquet`.
-2. **Train with the scores:** add `--sample_weighting.type=rabc` to `lerobot-train`. It finds `sarm_progress.parquet` by itself; for the other files, add `--sample_weighting.progress_path` with the file's path. Not every policy supports RA-BC: the [SARM page](./sarm#step-5b-train-policy-with-ra-bc) lists π₀, π₀.₅, SmolVLA and FastWAM.
+1. **Score your dataset:** `lerobot-score` runs a reward model over every frame and saves the scores in the dataset's `scores/` folder, without changing the recorded frames. See [Score episodes with a reward model](./reward_scoring#score-a-dataset).
+2. **Train with the scores:** add `--sample_weighting.type=rabc` to `lerobot-train`, with `--sample_weighting.score_name` and `--sample_weighting.signal_name` to pick the score and its progress signal, for example `robometer-4b` and `robometer.progress`. Not every policy supports RA-BC: the [SARM page](./sarm#step-5b-train-policy-with-ra-bc) lists π₀, π₀.₅, SmolVLA and FastWAM.
 
-Before you train, check the scores: [SARM](./sarm#step-4-visualize-predictions) and [TOPReward](./topreward#offline-dataset-labeling) show how to draw the progress curve over an episode's video. If the curve doesn't rise as the task gets done, the weights won't help.
+Before you train, check the scores: [Visualize scores](./reward_scoring#visualize-scores) shows how to draw the progress curve over an episode's video. If the curve doesn't rise as the task gets done, the weights won't help.
 
 ## Which reward model?
 

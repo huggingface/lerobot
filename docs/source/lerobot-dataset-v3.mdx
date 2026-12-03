@@ -101,6 +101,55 @@ for batch in data_loader:
     # model.forward(batch)
 ```
 
+## Dataset scores
+
+A score holds values computed for frames, such as a reward model's progress prediction. Each
+score is stored in its own Parquet file, `scores/<name>.parquet`, next to `data/`, which is not
+modified.
+
+The usual way to write scores is to score the dataset with a reward model:
+
+```python
+from lerobot.datasets import LeRobotDataset
+from lerobot.rewards import score_dataset
+from lerobot.rewards.robometer import RobometerRewardModel
+from lerobot.rewards.robometer.scoring_robometer import make_robometer_frame_scorer
+
+# Scores need a writable local copy of the dataset, not the Hub cache.
+dataset = LeRobotDataset("user/my_dataset", root="/path/to/local/dataset")
+model = RobometerRewardModel.from_pretrained("lerobot/Robometer-4B")
+
+score_dataset(dataset, make_robometer_frame_scorer(model), name="robometer")
+```
+
+This writes `scores/robometer.parquet` with one row per scored frame. The values below are
+illustrative:
+
+| index | episode_index | frame_index | robometer.progress | robometer.success_probability |
+| ----- | ------------- | ----------- | ------------------ | ----------------------------- |
+| 0     | 0             | 0           | 0.02               | 0.01                          |
+| 1     | 0             | 1           | 0.05               | 0.01                          |
+| ...   | ...           | ...         | ...                | ...                           |
+| 300   | 1             | 0           | 0.03               | 0.02                          |
+
+`episode_index` and `frame_index` identify the frame. `index` is the frame's position in the whole
+dataset when it was scored. Read a score back with `load_scores`:
+
+```python
+from lerobot.datasets import list_scores, load_scores
+
+list_scores(dataset)  # ["robometer"]
+scores = load_scores(dataset, "robometer")  # a datasets.Dataset
+
+# Load only the columns you need.
+progress = load_scores(
+    dataset, "robometer", columns=["episode_index", "frame_index", "robometer.progress"]
+)
+```
+
+See [Offline Reward-Model Scoring](./reward_scoring) for the `lerobot-score` command, resuming an
+interrupted run, scoring in parallel and uploading scores.
+
 ## Stream a dataset during training
 
 Set `--dataset.streaming=true` to train without first downloading the dataset's Parquet and video

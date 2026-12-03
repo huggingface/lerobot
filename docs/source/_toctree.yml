@@ -97,6 +97,8 @@
     title: Which GPU do I need?
   - local: integrate_hardware
     title: Add your own robot
+  - local: integrate_mobile_robot
+    title: Add your own mobile robot
   title: Robots & hardware
 - sections:
   - local: policies
@@ -261,6 +263,8 @@
     sections:
     - local: reward_models
       title: What reward models are for
+    - local: reward_scoring
+      title: Score episodes with a reward model
     - local: sarm
       title: SARM
     - local: robometer

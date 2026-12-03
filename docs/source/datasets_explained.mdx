@@ -61,6 +61,7 @@ my_dataset/
 - **Many episodes share each file**, so a dataset with thousands of episodes has only a few large files, which are fast to download and stream. `meta/episodes/` records where each episode starts and ends in them.
 - **Camera images are stored as MP4 videos**, which are much smaller than separate images. LeRobot decodes the frames it needs during training.
 - **`stats.json`** is used to normalize the data before training: policies learn better when every feature has a similar range. Newer datasets also store quantiles there.
+- **`scores/`** (optional) holds values computed for each frame after recording, such as a reward model's progress predictions: one Parquet file per score, so `data/` is never changed. See [Dataset scores](./lerobot-dataset-v3#dataset-scores).
 
 <div style="display:flex; justify-content:center;">
   <img
