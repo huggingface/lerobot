@@ -59,6 +59,7 @@ def serve(cfg: ServerConfig) -> None:
         idle_timeout_s=cfg.execution.idle_timeout_s,
         max_input_chars=cfg.language.max_input_chars,
         max_output_chars=cfg.language.max_output_chars,
+        seed=cfg.execution.seed,
     )
     server = PolicyServer(worker, ZenohTransport(cfg.zenoh))
     logger.info(
