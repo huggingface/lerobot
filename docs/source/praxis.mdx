@@ -160,6 +160,17 @@ The canvas comes from the checkpoint's `config.json` (`video.tile_height`, `vide
 converter; the sampler settings are `PraxisConfig` fields, so a run of the earlier DROID checkpoint passes its own
 (`--policy.t_shift=8.0 --policy.cfg_video_scale=1.0 --policy.max_context_chunks=3`).
 
+### Precompute the next context window
+
+Set `--policy.precompute_context=true` for in-process CUDA evaluation or
+`lerobot-rollout --inference.type=sync` with one environment and full-chunk
+execution. Praxis encodes observed frames as queued actions play. Once the
+window is complete, a worker runs the video backbone and saves the encoder
+features. At refill, the action expert reads the current pose and those
+features. The first chunk and any window that differs from the planned
+frames or instruction use a fresh sample.
+The option is off by default.
+
 ## Convert the checkpoint
 
 A praxis checkpoint is a directory with `config.json`, 17 safetensors shards,
