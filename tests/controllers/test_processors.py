@@ -17,6 +17,7 @@
 """Tests for the controllers' processor pipelines and frame history."""
 
 import numpy as np
+import pytest
 import torch
 
 from lerobot.controllers.history import FrameHistory
@@ -68,6 +69,13 @@ class TestControllerProcessors:
         target = post(torch.ones(4)).numpy()
 
         np.testing.assert_allclose(target, 0.25 + DEFAULT, rtol=1e-6)
+
+    def test_two_scalars_are_rejected(self):
+        """Two scalars would map one joint and silently keep the rest unchanged."""
+        with pytest.raises(ValueError, match="cannot both be scalars"):
+            make_controller_processors(observation_affine={"q": (2.0, 1.0)}, action_affine=(1.0, DEFAULT))
+        with pytest.raises(ValueError, match="cannot both be scalars"):
+            make_controller_processors(observation_affine={}, action_affine=(0.25, 0.0))
 
     def test_selected_action_joints(self):
         _, post = make_controller_processors(

@@ -51,7 +51,16 @@ IndexOrder = Sequence[int] | np.ndarray
 
 
 def _affine_lists(scales: ArrayLike, offsets: ArrayLike) -> tuple[list[float], list[float]]:
-    """Broadcast a scalar coefficient onto the other and return JSON-safe lists of the same length."""
+    """Broadcast a scalar coefficient onto the other and return JSON-safe lists of the same length.
+
+    At least one coefficient must be a sequence: it sets the number of joints mapped, which two
+    scalars would leave at one, silently keeping every joint past the first unchanged.
+    """
+    if np.ndim(scales) == 0 and np.ndim(offsets) == 0:
+        raise ValueError(
+            "scales and offsets cannot both be scalars: give one of them per-joint so the "
+            "number of mapped joints is explicit."
+        )
     scale = np.atleast_1d(np.asarray(scales, dtype=np.float64)).reshape(-1)
     offset = np.atleast_1d(np.asarray(offsets, dtype=np.float64)).reshape(-1)
     if scale.size == 1 and offset.size != 1:
