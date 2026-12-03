@@ -58,8 +58,11 @@ class LowLevelControl(Protocol):
         """Set the PD gains the robot holds its joints with, from connect on."""
         ...
 
-    def reset(self, control_dt: float | None = None, default_positions: Any = None) -> None:
-        """Move to `default_positions`, the robot's default pose when None, holding `control_lock`."""
+    def reset(self, control_dt: float | None = None, default_positions: Any = None, **kwargs: Any) -> None:
+        """Move to `default_positions`, the robot's default pose when None, holding `control_lock`.
+
+        A simulated robot may also take `base_pose`, the base pose to place it at.
+        """
         ...
 
 
@@ -205,8 +208,12 @@ class ControlledRobot(Robot):
         """
         if default_positions is None:
             default_positions = getattr(self.controller, "default_angles", None)
+        extra = {}
+        base_pose = getattr(self.controller, "default_base_pose", None)
+        if base_pose is not None:
+            extra["base_pose"] = base_pose
         with self.robot.control_lock:
-            self.robot.reset(control_dt=control_dt, default_positions=default_positions)
+            self.robot.reset(control_dt=control_dt, default_positions=default_positions, **extra)
             self.controller.reset()
 
     def disconnect(self) -> None:

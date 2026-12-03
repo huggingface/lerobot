@@ -146,6 +146,8 @@ class UnitreeG1(Robot):
         # reset sweep. Coarser than _lowcmd_lock, which only makes a single command atomic.
         # Reentrant, so a ControlledRobot can hold it across reset() and its controller's reset.
         self._control_lock = threading.RLock()
+        # Serializes physics steps against resets that rewrite the sim state.
+        self._sim_lock = threading.Lock()
         self._shutdown_event = threading.Event()
         self.subscribe_thread: threading.Thread | None = None
 
@@ -164,7 +166,8 @@ class UnitreeG1(Robot):
 
             # Step simulation if in simulation mode
             if self.config.is_simulation and self.sim_env is not None:
-                self.sim_env.step()
+                with self._sim_lock:
+                    self.sim_env.step()
 
             msg = self.lowstate_subscriber.Read()
             if msg is not None:
@@ -298,6 +301,11 @@ class UnitreeG1(Robot):
             self._env_wrapper = make_env(self.config.sim_env)
             # Extract the actual gym env from the dict structure
             self.sim_env = self._env_wrapper["hub_env"][0].envs[0]
+            band = getattr(self._sim_physics(), "elastic_band", None)
+            if band is not None:
+                band.enable = self.config.sim_elastic_band
+            elif self.config.sim_elastic_band:
+                logger.warning("The simulation has no elastic band; the robot starts unsupported")
         else:
             self._ChannelFactoryInitialize(0, config=self.config)
 
@@ -499,11 +507,47 @@ class UnitreeG1(Robot):
     def cameras(self) -> dict:
         return self._cameras
 
+    def _sim_physics(self):
+        """The hub simulation's MuJoCo environment (model, data, elastic band), if it exposes one."""
+        return getattr(getattr(self.sim_env, "unwrapped", self.sim_env), "sim_env", None)
+
+    def _place_sim_robot(self, joint_positions: np.ndarray, base_pose: np.ndarray | None) -> None:
+        """Pose the freshly reset sim robot standing at rest, its lowest collision geometry on the floor.
+
+        The pelvis takes `base_pose` (``[x, y, z, qw, qx, qy, qz]``) when given, else the model's
+        initial pose.
+        """
+        import mujoco
+
+        physics = self._sim_physics()
+        if physics is None:
+            raise RuntimeError("The simulation does not expose its MuJoCo state; keep sim_elastic_band=true")
+        model, data = physics.mj_model, physics.mj_data
+        for motor in self.joint_index:
+            data.qpos[physics.body_qpos_index[motor.value]] = joint_positions[motor.value]
+        if base_pose is not None:
+            data.qpos[:7] = base_pose
+        data.qvel[:] = 0.0
+        mujoco.mj_forward(model, data)
+
+        world = model.geom_bodyid == 0
+        planes = world & (model.geom_type == mujoco.mjtGeom.mjGEOM_PLANE)
+        floor = float(data.geom_xpos[planes, 2].max()) if planes.any() else 0.0
+        robot = ~world & ((model.geom_contype | model.geom_conaffinity) != 0)
+        vertical = data.geom_xmat[robot].reshape(-1, 3, 3)[:, 2, :]
+        center, half = model.geom_aabb[robot, :3], model.geom_aabb[robot, 3:]
+        lowest = data.geom_xpos[robot, 2] + (vertical * center).sum(-1) - (np.abs(vertical) * half).sum(-1)
+        data.qpos[2] += floor - float(lowest.min())
+        mujoco.mj_forward(model, data)
+
     def reset(
         self,
         control_dt: float | None = None,
         default_positions: list[float] | None = None,
+        base_pose: np.ndarray | None = None,
     ) -> None:  # move robot to default position
+        """Move to `default_positions`. In simulation without the elastic band, the robot is instead
+        placed standing on the floor in that pose, its pelvis at `base_pose` when given."""
         if control_dt is None:
             control_dt = self.config.control_dt
         # A ControlledRobot passes its controller's home pose: that is what its policy was trained
@@ -515,7 +559,10 @@ class UnitreeG1(Robot):
         # publishing its own targets throughout, and the robot is driven by two writers at once.
         with self._control_lock:
             if self.config.is_simulation and self.sim_env is not None:
-                self.sim_env.reset()
+                with self._sim_lock:
+                    self.sim_env.reset()
+                    if not self.config.sim_elastic_band:
+                        self._place_sim_robot(np.asarray(default_positions), base_pose)
                 self.publish_lowcmd(
                     {f"{motor.name}.q": float(default_positions[motor.value]) for motor in self.joint_index}
                 )

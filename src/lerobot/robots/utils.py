@@ -33,7 +33,7 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
         return robot
     from lerobot.controllers import ControlledRobot, make_robot_controller
 
-    return ControlledRobot(robot, make_robot_controller(config.type, controller_name))
+    return ControlledRobot(robot, make_robot_controller(config.type, controller_name, config))
 
 
 def _make_robot(config: RobotConfig) -> Robot:
