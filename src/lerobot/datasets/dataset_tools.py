@@ -581,8 +581,9 @@ def _copy_and_reindex_data(
             mask = df["episode_index"].isin(list(episode_mapping.keys()))
             task_series: pd.Series = df[mask]["task_index"]
             all_task_indices.update(task_series.unique().tolist())
-        tasks = [src_dataset.meta.tasks.iloc[idx].name for idx in all_task_indices]
-        dst_meta.save_episode_tasks(list(set(tasks)))
+        # Keep the source order, so task indices don't depend on PYTHONHASHSEED
+        tasks = [src_dataset.meta.tasks.iloc[idx].name for idx in sorted(all_task_indices)]
+        dst_meta.save_episode_tasks(tasks)
 
     task_mapping = {}
     for old_task_idx in range(len(src_dataset.meta.tasks)):

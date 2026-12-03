@@ -71,6 +71,7 @@ from lerobot.datasets.io_utils import (
     get_parquet_file_size_in_mb,
     get_parquet_num_frames,
     load_info,
+    validate_tasks,
     write_episodes,
     write_info,
     write_stats,
@@ -185,6 +186,8 @@ def convert_tasks(root, new_root):
     task_indices = tasks.keys()
     task_strings = tasks.values()
     df_tasks = pd.DataFrame({"task_index": task_indices}, index=pd.Index(task_strings, name="task"))
+    # Fail before converting data or touching the Hub: the v3.0 dataset would not load with these tasks
+    validate_tasks(df_tasks, root / LEGACY_TASKS_PATH)
     write_tasks(df_tasks, new_root)
 
 
