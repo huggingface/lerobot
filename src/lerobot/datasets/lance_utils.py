@@ -43,6 +43,7 @@ import huggingface_hub
 
 from lerobot.streaming.location import StorageLocation, hf_dataset_uri
 from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.utils.errors import _is_hub_rate_limit, _translate_hub_rate_limit
 from lerobot.utils.import_utils import _lancedb_available, require_package
 
 if TYPE_CHECKING or _lancedb_available:
@@ -315,6 +316,9 @@ def _materialize_meta(db, local_root: Path) -> None:
     try:
         table = db.open_table(META_TABLE)
     except Exception as error:
+        # A rate-limited or otherwise transient Hub read is not a missing meta table.
+        if _is_hub_rate_limit(error):
+            raise
         raise FileNotFoundError(
             f"Dataset has no '{META_TABLE}' table. Re-convert it with a converter that "
             "ingests meta/, or create the table in place from an existing meta/ copy."
@@ -398,7 +402,8 @@ def resolve_lance_root(
         if force_cache_sync:
             shutil.rmtree(local_root / "meta", ignore_errors=True)
         if not (local_root / "meta").exists():
-            _materialize_meta(_connect(db_uri, storage_options, revision, token), local_root)
+            with _translate_hub_rate_limit(repo_id, db_uri):
+                _materialize_meta(_connect(db_uri, storage_options, revision, token), local_root)
         return db_uri, local_root
     if root is not None:
         root_path = Path(root)
