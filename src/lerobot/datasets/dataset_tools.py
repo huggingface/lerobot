@@ -47,7 +47,7 @@ from lerobot.configs import (
     encoder_config_from_video_info,
     rgb_encoder_defaults,
 )
-from lerobot.configs.video import DEPTH_ENCODER_INFO_FIELD_NAMES
+from lerobot.configs.video import DEPTH_ENCODER_INFO_KEYS
 from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME, OBS_IMAGE, OBS_STATE
 from lerobot.utils.utils import flatten_dict
 
@@ -2238,7 +2238,7 @@ def reencode_dataset(
     # and the depth quantization params (``video.depth_min`` / ``video.depth_max`` /
     # ...), which describe the data rather than the codec and must survive a transcode.
     # RGB videos pass an empty set: still a refresh, but nothing to preserve.
-    depth_preserve_keys = {"is_depth_map", *(f"video.{n}" for n in DEPTH_ENCODER_INFO_FIELD_NAMES)}
+    depth_preserve_keys = {"is_depth_map", *DEPTH_ENCODER_INFO_KEYS}
     for video_key, encoder in video_keys_encoders_dict.items():
         preserve_keys = depth_preserve_keys if video_key in meta.depth_keys else set()
         meta.update_video_info(video_key=video_key, video_encoder=encoder, preserve_keys=preserve_keys)
