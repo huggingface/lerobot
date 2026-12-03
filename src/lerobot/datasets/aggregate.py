@@ -18,6 +18,7 @@
 import copy
 import logging
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
@@ -27,6 +28,8 @@ import pandas as pd
 import tqdm
 
 from lerobot.configs import VIDEO_ENCODER_INFO_KEYS
+from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.utils.hub import validate_dataset_subfolder
 
 from .compute_stats import aggregate_stats
 from .dataset_metadata import LeRobotDatasetMetadata
@@ -352,13 +355,15 @@ def update_meta_data(
 def aggregate_datasets(
     repo_ids: list[str],
     aggr_repo_id: str,
-    roots: list[Path] | None = None,
-    aggr_root: Path | None = None,
+    roots: Sequence[str | Path | None] | None = None,
+    aggr_root: str | Path | None = None,
     data_files_size_in_mb: int | None = None,
     video_files_size_in_mb: int | None = None,
     chunk_size: int | None = None,
     concatenate_videos: bool = True,
     concatenate_data: bool = True,
+    subfolders: Sequence[str | None] | None = None,
+    aggr_subfolder: str | None = None,
 ) -> None:
     """Aggregates multiple LeRobot datasets into a single unified dataset.
 
@@ -371,18 +376,29 @@ def aggregate_datasets(
     Args:
         repo_ids: List of repository IDs for the datasets to aggregate.
         aggr_repo_id: Repository ID for the aggregated output dataset.
-        roots: Optional list containing one root path for each source dataset.
-        aggr_root: Optional root path for the aggregated dataset.
+        roots: Optional sequence containing one repository root path (or None) for each source dataset.
+        aggr_root: Optional repository root path for the aggregated dataset.
         data_files_size_in_mb: Maximum size for data files in MB (defaults to DEFAULT_DATA_FILE_SIZE_IN_MB)
         video_files_size_in_mb: Maximum size for video files in MB (defaults to DEFAULT_VIDEO_FILE_SIZE_IN_MB)
         chunk_size: Maximum number of files per chunk (defaults to DEFAULT_CHUNK_SIZE)
         concatenate_videos: When False, keep one mp4 per source file instead of packing into shards.
         concatenate_data: When False, keep one parquet per source file instead of packing into shards.
+        subfolders: Optional sequence containing one dataset subfolder (or None) for each source dataset.
+        aggr_subfolder: Optional subfolder inside the aggregated repository.
     """
     logger.info("Start aggregate_datasets")
 
+    if not repo_ids:
+        raise ValueError("No datasets to aggregate")
     if roots is not None and len(roots) != len(repo_ids):
         raise ValueError("repo_ids and roots must have the same length")
+    if subfolders is not None and len(subfolders) != len(repo_ids):
+        raise ValueError("repo_ids and subfolders must have the same length")
+    validate_dataset_subfolder(aggr_subfolder)
+    resolved_roots: list[str | Path | None] = [None] * len(repo_ids) if roots is None else list(roots)
+    resolved_subfolders: list[str | None] = [None] * len(repo_ids) if subfolders is None else list(subfolders)
+    for subfolder in resolved_subfolders:
+        validate_dataset_subfolder(subfolder)
 
     if data_files_size_in_mb is None:
         data_files_size_in_mb = DEFAULT_DATA_FILE_SIZE_IN_MB
@@ -391,16 +407,50 @@ def aggregate_datasets(
     if chunk_size is None:
         chunk_size = DEFAULT_CHUNK_SIZE
 
-    all_metadata = (
-        [LeRobotDatasetMetadata(repo_id) for repo_id in repo_ids]
-        if roots is None
-        else [
-            LeRobotDatasetMetadata(repo_id, root=root) for repo_id, root in zip(repo_ids, roots, strict=True)
-        ]
-    )
+    all_metadata: list[LeRobotDatasetMetadata] = []
+    for repo_id, root, subfolder in zip(repo_ids, resolved_roots, resolved_subfolders, strict=True):
+        meta = LeRobotDatasetMetadata(repo_id, root=root, subfolder=subfolder)
+        missing_payload = meta.episodes is not None and (
+            any(
+                not (meta.root / DEFAULT_DATA_PATH.format(chunk_index=c, file_index=f)).is_file()
+                for c, f in set(
+                    zip(meta.episodes["data/chunk_index"], meta.episodes["data/file_index"], strict=False)
+                )
+            )
+            or any(
+                not (
+                    meta.root / DEFAULT_VIDEO_PATH.format(video_key=k, chunk_index=c, file_index=f)
+                ).is_file()
+                for k in meta.video_keys
+                for c, f in set(
+                    zip(
+                        meta.episodes[f"videos/{k}/chunk_index"],
+                        meta.episodes[f"videos/{k}/file_index"],
+                        strict=False,
+                    )
+                )
+            )
+        )
+        if missing_payload:
+            from .lerobot_dataset import LeRobotDataset
+
+            # Materialize payload files, then reload raw on-disk metadata so depth stats stay unscaled.
+            ds = LeRobotDataset(repo_id, root=root, revision=meta.revision, subfolder=subfolder)
+            meta = LeRobotDatasetMetadata(repo_id, root=ds.root)
+        all_metadata.append(meta)
+
     fps, robot_type, _ = validate_all_metadata(all_metadata)
     features = merge_video_feature_info_for_aggregate(all_metadata)
     video_keys = [key for key in features if features[key]["dtype"] == "video"]
+
+    dst_repo_root = Path(aggr_root) if aggr_root is not None else HF_LEROBOT_HOME / aggr_repo_id
+    dst_dir = (dst_repo_root / (aggr_subfolder or "")).resolve()
+    for src_meta in all_metadata:
+        src_dir = src_meta.root.resolve()
+        if dst_dir == src_dir or src_dir in dst_dir.parents or dst_dir in src_dir.parents:
+            raise ValueError(
+                f"Output dataset directory {dst_dir} overlaps with source dataset directory {src_dir}."
+            )
 
     dst_meta = LeRobotDatasetMetadata.create(
         repo_id=aggr_repo_id,
@@ -412,6 +462,7 @@ def aggregate_datasets(
         chunks_size=chunk_size,
         data_files_size_in_mb=data_files_size_in_mb,
         video_files_size_in_mb=video_files_size_in_mb,
+        subfolder=aggr_subfolder,
     )
 
     logger.info("Find all tasks")

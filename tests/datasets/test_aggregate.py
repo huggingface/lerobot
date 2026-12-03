@@ -16,6 +16,7 @@
 
 import json
 import logging
+import shutil
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -31,6 +32,7 @@ import torch
 from lerobot.configs import VIDEO_ENCODER_INFO_KEYS
 from lerobot.datasets.aggregate import aggregate_datasets, merge_video_feature_info_for_aggregate
 from lerobot.datasets.feature_utils import features_equal_for_merge
+from lerobot.datasets.io_utils import load_stats
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.utils import EPISODES_DIR
 from tests.fixtures.constants import (
@@ -970,3 +972,144 @@ def test_aggregate_updates_per_episode_stats(tmp_path):
             else:
                 expected = base
             assert np.allclose(got, expected), f"ep{ep} {col}: {got} != {expected}"
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"repo_ids": []}, "No datasets to aggregate"),
+        (
+            {"repo_ids": ["my-org/my-datasets", "my-org/my-datasets"], "subfolders": ["sets/a"]},
+            "repo_ids and subfolders must have the same length",
+        ),
+        (
+            {"repo_ids": ["my-org/my-datasets"], "subfolders": ["../bad"]},
+            "relative POSIX path",
+        ),
+        (
+            {"repo_ids": ["my-org/my-datasets"], "aggr_subfolder": "/bad"},
+            "relative POSIX path",
+        ),
+    ],
+)
+def test_aggregate_datasets_validates_inputs_before_loading(tmp_path, kwargs, match):
+    with (
+        patch("lerobot.datasets.aggregate.LeRobotDatasetMetadata") as metadata_cls,
+        pytest.raises(ValueError, match=match),
+    ):
+        aggregate_datasets(
+            aggr_repo_id="my-org/my-datasets",
+            aggr_root=tmp_path / "out",
+            **kwargs,
+        )
+    metadata_cls.assert_not_called()
+
+
+def test_aggregate_datasets_same_repo_subfolders(tmp_path):
+    repo_id = "my-org/my-datasets"
+    repo_root = tmp_path / "repo"
+    features = {"observation.state": {"dtype": "float32", "shape": (2,), "names": None}}
+
+    for subfolder, task, state_val, n_eps in (
+        ("sets/a", "pick cube", 1.0, 2),
+        ("sets/b", "place mug", 5.0, 3),
+    ):
+        ds = LeRobotDataset.create(repo_id, fps=10, features=features, root=repo_root, subfolder=subfolder)
+        for _ in range(n_eps):
+            for _ in range(3):
+                ds.add_frame({"observation.state": torch.full((2,), state_val), "task": task})
+            ds.save_episode()
+        ds.finalize()
+
+    with pytest.raises(ValueError, match="overlaps with source dataset directory"):
+        aggregate_datasets(
+            repo_ids=[repo_id],
+            roots=[repo_root],
+            subfolders=["sets/a"],
+            aggr_repo_id=repo_id,
+            aggr_root=repo_root,
+            aggr_subfolder="sets/a/nested",
+        )
+
+    aggregate_datasets(
+        repo_ids=[repo_id, repo_id],
+        roots=[repo_root, repo_root],
+        subfolders=["sets/a", "sets/b"],
+        aggr_repo_id=repo_id,
+        aggr_root=repo_root,
+        aggr_subfolder="sets/merged",
+    )
+
+    merged = LeRobotDataset(repo_id, root=repo_root, subfolder="sets/merged")
+    assert merged.meta.subfolder == "sets/merged"
+    assert merged.num_episodes == 5
+    assert merged.num_frames == 15
+    assert set(merged.meta.tasks.index) == {"pick cube", "place mug"}
+    assert torch.allclose(merged[0]["observation.state"], torch.full((2,), 1.0))
+    assert torch.allclose(merged[-1]["observation.state"], torch.full((2,), 5.0))
+
+
+def test_aggregate_datasets_cold_cache_subfolder_preserves_depth_units(tmp_path, monkeypatch):
+    repo_id = "my-org/my-datasets"
+    remote_repo = tmp_path / "remote_repo"
+    ds = LeRobotDataset.create(
+        repo_id,
+        fps=10,
+        features=DUMMY_DEPTH_FEATURES,
+        root=remote_repo,
+        use_videos=True,
+        subfolder="sets/a",
+    )
+    depth_frame = np.full((64, 96, 1), 2.5, dtype=np.float32)
+    for _ in range(4):
+        ds.add_frame(
+            {
+                DUMMY_DEPTH_KEY: depth_frame,
+                "action": np.zeros((2,), dtype=np.float32),
+                "task": "depth task",
+            }
+        )
+    ds.save_episode()
+    ds.finalize()
+    original_stats = load_stats(remote_repo / "sets/a")
+    assert original_stats is not None
+    assert float(np.asarray(original_stats[DUMMY_DEPTH_KEY]["mean"]).item()) < 10.0
+
+    snapshot_repo = tmp_path / "hub" / "datasets--my-org--my-datasets" / "snapshots" / "0123abcd"
+    shutil.copytree(remote_repo / "sets/a/meta", snapshot_repo / "sets/a/meta")
+
+    def fake_snapshot_download(repo_id, *, allow_patterns=None, **kwargs):
+        patterns = [allow_patterns] if isinstance(allow_patterns, str) else list(allow_patterns or [])
+        if any(p == "sets/a/" or "data/" in p or "videos/" in p for p in patterns) or not patterns:
+            for sub in ("data", "videos"):
+                src = remote_repo / "sets/a" / sub
+                dst = snapshot_repo / "sets/a" / sub
+                if src.exists() and not dst.exists():
+                    shutil.copytree(src, dst)
+        return str(snapshot_repo)
+
+    monkeypatch.setattr("lerobot.datasets.dataset_metadata.HF_LEROBOT_HOME", tmp_path / "empty_home")
+    monkeypatch.setattr("lerobot.datasets.dataset_metadata.HF_LEROBOT_HUB_CACHE", tmp_path / "hub")
+    monkeypatch.setattr("lerobot.datasets.lerobot_dataset.HF_LEROBOT_HUB_CACHE", tmp_path / "hub")
+
+    aggr_root = tmp_path / "out_repo"
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version", return_value="v3.0"),
+        patch("lerobot.datasets.lerobot_dataset.get_safe_version", return_value="v3.0"),
+        patch("lerobot.datasets.dataset_metadata.snapshot_download", side_effect=fake_snapshot_download),
+        patch("lerobot.datasets.lerobot_dataset.snapshot_download", side_effect=fake_snapshot_download),
+    ):
+        aggregate_datasets(
+            repo_ids=[repo_id],
+            subfolders=["sets/a"],
+            aggr_repo_id=repo_id,
+            aggr_root=aggr_root,
+            aggr_subfolder="sets/out",
+        )
+
+    out_stats = load_stats(aggr_root / "sets/out")
+    assert out_stats is not None
+    assert np.allclose(out_stats[DUMMY_DEPTH_KEY]["mean"], original_stats[DUMMY_DEPTH_KEY]["mean"])
+    out_ds = LeRobotDataset(repo_id, root=aggr_root, subfolder="sets/out")
+    assert out_ds.num_episodes == 1
+    assert out_ds.num_frames == 4
