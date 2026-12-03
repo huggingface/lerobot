@@ -27,11 +27,15 @@ from typing import Any
 
 import numpy as np
 
+from lerobot.configs import FeatureType, PreTrainedConfig, parser
 from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.datasets import LeRobotDataset
+from lerobot.inference import SyncInferenceEngine
 from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.policies import get_policy_class, make_pre_post_processors
+from lerobot.processor import policy_output_to_transition, transition_to_policy_action
 from lerobot.robots import Robot, RobotConfig, make_robot_from_config
-from lerobot.robots.utils import check_control_rate, start_episode
+from lerobot.robots.utils import check_control_rate, episode_ended, start_episode
 from lerobot.transport.protocol import (
     CodecLimits,
     Envelope,
@@ -50,7 +54,7 @@ from lerobot.transport.zenoh import (
     ZenohConfig,
     ZenohTransport,
 )
-from lerobot.utils.constants import ACTION, OBS_STR, SUCCESS
+from lerobot.utils.constants import ACTION, OBS_STATE, OBS_STR, SUCCESS
 from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
 from lerobot.utils.robot_utils import precise_sleep
 
@@ -61,6 +65,7 @@ from .protocol import (
     Clock,
     MoveOutcome,
     MoveStatus,
+    RunOutcome,
     instance_prefix,
     server_prefix,
     session_prefix,
@@ -126,6 +131,10 @@ class RobotServerConfig:
         end_effector (`EndEffectorConfig`, *optional*):
             The gripper, its URDF and how it may move. Enables `move_to` and adds the gripper's pose to
             observations and move results; needs the `kinematics` extra.
+        policy (`PreTrainedConfig`, *optional*):
+            The policy `run_policy` runs, from `--policy.path` (a Hub repository or a local directory, pinned
+            with `--policy.pretrained_revision`). It takes this robot's observations and gives its actions, as a
+            policy trained on episodes this server recorded does. Its actions pass the same limits as moves.
     """
 
     robot: RobotConfig
@@ -137,9 +146,16 @@ class RobotServerConfig:
     max_move_s: float = 30
     initial_presence_timeout_s: float = 10
     end_effector: EndEffectorConfig | None = None
+    policy: PreTrainedConfig | None = None
 
     def __post_init__(self) -> None:
-        """Reject a bad name, rate, move bound, limits or endpoint before the robot connects."""
+        """Load the policy config, then reject a bad name, rate, move bound, limits or endpoint."""
+        policy_path = parser.get_path_arg("policy")
+        if policy_path:
+            overrides = parser.get_yaml_overrides("policy") + (parser.get_cli_overrides("policy") or [])
+            self.policy = PreTrainedConfig.from_pretrained(
+                policy_path, revision=parser.get_pretrained_revision("policy"), cli_overrides=overrides
+            )
         validate_segment(self.name, "name")
         if not self.fps > 0 or not self.max_move_s > 0:
             raise ValueError("fps and max_move_s must be positive")
@@ -160,6 +176,11 @@ class RobotServerConfig:
             raise ValueError("--dataset.repo_id is required to record episodes")
         self.zenoh.validate()
 
+    @classmethod
+    def __get_path_fields__(cls) -> list[str]:
+        """Let `--policy.path` load the policy's config from the Hub or a local directory."""
+        return ["policy"]
+
 
 def _refused(reason: str) -> dict[str, Any]:
     return {"status": MoveStatus.REFUSED, "reason": reason}
@@ -169,8 +190,9 @@ class RobotServer:
     """Serve one robot. Only the thread running `serve` touches the robot and the dataset.
 
     While a client is connected, the server sends one target per control step: the next waypoint of the
-    active move, otherwise the last target, so the robot holds position while the client thinks. Without a
-    client it sends nothing. During a `stepped` episode a sim robot is stepped only while a move runs.
+    active move or the policy's next action, otherwise the last target, so the robot holds position while the
+    client thinks. Without a client it sends nothing. During a `stepped` episode a sim robot is stepped only
+    while a move or a policy run is active.
     """
 
     def __init__(self, config: RobotServerConfig):
@@ -190,6 +212,9 @@ class RobotServer:
         self.cameras = [key for key, ft in self.robot.observation_features.items() if isinstance(ft, tuple)]
         self.dataset: LeRobotDataset | None = None
         self.kinematics: GripperKinematics | None = None
+        # The configured policy, run inline on the control thread, and the observation features it reads.
+        self.policy: SyncInferenceEngine | None = None
+        self._policy_features: dict[str, dict] = {}
         # Set when the robot fails; after that the server sends nothing and refuses every move.
         self.fault: str | None = None
         # The connected client's session, its key prefix and presence signals.
@@ -219,6 +244,9 @@ class RobotServer:
         self._still_steps = 0
         # The gripper pose the active move_to aims for, to report how far from it the robot settled.
         self._move_goal: dict[str, float] | None = None
+        # Control steps the active policy run has left, and has run; None when no policy runs.
+        self._run_steps_left: int | None = None
+        self._run_steps = 0
         # The active episode's task; its last frame waits for the verdict before it is added.
         self._task: str | None = None
         self._last_frame: dict[str, Any] | None = None
@@ -232,6 +260,8 @@ class RobotServer:
             if self.config.end_effector is not None:
                 limits = {action: (limit.min, limit.max) for action, limit in self.config.limits.items()}
                 self.kinematics = GripperKinematics(self.config.end_effector, limits)
+            if self.config.policy is not None:
+                self.policy = self._load_policy(self.config.policy)
             self.robot.connect(calibrate=False)
             if not self.robot.is_calibrated:
                 raise RuntimeError(
@@ -314,6 +344,7 @@ class RobotServer:
             "max_move_s": self.config.max_move_s,
             "records_episodes": self.dataset is not None,
             "end_effector": self._end_effector_card(),
+            "policy": self._policy_card(),
         }
 
     def _end_effector_card(self) -> dict[str, Any] | None:
@@ -328,6 +359,17 @@ class RobotServer:
             "workspace_max_m": ee.workspace_max_m,
             "max_linear_speed": ee.max_linear_speed,
             "position_tolerance_m": ee.position_tolerance_m,
+        }
+
+    def _policy_card(self) -> dict[str, Any] | None:
+        """What `run_policy` runs: the policy's type and pinned source, or None without a policy."""
+        policy = self.config.policy
+        if policy is None:
+            return None
+        return {
+            "type": policy.type,
+            "path": str(policy.pretrained_path),
+            "revision": policy.pretrained_revision,
         }
 
     def _check_robot(self) -> None:
@@ -379,6 +421,47 @@ class RobotServer:
             encoder_queue_maxsize=cfg.encoder_queue_maxsize,
         )
 
+    def _load_policy(self, config: PreTrainedConfig) -> SyncInferenceEngine:
+        """Load the policy and its processors, refusing one that needs inputs or actions this robot lacks."""
+        features = hw_to_dataset_features(self.robot.observation_features, OBS_STR)
+        cameras = {key for key, ft in (config.input_features or {}).items() if ft.type is FeatureType.VISUAL}
+        if not cameras <= set(features):
+            raise ValueError(
+                f"The policy reads cameras {sorted(cameras - set(features))} that {self.robot} does not have; "
+                f"it has {sorted(key for key in features if key != OBS_STATE)}"
+            )
+        policy_features = {**(config.input_features or {}), **(config.output_features or {})}
+        expected = {OBS_STATE: tuple(features[OBS_STATE]["shape"]), ACTION: (len(self.joints),)}
+        for key, shape in expected.items():
+            feature = policy_features.get(key)
+            if feature is not None and tuple(feature.shape) != shape:
+                raise ValueError(
+                    f"The policy's {key} has shape {tuple(feature.shape)}; {self.robot} gives {shape}"
+                )
+        if config.pretrained_path is None:
+            raise ValueError("The policy needs weights: set --policy.path")
+        policy = get_policy_class(config.type).from_pretrained(
+            config.pretrained_path, config=config, revision=config.pretrained_revision
+        )
+        policy.to(config.device).eval()
+        preprocessor, postprocessor = make_pre_post_processors(
+            config,
+            pretrained_path=config.pretrained_path,
+            pretrained_revision=config.pretrained_revision,
+            preprocessor_overrides={"device_processor": {"device": config.device}},
+        )
+        self._policy_features = features
+        return SyncInferenceEngine(
+            policy,
+            preprocessor,
+            postprocessor,
+            dataset_features=features,
+            ordered_action_keys=self.joints,
+            task="",
+            device=config.device,
+            robot_type=self.robot.robot_type,
+        )
+
     def _finalize_dataset(self) -> None:
         """Close the dataset files and push it if configured."""
         if self.dataset is None or self.config.dataset is None:
@@ -392,13 +475,18 @@ class RobotServer:
         try:
             previous = self._state() if self._observation else None
             self._observe()
+            running = self._run_steps_left is not None
             # Every waypoint was sent: the move waits for the robot to settle on the last one.
-            settling = self._move_query is not None and not self._waypoints
-            if self._waypoints:
+            settling = self._move_query is not None and not self._waypoints and not running
+            if running:
+                self._target = self._policy_target()
+            elif self._waypoints:
                 self._target = self._waypoints.pop(0)
             sent = self.robot.send_action(dict(self._target))
             if self._task is not None and self.dataset is not None:
                 self._record(self.dataset, self._task, sent)
+            if running:
+                self._count_run_step()
             if settling and previous is not None:
                 result = self._settle(previous)
                 if result is not None:
@@ -412,6 +500,36 @@ class RobotServer:
                 self._end_episode(claim=None)
             except Exception:
                 logger.exception("Could not save the episode the fault interrupted")
+
+    def _policy_target(self) -> dict[str, float]:
+        """Ask the policy for its next action, kept inside the limits and within one step's speed of the target."""
+        assert self.policy is not None
+        frame = build_dataset_frame(self._policy_features, self._observation, prefix=OBS_STR)
+        result = self.policy.get_action(frame)
+        assert result is not None  # get_action returns None only for a None frame
+        # The policy may return a prediction beside its action; keep the action.
+        action = transition_to_policy_action(policy_output_to_transition(result))
+        target = {}
+        for joint, value in zip(self.joints, action.tolist(), strict=True):
+            limit = self.config.limits[joint]
+            step = limit.max_speed / self.config.fps
+            low = max(self._target[joint] - step, limit.min)
+            high = min(self._target[joint] + step, limit.max)
+            target[joint] = min(max(float(value), low), high)
+        return target
+
+    def _count_run_step(self) -> None:
+        """Count a step of the policy run, and end the run when its time is up or the sim ends the episode."""
+        assert self._run_steps_left is not None
+        self._run_steps += 1
+        self._run_steps_left -= 1
+        if episode_ended(self.robot):
+            outcome = RunOutcome.EPISODE_END
+        elif self._run_steps_left == 0:
+            outcome = RunOutcome.TIME_LIMIT
+        else:
+            return
+        self._end_move({"status": MoveStatus.COMPLETED, "outcome": outcome, "reason": ""})
 
     def _observe(self) -> None:
         self._observation = self.robot.get_observation()
@@ -500,8 +618,9 @@ class RobotServer:
             raise ProtocolError(ErrorCode.STALE, "Unknown robot session")
         operation = pending.key.removeprefix(self._session_prefix + "/")
         body = message.body
-        if operation in ("move", "move_to"):
-            result = self._start_move(body) if operation == "move" else self._start_move_to(body)
+        if operation in ("move", "move_to", "run_policy"):
+            start = {"move": self._start_move, "move_to": self._start_move_to, "run_policy": self._start_run}
+            result = start[operation](body)
             if result is not None:
                 return message.reply(MessageType.ACK, result)
             self._move_query, self._move_request = pending, message
@@ -558,14 +677,14 @@ class RobotServer:
             reply["end_effector"] = self.kinematics.pose(self._state())
         return reply
 
-    def _move_refusal(self, timeout_s: Any) -> dict[str, Any] | None:
-        """Return why no move can start now, or None: a fault, a move already running or a bad `timeout_s`."""
+    def _move_refusal(self, timeout_s: Any, name: str = "timeout_s") -> dict[str, Any] | None:
+        """Return why no move or policy run can start now, or None: a fault, one already active or a bad bound."""
         if self.fault is not None:
             return {"status": MoveStatus.FAULT, "reason": self.fault}
         if self._move_query is not None:
-            return _refused("Another move is executing: stop it or wait for its result")
+            return _refused("Another move or policy run is executing: stop it or wait for its result")
         if not isinstance(timeout_s, int | float) or not 0 < timeout_s <= self.config.max_move_s:
-            return _refused(f"timeout_s must be in (0, {self.config.max_move_s:g}]")
+            return _refused(f"{name} must be in (0, {self.config.max_move_s:g}]")
         return None
 
     def _start_move(self, body: dict[str, Any]) -> dict[str, Any] | None:
@@ -640,6 +759,24 @@ class RobotServer:
         goal = {**self.kinematics.pose(self._target), **targets}
         return self._begin_move(waypoints, timeout_s, goal)
 
+    def _start_run(self, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Start the policy on `body["instruction"]` for `max_s`; return a result now, or None once it starts."""
+        instruction = body.get("instruction") or self._task
+        max_s = body.get("max_s", self.config.max_move_s)
+        refusal = self._move_refusal(max_s, "max_s")
+        if refusal is not None:
+            return refusal
+        if self.policy is None:
+            return _refused("This server has no policy configured: set --policy.path")
+        if not isinstance(instruction, str) or not instruction:
+            return _refused("instruction must be text; outside an episode there is no task to default to")
+        # Every run starts from a fresh policy: nothing queued by an earlier run is sent.
+        self.policy.reset()
+        self.policy.set_task(instruction)
+        self._run_steps_left = max(1, round(max_s * self.config.fps))
+        self._run_steps = 0
+        return None
+
     def _begin_move(
         self, waypoints: list[dict[str, float]], timeout_s: float, goal: dict[str, float] | None = None
     ) -> dict[str, Any] | None:
@@ -690,9 +827,13 @@ class RobotServer:
     def _end_move(self, result: dict[str, Any]) -> None:
         """Answer the active move, if any, and hold the last target sent."""
         query, request, goal = self._move_query, self._move_request, self._move_goal
+        steps = self._run_steps if self._run_steps_left is not None else None
         self._move_query, self._move_request, self._waypoints, self._move_goal = None, None, [], None
+        self._run_steps_left = None
         if query is None or request is None:
             return
+        if steps is not None:
+            result = {**result, "steps": steps}
         if self._observation:
             result = {
                 **result,
@@ -729,7 +870,9 @@ class RobotServer:
         if self._task is not None:
             raise ProtocolError(ErrorCode.BUSY, "An episode is active: end it first")
         if self._move_query is not None:
-            raise ProtocolError(ErrorCode.BUSY, "A move is executing: stop it or wait for its result")
+            raise ProtocolError(
+                ErrorCode.BUSY, "A move or policy run is executing: stop it or wait for its result"
+            )
         if self.fault is not None:
             raise ProtocolError(ErrorCode.EXECUTION, self.fault)
         # A sim robot resets; a real scene is reset by hand before this call.
@@ -769,7 +912,9 @@ class RobotServer:
         if self._task is None:
             raise ProtocolError(ErrorCode.INCOMPATIBLE, "No episode is active")
         if self._move_query is not None:
-            raise ProtocolError(ErrorCode.BUSY, "A move is executing: stop it or wait for its result")
+            raise ProtocolError(
+                ErrorCode.BUSY, "A move or policy run is executing: stop it or wait for its result"
+            )
         return self._end_episode(claim)
 
     def _end_episode(self, claim: bool | None) -> dict[str, Any]:

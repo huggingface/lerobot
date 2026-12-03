@@ -14,7 +14,7 @@ To run a trained policy on a robot, use [`lerobot-rollout`](./inference), or [Re
 
 ```mermaid
 flowchart LR
-  A["Agent or script<br/>(RobotClient)"] -->|describe, observe, move, move_to, stop,<br/>start_episode, end_episode| S
+  A["Agent or script<br/>(RobotClient)"] -->|describe, observe, move, move_to, run_policy,<br/>stop, start_episode, end_episode| S
   subgraph S["lerobot-robot-server"]
     direction TB
     L["Limits and speed caps"] --> T["One target per control step"]
@@ -91,24 +91,25 @@ with RobotClient() as robot:  # takes the robot; no other client can until this 
 
 | Call                                                | What it does                                                                                                                                                                                                                                                                                                   |
 | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `describe()`                                        | The robot card: `interface_version`, `robot_type`, `fps`, `joints`, `cameras` and their shapes, the `limits` in force, `max_move_s`, whether the server records episodes, and what `move_to` takes (`end_effector`). Needs no session.                                                                         |
+| `describe()`                                        | The robot card: `interface_version`, `robot_type`, `fps`, `joints`, `cameras` and their shapes, the `limits` in force, `max_move_s`, whether the server records episodes, what `move_to` takes (`end_effector`) and the `policy` `run_policy` runs. Needs no session.                                          |
 | `connect()`                                         | Takes the robot. Another client gets an error until this one closes. Returns the robot card. The `with` block calls it.                                                                                                                                                                                        |
 | `observe(cameras=None)`                             | The latest joint `state`, the `target` held, camera `images` and whether a move is running, with the observation's `observation_id`, capture `timestamp` and, in a recorded episode, the `frame_index` it is saved as. `cameras=[]` returns joint state only. With an `end_effector`, also the gripper's pose. |
 | `move(target, timeout_s=10)`                        | Moves to `target`, a dictionary of positions by action name. Joints left out keep their target. Blocks until the move ends.                                                                                                                                                                                    |
 | `move_to(targets, gripper=None, timeout_s=10)`      | Moves the gripper in a straight line to `targets`: `x`, `y`, `z` in metres and `pitch`, `roll` in degrees (see below). Dimensions left out keep their value; `gripper` moves the gripper on the way. Needs an `end_effector`.                                                                                  |
-| `stop()`                                            | Ends the active move early, from any thread; the robot holds the last target sent.                                                                                                                                                                                                                             |
+| `run_policy(instruction=None, max_s=10)`            | Runs the server's policy on `instruction` (by default the episode's task) for up to `max_s` (see below). Needs a `policy`.                                                                                                                                                                                     |
+| `stop()`                                            | Ends the active move or policy run early, from any thread; the robot holds the last target sent.                                                                                                                                                                                                               |
 | `start_episode(task, seed=None, clock="real_time")` | Starts an attempt at `task`. A sim robot resets, to the same scene for the same `seed`, and the reply names that `scene`; reset a real scene by hand first, without a seed. `clock` says how time passes during the episode (see below). A recording server records every control step.                        |
-| `end_episode(claim=None)`                           | Ends the attempt and returns its `verdict`, decided by the server (see below), next to the client's `claim`. A recording server saves it, failed attempts included.                                                                                                                                            |
+| `end_episode(claim=None, timeout_s=60)`             | Ends the attempt and returns its `verdict`, decided by the server (see below), next to the client's `claim`. A recording server saves it, failed attempts included. It answers once the episode is saved; raise `timeout_s` for long episodes, whose videos take longer to encode.                             |
 | `close()`                                           | Releases the robot. The `with` block calls it.                                                                                                                                                                                                                                                                 |
 
-A move ends with one of four statuses:
+A move or a policy run ends with one of four statuses:
 
-| Status      | Meaning                                                                                                                                             |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `completed` | Every waypoint was sent and the robot settled, or ran out of time. `outcome` says where it ended up, and the reply carries the state measured then. |
-| `refused`   | Nothing moved. `reason` names the limit or the field at fault.                                                                                      |
-| `cancelled` | A `stop`, the session closing or the server shutting down ended the move. The robot holds the last waypoint.                                        |
-| `fault`     | The robot failed. The server sends no further commands until it restarts.                                                                           |
+| Status      | Meaning                                                                                                                                                               |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `completed` | A move sent every waypoint and the robot settled, or ran out of time; a policy run ran its course. `outcome` says how, and the reply carries the state measured then. |
+| `refused`   | Nothing moved. `reason` names the limit or the field at fault.                                                                                                        |
+| `cancelled` | A `stop`, the session closing or the server shutting down ended it. The robot holds the last target sent.                                                             |
+| `fault`     | The robot failed. The server sends no further commands until it restarts.                                                                                             |
 
 A completed move has one of four outcomes. The robot has settled when every joint moves slower than 5% of its `max_speed` for 3 control steps in a row.
 
@@ -121,10 +122,10 @@ A completed move has one of four outcomes. The robot has settled when every join
 
 Each episode runs on one of two clocks:
 
-| Clock       | Meaning                                                                                                                                                                                                                                                                   |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `real_time` | The default. The robot is held at the control rate between calls, as a real robot is: while the client thinks, a sim keeps running and every step is recorded.                                                                                                            |
-| `stepped`   | Sim robots only. The sim is stepped only while a move runs, so the world waits for the client: nothing is sent, observed or recorded between moves. The record then depends only on what the client did, the same with the sim in-process or behind `lerobot-env-server`. |
+| Clock       | Meaning                                                                                                                                                                                                                                                                                        |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `real_time` | The default. The robot is held at the control rate between calls, as a real robot is: while the client thinks, a sim keeps running and every step is recorded.                                                                                                                                 |
+| `stepped`   | Sim robots only. The sim is stepped only while a move or a policy run is active, so the world waits for the client: nothing is sent, observed or recorded between moves. The record then depends only on what the client did, the same with the sim in-process or behind `lerobot-env-server`. |
 
 The server decides each episode's `verdict`: `success`, `progress` and the `source` that decided. A client can say whether it believes it succeeded with `claim`; the claim is returned beside the verdict and never changes it.
 
@@ -168,6 +169,25 @@ end_effector:
 ```
 
 Check that the URDF matches the robot before trusting `move_to`. In the SO-101 tabletop sim, the URDF's joint zeros and directions match exactly and only the grasp point differs, by 2 cm, which `examples/robot_server/so101_tabletop_sim.yaml` sets as `tool_offset_m`. On a real arm expect millimetres to centimetres of error from calibration and the gripper model; each reply's `error_m` reports the error the URDF can see, not the one on the table.
+
+## Run a policy
+
+With `--policy.path` (a Hub repository or a local directory, pinned with `--policy.pretrained_revision`), the server loads a LeRobot policy and `run_policy` runs it on the robot. The policy runs in the server's control loop, one action per control step, and every action passes the same limits as a move: it is clipped to each joint's range and to its `max_speed`. Moves and policy runs never overlap: either is refused while the other runs. Each run starts from a fresh policy state, so no action queued by an earlier run is sent, and `stop` ends a run early.
+
+```bash
+lerobot-robot-server --config_path=examples/robot_server/so101_tabletop_sim.yaml --robot.env.trust_remote_code=true \
+    --policy.path=<user>/<policy>
+```
+
+```python
+with RobotClient() as robot:
+    robot.start_episode("Put one cube in the green box.", seed=0)
+    result = robot.run_policy(max_s=15)  # the episode's task
+    robot.move({"gripper.pos": 50})  # moves and policy runs take turns
+    ended = robot.end_episode()
+```
+
+A completed run's `outcome` is `time_limit`, after `max_s` of control steps, or `episode_end`, when a sim ended its episode. Its reply also counts the control `steps` run. The policy must take this robot's observations and give its actions, as one trained on episodes this server recorded does; the server checks its cameras and state and action sizes before the robot connects.
 
 ## Safety
 
@@ -216,6 +236,7 @@ Set `fps` to the simulator's control rate: each target sent advances the simulat
 | `max_move_s`                 | `30`                            | Longest a single move may take.                                                               |
 | `initial_presence_timeout_s` | `10`                            | How long a new session waits for its client to announce itself.                               |
 | `end_effector.*`             | none                            | The gripper `move_to` drives: its URDF, joints, workspace and speed (see below).              |
+| `policy.*`                   | none                            | The policy `run_policy` runs: `--policy.path` and `--policy.pretrained_revision`.             |
 | `zenoh.*`                    | listens on `tcp/127.0.0.1:7450` | Network settings, as for [Remote Inference](./remote_inference#configuration-and-networking). |
 | `dataset.*`                  | none                            | Where episodes are recorded.                                                                  |
 

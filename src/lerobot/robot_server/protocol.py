@@ -31,14 +31,14 @@ DEFAULT_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
 
 
 class MoveStatus(StrEnum):
-    """How a move ended."""
+    """How a move or a policy run ended."""
 
-    # Every waypoint was sent and the robot settled or ran out of time: `outcome` says which, and the reply
-    # carries the state measured then.
+    # A move sent every waypoint and the robot settled or ran out of time, or a policy run ran its course:
+    # `outcome` says which, and the reply carries the state measured then.
     COMPLETED = "completed"
     # Nothing moved: the reason names the limit or the request field at fault.
     REFUSED = "refused"
-    # A stop, a session close or the server's shutdown ended the move early; the robot holds the last waypoint.
+    # A stop, a session close or the server's shutdown ended it early; the robot holds the last target sent.
     CANCELLED = "cancelled"
     # The robot failed; the server sends no further commands until it restarts.
     FAULT = "fault"
@@ -64,6 +64,15 @@ class MoveOutcome(StrEnum):
     STALLED = "stalled"
     # The robot was still moving when the move's timeout_s ran out.
     TIMED_OUT = "timed_out"
+
+
+class RunOutcome(StrEnum):
+    """Why a completed policy run ended."""
+
+    # The policy ran for the run's max_s.
+    TIME_LIMIT = "time_limit"
+    # The sim ended its episode: the task succeeded, failed for good or ran out of steps.
+    EPISODE_END = "episode_end"
 
 
 def server_prefix(name: str) -> str:

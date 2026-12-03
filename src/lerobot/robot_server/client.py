@@ -187,8 +187,33 @@ class RobotClient:
             timeout=timeout_s + self.timeout_s,
         )
 
+    def run_policy(self, instruction: str | None = None, max_s: float = 10) -> dict[str, Any]:
+        """Run the server's policy for up to `max_s`, and return how the run ended.
+
+        Needs a server with a `policy`; the robot card's `policy` names it. Each run starts from a fresh policy
+        state, and every action passes the same limits as a move. `stop` ends a run early.
+
+        Args:
+            instruction (`str`, *optional*):
+                What the policy is asked to do. Defaults to the active episode's task.
+            max_s (`float`, *optional*, defaults to `10`):
+                Longest the run may take, in control steps at the server's rate.
+
+        Returns:
+            `dict`: The `status`; when completed, the `outcome` (`time_limit`, or `episode_end` when a sim ended
+            its episode); the control `steps` run; and the state, target and observation measured at the end.
+        """
+        return self._session_request(
+            "run_policy",
+            {"instruction": instruction, "max_s": max_s},
+            timeout=max_s + self.timeout_s,
+        )
+
     def stop(self) -> dict[str, Any]:
-        """End the active move early; the robot holds the last target sent. Returns whether a move was ended."""
+        """End the active move or policy run early; the robot holds the last target sent.
+
+        Returns whether one was ended.
+        """
         return self._session_request("stop", {})
 
     def start_episode(self, task: str, seed: int | None = None, clock: str = "real_time") -> dict[str, Any]:
@@ -202,14 +227,21 @@ class RobotClient:
         """
         return self._session_request("start_episode", {"task": task, "seed": seed, "clock": clock})
 
-    def end_episode(self, claim: bool | None = None) -> dict[str, Any]:
+    def end_episode(self, claim: bool | None = None, timeout_s: float = 60) -> dict[str, Any]:
         """End the attempt. A recording server saves it, failed attempts included.
 
         The server decides the `verdict` (`success`, `progress`, `source`): a sim robot from its sim, whatever
         `claim` says. `claim` is whether the client believes it succeeded, returned and kept apart from the
         verdict; a real robot has no checker yet, so its verdict is the claim, with `source="client"`.
+
+        Args:
+            claim (`bool`, *optional*):
+                Whether the client believes it succeeded.
+            timeout_s (`float`, *optional*, defaults to `60`):
+                Time limit for the reply. A recording server answers once the episode is saved, and encoding
+                its videos takes longer the longer the episode ran.
         """
-        return self._session_request("end_episode", {"claim": claim})
+        return self._session_request("end_episode", {"claim": claim}, timeout=timeout_s)
 
     def close(self) -> None:
         """Release the robot and close the connection. If the server doesn't answer, log a warning instead."""

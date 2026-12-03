@@ -37,7 +37,7 @@ from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.envs import EnvClientConfig
 from lerobot.envs.configs import HubEnvConfig
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.robot_server import Clock, MoveOutcome, MoveStatus, RobotClient
+from lerobot.robot_server import Clock, MoveOutcome, MoveStatus, RobotClient, RunOutcome
 from lerobot.robot_server.server import JointLimit, RobotServer, RobotServerConfig
 from lerobot.robots import Robot, RobotConfig
 from lerobot.robots.sim_robot import SimRobotConfig
@@ -460,6 +460,29 @@ def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endp
     assert state.tolist() == pytest.approx([moved["state"]["a.pos"], moved["state"]["b.pos"]])
 
 
+def test_end_episode_waits_for_a_save_longer_than_other_requests(zenoh_endpoint, tmp_path, monkeypatch):
+    dataset = DatasetRecordConfig(
+        repo_id="local/attempts", root=tmp_path / "attempts", video=False, push_to_hub=False, no_stamp=True
+    )
+    with (
+        running(make_config(zenoh_endpoint, dataset=dataset)) as server,
+        RobotClient(zenoh_endpoint, timeout_s=1) as client,
+    ):
+        save = server.dataset.save_episode
+
+        def slow_save() -> None:  # Encoding a long episode's videos takes this long.
+            time.sleep(1.5)
+            save()
+
+        monkeypatch.setattr(server.dataset, "save_episode", slow_save)
+        client.start_episode("reach")
+        client.move({"a.pos": 1.0}, timeout_s=2)
+        assert client.end_episode(claim=True)["episode_index"] == 0
+        client.start_episode("reach")
+        with pytest.raises(TimeoutError):
+            client.end_episode(timeout_s=0.5)
+
+
 def test_observations_are_numbered_in_capture_order(zenoh_endpoint):
     with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
         first = client.observe(cameras=[])
@@ -625,3 +648,124 @@ def test_move_to_is_refused_without_an_end_effector(zenoh_endpoint, tmp_path):
 
     assert card["end_effector"] is None
     assert result["status"] == MoveStatus.REFUSED and "no end_effector" in result["reason"]
+
+
+@pytest.fixture(scope="module")
+def policy_path(tmp_path_factory) -> Path:
+    """A tiny ACT for the stub robot, saved with its processors. Its actions are about 100 for every joint."""
+    from lerobot.configs import FeatureType, PolicyFeature
+    from lerobot.policies import make_pre_post_processors
+    from lerobot.policies.act.configuration_act import ACTConfig
+    from lerobot.policies.act.modeling_act import ACTPolicy
+
+    path = tmp_path_factory.mktemp("policy")
+    config = ACTConfig(
+        input_features={
+            "observation.state": PolicyFeature(FeatureType.STATE, (2,)),
+            "observation.images.front": PolicyFeature(FeatureType.VISUAL, (3, 4, 4)),
+        },
+        output_features={"action": PolicyFeature(FeatureType.ACTION, (2,))},
+        chunk_size=5,
+        n_action_steps=5,
+        dim_model=8,
+        n_heads=1,
+        dim_feedforward=16,
+        n_encoder_layers=1,
+        n_decoder_layers=1,
+        use_vae=False,
+        pretrained_backbone_weights=None,
+        device="cpu",
+    )
+    ACTPolicy(config).save_pretrained(path)
+    unit = {"mean": np.zeros(2), "std": np.ones(2)}
+    stats = {
+        "observation.state": unit,
+        "observation.images.front": {"mean": np.full((3, 1, 1), 0.5), "std": np.full((3, 1, 1), 0.5)},
+        # A spread this small makes every action land near the mean, whatever the random weights give.
+        "action": {"mean": np.full(2, 100.0), "std": np.full(2, 1e-4)},
+    }
+    for processor in make_pre_post_processors(config, dataset_stats=stats):
+        processor.save_pretrained(path)
+    return path
+
+
+def policy_config(path: Path):
+    from lerobot.configs import PreTrainedConfig
+
+    return PreTrainedConfig.from_pretrained(path)
+
+
+def test_run_policy_sends_its_actions_within_the_limits_for_max_s(zenoh_endpoint, policy_path):
+    config = make_config(zenoh_endpoint, policy=policy_config(policy_path))
+    with running(config) as server, RobotClient(zenoh_endpoint) as client:
+        card = client.card
+        client.start_episode("reach far")
+        result = client.run_policy(max_s=0.5)
+        task = server.policy.task
+        sent = list(server.robot.sent)
+
+    assert card["policy"] == {"type": "act", "path": str(policy_path), "revision": None}
+    assert result["status"] == MoveStatus.COMPLETED and result["outcome"] == RunOutcome.TIME_LIMIT
+    assert result["steps"] == 0.5 * FPS
+    # The policy asks for about 100: each joint ramps at its max_speed and stops at its limit.
+    assert result["target"] == {"a.pos": pytest.approx(5.0), "b.pos": pytest.approx(10.0)}
+    for previous, action in zip(sent, sent[1:], strict=False):
+        for joint, limit in LIMITS.items():
+            assert abs(action[joint] - previous[joint]) <= limit.max_speed / FPS + 1e-9
+            assert limit.min <= action[joint] <= limit.max
+    assert task == "reach far"  # the episode's task, as no instruction was given
+
+
+def test_stop_ends_a_policy_run_and_each_run_starts_fresh(zenoh_endpoint, policy_path, monkeypatch):
+    from lerobot.inference import SyncInferenceEngine
+
+    resets = []
+    reset = SyncInferenceEngine.reset
+    monkeypatch.setattr(SyncInferenceEngine, "reset", lambda engine: resets.append(1) or reset(engine))
+    config = make_config(zenoh_endpoint, policy=policy_config(policy_path))
+    with running(config) as server, RobotClient(zenoh_endpoint) as client:
+        results: list[dict] = []
+        run = threading.Thread(target=lambda: results.append(client.run_policy("reach", max_s=10)))
+        run.start()
+        wait_for(lambda: len(server.robot.sent) > 5)
+        busy = client.move({"a.pos": 0.0})
+        stopped = client.stop()
+        run.join(5)
+        held = server.robot.sent[-1]
+        time.sleep(0.1)
+        again = client.run_policy("reach", max_s=0.1)
+
+    assert busy["status"] == MoveStatus.REFUSED and "policy run is executing" in busy["reason"]
+    assert stopped == {"cancelled": True}
+    assert results[0]["status"] == MoveStatus.CANCELLED and results[0]["steps"] < 10 * FPS
+    assert results[0]["target"] == held
+    assert again["status"] == MoveStatus.COMPLETED and len(resets) == 2
+
+
+def test_run_policy_is_refused_without_a_policy_or_with_a_bad_bound(zenoh_endpoint, policy_path):
+    with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
+        card = client.card
+        no_policy = client.run_policy("reach", max_s=1)
+    config = make_config(zenoh_endpoint, policy=policy_config(policy_path))
+    with running(config), RobotClient(zenoh_endpoint) as client:
+        too_long = client.run_policy("reach", max_s=1000)
+        no_task = client.run_policy(max_s=1)
+
+    assert card["policy"] is None
+    assert no_policy["status"] == MoveStatus.REFUSED and "no policy" in no_policy["reason"]
+    assert too_long["status"] == MoveStatus.REFUSED and "max_s must be in" in too_long["reason"]
+    assert no_task["status"] == MoveStatus.REFUSED and "instruction" in no_task["reason"]
+
+
+def test_a_policy_for_another_robot_is_refused_before_the_robot_connects(zenoh_endpoint, policy_path):
+    config = make_config(
+        zenoh_endpoint,
+        robot=FollowerStubConfig(joints=("a.pos", "b.pos", "c.pos")),
+        limits={**LIMITS, "c.pos": JointLimit(min=-10, max=10, max_speed=10)},
+        policy=policy_config(policy_path),
+    )
+    server = RobotServer(config)
+
+    with pytest.raises(ValueError, match="observation.state has shape"):
+        server.serve()
+    assert not server.robot.is_connected
