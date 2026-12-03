@@ -22,9 +22,10 @@ from typing import Any
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.motors import Motor, MotorCalibration, MotorNormMode
-from lerobot.motors.damiao import DamiaoMotorsBus
+from lerobot.motors.damiao import MotorBridgeDamiaoBus
 from lerobot.motors.motors_bus import NameOrID
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.import_utils import require_package
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -47,6 +48,7 @@ class OpenArmFollower(Robot):
     name = "openarm_follower"
 
     def __init__(self, config: OpenArmFollowerConfig):
+        require_package("motorbridge", extra="openarms")
         super().__init__(config)
         self.config = config
         self.supports_position_hold = not config.use_velocity_and_torque
@@ -61,7 +63,7 @@ class OpenArmFollower(Robot):
             motor.motor_type_str = motor_type_str
             motors[motor_name] = motor
 
-        self.bus = DamiaoMotorsBus(
+        self.bus = MotorBridgeDamiaoBus(
             port=self.config.port,
             motors=motors,
             calibration=self.calibration,
@@ -136,6 +138,15 @@ class OpenArmFollower(Robot):
         and torque can be safely disabled to run calibration if needed.
         """
 
+        try:
+            self._connect_and_configure(calibrate)
+        except BaseException:
+            self._disconnect_after_failed_connect()
+            raise
+
+        logger.info(f"{self} connected.")
+
+    def _connect_and_configure(self, calibrate: bool) -> None:
         # Connect to CAN bus
         logger.info(f"Connecting arm on {self.config.port}...")
         self.bus.connect()
@@ -150,9 +161,19 @@ class OpenArmFollower(Robot):
 
         self.configure()
 
-        self.bus.enable_torque()
-
-        logger.info(f"{self} connected.")
+    def _disconnect_after_failed_connect(self) -> None:
+        """Release resources opened during setup, including a partially configured arm."""
+        if self.bus.is_connected:
+            try:
+                self.bus.disconnect(disable_torque=True)
+            except Exception:
+                logger.exception("Failed to disconnect the OpenArm motor bus during setup cleanup")
+        for name, cam in self.cameras.items():
+            if cam.is_connected:
+                try:
+                    cam.disconnect()
+                except Exception:
+                    logger.exception("Failed to disconnect camera %s during setup cleanup", name)
 
     @property
     def is_calibrated(self) -> bool:
@@ -211,10 +232,18 @@ class OpenArmFollower(Robot):
         print(f"Calibration saved to {self.calibration_fpath}")
 
     def configure(self) -> None:
-        """Configure motors with appropriate settings."""
-        # TODO(Steven, Pepijn): Slightly different from what it is happening in the leader
-        with self.bus.torque_disabled():
+        """Enable follower torque only after every motor confirms MIT mode."""
+        try:
+            self.bus.disable_torque()
             self.bus.configure_motors()
+            self.bus.enable_torque()
+        except BaseException:
+            # An interrupted enable can leave some motors on. Preserve the setup error.
+            try:
+                self.bus.disable_torque()
+            except Exception:
+                logger.exception("Failed to disable torque after OpenArm configuration failed")
+            raise
 
     def setup_motors(self) -> None:
         raise NotImplementedError(
