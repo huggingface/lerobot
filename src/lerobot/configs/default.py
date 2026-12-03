@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import logging
+import math
 from dataclasses import dataclass, field
 
 from lerobot.streaming.episode_pool import StreamingSamplingStrategy
@@ -119,8 +120,8 @@ class DatasetConfig:
             raise ValueError("streaming_episode_pool_size must be positive")
         if self.streaming_prefetch_episodes < 0:
             raise ValueError("streaming_prefetch_episodes must be non-negative")
-        if self.streaming_byte_budget_gb <= 0:
-            raise ValueError("streaming_byte_budget_gb must be positive")
+        if not math.isfinite(self.streaming_byte_budget_gb) or self.streaming_byte_budget_gb <= 0:
+            raise ValueError("streaming_byte_budget_gb must be positive and finite")
         if self.streaming_decode_threads <= 0:
             raise ValueError("streaming_decode_threads must be positive")
         if self.streaming_decoded_queue_size <= 0:
@@ -131,8 +132,11 @@ class DatasetConfig:
             raise ValueError("streaming_native_http_connections must be positive")
         if self.streaming_native_http_subranges <= 0:
             raise ValueError("streaming_native_http_subranges must be positive")
-        if self.streaming_sidecar_lock_timeout_s <= 0:
-            raise ValueError("streaming_sidecar_lock_timeout_s must be positive")
+        if (
+            not math.isfinite(self.streaming_sidecar_lock_timeout_s)
+            or self.streaming_sidecar_lock_timeout_s <= 0
+        ):
+            raise ValueError("streaming_sidecar_lock_timeout_s must be positive and finite")
         if self.episodes is not None:
             if any(ep < 0 for ep in self.episodes):
                 raise ValueError(
