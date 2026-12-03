@@ -55,7 +55,19 @@ It runs on your GPU if you have one, otherwise on the CPU, at about the same spe
 
 ## 3. While it runs, look at what it learned from
 
-The policy learned the task from [`lerobot/so101_sim_blue_cube`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/so101_sim_blue_cube/episode_0): 200 episodes, recorded 30 times per second. Open it in the LeRobot Dataset Visualizer and press play. Look at:
+The policy learned the task from [`lerobot/so101_sim_blue_cube`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/so101_sim_blue_cube/episode_0): 200 episodes, recorded 30 times per second. It's open below in the LeRobot Dataset Visualizer: press play, or [open it full screen](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/so101_sim_blue_cube/episode_0).
+
+<iframe
+  src="https://lerobot-visualize-dataset.hf.space/lerobot/so101_sim_blue_cube/episode_0"
+  title="The LeRobot Dataset Visualizer playing an episode of lerobot/so101_sim_blue_cube"
+  width="100%"
+  height="640"
+  loading="lazy"
+  allow="fullscreen"
+  style="border: 1px solid rgba(128, 128, 128, 0.3); border-radius: 8px;"
+></iframe>
+
+Look at:
 
 - **The two videos** (`observation.images.front` and `observation.images.wrist`): the front and wrist cameras. This is all the policy sees, besides the joint positions.
 - **The charts:** the arm's joints, from `shoulder_pan` to `gripper`. Each joint has two lines: the `observation.state`, where the joint is, and the `action`, where it was told to go. The action runs a little ahead of the state: it's where the joint goes next. The `gripper` chart shows when the gripper closes on the cube and opens over the box.
@@ -64,14 +76,6 @@ The policy learned the task from [`lerobot/so101_sim_blue_cube`](https://hugging
 Use the list on the left to switch episodes. Episodes 0 to 99 were recorded by a person, who moved a real SO-101 leader arm to control the simulated arm: that's [teleoperation](./glossary#teleoperation). Episodes 100 to 199 are clean successful runs of an earlier version of this policy, added to give it more examples.
 
 Real robot datasets open the same way. For example, [`lerobot/svla_so101_pickplace`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/svla_so101_pickplace/episode_0) holds 50 episodes of a real SO-101 arm picking up an object and placing it, with the same joints. Every [dataset tagged LeRobot](https://huggingface.co/datasets?other=LeRobot) on the Hugging Face Hub opens in the visualizer, and so will yours.
-
-<div class="flex justify-center">
-  <img
-    src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/visualizer-episode-v2.webp"
-    alt="The Dataset Visualizer playing an SO-101 episode: two camera views above, joint charts below"
-    width="720"
-  />
-</div>
 
 ## 4. Watch the result
 
