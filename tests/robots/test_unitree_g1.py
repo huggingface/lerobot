@@ -274,6 +274,10 @@ class TestInitialState:
         assert robot.name == "unitree_g1"
         assert robot.config is g1(robot).config
         assert robot.calibration_fpath == g1(robot).calibration_fpath
+        # The wrapper holds no calibration of its own: calibrating the robot is visible through it.
+        assert robot.calibration is g1(robot).calibration
+        g1(robot).calibration = {"kLeftKnee": object()}
+        assert robot.calibration is g1(robot).calibration
 
 
 class TestMakeRobotController:

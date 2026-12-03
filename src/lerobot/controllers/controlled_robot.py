@@ -87,8 +87,8 @@ class ControlledRobot(Robot):
     def __init__(self, robot: Robot, controller: RobotController):
         if not isinstance(robot, LowLevelControl):
             raise TypeError(f"{robot.name} does not expose the low-level control a controller needs")
-        self.name = robot.name
-        super().__init__(robot.config)
+        # Robot.__init__ is deliberately not called: it would give the wrapper its own calibration
+        # state, drifting from the robot's once calibrate() runs. __getattr__ delegates instead.
         self.robot = robot
         self.controller = controller
         self.config = robot.config
