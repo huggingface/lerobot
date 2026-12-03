@@ -3,7 +3,7 @@
 Tests the complete flow matching OpenPI:
   raw actions → RelativeActions → Normalize(relative_stats) → model → Unnormalize → AbsoluteActions
 
-Uses real dataset: lerobot-data-collection/dagger_final_1_21
+Uses a deterministic local dataset with two episodes; no Hub downloads are required.
 """
 
 from types import SimpleNamespace
@@ -36,12 +36,36 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 pytestmark = pytest.mark.dataset
 
 CHUNK_SIZE = 10
-REPO_ID = "lerobot-data-collection/dagger_final_1_21"
 
 
 @pytest.fixture(scope="module")
-def dataset():
-    return LeRobotDataset(REPO_ID, episodes=[0])
+def dataset(tmp_path_factory: pytest.TempPathFactory) -> LeRobotDataset:
+    action_dim = 6
+    joint_names = [f"joint_{i}.pos" for i in range(action_dim)]
+    features = {
+        ACTION: {"dtype": "float32", "shape": (action_dim,), "names": joint_names},
+        OBS_STATE: {
+            "dtype": "float32",
+            "shape": (action_dim + 2,),
+            "names": [*joint_names, "extra_0", "extra_1"],
+        },
+    }
+    root = tmp_path_factory.mktemp("relative_actions") / "dataset"
+    recorded = LeRobotDataset.create(
+        "local/relative_actions", fps=30, features=features, root=root, use_videos=False
+    )
+    velocities = np.linspace(0.02, 0.12, action_dim, dtype=np.float32)
+    for episode in range(2):
+        for frame in range(32):
+            # Actions follow the current joints closely, while a future chunk
+            # moves away from its initial state. The jump separates episodes.
+            joints = np.float32(episode * 20) + np.float32(frame) * velocities
+            action = joints + np.float32(0.01 * np.sin(frame))
+            state = np.concatenate([joints, np.array([0.25, -0.5], dtype=np.float32)])
+            recorded.add_frame({ACTION: action, OBS_STATE: state, "task": "Synthetic joint motion"})
+        recorded.save_episode()
+    recorded.finalize()
+    return LeRobotDataset("local/relative_actions", root=root)
 
 
 @pytest.fixture(scope="module")
