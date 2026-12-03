@@ -1,6 +1,6 @@
 # CAE-FastWAM
 
-CAE-FastWAM (Compact Action Expert for FastWAM) is a [FastWAM](./fastwam) world action model whose action expert has about 25M parameters instead of about 1B. The LeRobot integration exposes it as `policy.type=cae_fastwam`, with the converted LIBERO checkpoint [`amd/CAE-FastWAM-lerobot`](https://huggingface.co/amd/CAE-FastWAM-lerobot) (from [`amd/CAE-FastWAM`](https://huggingface.co/amd/CAE-FastWAM), Apache-2.0).
+CAE-FastWAM (Compact Action Expert for FastWAM) is a [FastWAM](./fastwam) world action model whose action expert has about 25M parameters instead of about 1B. The LeRobot integration exposes it as `policy.type=cae_fastwam`, with the converted LIBERO checkpoint [`lerobot/CAE-FastWAM`](https://huggingface.co/lerobot/CAE-FastWAM) (from [`amd/CAE-FastWAM`](https://huggingface.co/amd/CAE-FastWAM), Apache-2.0).
 
 ## Model Overview
 
@@ -26,7 +26,7 @@ The task suite selects the decoder's suite embedding and the normalization stati
 
 ```bash
 lerobot-eval \
-  --policy.path=amd/CAE-FastWAM-lerobot \
+  --policy.path=lerobot/CAE-FastWAM \
   --policy.task_suite=libero_spatial \
   --policy.device=cuda \
   --env.type=libero \
@@ -60,11 +60,11 @@ The checkpoint sets FastWAM's `policy.fp32_attention=false` (attention in the mo
 
 ## Training
 
-`lerobot-train` fine-tunes with FastWAM's joint flow-matching loss (stage 2; to train a new action VAE first, see [Training the Action VAE on Your Data](#training-the-action-vae-on-your-data)). The action targets are the frozen action-VAE encoder's latents of the normalized ground-truth chunk, and a latent token is padding if any of its 4 steps is. The mixture-of-transformers and the proprio encoder are trained; the Wan2.2 VAE, UMT5 and the action VAE stay frozen. `--policy.type=cae_fastwam` initializes from `amd/CAE-FastWAM-lerobot` (`policy.base_model_id`), as FastWAM does from `lerobot/fastwam_base`.
+`lerobot-train` fine-tunes with FastWAM's joint flow-matching loss (stage 2; to train a new action VAE first, see [Training the Action VAE on Your Data](#training-the-action-vae-on-your-data)). The action targets are the frozen action-VAE encoder's latents of the normalized ground-truth chunk, and a latent token is padding if any of its 4 steps is. The mixture-of-transformers and the proprio encoder are trained; the Wan2.2 VAE, UMT5 and the action VAE stay frozen. `--policy.type=cae_fastwam` initializes from `lerobot/CAE-FastWAM` (`policy.base_model_id`), as FastWAM does from `lerobot/fastwam_base`.
 
 ```bash
 lerobot-train \
-  --policy.path=amd/CAE-FastWAM-lerobot \
+  --policy.path=lerobot/CAE-FastWAM \
   --policy.task_suite=libero_spatial \
   --policy.device=cuda \
   --accelerator.mixed_precision=bf16 \
@@ -75,7 +75,7 @@ lerobot-train \
 
 Training uses one suite per run and normalizes with the statistics the action VAE was trained with, not the dataset's: the selected suite's statistics from the checkpoint, or, for a fine-tuned checkpoint whose saved processors hold statistics, those (as for other policies, a fine-tune's processor state is the source of truth when it is reloaded). A warning says so when the dataset's statistics differ. The dataset therefore needs the checkpoint's conventions: cameras `observation.images.image` and `observation.images.image2` (use `--rename_map` otherwise), an 8-D state, and 7-D actions with the gripper at `0` closed and `1` open.
 
-Multi-GPU training works as for FastWAM, through LeRobot's standard path (see the [multi GPU training guide](./multi_gpu_training)): a multi-process launch (`accelerate launch --num_processes=N $(which lerobot-train) ...`) runs DDP, and `--parallelism.dp_shard=N` shards with FSDP2 over the wrap units CAE-FastWAM inherits from FastWAM. `--batch_size` is per GPU. Tested on 4x AMD Instinct MI355X with DDP, FSDP2, and FSDP2 with float32 weights (`--policy.dtype=float32`), all with `--accelerator.mixed_precision=bf16`: 40 steps each from `amd/CAE-FastWAM-lerobot` at batch size 1 per GPU, against a single-GPU run at batch size 4 with the same data, flags and `policy.dtype`. Each run's mean loss is within 2 standard errors of its single-GPU reference, the frozen action VAE stays bitwise unchanged, and the saved checkpoint reloads for inference. These are short consistency checks, not full training runs.
+Multi-GPU training works as for FastWAM, through LeRobot's standard path (see the [multi GPU training guide](./multi_gpu_training)): a multi-process launch (`accelerate launch --num_processes=N $(which lerobot-train) ...`) runs DDP, and `--parallelism.dp_shard=N` shards with FSDP2 over the wrap units CAE-FastWAM inherits from FastWAM. `--batch_size` is per GPU. Tested on 4x AMD Instinct MI355X with DDP, FSDP2, and FSDP2 with float32 weights (`--policy.dtype=float32`), all with `--accelerator.mixed_precision=bf16`: 40 steps each from `lerobot/CAE-FastWAM` at batch size 1 per GPU, against a single-GPU run at batch size 4 with the same data, flags and `policy.dtype`. Each run's mean loss is within 2 standard errors of its single-GPU reference, the frozen action VAE stays bitwise unchanged, and the saved checkpoint reloads for inference. These are short consistency checks, not full training runs.
 
 | Setup (4 GPUs)         | Mean loss (40 steps, ± s.e.) | Single-GPU reference |
 | ---------------------- | ---------------------------: | -------------------: |
@@ -105,7 +105,7 @@ Then train the policy on the same dataset with the new VAE (stage 2):
 
 ```bash
 lerobot-train \
-  --policy.path=amd/CAE-FastWAM-lerobot \
+  --policy.path=lerobot/CAE-FastWAM \
   --policy.action_vae_path=outputs/cae_action_vae \
   --policy.device=cuda \
   --accelerator.mixed_precision=bf16 \
@@ -118,11 +118,11 @@ lerobot-train \
 
 The released LIBERO VAE is a single VAE conditioned on the four LIBERO suites, each with its own statistics. `lerobot-train-tokenizer` trains on one dataset, so it trains one single-suite VAE per dataset.
 
-Retrained from scratch with this command on each LIBERO suite (`yuanty/LIBERO-fastwam`), the VAE reconstructs the action chunks with 1.06x, 1.16x, 1.20x and 1.35x the error of the released VAE on `libero_spatial`, `libero_object`, `libero_goal` and `libero_10` (normalized MSE, posterior mean). With the retrained `libero_spatial` VAE, the policy needs a real stage 2: after 10,300 steps (batch size 8, action expert only, video expert frozen with `--policy.freeze_video_expert=true` and `--policy.loss='{"lambda_video": 0.0, "lambda_action": 1.0}'`) it succeeded in 189 of 200 `libero_spatial` episodes, against 193 of 200 for `amd/CAE-FastWAM-lerobot`; after 1,800 steps it was at 167 of 200.
+Retrained from scratch with this command on each LIBERO suite (`yuanty/LIBERO-fastwam`), the VAE reconstructs the action chunks with 1.06x, 1.16x, 1.20x and 1.35x the error of the released VAE on `libero_spatial`, `libero_object`, `libero_goal` and `libero_10` (normalized MSE, posterior mean). With the retrained `libero_spatial` VAE, the policy needs a real stage 2: after 10,300 steps (batch size 8, action expert only, video expert frozen with `--policy.freeze_video_expert=true` and `--policy.loss='{"lambda_video": 0.0, "lambda_action": 1.0}'`) it succeeded in 189 of 200 `libero_spatial` episodes, against 193 of 200 for `lerobot/CAE-FastWAM`; after 1,800 steps it was at 167 of 200.
 
 ## Results
 
-Evaluated on LIBERO with [`amd/CAE-FastWAM-lerobot`](https://huggingface.co/amd/CAE-FastWAM-lerobot) (bfloat16, 10 denoising steps), 50 episodes per task:
+Evaluated on LIBERO with [`lerobot/CAE-FastWAM`](https://huggingface.co/lerobot/CAE-FastWAM) (bfloat16, 10 denoising steps), 50 episodes per task:
 
 | Suite          | Success rate | n_episodes |
 | -------------- | -----------: | ---------: |

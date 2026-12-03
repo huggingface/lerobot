@@ -2,7 +2,7 @@
 
 CAE-FastWAM (Compact Action Expert for FastWAM): https://huggingface.co/amd/CAE-FastWAM
 
-LeRobot checkpoint: https://huggingface.co/amd/CAE-FastWAM-lerobot
+LeRobot checkpoint: https://huggingface.co/lerobot/CAE-FastWAM
 
 ## Repository
 

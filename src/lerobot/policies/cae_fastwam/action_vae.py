@@ -65,7 +65,7 @@ class CAEActionVAETrainingConfig:
     The defaults are the released LIBERO action VAE's (8 latent tokens of width 16 for a 32-step chunk),
     including its optimizer-step budget: about 54k steps (50 epochs over the four LIBERO suites), so the number of
     epochs follows from the dataset size. Keep `num_tokens` and `latent_dim` to warm-start the action expert from
-    `amd/CAE-FastWAM-lerobot`.
+    `lerobot/CAE-FastWAM`.
     """
 
     # Latent tokens per chunk (`action_horizon` must be a multiple) and their width.

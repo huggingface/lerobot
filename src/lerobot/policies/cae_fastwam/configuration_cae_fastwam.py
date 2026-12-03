@@ -35,7 +35,7 @@ from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 LIBERO_SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 # Converted LIBERO checkpoint. Like `lerobot/fastwam_base` for FastWAM, `--policy.type=cae_fastwam` initializes
 # from it when the architecture fields keep their defaults (it holds the frozen action VAE training needs).
-CAE_FASTWAM_BASE_MODEL_ID = "amd/CAE-FastWAM-lerobot"
+CAE_FASTWAM_BASE_MODEL_ID = "lerobot/CAE-FastWAM"
 
 
 def default_cae_action_dit_config(action_latent_dim: int) -> dict[str, Any]:
