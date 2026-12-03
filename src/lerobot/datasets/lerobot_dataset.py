@@ -40,6 +40,7 @@ from .storage import (
     make_dataset_reader,
 )
 from .utils import (
+    SCORES_DIR,
     create_lerobot_dataset_card,
     get_safe_version,
     is_valid_version,
@@ -445,6 +446,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         depth_encoder: DepthEncoderConfig | None,
         encoder_queue_maxsize: int,
         encoder_threads: int | None,
+        drop_on_full: bool = True,
     ) -> StreamingVideoEncoder:
         return StreamingVideoEncoder(
             fps=fps,
@@ -452,6 +454,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             depth_encoder=depth_encoder,
             queue_maxsize=encoder_queue_maxsize,
             encoder_threads=encoder_threads,
+            drop_on_full=drop_on_full,
         )
 
     # ── Metadata properties ───────────────────────────────────────────
@@ -699,7 +702,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 f"push_to_hub is not supported for storage_format={self.meta.storage_format!r}: "
                 "the data files are not managed by LeRobotDataset."
             )
-        ignore_patterns = ["images/"]
+        # Hidden entries under scores/ are unpublished parts of an interrupted scoring run.
+        ignore_patterns = ["images/", f"{SCORES_DIR}/.*"]
         if not push_videos:
             ignore_patterns.append("videos/")
 
@@ -740,7 +744,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
     def _download(self, download_videos: bool = True, *, token: str | bool | None = None) -> None:
         """Downloads the dataset from the given 'repo_id' at the provided version."""
-        ignore_patterns = None if download_videos else "videos/"
+        # Scores are fetched by name when a consumer explicitly loads them.
+        ignore_patterns = [f"{SCORES_DIR}/"]
+        if not download_videos:
+            ignore_patterns.append("videos/")
         files = None
         token_kwargs = {} if token is None else {"token": token}
         # Only the default format downloads data; __init__ builds its DatasetReader before _download.
@@ -798,6 +805,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         metadata_buffer_size: int = 10,
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
+        encoder_drop_on_full: bool = True,
         encoder_threads: int | None = None,
         video_files_size_in_mb: int | None = None,
         data_files_size_in_mb: int | None = None,
@@ -837,6 +845,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 during capture instead of writing images first.
             encoder_queue_maxsize: Max buffered frames per camera when using
                 streaming encoding.
+            encoder_drop_on_full: When ``True`` (default), streaming encoding
+                drops frames rather than blocking once a camera's queue is full,
+                so a slow encoder cannot stall a live capture loop. Set to
+                ``False`` for offline conversion, where waiting is harmless but a
+                dropped frame silently shortens the video.
 
         Returns:
             A new :class:`LeRobotDataset` in write mode.
@@ -874,7 +887,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
         streaming_enc = None
         if streaming_encoding and len(obj.meta.video_keys) > 0:
             streaming_enc = cls._build_streaming_encoder(
-                fps, rgb_encoder, depth_encoder, encoder_queue_maxsize, encoder_threads
+                fps,
+                rgb_encoder,
+                depth_encoder,
+                encoder_queue_maxsize,
+                encoder_threads,
+                encoder_drop_on_full,
             )
         obj.writer = DatasetWriter(
             meta=obj.meta,
@@ -910,6 +928,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         image_writer_threads: int = 0,
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
+        encoder_drop_on_full: bool = True,
         *,
         token: str | bool | None = None,
     ) -> "LeRobotDataset":
@@ -945,6 +964,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
             streaming_encoding: If ``True``, encode video in real-time during
                 capture.
             encoder_queue_maxsize: Max buffered frames per camera for streaming.
+            encoder_drop_on_full: When ``True`` (default), streaming encoding drops
+                frames rather than blocking once a camera's queue is full. Set to
+                ``False`` for offline conversion, where a dropped frame silently
+                shortens the video.
             token: Authentication token used if metadata must be downloaded
                 from the Hub. The token is not retained on the dataset instance.
 
@@ -992,7 +1015,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
         streaming_enc = None
         if streaming_encoding and len(obj.meta.video_keys) > 0:
             streaming_enc = cls._build_streaming_encoder(
-                obj.meta.fps, rgb_encoder, depth_encoder, encoder_queue_maxsize, encoder_threads
+                obj.meta.fps,
+                rgb_encoder,
+                depth_encoder,
+                encoder_queue_maxsize,
+                encoder_threads,
+                encoder_drop_on_full,
             )
         obj.writer = DatasetWriter(
             meta=obj.meta,
