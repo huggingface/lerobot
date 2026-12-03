@@ -26,10 +26,11 @@ from lerobot.policies.fastwam.configuration_fastwam import (
     _FASTWAM_ACTION_BASE_COMPAT_KEYS,
     _FASTWAM_VIDEO_BASE_COMPAT_KEYS,
     FastWAMConfig,
+    _coerce_policy_features,
     default_action_dit_config,
     default_video_dit_config,
 )
-from lerobot.utils.constants import OBS_IMAGES, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
 LIBERO_SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 # Converted LIBERO checkpoint. Like `lerobot/fastwam_base` for FastWAM, `--policy.type=cae_fastwam` initializes
@@ -46,10 +47,11 @@ def default_cae_action_dit_config(action_latent_dim: int) -> dict[str, Any]:
     return config
 
 
-# Fields that set the shape of a weight of `base_model_id` outside the two DiT configs.
+# Fields that set the shape of a weight of `base_model_id` outside the two DiT configs. `proprio_dim` is not
+# one of them: as in FastWAM, the checkpoint loader re-initializes the proprio encoder when its shape changes
+# (it is trained in stage 2) and keeps every other weight.
 _BASE_MODEL_FIELDS = (
     "action_dim",
-    "proprio_dim",
     "action_horizon",
     "action_latent_tokens",
     "action_latent_dim",
@@ -141,10 +143,11 @@ class CAEFastWAMConfig(FastWAMConfig):
             convention (0 close, 1 open) to the simulator's (+1 close, -1 open) and binarizes it.
         action_vae_path (str | None): Action VAE trained with `lerobot-train-tokenizer
             --tokenizer_type=cae_action_vae` (local directory or Hub repo). Its architecture, suite name
-            and statistics (`task_suite_stats`) replace the config's, and its weights replace the
-            checkpoint's action VAE. It must use the policy's action normalization (MIN_MAX). The action expert still initializes from the
-            checkpoint (keep `action_latent_dim`), so it needs a stage 2 fine-tune on the VAE's latents.
-            The saved policy holds the VAE's weights and does not keep this path.
+            and statistics (`task_suite_stats`) replace the config's, the action and state features take
+            its widths, and its weights replace the checkpoint's action VAE. It must use the policy's
+            action normalization (MIN_MAX). The action expert still initializes from the checkpoint
+            (keep `action_latent_dim`), so it needs a stage 2 fine-tune on the VAE's latents. The saved
+            policy holds the VAE's weights and does not keep this path.
     """
 
     action_latent_tokens: int = 8
@@ -203,7 +206,8 @@ class CAEFastWAMConfig(FastWAMConfig):
             self._auto_pretrained_path = True
 
     def _adopt_action_vae(self, path: str) -> None:
-        """Take the architecture, suite, statistics and normalization of the VAE at `path`."""
+        """Take the architecture, suite, statistics and normalization of the VAE at `path`, and the action
+        and state widths of its dataset."""
         from .action_vae import load_cae_action_vae_config
 
         vae, stats = load_cae_action_vae_config(path)
@@ -225,6 +229,18 @@ class CAEFastWAMConfig(FastWAMConfig):
         self.task_suite_stats = stats
         if self.task_suite not in self.task_suites:
             self.task_suite = None
+        # The VAE's statistics hold the state of its dataset too: the policy takes that width.
+        state_widths = {len(suite[OBS_STATE]["min"]) for suite in stats.values() if OBS_STATE in suite}
+        if self.proprio_dim is not None and len(state_widths) == 1:
+            self.proprio_dim = state_widths.pop()
+        # A config loaded from a checkpoint (`--policy.path`) already has the checkpoint's action and state
+        # features; they follow the adopted widths.
+        self.input_features = _coerce_policy_features(self.input_features)
+        self.output_features = _coerce_policy_features(self.output_features)
+        if self.output_features and ACTION in self.output_features:
+            self.output_features[ACTION] = PolicyFeature(type=FeatureType.ACTION, shape=(self.action_dim,))
+        if self.input_features and OBS_STATE in self.input_features and self.proprio_dim is not None:
+            self.input_features[OBS_STATE] = PolicyFeature(type=FeatureType.STATE, shape=(self.proprio_dim,))
 
     def _save_pretrained(self, save_directory: Path) -> None:
         # The saved policy holds the action VAE's weights and statistics, so it loads without the VAE.
