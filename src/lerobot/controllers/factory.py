@@ -14,7 +14,7 @@
 
 import importlib
 
-from .controller import RobotController
+from .controller import Controller
 
 # The controllers of each robot type, by class name, with the module defining each. A module is imported
 # only when its controller is selected, so a robot does not pull in every controller's dependencies.
@@ -27,7 +27,7 @@ CONTROLLERS: dict[str, dict[str, str]] = {
 }
 
 
-def make_robot_controller(robot_type: str, name: str) -> RobotController:
+def make_robot_controller(robot_type: str, name: str) -> Controller:
     """Instantiate the controller `name` of a robot type, e.g. `make_robot_controller("unitree_g1", "SonicWholeBodyController")`."""
     controllers = CONTROLLERS.get(robot_type)
     if controllers is None:

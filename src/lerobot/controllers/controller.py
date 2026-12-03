@@ -18,7 +18,7 @@ from typing import Any, Protocol, runtime_checkable
 
 
 @runtime_checkable
-class RobotController(Protocol):
+class Controller(Protocol):
     """A controller driving a robot's joints from its own thread, at its own rate.
 
     Each tick, ``ControlledRobot`` hands the controller the robot's latest low-level state plus a

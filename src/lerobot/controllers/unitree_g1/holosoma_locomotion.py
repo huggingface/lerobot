@@ -27,7 +27,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
     G1_29_JointIndex,
 )
 
-from ..controller import RobotController
+from ..controller import Controller
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
 from .proprio import read_proprio
@@ -81,7 +81,7 @@ def load_policy(
     return policy, constants["kp"], constants["kd"]
 
 
-class HolosomaLocomotionController(RobotController):
+class HolosomaLocomotionController(Controller):
     """Holosoma lower-body locomotion controller for Unitree G1."""
 
     control_dt = CONTROL_DT

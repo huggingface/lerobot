@@ -27,7 +27,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
     G1_29_JointIndex,
 )
 
-from ..controller import RobotController
+from ..controller import Controller
 from ..history import FrameHistory
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
@@ -66,7 +66,7 @@ def load_groot_policies(
     return policy_balance, policy_walk
 
 
-class GrootLocomotionController(RobotController):
+class GrootLocomotionController(Controller):
     """GR00T lower-body locomotion controller for the Unitree G1."""
 
     control_dt = CONTROL_DT

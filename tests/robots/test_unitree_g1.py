@@ -256,10 +256,10 @@ class TestInitialState:
 
     def test_stubs_satisfy_protocol(self):
         """Controllers are duck-typed against a runtime-checkable Protocol."""
-        from lerobot.controllers import RobotController
+        from lerobot.controllers import Controller
 
-        assert isinstance(TokenController(), RobotController)
-        assert isinstance(LocomotionOnlyController(), RobotController)
+        assert isinstance(TokenController(), Controller)
+        assert isinstance(LocomotionOnlyController(), Controller)
 
     def test_g1_exposes_low_level_control(self, make_robot):
         from lerobot.controllers import LowLevelControl
@@ -280,7 +280,7 @@ class TestInitialState:
         assert robot.calibration is g1(robot).calibration
 
 
-class TestMakeRobotController:
+class TestMakeController:
     def test_unknown_name_raises(self):
         from lerobot.controllers import make_robot_controller
 

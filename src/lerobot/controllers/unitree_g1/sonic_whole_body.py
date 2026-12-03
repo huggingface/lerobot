@@ -44,7 +44,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
     get_gravity_orientation,
 )
 
-from ..controller import RobotController
+from ..controller import Controller
 from ..history import FrameHistory
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
@@ -96,7 +96,7 @@ def load_policy(
     return decoder, arr["kp"], arr["kd"], arr["default_angles"], arr["action_scale"], arr["neutral_token"]
 
 
-class SonicWholeBodyController(RobotController):
+class SonicWholeBodyController(Controller):
     """Full-body SONIC decoder controller for UnitreeG1's background controller thread.
 
     Token-only deploy (encoder bypassed): each tick it appends the latest robot state to

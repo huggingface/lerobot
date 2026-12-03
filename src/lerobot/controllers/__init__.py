@@ -19,7 +19,7 @@ does not pull in a controller's dependencies (onnxruntime, checkpoints).
 """
 
 from .controlled_robot import ControlledRobot, LowLevelControl
-from .controller import RobotController
+from .controller import Controller
 from .factory import CONTROLLERS, make_robot_controller
 
-__all__ = ["CONTROLLERS", "ControlledRobot", "LowLevelControl", "RobotController", "make_robot_controller"]
+__all__ = ["CONTROLLERS", "ControlledRobot", "LowLevelControl", "Controller", "make_robot_controller"]

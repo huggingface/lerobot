@@ -24,7 +24,7 @@ from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.robots.config import RobotConfig
 from lerobot.robots.robot import Robot
 
-from .controller import RobotController
+from .controller import Controller
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +78,13 @@ class ControlledRobot(Robot):
     Args:
         robot (`Robot`):
             The robot to drive. It must implement `LowLevelControl`.
-        controller (`RobotController`):
+        controller (`Controller`):
             The controller driving it.
     """
 
     config_class = RobotConfig
 
-    def __init__(self, robot: Robot, controller: RobotController):
+    def __init__(self, robot: Robot, controller: Controller):
         if not isinstance(robot, LowLevelControl):
             raise TypeError(f"{robot.name} does not expose the low-level control a controller needs")
         # Robot.__init__ is deliberately not called: it would give the wrapper its own calibration
