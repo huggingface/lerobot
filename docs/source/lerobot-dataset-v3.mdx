@@ -445,3 +445,129 @@ lerobot-train \
 ```
 
 Visualization works with both viewers. `lerobot-dataset-viz --repo-id lance-format/pusht-lance --episode-index 0` opens an episode in Rerun as usual, and `--display-mode foxglove` serves it to [Foxglove](https://foxglove.dev) over WebSocket. Either way only the frames on screen are fetched, with no MCAP export or download.
+
+### Bring your own storage backend
+
+`LeRobotDataset` stays the one public class no matter where the data actually lives. Which
+reader serves it is decided by the `storage_format` field in `meta/info.json`: `"lerobot"`
+(the default parquet/mp4 layout), `"lance"`, or a format contributed by an installed package.
+
+A backend is a module exposing two names:
+
+- `DATASET_READER` — a class implementing
+  [`BaseDatasetReader`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/datasets/dataset_reader.py),
+  constructed with the keyword arguments `meta`, `root`, `episodes`, `delta_timestamps`,
+  `image_transforms`, `tolerance_s`, `revision`, `return_uint8`, `depth_output_unit` and `token`.
+  It must also accept `video_decoder_cache_size` when the caller sets it, and `storage_options`
+  when the caller supplies a nonempty dictionary of connection settings (such as credentials or
+  an endpoint).
+  It must be picklable, so `DataLoader` workers can reopen their own connections.
+- `localize_root(repo_id, root, revision, token=..., force_cache_sync=..., storage_options=...)` — materializes
+  `meta/` locally for an object-store root and returns the directory holding it. Raise
+  `FileNotFoundError` if the root is not yours, so the other registered formats still get
+  their turn. Raise `ImportError` if your optional dependencies are missing: it is treated
+  like `FileNotFoundError`, except that the error names your format as missing its
+  dependencies. Any other exception counts as a failed probe. In every case the other formats
+  are still tried. If none succeeds, the error says no dataset was found, unless a probe
+  failed or a contested format could not be probed; then the outcome is inconclusive and the
+  error says the root could not be localized. It reports your format, the failing step and
+  the exception type, never your exception's message, which could quote credentials. Like
+  the reader, this hook receives `storage_options` only when nonempty; give it a default such
+  as `None` so calls without connection settings also work.
+
+Publish an installable `lerobot_dataset_*` package, following LeRobot's other plugin
+conventions. Its distribution name in `pyproject.toml` and its importable top-level package
+must match and start with the literal `lerobot_dataset_` prefix (including underscores):
+
+```toml
+[project]
+name = "lerobot_dataset_my_format"
+version = "0.1.0"
+dependencies = ["lerobot[dataset]"]
+```
+
+Register from the package's `__init__.py` using the existing string-based API:
+
+```python
+# lerobot_dataset_my_format/__init__.py
+from lerobot.datasets.storage import register_dataset_reader
+
+register_dataset_reader("my_format", "lerobot_dataset_my_format.reader")
+```
+
+Keep this initializer a thin registration shim: put `DATASET_READER`, `localize_root`, and
+heavy SDK imports in `reader.py`. Discovery imports every matching package's initializer
+and its transitive imports, so importing the reader from `__init__.py` makes its dependencies
+load even when another backend is selected. Initializers should only register their formats;
+they must not open datasets during discovery.
+
+Once the package is installed, callers need no plugin import and no additional configuration:
+
+```python
+from lerobot.datasets import LeRobotDataset
+
+# meta/info.json declares "storage_format": "my_format"
+dataset = LeRobotDataset("me/my-dataset", root="s3://bucket/my-dataset")
+```
+
+Notes on the mechanism:
+
+- Discovery runs once, under synchronization, before library registry lookups. Direct
+  `LeRobotDataset` construction, metadata loading and `lerobot-dataset-viz` work without a
+  separate CLI registration step. CLI plugin registration uses the same discovery path.
+  Dataset loading does not scan other plugin kinds.
+- A call to `register_dataset_reader` made while a module whose top-level name starts with
+  `lerobot_dataset_` is being imported is that package's claim. Claims are recorded and
+  resolved at the first dataset lookup after the package has finished importing, whether
+  that is before or after discovery; once discovery has run, an explicit
+  `register_dataset_reader` call resolves them first as well. This includes packages the
+  scan cannot find (a source checkout on `PYTHONPATH`, or a distribution named with hyphens)
+  that the application imports itself, and a package installed and imported later, for
+  example in a notebook, which serves the next dataset opened. Every claim follows the same rules: it serves a
+  format nobody else claims, it makes a format another package already serves with a
+  different module a conflict (below), and it never overrides a built-in format or an
+  explicit registration. Readers already constructed are not changed.
+- Discovery executes the installed dataset packages' initializers. A thin shim defers the
+  implementation module until its format is used; discovery itself is not import-free.
+- An object-store root is different: its format is unknown until `meta/` is local, so each
+  registered backend's module is imported and its `localize_root` called in turn until one
+  succeeds. Every backend tried receives the caller's `token` and `storage_options`.
+- Installed plugins are trusted code. They run as ordinary Python in the same process, with no
+  sandbox or credential isolation, so install only packages you would trust with those
+  credentials.
+- The `storage_format` passed to `register_dataset_reader` is the format's public identity —
+  pick one specific to your project. Two installed packages claiming the same format with
+  different modules are treated as a conflict, below. Claims naming the same module are compatible.
+- Built-in formats win. A plugin cannot claim `lerobot` or `lance`, so installing a
+  package can never silently change how existing datasets are read.
+- A package whose initializer fails contributes none of its claims, whether it is imported
+  before or after discovery; discovery skips a failing package it imports with a warning naming
+  the package and exception type. A backend that fails to import or raises while probing an
+  object-store root is reported by exception type and the next one is tried; one broken
+  package does not stop the others.
+
+If two installed packages claim the same `storage_format` with different modules, neither is
+used. The distribution scan order can depend on `sys.path`, so picking the first would mean
+the same set of installed packages reading a dataset differently on different machines.
+Opening a dataset in that format raises instead, naming every claimant (for an object-store
+root, the probe cannot check that format, so its error says the root could not be localized
+and includes the same text):
+
+```
+storage_format 'my_format' is claimed by more than one reader module, so which reader
+serves it is ambiguous:
+  lerobot_dataset_acme 1.2.0 -> lerobot_dataset_acme.reader
+  lerobot_dataset_robolake 0.4.1 -> lerobot_dataset_robolake.reader
+Uninstall all but one, or choose explicitly before opening the dataset:
+  from lerobot.datasets.storage import register_dataset_reader
+  register_dataset_reader("my_format", "<module>")
+```
+
+Only that format is affected — every other format, built-in ones included, keeps loading.
+
+If you would rather register explicitly — for a format defined in the same application that
+consumes it — call `register_dataset_reader("my_format", "my_package.my_reader")` before
+constructing the dataset, from code outside a `lerobot_dataset_*` module (a call made while
+such a module is imported is a claim, as described above). Automatic discovery covers the case
+where the code opening the dataset (`lerobot-dataset-viz`, `lerobot-train`, someone else's
+training script) has no reason to know your package exists.
