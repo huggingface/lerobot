@@ -33,6 +33,8 @@ class FeatureSpec:
 
     def __post_init__(self) -> None:
         """Convert `shape` and `names` to tuples and reject invalid metadata."""
+        if not isinstance(self.shape, (list, tuple)):
+            raise ValueError(f"Feature {self.name!r}: shape must be a list or tuple of dimensions.")
         object.__setattr__(self, "shape", tuple(self.shape))
         object.__setattr__(self, "names", tuple(self.names))
         if not isinstance(self.name, str) or not self.name.strip():
