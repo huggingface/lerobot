@@ -19,9 +19,8 @@ around the default pose, scaled velocities, ...) and reorders joints from robot 
 network was trained in. Its postprocessor maps the network's action back: reorder into robot order, then
 ``scales * a + offsets`` into absolute joint targets. Coefficients are always given in robot joint order.
 
-The map is :class:`~lerobot.processor.JointAffineProcessorStep`, which writes ``observation.state`` and the
-action. Each observation feature is renamed onto ``observation.state`` for its own step and renamed back, so
-a feature keeps its key and its own coefficients.
+The map is one :class:`~lerobot.processor.JointAffineProcessorStep` per observation feature, each writing
+its own key, and one for the action.
 """
 
 from __future__ import annotations
@@ -32,11 +31,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from lerobot.processor import (
-    JointAffineProcessorStep,
-    JointReorderProcessorStep,
-    RenameObservationsProcessorStep,
-)
+from lerobot.processor import JointAffineProcessorStep, JointReorderProcessorStep
 from lerobot.processor.converters import (
     observation_to_transition,
     policy_action_to_transition,
@@ -44,7 +39,6 @@ from lerobot.processor.converters import (
     transition_to_policy_action,
 )
 from lerobot.processor.pipeline import DataProcessorPipeline, ProcessorStep
-from lerobot.utils.constants import OBS_STATE
 
 ArrayLike = float | Sequence[float] | np.ndarray
 IndexOrder = Sequence[int] | np.ndarray
@@ -72,19 +66,6 @@ def _affine_lists(scales: ArrayLike, offsets: ArrayLike) -> tuple[list[float], l
     return scale.tolist(), offset.tolist()
 
 
-def _observation_affine(key: str, scales: ArrayLike, offsets: ArrayLike) -> list[ProcessorStep]:
-    """One feature's ``scales * x + offsets``, parked on ``observation.state`` while the step runs."""
-    scale, offset = _affine_lists(scales, offsets)
-    affine: ProcessorStep = JointAffineProcessorStep(scales=scale, offsets=offset)
-    if key == OBS_STATE:
-        return [affine]
-    return [
-        RenameObservationsProcessorStep(rename_map={key: OBS_STATE}),
-        affine,
-        RenameObservationsProcessorStep(rename_map={OBS_STATE: key}),
-    ]
-
-
 def make_controller_processors(
     observation_affine: Mapping[str, tuple[ArrayLike, ArrayLike]],
     action_affine: tuple[ArrayLike, ArrayLike],
@@ -97,7 +78,8 @@ def make_controller_processors(
 
     Args:
         observation_affine: For each observation key to map, its ``(scales, offsets)`` in robot joint order.
-            A scalar coefficient broadcasts to the other's length. The result is ``scales * x + offsets``.
+            A scalar coefficient broadcasts to the other's length; one of the two must be a sequence.
+            The result is ``scales * x + offsets``.
         action_affine: The action's ``(scales, offsets)`` in robot joint order, applied after reordering:
             ``scales * a + offsets``, the default pose plus the scaled residual.
         observation_order: For each observation key to reorder after the affine map, the robot index of each
@@ -108,15 +90,14 @@ def make_controller_processors(
         The preprocessor, from a dict of robot-state arrays to tensors in network order, and the
         postprocessor, from a network action tensor to absolute joint targets in robot order.
     """
-    if OBS_STATE in observation_affine and len(observation_affine) > 1:
-        raise ValueError(
-            "observation_affine cannot map observation.state together with other keys. "
-            "JointAffineProcessorStep maps one state vector, and the other keys borrow that name."
-        )
+    affine_steps: list[ProcessorStep] = []
+    for key, (scales, offsets) in observation_affine.items():
+        scale, offset = _affine_lists(scales, offsets)
+        affine_steps.append(JointAffineProcessorStep(scales=scale, offsets=offset, observation_key=key))
 
     preprocessor: DataProcessorPipeline[dict[str, Any], dict[str, Any]] = DataProcessorPipeline(
         steps=[
-            *_observation_steps(observation_affine),
+            *affine_steps,
             JointReorderProcessorStep(
                 observation_indices={
                     key: [int(i) for i in order] for key, order in (observation_order or {}).items()
@@ -140,10 +121,3 @@ def make_controller_processors(
         to_output=transition_to_policy_action,
     )
     return preprocessor, postprocessor
-
-
-def _observation_steps(observation_affine: Mapping[str, tuple[ArrayLike, ArrayLike]]) -> list[ProcessorStep]:
-    steps: list[ProcessorStep] = []
-    for key, (scales, offsets) in observation_affine.items():
-        steps.extend(_observation_affine(key, scales, offsets))
-    return steps
