@@ -486,7 +486,7 @@ class TrainPipelineConfig(HubMixin):
             if TRAIN_CONFIG_NAME in os.listdir(model_id):
                 config_file = os.path.join(model_id, TRAIN_CONFIG_NAME)
             else:
-                print(f"{TRAIN_CONFIG_NAME} not found in {Path(model_id).resolve()}")
+                raise FileNotFoundError(f"{TRAIN_CONFIG_NAME} not found in {Path(model_id).resolve()}")
         elif Path(model_id).is_file():
             config_file = model_id
         else:
