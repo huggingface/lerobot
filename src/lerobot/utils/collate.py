@@ -61,6 +61,16 @@ def lerobot_collate_fn(batch: list[dict[str, Any] | None]) -> dict[str, Any] | N
         }
         for sample in samples
     ]
+    # PyTorch uses the first mapping's keys and can silently discard extra
+    # fields from later samples. Reject either direction of a schema mismatch.
+    expected = tensorizable[0].keys()
+    for index, sample in enumerate(tensorizable[1:], start=1):
+        if sample.keys() != expected:
+            raise ValueError(
+                f"Inconsistent batch: sample {index} has missing keys "
+                f"{sorted(expected - sample.keys())} and unexpected keys "
+                f"{sorted(sample.keys() - expected)}."
+            )
     collated = default_collate(tensorizable)
     collated.update(preserved)
     return collated
