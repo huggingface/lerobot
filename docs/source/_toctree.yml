@@ -127,6 +127,8 @@
     title: Remote Inference
   - local: rtc
     title: Real-Time Chunking (RTC)
+  - local: kv_reuse
+    title: Inter-Frame KV Cache Reuse
   title: "Inference"
 - sections:
   - local: simulation
