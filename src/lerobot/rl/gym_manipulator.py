@@ -643,14 +643,16 @@ def control_loop(
 
     dataset = None
     if cfg.mode == "record":
-        if teleop_device:
-            action_features = teleop_device.action_features
-        else:
-            action_features = {
-                "dtype": "float32",
-                "shape": (4,),
-                "names": ["delta_x", "delta_y", "delta_z", "gripper"],
-            }
+        # Match the packed vector produced by InterventionActionProcessorStep,
+        # rather than the teleoperator's per-channel hardware features.
+        action_names = ["delta_x", "delta_y", "delta_z"]
+        if use_gripper:
+            action_names.append("gripper")
+        action_features = {
+            "dtype": "float32",
+            "shape": (len(action_names),),
+            "names": action_names,
+        }
         features = {
             ACTION: action_features,
             REWARD: {"dtype": "float32", "shape": (1,), "names": None},
