@@ -72,7 +72,7 @@ from lerobot.robots import Robot, make_robot_from_config
 from lerobot.robots.sim_robot import SimRobot
 from lerobot.robots.utils import check_control_rate
 from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
-from lerobot.utils.constants import OBS_STATE
+from lerobot.utils.constants import HF_LEROBOT_HOME, OBS_STATE
 from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features
 from lerobot.utils.import_utils import _peft_available, require_package
 
@@ -439,7 +439,9 @@ def _build_rollout_dataset(cfg: RolloutConfig, robot: Robot, dataset_features: d
         if cfg.resume:
             dataset = LeRobotDataset.resume(
                 cfg.dataset.repo_id,
-                root=cfg.dataset.root,
+                root=cfg.dataset.root
+                if cfg.dataset.root is not None
+                else HF_LEROBOT_HOME / cfg.dataset.repo_id,
                 batch_encoding_size=cfg.dataset.video_encoding_batch_size,
                 rgb_encoder=cfg.dataset.rgb_encoder,
                 depth_encoder=cfg.dataset.depth_encoder,
