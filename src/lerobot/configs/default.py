@@ -116,6 +116,8 @@ class DatasetConfig:
             )
         if not (0.0 <= self.eval_split < 1.0):
             raise ValueError(f"eval_split must be in [0.0, 1.0), got {self.eval_split}")
+        if self.eval_split_seed is not None and self.eval_split == 0.0:
+            raise ValueError("dataset.eval_split_seed requires dataset.eval_split > 0.0.")
         self.streaming_sampling_strategy = StreamingSamplingStrategy(self.streaming_sampling_strategy)
         if self.streaming_episode_pool_size is not None and self.streaming_episode_pool_size <= 0:
             raise ValueError("streaming_episode_pool_size must be positive")
