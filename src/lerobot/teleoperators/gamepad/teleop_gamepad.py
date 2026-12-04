@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lerobot.lerobot_types import RobotAction
-from lerobot.utils.decorators import check_if_not_connected
+from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 
 from ..teleoperator import Teleoperator
@@ -67,8 +67,8 @@ class GamepadTeleop(Teleoperator):
         self.hidapi_fallback = config.hidapi_fallback
         if sys.platform == "darwin" and not self.hidapi_fallback:
             logger.warning(
-                "On macOS, pygame may not reliably detect input from some controllers. "
-                "If you experience issues, set `hidapi_fallback=true`."
+                "On macOS, gamepad detection depends on the pygame/SDL version and controller mapping. "
+                "The hidapi_fallback backend requires a compatible Logitech RumblePad 2 report layout."
             )
 
     @property
@@ -82,6 +82,7 @@ class GamepadTeleop(Teleoperator):
     def feedback_features(self) -> dict:
         return {}
 
+    @check_if_already_connected
     def connect(self, calibrate: bool = True) -> None:
         if self.hidapi_fallback:
             from .gamepad_utils import GamepadControllerHID
@@ -91,10 +92,16 @@ class GamepadTeleop(Teleoperator):
             from .gamepad_utils import GamepadController
 
             self.gamepad = GamepadController(right_stick_axis=self.right_stick_axis)
-        self.gamepad.start()
-        if not self.gamepad.running:
-            self.disconnect()
-            raise DeviceNotConnectedError("No gamepad connected. Check the controller connection.")
+        try:
+            self.gamepad.start()
+            if not self.gamepad.running:
+                raise DeviceNotConnectedError("No gamepad connected. Check the controller connection.")
+        except BaseException:
+            try:
+                self.disconnect()
+            except Exception:
+                logger.exception("Failed to clean up gamepad connection")
+            raise
 
     @check_if_not_connected
     def get_action(self) -> RobotAction:
@@ -169,9 +176,9 @@ class GamepadTeleop(Teleoperator):
 
     def disconnect(self) -> None:
         """Disconnect from the gamepad."""
-        if self.gamepad is not None:
-            self.gamepad.stop()
-            self.gamepad = None
+        gamepad, self.gamepad = self.gamepad, None
+        if gamepad is not None:
+            gamepad.stop()
 
     @property
     def is_connected(self) -> bool:

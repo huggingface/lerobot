@@ -26,14 +26,6 @@ pytest.importorskip("av", reason="av is required (install lerobot[dataset])")
 
 from lerobot.datasets import LeRobotDataset
 from lerobot.envs.configs import GripperConfig, HILSerlProcessorConfig, HILSerlRobotEnvConfig
-from lerobot.processor import (
-    AddBatchDimensionProcessorStep,
-    AddTeleopActionAsComplimentaryDataStep,
-    AddTeleopEventsAsInfoStep,
-    DataProcessorPipeline,
-    InterventionActionProcessorStep,
-    identity_transition,
-)
 from lerobot.rl import gym_manipulator
 from lerobot.teleoperators.gamepad import GamepadTeleop
 from lerobot.teleoperators.utils import TeleopEvents
@@ -42,10 +34,12 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 pytestmark = pytest.mark.dataset
 
 
-@pytest.mark.parametrize("use_gripper", [False, True])
-@pytest.mark.parametrize("schema", ["channels", "packed"])
+@pytest.mark.parametrize(
+    "schema,use_gripper",
+    [("channels", False), ("channels", True), ("channels", None), ("packed", False), ("packed", True)],
+)
 def test_record_packs_processed_gamepad_action(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_gripper: bool, schema: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_gripper: bool | None, schema: str
 ) -> None:
     """Record real dataset frames regardless of the teleoperator's feature schema."""
     # Keep a gripper channel on the device even when the HIL processor disables it:
@@ -64,32 +58,25 @@ def test_record_packs_processed_gamepad_action(
 
     observation = {OBS_STATE: torch.tensor([1.0, 2.0])}
     env = Mock(spec=gym.Env)
+    env.robot = Mock()
+    env.robot.bus.motors = {"joint": None}
     env.reset.return_value = (observation, {})
     env.step.return_value = (observation, 0.0, True, False, {})
-    env_processor = DataProcessorPipeline(
-        steps=[AddBatchDimensionProcessorStep()],
-        to_transition=identity_transition,
-        to_output=identity_transition,
-    )
-    action_processor = DataProcessorPipeline(
-        steps=[
-            AddTeleopActionAsComplimentaryDataStep(teleop_device=teleop),
-            AddTeleopEventsAsInfoStep(teleop_device=teleop),
-            InterventionActionProcessorStep(use_gripper=use_gripper),
-        ],
-        to_transition=identity_transition,
-        to_output=identity_transition,
-    )
     root = tmp_path / "recording"
     cfg = gym_manipulator.GymManipulatorConfig(
         env=HILSerlRobotEnvConfig(
-            fps=30, processor=HILSerlProcessorConfig(gripper=GripperConfig(use_gripper=use_gripper))
+            fps=30,
+            processor=HILSerlProcessorConfig(
+                gripper=None if use_gripper is None else GripperConfig(use_gripper=use_gripper),
+                max_gripper_pos=None,
+            ),
         ),
         dataset=gym_manipulator.DatasetConfig(
             repo_id="test/gamepad", task="Move the arm", root=str(root), num_episodes_to_record=1
         ),
         mode="record",
     )
+    env_processor, action_processor = gym_manipulator.make_processors(env, teleop, cfg.env)
     datasets: list[LeRobotDataset] = []
     create_dataset = LeRobotDataset.create
 
@@ -106,8 +93,8 @@ def test_record_packs_processed_gamepad_action(
         for dataset in datasets:
             dataset.finalize()
 
-    names = ["delta_x", "delta_y", "delta_z"] + (["gripper"] if use_gripper else [])
-    expected_action = torch.tensor([0.1, -0.2, 0.3] + ([2.0] if use_gripper else []))
+    names = ["delta_x", "delta_y", "delta_z"] + (["gripper"] if use_gripper is not False else [])
+    expected_action = torch.tensor([0.1, -0.2, 0.3] + ([2.0] if use_gripper is not False else []))
     recorded = LeRobotDataset(cfg.dataset.repo_id, root=root)
     assert recorded.features[ACTION] == {"dtype": "float32", "shape": (len(names),), "names": names}
     assert recorded.num_episodes == 1

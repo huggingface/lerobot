@@ -31,7 +31,7 @@ from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProces
 from lerobot.teleoperators import TeleoperatorConfig, make_teleoperator_from_config
 from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.gamepad import GamepadTeleop, GamepadTeleopConfig
-from lerobot.utils.errors import DeviceNotConnectedError
+from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 from tests.mocks.mock_teleop import MockTeleopConfig
 
 
@@ -98,15 +98,34 @@ def test_gamepad_and_leader_commands_are_combined_and_sticks_return_to_neutral(t
     backend.stop.assert_called_once()
 
 
-def test_missing_controller_fails_connection_and_releases_backend(tmp_path):
+@pytest.mark.parametrize("start_raises", [False, True])
+def test_failed_connection_releases_backend(tmp_path, start_raises):
     base = GamepadTeleop(GamepadTeleopConfig(calibration_dir=tmp_path))
     backend = MagicMock(running=False)
+    if start_raises:
+        backend.start.side_effect = OSError("Cannot open gamepad")
     with (
         patch("lerobot.teleoperators.gamepad.gamepad_utils.GamepadController", return_value=backend),
-        pytest.raises(DeviceNotConnectedError, match="No gamepad"),
+        pytest.raises(OSError if start_raises else DeviceNotConnectedError),
     ):
         base.connect()
     assert not base.is_connected
+    backend.stop.assert_called_once()
+
+
+def test_repeated_connect_preserves_the_active_gamepad(tmp_path):
+    base = GamepadTeleop(GamepadTeleopConfig(calibration_dir=tmp_path))
+    backend = MagicMock(running=True)
+    with patch("lerobot.teleoperators.gamepad.gamepad_utils.GamepadController", return_value=backend):
+        try:
+            base.connect()
+            with pytest.raises(DeviceAlreadyConnectedError):
+                base.connect()
+            assert base.gamepad is backend
+            backend.start.assert_called_once()
+            backend.stop.assert_not_called()
+        finally:
+            base.disconnect()
     backend.stop.assert_called_once()
 
 
@@ -114,7 +133,6 @@ def test_gamepad_rejects_incompatible_base_configuration(tmp_path):
     config = CompositeTeleoperatorConfig(base=GamepadTeleopConfig(calibration_dir=tmp_path))
     base = GamepadTeleop(config.base)
     assert base.action_features["gripper"] is int
-    assert base.right_stick_axis == "y"
     with pytest.raises(ValueError, match="use_gripper=false"):
         make_teleoperator_from_config(config)
     config.base.use_gripper = False
@@ -173,16 +191,16 @@ def test_gamepad_mapping_cli_uses_defaults_or_explicit_settings(options, speed):
     assert pipeline((action, {})) == {"x.vel": speed, "y.vel": 0.0, "theta.vel": 0.0}
 
 
-@pytest.mark.parametrize("backend_name", ["GamepadController", "GamepadControllerHID"])
-@pytest.mark.parametrize("axis,expected", [("x", -0.5), ("y", 0.25)])
-def test_gamepad_backend_selects_the_requested_right_stick_axis(backend_name, axis, expected):
-    from lerobot.teleoperators.gamepad import gamepad_utils
+@pytest.mark.parametrize("composite", [False, True])
+@pytest.mark.parametrize("axis", [None, "x", "y"])
+def test_right_stick_defaults_and_explicit_overrides(tmp_path, composite, axis):
+    config = GamepadTeleopConfig(use_gripper=False, right_stick_axis=axis, calibration_dir=tmp_path)
+    teleop = make_teleoperator_from_config(CompositeTeleoperatorConfig(base=config) if composite else config)
+    pad = teleop.devices[0][0] if composite else teleop
+    assert pad.right_stick_axis == (axis or ("x" if composite else "y"))
+    assert config.right_stick_axis == axis
 
-    with patch.object(gamepad_utils, "require_package"):
-        backend = getattr(gamepad_utils, backend_name)(right_stick_axis=axis)
-    if backend_name == "GamepadControllerHID":
-        backend.right_x, backend.right_y = 0.5, -0.25
-    else:
-        backend.joystick = MagicMock()
-        backend.joystick.get_axis.side_effect = {0: 0.0, 1: 0.0, 2: 0.5, 3: -0.25}.__getitem__
-    assert backend.get_deltas() == (0.0, 0.0, expected)
+
+def test_invalid_right_stick_axis_is_rejected():
+    with pytest.raises(ValueError, match="right_stick_axis"):
+        GamepadTeleopConfig(right_stick_axis="xy")

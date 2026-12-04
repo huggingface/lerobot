@@ -26,5 +26,11 @@ class GamepadTeleopConfig(TeleoperatorConfig):
     use_gripper: bool = True
     # Use hidapi instead of pygame for controllers that pygame cannot detect reliably.
     hidapi_fallback: bool = False
-    # None selects vertical for end-effector control, horizontal for a mobile base.
+    # Physical right-stick axis supplying delta_z: "x" is horizontal, "y" is vertical.
+    # None defaults to "y" for standalone end-effector Z motion, or "x" for composite base yaw.
+    # The left stick always supplies delta_x/delta_y; this setting does not select robot axes.
     right_stick_axis: Literal["x", "y"] | None = None
+
+    def __post_init__(self) -> None:
+        if self.right_stick_axis not in (None, "x", "y"):
+            raise ValueError("right_stick_axis must be 'x', 'y', or None.")
