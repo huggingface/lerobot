@@ -13,26 +13,35 @@
 # limitations under the License.
 
 import importlib
+from typing import cast
 
+from lerobot.utils.import_utils import make_device_from_device_class
+
+from .configs import ControllerConfig
 from .controller import Controller
 
-# The controllers of each robot type, by class name, with the module defining each. A module is imported
-# only when its controller is selected, so a robot does not pull in every controller's dependencies.
-CONTROLLERS: dict[str, dict[str, str]] = {
-    "unitree_g1": {
-        "GrootLocomotionController": "lerobot.controllers.unitree_g1.gr00t_locomotion",
-        "HolosomaLocomotionController": "lerobot.controllers.unitree_g1.holosoma_locomotion",
-        "SonicWholeBodyController": "lerobot.controllers.unitree_g1.sonic_whole_body",
-    },
+# The class implementing each built-in controller config type, with the module defining it. A module
+# is imported only when its controller is selected, so building a config (or a robot without a
+# controller) does not pull in a controller's dependencies.
+CONTROLLERS: dict[str, tuple[str, str]] = {
+    "gr00t_locomotion": ("lerobot.controllers.unitree_g1.gr00t_locomotion", "GrootLocomotionController"),
+    "holosoma_locomotion": (
+        "lerobot.controllers.unitree_g1.holosoma_locomotion",
+        "HolosomaLocomotionController",
+    ),
+    "sonic_whole_body": ("lerobot.controllers.unitree_g1.sonic_whole_body", "SonicWholeBodyController"),
 }
 
 
-def make_robot_controller(robot_type: str, name: str) -> Controller:
-    """Instantiate the controller `name` of a robot type, e.g. `make_robot_controller("unitree_g1", "SonicWholeBodyController")`."""
-    controllers = CONTROLLERS.get(robot_type)
-    if controllers is None:
-        raise ValueError(f"{robot_type} has no controllers. Robots with controllers: {sorted(CONTROLLERS)}")
-    module_path = controllers.get(name)
-    if module_path is None:
-        raise ValueError(f"Unknown controller for {robot_type}: {name!r}. Available: {list(controllers)}")
-    return getattr(importlib.import_module(module_path), name)()
+def make_controller(config: ControllerConfig) -> Controller:
+    """Instantiate the controller `config` describes, e.g. `make_controller(SonicWholeBodyConfig())`.
+
+    Third-party controller configs registered through plugins resolve to the class named next to
+    them, the way robots and teleoperators do.
+    """
+    entry = CONTROLLERS.get(config.type)
+    if entry is None:
+        return cast(Controller, make_device_from_device_class(config))
+    module_path, class_name = entry
+    controller_cls = getattr(importlib.import_module(module_path), class_name)
+    return cast(Controller, controller_cls(config))

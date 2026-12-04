@@ -44,6 +44,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
     get_gravity_orientation,
 )
 
+from ..configs import SonicWholeBodyConfig
 from ..controller import Controller
 from ..history import FrameHistory
 from ..hub import load_onnx_policy
@@ -61,9 +62,6 @@ HISTORY_LEN = 10  # proprioception frames the decoder conditions on
 TOKEN_ACTION_PREFIX = "motion_token"  # nosec B105 - feature-key prefix, not a secret
 TOKEN_STATE_PREFIX = TOKEN_ACTION_PREFIX
 
-# SONIC decoder checkpoint. Deploy constants (kp/kd, default_angles, action_scale,
-# neutral_token) are baked into the ONNX metadata; see upload_sonic_decoder.py.
-DEFAULT_SONIC_REPO_ID = "lerobot/sonic_decoder"
 # token + HISTORY_LEN frames of (angular velocity, joint pos, joint vel, last action) + gravity
 DECODER_INPUT_DIM = TOKEN_DIM + HISTORY_LEN * (3 + 3 * NUM_MOTORS) + HISTORY_LEN * 3  # 994
 
@@ -75,8 +73,8 @@ POLICY_FILES = {
 
 
 def load_policy(
-    repo_id: str = DEFAULT_SONIC_REPO_ID,
-    policy_type: str = "default",
+    repo_id: str = SonicWholeBodyConfig.repo_id,
+    policy_type: str = SonicWholeBodyConfig.policy_type,
 ) -> tuple[ort.InferenceSession, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Load the SONIC decoder and its baked-in deploy constants from ONNX metadata.
 
@@ -108,9 +106,10 @@ class SonicWholeBodyController(Controller):
     # Re-sending the last token keeps the decoder balancing, unlike a held joystick velocity.
     supports_position_hold = True
 
-    def __init__(self, policy_type: str = "default"):
+    def __init__(self, config: SonicWholeBodyConfig | None = None):
+        config = config if config is not None else SonicWholeBodyConfig()
         self.decoder, self.kp, self.kd, self.default_angles, self.action_scale, self.neutral_token = (
-            load_policy(policy_type=policy_type)
+            load_policy(repo_id=config.repo_id, policy_type=config.policy_type)
         )
         self.decoder_input = self.decoder.get_inputs()[0].name
 

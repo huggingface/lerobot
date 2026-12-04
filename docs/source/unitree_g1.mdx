@@ -97,10 +97,10 @@ lerobot-teleoperate \
   --teleop.id=wbc_unitree \
   --robot.cameras='{"global_view": {"type": "zmq", "server_address": "localhost", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30, "warmup_s": 5}}' \
   --display_data=true \
-  --robot.controller=GrootLocomotionController
+  --robot.controller.type=gr00t_locomotion
 ```
 
-This will launch a [MuJoCo sim instance](https://huggingface.co/lerobot/unitree-g1-mujoco/tree/main) for the G1. You can connect a gamepad to your machine before launching in order to control the robot's locomotion in sim. We support both [HolosomaLocomotionController](https://github.com/amazon-far/holosoma) and [GrootLocomotionController](https://github.com/NVlabs/GR00T-WholeBodyControl) via `--robot.controller`.
+This will launch a [MuJoCo sim instance](https://huggingface.co/lerobot/unitree-g1-mujoco/tree/main) for the G1. You can connect a gamepad to your machine before launching in order to control the robot's locomotion in sim. We support both [HolosomaLocomotionController](https://github.com/amazon-far/holosoma) and [GrootLocomotionController](https://github.com/NVlabs/GR00T-WholeBodyControl) via `--robot.controller.type`.
 
 - Press `9` to release the robot
 - Press `7` / `8` to increase / decrease waist height
@@ -115,7 +115,7 @@ lerobot-teleoperate \
   --robot.is_simulation=true \
   --robot.end_effector=dex3 \
   --teleop.id=wbc_unitree \
-  --robot.controller=GrootLocomotionController
+  --robot.controller.type=gr00t_locomotion
 ```
 
 The sim publishes the model's cameras over ZMQ on `--robot.sim_camera_port` (5555 by default), which is where the `zmq` cameras in `--robot.cameras` read them from. Pass `--robot.sim_publish_images=false` to open MuJoCo's interactive window instead: the sim renders either its cameras or its window, never both, since the offscreen contexts belong to the thread that creates them rather than to the viewer's. `--robot.sim_onscreen` names that choice outright rather than leaving it to the cameras, and asking for both is refused; set it and `--robot.sim_publish_images` both false to render neither, which is what a machine with no display can do.
@@ -230,7 +230,7 @@ ssh unitree@<ROBOT_WIFI_IP>
 
 ### Input Devices and Whole-Body Controllers
 
-Here, **controller** refers to the robot's whole-body control policy selected with `--robot.controller`, such as GR00T, Holosoma, or SONIC. The Unitree wireless remote and the exoskeleton thumbsticks are **input devices**.
+Here, **controller** refers to the robot's whole-body control policy selected with `--robot.controller.type`, such as GR00T, Holosoma, or SONIC. The Unitree wireless remote and the exoskeleton thumbsticks are **input devices**.
 
 The G1 teleoperator represents their axes and buttons as `JoystickState`.
 
@@ -260,10 +260,10 @@ lerobot-teleoperate \
   --teleop.id=wbc_unitree \
   --robot.cameras='{"global_view": {"type": "zmq", "server_address": "<ROBOT_IP>", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30}}' \
   --display_data=true \
-  --robot.controller=HolosomaLocomotionController
+  --robot.controller.type=holosoma_locomotion
 ```
 
-We support both [GrootLocomotionController](https://github.com/NVlabs/GR00T-WholeBodyControl) and [HolosomaLocomotionController](https://github.com/amazon-far/holosoma) via `--robot.controller`.
+We support both [GrootLocomotionController](https://github.com/NVlabs/GR00T-WholeBodyControl) and [HolosomaLocomotionController](https://github.com/amazon-far/holosoma) via `--robot.controller.type`.
 
 ---
 
@@ -344,7 +344,7 @@ lerobot-rollout \
   --policy.device=cuda \
   --robot.type=unitree_g1 \
   --robot.is_simulation=false \
-  --robot.controller=HolosomaLocomotionController \
+  --robot.controller.type=holosoma_locomotion \
   --robot.cameras='{"global_view": {"type": "zmq", "server_address": "<ROBOT_IP>", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30}}' \
   --task="task_description" \
   --duration=1000 \
@@ -365,7 +365,7 @@ SONIC has a separate retained-token contract described below.
 
 LeRobot now ports the **decoder** half of NVIDIA's [SONIC](https://nvlabs.github.io/GEAR-SONIC/) whole-body deploy stack as the `SonicWholeBodyController`. Instead of commanding joints, the policy outputs a 64-D **latent motion token** (`motion_token.{i}.pos`) each tick; the SONIC decoder maps that token plus recent proprioception history onto a residual action that is scaled and added to the standing pose, producing 50 Hz joint-position targets for all 29 DoF.
 
-The controller loads its ONNX decoder and all deploy constants (PD gains, `default_angles`, `action_scale`, and the neutral token) from [`lerobot/sonic_decoder`](https://huggingface.co/lerobot/sonic_decoder). The repo also ships a distilled low-latency decoder, selectable with the controller's `policy_type="low_latency"` argument (defaults to `"default"`).
+The controller loads its ONNX decoder and all deploy constants (PD gains, `default_angles`, `action_scale`, and the neutral token) from [`lerobot/sonic_decoder`](https://huggingface.co/lerobot/sonic_decoder). The repo also ships a distilled low-latency decoder, selectable with `--robot.controller.policy_type=low_latency` (defaults to `default`).
 
 ### Test in Simulation
 
@@ -378,7 +378,7 @@ lerobot-rollout \
   --policy.device=cuda \
   --robot.type=unitree_g1 \
   --robot.is_simulation=true \
-  --robot.controller=SonicWholeBodyController \
+  --robot.controller.type=sonic_whole_body \
   --robot.cameras='{"ego_view": {"type": "zmq", "server_address": "localhost", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30, "warmup_s": 15}}'
 ```
 
@@ -423,7 +423,7 @@ lerobot-rollout \
   --robot.type=unitree_g1 \
   --robot.is_simulation=false \
   --robot.robot_ip=127.0.0.1 \
-  --robot.controller=SonicWholeBodyController \
+  --robot.controller.type=sonic_whole_body \
   --robot.cameras='{"ego_view": {"type": "zmq", "server_address": "127.0.0.1", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30, "warmup_s": 5}}' \
   --task='walk forward' \
   --fps=30 \

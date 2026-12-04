@@ -14,12 +14,42 @@
 
 """Whole-body and locomotion controllers, and the ``ControlledRobot`` that runs them.
 
-One subpackage per robot. Controllers are imported by name when selected, so importing this package
-does not pull in a controller's dependencies (onnxruntime, checkpoints).
+One subpackage per robot. Controllers are imported by config type when selected, so importing this
+package does not pull in a controller's dependencies (onnxruntime, checkpoints).
 """
 
-from .controlled_robot import ControlledRobot, LowLevelControl
-from .controller import Controller
-from .factory import CONTROLLERS, make_robot_controller
+from typing import TYPE_CHECKING, Any
 
-__all__ = ["CONTROLLERS", "ControlledRobot", "LowLevelControl", "Controller", "make_robot_controller"]
+from .configs import (
+    ControllerConfig,
+    GrootLocomotionConfig,
+    HolosomaLocomotionConfig,
+    SonicWholeBodyConfig,
+)
+from .controller import Controller
+from .factory import CONTROLLERS, make_controller
+
+if TYPE_CHECKING:
+    from .controlled_robot import ControlledRobot, LowLevelControl
+
+__all__ = [
+    "CONTROLLERS",
+    "ControlledRobot",
+    "Controller",
+    "ControllerConfig",
+    "GrootLocomotionConfig",
+    "HolosomaLocomotionConfig",
+    "LowLevelControl",
+    "SonicWholeBodyConfig",
+    "make_controller",
+]
+
+
+def __getattr__(name: str) -> Any:
+    # ControlledRobot imports lerobot.robots, whose configs import this package: resolving it
+    # lazily keeps the configs importable while lerobot.robots.config is still being defined.
+    if name in ("ControlledRobot", "LowLevelControl"):
+        from . import controlled_robot
+
+        return getattr(controlled_robot, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

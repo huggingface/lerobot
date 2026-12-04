@@ -281,31 +281,41 @@ class TestInitialState:
 
 
 class TestMakeController:
-    def test_unknown_name_raises(self):
-        from lerobot.controllers import make_robot_controller
+    def test_builtin_controllers_are_registered(self):
+        from lerobot.controllers import CONTROLLERS, ControllerConfig
 
-        with pytest.raises(ValueError, match="Unknown controller") as excinfo:
-            make_robot_controller("unitree_g1", "NotAController")
-        # The error should tell the user what they can pick instead.
-        assert "SonicWholeBodyController" in str(excinfo.value)
+        registered = set(ControllerConfig.get_known_choices())
+        assert set(CONTROLLERS) <= registered
+        assert "sonic_whole_body" in registered
 
-    def test_robot_without_controllers_raises(self):
-        from lerobot.controllers import make_robot_controller
+    def test_builtin_config_resolves_its_class(self, monkeypatch):
+        """The factory imports the module named for the config type and passes it the config."""
+        import lerobot.controllers.factory as factory_module
+        from lerobot.controllers import GrootLocomotionConfig, make_controller
 
-        with pytest.raises(ValueError, match="has no controllers"):
-            make_robot_controller("so101_follower", "SonicWholeBodyController")
+        config = GrootLocomotionConfig()
+        built = MagicMock()
+        module = SimpleNamespace(GrootLocomotionController=MagicMock(return_value=built))
+        imported = []
+        monkeypatch.setattr(
+            factory_module.importlib, "import_module", lambda path: imported.append(path) or module
+        )
+
+        assert make_controller(config) is built
+        assert imported == ["lerobot.controllers.unitree_g1.gr00t_locomotion"]
+        module.GrootLocomotionController.assert_called_once_with(config)
 
     def test_config_controller_builds_a_controlled_robot(self, make_robot):
-        from lerobot.controllers import ControlledRobot
+        from lerobot.controllers import ControlledRobot, GrootLocomotionConfig
         from lerobot.robots.utils import make_robot_from_config
 
         factory, _ = make_robot
         config = factory().config
-        config.controller = "GrootLocomotionController"
+        config.controller = GrootLocomotionConfig()
         controller = LocomotionOnlyController()
-        with patch("lerobot.controllers.make_robot_controller", return_value=controller) as make:
+        with patch("lerobot.controllers.make_controller", return_value=controller) as make:
             robot = make_robot_from_config(config)
-        make.assert_called_once_with("unitree_g1", "GrootLocomotionController")
+        make.assert_called_once_with(config.controller)
         assert isinstance(robot, ControlledRobot)
         assert robot.controller is controller
 

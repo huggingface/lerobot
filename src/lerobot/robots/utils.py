@@ -26,14 +26,13 @@ logger = logging.getLogger(__name__)
 
 
 def make_robot_from_config(config: RobotConfig) -> Robot:
-    """Build the robot `config` describes, run by the controller it names (`--robot.controller=...`), if any."""
+    """Build the robot `config` describes, run by the controller it selects (`--robot.controller.type=...`), if any."""
     robot = _make_robot(config)
-    controller_name = getattr(config, "controller", None)
-    if controller_name is None:
+    if config.controller is None:
         return robot
-    from lerobot.controllers import ControlledRobot, make_robot_controller
+    from lerobot.controllers import ControlledRobot, make_controller
 
-    return ControlledRobot(robot, make_robot_controller(config.type, controller_name))
+    return ControlledRobot(robot, make_controller(config.controller))
 
 
 def _make_robot(config: RobotConfig) -> Robot:

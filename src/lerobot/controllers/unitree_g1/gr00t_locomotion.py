@@ -27,6 +27,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
     G1_29_JointIndex,
 )
 
+from ..configs import GrootLocomotionConfig
 from ..controller import Controller
 from ..history import FrameHistory
 from ..hub import load_onnx_policy
@@ -50,11 +51,8 @@ DOF_VEL_SCALE: float = 0.05
 CMD_SCALE: list[float] = [2.0, 2.0, 0.25]
 
 
-DEFAULT_GROOT_REPO_ID = "nepyope/GR00T-WholeBodyControl_g1"
-
-
 def load_groot_policies(
-    repo_id: str = DEFAULT_GROOT_REPO_ID,
+    repo_id: str = GrootLocomotionConfig.repo_id,
 ) -> tuple[ort.InferenceSession, ort.InferenceSession]:
     """Load GR00T dual-policy system (Balance + Walk) from the hub.
 
@@ -74,9 +72,10 @@ class GrootLocomotionController(Controller):
     action_ft = dict.fromkeys(REMOTE_KEYS, float)
     passthrough = True
 
-    def __init__(self):
+    def __init__(self, config: GrootLocomotionConfig | None = None):
+        config = config if config is not None else GrootLocomotionConfig()
         # Load policies
-        self.policy_balance, self.policy_walk = load_groot_policies()
+        self.policy_balance, self.policy_walk = load_groot_policies(config.repo_id)
 
         self.default_angles = GROOT_DEFAULT_ANGLES
         self.cmd = np.array([0.0, 0.0, 0.0], dtype=np.float32)  # vx, vy, theta_dot

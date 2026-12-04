@@ -27,6 +27,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
     G1_29_JointIndex,
 )
 
+from ..configs import HolosomaLocomotionConfig
 from ..controller import Controller
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
@@ -51,9 +52,6 @@ DOF_POS_SCALE = 1.0
 DOF_VEL_SCALE = 0.05
 GAIT_PERIOD = 0.5
 
-
-DEFAULT_HOLOSOMA_REPO_ID = "nepyope/holosoma_locomotion"
-
 # Policy filename mapping
 POLICY_FILES = {
     "fastsac": "fastsac_g1_29dof.onnx",
@@ -62,8 +60,8 @@ POLICY_FILES = {
 
 
 def load_policy(
-    repo_id: str = DEFAULT_HOLOSOMA_REPO_ID,
-    policy_type: str = "fastsac",
+    repo_id: str = HolosomaLocomotionConfig.repo_id,
+    policy_type: str = HolosomaLocomotionConfig.policy_type,
 ) -> tuple[ort.InferenceSession, np.ndarray, np.ndarray]:
     """Load Holosoma locomotion policy and extract KP/KD from metadata.
 
@@ -89,9 +87,10 @@ class HolosomaLocomotionController(Controller):
     action_ft = dict.fromkeys(REMOTE_KEYS, float)
     passthrough = True
 
-    def __init__(self):
+    def __init__(self, config: HolosomaLocomotionConfig | None = None):
+        config = config if config is not None else HolosomaLocomotionConfig()
         # Load policy and gains
-        self.policy, self.kp, self.kd = load_policy()
+        self.policy, self.kp, self.kd = load_policy(config.repo_id, config.policy_type)
 
         self.default_angles = DEFAULT_ANGLES
         self.cmd = np.zeros(3, dtype=np.float32)
