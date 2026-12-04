@@ -14,8 +14,8 @@
 
 """The interface of the controllers a ``ControlledRobot`` runs."""
 
+import abc
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
 
 import numpy as np
 
@@ -42,34 +42,53 @@ class LowLevelState:
     """(3,) gravity direction in the base frame."""
 
 
-@runtime_checkable
-class Controller(Protocol):
+class Controller(abc.ABC):
     """A controller driving a robot's joints from its own thread, at its own rate.
 
     Each tick, ``ControlledRobot`` hands the controller the robot's latest :class:`LowLevelState`
     plus a snapshot of the last command, and writes the joint targets it returns (G1:
-    ``<joint>.q``).
-
-    Controllers may also expose any of the following, which ``ControlledRobot`` picks up when present:
-
-    - ``action_ft``: the command features callers send (SONIC's 64-D token, GR00T's joystick).
-    - ``passthrough``: ``True`` when callers keep commanding the joints the controller leaves to them
-      (the G1's arms under a locomotion controller); they then join the action features.
-    - ``observation_ft`` / ``observation_state()``: a proprioceptive state that replaces the robot's
-      own (SONIC echoes its last token), and its current values.
-    - ``kp`` / ``kd``: PD gains written with the targets, and the robot's gains while it runs.
-    - ``default_angles``: the home pose the robot eases into on connect and reset.
-    - ``supports_position_hold``: ``True`` when re-sending the last command holds the robot (SONIC's
-      token keeps the decoder balancing; joystick velocities would keep it walking).
+    ``<joint>.q``). The class attributes below are defaults; subclasses override the ones they
+    use, as class or instance attributes. Arrays are in the robot's canonical joint order (the
+    order of ``read_state().q``).
     """
 
     control_dt: float
     """Control period in seconds; sets the rate of the controller thread."""
 
+    action_ft: dict[str, type] = {}
+    """The command features callers send (SONIC's 64-D token, GR00T's joystick)."""
+
+    passthrough: bool = False
+    """True when callers keep commanding the joints the controller leaves to them (the G1's arms
+    under a locomotion controller); they then join the action features."""
+
+    observation_ft: dict[str, type] | None = None
+    """A proprioceptive state replacing the robot's own (SONIC echoes its last token), or None."""
+
+    kp: np.ndarray | None = None
+    """PD position gains written with the targets, and the robot's gains while the controller
+    runs, or None for the robot's own."""
+
+    kd: np.ndarray | None = None
+    """PD damping gains, paired with ``kp``."""
+
+    default_angles: np.ndarray | None = None
+    """The home pose the robot eases into on connect and reset, or None for the robot's own."""
+
+    supports_position_hold: bool = False
+    """True when re-sending the last command holds the robot (SONIC's token keeps the decoder
+    balancing; joystick velocities would keep it walking)."""
+
+    def observation_state(self) -> dict[str, float]:
+        """The current values of ``observation_ft``; empty when the controller declares none."""
+        return {}
+
+    @abc.abstractmethod
     def run_step(self, action: dict, state: LowLevelState) -> dict[str, float]:
         """Map one low-level state plus the last command into absolute joint targets."""
         ...
 
+    @abc.abstractmethod
     def reset(self) -> None:
         """Drop per-episode state, e.g. history buffers and held commands."""
         ...

@@ -30,6 +30,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from lerobot.controllers import Controller
 from lerobot.robots.unitree_g1.config_unitree_g1 import UnitreeG1Config
 from lerobot.robots.unitree_g1.g1_utils import (
     NUM_MOTORS,
@@ -46,7 +47,7 @@ TOKEN_DIM = 64
 # ---------------------------------------------------------------------------
 
 
-class TokenController:
+class TokenController(Controller):
     """Stand-in for SonicWholeBodyController: declares its own action and proprio spaces."""
 
     control_dt = 0.02
@@ -70,7 +71,7 @@ class TokenController:
         return dict.fromkeys(self.observation_ft, 0.0)
 
 
-class LocomotionOnlyController:
+class LocomotionOnlyController(Controller):
     """Stand-in for GR00T/Holosoma: takes the joystick, leaves the arms to the caller."""
 
     control_dt = 0.02
@@ -267,8 +268,8 @@ class TestInitialState:
         assert robot.name == "unitree_g1"
         assert robot.config_class is UnitreeG1Config
 
-    def test_stubs_satisfy_protocol(self):
-        """Controllers are duck-typed against a runtime-checkable Protocol."""
+    def test_stubs_are_controllers(self):
+        """The stubs lean on the Controller base defaults (passthrough, gains, hold)."""
         from lerobot.controllers import Controller
 
         assert isinstance(TokenController(), Controller)
@@ -281,7 +282,7 @@ class TestInitialState:
         assert isinstance(factory(), LowLevelControl)
 
     def test_controller_wraps_the_robot(self, make_robot):
-        """Name, config and calibration paths stay the G1's, so scripts keyed on them still match."""
+        """Name, config and calibration stay the G1's, so scripts keyed on them still match."""
         factory, _ = make_robot
         robot = factory(controller=TokenController())
         assert robot.name == "unitree_g1"

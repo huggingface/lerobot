@@ -80,8 +80,8 @@ class GrootLocomotionController(Controller):
         self.cmd = np.array([0.0, 0.0, 0.0], dtype=np.float32)  # vx, vy, theta_dot
 
         # Robot state
-        self.groot_action = np.zeros(15, dtype=np.float32)
-        self.groot_obs_single = np.zeros(86, dtype=np.float32)
+        self.groot_action: np.ndarray = np.zeros(15, dtype=np.float32)
+        self.groot_obs_single: np.ndarray = np.zeros(86, dtype=np.float32)
         # Input to GR00T is 6 frames (6*86D=516)
         self.groot_obs_history = FrameHistory(6, np.zeros(86, dtype=np.float32))
         self.groot_height_cmd = 0.74  # Default base height

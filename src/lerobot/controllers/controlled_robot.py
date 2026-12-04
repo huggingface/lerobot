@@ -76,13 +76,14 @@ class ControlledRobot(Robot):
     """A robot whose joints a controller drives from its own thread, at the controller's rate.
 
     `make_robot_from_config` builds one when the robot's config names a controller
-    (`--robot.controller=...`), so teleoperation, recording and rollout see a robot whose actions are the
-    controller's commands. Every `control_dt`, the thread hands the controller the robot's latest low-level
-    state and the last command, and writes the joint targets it returns.
+    (`--robot.controller.type=...`), so teleoperation, recording and rollout see a robot whose actions
+    are the controller's commands. Every `control_dt`, the thread hands the controller the robot's
+    latest low-level state and the last command, and writes the joint targets it returns.
 
-    `send_action` updates the command; the robot's passthrough joints in the action (the G1's arms under a
-    locomotion controller) still go to the robot directly. Name, id, calibration and any attribute this
-    class does not define (cameras, embodiment, ...) are the robot's.
+    `send_action` updates the command; the robot's passthrough joints in the action (the G1's arms under
+    a locomotion controller) still go to the robot directly. The wrapper holds no robot state of its
+    own: name, id, calibration and any attribute this class does not define (cameras, embodiment, ...)
+    resolve to the robot's, so calibrating through the wrapper is calibrating the robot.
 
     Args:
         robot (`Robot`):
@@ -101,7 +102,7 @@ class ControlledRobot(Robot):
         self.robot = robot
         self.controller = controller
         self.config = robot.config
-        self.supports_position_hold = getattr(controller, "supports_position_hold", False)
+        self.supports_position_hold = controller.supports_position_hold
         # The last value of each command key; the thread reads a snapshot every tick.
         self.command: dict[str, Any] = {}
         self._command_lock = threading.Lock()
@@ -122,7 +123,7 @@ class ControlledRobot(Robot):
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
         robot_ft = self.robot.observation_features
-        controller_ft = getattr(self.controller, "observation_ft", None)
+        controller_ft = self.controller.observation_ft
         if controller_ft is None:
             return robot_ft
         # The controller's state replaces the robot's proprioception; camera frames (shape tuples) stay.
@@ -131,8 +132,8 @@ class ControlledRobot(Robot):
 
     @cached_property
     def action_features(self) -> dict[str, type]:
-        commands = dict(getattr(self.controller, "action_ft", {}))
-        if getattr(self.controller, "passthrough", False):
+        commands = dict(self.controller.action_ft)
+        if self.controller.passthrough:
             return {**self.robot.passthrough_features, **commands}
         return commands
 
@@ -152,11 +153,10 @@ class ControlledRobot(Robot):
 
     def connect(self, calibrate: bool = True) -> None:
         """Connect the robot with the controller's gains, ease into its home pose, then start the thread."""
-        kp = getattr(self.controller, "kp", None)
-        if kp is not None:
-            self.robot.set_gains(kp, getattr(self.controller, "kd", None))
+        if self.controller.kp is not None and self.controller.kd is not None:
+            self.robot.set_gains(self.controller.kp, self.controller.kd)
         self.robot.connect(calibrate)
-        if getattr(self.controller, "default_angles", None) is not None:
+        if self.controller.default_angles is not None:
             self.reset()
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name=f"{self.name}-controller", daemon=True)
@@ -164,8 +164,15 @@ class ControlledRobot(Robot):
         logger.info(f"Controller thread started ({1.0 / self.controller.control_dt:.0f} Hz)")
 
     def _loop(self) -> None:
+        try:
+            self._run_ticks()
+        except Exception:
+            logger.exception("Controller thread crashed; the robot is no longer driven")
+            raise
+
+    def _run_ticks(self) -> None:
         control_dt = self.controller.control_dt
-        kp, kd = getattr(self.controller, "kp", None), getattr(self.controller, "kd", None)
+        kp, kd = self.controller.kp, self.controller.kd
         ticks, since = 0, time.perf_counter()
         while not self._stop.is_set():
             start = time.perf_counter()
@@ -187,7 +194,7 @@ class ControlledRobot(Robot):
 
     def get_observation(self) -> RobotObservation:
         obs = self.robot.get_observation()
-        if obs and hasattr(self.controller, "observation_state"):
+        if obs:
             obs.update(self.controller.observation_state())
         return obs
 
@@ -213,7 +220,7 @@ class ControlledRobot(Robot):
         being cleared.
         """
         if default_positions is None:
-            default_positions = getattr(self.controller, "default_angles", None)
+            default_positions = self.controller.default_angles
         with self.robot.control_lock:
             self.robot.reset(control_dt=control_dt, default_positions=default_positions)
             self.controller.reset()

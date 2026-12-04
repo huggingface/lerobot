@@ -92,11 +92,11 @@ class HolosomaLocomotionController(Controller):
         self.policy, self.kp, self.kd = load_policy(config.repo_id, config.policy_type)
 
         self.default_angles = DEFAULT_ANGLES
-        self.cmd = np.zeros(3, dtype=np.float32)
+        self.cmd: np.ndarray = np.zeros(3, dtype=np.float32)
 
         # Robot state
-        self.obs = np.zeros(100, dtype=np.float32)
-        self.last_action = np.zeros(29, dtype=np.float32)
+        self.obs: np.ndarray = np.zeros(100, dtype=np.float32)
+        self.last_action: np.ndarray = np.zeros(29, dtype=np.float32)
 
         # Gait phase
         self.phase = np.array([[0.0, np.pi]], dtype=np.float32)
@@ -184,7 +184,9 @@ class HolosomaLocomotionController(Controller):
         self.obs[98:100] = sin_ph
 
         # Run policy inference
-        ort_in = {self.policy.get_inputs()[0].name: self.obs.reshape(1, -1).astype(np.float32)}
+        ort_in: dict[str, np.ndarray] = {
+            self.policy.get_inputs()[0].name: self.obs.reshape(1, -1).astype(np.float32)
+        }
         raw_action = self.policy.run(None, ort_in)[0].squeeze()
         policy_action = np.clip(raw_action, -100.0, 100.0)
         self.last_action = policy_action.copy()
