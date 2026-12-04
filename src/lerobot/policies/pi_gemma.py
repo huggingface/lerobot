@@ -20,24 +20,33 @@ import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
+from lerobot.policies.common.checkpoint import building_on_meta
 from lerobot.utils.import_utils import _transformers_available
 
 if TYPE_CHECKING or _transformers_available:
     from transformers.cache_utils import DynamicCache
+    from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
     from transformers.masking_utils import create_causal_mask
     from transformers.modeling_layers import GradientCheckpointingLayer
     from transformers.modeling_outputs import BaseModelOutputWithPast
+    from transformers.modeling_utils import PreTrainedModel
     from transformers.models.gemma.modeling_gemma import (
         GemmaAttention,
         GemmaConfig,
         GemmaForCausalLM,
         GemmaMLP,
         GemmaModel,
+        GemmaRotaryEmbedding,
+        GemmaTextScaledWordEmbedding,
     )
     from transformers.models.paligemma.modeling_paligemma import (
         PaliGemmaForConditionalGeneration,
         PaliGemmaModel,
+        PaliGemmaMultiModalProjector,
+        PaliGemmaPreTrainedModel,
     )
+    from transformers.models.siglip.modeling_siglip import SiglipVisionEmbeddings, SiglipVisionModel
+    from transformers.monkey_patching import get_patch_mapping
 else:
     GemmaAttention = None
     GemmaConfig = None
@@ -50,6 +59,38 @@ else:
     GradientCheckpointingLayer = None
     BaseModelOutputWithPast = None
     create_causal_mask = None
+
+
+def materialize_pi_gemma_buffers(model: nn.Module) -> None:
+    """Rebuild the configuration-derived buffers omitted from Pi checkpoints on CPU."""
+    for module in model.modules():
+        if isinstance(module, SiglipVisionEmbeddings) and module.position_ids.is_meta:
+            module.position_ids = torch.arange(
+                module.num_positions, device="cpu", dtype=module.position_ids.dtype
+            ).expand(1, -1)
+        elif isinstance(module, GemmaTextScaledWordEmbedding) and module.embed_scale.is_meta:
+            module.embed_scale = torch.tensor(
+                module.scalar_embed_scale, device="cpu", dtype=torch.float32
+            ).to(module.embed_scale.dtype)
+        elif isinstance(module, GemmaRotaryEmbedding) and any(b.is_meta for b in module.buffers()):
+            with torch.device("cpu"):
+                fresh = type(module)(module.config)
+            if fresh._buffers.keys() != module._buffers.keys():
+                raise NotImplementedError("Gemma rotary buffer layout changed")
+            for name, buffer in fresh.named_buffers(recurse=False):
+                target = module._buffers[name]
+                if target is None or buffer.shape != target.shape:
+                    raise NotImplementedError(f"Gemma rotary buffer shape changed: {name}")
+                module._buffers[name] = buffer.to(dtype=target.dtype)
+            module.attention_scaling = fresh.attention_scaling
+
+
+def finalize_pi_gemma_load(model: nn.Module) -> None:
+    """Keep Transformers from reinitializing complete, restored model subtrees."""
+    for module in model.modules():
+        if isinstance(module, PreTrainedModel):
+            for child in module.modules():
+                child._is_hf_initialized = True
 
 
 def _gated_residual(
@@ -355,18 +396,48 @@ class PaliGemmaModelWithPiGemma(PaliGemmaModel):
     """PaliGemmaModel whose language_model is PiGemmaModel (custom decoder with PiGemmaRMSNorm and gated residuals)."""
 
     def __init__(self, config):
-        super().__init__(config)
-        del self.language_model
-        self.language_model = PiGemmaModel(config.text_config)
+        if building_on_meta():
+            if (
+                config.vision_config.model_type != "siglip_vision_model"
+                or is_deepspeed_zero3_enabled()
+                or get_patch_mapping()
+            ):
+                raise NotImplementedError("Empty PiGemma construction requires an unpatched SigLIP backbone")
+            PaliGemmaPreTrainedModel.__init__(self, config)
+            # AutoModel.from_config normalizes these strings in place. Keep that metadata
+            # contract while constructing the known backbones without its global dtype context.
+            for backbone_config in (config.vision_config, config.text_config):
+                if isinstance(backbone_config.dtype, str):
+                    backbone_config.dtype = getattr(torch, backbone_config.dtype)
+            self.vision_tower = SiglipVisionModel(config.vision_config)
+            self.multi_modal_projector = PaliGemmaMultiModalProjector(config)
+            self.vocab_size = config.text_config.vocab_size
+            self.language_model = PiGemmaModel(config.text_config)
+            self.text_config_dtype = config.text_config.dtype or self.dtype
+            self.post_init()
+        else:
+            super().__init__(config)
+            del self.language_model
+            self.language_model = PiGemmaModel(config.text_config)
 
 
 class PaliGemmaForConditionalGenerationWithPiGemma(PaliGemmaForConditionalGeneration):
     """PaliGemmaForConditionalGeneration using PiGemma decoder for the language model."""
 
     def __init__(self, config):
-        super().__init__(config)
-        del self.model
-        self.model = PaliGemmaModelWithPiGemma(config)
+        if building_on_meta():
+            PaliGemmaPreTrainedModel.__init__(self, config)
+            self.lm_head = nn.Linear(
+                config.text_config.hidden_size, config.text_config.vocab_size, bias=False
+            )
+            self.model = PaliGemmaModelWithPiGemma(config)
+            self.post_init()
+            if self.lm_head.weight is self.model.language_model.embed_tokens.weight:
+                self.lm_head.weight = nn.Parameter(torch.empty_like(self.lm_head.weight))
+        else:
+            super().__init__(config)
+            del self.model
+            self.model = PaliGemmaModelWithPiGemma(config)
 
     # Make modules available through conditional class for BC
     @property

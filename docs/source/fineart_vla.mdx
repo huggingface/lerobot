@@ -233,6 +233,12 @@ reduces generation cost but also slows replanning.
 
 ## Run a checkpoint
 
+Complete, native, single-file FineART-VLA checkpoints can be restored without
+first allocating randomly initialized model weights. This is an internal loading
+optimization; the checkpoint format is unchanged. Partial checkpoints, sharded
+checkpoints, or checkpoints requiring PI0.5/OpenPI conversion use the regular
+loader.
+
 Use `lerobot-rollout` with the robot/camera configuration matching the checkpoint,
 `--policy.trust_remote_code=true` when loading its custom FAST tokenizer,
 `--interactive=true`, and `--autosteer_interval_s=3`. Choose

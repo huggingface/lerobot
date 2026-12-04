@@ -34,6 +34,8 @@ from torch import Tensor, nn
 from torchvision.models._utils import IntermediateLayerGetter
 from torchvision.ops.misc import FrozenBatchNorm2d
 
+from lerobot.policies.checkpoint import SafetensorsCheckpoint
+from lerobot.policies.common.checkpoint import building_on_meta
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
 
 from ..pretrained import PreTrainedPolicy
@@ -48,8 +50,19 @@ class ACTPolicy(PreTrainedPolicy):
 
     config_class = ACTConfig
     name = "act"
+    _supports_meta_load = True
     # FSDP2 wrap units: one unit per transformer layer of both stacks.
     _fsdp_wrap_modules = ["ACTEncoderLayer", "ACTDecoderLayer"]
+
+    @classmethod
+    def _read_native_meta_checkpoint(cls, checkpoint: SafetensorsCheckpoint) -> dict[str, Tensor] | None:
+        state = super()._read_native_meta_checkpoint(checkpoint)
+        # Let FrozenBatchNorm2d handle legacy BatchNorm counters on the regular path.
+        if state is not None and any(
+            name.startswith("model.backbone.") and name.endswith(".num_batches_tracked") for name in state
+        ):
+            return None
+        return state
 
     def __init__(
         self,
@@ -211,7 +224,9 @@ class ACTTemporalEnsembler:
         ```
         """
         self.chunk_size = chunk_size
-        self.ensemble_weights = torch.exp(-temporal_ensemble_coeff * torch.arange(chunk_size))
+        # The ensembling state is not saved in the checkpoint.
+        device = "cpu" if building_on_meta() else None
+        self.ensemble_weights = torch.exp(-temporal_ensemble_coeff * torch.arange(chunk_size, device=device))
         self.ensemble_weights_cumsum = torch.cumsum(self.ensemble_weights, dim=0)
         self.reset()
 
@@ -332,9 +347,13 @@ class ACT(nn.Module):
 
         # Backbone for image feature extraction.
         if self.config.image_features:
+            weights = config.pretrained_backbone_weights
+            if building_on_meta() and weights is not None:
+                torchvision.models.get_model_weights(config.vision_backbone).verify(weights)
+                weights = None
             backbone_model = getattr(torchvision.models, config.vision_backbone)(
                 replace_stride_with_dilation=[False, False, config.replace_final_stride_with_dilation],
-                weights=config.pretrained_backbone_weights,
+                weights=weights,
                 norm_layer=FrozenBatchNorm2d,
             )
             # Note: The assumption here is that we are using a ResNet model (and hence layer4 is the final
