@@ -20,12 +20,7 @@ from functools import cached_property
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.motors import Motor, MotorCalibration, MotorNormMode
-from lerobot.motors.dynamixel import (
-    DriveMode,
-    DynamixelMotorsBus,
-    OperatingMode,
-)
+from lerobot.motors import DriveMode, Motor, MotorCalibration, MotorNormMode, SerialMotorsBus
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
 from ..robot import Robot
@@ -43,12 +38,14 @@ class OmxFollower(Robot):
 
     config_class = OmxFollowerConfig
     name = "omx_follower"
+    # All commands, including the current-limited gripper, are position targets.
+    supports_position_hold = True
 
     def __init__(self, config: OmxFollowerConfig):
         super().__init__(config)
         self.config = config
         norm_mode_body = MotorNormMode.DEGREES if config.use_degrees else MotorNormMode.RANGE_M100_100
-        self.bus = DynamixelMotorsBus(
+        self.bus = SerialMotorsBus(
             port=self.config.port,
             motors={
                 "shoulder_pan": Motor(11, "xl430-w250", norm_mode_body),
@@ -60,6 +57,12 @@ class OmxFollower(Robot):
             },
             calibration=self.calibration,
         )
+        if config.joint_limits is not None:
+            unknown = set(config.joint_limits) - set(self.bus.motors)
+            if unknown:
+                raise ValueError(
+                    f"joint_limits has unknown joints {sorted(unknown)}, expected some of {list(self.bus.motors)}."
+                )
         self.cameras = make_cameras_from_configs(config.cameras)
 
     @property
@@ -119,8 +122,7 @@ class OmxFollower(Robot):
         self.bus.disable_torque()
         logger.info(f"\nUsing factory default calibration values for {self}")
         logger.info(f"\nWriting default configuration of {self} to the motors")
-        for motor in self.bus.motors:
-            self.bus.write("Operating_Mode", motor, OperatingMode.EXTENDED_POSITION.value)
+        self.bus.set_operating_mode("extended_position")
 
         for motor in self.bus.motors:
             self.bus.write("Drive_Mode", motor, DriveMode.NON_INVERTED.value)
@@ -132,7 +134,7 @@ class OmxFollower(Robot):
                 drive_mode=0,
                 homing_offset=0,
                 range_min=0,
-                range_max=4095,
+                range_max=self.bus.resolution(m.model) - 1,
             )
 
         self.bus.write_calibration(self.calibration)
@@ -147,7 +149,7 @@ class OmxFollower(Robot):
             # the arm, you could end up with a servo with a position 0 or 4095 at a crucial point
             for motor in self.bus.motors:
                 if motor != "gripper":
-                    self.bus.write("Operating_Mode", motor, OperatingMode.EXTENDED_POSITION.value)
+                    self.bus.set_operating_mode("extended_position", motor)
 
             # Use 'position control current based' for gripper to be limited by the limit of the current. For
             # the follower gripper, it means it can grasp an object without forcing too much even tho, its
@@ -155,7 +157,7 @@ class OmxFollower(Robot):
             # For the leader gripper, it means we can use it as a physical trigger, since we can force with
             # our finger to make it move, and it will move back to its original target position when we
             # release the force.
-            self.bus.write("Operating_Mode", "gripper", OperatingMode.CURRENT_POSITION.value)
+            self.bus.set_operating_mode("current_based_position", "gripper")
 
             # Set better PID values to close the gap between recorded states and actions
             # TODO(rcadene): Implement an automatic procedure to set optimal PID values for each motor
@@ -164,10 +166,7 @@ class OmxFollower(Robot):
             self.bus.write("Position_D_Gain", "elbow_flex", 600)
 
     def setup_motors(self) -> None:
-        for motor in reversed(self.bus.motors):
-            input(f"Connect the controller board to the '{motor}' motor only and press enter.")
-            self.bus.setup_motor(motor)
-            print(f"'{motor}' motor id set to {self.bus.motors[motor].id}")
+        self.bus.setup_motors()
 
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
@@ -198,8 +197,9 @@ class OmxFollower(Robot):
     def send_action(self, action: RobotAction) -> RobotAction:
         """Command arm to move to a target joint configuration.
 
-        The relative action magnitude may be clipped depending on the configuration parameter
-        `max_relative_target`. In this case, the action sent differs from original action.
+        The goal positions may be clipped to `joint_limits`, and the relative action magnitude may be clipped
+        depending on the configuration parameter `max_relative_target`. In this case, the action sent differs
+        from original action.
         Thus, this function always returns the action actually sent.
 
         Args:
@@ -210,6 +210,16 @@ class OmxFollower(Robot):
         """
 
         goal_pos = {key.removesuffix(".pos"): val for key, val in action.items() if key.endswith(".pos")}
+
+        # Clip goal positions to the configured joint limits (e.g. the arm's mechanical range).
+        if self.config.joint_limits is not None:
+            for motor_name, position in goal_pos.items():
+                if motor_name in self.config.joint_limits:
+                    min_limit, max_limit = self.config.joint_limits[motor_name]
+                    clipped_position = max(min_limit, min(max_limit, position))
+                    if clipped_position != position:
+                        logger.debug(f"Clipped {motor_name} from {position:.2f} to {clipped_position:.2f}")
+                    goal_pos[motor_name] = clipped_position
 
         # Cap goal position when too far away from present position.
         # /!\ Slower fps expected due to reading from the follower.
