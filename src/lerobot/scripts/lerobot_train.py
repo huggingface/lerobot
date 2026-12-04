@@ -189,7 +189,6 @@ def update_policy(
     lock: AbstractContextManager[Any] | None = None,
     sample_weighter: SampleWeighter | None = None,
     ema: EMA | None = None,
-    update_weight_sum: torch.Tensor | None = None,
 ) -> tuple[MetricsTracker, dict | None]:
     """
     Performs a single training step to update the policy's weights.
@@ -220,10 +219,6 @@ def update_policy(
             per-sample loss weighting. Defaults to None.
         ema (EMA | None, optional): The EMA of the policy weights, stepped after every applied
             optimizer update. Defaults to None.
-        update_weight_sum (torch.Tensor | None, optional): Required with `sample_weighter`. A
-            scalar tensor holding this rank's weight sum over the micro-batches of the current
-            update, kept by the caller across calls and reset here when the update completes.
-            Defaults to None.
 
     Returns:
         tuple[MetricsTracker, dict | None]: The updated MetricsTracker with new statistics for this
@@ -239,10 +234,7 @@ def update_policy(
     sample_weights = None
     weight_stats: dict[str, Any] = {}
     if sample_weighter is not None:
-        if update_weight_sum is None:
-            raise ValueError("update_policy needs update_weight_sum with a sample_weighter.")
         sample_weights, weight_stats = sample_weighter.compute_batch_weights(batch)
-        update_weight_sum += sample_weights.sum()
 
     # Under gradient accumulation this context suppresses gradient sync (FSDP2:
     # set_requires_gradient_sync) on non-final micro-batches and divides the loss;
@@ -262,8 +254,10 @@ def update_policy(
                         "Expected 1D per-sample losses and sample weights with matching shapes, "
                         f"got {tuple(per_sample_loss.shape)} and {tuple(sample_weights.shape)}."
                     )
-                # The update divides by the weight sum of all its samples, on every rank and micro-batch.
-                loss = (per_sample_loss * sample_weights).sum()
+                # A mean over the samples, like the unweighted loss, so that ranks and accumulated
+                # micro-batches combine in the same way. Weighters scale their weights with constants
+                # of the dataset, never with statistics of the batch.
+                loss = (per_sample_loss * sample_weights).mean()
 
                 # Log weighting statistics
                 if output_dict is None:
@@ -277,15 +271,6 @@ def update_policy(
 
         # Use accelerator's backward method
         accelerator.backward(loss)
-        if sample_weights is not None and update_weight_sum is not None and accelerator.sync_gradients:
-            # Collective. accelerate divided each micro-batch by the accumulation steps and DDP/FSDP
-            # averaged over the ranks, so this leaves sum(w * grad) / sum(w) over the whole update.
-            weight_sum = accelerator.reduce(update_weight_sum, reduction="sum").item()
-            update_weight_sum.zero_()
-            scale = accelerator.gradient_accumulation_steps * accelerator.num_processes / (weight_sum + 1e-6)
-            for param in policy.parameters():
-                if param.grad is not None:
-                    param.grad.mul_(scale)
 
         # Gradients are complete only on sync micro-batches; clipping partial gradients would
         # be meaningless. Always pass the full parameter list: accelerate's FSDP2 path requires
@@ -321,10 +306,7 @@ def update_policy(
         if ema is not None:
             ema.step(unwrapped_policy)
 
-    # A weighted backward loss is a sum: log the weighted mean of the micro-batch instead.
-    train_metrics.loss = (
-        loss.item() if sample_weights is None else (loss / (sample_weights.sum() + 1e-6)).item()
-    )
+    train_metrics.loss = loss.item()
     # A skipped step's norm is inf/nan by construction (that is what the scaler detected);
     # recording it would poison the whole logging window's average.
     if grad_norm is not None and not update_was_skipped:
@@ -785,7 +767,6 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     # --- auxiliaries (after the core assembly, per the construction-order contract) -------------
     sample_weighter = None
-    update_weight_sum = None
     if cfg.sample_weighting is not None:
         from lerobot.utils.sample_weighting import make_sample_weighter
 
@@ -798,8 +779,6 @@ def train(cfg: TrainPipelineConfig) -> None:
             device,
             dataset=dataset,
         )
-        # This rank's weight sum over the micro-batches of the current update (see update_policy).
-        update_weight_sum = torch.zeros((), device=device)
 
     # --- banner (main process only; numel() reads metadata — on DTensors it is the GLOBAL shape,
     # so the totals are correct even after sharding) ---------------------------------------------
@@ -900,7 +879,6 @@ def train(cfg: TrainPipelineConfig) -> None:
             lr_scheduler=lr_scheduler,
             sample_weighter=sample_weighter,
             ema=ema,
-            update_weight_sum=update_weight_sum,
         )
         train_tracker.step_s = time.perf_counter() - step_start
 

@@ -547,8 +547,8 @@ def test_factory_rejects_signal_name_in_extra_params(sample_score_dataset):
         )
 
 
-def test_rabc_weights_are_not_normalized(sample_score_dataset):
-    """RA-BC returns raw weights. The trainer divides by the weight sum of the whole update."""
+def test_rabc_weights_normalization(sample_score_dataset):
+    """Test that RABCWeights divides weights by their dataset mean, whatever the batch."""
     from lerobot.rewards.sarm.rabc import RABCWeights
 
     weighter = RABCWeights(
@@ -559,9 +559,11 @@ def test_rabc_weights_are_not_normalized(sample_score_dataset):
         device=torch.device("cpu"),
     )
 
-    # Frame 9 ends its episode, so its delta is 0 and it gets a soft weight below 1.
-    batch = {"index": torch.tensor([0, 1, 2, 9])}
-    weights, _ = weighter.compute_batch_weights(batch)
+    # Frame 9 ends its episode, so its delta is 0 and it gets a soft weight below the others.
+    weights, _ = weighter.compute_batch_weights({"index": torch.tensor([0, 1, 2, 9])})
+    all_weights, _ = weighter.compute_batch_weights({"index": torch.arange(20)})
 
-    assert weights[:3].tolist() == [1.0, 1.0, 1.0]
-    assert 0 < weights[3] < 1
+    assert all_weights.mean().item() == pytest.approx(1.0, abs=1e-5)
+    # The weight of a frame does not depend on the rest of its batch
+    torch.testing.assert_close(weights, all_weights[[0, 1, 2, 9]])
+    assert 0 < weights[3] < weights[0]

@@ -162,36 +162,23 @@ class RABCWeights(SampleWeighter):
         self._compute_global_stats()
 
     def _compute_global_stats(self) -> None:
-        """Compute global mean and std of progress deltas for weight calculation."""
-        all_deltas = []
+        """Compute the global mean and std of progress deltas, and the mean weight they give."""
+        deltas = np.array([self._compute_delta(global_idx) for global_idx in self.episode_lookup])
+        valid_deltas = deltas[~np.isnan(deltas)]
 
-        for global_idx, progress in self.progress_lookup.items():
-            episode_idx = self.episode_lookup.get(global_idx)
-            if episode_idx is None:
-                continue
-
-            bounds = self.episode_boundaries.get(episode_idx)
-            if bounds is None:
-                continue
-
-            future_idx = global_idx + self.chunk_size
-            if future_idx >= bounds["end"]:
-                # Near end of episode: use last frame's progress
-                future_idx = bounds["end"] - 1
-
-            future_progress = self.progress_lookup.get(future_idx)
-            if future_progress is not None:
-                delta = future_progress - progress
-                all_deltas.append(delta)
-
-        if all_deltas:
-            self.delta_mean = max(float(np.mean(all_deltas)), 0.0)
-            self.delta_std = max(float(np.std(all_deltas)), self.epsilon)
+        if valid_deltas.size > 0:
+            self.delta_mean = max(float(np.mean(valid_deltas)), 0.0)
+            self.delta_std = max(float(np.std(valid_deltas)), self.epsilon)
             logging.info(f"Progress delta stats: mean={self.delta_mean:.4f}, std={self.delta_std:.4f}")
         else:
             self.delta_mean = 0.0
             self.delta_std = self.epsilon
             logging.warning("No valid progress deltas found, using default stats")
+
+        # Mean weight of the scored frames, where frames without a valid delta get `fallback_weight`.
+        weights = self._compute_weights(deltas.astype(np.float32))
+        self.mean_weight = max(float(weights.mean()), self.epsilon) if weights.size > 0 else 1.0
+        logging.info(f"Mean weight: {self.mean_weight:.4f}")
 
     def compute_batch_weights(self, batch: dict) -> tuple[torch.Tensor, dict]:
         """
@@ -208,8 +195,8 @@ class RABCWeights(SampleWeighter):
 
         Returns:
             Tuple of:
-            - Weights tensor (batch_size,) of raw weights in [0, 1], with ``fallback_weight`` for
-              frames without a valid delta.
+            - Weights tensor (batch_size,): the weights of Eq. 8-9 divided by their mean over the
+              scored frames. Frames without a valid delta use ``fallback_weight``.
             - Stats dict with weighting statistics for logging.
         """
         indices = batch.get("index")
@@ -237,7 +224,7 @@ class RABCWeights(SampleWeighter):
         # Compute weights from deltas
         weights = self._compute_weights(deltas_array)
 
-        # Compute stats for logging
+        # Compute stats before normalization for logging
         raw_mean_weight = float(np.nanmean(weights))
         num_zero_weight = int(np.sum(weights == 0))
         num_full_weight = int(np.sum(weights == 1.0))
@@ -247,7 +234,8 @@ class RABCWeights(SampleWeighter):
             "num_full_weight": num_full_weight,
         }
 
-        weights_tensor = torch.tensor(weights, device=self.device, dtype=torch.float32)
+        # Normalize by the dataset mean, a constant, so the weights do not depend on the batch
+        weights_tensor = torch.tensor(weights / self.mean_weight, device=self.device, dtype=torch.float32)
 
         return weights_tensor, batch_stats
 
@@ -334,5 +322,6 @@ class RABCWeights(SampleWeighter):
             "signal_name": self.signal_name,
             "delta_mean": self.delta_mean,
             "delta_std": self.delta_std,
+            "mean_weight": self.mean_weight,
             "kappa": self.kappa,
         }
