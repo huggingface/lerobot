@@ -24,12 +24,14 @@ from lerobot.configs.types import FeatureType, NormalizationMode, PipelineFeatur
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 from lerobot.policies.smolvla.processor_smolvla import make_smolvla_pre_post_processors
 from lerobot.processor import (
+    AbsoluteActionsProcessorStep,
     AddBatchDimensionProcessorStep,
     DeviceProcessorStep,
     EnvTransition,
     NewLineTaskProcessorStep,
     NormalizerProcessorStep,
     ProcessorStep,
+    RelativeActionsProcessorStep,
     RenameObservationsProcessorStep,
     TransitionKey,
     UnnormalizerProcessorStep,
@@ -103,18 +105,23 @@ def test_make_smolvla_processor_basic():
     assert postprocessor.name == "policy_postprocessor"
 
     # Check steps in preprocessor
-    assert len(preprocessor.steps) == 6
+    assert len(preprocessor.steps) == 7
     assert isinstance(preprocessor.steps[0], RenameObservationsProcessorStep)
     assert isinstance(preprocessor.steps[1], AddBatchDimensionProcessorStep)
     assert isinstance(preprocessor.steps[2], NewLineTaskProcessorStep)
     # Step 3 would be TokenizerProcessorStep but it's mocked
     assert isinstance(preprocessor.steps[4], DeviceProcessorStep)
-    assert isinstance(preprocessor.steps[5], NormalizerProcessorStep)
+    assert isinstance(preprocessor.steps[5], RelativeActionsProcessorStep)
+    assert not preprocessor.steps[5].enabled  # Relative actions are opt-in
+    assert isinstance(preprocessor.steps[6], NormalizerProcessorStep)
 
     # Check steps in postprocessor
-    assert len(postprocessor.steps) == 2
+    assert len(postprocessor.steps) == 3
     assert isinstance(postprocessor.steps[0], UnnormalizerProcessorStep)
-    assert isinstance(postprocessor.steps[1], DeviceProcessorStep)
+    assert isinstance(postprocessor.steps[1], AbsoluteActionsProcessorStep)
+    assert not postprocessor.steps[1].enabled
+    assert postprocessor.steps[1].relative_step is preprocessor.steps[5]
+    assert isinstance(postprocessor.steps[2], DeviceProcessorStep)
 
 
 def test_smolvla_newline_processor_single_task():
@@ -425,8 +432,8 @@ def test_smolvla_processor_bfloat16_device_float32_normalizer():
             modified_steps.append(step)
     preprocessor.steps = modified_steps
 
-    # Verify initial normalizer configuration (SmolVLA has NormalizerProcessorStep at index 5)
-    normalizer_step = preprocessor.steps[5]  # NormalizerProcessorStep
+    # Verify initial normalizer configuration (SmolVLA has NormalizerProcessorStep at index 6)
+    normalizer_step = preprocessor.steps[6]  # NormalizerProcessorStep
     assert normalizer_step.dtype == torch.float32
 
     # Create test data with both state and visual observations
@@ -455,3 +462,82 @@ def test_smolvla_processor_bfloat16_device_float32_normalizer():
     for stat_tensor in normalizer_step._tensor_stats[OBS_STATE].values():
         assert stat_tensor.dtype == torch.bfloat16
     # OBS_IMAGE uses IDENTITY normalization, so no stats to check
+
+
+def _make_relative_actions_processors():
+    """SmolVLA processors with relative actions on, the gripper kept absolute, and relative action stats."""
+    config = create_default_config()
+    config.normalization_mapping = {
+        "STATE": NormalizationMode.MEAN_STD,
+        "VISUAL": NormalizationMode.IDENTITY,
+        "ACTION": NormalizationMode.MEAN_STD,
+    }
+    config.use_relative_actions = True
+    config.action_feature_names = [f"joint_{i}.pos" for i in range(6)] + ["gripper.pos"]
+    stats = create_default_stats()
+    stats[ACTION] = {"mean": torch.full((7,), 0.5), "std": torch.full((7,), 2.0)}
+
+    with patch(
+        "lerobot.policies.smolvla.processor_smolvla.TokenizerProcessorStep", MockTokenizerProcessorStep
+    ):
+        return make_smolvla_pre_post_processors(config, stats)
+
+
+def test_smolvla_processor_relative_actions():
+    """With use_relative_actions, the model sees normalized offsets from the state and the
+    postprocessor turns its output back into absolute actions."""
+    preprocessor, postprocessor = _make_relative_actions_processors()
+    assert preprocessor.steps[5].enabled
+    assert postprocessor.steps[1].enabled
+
+    # A training batch: one state per sample and a chunk of 3 actions.
+    state = torch.arange(8, dtype=torch.float32).unsqueeze(0)
+    action_chunk = (torch.arange(7, dtype=torch.float32) + torch.arange(3).unsqueeze(1) * 10.0).unsqueeze(0)
+    transition = create_transition(
+        observation={OBS_STATE: state, OBS_IMAGE: torch.rand(1, 3, 224, 224)},
+        action=action_chunk,
+        complementary_data={"task": ["pick the cube"]},
+    )
+
+    processed = preprocessor(transition_to_batch(transition))
+
+    # The joints are offsets from the current state; the gripper (last dim) stays absolute.
+    expected_relative = action_chunk.clone()
+    expected_relative[..., :6] -= state[:, None, :6]
+    expected = (expected_relative - 0.5) / 2.0
+    torch.testing.assert_close(processed[ACTION], expected, rtol=1e-5, atol=1e-5)
+    # The state itself is only normalized (zero mean, unit std here), not made relative.
+    torch.testing.assert_close(processed[OBS_STATE], state, rtol=1e-5, atol=1e-5)
+
+    # Treat the normalized relative actions as the model output: the postprocessor recovers the absolute actions.
+    absolute = postprocessor(processed[ACTION])
+    torch.testing.assert_close(absolute, action_chunk, rtol=1e-5, atol=1e-5)
+
+
+def test_smolvla_processor_relative_actions_disabled_by_default():
+    """Without use_relative_actions, the actions are only normalized, as before."""
+    config = create_default_config()
+    stats = create_default_stats()
+    with patch(
+        "lerobot.policies.smolvla.processor_smolvla.TokenizerProcessorStep", MockTokenizerProcessorStep
+    ):
+        preprocessor, postprocessor = make_smolvla_pre_post_processors(config, stats)
+
+    action = torch.linspace(-1.0, 1.0, 7)
+    transition = create_transition(
+        observation={OBS_STATE: torch.full((8,), 3.0), OBS_IMAGE: torch.rand(3, 224, 224)},
+        action=action,
+        complementary_data={"task": "pick the cube"},
+    )
+    processed = preprocessor(transition_to_batch(transition))
+
+    # MIN_MAX over [-1, 1] maps the action onto itself: no state offset is applied.
+    torch.testing.assert_close(processed[ACTION], action.unsqueeze(0), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(postprocessor(processed[ACTION]), action.unsqueeze(0), rtol=1e-5, atol=1e-5)
+
+
+def test_smolvla_config_relative_actions_defaults():
+    config = SmolVLAConfig()
+    assert config.use_relative_actions is False
+    assert config.relative_exclude_joints == ["gripper"]
+    assert config.action_feature_names is None
