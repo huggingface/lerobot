@@ -36,6 +36,7 @@ from torch import Tensor, nn
 
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+from lerobot.utils.device_utils import get_safe_dtype
 from lerobot.utils.import_utils import _diffusers_available, _transformers_available, require_package
 
 from .configuration_longwam import LongWAMConfig
@@ -163,8 +164,9 @@ class LongWAMPolicy(PreTrainedPolicy):
         error = error.mean((1, 3, 4)) if error.ndim == 5 else error.mean(-1)
         valid = (~pad).to(error.dtype)
         per_sample = (error * valid).sum(1) / valid.sum(1).clamp_min(1)
-        grid = self._schedule(1000, time)[:-1].double()
-        baseline = torch.exp(torch.tensor(-0.5, device=time.device, dtype=torch.float64))
+        normalization_dtype = get_safe_dtype(torch.float64, time.device)
+        grid = self._schedule(1000, time)[:-1].to(normalization_dtype)
+        baseline = grid.new_tensor(-0.5).exp()
         normalizer = (torch.exp(-2 * (grid - 0.5).square()) - baseline).mean()
         weight = (torch.exp(-2 * (time.float() / 1000 - 0.5).square()) - baseline) / normalizer
         return per_sample * weight.float()
