@@ -200,6 +200,40 @@ When the camera is enabled, the camera stream is displayed in real time and sync
 </hfoption>
 </hfoptions>
 
+## Limit the follower joints to their mechanical range (optional)
+
+Because OMX uses factory calibration, the follower accepts any goal position within a full motor turn: LeRobot does not know where each joint hits its mechanical stop, and the arm motors run in extended position mode, so the motors do not limit them either. The leader arm can reach a little further than the follower on some joints (for example `shoulder_lift` when the arm rests folded), and the follower motor then keeps pushing against the stop, which can heat it up and trigger an overload error. You can clip the goal positions sent to the follower with `joint_limits`, in the same units as the actions (`-100` to `100` by default, degrees with `--robot.use_degrees=true`):
+
+```bash
+lerobot-teleoperate \
+  --robot.type=omx_follower \
+  --robot.port=/dev/omx_follower \
+  --robot.id=omx_follower_arm \
+  --robot.joint_limits="{shoulder_lift: [-64.0, 43.0], wrist_flex: [-54.0, 59.0]}" \
+  --teleop.type=omx_leader \
+  --teleop.port=/dev/omx_leader \
+  --teleop.id=omx_leader_arm
+```
+
+Joints that are not listed are not clipped. The range differs slightly from arm to arm, so measure your own: with the follower torque disabled, hold the arm and move each joint by hand to both of its stops while reading the positions.
+
+```python
+from lerobot.robots.omx_follower import OmxFollower, OmxFollowerConfig
+
+robot = OmxFollower(OmxFollowerConfig(port="/dev/omx_follower", id="omx_follower_arm"))
+robot.connect()
+robot.bus.disable_torque()  # hold the arm: it is no longer held by the motors
+limits = {}
+try:
+    while True:
+        for key, value in robot.get_observation().items():
+            low, high = limits.get(key, (value, value))
+            limits[key] = (min(low, value), max(high, value))
+        print({key: (round(low, 1), round(high, 1)) for key, (low, high) in limits.items()}, end="\r")
+except KeyboardInterrupt:
+    robot.disconnect()
+```
+
 Congrats 🎉, your robot is all set to learn a task on its own.
 
 > If you have any questions or need help, please reach out on [Discord](https://discord.com/invite/robotis).
