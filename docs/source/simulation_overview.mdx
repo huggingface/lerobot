@@ -11,7 +11,7 @@ A [simulation](./glossary#simulator) is a robot and its surroundings in software
 ## What it can't do
 
 > [!WARNING]
-> **A policy trained in simulation won't run on your real robot**, and a policy trained on your robot won't run in a simulation. The images, the robot, the objects and the physics are all different, and policies learn exactly what they saw. A high success rate in simulation also doesn't guarantee that the same kind of policy will work on your robot: always test there.
+> **A policy trained in simulation won't run on your real robot**, and a policy trained on your robot won't run in a simulation. The images, the robot, the objects and the physics are always a bit different, and policies learn exactly what they saw. A high success rate in simulation also doesn't guarantee that the same kind of policy will work on your robot.
 
 What does carry over is everything you learn about the workflow: recording, training, checkpoints and evaluating work the same way for real robots.
 
@@ -57,7 +57,7 @@ What does carry over is everything you learn about the workflow: recording, trai
 | [RoboMME](./robomme)         | Franka arm               | 16 tasks that need memory: counting, remembering hidden objects   | Docker                    | Linux             |
 | [VLABench](./vlabench)       | Franka arm               | 43 tasks that need language understanding and reasoning           | Manual install, or Docker | Linux             |
 
-[Isaac Lab Arena](./envhub_isaaclab_arena) and [LeIsaac](./envhub_leisaac) are deprecated: they were written for LeRobot 0.4 and need Python 3.11, which the current LeRobot doesn't support. Updated versions are in progress.
+[Isaac Lab Arena](./envhub_isaaclab_arena) and [LeIsaac](./envhub_leisaac) are deprecated: they were written for LeRobot 0.4 and need Python 3.11, which the current LeRobot doesn't support.
 
 ## How simulations work in LeRobot
 

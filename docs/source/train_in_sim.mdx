@@ -1,11 +1,11 @@
 # Train and evaluate a policy in simulation
 
-**Goal:** train your own policy for the simulated SO-101 arm, and measure its success rate. **Time:** 10 minutes to set up, then about 1¼ hours of training on a cloud GPU. **You need:** LeRobot [installed](./installation), and an NVIDIA GPU with at least 16 GB of memory, on your computer or in the cloud. No robot.
+**Goal:** train your own policy for the simulated SO-101 arm, and measure its success rate. **Time:** 10 minutes to set up, then about 1.5 hours of training on a cloud GPU. **You need:** LeRobot [installed](./installation), and an NVIDIA GPU with at least 16 GB of memory, on your computer or in the cloud. No robot.
 
 > [!TIP]
 > **Key idea:** in [simulation](./glossary#simulator), the computer can run your policy over and over, from the same starting positions, and check each time whether it succeeded. That gives you its [success rate](./glossary#success-rate): one number that says how good the policy is, and lets you compare policies fairly.
 
-This page uses the simulation from [Try it without a robot](./quickstart): an SO-101 arm has to put a blue cube in a green box. You train an [ACT](./act) policy on the same episodes as the policy you watched there, then measure whether yours does as well.
+This page uses the simulation from [Try it without a robot](./quickstart): an SO-101 arm has to put a blue cube in a green box. You train an [ACT](./act) policy on the same episodes as the policy you watched there, then measure its success rate.
 
 ![A trained policy picks up the blue cube and puts it in the green box, in the SO-101 simulation](https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/docs/so101_blue_cube_act.webp)
 
@@ -30,7 +30,7 @@ Open [`lerobot/so101_sim_blue_cube`](https://huggingface.co/spaces/lerobot/visua
 
 ## Step 3: Train
 
-Training needs an NVIDIA GPU: ACT uses about 13 GB of GPU memory with these settings. Without one, train on Hugging Face Jobs. On an Apple Silicon Mac (`--policy.device=mps`), one step takes about 4 seconds, so the full run would take about 33 hours.
+Train on an NVIDIA GPU with at least 16 GB of memory (ACT uses about 13 GB with these settings), or on Hugging Face Jobs, where the full run takes about 1.5 hours. A Mac works too, but slowly: on a MacBook Pro with an M5 chip (`--policy.device=mps`), each step took about 3.5 seconds, so the 30,000 steps would take about 30 hours. A smaller `--batch_size` doesn't make it faster: the Mac learns from about 9 frames per second either way.
 
 ### On your own GPU
 
@@ -87,7 +87,7 @@ lerobot-train \
     --job.target=rtx-pro-6000
 ```
 
-The job takes about 1¼ hours, which costs about $3.50. The training logs stream to your terminal. Pressing <kbd>Ctrl</kbd> + <kbd>C</kbd> only stops showing them: the job keeps running in the cloud. When it ends, the policy is uploaded to `${HF_USER}/act_so101_sim_blue_cube`, as a private repository. See [5. Train a policy](./train_policy) for more about jobs.
+The job takes about 1.5 hours, which costs about $3.50. The training logs stream to your terminal. Pressing <kbd>Ctrl</kbd> + <kbd>C</kbd> only stops showing them: the job keeps running in the cloud. When it ends, the policy is uploaded to `${HF_USER}/act_so101_sim_blue_cube`, as a private repository. See [5. Train a policy](./train_policy) for more about jobs.
 
 ## Step 4: Watch the loss go down
 
@@ -156,7 +156,7 @@ The dataset mixes 100 episodes recorded by a person with 100 successful runs of 
     --dataset.episodes="[$(seq -s, 0 99)]" \
 ```
 
-Trained with the same recipe on those 100 episodes, our policy scored 66% (33/50) on the same 50 episodes, against 80% with all 200. Adding a policy's clean successes to its dataset is a cheap way to get more training data.
+Trained with the same recipe on those 100 episodes, our policy scored 66% (33/50), against 80% with all 200. Adding a policy's clean successes to its dataset is a cheap way to get more training data.
 
 ### Share your policy on the Hub
 
@@ -164,7 +164,7 @@ Replace `--policy.push_to_hub=false` with `--policy.repo_id=${HF_USER}/act_so101
 
 ### Try other simulations
 
-**PushT** is a small 2D simulation: a blue dot pushes a T-shaped block onto a target. Train a [Diffusion Policy](./diffusion) on it, with the recipe from the Diffusion Policy paper. It takes several hours on a GPU:
+**PushT** is a small 2D simulation: a blue dot pushes a T-shaped block onto a target. Train a [Diffusion Policy](./diffusion) on it, with the recipe from the Diffusion Policy paper.
 
 ```bash
 pip install 'lerobot[training,pusht,diffusion,evaluation]'
