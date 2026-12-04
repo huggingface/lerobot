@@ -807,10 +807,11 @@ def compute_relative_action_stats(
                     running_stats.update(future.result())
                     del future
                     fill_pending()
-            finally:
-                # On failure, leave only already-running work for executor shutdown.
-                while pending:
-                    pending.popleft().cancel()
+            except BaseException:
+                # submit() can enqueue work before raising. Context exit joins running workers.
+                pending.clear()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
     else:
         for batch in batches:
             running_stats.update(

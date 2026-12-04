@@ -11,6 +11,7 @@
 """Regression coverage for bounded, ordered relative-action statistics."""
 
 import concurrent.futures
+import threading
 import weakref
 
 import numpy as np
@@ -118,6 +119,11 @@ def test_relative_stats_cancels_queued_work_on_error(monkeypatch, failing_stage)
         def __exit__(self, *args):
             return False
 
+        def shutdown(self, *, wait, cancel_futures):
+            assert not wait and cancel_futures
+            for future in futures:
+                future.cancel()
+
         def submit(self, fn, *args):
             future = concurrent.futures.Future()
             if not futures:
@@ -144,3 +150,44 @@ def test_relative_stats_cancels_queued_work_on_error(monkeypatch, failing_stage)
     assert len(futures) == 4
     assert futures[1].running()
     assert all(future.cancelled() for future in futures[2:])
+
+
+def test_relative_stats_cancels_work_queued_before_submit_raises(monkeypatch):
+    failure = RuntimeError("could not start second worker")
+    started = []
+    first_started = threading.Event()
+    release_worker = threading.Event()
+    real_start = threading.Thread.start
+
+    class Executor(concurrent.futures.ThreadPoolExecutor):
+        def __init__(self, max_workers):
+            super().__init__(max_workers, thread_name_prefix="relative_stats_test")
+
+        def shutdown(self, wait=True, *, cancel_futures=False):
+            super().shutdown(wait=False, cancel_futures=cancel_futures)
+            if wait:
+                release_worker.set()
+                super().shutdown(wait=True)
+
+    def start_thread(thread):
+        if thread.name == "relative_stats_test_1":
+            assert first_started.wait(5)
+            raise failure
+        real_start(thread)
+
+    def calculate(indices, *args):
+        started.append(int(indices[0]))
+        if indices[0] == 0:
+            first_started.set()
+            assert release_worker.wait(5)
+        return np.zeros((1, 2), dtype=np.float32)
+
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", Executor)
+    monkeypatch.setattr(threading.Thread, "start", start_thread)
+    monkeypatch.setattr(compute_stats, "_compute_relative_chunk_batch", calculate)
+    data, features = _make_data(50_003)
+    with pytest.raises(RuntimeError) as caught:
+        compute_stats.compute_relative_action_stats(data, features, chunk_size=1, num_workers=2)
+
+    assert caught.value is failure
+    assert started == [0]
