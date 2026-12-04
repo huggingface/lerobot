@@ -30,6 +30,7 @@ import pytest
 pytest.importorskip("onnx")
 pytest.importorskip("onnxruntime")
 
+from lerobot.controllers import LowLevelState  # noqa: E402
 from lerobot.controllers.unitree_g1 import sonic_whole_body as swb  # noqa: E402
 from lerobot.robots.unitree_g1.g1_utils import (  # noqa: E402
     ISAACLAB_TO_MUJOCO,
@@ -113,13 +114,12 @@ def make_controller(monkeypatch):
 
 
 def make_lowstate(q=None, dq=None, quat=(1.0, 0.0, 0.0, 0.0), gyro=(0.0, 0.0, 0.0)):
-    """Build a duck-typed lowstate matching what run_step reads."""
+    """Build the decoded state run_step reads, as a robot's read_state() returns it."""
     q = np.zeros(NUM_MOTORS, np.float32) if q is None else np.asarray(q, np.float32)
     dq = np.zeros(NUM_MOTORS, np.float32) if dq is None else np.asarray(dq, np.float32)
-    motors = [SimpleNamespace(q=float(q[i]), dq=float(dq[i])) for i in range(NUM_MOTORS)]
-    return SimpleNamespace(
-        motor_state=motors,
-        imu_state=SimpleNamespace(quaternion=list(quat), gyroscope=list(gyro)),
+    quat = np.asarray(quat, np.float32)
+    return LowLevelState(
+        q=q, dq=dq, quat=quat, ang_vel=np.asarray(gyro, np.float32), gravity=get_gravity_orientation(quat)
     )
 
 

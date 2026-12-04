@@ -12,8 +12,45 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Whole-body and locomotion controllers that robots run in their own control loop.
+"""Whole-body and locomotion controllers, and the ``ControlledRobot`` that runs them.
 
-One subpackage per robot. Robots import their controllers lazily by name, so importing a
-robot does not pull in a controller's dependencies (onnxruntime, checkpoints).
+One subpackage per robot. Controllers are imported by config type when selected, so importing this
+package does not pull in a controller's dependencies (onnxruntime, checkpoints).
 """
+
+from typing import TYPE_CHECKING, Any
+
+from .configs import (
+    ControllerConfig,
+    GrootLocomotionConfig,
+    HolosomaLocomotionConfig,
+    SonicWholeBodyConfig,
+)
+from .controller import Controller, LowLevelState
+from .factory import CONTROLLERS, make_controller
+
+if TYPE_CHECKING:
+    from .controlled_robot import ControlledRobot, LowLevelControl
+
+__all__ = [
+    "CONTROLLERS",
+    "ControlledRobot",
+    "Controller",
+    "ControllerConfig",
+    "GrootLocomotionConfig",
+    "HolosomaLocomotionConfig",
+    "LowLevelControl",
+    "LowLevelState",
+    "SonicWholeBodyConfig",
+    "make_controller",
+]
+
+
+def __getattr__(name: str) -> Any:
+    # ControlledRobot imports lerobot.robots, whose configs import this package: resolving it
+    # lazily keeps the configs importable while lerobot.robots.config is still being defined.
+    if name in ("ControlledRobot", "LowLevelControl"):
+        from . import controlled_robot
+
+        return getattr(controlled_robot, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

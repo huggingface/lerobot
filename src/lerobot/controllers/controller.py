@@ -1,0 +1,94 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The interface of the controllers a ``ControlledRobot`` runs."""
+
+import abc
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class LowLevelState:
+    """One proprioceptive sample a robot's ``read_state()`` hands its controller.
+
+    The robot decodes its transport messages into these arrays, so controllers (and the sims and
+    tests feeding them) never parse robot-specific messages. Joint arrays are in the robot's
+    canonical joint order — the order of its joint enumeration (the G1's DDS slot order) — and
+    every array crossing the controller/robot boundary (gains, poses) uses the same order.
+    """
+
+    q: np.ndarray
+    """(num_joints,) joint positions."""
+    dq: np.ndarray
+    """(num_joints,) joint velocities."""
+    quat: np.ndarray
+    """(4,) base orientation ``(w, x, y, z)``, as the IMU reports it."""
+    ang_vel: np.ndarray
+    """(3,) base angular velocity from the gyroscope."""
+    gravity: np.ndarray
+    """(3,) gravity direction in the base frame."""
+
+
+class Controller(abc.ABC):
+    """A controller driving a robot's joints from its own thread, at its own rate.
+
+    Each tick, ``ControlledRobot`` hands the controller the robot's latest :class:`LowLevelState`
+    plus a snapshot of the last command, and writes the joint targets it returns (G1:
+    ``<joint>.q``). The class attributes below are defaults; subclasses override the ones they
+    use, as class or instance attributes. Arrays are in the robot's canonical joint order (the
+    order of ``read_state().q``).
+    """
+
+    control_dt: float
+    """Control period in seconds; sets the rate of the controller thread."""
+
+    action_ft: dict[str, type] = {}
+    """The command features callers send (SONIC's 64-D token, GR00T's joystick)."""
+
+    passthrough: bool = False
+    """True when callers keep commanding the joints the controller leaves to them (the G1's arms
+    under a locomotion controller); they then join the action features."""
+
+    observation_ft: dict[str, type] | None = None
+    """A proprioceptive state replacing the robot's own (SONIC echoes its last token), or None."""
+
+    kp: np.ndarray | None = None
+    """PD position gains written with the targets, and the robot's gains while the controller
+    runs, or None for the robot's own."""
+
+    kd: np.ndarray | None = None
+    """PD damping gains, paired with ``kp``."""
+
+    default_angles: np.ndarray | None = None
+    """The home pose the robot eases into on connect and reset, or None for the robot's own."""
+
+    supports_position_hold: bool = False
+    """True when re-sending the last command holds the robot (SONIC's token keeps the decoder
+    balancing; joystick velocities would keep it walking)."""
+
+    def observation_state(self) -> dict[str, float]:
+        """The current values of ``observation_ft``; empty when the controller declares none."""
+        return {}
+
+    @abc.abstractmethod
+    def run_step(self, action: dict, state: LowLevelState) -> dict[str, float]:
+        """Map one low-level state plus the last command into absolute joint targets."""
+        ...
+
+    @abc.abstractmethod
+    def reset(self) -> None:
+        """Drop per-episode state, e.g. history buffers and held commands."""
+        ...
