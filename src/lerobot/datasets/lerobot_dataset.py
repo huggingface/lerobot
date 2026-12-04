@@ -437,6 +437,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 return_uint8=self._return_uint8,
                 depth_output_unit=self._depth_output_unit,
             )
+            # create() and resume() keep statistics in their recorded units
+            # until the instance transitions to read mode.
+            self.meta.rescale_depth_stats(self._depth_output_unit)
         return self.reader
 
     @staticmethod
