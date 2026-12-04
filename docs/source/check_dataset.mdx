@@ -7,21 +7,21 @@
 
 ## Step 1: Watch your episodes in the browser
 
-Open your dataset in the [LeRobot Dataset Visualizer](https://huggingface.co/spaces/lerobot/visualize_dataset). This prints the link to its first episode:
+Open the [LeRobot Dataset Visualizer](https://huggingface.co/spaces/lerobot/visualize_dataset), type your dataset's [full name](./record_dataset#step-5-find-your-datasets-full-name) in the search box, for example `your-username/my_first_dataset_20261113_142530`, and press **Go**.
 
-```bash
-echo "https://huggingface.co/spaces/lerobot/visualize_dataset?path=/${HF_USER}/my_first_dataset_YYYYMMDD_HHMMSS/episode_0"
-```
+Below is an example, so you can click around the visualizer before you open your own dataset: [`lerobot/svla_so101_pickplace`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/svla_so101_pickplace/episode_0), 50 episodes of a real SO-101 arm putting a pink Lego brick into a transparent box.
 
-<div class="flex justify-center">
-  <img
-    src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/visualizer-episode-v2.webp"
-    alt="The Dataset Visualizer: the list of episodes on the left, the camera videos in the middle, and the joint charts below"
-    width="720"
-  />
-</div>
+<iframe
+  src="https://lerobot-visualize-dataset.hf.space/lerobot/svla_so101_pickplace/episode_0"
+  title="The LeRobot Dataset Visualizer playing an episode of the example dataset lerobot/svla_so101_pickplace"
+  width="100%"
+  height="640"
+  loading="lazy"
+  allow="fullscreen"
+  style="border: 1px solid rgba(128, 128, 128, 0.3); border-radius: 8px;"
+></iframe>
 
-Click through the episodes in the list on the left (or use <kbd>↑</kbd> and <kbd>↓</kbd>), and note the number of every episode where:
+In your own dataset, click through the episodes in the list on the left (or use <kbd>↑</kbd> and <kbd>↓</kbd>), and note the number of every episode where:
 
 - the task failed, or you made a mistake and corrected it,
 - you hesitated or paused for a long time,
