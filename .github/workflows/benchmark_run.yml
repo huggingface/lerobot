@@ -38,6 +38,11 @@ on:
       entry:
         required: true
         type: string
+      cache_repository:
+        description: Existing HF container repository; enables simulator caching for MetaWorld only
+        required: false
+        type: string
+        default: ""
 permissions: {}
 jobs:
   run:
@@ -71,6 +76,15 @@ jobs:
         with:
           driver: docker
           cache-binary: false
+      # Start with MetaWorld: other backends can contain assets that we do not redistribute.
+      - name: Configure HF registry cache
+        id: cache
+        if: inputs.name == 'metaworld' && inputs.cache_repository != ''
+        uses: ./.github/actions/hf-registry-cache
+        with:
+          repository: ${{ inputs.cache_repository }}
+          scope: sim-metaworld
+          token: ${{ secrets.LEROBOT_HF_USER }}
       - name: Format build arguments
         id: arguments
         env:
@@ -105,7 +119,10 @@ jobs:
           file: ${{ inputs.dockerfile }}
           tags: ${{ env.SIM_IMAGE }}
           build-args: ${{ steps.arguments.outputs.args }}
-          cache-from: type=gha,scope=sim-base
+          cache-from: |
+            type=gha,scope=sim-base
+            ${{ steps.cache.outputs.cache-from }}
+          cache-to: ${{ steps.cache.outputs.cache-to }}
           outputs: type=docker,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
       - name: Download policy image
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
