@@ -15,6 +15,7 @@
 # limitations under the License.
 import logging
 import math
+import random
 from pprint import pformat
 from typing import Literal, cast
 
@@ -230,7 +231,8 @@ def make_train_eval_datasets(
 ) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
     """Create train and optional eval datasets by splitting episodes based on eval_split.
 
-    The last ceil(n_episodes * eval_split) episodes per task are held out for evaluation.
+    Hold out ceil(n_episodes * eval_split) episodes per task. By default these are the last
+    episodes. Setting eval_split_seed samples them within each task before creating the readers.
     If eval_split == 0.0, returns (full_dataset, None).
     """
     full_dataset = make_dataset(cfg)
@@ -248,11 +250,18 @@ def make_train_eval_datasets(
         task_key = episode_tasks[ep_idx][0] if episode_tasks[ep_idx] else ""
         task_to_episodes.setdefault(task_key, []).append(ep_idx)
 
+    split_seed = cfg.dataset.eval_split_seed
+    rng = random.Random(split_seed) if split_seed is not None else None
     train_episodes, eval_episodes = [], []
     for eps in task_to_episodes.values():
         n_eval = math.ceil(len(eps) * cfg.dataset.eval_split)
-        train_episodes.extend(eps[: len(eps) - n_eval])
-        eval_episodes.extend(eps[len(eps) - n_eval :])
+        if rng is None:
+            train_episodes.extend(eps[: len(eps) - n_eval])
+            eval_episodes.extend(eps[len(eps) - n_eval :])
+        else:
+            held_out = set(rng.sample(eps, n_eval))
+            train_episodes.extend(ep for ep in eps if ep not in held_out)
+            eval_episodes.extend(ep for ep in eps if ep in held_out)
 
     if not train_episodes:
         raise ValueError(

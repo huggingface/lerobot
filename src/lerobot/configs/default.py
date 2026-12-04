@@ -78,6 +78,8 @@ class DatasetConfig:
     video_decoder_cache_size: int | None = None
     # Fraction of episodes held out per task for offline evaluation (0.0 = disabled).
     eval_split: float = 0.0
+    # Sample the held-out episodes of each task with this seed. None holds out the last episodes.
+    eval_split_seed: int | None = field(default=None, kw_only=True)
     # Storage connection options (string keys and values) for Lance dataset backends.
     # Configs are logged and saved; credential-like entries are removed in __post_init__.
     storage_options: dict[str, str] | None = None
@@ -114,6 +116,8 @@ class DatasetConfig:
             )
         if not (0.0 <= self.eval_split < 1.0):
             raise ValueError(f"eval_split must be in [0.0, 1.0), got {self.eval_split}")
+        if self.eval_split_seed is not None and self.eval_split == 0.0:
+            raise ValueError("dataset.eval_split_seed requires dataset.eval_split > 0.0.")
         self.streaming_sampling_strategy = StreamingSamplingStrategy(self.streaming_sampling_strategy)
         if self.streaming_episode_pool_size is not None and self.streaming_episode_pool_size <= 0:
             raise ValueError("streaming_episode_pool_size must be positive")

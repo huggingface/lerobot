@@ -133,6 +133,13 @@ for batch in data_loader:
     # model.forward(batch)
 ```
 
+With `--dataset.eval_split=0.2`, training holds out the last fifth of the selected episodes of
+each task (rounded up). For recordings collected in blocks, this can hold out a whole start
+position or session. Use `--dataset.eval_split=0.2 --dataset.eval_split_seed=42` to sample
+whole episodes within each task. Sampling by task can leave some start positions or sessions
+out of the evaluation split. Reusing the seed with the same ordered inputs reproduces the
+split across runs, independently of the training seed.
+
 ## Dataset scores
 
 A score holds values computed for frames, such as a reward model's progress prediction. Each
