@@ -129,6 +129,8 @@ def estimate_delay(
         training_max_delay: Maximum prefix steps supported by trained RTC.
         available: Number of unconsumed continuation steps.
     """
+    if mode is ExecutionMode.CHUNK:
+        return 0
     delay = math.ceil(turnaround / interval) if turnaround else 0
     if mode is ExecutionMode.RTC_TRAINED:
         delay = min(delay or training_max_delay, training_max_delay, available)
