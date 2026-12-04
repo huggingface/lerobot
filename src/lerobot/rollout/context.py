@@ -439,7 +439,9 @@ def _build_rollout_dataset(cfg: RolloutConfig, robot: Robot, dataset_features: d
         if cfg.resume:
             dataset = LeRobotDataset.resume(
                 cfg.dataset.repo_id,
-                root=cfg.dataset.root or HF_LEROBOT_HOME / cfg.dataset.repo_id,
+                root=cfg.dataset.root
+                if cfg.dataset.root is not None
+                else HF_LEROBOT_HOME / cfg.dataset.repo_id,
                 batch_encoding_size=cfg.dataset.video_encoding_batch_size,
                 rgb_encoder=cfg.dataset.rgb_encoder,
                 depth_encoder=cfg.dataset.depth_encoder,

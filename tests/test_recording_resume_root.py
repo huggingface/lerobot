@@ -35,14 +35,19 @@ pytestmark = pytest.mark.dataset
 
 
 @pytest.mark.parametrize("entry_point", [pytest.param("record", marks=pytest.mark.hardware), "rollout"])
-@pytest.mark.parametrize("root_kind", ["default", "path", "string"])
+@pytest.mark.parametrize("root_kind", ["default", "path", "string", "empty_string"])
 def test_recording_resumes_local_dataset(tmp_path, monkeypatch, entry_point, root_kind):
     if entry_point == "record":
         pytest.importorskip("deepdiff", reason="recording compatibility checks require lerobot[hardware]")
     cache_home = tmp_path / "cache"
     repo_id = "user/rollout_resume_20261203_120000"
-    root = cache_home / repo_id if root_kind == "default" else tmp_path / "custom"
-    configured_root = None if root_kind == "default" else str(root) if root_kind == "string" else root
+    root = cache_home / repo_id if root_kind in {"default", "empty_string"} else tmp_path / "custom"
+    configured_root = {
+        "default": None,
+        "path": root,
+        "string": str(root),
+        "empty_string": "",
+    }[root_kind]
     values = [1.0, 2.0, 3.0]
     robot_config = MockRobotConfig(
         calibration_dir=tmp_path / "robot_calibration", random_values=False, static_values=values
@@ -102,12 +107,28 @@ def test_recording_resumes_local_dataset(tmp_path, monkeypatch, entry_point, roo
         cfg = lerobot_record.RecordConfig(
             robot=robot_config, teleop=teleop_config, dataset=dataset_config, resume=True, play_sounds=False
         )
-        resumed = lerobot_record.record(cfg)
-        assert not robot.is_connected and not teleop.is_connected
     else:
         cfg = SimpleNamespace(
             dataset=dataset_config, resume=True, fps=30, strategy=SimpleNamespace(extra_dataset_features=dict)
         )
+
+    if root_kind == "empty_string":
+        # Even a valid default dataset must not bypass the explicit-root guard.
+        with pytest.raises(ValueError, match="requires an explicit 'root'"):
+            if entry_point == "record":
+                lerobot_record.record(cfg)
+            else:
+                context._build_rollout_dataset(cfg, robot, dict(features))
+        loaded = LeRobotDataset(repo_id, root=root)
+        assert loaded.meta.total_episodes == 2 and loaded.meta.total_frames == 4
+        assert dataset_config.root == ""
+        assert snapshot_marker.read_bytes() == b"shared cache must not change"
+        return
+
+    if entry_point == "record":
+        resumed = lerobot_record.record(cfg)
+        assert not robot.is_connected and not teleop.is_connected
+    else:
         resumed = context._build_rollout_dataset(cfg, robot, dict(features))
         assert resumed is not None
         resumed.add_frame(
