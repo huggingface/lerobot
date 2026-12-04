@@ -399,46 +399,6 @@ class DAggerStrategy(RolloutStrategy):
         if num_episodes is None:
             raise RuntimeError(f"{type(self).__name__}: num_episodes not resolved; call setup() first")
 
-        # # hardware setup
-        # engine = self._engine
-        # cfg = ctx.runtime.cfg
-        # robot = ctx.hardware.robot_wrapper
-        # teleop = ctx.hardware.teleop
-
-        # # dataset (created in background)
-        # dataset = ctx.data.dataset
-
-        # # phases stored in events.phase, arrow key (attributes) as events.<attribute>
-        # events = self._events
-
-        # interpolator = self._interpolator
-        # features = ctx.data.dataset_features
-
-        # # timing setup
-        # task_str = cfg.dataset.single_task if cfg.dataset else cfg.task
-        # timer = CycleTimer(cfg.fps, interpolator.multiplier)
-
-        # # noises
-        # play_sounds = cfg.play_sounds
-
-        # # timing
-        # record_stride = max(1, cfg.interpolation_multiplier)
-
-        # # TODO: the use of cfg.dataset.episode_time_s -> episode_time_s -> control_time_s is redundant? and confusing
-        # #   i left like this to mimic the variable structure in episodic.py that follows the same pathing pretty much
-        # episode_time_s = cfg.dataset.episode_time_s
-
-        # # used in reset "phase" (not DAggerPhase)
-        # fps = cfg.fps
-        # reset_time_s = cfg.dataset.reset_time_s
-        # display_compressed = (
-        #     True
-        #     if (cfg.display_data and cfg.display_ip is not None and cfg.display_port is not None)
-        #     else cfg.display_compressed_images
-        # )
-
-        # num_episodes = self.config.num_episodes
-
         """
         instead of the _run_continuous continuous running loop, loop on episodes with recording loop inside:
         TODO: add cfg.resume
@@ -490,7 +450,7 @@ class DAggerStrategy(RolloutStrategy):
                             break
 
                         # loop_start = time.perf_counter()
-                        timer.tick(new_cycle=interpolator.needs_new_action())
+                        self._tick(timer, new_cycle=interpolator.needs_new_action())
 
                         # keyboard event handler for "_DAGGER_TRANSITIONS"
                         transition = events.consume_transition()
@@ -537,7 +497,9 @@ class DAggerStrategy(RolloutStrategy):
                             last_action = robot_action_to_send
 
                             # create data frame and add to episode
-                            self._log_telemetry(obs_processed, processed_teleop, ctx.runtime)
+                            self._log_telemetry(
+                                obs_processed, robot_action_to_transition(processed_teleop), ctx.runtime
+                            )
                             if record_tick % record_stride == 0:
                                 obs_frame = build_dataset_frame(features, obs_processed, prefix=OBS_STR)
                                 action_frame = build_dataset_frame(features, processed_teleop, prefix=ACTION)
@@ -566,9 +528,11 @@ class DAggerStrategy(RolloutStrategy):
                                 break
 
                             if last_action:
-                                robot.send_action(last_action)
+                                if robot.supports_hold:
+                                    robot.hold()
+                                else:
+                                    robot.send_action(last_action)
                             else:
-                                # previously no else here but i think better practice to have one?
                                 logger.info("Invalid last_action, breaking out of the loop.")
                                 break
 
@@ -602,14 +566,10 @@ class DAggerStrategy(RolloutStrategy):
                             # obs sent to inference engine and then robot all-in-one
                             #   (calls "ctx.hardware.robot_wrapper.send_action(processed))
                             # action_dict = send_next_action(obs_processed, obs, ctx, interpolator)
-                            action_dict = send_next_action(obs_processed, obs, ctx, interpolator, timer)
-
-                            # create data frame and add to episode
-                            #   TODO: add else guard??
-                            if action_dict is not None:
-                                self._log_telemetry(obs_processed, action_dict, ctx.runtime)
-
-                                # TODO: dict for rewind phase can be filled here maybe
+                            step = send_next_action(obs_processed, obs, ctx, interpolator, timer)
+                            if step is not None:
+                                action_dict = transition_to_robot_action(step)
+                                self._log_telemetry(obs_processed, step, ctx.runtime)
                                 last_action = ctx.processors.robot_action_processor((action_dict, obs))
 
                                 if record_tick % record_stride == 0:
@@ -618,11 +578,13 @@ class DAggerStrategy(RolloutStrategy):
                                     frame = {
                                         **obs_frame,
                                         **action_frame,
-                                        "task": task_str,
+                                        "task": engine.dispatched_task,
                                         "intervention": np.array([False], dtype=bool),
                                     }
                                     dataset.add_frame(frame)
                                 record_tick += 1
+
+                            engine.pump_query(obs_processed)
 
                         timer.wait()
 
@@ -674,7 +636,11 @@ class DAggerStrategy(RolloutStrategy):
                             self.return_to_initial_position(hw=ctx.hardware, duration_s=1)
 
                     else:
-                        dataset.save_episode()
+                        with (
+                            self._pause_for_recording(ctx, resume_allowed=events.permits_autonomous_motion),
+                            self._episode_lock,
+                        ):
+                            dataset.save_episode()
                         recorded_episodes += 1
 
             finally:

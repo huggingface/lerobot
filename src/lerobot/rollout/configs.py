@@ -161,6 +161,7 @@ class DAggerKeyboardConfig:
     exit_early: str = "right"
     rerecord_episode: str = "left"
 
+
 @dataclass
 class DAggerPedalConfig:
     """Foot pedal configuration for DAgger controls.
@@ -298,6 +299,8 @@ class DAggerStrategyConfig(RolloutStrategyConfig):
 
     def extra_dataset_features(self) -> dict[str, dict]:
         return {"intervention": {"dtype": "bool", "shape": (1,), "names": None}}
+
+
 # ---------------------------------------------------------------------------
 # Top-level rollout config
 # ---------------------------------------------------------------------------
