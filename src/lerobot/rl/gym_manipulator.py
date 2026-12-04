@@ -643,8 +643,7 @@ def control_loop(
 
     dataset = None
     if cfg.mode == "record":
-        # Match the packed vector produced by InterventionActionProcessorStep,
-        # rather than the teleoperator's per-channel hardware features.
+        # Match the packed vector produced by InterventionActionProcessorStep.
         action_names = ["delta_x", "delta_y", "delta_z"]
         if use_gripper:
             action_names.append("gripper")
