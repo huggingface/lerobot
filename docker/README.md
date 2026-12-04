@@ -56,7 +56,7 @@ docker run -it --rm --runtime nvidia lerobot-jetson
 
 Benchmark CI can optionally reuse a BuildKit registry cache for the shared policy image and the MetaWorld simulator. It still builds and tests the current checkout. The existing GitHub Actions cache for the simulator base stage remains enabled. Without registry configuration, builds behave as before.
 
-The pilot requires an existing [HF Container Images](https://huggingface.co/docs/hub/main/container-images) repository, for example `cr.hf.co/lerobot/ci-build-cache`. Container repository creation is currently in private beta. The existing `LEROBOT_HF_USER` CI secret must identify a user who can pull from that repository and push when publishing caches. The workflow discovers the username using the Hub API.
+The pilot requires an existing [HF Container Repo](https://huggingface.co/docs/hub/containers), for example `cr.hf.co/lerobot/ci-build-cache`. Enable Container Repos in the owner's personal or organization Account settings before creating the repository. The existing `LEROBOT_HF_USER` CI secret must identify a user who can pull from that repository and push when publishing caches. The workflow discovers the username using the Hub API.
 
 To compare two runs on the same branch:
 
@@ -75,7 +75,7 @@ After the pilot, setting the repository variable `HF_CI_CACHE_REPOSITORY` enable
 - Manual runs on other branches read main plus their branch's experiment cache and only publish to `*-experiment-<branch-hash>` tags.
 - Other simulators do not export caches: some include assets that LeRobot does not redistribute.
 
-The cache exports intermediate build layers with `mode=max`; it does not persist the contents of `RUN --mount=type=cache` mounts, such as uv's download cache. Dockerfile layer ordering still determines which dependency installs can be skipped. This pilot uses standard BuildKit registry transfers; it does not measure `hf image`'s Xet-specific transfer optimizations. Keep tags on caches you want to retain, since the registry garbage-collects untagged images.
+The cache exports intermediate build layers with `mode=max`; it does not persist the contents of `RUN --mount=type=cache` mounts, such as uv's download cache. Dockerfile layer ordering still determines which dependency installs can be skipped. This pilot uses standard BuildKit registry transfers; it does not measure `hf container`'s Xet-specific transfer optimizations. Keep tags on caches you want to retain, since the registry garbage-collects untagged images.
 
 ## Usage
 
