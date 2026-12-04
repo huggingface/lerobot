@@ -26,7 +26,7 @@ from .configs import (
     HolosomaLocomotionConfig,
     SonicWholeBodyConfig,
 )
-from .controller import Controller
+from .controller import Controller, LowLevelState
 from .factory import CONTROLLERS, make_controller
 
 if TYPE_CHECKING:
@@ -40,6 +40,7 @@ __all__ = [
     "GrootLocomotionConfig",
     "HolosomaLocomotionConfig",
     "LowLevelControl",
+    "LowLevelState",
     "SonicWholeBodyConfig",
     "make_controller",
 ]

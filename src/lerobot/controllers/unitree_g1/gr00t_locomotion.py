@@ -28,11 +28,10 @@ from lerobot.robots.unitree_g1.g1_utils import (
 )
 
 from ..configs import GrootLocomotionConfig
-from ..controller import Controller
+from ..controller import Controller, LowLevelState
 from ..history import FrameHistory
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
-from .proprio import read_proprio
 
 logger = logging.getLogger(__name__)
 
@@ -110,19 +109,16 @@ class GrootLocomotionController(Controller):
         self.groot_orientation_cmd[:] = 0.0
         self.groot_obs_history.reset()
 
-    def run_step(self, action: dict, lowstate) -> dict:
+    def run_step(self, action: dict, state: LowLevelState) -> dict[str, float]:
         """Run one step of the locomotion controller.
 
         Args:
             action: Action dict containing remote.lx/ly/rx/ry and buttons
-            lowstate: Robot lowstate containing motor positions/velocities and IMU
+            state: Decoded robot state with joint positions/velocities and IMU
 
         Returns:
             Action dict for lower body joints (0-14)
         """
-        if lowstate is None:
-            return {}
-
         buttons = [int(action.get(k, 0)) for k in REMOTE_BUTTONS]
         if buttons[0]:  # R1 - raise waist
             self.groot_height_cmd += 0.001
@@ -136,12 +132,11 @@ class GrootLocomotionController(Controller):
         self.cmd[1] = -lx  # Left/right (negated)
         self.cmd[2] = -rx  # Rotation rate (negated)
 
-        proprio = read_proprio(lowstate)
         obs = self.preprocessor(
             {
-                "observation.joint_pos": proprio.q,
-                "observation.joint_vel": proprio.dq,
-                "observation.ang_vel": proprio.ang_vel,
+                "observation.joint_pos": state.q,
+                "observation.joint_vel": state.dq,
+                "observation.ang_vel": state.ang_vel,
                 "observation.command": self.cmd,
             }
         )
@@ -151,7 +146,7 @@ class GrootLocomotionController(Controller):
         self.groot_obs_single[3] = self.groot_height_cmd
         self.groot_obs_single[4:7] = self.groot_orientation_cmd
         self.groot_obs_single[7:10] = obs["observation.ang_vel"]
-        self.groot_obs_single[10:13] = proprio.gravity
+        self.groot_obs_single[10:13] = state.gravity
         self.groot_obs_single[13:42] = obs["observation.joint_pos"]
         self.groot_obs_single[42:71] = obs["observation.joint_vel"]
         self.groot_obs_single[71:86] = self.groot_action  # 15D previous actions

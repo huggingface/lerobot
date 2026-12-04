@@ -14,19 +14,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the checkpoint loading and state reading the controllers share. No network."""
+"""Tests for the checkpoint loading the controllers share. No network."""
 
 import json
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 onnx = pytest.importorskip("onnx")
 pytest.importorskip("onnxruntime")
-
-from lerobot.controllers.unitree_g1.proprio import read_proprio  # noqa: E402
-from lerobot.robots.unitree_g1.g1_utils import NUM_MOTORS, get_gravity_orientation  # noqa: E402
 
 
 @pytest.fixture
@@ -82,20 +78,3 @@ class TestLoadOnnxPolicy:
 
         with pytest.raises(ValueError, match=r"missing \['default_angles'\]"):
             load_onnx_policy("org/policy", "policy.onnx", metadata_keys=("kp", "default_angles"))
-
-
-def test_read_proprio_keeps_dds_slot_order():
-    motors = [SimpleNamespace(q=0.1 * i, dq=0.01 * i) for i in range(NUM_MOTORS)]
-    quat = [0.9, 0.1, 0.2, 0.3]
-    lowstate = SimpleNamespace(
-        motor_state=motors, imu_state=SimpleNamespace(quaternion=quat, gyroscope=[1, 2, 3])
-    )
-
-    proprio = read_proprio(lowstate)
-
-    np.testing.assert_allclose(proprio.q, 0.1 * np.arange(NUM_MOTORS), rtol=1e-6)
-    np.testing.assert_allclose(proprio.dq, 0.01 * np.arange(NUM_MOTORS), rtol=1e-6)
-    assert proprio.q.dtype == proprio.dq.dtype == proprio.ang_vel.dtype == np.float32
-    np.testing.assert_array_equal(proprio.ang_vel, [1, 2, 3])
-    np.testing.assert_allclose(proprio.quat, quat, rtol=1e-6)
-    np.testing.assert_array_equal(proprio.gravity, get_gravity_orientation(quat))

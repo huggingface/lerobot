@@ -36,6 +36,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
     REMOTE_KEYS,
     G1_29_JointArmIndex,
     G1_29_JointIndex,
+    get_gravity_orientation,
 )
 
 TOKEN_DIM = 64
@@ -59,7 +60,7 @@ class TokenController:
         self.default_angles = np.zeros(NUM_MOTORS, np.float32)
         self.reset_calls = 0
 
-    def run_step(self, action: dict, lowstate) -> dict:
+    def run_step(self, action: dict, state) -> dict:
         return {}
 
     def reset(self) -> None:
@@ -76,7 +77,7 @@ class LocomotionOnlyController:
     action_ft = dict.fromkeys(REMOTE_KEYS, float)
     passthrough = True
 
-    def run_step(self, action: dict, lowstate) -> dict:
+    def run_step(self, action: dict, state) -> dict:
         return {}
 
     def reset(self) -> None:
@@ -200,6 +201,18 @@ def make_robot():
 def g1(robot):
     """The UnitreeG1 itself, under a ControlledRobot when a controller runs it."""
     return getattr(robot, "robot", robot)
+
+
+def decoded_lowstate(q: float = 0.0, dq: float = 0.0):
+    """A lowstate whose every field decodes, for tests that run the controller loop."""
+    from lerobot.robots.unitree_g1.unitree_g1 import G1LowState
+
+    lowstate = G1LowState()
+    for motor in lowstate.motor_state:
+        motor.q, motor.dq = q, dq
+    lowstate.imu_state.quaternion = [1.0, 0.0, 0.0, 0.0]
+    lowstate.imu_state.gyroscope = [0.0, 0.0, 0.0]
+    return lowstate
 
 
 def arm_for_publish(robot, mocks, kp_value: float = 50.0, kd_value: float = 1.0):
@@ -456,6 +469,38 @@ class TestPositionHold:
         wrapper.hold()
 
         assert {key: robot.command[key] for key in echo} == echo
+
+
+# ---------------------------------------------------------------------------
+# Low-level state decoding
+# ---------------------------------------------------------------------------
+
+
+class TestReadState:
+    def test_none_before_the_first_lowstate(self, make_robot):
+        factory, _ = make_robot
+        assert factory().read_state() is None
+
+    def test_decodes_the_full_transport_state_in_dds_slot_order(self, make_robot):
+        """Controllers read decoded arrays, so the robot owns the lowstate parsing."""
+        factory, _ = make_robot
+        robot = factory()
+        lowstate = decoded_lowstate()
+        for i, motor in enumerate(lowstate.motor_state):
+            motor.q, motor.dq = 0.1 * i, 0.01 * i
+        quat = [0.9, 0.1, 0.2, 0.3]
+        lowstate.imu_state.quaternion = quat
+        lowstate.imu_state.gyroscope = [1.0, 2.0, 3.0]
+        robot._lowstate = lowstate
+
+        state = robot.read_state()
+
+        np.testing.assert_allclose(state.q, 0.1 * np.arange(NUM_MOTORS), rtol=1e-6)
+        np.testing.assert_allclose(state.dq, 0.01 * np.arange(NUM_MOTORS), rtol=1e-6)
+        assert state.q.dtype == state.dq.dtype == state.ang_vel.dtype == np.float32
+        np.testing.assert_array_equal(state.ang_vel, [1.0, 2.0, 3.0])
+        np.testing.assert_allclose(state.quat, quat, rtol=1e-6)
+        np.testing.assert_array_equal(state.gravity, get_gravity_orientation(quat))
 
 
 # ---------------------------------------------------------------------------
@@ -772,15 +817,13 @@ class TestDisconnect:
         before the zero-gain command; otherwise its next tick re-stiffens the joints and the
         robot never actually goes limp.
         """
-        from lerobot.robots.unitree_g1.unitree_g1 import G1LowState
-
         published = []
         tick_started = threading.Event()
 
         class SlowController(LocomotionOnlyController):
             """Spends time in inference, so a tick is under way when shutdown begins."""
 
-            def run_step(self, action, lowstate):
+            def run_step(self, action, state):
                 tick_started.set()
                 time.sleep(0.05)
                 published.append("controller")
@@ -789,7 +832,7 @@ class TestDisconnect:
         factory, mocks = make_robot
         robot = arm_for_publish(hardware_mode(factory(controller=SlowController())), mocks)
         g1(robot)._send_zero_torque = lambda: published.append("zero_torque")
-        g1(robot)._lowstate = G1LowState()
+        g1(robot)._lowstate = decoded_lowstate()
         robot._thread = threading.Thread(target=robot._loop)
         robot._thread.start()
         assert tick_started.wait(timeout=1.0), "controller loop never started a tick"
@@ -894,13 +937,11 @@ class TestControllerInput:
         assert robot.command["remote.ly"] == -0.5
 
     def test_ticks_run_the_command_and_publish_with_controller_gains(self, make_robot):
-        from lerobot.robots.unitree_g1.unitree_g1 import G1LowState
-
         seen = []
         knee = G1_29_JointIndex.kLeftKnee
 
         class RecordingController(TokenController):
-            def run_step(self, action, lowstate):
+            def run_step(self, action, state):
                 seen.append(action)
                 return {f"{knee.name}.q": 0.42}
 
@@ -908,7 +949,7 @@ class TestControllerInput:
         controller = RecordingController()
         controller.kp = np.full(NUM_MOTORS, 33.0, np.float32)
         robot = arm_for_publish(factory(controller=controller), mocks)
-        g1(robot)._lowstate = G1LowState()
+        g1(robot)._lowstate = decoded_lowstate()
         robot.send_action({"motion_token.0.pos": 1.5})
 
         robot._thread = threading.Thread(target=robot._loop)

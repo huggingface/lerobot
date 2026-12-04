@@ -28,10 +28,9 @@ from lerobot.robots.unitree_g1.g1_utils import (
 )
 
 from ..configs import HolosomaLocomotionConfig
-from ..controller import Controller
+from ..controller import Controller, LowLevelState
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
-from .proprio import read_proprio
 
 logger = logging.getLogger(__name__)
 
@@ -126,19 +125,16 @@ class HolosomaLocomotionController(Controller):
         self.phase = np.array([[0.0, np.pi]], dtype=np.float32)
         self.is_standing = True
 
-    def run_step(self, action: dict, lowstate) -> dict:
+    def run_step(self, action: dict, state: LowLevelState) -> dict[str, float]:
         """Run one step of the locomotion controller.
 
         Args:
             action: Action dict containing remote.lx/ly/rx/ry
-            lowstate: Robot lowstate containing motor positions/velocities and IMU
+            state: Decoded robot state with joint positions/velocities and IMU
 
         Returns:
             Action dict for lower body joints (0-14)
         """
-        if lowstate is None:
-            return {}
-
         lx, ly, rx, _ry = (action.get(k, 0.0) for k in REMOTE_AXES)
         ly = ly if abs(ly) > 0.1 else 0.0
         lx = lx if abs(lx) > 0.1 else 0.0
@@ -147,8 +143,7 @@ class HolosomaLocomotionController(Controller):
         lx = np.clip(lx, -0.3, 0.3)
         self.cmd[:] = [ly, -lx, -rx]
 
-        proprio = read_proprio(lowstate)
-        qj, dqj = proprio.q, proprio.dq
+        qj, dqj = state.q.copy(), state.dq.copy()
 
         # Hide arm positions from policy (show DEFAULT_ANGLES instead)
         # This prevents policy from reacting to teleop arm movements
@@ -160,7 +155,7 @@ class HolosomaLocomotionController(Controller):
             {
                 "observation.joint_pos": qj,
                 "observation.joint_vel": dqj,
-                "observation.ang_vel": proprio.ang_vel,
+                "observation.ang_vel": state.ang_vel,
             }
         )
 
@@ -185,7 +180,7 @@ class HolosomaLocomotionController(Controller):
         self.obs[35:37] = cos_ph
         self.obs[37:66] = obs["observation.joint_pos"]
         self.obs[66:95] = obs["observation.joint_vel"]
-        self.obs[95:98] = proprio.gravity
+        self.obs[95:98] = state.gravity
         self.obs[98:100] = sin_ph
 
         # Run policy inference

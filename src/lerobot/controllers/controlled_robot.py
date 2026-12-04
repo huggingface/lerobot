@@ -20,11 +20,13 @@ import time
 from functools import cached_property
 from typing import Any, Protocol, runtime_checkable
 
+import numpy as np
+
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.robots.config import RobotConfig
 from lerobot.robots.robot import Robot
 
-from .controller import Controller
+from .controller import Controller, LowLevelState
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +36,12 @@ _RATE_LOG_PERIOD_S = 5.0
 
 @runtime_checkable
 class LowLevelControl(Protocol):
-    """What a robot exposes for a controller to drive its joints."""
+    """What a robot exposes for a controller to drive its joints.
+
+    Joint targets are keyed by joint name; arrays (gains, poses) align index-for-index with
+    ``read_state().q``, the robot's canonical joint order. A simulated robot exposing the same
+    interface can feed the same controllers.
+    """
 
     config: RobotConfig
     control_lock: Any
@@ -46,19 +53,21 @@ class LowLevelControl(Protocol):
         """The joint targets callers can still send while a controller runs (the G1's arms)."""
         ...
 
-    def low_level_state(self) -> Any:
-        """The latest low-level state the controller reads, or None before the first one."""
+    def read_state(self) -> LowLevelState | None:
+        """The latest low-level state, decoded into arrays, or None before the first one."""
         ...
 
-    def write_joint_targets(self, targets: dict[str, float], kp: Any = None, kd: Any = None) -> None:
+    def write_joint_targets(
+        self, targets: dict[str, float], kp: np.ndarray | None = None, kd: np.ndarray | None = None
+    ) -> None:
         """Write absolute joint targets, with these PD gains instead of the robot's when given."""
         ...
 
-    def set_gains(self, kp: Any, kd: Any) -> None:
+    def set_gains(self, kp: np.ndarray, kd: np.ndarray) -> None:
         """Set the PD gains the robot holds its joints with, from connect on."""
         ...
 
-    def reset(self, control_dt: float | None = None, default_positions: Any = None) -> None:
+    def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
         """Move to `default_positions`, the robot's default pose when None, holding `control_lock`."""
         ...
 
@@ -160,7 +169,7 @@ class ControlledRobot(Robot):
         ticks, since = 0, time.perf_counter()
         while not self._stop.is_set():
             start = time.perf_counter()
-            state = self.robot.low_level_state()
+            state = self.robot.read_state()
             if state is not None:
                 with self._command_lock:
                     command = dict(self.command)
@@ -197,7 +206,7 @@ class ControlledRobot(Robot):
             return action
         return {**action, **self.robot.send_action(passthrough)}
 
-    def reset(self, control_dt: float | None = None, default_positions: Any = None) -> None:
+    def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
         """Move to the controller's home pose (or `default_positions`), then clear the controller's state.
 
         The controller is reset while the thread is still held off, so it cannot half-refill the buffers

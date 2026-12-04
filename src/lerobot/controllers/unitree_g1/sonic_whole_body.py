@@ -45,11 +45,10 @@ from lerobot.robots.unitree_g1.g1_utils import (
 )
 
 from ..configs import SonicWholeBodyConfig
-from ..controller import Controller
+from ..controller import Controller, LowLevelState
 from ..history import FrameHistory
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
-from .proprio import read_proprio
 
 logger = logging.getLogger(__name__)
 
@@ -155,14 +154,14 @@ class SonicWholeBodyController(Controller):
         token = self._last_token if self._last_token is not None else self.neutral_token
         return {f"{TOKEN_STATE_PREFIX}.{i}.pos": float(v) for i, v in enumerate(token)}
 
-    def run_step(self, action: dict, lowstate) -> dict:
+    def run_step(self, action: dict, state: LowLevelState) -> dict[str, float]:
         """Decode one control tick into absolute joint-position targets.
 
         Args:
             action: Latest action snapshot. All 64 ``motion_token.{i}.pos`` keys must be
                 present to update the latent; any other content (joystick axes, a partial
                 chunk) leaves the previously held token in place.
-            lowstate: Unitree lowstate carrying joint positions/velocities and IMU state.
+            state: Decoded robot state carrying joint positions/velocities and IMU state.
 
         Returns:
             Absolute joint targets keyed ``<joint>.q`` for all 29 joints: ``default_angles``
@@ -178,14 +177,13 @@ class SonicWholeBodyController(Controller):
         elif self._last_token is None:
             self._last_token = self.neutral_token.copy()
 
-        # Read proprioception from lowstate (IsaacLab joint order) into the decoder's MuJoCo order.
-        proprio = read_proprio(lowstate)
-        mj = self.preprocessor({"observation.joint_pos": proprio.q, "observation.joint_vel": proprio.dq})
-        quat = proprio.quat / (np.linalg.norm(proprio.quat) + 1e-8)
+        # Map the decoded proprioception (IsaacLab joint order) into the decoder's MuJoCo order.
+        mj = self.preprocessor({"observation.joint_pos": state.q, "observation.joint_vel": state.dq})
+        quat = state.quat / (np.linalg.norm(state.quat) + 1e-8)
 
         self.h_q_mj.push(mj["observation.joint_pos"])
         self.h_dq_mj.push(mj["observation.joint_vel"])
-        self.h_ang.push(proprio.ang_vel)
+        self.h_ang.push(state.ang_vel)
         self.h_act_mj.push(self.last_action_mj)
         self.h_quat.push(quat)
 

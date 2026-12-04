@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
+from lerobot.controllers.controller import LowLevelState
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.utils.import_utils import _unitree_sdk_available, require_package
 
@@ -33,7 +34,7 @@ from ..robot import Robot
 from .config_unitree_g1 import UnitreeG1Config
 from .g1_embodiments import get_g1_embodiment
 from .g1_kinematics import G1_29_ArmIK
-from .g1_utils import NUM_MOTORS
+from .g1_utils import NUM_MOTORS, get_gravity_orientation
 
 if TYPE_CHECKING or _unitree_sdk_available:
     from unitree_sdk2py.core.channel import (
@@ -260,10 +261,24 @@ class UnitreeG1(Robot):
         """Arm joint targets: callers keep driving the arms under a locomotion controller."""
         return {f"{motor.name}.q": float for motor in self.arm_index}
 
-    def low_level_state(self) -> G1LowState | None:
-        """The latest lowstate, with the complete 29-slot transport state."""
+    def read_state(self) -> LowLevelState | None:
+        """The latest lowstate decoded into arrays in DDS slot order, or None before the first one.
+
+        The complete 29-slot transport state is decoded even when the selected embodiment exposes
+        only a subset as robot features, since controllers are trained on all slots.
+        """
         with self._lowstate_lock:
-            return self._lowstate
+            lowstate = self._lowstate
+        if lowstate is None:
+            return None
+        quaternion = lowstate.imu_state.quaternion
+        return LowLevelState(
+            q=np.array([lowstate.motor_state[i].q for i in range(NUM_MOTORS)], np.float32),
+            dq=np.array([lowstate.motor_state[i].dq for i in range(NUM_MOTORS)], np.float32),
+            quat=np.array(quaternion, np.float32),
+            ang_vel=np.array(lowstate.imu_state.gyroscope, np.float32),
+            gravity=get_gravity_orientation(quaternion),
+        )
 
     def write_joint_targets(
         self,

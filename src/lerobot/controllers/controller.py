@@ -14,15 +14,41 @@
 
 """The interface of the controllers a ``ControlledRobot`` runs."""
 
-from typing import Any, Protocol, runtime_checkable
+from dataclasses import dataclass
+from typing import Protocol, runtime_checkable
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class LowLevelState:
+    """One proprioceptive sample a robot's ``read_state()`` hands its controller.
+
+    The robot decodes its transport messages into these arrays, so controllers (and the sims and
+    tests feeding them) never parse robot-specific messages. Joint arrays are in the robot's
+    canonical joint order — the order of its joint enumeration (the G1's DDS slot order) — and
+    every array crossing the controller/robot boundary (gains, poses) uses the same order.
+    """
+
+    q: np.ndarray
+    """(num_joints,) joint positions."""
+    dq: np.ndarray
+    """(num_joints,) joint velocities."""
+    quat: np.ndarray
+    """(4,) base orientation ``(w, x, y, z)``, as the IMU reports it."""
+    ang_vel: np.ndarray
+    """(3,) base angular velocity from the gyroscope."""
+    gravity: np.ndarray
+    """(3,) gravity direction in the base frame."""
 
 
 @runtime_checkable
 class Controller(Protocol):
     """A controller driving a robot's joints from its own thread, at its own rate.
 
-    Each tick, ``ControlledRobot`` hands the controller the robot's latest low-level state plus a
-    snapshot of the last command, and writes the joint targets it returns (G1: ``<joint>.q``).
+    Each tick, ``ControlledRobot`` hands the controller the robot's latest :class:`LowLevelState`
+    plus a snapshot of the last command, and writes the joint targets it returns (G1:
+    ``<joint>.q``).
 
     Controllers may also expose any of the following, which ``ControlledRobot`` picks up when present:
 
@@ -40,7 +66,7 @@ class Controller(Protocol):
     control_dt: float
     """Control period in seconds; sets the rate of the controller thread."""
 
-    def run_step(self, action: dict, lowstate: Any) -> dict:
+    def run_step(self, action: dict, state: LowLevelState) -> dict[str, float]:
         """Map one low-level state plus the last command into absolute joint targets."""
         ...
 
