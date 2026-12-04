@@ -1,0 +1,164 @@
+# Try LeRobot without a robot
+
+**Goal:** watch a trained policy control a simulated SO-101 arm, and see the demonstrations it learned from, before you buy or build anything. **Time:** about 15 minutes. **You need:** a computer with Python 3.12 or newer. A GPU is not required.
+
+> [!TIP]
+> **Key idea:** a robot learns from recorded [episodes](./glossary#episode), and a trained [policy](./glossary#policy) uses what it learned to control the robot. Here you see both: a policy at work, and the episodes it learned from. New to these words? Read [How robot learning works](./how_it_works) first.
+
+![A trained policy picks up the blue cube and puts it in the green box, in the SO-101 simulation](https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/docs/so101_blue_cube_act.webp)
+
+This page uses a simulated [SO-101](./so101), the arm most people start LeRobot with. The arm, a blue cube and a green box sit on a table, simulated in 3D with [MuJoCo](https://mujoco.org). The task is **"Put the blue cube in the green box."** Each episode places the cube and the box in new spots. As with a real SO-101, the policy sees two cameras, one in front of the arm and one on its wrist, plus the positions of the arm's 6 joints, and it moves the joints 30 times per second.
+
+All three parts are on the Hugging Face Hub:
+
+| What                                                       | On the Hub                                                                                       |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| The simulation                                             | [`lerobot/so101-blue-cube-mujoco`](https://huggingface.co/spaces/lerobot/so101-blue-cube-mujoco) |
+| The dataset: 200 episodes of the task                      | [`lerobot/so101_sim_blue_cube`](https://huggingface.co/datasets/lerobot/so101_sim_blue_cube)     |
+| The policy: an [ACT](./act) policy trained on that dataset | [`lerobot/so101_sim_blue_cube_act`](https://huggingface.co/lerobot/so101_sim_blue_cube_act)      |
+
+## 1. Install LeRobot
+
+```bash
+pip install 'lerobot[dataset,evaluation]' 'mujoco==4.0.1'
+```
+
+This installs LeRobot with the evaluation tools, and MuJoCo, the physics engine the simulation runs on. Install it in a Python 3.12 environment: [Install LeRobot](./installation) shows how to create one, and what to do if something goes wrong.
+
+> [!NOTE]
+> Loading a simulation from a Space needs LeRobot 0.7.1 or newer. Check your version with `pip show lerobot`. If it's 0.7.0, install the latest LeRobot from GitHub instead:
+>
+> ```bash
+> pip install 'lerobot[dataset,evaluation] @ git+https://github.com/huggingface/lerobot.git' 'mujoco==4.0.1'
+> ```
+
+## 2. Run the trained policy in simulation[[run-the-policy]]
+
+Run the policy for 10 episodes:
+
+```bash
+lerobot-eval \
+  --policy.path=lerobot/so101_sim_blue_cube_act \
+  --env.type=envhub \
+  --env.hub_path=lerobot/so101-blue-cube-mujoco \
+  --env.trust_remote_code=true \
+  --eval.n_episodes=10 \
+  --eval.use_async_envs=false
+```
+
+- `--policy.path`: the policy, downloaded from the Hub (about 200 MB).
+- `--env.type=envhub` and `--env.hub_path`: the simulation, downloaded from its Space on the Hub ([EnvHub](./envhub)).
+- `--env.trust_remote_code=true`: the simulation is Python code from that Space ([`env.py`](https://huggingface.co/spaces/lerobot/so101-blue-cube-mujoco/blob/main/env.py)), and it runs on your computer. This setting says you trust it. Read the file first if you want to check what it does.
+- `--eval.use_async_envs=false`: run all the simulations in one process. macOS needs this, and it works everywhere.
+
+It runs on your GPU if you have one, otherwise on the CPU, at about the same speed: the simulation takes most of the time. It takes about 5 minutes on an Apple Silicon Mac, downloads included. Go on to the next step while it runs.
+
+## 3. While it runs, look at what it learned from
+
+The policy learned the task from [`lerobot/so101_sim_blue_cube`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/so101_sim_blue_cube/episode_0): 200 episodes, recorded 30 times per second. It's open below in the LeRobot Dataset Visualizer: press play, or [open it full screen](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/so101_sim_blue_cube/episode_0).
+
+<iframe
+  src="https://lerobot-visualize-dataset.hf.space/lerobot/so101_sim_blue_cube/episode_0"
+  title="The LeRobot Dataset Visualizer playing an episode of lerobot/so101_sim_blue_cube"
+  width="100%"
+  height="640"
+  loading="lazy"
+  allow="fullscreen"
+  style="border: 1px solid rgba(128, 128, 128, 0.3); border-radius: 8px;"
+></iframe>
+
+Look at:
+
+- **The two videos** (`observation.images.front` and `observation.images.wrist`): the front and wrist cameras. This is all the policy sees, besides the joint positions.
+- **The charts:** the arm's joints, from `shoulder_pan` to `gripper`. Each joint has two lines: the `observation.state`, where the joint is, and the `action`, where it was told to go. The action runs a little ahead of the state: it's where the joint goes next. The `gripper` chart shows when the gripper closes on the cube and opens over the box.
+- **The 3D Replay tab:** the same episode, replayed on a 3D model of the arm.
+
+Use the list on the left to switch episodes. Episodes 0 to 99 were recorded by a person, who moved a real SO-101 leader arm to control the simulated arm: that's [teleoperation](./glossary#teleoperation). Episodes 100 to 199 are clean successful runs of an earlier version of this policy, added to give it more examples.
+
+Real robot datasets open the same way. For example, [`lerobot/svla_so101_pickplace`](https://huggingface.co/spaces/lerobot/visualize_dataset?path=/lerobot/svla_so101_pickplace/episode_0) holds 50 episodes of a real SO-101 arm picking up an object and placing it, with the same joints. Every [dataset tagged LeRobot](https://huggingface.co/datasets?other=LeRobot) on the Hugging Face Hub opens in the visualizer, and so will yours.
+
+## 4. Watch the result
+
+When `lerobot-eval` finishes, its last lines show the **success rate**: how many of the 10 episodes ended with the cube released in the box. For example:
+
+```text
+Success rate 80.0% (8/10 episodes, 95% Wilson interval 49.0% to 94.3%)
+```
+
+Expect about 8 of 10. This policy succeeds in 80% of episodes when measured over 50 of them, and 10 episodes vary a lot: the range in brackets shows how far off the rate could be.
+
+LeRobot also saves a video of each episode, seen from the front camera. The output folder is printed near the top of the output (`Output dir:`), for example `outputs/eval/2026-12-02/12-32-39_envhub_act`. Open the `videos/so101_blue_cube_0` folder inside it to watch the policy at work, and compare with the person's episodes in the visualizer. In a failed episode, the gripper usually closes beside the cube, and the arm carries nothing to the box before it tries again.
+
+## Check it worked
+
+- `lerobot-eval` printed a success rate.
+- The `videos/so101_blue_cube_0` folder has 10 clips of the arm.
+- The visualizer played the `lerobot/so101_sim_blue_cube` episodes, with the charts moving along.
+
+<details>
+<summary>If something goes wrong</summary>
+
+- **`RepositoryNotFoundError` with `api/models/lerobot/so101-blue-cube-mujoco` in the URL:** your LeRobot is 0.7.0, which can't load a simulation from a Space. Install a newer one, as in the note in Step 1.
+- **`No module named 'mujoco'`:** run the install command from Step 1.
+- **`pip` reports a conflict over `mujoco`:** another LeRobot extra, such as `aloha`, needs an older MuJoCo. Use a separate Python environment for this page.
+- **The simulation can't open a display**, on a computer without a screen (a server, or over SSH): put `MUJOCO_GL=egl` before the command: `MUJOCO_GL=egl lerobot-eval ...`.
+- **Python crashes on macOS:** check that the command has `--eval.use_async_envs=false`.
+- **Warnings you can ignore:** `Device 'cuda' is not available` (the policy was trained on an NVIDIA GPU, and LeRobot switches to what you have), and MuJoCo's `Attaching a spec with an empty prefix`, which it also writes to a `MUJOCO_LOG.TXT` file in the current folder.
+
+See also [Troubleshooting & FAQ](./troubleshooting).
+
+</details>
+
+<details>
+<summary>Go further: load the dataset in Python</summary>
+
+The episodes you watched in the visualizer are also a dataset you can use in Python. This downloads `lerobot/so101_sim_blue_cube` (about 670 MB) and prints what's inside:
+
+```python
+from lerobot.datasets import LeRobotDataset
+
+dataset = LeRobotDataset("lerobot/so101_sim_blue_cube")
+print(f"{dataset.num_episodes} episodes, {dataset.num_frames} frames, {dataset.fps} frames per second")
+
+frame = dataset[0]
+for name, value in frame.items():
+    print(name, getattr(value, "shape", value))
+```
+
+Each item of the dataset is one [frame](./glossary#frame): the two camera images (`observation.images.front` and `observation.images.wrist`, 3×480×640 each), the 6 joint positions (`observation.state`) and the 6 joint targets (the [action](./glossary#action)), plus the task in words and the frame's place in the episode. This is exactly what the policy learned from. [Use datasets in Python](./lerobot-dataset-v3) shows what else you can do with it.
+
+</details>
+
+<details>
+<summary>Go further: control the simulated arm with an SO-101 leader arm</summary>
+
+If you have an SO-101 leader arm, you can move the simulated arm with it, the way the dataset's first 100 episodes were recorded. Install the motor and visualization tools too:
+
+```bash
+pip install 'lerobot[core_scripts,feetech]' 'mujoco==4.0.1'
+```
+
+[Calibrate the leader arm](./setup_your_robot), then put it in its rest pose, folded on the table: the simulated arm starts in that pose. Then run:
+
+```bash
+lerobot-teleoperate \
+  --robot.type=sim \
+  --robot.env.type=envhub \
+  --robot.env.hub_path=lerobot/so101-blue-cube-mujoco \
+  --robot.env.trust_remote_code=true \
+  --teleop.type=so101_leader \
+  --teleop.port=YOUR_LEADER_PORT \
+  --teleop.id=YOUR_LEADER_ID \
+  --fps=30 \
+  --display_data=true
+```
+
+The simulated arm follows your leader arm, and a [Rerun](https://rerun.io) window shows both cameras. Keep `--fps=30`: the command moves the simulation one step at a time, and the simulation runs at 30 steps per second. To record your own episodes, the [Space's page](https://huggingface.co/spaces/lerobot/so101-blue-cube-mujoco) shows the `lerobot-record` command.
+
+</details>
+
+## Next steps
+
+- **Train this policy yourself:** [train and evaluate a policy in simulation](./train_in_sim) trains the same ACT policy on the same episodes, then measures its success rate.
+- **You have a robot:** [teach your robot a task](./il_robots), step by step.
+- **You want a robot:** [choose a robot](./robots). The SO-101 on this page is a good place to start.
