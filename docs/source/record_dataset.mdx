@@ -7,10 +7,10 @@
 
 ## Step 1: Choose a simple first task
 
-Pick a task that takes 20 to 40 seconds, with one object that starts in roughly the same place each time. For example: _pick up the cube and put it in the box_.
+Pick a task that takes 10 to 40 seconds, with one object and a simple goal. For example: _pick up the cube and put it in the box_.
 
 - **Write the task as a short instruction**, like `Pick up the cube and put it in the box`. It's saved with every episode, and policies that read text use it as their instruction.
-- **Practice 5 to 10 times without recording.** Settle on one way of doing the task (the same grasp, the same path, the same speed) and keep to it. Hesitant or inconsistent episodes teach the policy to hesitate.
+- **Practice 5 to 10 times without recording.** Settle on one way of doing the task (the same grasp, the same path, the same speed) and stick to it. Hesitant or inconsistent episodes teach the policy to hesitate.
 - **Check the cameras:** could you do the task by looking only at the camera images? If not, fix the cameras first (see [Place your cameras](./teleoperate#step-3-place-your-cameras)).
 
 ## Step 2: Log in to Hugging Face
@@ -92,7 +92,7 @@ What the options mean:
 
 Each episode goes like this:
 
-1. **Recording** (up to 30 s): do the task with the leader arm. When you're done, press <kbd>→</kbd> to end the episode early.
+1. **Recording** (up to 30 s): do the task with the leader arm. When you're done, press <kbd>→</kbd> on your keyboard to end the episode early.
 2. **Reset** (10 s): put the object back in its starting position. The robot still follows the leader arm, but nothing is recorded. Press <kbd>→</kbd> to skip the rest of the reset.
 
 LeRobot announces each episode out loud. Use the keyboard to control the session:
@@ -103,11 +103,11 @@ LeRobot announces each episode out loud. Use the keyboard to control the session
 | <kbd>←</kbd> or <kbd>r</kbd> | Throw away the current episode and record it again.                  |
 | <kbd>Esc</kbd> or <kbd>q</kbd> | Stop recording, save the videos and upload the dataset.            |
 
-Made a mistake? Press <kbd>←</kbd> and do the episode again: an episode with a mistake teaches the policy that mistake.
+Made a mistake? Press <kbd>←</kbd>, reset the enviorement and press <kbd>→</kbd> to record the episode again: an episode with a mistake teaches the policy that mistake.
 
 While you record:
 
-- **Keep everything the same:** the cameras, the lighting, the way you do the task. Change only where the object starts, a little, so the policy learns to find it. For example, record 10 episodes at each of 5 starting positions.
+- **Keep almost everything the same:** the cameras, the lighting, the way you do the task. Change only where the object starts, a little, so the policy learns to find it. For example, record 10 episodes at each of 5 starting positions. If you stick to one initial position only the policy won't generalize and pick objects in different positions.
 - **Add variety later.** Once a first policy works, record more with one new kind of variation at a time: new positions, then new lighting, then new objects.
 - **Take breaks.** Tired episodes are sloppy episodes.
 
