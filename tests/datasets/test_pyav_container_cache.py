@@ -122,6 +122,63 @@ class TestDecoding:
         assert cache.size() == 0
 
 
+@pytest.fixture(scope="module")
+def long_clip(tmp_path_factory) -> str:
+    """A 90-frame clip with a keyframe every 3 frames, so far-apart requests form clusters."""
+    av = pytest.importorskip("av")
+    import numpy as np
+
+    path = tmp_path_factory.mktemp("clips") / "long_clip.mp4"
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("libx264", rate=int(FPS), options={"g": "3", "bf": "0"})
+        stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p"
+        for i in range(90):
+            arr = np.full((48, 64, 3), (i * 7) % 256, dtype=np.uint8)
+            arr[: i % 48, :, 1] = 255 - (i * 3) % 256
+            for packet in stream.encode(av.VideoFrame.from_ndarray(arr, format="rgb24")):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return str(path)
+
+
+class TestClusteredDecoding:
+    """One call with a whole batch's timestamps seeks per keyframe-local cluster."""
+
+    BATCH = [80 / FPS, 2 / FPS, 41 / FPS, 2 / FPS, 43 / FPS, 89 / FPS, 15 / FPS]
+
+    @pytest.mark.parametrize("cache_size", [0, 4])
+    def test_batch_call_matches_individual_calls(self, long_clip, cache_size):
+        cache = PyAVContainerCache(cache_size)
+        batch = decode_video_frames_pyav(long_clip, self.BATCH, TOL, return_uint8=True, container_cache=cache)
+        singles = torch.cat([_uncached(long_clip, [ts]) for ts in self.BATCH])
+        assert torch.equal(batch, singles)
+
+    def test_frames_between_clusters_are_not_decoded(self, long_clip):
+        import av
+
+        with av.open(long_clip) as container:
+            loaded, _ = video_utils._pyav_decode_clusters(
+                container, container.streams.video[0], self.BATCH, is_depth=False, log_loaded_timestamps=False
+            )
+        # One decode from frame 2 to 89 would load ~88 frames; per-cluster seeks load a handful each.
+        assert len(loaded) < 30
+
+    def test_cached_entry_measures_keyframe_gap_once(self, long_clip, monkeypatch):
+        calls = []
+        original = video_utils._pyav_keyframe_gap_frames
+
+        def counting(*args):
+            calls.append(1)
+            return original(*args)
+
+        monkeypatch.setattr(video_utils, "_pyav_keyframe_gap_frames", counting)
+        cache = PyAVContainerCache(2)
+        for _ in range(3):
+            decode_video_frames_pyav(long_clip, self.BATCH, TOL, container_cache=cache)
+        assert len(calls) == 1
+
+
 class TestLifecycle:
     def test_lru_eviction_closes_idle_containers(self, tmp_path, monkeypatch):
         recorder = _CloseRecorder(monkeypatch)
