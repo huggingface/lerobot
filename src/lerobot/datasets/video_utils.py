@@ -207,6 +207,75 @@ def _pyav_decode_range(
     return loaded_frames, loaded_ts
 
 
+# Packets demuxed at most while measuring a video's keyframe interval.
+_PYAV_KEYFRAME_PROBE_PACKETS = 512
+
+
+def _pyav_keyframe_gap_frames(
+    container: av.container.InputContainer, stream: av.video.stream.VideoStream
+) -> float:
+    """Smallest spacing, in frames, between the first few keyframes of the video.
+
+    Returns `inf` when fewer than two keyframes are found within `_PYAV_KEYFRAME_PROBE_PACKETS`
+    packets, so the caller decodes everything as one cluster.
+    """
+    fps = float(stream.average_rate)
+    container.seek(0, backward=True, any_frame=False, stream=stream)
+    keyframe_indices: list[int] = []
+    for i, packet in enumerate(container.demux(stream)):
+        if packet.is_keyframe and packet.pts is not None:
+            keyframe_indices.append(round(float(packet.pts * stream.time_base) * fps))
+            if len(keyframe_indices) >= 3:
+                break
+        if i >= _PYAV_KEYFRAME_PROBE_PACKETS:
+            break
+    gap = min((b - a for a, b in zip(keyframe_indices, keyframe_indices[1:], strict=False)), default=0)
+    return float(gap) if gap >= 1 else float("inf")
+
+
+def _pyav_decode_clusters(
+    container: av.container.InputContainer,
+    stream: av.video.stream.VideoStream,
+    timestamps: list[float],
+    is_depth: bool,
+    log_loaded_timestamps: bool,
+    entry: "_PyAVCacheEntry | None" = None,
+) -> tuple[list[torch.Tensor], list[float]]:
+    """Decode the frames around ``timestamps``, seeking once per keyframe-local cluster.
+
+    A batch of far-apart timestamps (e.g. every item of a training batch that lives in the same
+    file) is split into clusters wherever two consecutive requested frames are more than a keyframe
+    interval apart. Each cluster gets its own seek, so the frames between clusters are never
+    decoded. Contiguous requests stay a single cluster and skip the keyframe probe.
+    """
+    sorted_ts = sorted(timestamps)
+    fps = float(stream.average_rate)
+    frame_indices = [round(ts * fps) for ts in sorted_ts]
+    gap_frames = float("inf")
+    if any(b - a > 1 for a, b in zip(frame_indices, frame_indices[1:], strict=False)):
+        if entry is not None and entry.keyframe_gap is not None:
+            gap_frames = entry.keyframe_gap
+        else:
+            gap_frames = _pyav_keyframe_gap_frames(container, stream)
+            if entry is not None:
+                entry.keyframe_gap = gap_frames
+
+    loaded_frames: list[torch.Tensor] = []
+    loaded_ts: list[float] = []
+    start = 0
+    while start < len(sorted_ts):
+        end = start + 1
+        while end < len(sorted_ts) and frame_indices[end] - frame_indices[end - 1] <= gap_frames:
+            end += 1
+        frames, frame_ts = _pyav_decode_range(
+            container, stream, sorted_ts[start], sorted_ts[end - 1], is_depth, log_loaded_timestamps
+        )
+        loaded_frames.extend(frames)
+        loaded_ts.extend(frame_ts)
+        start = end
+    return loaded_frames, loaded_ts
+
+
 def decode_video_frames_pyav(
     video_path: Path | str | BinaryIO,
     timestamps: list[float],
@@ -224,8 +293,10 @@ def decode_video_frames_pyav(
     accurate seek.
 
     PyAV doesn't support accurate seek: we seek to the nearest preceding keyframe and decode
-    forward until we have covered the requested timestamp range. The number of key frames in a
-    video can be adjusted at encoding time to trade off decoding speed against file size.
+    forward until we reach the requested frame. Far-apart timestamps (e.g. a whole training batch
+    read from one file) are split into keyframe-local clusters, each with its own seek, so the
+    frames between them are never decoded. The number of key frames in a video can be adjusted at
+    encoding time to trade off decoding speed against file size.
 
     Args:
         video_path (`Path | str | BinaryIO`):
@@ -258,25 +329,21 @@ def decode_video_frames_pyav(
         # cached: it has no stable key and its read position belongs to the caller.
         container_cache = None
 
-    # set the first and last requested timestamps
-    # Note: previous timestamps are usually loaded, since we need to access the previous key frame
-    first_ts = min(timestamps)
-    last_ts = max(timestamps)
-
     if container_cache is not None and container_cache.enabled:
         with container_cache.acquire(cast(str, video_path)) as entry:
-            loaded_frames, loaded_ts = _pyav_decode_range(
-                entry.container, entry.stream, first_ts, last_ts, is_depth, log_loaded_timestamps
+            loaded_frames, loaded_ts = _pyav_decode_clusters(
+                entry.container, entry.stream, timestamps, is_depth, log_loaded_timestamps, entry
             )
     else:
         with av.open(video_path) as container:
-            loaded_frames, loaded_ts = _pyav_decode_range(
-                container, container.streams.video[0], first_ts, last_ts, is_depth, log_loaded_timestamps
+            loaded_frames, loaded_ts = _pyav_decode_clusters(
+                container, container.streams.video[0], timestamps, is_depth, log_loaded_timestamps
             )
 
     if not loaded_frames:
         raise FrameTimestampError(
-            f"No frames could be decoded from {video_path} in the timestamp range [{first_ts}, {last_ts}]."
+            f"No frames could be decoded from {video_path} in the timestamp range "
+            f"[{min(timestamps)}, {max(timestamps)}]."
         )
 
     # float64: hour-scale timestamps quantize past tolerance_s in float32.
@@ -453,7 +520,7 @@ _default_decoder_cache = VideoDecoderCache()
 class _PyAVCacheEntry:
     """One open container, the lock serializing its use, and its pin count."""
 
-    __slots__ = ("container", "stream", "lock", "pins", "evicted")
+    __slots__ = ("container", "stream", "lock", "pins", "evicted", "keyframe_gap")
 
     def __init__(self, container: av.container.InputContainer):
         self.container = container
@@ -461,6 +528,7 @@ class _PyAVCacheEntry:
         self.lock = Lock()
         self.pins = 0
         self.evicted = False
+        self.keyframe_gap: float | None = None  # measured once per container, see _pyav_decode_clusters
 
 
 class PyAVContainerCache(_PathLRUCache[_PyAVCacheEntry]):
