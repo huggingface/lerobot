@@ -119,7 +119,7 @@ jobs:
         with:
           repository: ${{ inputs.cache_repository || vars.HF_CI_CACHE_REPOSITORY }}
           scope: policy
-          token: ${{ secrets.LEROBOT_HF_USER }}
+          token: ${{ secrets.HF_REGISTRY_TOKEN || secrets.LEROBOT_HF_USER }}
       - name: Build policy from tested checkout
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -157,6 +157,7 @@ jobs:
       cache_repository: ${{ inputs.cache_repository || vars.HF_CI_CACHE_REPOSITORY }}
     secrets:
       LEROBOT_HF_USER: ${{ secrets.LEROBOT_HF_USER }}
+      HF_REGISTRY_TOKEN: ${{ secrets.HF_REGISTRY_TOKEN }}
       DOCKERHUB_LEROBOT_USERNAME: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
       DOCKERHUB_LEROBOT_PASSWORD: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
   # The benchmarks build in-tree images only; this builds the server on an EnvHub repository's own image.

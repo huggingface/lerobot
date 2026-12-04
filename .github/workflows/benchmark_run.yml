@@ -18,6 +18,8 @@ on:
     secrets:
       LEROBOT_HF_USER:
         required: true
+      HF_REGISTRY_TOKEN:
+        required: false
       DOCKERHUB_LEROBOT_USERNAME:
         required: false
       DOCKERHUB_LEROBOT_PASSWORD:
@@ -84,7 +86,7 @@ jobs:
         with:
           repository: ${{ inputs.cache_repository }}
           scope: sim-metaworld
-          token: ${{ secrets.LEROBOT_HF_USER }}
+          token: ${{ secrets.HF_REGISTRY_TOKEN || secrets.LEROBOT_HF_USER }}
       - name: Format build arguments
         id: arguments
         env:

@@ -56,7 +56,7 @@ docker run -it --rm --runtime nvidia lerobot-jetson
 
 Benchmark CI can optionally reuse a BuildKit registry cache for the shared policy image and the MetaWorld simulator. It still builds and tests the current checkout. The existing GitHub Actions cache for the simulator base stage remains enabled. Without registry configuration, builds behave as before.
 
-The pilot requires an existing [HF Container Repo](https://huggingface.co/docs/hub/containers), for example `cr.hf.co/lerobot/ci-build-cache`. Enable Container Repos in the owner's personal or organization Account settings before creating the repository. The existing `LEROBOT_HF_USER` CI secret must identify a user who can pull from that repository and push when publishing caches. The workflow discovers the username using the Hub API.
+The pilot requires an existing [HF Container Repo](https://huggingface.co/docs/hub/containers), for example `cr.hf.co/lerobot/ci-build-cache`. Enable Container Repos in the owner's personal or organization Account settings before creating the repository. Set the `HF_REGISTRY_TOKEN` CI secret to a token that can pull from that repository and push when publishing caches. When that secret is absent, registry authentication falls back to `LEROBOT_HF_USER`; its existing dataset access does not imply container push access. The workflow discovers the username using the Hub API. A successful registry login alone does not establish permission to push to the cache repository; a push denied with `insufficient_scope` requires checking the token's permissions and its account's access to that repository.
 
 To compare two runs on the same branch:
 
