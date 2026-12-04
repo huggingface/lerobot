@@ -61,7 +61,8 @@ def load_complete_checkpoint[P: PreTrainedPolicy](
 
     Each class opts in in its own body: its constructor must not read parameter values or retain
     parameter references, and must skip device moves while `building_on_meta()` is true.
-    Configuration-derived tensors not stored in the checkpoint must be built on a real device.
+    Configuration-derived tensors not stored in the checkpoint must be built on a real device
+    or rebuilt by the policy before assigning the weights.
     Subclasses retain regular construction unless they explicitly make the same promise.
     """
     if not vars(policy_cls).get("_supports_meta_load", False):
@@ -75,6 +76,12 @@ def load_complete_checkpoint[P: PreTrainedPolicy](
     if state is None:
         return None
     rename_legacy_vision_model_keys(model, state, "")
+    restore_buffers = getattr(model, "_materialize_meta_buffers", None)
+    if restore_buffers is not None:
+        try:
+            restore_buffers()
+        except NotImplementedError:
+            return None
     targets = model.state_dict(keep_vars=True)
     meta_buffers = {
         name: buffer for name, buffer in model.named_buffers(remove_duplicate=False) if buffer.is_meta
@@ -113,5 +120,8 @@ def load_complete_checkpoint[P: PreTrainedPolicy](
         )
     model.load_state_dict(restored, assign=True)
     model.to(config.device)
+    finalize = getattr(model, "_finalize_meta_load", None)
+    if finalize is not None:
+        finalize()
     log_model_loading_keys([], unexpected)
     return model
