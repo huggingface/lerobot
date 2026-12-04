@@ -1,0 +1,87 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: HF registry build cache
+description: Configure an opt-in BuildKit cache with read-only PR access
+inputs:
+  repository:
+    description: Existing cr.hf.co/namespace/repository, without a tag
+    required: true
+  scope:
+    description: Image cache scope (policy or sim-metaworld)
+    required: true
+  token:
+    description: HF token with pull access, and push access for cache publishers
+    required: true
+outputs:
+  cache-from:
+    description: BuildKit registry cache imports
+    value: ${{ steps.cache.outputs.from }}
+  cache-to:
+    description: BuildKit cache export; empty for PRs
+    value: ${{ steps.cache.outputs.to }}
+runs:
+  using: composite
+  steps:
+    - name: Configure cache references
+      id: cache
+      shell: bash
+      env:
+        CACHE_REPOSITORY: ${{ inputs.repository }}
+        CACHE_SCOPE: ${{ inputs.scope }}
+        HF_TOKEN: ${{ inputs.token }}
+      run: |
+        python3 - <<'PY'
+        import hashlib
+        import json
+        import os
+        import re
+        import urllib.request
+
+        repository = os.environ["CACHE_REPOSITORY"]
+        if not re.fullmatch(r"cr\.hf\.co/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", repository):
+            raise SystemExit("cache repository must be cr.hf.co/namespace/repository, without a tag")
+        image = os.environ["CACHE_SCOPE"]
+        if image not in ("policy", "sim-metaworld"):
+            raise SystemExit("only policy and sim-metaworld caches are enabled in this pilot")
+        request = urllib.request.Request(
+            "https://huggingface.co/api/whoami-v2",
+            headers={"Authorization": f"Bearer {os.environ['HF_TOKEN']}"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            username = json.load(response)["name"]
+        # PRs only read main's cache. Manual branch experiments have a separate cache.
+        event = os.environ["GITHUB_EVENT_NAME"]
+        ref = os.environ["GITHUB_REF"]
+        publish = event == "workflow_dispatch" or (event == "push" and ref == "refs/heads/main")
+        scope = "main"
+        if event == "workflow_dispatch" and ref != "refs/heads/main":
+            scope = "experiment-" + hashlib.sha256(ref.encode()).hexdigest()[:16]
+        main = f"{repository}:{image}-main"
+        target = f"{repository}:{image}-{scope}"
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"username={username}", file=output)
+            print(f"from<<CACHE\ntype=registry,ref={main}", file=output)
+            if target != main:
+                print(f"type=registry,ref={target}", file=output)
+            print("CACHE", file=output)
+            export = f"type=registry,ref={target},mode=max,oci-mediatypes=true,image-manifest=true"
+            print(f"to={export if publish else ''}", file=output)
+        PY
+    - name: Login to HF container registry
+      uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+      with:
+        registry: cr.hf.co
+        username: ${{ steps.cache.outputs.username }}
+        password: ${{ inputs.token }}
