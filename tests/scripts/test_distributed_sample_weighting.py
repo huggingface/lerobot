@@ -16,7 +16,6 @@
 import os
 import socket
 import time
-from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -109,15 +108,14 @@ def _weighted_worker(rank: int, port: int) -> None:
             reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.1)
             policy, optimizer = accelerator.prepare(policy, optimizer)
             weighter = make_sample_weighter(
-                config,
-                accelerator.unwrap_model(policy),
-                torch.device("cpu"),
-                dataset=dataset,
-                normalization_stats_reducer=partial(accelerator.reduce, reduction="sum"),
+                config, accelerator.unwrap_model(policy), torch.device("cpu"), dataset=dataset
             )
             reference_weighter = make_sample_weighter(config, reference, torch.device("cpu"), dataset=dataset)
+            update_weight_sum = torch.zeros((), dtype=torch.float32)
+            reference_loss = reference_weight_sum = 0.0
             for microbatch in range(accumulation):
-                indices = torch.tensor(order) * 2
+                # The second micro-batch repeats the first sample, so the micro-batch weight sums differ.
+                indices = torch.tensor(order if microbatch == 0 else order[:1] * 4) * 2
                 targets = torch.tensor([1.0, 1.0, 3.0, 7.0])[order] + microbatch
                 full_batch = {"index": indices, "target": targets}
                 if name == "missing_index":
@@ -126,10 +124,9 @@ def _weighted_worker(rank: int, port: int) -> None:
                     # Rank 0 falls back to ones. Absent reference indices use the same raw fallback.
                     full_batch["index"] = torch.tensor([-1, -2, 4, 6])
                 weights, _ = reference_weighter.compute_batch_weights(full_batch)
-                reference_loss = ((reference.weight - targets).square() * weights).sum() / (
-                    weights.sum() + 1e-6
-                )
-                (reference_loss / accumulation).backward()
+                # Reference: one loss over every sample of the update, on both ranks.
+                reference_loss = reference_loss + ((reference.weight - targets).square() * weights).sum()
+                reference_weight_sum = reference_weight_sum + weights.sum()
 
                 selection = (
                     slice(0, 1)
@@ -145,7 +142,17 @@ def _weighted_worker(rank: int, port: int) -> None:
                     4,
                     {key: AverageMeter(key, ":.6f") for key in ["loss", "lr", "update_s"]},
                 )
-                update_policy(tracker, policy, batch, optimizer, 0.0, accelerator, sample_weighter=weighter)
+                update_policy(
+                    tracker,
+                    policy,
+                    batch,
+                    optimizer,
+                    0.0,
+                    accelerator,
+                    sample_weighter=weighter,
+                    update_weight_sum=update_weight_sum,
+                )
+            (reference_loss / (reference_weight_sum + 1e-6)).backward()
             reference_optimizer.step()
             actual = accelerator.unwrap_model(policy).weight.detach()
             print(

@@ -547,8 +547,8 @@ def test_factory_rejects_signal_name_in_extra_params(sample_score_dataset):
         )
 
 
-def test_rabc_weights_normalization(sample_score_dataset):
-    """Test that RABCWeights normalizes weights to sum to batch_size."""
+def test_rabc_weights_are_not_normalized(sample_score_dataset):
+    """RA-BC returns raw weights. The trainer divides by the weight sum of the whole update."""
     from lerobot.rewards.sarm.rabc import RABCWeights
 
     weighter = RABCWeights(
@@ -559,9 +559,9 @@ def test_rabc_weights_normalization(sample_score_dataset):
         device=torch.device("cpu"),
     )
 
-    batch = {"index": torch.tensor([0, 1, 2, 3])}
+    # Frame 9 ends its episode, so its delta is 0 and it gets a soft weight below 1.
+    batch = {"index": torch.tensor([0, 1, 2, 9])}
     weights, _ = weighter.compute_batch_weights(batch)
 
-    # Weights should be normalized to sum approximately to batch_size
-    batch_size = 4
-    assert abs(weights.sum().item() - batch_size) < 0.1
+    assert weights[:3].tolist() == [1.0, 1.0, 1.0]
+    assert 0 < weights[3] < 1
