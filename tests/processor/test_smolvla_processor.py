@@ -17,10 +17,12 @@
 
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 
 from lerobot.configs.types import FeatureType, NormalizationMode, PipelineFeatureType, PolicyFeature
+from lerobot.inference import FeatureSpec, ObservationSnapshot, PolicyRunner
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 from lerobot.policies.smolvla.processor_smolvla import make_smolvla_pre_post_processors
 from lerobot.processor import (
@@ -38,6 +40,7 @@ from lerobot.processor import (
 )
 from lerobot.processor.converters import create_transition, transition_to_batch
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
+from tests.inference.policy_helpers import ConformingPolicy
 
 
 class MockTokenizerProcessorStep(ProcessorStep):
@@ -534,6 +537,58 @@ def test_smolvla_processor_relative_actions_disabled_by_default():
     # MIN_MAX over [-1, 1] maps the action onto itself: no state offset is applied.
     torch.testing.assert_close(processed[ACTION], action.unsqueeze(0), rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(postprocessor(processed[ACTION]), action.unsqueeze(0), rtol=1e-5, atol=1e-5)
+
+
+def test_smolvla_runner_relative_actions_follow_successive_observations():
+    """Through the PolicyRunner used for serving, each observation anchors the chunk to its own state,
+    the gripper stays absolute and only n_action_steps actions are returned."""
+
+    class RelativeSmolVLAShell(ConformingPolicy):
+        config_class = SmolVLAConfig
+
+        def predict_action_chunk(self, batch, **kwargs):
+            # Zero normalized actions: unnormalized, every joint offset and the gripper are the action mean (0.5).
+            return torch.zeros(1, self.config.chunk_size, 7)
+
+    config = create_default_config()
+    config.chunk_size = 3
+    config.n_action_steps = 2
+    preprocessor, postprocessor = _make_relative_actions_processors()
+    runner = PolicyRunner(
+        RelativeSmolVLAShell(config),
+        preprocessor,
+        postprocessor,
+        action_interval=0.1,
+        features=(
+            FeatureSpec(OBS_STATE, (8,), "float32", semantics="joint positions"),
+            FeatureSpec(OBS_IMAGE, (224, 224, 3), "uint8", kind="rgb", semantics="RGB HWC 0-255"),
+        ),
+        action_feature=FeatureSpec(
+            ACTION,
+            (7,),
+            "float32",
+            names=tuple([f"joint_{i}.pos" for i in range(6)] + ["gripper.pos"]),
+            semantics="joint positions",
+        ),
+    )
+
+    results = []
+    for value in (10.0, 20.0):
+        snapshot = ObservationSnapshot(
+            {
+                OBS_STATE: np.full(8, value, dtype=np.float32),
+                OBS_IMAGE: np.zeros((224, 224, 3), dtype=np.uint8),
+            },
+            capture_time=value,
+            task="pick the cube",
+        )
+        results.append(runner.predict(snapshot).canonical_actions)
+
+    # The first chunk is unchanged by the second prediction.
+    for actions, value in zip(results, (10.0, 20.0), strict=True):
+        expected = torch.full((2, 7), value + 0.5)
+        expected[:, -1] = 0.5
+        torch.testing.assert_close(actions, expected)
 
 
 def test_smolvla_config_relative_actions_defaults():
