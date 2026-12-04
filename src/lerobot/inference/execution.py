@@ -122,12 +122,22 @@ def estimate_delay(
 ) -> int:
     """Estimate overlap in action steps, bounded by real trained-prefix capacity.
 
+    Plain chunks do not condition an RTC prefix and always use zero delay.
+
     Args:
-        turnaround: Full request turnaround in seconds.
-        interval: Seconds per policy action.
-        mode: Chunk, guided RTC, or trained RTC execution.
-        training_max_delay: Maximum prefix steps supported by trained RTC.
-        available: Number of unconsumed continuation steps.
+        turnaround (`float`):
+            Full request turnaround in seconds.
+        interval (`float`):
+            Seconds per policy action.
+        mode (`ExecutionMode`):
+            Chunk, guided RTC, or trained RTC execution.
+        training_max_delay (`int`):
+            Maximum prefix steps supported by trained RTC.
+        available (`int`):
+            Number of unconsumed continuation steps.
+
+    Returns:
+        `int`: The RTC overlap estimate, or zero for plain chunks or an empty continuation.
     """
     if mode is ExecutionMode.CHUNK:
         return 0
