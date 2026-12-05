@@ -564,10 +564,9 @@ def test_setup_motors_asks_for_one_motor_at_a_time(motors, order, bus, monkeypat
 def test_a_position_written_back_keeps_its_encoder_step(norm_mode, drive_mode):
     """Normalising a position and unnormalising it again must give the same raw step.
 
-    The inverse used to truncate with ``int()``. The division of a value that came from
-    ``_normalize`` rounds a hair below the integer for 17.7% of the positions of a full-turn
-    12-bit motor in RANGE_M100_100 (23.0% in RANGE_0_100), and truncating those lands one step
-    low: a position read from the motor and written back as a goal moved it.
+    Truncation could turn floating-point error into a one-step move. On a full-turn
+    12-bit motor, it affected 17.7% of RANGE_M100_100 positions and either 12.5%
+    (drive_mode=0) or 23.0% (drive_mode=1) of RANGE_0_100 positions.
     """
     motors = {"dummy": Motor(1, "model_2", norm_mode)}
     calibration = {

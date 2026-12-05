@@ -1046,10 +1046,9 @@ class SerialMotorsBus(MotorsBusBase):
             if max_ == min_:
                 raise ValueError(f"Invalid calibration for motor '{motor}': min and max are equal.")
 
-            # Round to the nearest encoder step. Truncating instead lands the inverse of a value
-            # that came from _normalize one step low whenever the division rounds a hair below the
-            # integer: on a full-turn 12-bit motor (0..4095) that is 17.7% of the positions in
-            # RANGE_M100_100 and 23.0% in RANGE_0_100, so a position read and written back moves.
+            # Round to preserve normalized positions that land just below an integer.
+            # Truncation loses a step for 12.5% (drive_mode=0) or 23.0% (drive_mode=1)
+            # of RANGE_0_100 positions over the full 12-bit range.
             if self.motors[motor].norm_mode is MotorNormMode.RANGE_M100_100:
                 val = -val if drive_mode else val
                 bounded_val = min(100.0, max(-100.0, val))
