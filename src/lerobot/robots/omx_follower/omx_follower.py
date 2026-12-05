@@ -57,6 +57,12 @@ class OmxFollower(Robot):
             },
             calibration=self.calibration,
         )
+        if config.joint_limits is not None:
+            unknown = set(config.joint_limits) - set(self.bus.motors)
+            if unknown:
+                raise ValueError(
+                    f"joint_limits has unknown joints {sorted(unknown)}, expected some of {list(self.bus.motors)}."
+                )
         self.cameras = make_cameras_from_configs(config.cameras)
 
     @property
@@ -191,8 +197,9 @@ class OmxFollower(Robot):
     def send_action(self, action: RobotAction) -> RobotAction:
         """Command arm to move to a target joint configuration.
 
-        The relative action magnitude may be clipped depending on the configuration parameter
-        `max_relative_target`. In this case, the action sent differs from original action.
+        The goal positions may be clipped to `joint_limits`, and the relative action magnitude may be clipped
+        depending on the configuration parameter `max_relative_target`. In this case, the action sent differs
+        from original action.
         Thus, this function always returns the action actually sent.
 
         Args:
@@ -203,6 +210,16 @@ class OmxFollower(Robot):
         """
 
         goal_pos = {key.removesuffix(".pos"): val for key, val in action.items() if key.endswith(".pos")}
+
+        # Clip goal positions to the configured joint limits (e.g. the arm's mechanical range).
+        if self.config.joint_limits is not None:
+            for motor_name, position in goal_pos.items():
+                if motor_name in self.config.joint_limits:
+                    min_limit, max_limit = self.config.joint_limits[motor_name]
+                    clipped_position = max(min_limit, min(max_limit, position))
+                    if clipped_position != position:
+                        logger.debug(f"Clipped {motor_name} from {position:.2f} to {clipped_position:.2f}")
+                    goal_pos[motor_name] = clipped_position
 
         # Cap goal position when too far away from present position.
         # /!\ Slower fps expected due to reading from the follower.
