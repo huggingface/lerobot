@@ -548,3 +548,53 @@ def test_setup_motors_asks_for_one_motor_at_a_time(motors, order, bus, monkeypat
         f"Connect the controller board to the '{motor}' motor only and press enter." for motor in order
     ]
     assert f"'{order[0]}' motor id set to {bus.motors[order[0]].id}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "norm_mode, drive_mode",
+    [
+        (MotorNormMode.RANGE_M100_100, 0),
+        (MotorNormMode.RANGE_M100_100, 1),
+        (MotorNormMode.RANGE_0_100, 0),
+        (MotorNormMode.RANGE_0_100, 1),
+        (MotorNormMode.DEGREES, 0),
+        (MotorNormMode.DEGREES, 1),
+    ],
+)
+def test_a_position_written_back_keeps_its_encoder_step(norm_mode, drive_mode):
+    """Normalising a position and unnormalising it again must give the same raw step.
+
+    Truncation could turn floating-point error into a one-step move. On a full-turn
+    12-bit motor, it affected 17.7% of RANGE_M100_100 positions and either 12.5%
+    (drive_mode=0) or 23.0% (drive_mode=1) of RANGE_0_100 positions.
+    """
+    motors = {"dummy": Motor(1, "model_2", norm_mode)}
+    calibration = {
+        "dummy": MotorCalibration(id=1, drive_mode=drive_mode, homing_offset=0, range_min=0, range_max=4095)
+    }
+    bus = MockMotorsBus("/dev/dummy-port", motors, calibration)
+
+    moved = {}
+    for raw in range(4096):
+        normalized = bus._normalize({1: raw})[1]
+        written = bus._unnormalize({1: normalized})[1]
+        if written != raw:
+            moved[raw] = written
+
+    assert moved == {}
+
+
+@pytest.mark.parametrize("raw", [1, 2, 3, 15, 511, 4094])
+def test_sending_a_read_position_back_does_not_move_the_motor(raw):
+    """Holding a position, as `reset_follower_position` does, must write the same raw step."""
+    motors = {"dummy": Motor(1, "model_2", MotorNormMode.RANGE_M100_100)}
+    calibration = {
+        "dummy": MotorCalibration(id=1, drive_mode=0, homing_offset=0, range_min=0, range_max=4095)
+    }
+    bus = MockMotorsBus("/dev/dummy-port", motors, calibration)
+    bus.connect(handshake=False)
+    bus._bus.seed(1, "present_position", raw)
+
+    bus.write("Goal_Position", "dummy", bus.read("Present_Position", "dummy"))
+
+    assert bus._bus.stored(1, "goal_position") == raw
