@@ -126,3 +126,37 @@ def test_split_stats_with_incomplete_episode_quantiles(tmp_path: Path):
         np.testing.assert_allclose(stats["std"], [1.0])
         assert "q01" not in stats and "q99" not in stats
         np.testing.assert_allclose(stats["q90"], [2.0])
+
+
+@pytest.mark.parametrize("missing_episode", [0, 128])
+def test_split_stats_across_aggregation_batches(tmp_path: Path, missing_episode: int) -> None:
+    root = tmp_path / "batched"
+    # The last training episode starts a second 128-episode batch.
+    episodes = [[float(i)] * (1 + i % 3) for i in range(129)]
+    _write_action_episodes(root, episodes + [[100_000.0]])
+
+    for path in (root / "meta/episodes").glob("*/*.parquet"):
+        table = pq.read_table(path)
+        episode_ids = table["episode_index"].to_pylist()
+        if missing_episode not in episode_ids:
+            continue
+        column = "stats/action/q99"
+        values = table[column].to_pylist()
+        values[episode_ids.index(missing_episode)] = None
+        table = table.set_column(
+            table.schema.get_field_index(column), column, pa.array(values, type=table[column].type)
+        )
+        pq.write_table(table, path)
+        break
+    else:
+        pytest.fail(f"Episode {missing_episode} was not found in the Parquet metadata")
+
+    meta = LeRobotDataset("local/split", root=root).meta
+    stats = meta.get_stats_for_episodes(list(range(len(episodes))))["action"]
+    frames = np.concatenate(episodes)
+    np.testing.assert_array_equal(stats["count"], [frames.size])
+    expected = {"mean": frames.mean(), "std": frames.std(), "min": frames.min(), "max": frames.max()}
+    for key, value in expected.items():
+        np.testing.assert_allclose(stats[key], [value], rtol=1e-6)
+    assert "q99" not in stats
+    np.testing.assert_allclose(stats["q90"], [128.0])
