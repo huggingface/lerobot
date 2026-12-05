@@ -219,7 +219,7 @@ def _init_dagger_keyboard(events: DAggerEvents, cfg: DAggerKeyboardConfig):
         controls_help=(
             f"pause_resume='{cfg.pause_resume}', correction='{cfg.correction}', "
             f"upload='{cfg.upload}', ESC=stop, "
-            f"(episodic only): exit_early='{cfg.exit_early}, rerecord_episode='{cfg.rerecord_episode}'"
+            f"(episodic only): exit_early='{cfg.exit_early}', rerecord_episode='{cfg.rerecord_episode}'"
         ),
     )
 
@@ -398,11 +398,10 @@ class DAggerStrategy(RolloutStrategy):
         num_episodes = self.config.num_episodes
         if num_episodes is None:
             raise RuntimeError(f"{type(self).__name__}: num_episodes not resolved; call setup() first")
-
-        """
-        instead of the _run_continuous continuous running loop, loop on episodes with recording loop inside:
-        TODO: add cfg.resume
-        """
+        if cfg.duration > 0:
+            logger.warning(
+                "--duration is ignored by episodic DAgger recording; episodes end at --dataset.episode_time_s"
+            )
 
         # loop functionality inspired by loop in episodic.py which seems to be from lerobot_record.py + a try block
         with VideoEncodingManager(dataset):
@@ -430,12 +429,8 @@ class DAggerStrategy(RolloutStrategy):
                     record_tick = 0
 
                     # breaking condition per episode loop (besides previous stop_recording and shutdown events only)
-                    episode_start = time.perf_counter()
+                    episode_deadline = time.perf_counter() + episode_time_s
 
-                    timestamp = 0.0
-                    control_time_s = episode_time_s
-
-                    # while loop from continuous/corrections functions WITH timestamp and control time functionality from episodic.py _policy_loop
                     log_say(f"Recording episode {recorded_episodes + 1}", play_sounds)
 
                     engine.resume()
@@ -443,12 +438,8 @@ class DAggerStrategy(RolloutStrategy):
                     while (
                         not events.stop_recording.is_set()
                         and not ctx.runtime.shutdown_event.is_set()
-                        and timestamp < control_time_s
+                        and time.perf_counter() < episode_deadline
                     ):
-                        if cfg.duration > 0 and (time.perf_counter() - episode_start) >= cfg.duration:
-                            logger.info("Duration limit reached (%.0fs)", cfg.duration)
-                            break
-
                         # loop_start = time.perf_counter()
                         self._tick(timer, new_cycle=interpolator.needs_new_action())
 
@@ -532,9 +523,9 @@ class DAggerStrategy(RolloutStrategy):
                                     robot.hold()
                                 else:
                                     robot.send_action(last_action)
-                            else:
-                                logger.info("Invalid last_action, breaking out of the loop.")
-                                break
+                            # else:
+                            #     logger.info("Invalid last_action, breaking out of the loop.")
+                            #     break
 
                         else:  # defaults to AUTONOMOUS ... TODO: should be explicit???
                             # stop the teleop at the same place TODO: return to home?
