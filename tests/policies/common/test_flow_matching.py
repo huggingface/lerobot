@@ -405,6 +405,32 @@ def test_euler_integrate_keeps_zero_padded_action_dims_on_analytic_path(conventi
     torch.testing.assert_close(out[..., 3:], torch.zeros_like(out[..., 3:]))
 
 
+@pytest.mark.parametrize("convention", [FlowConvention.NOISE_AT_ONE, FlowConvention.NOISE_AT_ZERO])
+def test_euler_integrate_hard_prefix_overrides_padded_action_path(convention):
+    noise = torch.randn(1, 4, 6)
+    time_grid = (
+        torch.tensor([1.0, 0.7, 0.1, 0.0])
+        if convention is FlowConvention.NOISE_AT_ONE
+        else torch.tensor([0.0, 0.3, 0.9, 1.0])
+    )
+    hard_prefix = torch.full_like(noise, -3.0)
+    hard_prefix_mask = torch.zeros_like(noise, dtype=torch.bool)
+    hard_prefix_mask[:, 0, :] = True
+
+    out = euler_integrate(
+        lambda x_t, time: torch.full_like(x_t, 2.0),
+        noise,
+        time_grid=time_grid,
+        convention=convention,
+        action_dim=3,
+        hard_prefix=hard_prefix,
+        hard_prefix_mask=hard_prefix_mask,
+    )
+
+    torch.testing.assert_close(out[:, 0, :], hard_prefix[:, 0, :])
+    torch.testing.assert_close(out[:, 1:, 3:], torch.zeros_like(out[:, 1:, 3:]))
+
+
 @pytest.mark.parametrize("action_dim", [-1, 3.5, 7, True])
 def test_euler_integrate_rejects_invalid_action_dim(action_dim):
     with pytest.raises(ValueError, match="action_dim"):
