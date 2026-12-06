@@ -765,18 +765,35 @@ def _collapse_fp32_fp16_fp32_casts(model: onnx.ModelProto) -> onnx.ModelProto:
             if prev is not None and _cast_to(prev) == TensorProto.FLOAT16 and len(prev.input) == 1:
                 bypass_map[node.output[0]] = prev.input[0]
 
-    # Rewire all consumers
+    # Resolve chained round-trips transitively to the original FP32 source tensor
     if bypass_map:
+        for output, source in list(bypass_map.items()):
+            visited = {output}
+            while source in bypass_map and source not in visited:
+                visited.add(source)
+                source = bypass_map[source]
+            bypass_map[output] = source
+
+        graph_output_names = {g_out.name for g_out in model.graph.output}
+
+        # Rewire all consumer inputs
         for node in model.graph.node:
             for idx, inp in enumerate(node.input):
                 if inp in bypass_map:
                     node.input[idx] = bypass_map[inp]
-        for g_out in model.graph.output:
-            if g_out.name in bypass_map:
-                g_out.name = bypass_map[g_out.name]
+
+        # Preserve public graph output names by replacing boundary Cast nodes with Identity
+        for node in model.graph.node:
+            if (
+                len(node.output) == 1
+                and node.output[0] in bypass_map
+                and node.output[0] in graph_output_names
+            ):
+                out_name = node.output[0]
+                node.CopyFrom(onnx.helper.make_node("Identity", [bypass_map[out_name]], [out_name]))
 
         # Prune dead Cast nodes whose outputs are no longer referenced
-        for _ in range(2):
+        while True:
             used: set[str] = {o.name for o in model.graph.output}
             for node in model.graph.node:
                 for inp in node.input:
@@ -787,6 +804,8 @@ def _collapse_fp32_fp16_fp32_casts(model: onnx.ModelProto) -> onnx.ModelProto:
                 for n in model.graph.node
                 if not (n.op_type == "Cast" and all(o not in used for o in n.output))
             ]
+            if len(kept) == len(model.graph.node):
+                break
             del model.graph.node[:]
             model.graph.node.extend(kept)
 

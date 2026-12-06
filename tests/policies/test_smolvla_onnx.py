@@ -167,6 +167,35 @@ def test_euler_micro_graph_and_cast_collapse() -> None:
     assert collapsed.graph.node[0].input[0] == "x"
 
 
+@pytest.mark.parametrize("chain_length", [1, 2])
+def test_cast_collapse_preserves_public_output(chain_length: int) -> None:
+    import onnxruntime as ort
+
+    nodes = []
+    source = "x"
+    for index in range(chain_length):
+        half = f"half_{index}"
+        output = "v_t" if index == chain_length - 1 else f"float_{index}"
+        nodes.append(helper.make_node("Cast", [source], [half], to=TensorProto.FLOAT16))
+        nodes.append(helper.make_node("Cast", [half], [output], to=TensorProto.FLOAT))
+        source = output
+    graph = helper.make_graph(
+        nodes,
+        "public_output",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2])],
+        [helper.make_tensor_value_info("v_t", TensorProto.FLOAT, [2])],
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    model = _collapse_fp32_fp16_fp32_casts(model)
+    onnx.checker.check_model(model)
+    assert [n.op_type for n in model.graph.node] == ["Identity"]
+    assert [o.name for o in model.graph.output] == ["v_t"]
+    session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    values = np.array([70000.0, 0.1234567], dtype=np.float32)
+    actual = session.run(["v_t"], {"x": values})[0]
+    np.testing.assert_array_equal(actual, values)
+
+
 def test_smolvla_onnx_runner_cpu_and_fp16_conversion(tmp_path: Path) -> None:
     fp32_dir = tmp_path / "fp32"
     fp16_dir = tmp_path / "fp16"
