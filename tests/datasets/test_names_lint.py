@@ -22,7 +22,12 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
+pytest.importorskip("av", reason="av is required (install lerobot[dataset])")
+
 from lerobot.datasets.names_lint import lint_dataset_info, lint_feature_names, write_names_lint_report
+
+pytestmark = pytest.mark.dataset
 
 
 def _feature(shape, names, dtype="float32"):
