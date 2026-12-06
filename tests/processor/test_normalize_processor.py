@@ -20,6 +20,7 @@ import pytest
 import torch
 
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
+from lerobot.policies.g05.processor_g05 import G05StepwiseUnnormalizerStep
 from lerobot.processor import (
     DataProcessorPipeline,
     IdentityProcessorStep,
@@ -2138,7 +2139,9 @@ def test_stats_reconstruction_after_load_state_dict():
     torch.testing.assert_close(original_result[TransitionKey.ACTION], new_result[TransitionKey.ACTION])
 
 
-@pytest.mark.parametrize("processor_type", [NormalizerProcessorStep, UnnormalizerProcessorStep])
+@pytest.mark.parametrize(
+    "processor_type", [NormalizerProcessorStep, UnnormalizerProcessorStep, G05StepwiseUnnormalizerStep]
+)
 @pytest.mark.parametrize("inference_dtype", [torch.float16, torch.bfloat16])
 def test_checkpoint_precision_after_inference(tmp_path, processor_type, inference_dtype):
     step = processor_type(

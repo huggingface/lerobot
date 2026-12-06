@@ -555,7 +555,7 @@ class G05StepwiseUnnormalizerStep(UnnormalizerProcessorStep):
 
         first_stat = next(iter(stats.values()))
         if first_stat.device != action.device or first_stat.dtype != action.dtype:
-            self.to(device=action.device, dtype=action.dtype)
+            self._move_working_stats(device=action.device, dtype=action.dtype)
             stats = self._tensor_stats[ACTION]
             first_stat = next(iter(stats.values()))
 
