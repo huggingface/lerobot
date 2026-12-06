@@ -164,3 +164,97 @@ def test_shard_with_no_episodes_raises(tmp_path: Path) -> None:
             data_file_size_in_mb=DEFAULT_DATA_FILE_SIZE_IN_MB,
             video_file_size_in_mb=DEFAULT_VIDEO_FILE_SIZE_IN_MB,
         )
+
+
+@pytest.mark.parametrize("num_shards", [2, 3])
+def test_pool_preserves_episode_row_intervals_across_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, num_shards: int
+) -> None:
+    root = tmp_path / "source"
+    _make_v21_dataset(root)
+    # Force file rotation without making a large fixture. Only the size probe is mocked.
+    monkeypatch.setattr(convert_module, "get_parquet_file_size_in_mb", lambda _: 0.6)
+    output = tmp_path / "pooled"
+    for shard in range(num_shards):
+        convert_module.convert_dataset_shard(root, shard, num_shards, 1, 100)
+    convert_module.pool_shards(root, output, num_shards, 1, 100)
+
+    lengths = [len(pd.read_parquet(path)) for path in sorted((root / "data").glob("*/*.parquet"))]
+    boundaries = np.cumsum([0, *lengths]).tolist()
+    episodes = _read_episodes(output)
+    assert episodes["dataset_from_index"].tolist() == boundaries[:-1]
+    assert episodes["dataset_to_index"].tolist() == boundaries[1:]
+    assert len(list((output / "data").glob("*/*.parquet"))) == len(lengths)
+
+
+@pytest.mark.dataset
+@pytest.mark.parametrize("video_limit", [1, 100])
+def test_sharded_videos_keep_source_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, video_limit: int
+) -> None:
+    from PIL import Image
+
+    from lerobot.configs.video import RGBEncoderConfig
+    from lerobot.datasets.pyav_utils import get_codec
+    from lerobot.datasets.utils import DEFAULT_VIDEO_PATH
+    from lerobot.datasets.video_utils import decode_video_frames, encode_video_frames, get_video_info
+
+    if get_codec("h264") is None:
+        pytest.skip("H.264 encoder unavailable")
+    root = tmp_path / "source"
+    _make_v21_dataset(root, num_episodes=4)
+    info = json.loads((root / "meta/info.json").read_text())
+    keys = ["observation.images.front", "observation.images.wrist"]
+    expected = {}
+    for ep, data_path in enumerate(sorted((root / "data").glob("*/*.parquet"))):
+        length = len(pd.read_parquet(data_path))
+        for camera, key in enumerate(keys):
+            frames = tmp_path / "images" / key / str(ep)
+            frames.mkdir(parents=True)
+            for frame in range(length):
+                values = [32 + 32 * ep, 64 + 96 * camera, 16 + 16 * frame]
+                expected[(ep, key, frame)] = values
+                pixels = np.zeros((32, 96, 3), dtype=np.uint8)
+                for tile, value in enumerate(values):
+                    pixels[:, 32 * tile : 32 * (tile + 1), :] = value
+                Image.fromarray(pixels).save(frames / f"frame-{frame:06d}.png")
+            path = root / "videos/chunk-000" / key / f"episode_{ep:06d}.mp4"
+            encode_video_frames(
+                frames,
+                path,
+                FPS,
+                RGBEncoderConfig(vcodec="h264", pix_fmt="yuv420p", crf=0, g=1),
+                encoder_threads=1,
+            )
+            info["features"][key] = {
+                "dtype": "video",
+                "shape": [32, 96, 3],
+                "names": ["height", "width", "channels"],
+                "info": get_video_info(path),
+            }
+    info["total_videos"] = 8
+    info["video_path"] = "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4"
+    (root / "meta/info.json").write_text(json.dumps(info), encoding="utf-8")
+    monkeypatch.setattr(convert_module, "get_file_size_in_mb", lambda _: 0.6)
+    output = tmp_path / "pooled"
+    for shard in range(2):
+        convert_module.convert_dataset_shard(root, shard, 2, 100, video_limit)
+    convert_module.pool_shards(root, output, 2, 100, video_limit)
+
+    for episode in _read_episodes(output).to_dict("records"):
+        ep = episode["episode_index"]
+        for key in keys:
+            path = output / DEFAULT_VIDEO_PATH.format(
+                video_key=key,
+                chunk_index=episode[f"videos/{key}/chunk_index"],
+                file_index=episode[f"videos/{key}/file_index"],
+            )
+            times = [
+                episode[f"videos/{key}/from_timestamp"] + frame / FPS for frame in range(episode["length"])
+            ]
+            decoded = decode_video_frames(path, times, 1 / FPS / 2, backend="pyav")
+            for frame, pixels in enumerate(decoded):
+                actual = [
+                    float(pixels[:, 8:24, 32 * tile + 8 : 32 * tile + 24].median()) * 255 for tile in range(3)
+                ]
+                assert np.max(np.abs(np.asarray(actual) - expected[(ep, key, frame)])) <= 4

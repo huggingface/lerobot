@@ -305,7 +305,7 @@ def convert_videos(
     for ep_idx in tqdm.tqdm(range(num_episodes), desc="convert videos"):
         # Sanity check
         ep_ids = [eps_metadata_per_cam[cam_idx][ep_idx]["episode_index"] for cam_idx in range(num_cameras)]
-        ep_ids += [ep_idx]
+        ep_ids += [start + ep_idx]
         if len(set(ep_ids)) != 1:
             raise ValueError(f"All episode indices need to match ({ep_ids}).")
 
@@ -352,7 +352,7 @@ def convert_videos_of_camera(
 
             # Update episodes metadata for the file we just saved
             for i, _ in enumerate(paths_to_cat):
-                past_ep_idx = ep_idx - len(paths_to_cat) + i
+                past_ep_idx = ep_idx - start - len(paths_to_cat) + i
                 episodes_metadata[past_ep_idx][f"videos/{video_key}/chunk_index"] = chunk_idx
                 episodes_metadata[past_ep_idx][f"videos/{video_key}/file_index"] = file_idx
 
@@ -388,7 +388,7 @@ def convert_videos_of_camera(
 
         # Update episodes metadata for the final file
         for i, _ in enumerate(paths_to_cat):
-            past_ep_idx = ep_idx - len(paths_to_cat) + i
+            past_ep_idx = ep_idx - start - len(paths_to_cat) + i
             episodes_metadata[past_ep_idx][f"videos/{video_key}/chunk_index"] = chunk_idx
             episodes_metadata[past_ep_idx][f"videos/{video_key}/file_index"] = file_idx
 
@@ -616,7 +616,7 @@ def convert_dataset_shard(
         "video_files": {
             video_key: [
                 str(p.relative_to(shard_dir))
-                for p in sorted((shard_dir / "videos").glob(f"*/{video_key}/*.mp4"))
+                for p in sorted((shard_dir / "videos" / video_key).glob("*/*.mp4"))
             ]
             for video_key in sorted(video_keys)
         },
@@ -649,15 +649,15 @@ def pool_shards(
     # ---- data files ----
     global_chunk, global_file = 0, 0
     frames_offset = 0
-    data_mapping: dict[int, tuple[dict[tuple[int, int], tuple[int, int]], dict[tuple[int, int], int]]] = {}
+    data_mapping: dict[int, tuple[dict[tuple[int, int], tuple[int, int]], int]] = {}
     for shard_dir, manifest in manifests:
         local_to_global: dict[tuple[int, int], tuple[int, int]] = {}
-        file_offsets: dict[tuple[int, int], int] = {}
+        # Episode row indices already span every data file within this shard.
+        shard_frame_offset = frames_offset
         for rel in manifest["data_files"]:
             local_path = shard_dir / rel
             local_key = (int(local_path.parent.name.split("-")[1]), int(local_path.stem.split("-")[1]))
             local_to_global[local_key] = (global_chunk, global_file)
-            file_offsets[local_key] = frames_offset
             target = new_root / DEFAULT_DATA_PATH.format(chunk_index=global_chunk, file_index=global_file)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(local_path, target)
@@ -665,42 +665,36 @@ def pool_shards(
             global_chunk, global_file = update_chunk_file_indices(
                 global_chunk, global_file, DEFAULT_CHUNK_SIZE
             )
-        data_mapping[manifest["shard_id"]] = (local_to_global, file_offsets)
+        data_mapping[manifest["shard_id"]] = (local_to_global, shard_frame_offset)
 
     # ---- video files ----
     video_keys = sorted(get_video_keys(root))
-    video_mapping: dict[
-        tuple[int, str], tuple[dict[tuple[int, int], tuple[int, int]], dict[tuple[int, int], float]]
-    ] = {}
+    video_mapping: dict[tuple[int, str], dict[tuple[int, int], tuple[int, int]]] = {}
     for video_key in video_keys:
         cam_chunk, cam_file = 0, 0
-        duration_offset = 0.0
         for shard_dir, manifest in manifests:
             local_to_global = {}
-            file_offsets = {}
             for rel in manifest["video_files"].get(video_key, []):
                 local_path = shard_dir / rel
                 local_key = (
-                    int(local_path.parent.parent.name.split("-")[1]),
+                    int(local_path.parent.name.split("-")[1]),
                     int(local_path.stem.split("-")[1]),
                 )
                 local_to_global[local_key] = (cam_chunk, cam_file)
-                file_offsets[local_key] = duration_offset
                 target = new_root / DEFAULT_VIDEO_PATH.format(
                     video_key=video_key, chunk_index=cam_chunk, file_index=cam_file
                 )
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(local_path, target)
-                duration_offset += get_video_duration_in_s(local_path)
                 cam_chunk, cam_file = update_chunk_file_indices(cam_chunk, cam_file, DEFAULT_CHUNK_SIZE)
-            video_mapping[(manifest["shard_id"], video_key)] = (local_to_global, file_offsets)
+            video_mapping[(manifest["shard_id"], video_key)] = local_to_global
 
     # ---- episodes metadata ----
     all_episodes_metadata: list[dict[str, Any]] = []
     all_video_metadata: list[dict[str, Any]] = []
     for _, manifest in manifests:
         shard_id = manifest["shard_id"]
-        local_to_global, file_offsets = data_mapping[shard_id]
+        local_to_global, shard_frame_offset = data_mapping[shard_id]
         for entry in manifest["episodes_metadata"]:
             local_key = (entry["data/chunk_index"], entry["data/file_index"])
             new_chunk, new_file = local_to_global[local_key]
@@ -709,8 +703,8 @@ def pool_shards(
                     **entry,
                     "data/chunk_index": new_chunk,
                     "data/file_index": new_file,
-                    "dataset_from_index": entry["dataset_from_index"] + file_offsets[local_key],
-                    "dataset_to_index": entry["dataset_to_index"] + file_offsets[local_key],
+                    "dataset_from_index": entry["dataset_from_index"] + shard_frame_offset,
+                    "dataset_to_index": entry["dataset_to_index"] + shard_frame_offset,
                 }
             )
         if manifest.get("episodes_video_metadata"):
@@ -721,16 +715,11 @@ def pool_shards(
                         entry[f"videos/{video_key}/chunk_index"],
                         entry[f"videos/{video_key}/file_index"],
                     )
-                    local_to_global, file_offsets = video_mapping[(shard_id, video_key)]
+                    local_to_global = video_mapping[(shard_id, video_key)]
                     new_chunk, new_file = local_to_global[local_key]
                     new_entry[f"videos/{video_key}/chunk_index"] = new_chunk
                     new_entry[f"videos/{video_key}/file_index"] = new_file
-                    new_entry[f"videos/{video_key}/from_timestamp"] = (
-                        entry[f"videos/{video_key}/from_timestamp"] + file_offsets[local_key]
-                    )
-                    new_entry[f"videos/{video_key}/to_timestamp"] = (
-                        entry[f"videos/{video_key}/to_timestamp"] + file_offsets[local_key]
-                    )
+                    # Copied MP4 files retain their own timelines.
                 all_video_metadata.append(new_entry)
 
     all_episodes_metadata.sort(key=lambda entry: entry["episode_index"])
