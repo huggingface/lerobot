@@ -16,7 +16,6 @@ In the LeRobot checkout, install the robot-side client and CLI dependencies:
 
 ```bash
 uv sync --locked --extra lightnav --extra lekiwi --extra core_scripts
-# Optional manual base test: add --extra gamepad.
 ```
 
 ## Start the server
@@ -97,7 +96,7 @@ This mode is currently supported by `lerobot-teleoperate` with a LightNav base. 
 
 ## Prepare LeKiwi for the first test
 
-Start the LeKiwi host service on the robot and confirm that ports 5555/5556 are reachable. The host must publish a real forward-facing RGB camera named `front`; a host started with `--robot.cameras='{}'` is suitable for the gamepad test but cannot run LightNav. Configure the host's actual camera path and rotation, and mirror its camera names and image dimensions in the client's `--robot.cameras` option. For example, for a single 640×480 front camera:
+Start the LeKiwi host service on the robot and confirm that ports 5555/5556 are reachable. The host must publish a real forward-facing RGB camera named `front`; a host started with `--robot.cameras='{}'` is suitable for manual base control but cannot run LightNav. Configure the host's actual camera path and rotation, and mirror its camera names and image dimensions in the client's `--robot.cameras` option. For example, for a single 640×480 front camera:
 
 ```bash
 # Add this option to both the host and client commands, adjusting the device and rotation.
@@ -106,7 +105,7 @@ Start the LeKiwi host service on the robot and confirm that ports 5555/5556 are 
 
 The default LeKiwi camera configuration expects both `front` and `wrist`. Check the image orientation and RGB colors in the viewer before navigation. LightNav raises an error for a missing camera key or an invalid image shape/type; this does not verify that the image is live or correctly oriented.
 
-1. Finish the manual gamepad base test first. Gamepad and LightNav are alternative composite base devices, not simultaneous arbitration or an emergency override.
+1. Test manual base control with the keyboard first. Keyboard and LightNav are alternative composite base devices; the keyboard is not an emergency override while LightNav is active.
 2. Start `lightnav-serve` on the GPU host and wait for it to listen on port 8050. Use a short instruction with a visible nearby target and a clear test area.
 3. Run the command above with the matching camera configuration, `--interactive=true`, and `--display_data=true`. Check that the front image is upright while the base is paused, then type `/start`. Its initial speed caps are 0.05 m/s and 10 deg/s. Keep the hardware stop available.
 4. Check that the arm holds its starting position, the model receives frames, and the base follows the intended direction. Interrupt the client to stop; the LeKiwi host's command watchdog also stops the base if commands cease.
