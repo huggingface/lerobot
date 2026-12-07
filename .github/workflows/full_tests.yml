@@ -144,9 +144,11 @@ jobs:
           cache-from: type=registry,ref=cr.hf.co/lerobot/lerobot:gpu
           # Cached layers keep their blobs; only the new layers are compressed, with zstd.
           outputs: type=docker,compression=zstd,compression-level=3,oci-mediatypes=true
+      # CI and GITHUB_ACTIONS are passed on as a job container would: some tests skip on CI (see tests/).
       - name: Start test container
         run: >-
           docker run -d --name lerobot --gpus all --shm-size 16g
+          -e CI -e GITHUB_ACTIONS
           -e HF_HOME=/home/user_lerobot/.cache/huggingface
           -e HF_LEROBOT_HOME=/home/user_lerobot/.cache/huggingface/lerobot
           -e TORCH_HOME=/home/user_lerobot/.cache/torch
