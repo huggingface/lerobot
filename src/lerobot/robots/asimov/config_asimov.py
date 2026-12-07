@@ -34,6 +34,8 @@ class AsimovConfig(RobotConfig):
     host: str
     # Saved Menlo SDK profile for onboard video; credentials stay in the SDK store/environment.
     sdk_robot: str | None = None
+    # Only for a <name>.simulation host; must match the CLI control/recording rate.
+    simulation_fps: int = 30
     command_port: int = 8850
     # Receive LAN telemetry on all local interfaces; the SDK filters by robot source IP.
     state_host: str = "0.0.0.0"  # nosec B104
@@ -55,6 +57,8 @@ class AsimovConfig(RobotConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if isinstance(self.simulation_fps, bool) or self.simulation_fps not in (30, 50, 60):
+            raise ValueError("simulation_fps must be 30, 50 or 60.")
         if not self.host.strip():
             raise ValueError("host must be the Asimov robot's address.")
         for name in ("command_port", "state_port", "version_port"):

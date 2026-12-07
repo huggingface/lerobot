@@ -37,7 +37,7 @@ class SimConfig:
         fps (`float`, *optional*, defaults to `30`):
             Control rate.
         control_mode (`str`, *optional*, defaults to `"position"`):
-            What an action commands: `position`, `delta` or `eef_pose`.
+            What an action commands: `position`, `delta`, `eef_pose` or `velocity`.
         semantics (`str`, *optional*):
             Name of the observation and action conventions. Defaults to `<type>-<control_mode>-v1`.
         kwargs (`dict[str, Any]`, *optional*):

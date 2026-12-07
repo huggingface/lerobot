@@ -52,6 +52,8 @@ class Asimov(Robot):
     record_sent_action = True
 
     def __init__(self, config: AsimovConfig) -> None:
+        if config.host.lower().rstrip(".").endswith(".simulation"):
+            raise ValueError("Use make_robot_from_config(config) for a .simulation host.")
         require_package("menlo-sdk", extra="asimov", import_name="menlo")
         super().__init__(config)
         self.config = config

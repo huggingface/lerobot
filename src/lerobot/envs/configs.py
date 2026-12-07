@@ -111,6 +111,23 @@ class EnvConfig(draccus.ChoiceRegistry, abc.ABC):
         return PolicyProcessorPipeline(steps=[]), PolicyProcessorPipeline(steps=[])
 
 
+@EnvConfig.register_subclass("asimov_sim")
+@dataclass
+class AsimovSimEnvConfig(EnvConfig):
+    """Asimov 25-DOF MuJoCo locomotion with a pinned Menlo walking policy."""
+
+    task: str | None = "walk"
+    cameras: dict[str, tuple[int, int]] = field(default_factory=dict)  # width, height
+    velocity_limits: tuple[float, float, float] = (0.3, 0.2, 30.0)
+
+    def sim_settings(self) -> dict[str, Any]:
+        return {
+            "type": "asimov",
+            "task": self.task or "walk",
+            "kwargs": {"fps": self.fps, "cameras": self.cameras, "velocity_limits": self.velocity_limits},
+        }
+
+
 @EnvConfig.register_subclass("envhub")
 @dataclass
 class HubEnvConfig(EnvConfig):
