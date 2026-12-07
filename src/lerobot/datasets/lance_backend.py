@@ -346,6 +346,11 @@ class LanceDatasetReader(BaseDatasetReader):
     def get_item(self, idx: int) -> dict:
         return self.get_items([idx])[0]
 
+    def get_task_indices(self, absolute_indices: list[int]) -> list[int]:
+        self._ensure_open()
+        tasks = _opened(self._frames_perm).select_columns(["task_index"])
+        return tasks.take_offsets(absolute_indices).column("task_index").to_pylist()
+
     def get_items(self, indices: list[int]) -> list[dict]:
         """Batched fetch: one deduplicated frames-table read and one blob fetch per batch."""
         self._ensure_open()

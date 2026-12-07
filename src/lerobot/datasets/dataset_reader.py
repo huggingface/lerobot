@@ -94,6 +94,12 @@ class BaseDatasetReader(ABC):
         """
         return [self.get_item(idx) for idx in indices]
 
+    def get_task_indices(self, absolute_indices: list[int]) -> list[int]:
+        """Read task IDs at absolute frame indices, preserving the requested order."""
+        mapping = self.absolute_to_relative_idx
+        rows = absolute_indices if mapping is None else [mapping[i] for i in absolute_indices]
+        return [int(self.get_item(row)["task_index"]) for row in rows]
+
     def __len__(self) -> int:
         return self.num_frames
 
@@ -318,6 +324,12 @@ class DatasetReader(BaseDatasetReader):
         if self._absolute_to_relative_idx is None:
             return indices
         return [self._absolute_to_relative_idx[i] for i in indices]
+
+    def get_task_indices(self, absolute_indices: list[int]) -> list[int]:
+        if self.hf_dataset is None:
+            self.load_and_activate()
+        rows = self._to_relative(absolute_indices)
+        return [int(value) for value in self._column_view("task_index")[rows]["task_index"]]
 
     def _column_view(self, key: str) -> datasets.Dataset:
         """Return a cached single-column view of ``hf_dataset``.
