@@ -124,15 +124,9 @@ def _without_env_vars(*names: str) -> Iterator[None]:
 
 
 def make_trackio_logger(cfg: TrainPipelineConfig) -> "TrackioLogger | None":
-    """Return a TrackioLogger, or None when tracking is disabled or Trackio is not installed."""
+    """Return a TrackioLogger, or None when tracking is disabled (Trackio is then not required)."""
     if cfg.trackio.enable and cfg.trackio.project:
-        if _trackio_available:
-            return TrackioLogger(cfg)
-        # Tracking is on by default, but some extras (e.g. `hilserl`) train without shipping Trackio.
-        logging.warning(
-            "Trackio is not installed, so this run is not tracked. Install it with "
-            "`pip install 'lerobot[training]'`, or pass `--trackio.enable=false` to silence this warning."
-        )
+        return TrackioLogger(cfg)
     logging.info(colored("Logs will be saved locally.", "yellow", attrs=["bold"]))
     return None
 

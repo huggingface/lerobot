@@ -134,26 +134,24 @@ def test_get_safe_artifact_name(name, expected):
     assert get_safe_artifact_name(name) == expected
 
 
-def test_make_trackio_logger_enabled_by_default(trackio, tmp_path, monkeypatch):
-    monkeypatch.setattr("lerobot.common.trackio_utils._trackio_available", True)
-
+def test_make_trackio_logger_enabled_by_default(trackio, tmp_path):
     assert isinstance(make_trackio_logger(make_cfg(tmp_path)), TrackioLogger)
     trackio.init.assert_called_once()
 
 
-def test_make_trackio_logger_disabled(trackio, tmp_path, monkeypatch):
-    monkeypatch.setattr("lerobot.common.trackio_utils._trackio_available", True)
+@pytest.mark.parametrize("enable", [True, False])
+def test_make_trackio_logger_requires_trackio_only_when_enabled(tmp_path, monkeypatch, enable):
+    def missing(*args, **kwargs):
+        raise ImportError("'trackio' is required but not installed.")
 
-    assert make_trackio_logger(make_cfg(tmp_path, trackio=TrackioConfig(enable=False))) is None
-    trackio.init.assert_not_called()
+    monkeypatch.setattr("lerobot.common.trackio_utils.require_package", missing)
+    cfg = make_cfg(tmp_path, trackio=TrackioConfig(enable=enable))
 
-
-def test_make_trackio_logger_missing_package(trackio, tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr("lerobot.common.trackio_utils._trackio_available", False)
-
-    assert make_trackio_logger(make_cfg(tmp_path)) is None
-    trackio.init.assert_not_called()
-    assert "Trackio is not installed" in caplog.text
+    if enable:
+        with pytest.raises(ImportError, match="trackio"):
+            make_trackio_logger(cfg)
+    else:
+        assert make_trackio_logger(cfg) is None
 
 
 # --- TrackioLogger.__init__ ---
