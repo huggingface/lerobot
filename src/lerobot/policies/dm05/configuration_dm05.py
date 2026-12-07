@@ -285,10 +285,16 @@ class DM05Config(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        return FrameSampler(
-            FrameOffsets(action=range(self.chunk_size)), drop_n_last_frames=self.drop_n_last_frames
-        )
+        offsets = FrameOffsets(observation=self._memory_window(), action=range(self.chunk_size))
+        return FrameSampler(offsets, drop_n_last_frames=self.drop_n_last_frames)
 
     @property
     def inference_frame_offsets(self) -> FrameOffsets:
-        return FrameOffsets()
+        return FrameOffsets(observation=self._memory_window())
+
+    def _memory_window(self) -> dict[str, range]:
+        """DM05-MEM reads ``memory_frames`` past frames of its main camera, ``memory_stride`` apart."""
+        if not self.use_memory:
+            return {}
+        assert self.memory_image_key is not None
+        return {self.memory_image_key: range(-self.memory_frames * self.memory_stride, 1, self.memory_stride)}
