@@ -78,7 +78,6 @@ def test_single_process_eval_does_not_touch_rng_or_buffers():
     assert loss == pytest.approx(_reference(7), rel=1e-6)
 
 
-
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS is unavailable")
 def test_single_process_eval_does_not_touch_mps_rng():
     accelerator = Accelerator(cpu=True)
@@ -91,6 +90,7 @@ def test_single_process_eval_does_not_touch_mps_rng():
     loss = _distributed_eval_loss(policy, loader, lambda b: b, accelerator, device)
     assert torch.equal(rng_before, torch.mps.get_rng_state())
     assert loss == pytest.approx(_reference(7), rel=1e-6)
+
 
 def _free_port() -> int:
     with socket.socket() as sock:
