@@ -172,7 +172,7 @@ jobs:
           context: .
           file: ./docker/Dockerfile.internal
           tags: lerobot-gpu:test
-          cache-from: type=registry,ref=cr.hf.co/lerobot/lerobot:gpu
+          cache-from: type=registry,ref=cr.hf.co/lerobot/lerobot:nightly-gpu
           # Cached layers keep their blobs; only the new layers are compressed, with zstd.
           outputs: type=docker,compression=zstd,compression-level=3,oci-mediatypes=true
       # CI and GITHUB_ACTIONS are passed on as a job container would: some tests skip on CI (see tests/).

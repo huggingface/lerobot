@@ -35,8 +35,8 @@ env:
   PYTHON_VERSION: "3.12"
   DOCKER_IMAGE_NAME_CPU: huggingface/lerobot-cpu:latest
   DOCKER_IMAGE_NAME_GPU: huggingface/lerobot-gpu:latest
-  # Also published on the Hub, one repository for both: cr.hf.co/lerobot/lerobot:cpu and :gpu from main, and
-  # :<version>-cpu and :<version>-gpu for each release.
+  # Also published on the Hub, one repository for both variants: :nightly-<variant> from main, :<version>-<variant>
+  # for each release and :latest-<variant> for the newest release.
   HUB_IMAGE: cr.hf.co/lerobot/lerobot
   VERSION: ${{ inputs.version }}
 
@@ -60,13 +60,26 @@ jobs:
     outputs:
       image_tag: ${{ env.DOCKER_IMAGE_NAME_CPU }}
     steps:
-      - name: Check release version
-        if: env.VERSION != ''
+      - name: Pick the image tags
+        id: tags
+        env:
+          VARIANT: cpu
+          DOCKER_IMAGE: ${{ env.DOCKER_IMAGE_NAME_CPU }}
         run: |
+          if [[ -z "$VERSION" ]]; then
+            echo "tags=$DOCKER_IMAGE,$HUB_IMAGE:nightly-$VARIANT" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::version must look like 0.7.0, got '$VERSION'"
             exit 1
           fi
+          # latest-<variant> follows the newest release, so publishing an older one leaves it in place.
+          newest=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'v*' \
+            | sed -n 's|.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -1)
+          tags="$HUB_IMAGE:$VERSION-$VARIANT"
+          if [[ "$VERSION" == "$newest" ]]; then tags+=",$HUB_IMAGE:latest-$VARIANT"; fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
       - name: Install Git LFS
         run: |
           sudo apt-get update
@@ -101,10 +114,10 @@ jobs:
           context: .
           file: ./docker/Dockerfile.user
           push: true
-          # A release only gets its version tag; the nightly also updates Docker Hub's latest.
-          tags: ${{ env.VERSION && format('{0}:{1}-cpu', env.HUB_IMAGE, env.VERSION) || format('{0},{1}:cpu', env.DOCKER_IMAGE_NAME_CPU, env.HUB_IMAGE) }}
+          # A release only goes to the Hub; the nightly also updates Docker Hub's latest.
+          tags: ${{ steps.tags.outputs.tags }}
           # The published image carries its own build cache (inline), which the test workflows also read.
-          cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:cpu
+          cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:nightly-cpu
           cache-to: type=inline
 
   # This job builds a GPU image for testing & distribution
@@ -119,13 +132,26 @@ jobs:
     outputs:
       image_tag: ${{ env.DOCKER_IMAGE_NAME_GPU }}
     steps:
-      - name: Check release version
-        if: env.VERSION != ''
+      - name: Pick the image tags
+        id: tags
+        env:
+          VARIANT: gpu
+          DOCKER_IMAGE: ${{ env.DOCKER_IMAGE_NAME_GPU }}
         run: |
+          if [[ -z "$VERSION" ]]; then
+            echo "tags=$DOCKER_IMAGE,$HUB_IMAGE:nightly-$VARIANT" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::version must look like 0.7.0, got '$VERSION'"
             exit 1
           fi
+          # latest-<variant> follows the newest release, so publishing an older one leaves it in place.
+          newest=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'v*' \
+            | sed -n 's|.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -1)
+          tags="$HUB_IMAGE:$VERSION-$VARIANT"
+          if [[ "$VERSION" == "$newest" ]]; then tags+=",$HUB_IMAGE:latest-$VARIANT"; fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
       - name: Install Git LFS
         run: |
           sudo apt-get update
@@ -160,10 +186,10 @@ jobs:
           context: .
           file: ./docker/Dockerfile.internal
           push: true
-          # A release only gets its version tag; the nightly also updates Docker Hub's latest.
-          tags: ${{ env.VERSION && format('{0}:{1}-gpu', env.HUB_IMAGE, env.VERSION) || format('{0},{1}:gpu', env.DOCKER_IMAGE_NAME_GPU, env.HUB_IMAGE) }}
+          # A release only goes to the Hub; the nightly also updates Docker Hub's latest.
+          tags: ${{ steps.tags.outputs.tags }}
           # The published image carries its own build cache (inline), which the test workflows also read.
-          cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:gpu
+          cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:nightly-gpu
           cache-to: type=inline
 
   # This job runs the E2E tests + pytest with all extras in the CPU image
