@@ -52,31 +52,6 @@ docker run -it --rm --runtime nvidia lerobot-jetson
 
 `Dockerfile.sim --build-arg SIM=<name>` builds one simulator behind `lerobot-env-server`, which needs no torch (only simulators that use it, like RoboTwin and RoboMME, ship their own). `Dockerfile.policy` builds the policy side, which runs `lerobot-eval --env.server.endpoint=...` against it. `lerobot-env-server --config_path=docker/sim/configs/<name>.yaml --docker=true` builds and starts a simulator image (see [Simulation: local or served](https://huggingface.co/docs/lerobot/simulation)).
 
-### HF registry cache pilot (MetaWorld)
-
-Benchmark CI can optionally reuse a BuildKit registry cache for the shared policy image and the MetaWorld simulator. It still builds and tests the current checkout. The existing GitHub Actions cache for the simulator base stage remains enabled. Without registry configuration, builds behave as before.
-
-The pilot requires an existing [HF Container Repo](https://huggingface.co/docs/hub/containers), for example `cr.hf.co/lerobot/ci-build-cache`. Enable Container Repos in the owner's personal or organization Account settings before creating the repository. Set the `HF_REGISTRY_TOKEN` CI secret to a token that can pull from that repository and push when publishing caches. When that secret is absent, registry authentication falls back to `LEROBOT_HF_USER`; its existing dataset access does not imply container push access. The workflow discovers the username using the Hub API. A successful registry login alone does not establish permission to push to the cache repository; a push denied with `insufficient_scope` requires checking the token's permissions and its account's access to that repository.
-
-To compare two runs on the same branch:
-
-```bash
-gh workflow run benchmark_tests.yml --repo huggingface/lerobot --ref <branch> \
-  -f benchmark=metaworld \
-  -f cache_repository=cr.hf.co/lerobot/ci-build-cache
-```
-
-The first run exports caches; repeat the command to import them on a new builder. Compare the simulator and policy build durations, cache import/export time, and `CACHED` steps in the Docker build records. A successful export and a warm import are required to establish HF registry compatibility; OCI image support alone does not establish support for BuildKit cache manifests. A first run with no cache can log a missing-cache warning and still build successfully. Export errors fail the run so an unsupported registry or missing write access is visible.
-
-After the pilot, setting the repository variable `HF_CI_CACHE_REPOSITORY` enables caching in regular benchmark CI:
-
-- Pushes to `main` and manual runs on `main` publish `policy-main` and `sim-metaworld-main` tags.
-- PR runs only read those main caches; fork PRs remain excluded by the existing workflow guard.
-- Manual runs on other branches read main plus their branch's experiment cache and only publish to `*-experiment-<branch-hash>` tags.
-- Other simulators do not export caches: some include assets that LeRobot does not redistribute.
-
-The cache exports intermediate build layers with `mode=max`; it does not persist the contents of `RUN --mount=type=cache` mounts, such as uv's download cache. Dockerfile layer ordering still determines which dependency installs can be skipped. This pilot uses standard BuildKit registry transfers; it does not measure `hf container`'s Xet-specific transfer optimizations. Keep tags on caches you want to retain, since the registry garbage-collects untagged images.
-
 ## Usage
 
 ### Running a pre-built image
