@@ -182,8 +182,9 @@ jobs:
       - name: Run end-to-end tests
         run: uv run make test-end-to-end
 
-  # This job publishes the release's Docker images (cr.hf.co/lerobot/lerobot:<version>-cpu and -gpu). They are pushed by
-  # docker_publish.yml running on main, the workflow the Hub repository trusts, which builds this tag's checkout.
+  # This job publishes the release's Docker images (cr.hf.co/lerobot/lerobot:<version>-cpu and -gpu, which also become
+  # latest-cpu and latest-gpu). They are pushed by docker_publish.yml running on main, the workflow the Hub repository
+  # trusts, which builds this tag's checkout.
   publish-docker:
     name: Publish Docker images
     needs: [build-and-publish]
