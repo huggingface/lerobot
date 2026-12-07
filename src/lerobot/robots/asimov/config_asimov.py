@@ -24,7 +24,12 @@ from .camera_asimov import AsimovCameraConfig  # noqa: F401
 @RobotConfig.register_subclass("asimov")
 @dataclass
 class AsimovConfig(RobotConfig):
-    """Asimov 1 locomotion over the Menlo SDK's UDP transport."""
+    """Asimov 1 locomotion over the Menlo SDK's UDP transport.
+
+    Calibration is managed by Asimov's firmware and Manager; no LeRobot calibration
+    step or local calibration file is needed. Connecting only observes the robot.
+    Prepare MOVE mode in Asimov Manager before sending locomotion commands.
+    """
 
     host: str
     # Saved Menlo SDK profile for onboard video; credentials stay in the SDK store/environment.
