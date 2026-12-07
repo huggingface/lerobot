@@ -86,7 +86,7 @@ def build_remote_config_file(cfg, repo_id: str, dest: Path, tags: list[str] | No
     is accepted by the trainer image: `job` (pure client orchestration) is always
     removed, and `save_checkpoint_to_hub` is removed unless explicitly enabled —
     older lerobot images reject unknown keys, so the default keeps the config
-    compatible with the released `lerobot-gpu` image. `tags` are merged into
+    compatible with the published `cr.hf.co/lerobot/lerobot:gpu` image. `tags` are merged into
     policy.tags so the trained model the pod pushes carries them too.
     """
     remote = copy.deepcopy(cfg)
