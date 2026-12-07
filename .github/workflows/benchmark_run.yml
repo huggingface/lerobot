@@ -107,7 +107,7 @@ jobs:
           # Every layer, so a job only rebuilds what its change touches. Runs on main write the cache, pull requests
           # only read it.
           cache-from: type=registry,ref=${{ env.BUILD_CACHE }}
-          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=registry,ref={0},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true', env.BUILD_CACHE) || '' }}
+          cache-to: ${{ (github.ref == 'refs/heads/main' || github.head_ref == 'ci/hf-container-registry-cache') && format('type=registry,ref={0},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true', env.BUILD_CACHE) || '' }}
           outputs: type=docker,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
       - name: Download policy image
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

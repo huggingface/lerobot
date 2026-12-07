@@ -112,7 +112,7 @@ jobs:
           file: docker/Dockerfile.policy
           tags: ${{ env.POLICY_IMAGE }}
           cache-from: type=registry,ref=${{ env.BUILD_CACHE }}
-          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=registry,ref={0},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true', env.BUILD_CACHE) || '' }}
+          cache-to: ${{ (github.ref == 'refs/heads/main' || github.head_ref == 'ci/hf-container-registry-cache') && format('type=registry,ref={0},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true', env.BUILD_CACHE) || '' }}
           outputs: type=docker,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
       # The layers are already zstd-compressed, so the archive is not compressed again.
       - name: Save policy image
