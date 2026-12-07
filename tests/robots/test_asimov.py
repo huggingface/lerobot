@@ -392,15 +392,66 @@ def test_motion_requires_move_and_no_faults(setup_robot, mode, faulted):
 
 
 @pytest.mark.parametrize("age", [0.51, float("inf"), float("nan")])
-def test_stale_state_rejected_for_observation_and_action(setup_robot, age):
+def test_stale_state_rejected_for_observation_and_action(setup_robot: SimpleNamespace, age: float) -> None:
     env = setup_robot
-    robot = env.make()
+    robot = env.make(state_read_timeout_s=0.001)
     robot.connect()
     env.state.age_s = age
     with pytest.raises(RuntimeError, match="stale"):
         robot.get_observation()
     with pytest.raises(RuntimeError, match="stale"):
         robot.send_action({"x.vel": 0.1})
+    env.client.set_velocity.assert_not_called()
+
+
+def test_observation_waits_for_fresh_state_without_refreshing_motion(
+    setup_robot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = setup_robot
+    robot = env.make()
+    robot.connect()
+    stale = SimpleNamespace(**vars(env.state))
+    stale.age_s = 0.7
+    fresh = SimpleNamespace(**vars(env.state))
+    fresh.joints = tuple(SimpleNamespace(name=name, pos=0.456) for name in ASIMOV_JOINTS)
+    env.client.get_state.side_effect = [stale, fresh]
+    clock = SimpleNamespace(monotonic=Mock(return_value=0.0), sleep=Mock())
+    monkeypatch.setattr(module, "time", clock)
+
+    observation = robot.get_observation()
+
+    assert observation["L_Hip_Pitch.pos"] == 0.456
+    clock.sleep.assert_called_once_with(0.01)
+    env.client.set_velocity.assert_not_called()
+
+
+def test_stale_action_never_waits_for_telemetry(
+    setup_robot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = setup_robot
+    robot = env.make()
+    robot.connect()
+    env.state.age_s = 0.7
+    clock = SimpleNamespace(monotonic=Mock(return_value=0.0), sleep=Mock())
+    monkeypatch.setattr(module, "time", clock)
+    with pytest.raises(RuntimeError, match="age 0.700s"):
+        robot.send_action({"x.vel": 0.1})
+    clock.sleep.assert_not_called()
+    env.client.set_velocity.assert_not_called()
+
+
+def test_observation_wait_stops_on_disconnect(
+    setup_robot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = setup_robot
+    robot = env.make()
+    robot.connect()
+    env.state.age_s = 0.7
+    clock = SimpleNamespace(monotonic=Mock(return_value=0.0), sleep=Mock())
+    clock.sleep.side_effect = lambda _: setattr(env.client, "connected", False)
+    monkeypatch.setattr(module, "time", clock)
+    with pytest.raises(DeviceNotConnectedError, match="closed or lost"):
+        robot.get_observation()
     env.client.set_velocity.assert_not_called()
 
 
@@ -511,6 +562,8 @@ def test_disconnected_calls_fail(setup_robot):
         {"command_timeout_s": 0},
         {"connect_timeout_s": -1},
         {"max_state_age_s": float("nan")},
+        {"state_read_timeout_s": 0},
+        {"state_read_timeout_s": float("inf")},
         {"max_linear_velocity": -1},
         {"max_lateral_velocity": 0.5},
         {"max_angular_velocity": 90},
