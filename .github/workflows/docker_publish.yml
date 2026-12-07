@@ -51,7 +51,7 @@ jobs:
       group: aws-general-8-plus
     if: github.repository == 'huggingface/lerobot'
     outputs:
-      image_tag: ${{ env.DOCKER_IMAGE_NAME_CPU }}
+      image_tag: ${{ env.HUB_IMAGE }}:cpu
     steps:
       - name: Install Git LFS
         run: |
@@ -104,7 +104,7 @@ jobs:
       group: aws-general-8-plus
     if: github.repository == 'huggingface/lerobot'
     outputs:
-      image_tag: ${{ env.DOCKER_IMAGE_NAME_GPU }}
+      image_tag: ${{ env.HUB_IMAGE }}:gpu
     steps:
       - name: Install Git LFS
         run: |
@@ -163,9 +163,6 @@ jobs:
     container:
       image: ${{ needs.build-docker-cpu.outputs.image_tag }} # zizmor: ignore[unpinned-images]
       options: --shm-size "16gb"
-      credentials:
-        username: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
     defaults:
       run:
         shell: bash
@@ -197,9 +194,6 @@ jobs:
     container:
       image: ${{ needs.build-docker-gpu.outputs.image_tag }} # zizmor: ignore[unpinned-images]
       options: --gpus all --shm-size "16gb"
-      credentials:
-        username: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
     defaults:
       run:
         shell: bash
@@ -231,9 +225,6 @@ jobs:
     container:
       image: ${{ needs.build-docker-gpu.outputs.image_tag }} # zizmor: ignore[unpinned-images]
       options: --gpus all --shm-size "16gb"
-      credentials:
-        username: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
     defaults:
       run:
         shell: bash
