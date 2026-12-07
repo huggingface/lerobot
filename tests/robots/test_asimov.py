@@ -16,6 +16,7 @@
 
 from dataclasses import dataclass
 from math import radians
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock
 
@@ -23,7 +24,7 @@ import draccus
 import numpy as np
 import pytest
 
-from lerobot.cameras import DepthCamera
+from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.processor import make_default_teleop_action_processor
 from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.robots import RobotConfig, make_robot_from_config
@@ -438,6 +439,95 @@ def test_cli_config_roundtrip():
     config = draccus.parse(Config, args=["--robot.type=asimov", "--robot.host=192.0.2.10"])
     assert isinstance(config.robot, AsimovConfig)
     assert draccus.decode(Config, draccus.encode(config)) == config
+
+
+@pytest.mark.dataset
+@pytest.mark.hardware
+@pytest.mark.parametrize("input_type", ["keyboard", "gamepad"])
+def test_record_onboard_video_and_clamped_actions(
+    setup_robot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, input_type: str
+) -> None:
+    pytest.importorskip("datasets")
+    pytest.importorskip("deepdiff")
+    av = pytest.importorskip("av")
+    from lerobot.scripts import lerobot_record
+
+    env = setup_robot
+    # Keep camera creation, configuration parsing, input mapping, recording, and encoding real.
+    monkeypatch.setattr(module, "make_cameras_from_configs", make_cameras_from_configs)
+    pixels = np.full((48, 64, 3), [200, 50, 10], dtype=np.uint8)
+    frame = SimpleNamespace(encoding="rgb8", width=64, height=48, age_s=0.01, to_numpy=lambda: pixels)
+    env.client.camera.photo.return_value = frame
+    env.client.camera.latest.return_value = frame
+    env.sdk.ConnectionConfig.from_environment.return_value = SimpleNamespace(livekit=object())
+    monkeypatch.setattr(
+        lerobot_record,
+        "init_keyboard_listener",
+        lambda **kwargs: (None, {"exit_early": False, "stop_recording": False, "rerecord_episode": False}),
+    )
+    if input_type == "keyboard":
+        monkeypatch.setattr("lerobot.teleoperators.keyboard.teleop_keyboard.require_package", Mock())
+        monkeypatch.setattr(KeyboardTeleop, "is_connected", property(lambda self: self.listener is not None))
+
+        def connect_keyboard(self: KeyboardTeleop, calibrate: bool = True) -> None:
+            self.listener = Mock()
+            self.event_queue.put(("w", True))
+            self.event_queue.put(("z", True))
+
+        monkeypatch.setattr(KeyboardTeleop, "connect", connect_keyboard)
+        input_args = ["--teleop.mapping.linear_speeds=[0.9]", "--teleop.mapping.angular_speeds=[90]"]
+    else:
+        backend = Mock(running=True)
+        backend.get_deltas.return_value = (1.0, 0.0, 1.0)
+        monkeypatch.setattr(
+            "lerobot.teleoperators.gamepad.gamepad_utils.GamepadController", lambda **kwargs: backend
+        )
+        input_args = [
+            "--teleop.base.use_gripper=false",
+            "--teleop.mapping.linear_speed=0.9",
+            "--teleop.mapping.angular_speed=90",
+        ]
+    cfg = draccus.parse(
+        lerobot_record.RecordConfig,
+        args=[
+            "--robot.type=asimov",
+            "--robot.host=192.0.2.10",
+            f"--robot.calibration_dir={tmp_path}",
+            "--robot.sdk_robot=test_robot",
+            "--robot.cameras={front: {type: asimov, width: 32, height: 24, fps: 30}}",
+            "--teleop.type=composite",
+            f"--teleop.base.type={input_type}",
+            f"--teleop.base.calibration_dir={tmp_path}",
+            f"--teleop.mapping.type={input_type}",
+            *input_args,
+            "--dataset.repo_id=test/asimov",
+            f"--dataset.root={tmp_path / 'recording'}",
+            "--dataset.single_task=Walk and turn",
+            "--dataset.num_episodes=1",
+            "--dataset.episode_time_s=0.2",
+            "--dataset.reset_time_s=0",
+            "--dataset.push_to_hub=false",
+            "--dataset.rgb_encoder.vcodec=h264",
+            "--play_sounds=false",
+        ],
+    )
+    dataset = lerobot_record.record(cfg)
+    assert dataset.num_episodes == 1
+    assert dataset.num_frames > 0
+    assert dataset.features["action"]["names"] == list(BASE_ACTIONS)
+    for action in dataset.hf_dataset["action"]:
+        np.testing.assert_allclose(action, [0.3, 0.0, 30.0])
+    assert dataset.features["observation.images.front"]["dtype"] == "video"
+    videos = list(dataset.root.glob("videos/**/*.mp4"))
+    assert len(videos) == 1
+    with av.open(str(videos[0])) as container:
+        decoded = [frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)]
+    assert len(decoded) == dataset.num_frames
+    assert decoded[0].shape == (24, 32, 3)
+    np.testing.assert_allclose(decoded[0].mean(axis=(0, 1)), [200, 50, 10], atol=5)
+    env.client.close.assert_called_once()
+    env.client.stand.assert_not_called()
+    env.client.damp.assert_not_called()
 
 
 def test_missing_sdk_has_actionable_install_error(monkeypatch, tmp_path):

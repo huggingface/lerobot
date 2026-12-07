@@ -42,15 +42,25 @@ Robot limits can be lowered with `--robot.max_linear_velocity`, `--robot.max_lat
 
 ## Gamepad teleoperation
 
-Install the `gamepad` extra and replace the keyboard teleoperator arguments with:
+Install the `gamepad` extra alongside the robot and recording dependencies:
 
 ```bash
+uv sync --locked --extra asimov --extra core_scripts --extra gamepad
+```
+
+Then run:
+
+```bash
+uv run --locked lerobot-teleoperate \
+  --robot.type=asimov \
+  --robot.host=192.168.22.32 \
   --teleop.type=composite \
   --teleop.base.type=gamepad \
   --teleop.base.use_gripper=false \
   --teleop.mapping.type=gamepad \
   --teleop.mapping.linear_speed=0.3 \
-  --teleop.mapping.angular_speed=30
+  --teleop.mapping.angular_speed=30 \
+  --fps=30
 ```
 
 The left stick controls translation; the right stick's horizontal axis controls rotation. These speeds are reached at full stick deflection, subject to the robot limits. `angular_speed` and `max_angular_velocity` are both in **degrees per second**. To request a higher yaw rate, change both values, staying within the firmware cap. The onboard walking controller determines the measured response; a 30 deg/s command does not guarantee a 30 deg/s turn. Compare recorded `theta.vel` with `imu.gyro.z` (rad/s) when diagnosing it.
@@ -64,6 +74,7 @@ uv run --locked lerobot-record \
   --teleop.type=composite \
   --teleop.base.type=keyboard \
   --dataset.repo_id="${HF_USER}/asimov-walking" \
+  --dataset.no_stamp=true \
   --dataset.single_task="Walk forward and turn left" \
   --dataset.fps=30 \
   --dataset.num_episodes=5 \
@@ -71,7 +82,7 @@ uv run --locked lerobot-record \
   --dataset.reset_time_s=10
 ```
 
-Set `HF_USER` to your Hugging Face username and authenticate before uploading. Without cameras this records proprioception and actions. Add cameras for visual policy training.
+Set `HF_USER` to your Hugging Face username and authenticate before uploading. `no_stamp=true` keeps the repository name identical to the replay command below; choose a fresh name for each recording session. Without cameras this records proprioception and actions. Add cameras for visual policy training. To record with a gamepad, replace the keyboard teleoperator arguments with the `teleop` options from the gamepad command above.
 
 ```bash
 uv run --locked lerobot-replay \
@@ -131,9 +142,13 @@ Each successful action refreshes the bounded hold. If the recording, policy, or 
 ```bash
 uv run --locked --extra test pytest \
   tests/robots/test_asimov.py \
-  tests/teleoperators/test_keyboard_base.py -q
+  tests/robots/test_asimov_sdk.py \
+  tests/teleoperators/test_keyboard_base.py \
+  tests/teleoperators/test_gamepad_base.py -q
 ```
 
-These tests use mocked hardware and run without the optional SDK. Keyboard and gamepad recordings have also been uploaded from a physical Asimov 1 running Robot OS 0.2.4, and the onboard RGB stream has been read at 640×480. Those checks do not establish locomotion tracking accuracy or recorded-policy performance.
+The hardware-mocked tests include keyboard and gamepad recording through the real configuration, action mapping, camera adapter, dataset writer, and H.264 encoder. They check that saved actions are clamped and that the saved video decodes with the declared dimensions. Dataset tests skip when their optional dependencies are absent.
+
+Keyboard and gamepad recordings have also been uploaded from a physical Asimov 1 running Robot OS 0.2.4, and the onboard RGB stream has been read at 640×480. A complete physical locomotion recording with onboard video and upload still needs operator validation. Those checks do not establish locomotion tracking accuracy or recorded-policy performance.
 
 With `--extra asimov`, also run `tests/robots/test_asimov_sdk.py` to exercise the real SDK's command clamping, timed expiry, and close behavior over an in-memory transport.
