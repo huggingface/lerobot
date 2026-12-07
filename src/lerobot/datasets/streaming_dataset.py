@@ -13,6 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import random
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
@@ -27,6 +28,7 @@ import datasets
 import fsspec
 import torch
 from datasets import load_dataset
+from datasets.iterable_dataset import _batch_to_examples, _examples_to_batch
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DEPTH_METER_UNIT, DepthEncoderConfig
 from lerobot.utils.constants import HF_LEROBOT_HOME
@@ -245,22 +247,30 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
 
         ds = ds.map(self._sample_pool_with_delta, batched=True, batch_size=self.buffer_size)
 
-        with closing(_StreamingVideoDecoderPool(_DECODER_POOL_CAPACITY)) as decoder_pool:
-            executor = ThreadPoolExecutor(_DECODE_WORKERS)
-            try:
-                if (
-                    self.delta_indices is None
-                    and self.image_transforms is None
-                    and not self.meta.depth_keys
-                    and self.meta.video_keys
-                    and self._uses_default_video_query()
-                ):
-                    yield from self._decode_rgb_groups(iter(ds), executor, decoder_pool)
-                else:
-                    yield from self._decode_samples(iter(ds), executor, decoder_pool)
-            finally:
-                # Wait for leased decoders to return before closing their sources.
-                executor.shutdown(cancel_futures=True)
+        with (closing(_StreamingVideoDecoderPool(_DECODER_POOL_CAPACITY)) as decoder_pool,
+            ThreadPoolExecutor(_DECODE_WORKERS) as decode_executor):
+            if (
+                self.delta_indices is None
+                and self.image_transforms is None
+                and not self.meta.depth_keys
+                and self.meta.video_keys
+                and self._uses_default_video_query()
+            ):
+                decode_group_semaphore = asyncio.Semaphore(_DECODE_WORKERS // _RGB_DECODE_GROUP_SIZE)
+                async def decode_grouped_frames(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
+                    async with decode_group_semaphore:
+                        samples = list(_batch_to_examples(batch))
+                        decoded_samples = await self._decode_rgb_group(samples, decode_executor, decoder_pool)
+                        return _examples_to_batch(decoded_samples)
+                ds = ds.map(decode_grouped_frames, batched=True, batch_size=_RGB_DECODE_GROUP_SIZE)
+            else:
+                decode_semaphore = asyncio.Semaphore(_DECODE_WORKERS)
+                async def decode_frames(item: dict[str, Any]) -> dict[str, list[Any]]:
+                    async with decode_semaphore:
+                        return await self._decode_sample(item, decode_executor, decoder_pool)
+
+                ds = ds.map(decode_frames)
+            yield from ds
 
     def _uses_default_video_query(self) -> bool:
         return (
@@ -268,12 +278,12 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
             and getattr(self._query_videos, "__func__", None) is StreamingLeRobotDataset._query_videos
         )
 
-    def _decode_samples(
+    async def _decode_sample(
         self,
-        samples: Iterator[dict[str, Any]],
+        item: dict[str, Any],
         executor: ThreadPoolExecutor,
         decoder_pool: _StreamingVideoDecoderPool,
-    ) -> Iterator[dict[str, Any]]:
+    ) -> dict[str, Any]:
         def read_rgb_video(video_path: str, timestamps: list[float]) -> torch.Tensor:
             with decoder_pool.lease(video_path) as (decoder, video_file):
                 return _decode_torchcodec_frames(
@@ -289,13 +299,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
             query_videos = partial(self._query_videos, read_rgb_video=read_rgb_video)
             query_frames = partial(self._query_frames, query_videos=query_videos)
 
-        pending: deque[Future[dict[str, Any]]] = deque()
-        for item in samples:
-            pending.append(executor.submit(query_frames, item))
-            if len(pending) == _DECODE_WORKERS:
-                yield pending.popleft().result()
-        while pending:
-            yield pending.popleft().result()
+        return await asyncio.get_running_loop().run_in_executor(executor, query_frames, item)
 
     def _sample_pool_with_delta(self, episodes_batch):
         episode_batches = [
@@ -330,30 +334,12 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
         else:
             return dict.fromkeys(self.meta.video_keys, [start_ts])
 
-    def _decode_rgb_groups(
+    async def _decode_rgb_group(
         self,
-        samples: Iterator[dict[str, Any]],
+        group: list[dict[str, Any]],
         executor: ThreadPoolExecutor,
         decoder_pool: _StreamingVideoDecoderPool,
-    ) -> Iterator[dict[str, Any]]:
-        groups = batched(samples, _RGB_DECODE_GROUP_SIZE)
-        # Use the same prefetch limit in samples as the per-sample decoder.
-        max_pending_groups = _DECODE_WORKERS // _RGB_DECODE_GROUP_SIZE
-        pending = deque(
-            self._submit_rgb_group(group, executor, decoder_pool)
-            for group in islice(groups, max_pending_groups)
-        )
-        while pending:
-            yield from pending.popleft()
-            if next_group := next(groups, None):
-                pending.append(self._submit_rgb_group(next_group, executor, decoder_pool))
-
-    def _submit_rgb_group(
-        self,
-        group: tuple[dict[str, Any], ...],
-        executor: ThreadPoolExecutor,
-        decoder_pool: _StreamingVideoDecoderPool,
-    ) -> Iterator[dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         requests_by_path: dict[str, list[tuple[int, str, float]]] = defaultdict(list)
         try:
             for row, sample in enumerate(group):
@@ -364,36 +350,37 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
                     requests_by_path[path].append((row, key, query_timestamp))
         except Exception:
             # Report metadata errors in sample order with the native reader.
-            return self._decode_samples(iter(group), executor, decoder_pool)
+            return asyncio.gather(*[self._decode_sample(item, executor, decoder_pool) for item in group])
 
         frame_reads: list[dict[str, tuple[Future[list[torch.Tensor]], int, bool]]] = [{} for _ in group]
         for path, requests in requests_by_path.items():
             timestamps = [timestamp for _, _, timestamp in requests]
-            future = executor.submit(self._read_rgb_group, decoder_pool, path, timestamps)
+            future = asyncio.get_running_loop().run_in_executor(executor, self._read_rgb_group, decoder_pool, path, timestamps)
             is_grouped = len(requests) > 1
             for offset, (row, key, _) in enumerate(requests):
                 frame_reads[row][key] = (future, offset, is_grouped)
 
-        def ordered_results() -> Iterator[dict[str, Any]]:
-            video_keys = self.meta.video_keys
-            for row, (sample, reads) in enumerate(zip(group, frame_reads, strict=True)):
-                task_idx = int(sample["task_index"])
-                result = sample.copy()
-                for key in video_keys:
-                    future, offset, is_grouped = reads[key]
-                    try:
-                        result[key] = future.result()[offset]
-                    except Exception:
-                        if not is_grouped:
-                            raise
-                        # A grouped read can fail on a later frame. Recover the valid prefix
-                        # and report the failing sample via the existing per-sample path.
-                        yield from self._decode_samples(iter(group[row:]), executor, decoder_pool)
-                        return
-                result["task"] = self.meta.tasks.iloc[task_idx].name
-                yield result
+        video_keys = self.meta.video_keys
+        results = []
+        for row, (sample, reads) in enumerate(zip(group, frame_reads, strict=True)):
+            task_idx = int(sample["task_index"])
+            result = sample.copy()
+            for key in video_keys:
+                future, offset, is_grouped = reads[key]
+                try:
+                    future_result = await future
+                    result[key] = future_result[offset]
+                except Exception:
+                    if not is_grouped:
+                        raise
+                    # A grouped read can fail on a later frame. Recover the valid prefix
+                    # and report the failing sample via the existing per-sample path.
+                    results += await asyncio.gather(*[self._decode_sample(item, executor, decoder_pool) for item in group[row:]])
+                    return results
+            result["task"] = self.meta.tasks.iloc[task_idx].name
+            results.append(result)
+        return results
 
-        return ordered_results()
 
     def _read_rgb_group(
         self, decoder_pool: _StreamingVideoDecoderPool, path: str, timestamps: list[float]
