@@ -15,7 +15,6 @@
 # limitations under the License.
 
 import logging
-import sys
 from enum import IntEnum
 from typing import TYPE_CHECKING
 
@@ -65,11 +64,6 @@ class GamepadTeleop(Teleoperator):
         self.gamepad: InputController | None = None
 
         self.hidapi_fallback = config.hidapi_fallback
-        if sys.platform == "darwin" and not self.hidapi_fallback:
-            logger.info(
-                "On macOS, gamepad support uses pygame-ce and defaults to SDL's IOKit backend. "
-                "The hidapi_fallback backend requires a compatible Logitech RumblePad 2 report layout."
-            )
 
     @property
     def action_features(self) -> dict[str, type]:

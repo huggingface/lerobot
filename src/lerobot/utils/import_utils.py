@@ -64,14 +64,8 @@ def is_package_available(
             package_version = importlib.metadata.version(pkg_name)
 
         except importlib.metadata.PackageNotFoundError:
-            # pygame-ce provides the same pygame module, under its own distribution name.
-            if pkg_name == "pygame":
-                try:
-                    package_version = importlib.metadata.version("pygame-ce")
-                except importlib.metadata.PackageNotFoundError:
-                    package_exists = False
             # Fallback method: Only for "torch" and versions containing "dev"
-            elif pkg_name == "torch":
+            if pkg_name == "torch":
                 try:
                     package = importlib.import_module(import_name)
                     temp_version = getattr(package, "__version__", "N/A")
@@ -181,7 +175,7 @@ _av_available = is_package_available("av")
 
 # Misc
 _pynput_available = is_package_available("pynput")
-_pygame_available = is_package_available("pygame")
+_pygame_available = is_package_available("pygame-ce", import_name="pygame")
 _qwen_vl_utils_available = is_package_available("qwen-vl-utils", import_name="qwen_vl_utils")
 _grpc_available = is_package_available("grpcio", import_name="grpc")
 _wallx_deps_available = _transformers_available and _peft_available and _qwen_vl_utils_available

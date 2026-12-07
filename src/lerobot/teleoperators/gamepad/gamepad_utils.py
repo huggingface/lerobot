@@ -240,7 +240,7 @@ class GamepadController(InputController):
         deadzone: float = 0.1,
         right_stick_axis: Literal["x", "y"] = "y",
     ) -> None:
-        require_package("pygame", extra="gamepad")
+        require_package("pygame-ce", extra="gamepad", import_name="pygame")
         super().__init__(x_step_size, y_step_size, z_step_size)
         self.deadzone = deadzone
         self.right_stick_axis = right_stick_axis
