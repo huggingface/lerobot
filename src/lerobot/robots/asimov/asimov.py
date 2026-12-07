@@ -22,9 +22,6 @@ from typing import TYPE_CHECKING
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.processor.base_input_mapping import BaseInputMappingStep
-from lerobot.processor.gamepad_base_processor import GamepadToBaseActionProcessorStep
-from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _menlo_sdk_available, require_package
@@ -83,14 +80,6 @@ class Asimov(Robot):
     config_class = AsimovConfig
     name = "asimov"
     record_sent_action = True
-
-    def default_base_input_mapping(self, input_type: str) -> BaseInputMappingStep | None:
-        """Start locomotion inputs at 0.3 m/s and 30 deg/s, before robot-side clamping."""
-        if input_type == "keyboard":
-            return KeyboardToBaseActionProcessorStep(linear_speeds=(0.3,), angular_speeds=(30.0,))
-        if input_type == "gamepad":
-            return GamepadToBaseActionProcessorStep(linear_speed=0.3, angular_speed=30.0)
-        return None
 
     def __init__(self, config: AsimovConfig) -> None:
         require_package("menlo-sdk", extra="asimov", import_name="menlo")

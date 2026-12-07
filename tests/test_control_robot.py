@@ -310,7 +310,6 @@ def test_lekiwi_keyboard_cli_drives_the_base_and_holds_the_arm() -> None:
     robot = MagicMock(spec=LeKiwiClient)
     robot.config = cfg.robot
     robot.name = "lekiwi_client"
-    robot.default_base_input_mapping.return_value = None
     obs = {"arm_shoulder.pos": 10.0, "x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
     robot.action_features = dict.fromkeys(obs, float)
     robot.get_observation.return_value = obs

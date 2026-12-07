@@ -16,7 +16,6 @@ import abc
 import builtins
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import draccus
 
@@ -25,9 +24,6 @@ from lerobot.motors.motors_bus import MotorCalibration, MotorsBusBase
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, ROBOTS
 
 from .config import RobotConfig
-
-if TYPE_CHECKING:
-    from lerobot.processor.base_input_mapping import BaseInputMappingStep
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +55,6 @@ class Robot(abc.ABC):
     # clamped base velocities. Requires the dataset and robot action spaces to match.
     # Other robots may record a pre-processor representation (e.g. end-effector actions).
     record_sent_action: bool = False
-
-    def default_base_input_mapping(self, input_type: str) -> "BaseInputMappingStep | None":
-        """Optionally supply robot-specific defaults when no input mapping was configured."""
-        return None
 
     def hold(self) -> None:
         """Retain a safe controller command when command hold is explicitly supported."""

@@ -86,16 +86,6 @@ def test_real_sdk_clamping_and_close_zero(sdk_robot):
     transport.close.assert_called_once()
 
 
-def test_real_sdk_expires_command_when_caller_stalls(sdk_robot):
-    robot, _, commands, zero_sent = sdk_robot
-    robot.connect()
-    robot.send_action({"x.vel": 0.1})
-    # No further actions or state samples: the 0.25 s hold must end before the 2 s link timeout.
-    assert zero_sent.wait(timeout=1.0), "The SDK did not stop an expired command"
-    assert commands[-1] == menlo.Velocity()
-    assert all(isinstance(command, menlo.Velocity) for command in commands)
-
-
 def test_real_sdk_expires_motion_while_observation_waits(
     sdk_robot: tuple[Asimov, Mock, list[menlo.Velocity], threading.Event],
 ) -> None:

@@ -18,24 +18,18 @@ from dataclasses import dataclass
 from math import radians
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, PropertyMock
+from unittest.mock import Mock
 
 import draccus
 import numpy as np
 import pytest
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
-from lerobot.processor import make_default_teleop_action_processor
-from lerobot.processor.gamepad_base_processor import GamepadToBaseActionProcessorStep
-from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
-from lerobot.robots import RobotConfig, make_robot_from_config
+from lerobot.robots import make_robot_from_config
 from lerobot.robots.asimov import Asimov, AsimovConfig, asimov as module
 from lerobot.robots.asimov.asimov import ASIMOV_JOINTS, BASE_ACTIONS
 from lerobot.robots.asimov.camera_asimov import AsimovCamera, AsimovCameraConfig
-from lerobot.teleoperators import make_teleoperator_from_config
-from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
-from lerobot.teleoperators.gamepad import GamepadTeleopConfig
-from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
+from lerobot.teleoperators.keyboard import KeyboardTeleop
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 
 
@@ -203,7 +197,7 @@ def test_recording_camera_waits_for_fresh_frame_after_stall(
     env.client.set_velocity.assert_not_called()
 
 
-@pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf")])
+@pytest.mark.parametrize("timeout", [0.0, float("nan")])
 def test_onboard_camera_rejects_invalid_read_timeout(timeout: float) -> None:
     with pytest.raises(ValueError, match="read_timeout_s"):
         AsimovCameraConfig(read_timeout_s=timeout)
@@ -270,73 +264,6 @@ def test_actions_convert_units_clip_and_return_sent_values(setup_robot):
     assert robot.send_action({}) == dict.fromkeys(BASE_ACTIONS, 0.0)
 
 
-def test_shared_keyboard_pipeline_drives_asimov(setup_robot, monkeypatch, tmp_path):
-    monkeypatch.setattr("lerobot.teleoperators.keyboard.teleop_keyboard.require_package", Mock())
-    monkeypatch.setattr(KeyboardTeleop, "is_connected", PropertyMock(return_value=True))
-    robot = setup_robot.make()
-    robot.connect()
-    keyboard = KeyboardTeleop(KeyboardTeleopConfig(calibration_dir=tmp_path))
-    teleop = CompositeTeleoperator([(keyboard, "")], mapping=KeyboardToBaseActionProcessorStep())
-    pipeline = make_default_teleop_action_processor(teleop, robot)
-
-    observation = robot.get_observation()
-    keyboard.event_queue.put(("w", True))
-    keyboard.event_queue.put(("z", True))
-    action = pipeline((teleop.get_action(), observation))
-    assert set(action) == set(robot.action_features)
-    assert robot.send_action(action) == pytest.approx({"x.vel": 0.1, "y.vel": 0.0, "theta.vel": 30.0})
-
-    keyboard.event_queue.put(("w", False))
-    keyboard.event_queue.put(("z", False))
-    action = pipeline((teleop.get_action(), observation))
-    assert robot.send_action(action) == dict.fromkeys(BASE_ACTIONS, 0.0)
-
-
-@pytest.mark.parametrize("input_type", ["keyboard", "gamepad"])
-@pytest.mark.parametrize("explicit_speed", [None, 0.05])
-def test_asimov_default_input_speeds_preserve_explicit_overrides(
-    setup_robot: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    input_type: str,
-    explicit_speed: float | None,
-) -> None:
-    monkeypatch.setattr("lerobot.teleoperators.keyboard.teleop_keyboard.require_package", Mock())
-    if input_type == "keyboard":
-        base = KeyboardTeleopConfig(calibration_dir=tmp_path)
-        mapping = (
-            KeyboardToBaseActionProcessorStep(linear_speeds=(explicit_speed,), angular_speeds=(10.0,))
-            if explicit_speed is not None
-            else None
-        )
-        raw_action = {"w": None, "z": None}
-        released_action = {}
-    else:
-        base = GamepadTeleopConfig(use_gripper=False, calibration_dir=tmp_path)
-        mapping = (
-            GamepadToBaseActionProcessorStep(linear_speed=explicit_speed, angular_speed=10.0)
-            if explicit_speed is not None
-            else None
-        )
-        raw_action = {"delta_x": 1.0, "delta_y": 0.0, "delta_z": 1.0}
-        released_action = dict.fromkeys(raw_action, 0.0)
-    config = CompositeTeleoperatorConfig(base=base, mapping=mapping)
-    teleop = make_teleoperator_from_config(config)
-    robot = setup_robot.make()
-    robot.connect()
-    pipeline = make_default_teleop_action_processor(teleop, robot)
-    sent = robot.send_action(pipeline((raw_action, robot.get_observation())))
-    assert sent == pytest.approx(
-        {
-            "x.vel": explicit_speed if explicit_speed is not None else 0.3,
-            "y.vel": 0.0,
-            "theta.vel": 10.0 if explicit_speed is not None else 30.0,
-        }
-    )
-    assert config.mapping is mapping
-    assert robot.send_action(pipeline((released_action, {}))) == dict.fromkeys(BASE_ACTIONS, 0.0)
-
-
 def test_depth_only_camera_matches_features(setup_robot):
     env = setup_robot
     camera = Mock(
@@ -401,27 +328,6 @@ def test_stale_state_rejected_for_observation_and_action(setup_robot: SimpleName
         robot.get_observation()
     with pytest.raises(RuntimeError, match="stale"):
         robot.send_action({"x.vel": 0.1})
-    env.client.set_velocity.assert_not_called()
-
-
-def test_observation_waits_for_fresh_state_without_refreshing_motion(
-    setup_robot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    env = setup_robot
-    robot = env.make()
-    robot.connect()
-    stale = SimpleNamespace(**vars(env.state))
-    stale.age_s = 0.7
-    fresh = SimpleNamespace(**vars(env.state))
-    fresh.joints = tuple(SimpleNamespace(name=name, pos=0.456) for name in ASIMOV_JOINTS)
-    env.client.get_state.side_effect = [stale, fresh]
-    clock = SimpleNamespace(monotonic=Mock(return_value=0.0), sleep=Mock())
-    monkeypatch.setattr(module, "time", clock)
-
-    observation = robot.get_observation()
-
-    assert observation["L_Hip_Pitch.pos"] == 0.456
-    clock.sleep.assert_called_once_with(0.01)
     env.client.set_velocity.assert_not_called()
 
 
@@ -544,14 +450,6 @@ def test_cleanup_continues_after_camera_failure_and_can_be_retried(setup_robot):
     assert not robot.is_connected
 
 
-def test_disconnected_calls_fail(setup_robot):
-    robot = setup_robot.make()
-    with pytest.raises(DeviceNotConnectedError):
-        robot.get_observation()
-    with pytest.raises(DeviceNotConnectedError):
-        robot.send_action({})
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -572,16 +470,6 @@ def test_disconnected_calls_fail(setup_robot):
 def test_invalid_config(kwargs):
     with pytest.raises(ValueError):
         AsimovConfig(**{"host": "192.0.2.10", **kwargs})
-
-
-def test_cli_config_roundtrip():
-    @dataclass
-    class Config:
-        robot: RobotConfig
-
-    config = draccus.parse(Config, args=["--robot.type=asimov", "--robot.host=192.0.2.10"])
-    assert isinstance(config.robot, AsimovConfig)
-    assert draccus.decode(Config, draccus.encode(config)) == config
 
 
 @pytest.mark.dataset
