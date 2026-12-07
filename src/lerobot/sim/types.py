@@ -22,8 +22,8 @@ from gymnasium import spaces
 
 from lerobot.utils.feature_spec import FeatureSpec
 
-# What an action commands: joint targets, end-effector deltas, or end-effector poses.
-CONTROL_MODES = ("position", "delta", "eef_pose")
+# What an action commands: joint targets, end-effector deltas, end-effector poses, or velocities.
+CONTROL_MODES = ("position", "delta", "eef_pose", "velocity")
 
 
 @dataclass(frozen=True)
@@ -40,7 +40,7 @@ class EnvDescriptor:
         action_feature (`FeatureSpec`):
             The action: one dimension, with ordered component names.
         control_mode (`str`):
-            What an action commands: `position`, `delta` or `eef_pose`.
+            What an action commands: `position`, `delta`, `eef_pose` or `velocity`.
         fps (`float`):
             Control rate.
         tasks (`dict[str, list[int]]`):

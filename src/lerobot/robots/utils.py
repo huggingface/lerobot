@@ -31,6 +31,14 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
         from .sim_robot import SimRobot
 
         return SimRobot(config)
+    elif config.type == "asimov":
+        from .asimov import Asimov, AsimovConfig
+        from .asimov.simulation import AsimovSimRobot, is_simulation_host
+
+        asimov_config = cast(AsimovConfig, config)
+        if is_simulation_host(asimov_config.host):
+            return AsimovSimRobot(asimov_config)
+        return Asimov(asimov_config)
     elif config.type == "koch_follower":
         from .koch_follower import KochFollower
 

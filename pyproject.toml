@@ -192,6 +192,7 @@ robstride = ["lerobot[can-dep]"]
 
 # Robots
 asimov = ["menlo-sdk>=0.1.0,<0.2.0"]
+asimov-sim = ["mujoco>=3.3.0,<4.0.0", "onnxruntime>=1.20.0,<2.0.0"]
 openarms = ["lerobot[damiao]"]
 gamepad = ["lerobot[pygame-dep]", "hidapi>=0.14.0,<0.15.0"]
 hopejr = ["lerobot[feetech]", "lerobot[pygame-dep]"]
@@ -358,6 +359,7 @@ all = [
     "lerobot[hopejr]",
     "lerobot[lekiwi]",
     "lerobot[asimov]",
+    "lerobot[asimov-sim]",
     "lerobot[openarms]",
     "lerobot[reachy2]",
     "lerobot[rebot]",
