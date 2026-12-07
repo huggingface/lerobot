@@ -52,6 +52,12 @@ class SOFollowerConfig:
     # failure, so the steady-state read cost is unchanged.
     num_read_retries: int = 2
 
+    # When True, pair each camera frame with the joint angles read at the frame's
+    # capture timestamp (eye-hand synchronization), instead of using the most
+    # recently read joint angles directly. Defaults to False for backward
+    # compatibility with the original (unsynchronized) behavior.
+    eye_hand_sync: bool = False
+
 
 @RobotConfig.register_subclass("so101_follower")
 @RobotConfig.register_subclass("so100_follower")
