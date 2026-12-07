@@ -610,32 +610,20 @@ def test_submit_stages_trackio_space_and_forwards_only_hf_token(
     assert staged["trackio"]["private"] is expected_private
 
 
-@pytest.mark.parametrize(
-    ("space", "bucket_private", "match"),
-    [
-        (SimpleNamespace(private=False, sdk="gradio"), None, "is public"),
-        (SimpleNamespace(private=True, sdk="gradio"), False, "public bucket"),
-        (SimpleNamespace(private=True, sdk="static"), None, "frozen"),
-    ],
-)
-def test_submit_rejects_unusable_default_trackio_space(monkeypatch, space, bucket_private, match):
-    """A job can't fall back to its local database, so an unusable default Space fails the submission.
-    The config is left untouched, so a retry checks the Space again."""
+def test_submit_rejects_public_default_trackio_space(monkeypatch):
+    """A job can't fall back to its local database, so a public default Space fails the submission. The
+    config is left untouched, so a retry checks the Space again."""
     monkeypatch.delenv("TRACKIO_SPACE_ID", raising=False)
     monkeypatch.setattr("lerobot.jobs.hf.get_token", lambda: "tok")
-    space.id, space.runtime = "alice/lerobot-trackio", None
-    volumes = [SimpleNamespace(type="bucket", source="alice/lerobot-trackio-bucket", mount_path="/data")]
     api = SimpleNamespace(
         whoami=lambda **kwargs: {"name": "alice"},
-        space_info=lambda repo_id: space,
-        get_space_runtime=lambda repo_id: SimpleNamespace(volumes=volumes),
-        bucket_info=lambda bucket_id: SimpleNamespace(private=bucket_private),
+        space_info=lambda repo_id: SimpleNamespace(private=False),
     )
     monkeypatch.setattr("lerobot.jobs.hf.HfApi", lambda **kwargs: api)
     cfg = _minimal_cfg()
 
     for _ in range(2):
-        with pytest.raises(ValueError, match=f"default Trackio Space .* {match}"):
+        with pytest.raises(ValueError, match="default Trackio Space .* is public"):
             submit_to_hf(cfg)
         assert (cfg.trackio.space_id, cfg.trackio.private) == (None, None)
 

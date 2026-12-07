@@ -418,7 +418,7 @@ def submit_to_hf(cfg: TrainPipelineConfig) -> None:
         if env_space:
             cfg.trackio.space_id = env_space
         else:
-            # Unlike a local run, a job can't fall back to its local database: an unusable Space raises.
+            # Unlike a local run, a job can't fall back to its local database: a public Space raises.
             cfg.trackio.space_id, cfg.trackio.private = resolve_default_space(
                 api, username, cfg.trackio.private
             )

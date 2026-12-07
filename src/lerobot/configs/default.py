@@ -167,13 +167,10 @@ class TrackioConfig:
     # Opt in with False to duplicate checkpoint weights in Trackio; Hub uploads are configured separately.
     disable_artifact: bool = True
     project: str = "lerobot"
-    # Hugging Face Space (`user/space`) to sync the run to; created if missing. Defaults to
-    # `$TRACKIO_SPACE_ID`, else the private `<user>/lerobot-trackio` Space when logged in to the Hub
-    # (a local run is tracked locally only when that Space can't be used).
+    # Hugging Face Space (`user/space`) to sync the run to, created if missing. Defaults to
+    # `$TRACKIO_SPACE_ID`, else the private `<user>/lerobot-trackio` when logged in to the Hub.
     space_id: str | None = None
-    # Sync the run live to the Space. False keeps it in the local database only (`TRACKIO_SPACE_ID` and
-    # `TRACKIO_SERVER_URL` are ignored) without disabling tracking; `trackio sync` can upload it later.
-    # Remote jobs need True.
+    # False keeps the run in the local database only, ignoring `$TRACKIO_SPACE_ID`. Remote jobs need True.
     push_to_hub: bool = True
     # Whether a newly created Space is private. Ignored if the Space already exists.
     # Defaults to True for the automatically selected <user>/lerobot-trackio Space.

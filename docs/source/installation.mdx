@@ -266,25 +266,17 @@ pip install -e ".[feetech]" # or "[dynamixel]" for example
 
 ### Experiment Tracking
 
-[Trackio](https://huggingface.co/docs/trackio) is included in the `training` extra, and every training run is tracked with it unless you pass `--trackio.enable=false`. Runs are stored in a local SQLite database under `~/.cache/huggingface/trackio`. Open the dashboard with:
+[Trackio](https://huggingface.co/docs/trackio) is included in the `training` extra and tracks every training run (`--trackio.enable=false` turns it off). Runs are stored locally under `~/.cache/huggingface/trackio`; open the dashboard with:
 
 ```bash
 trackio show --project lerobot
 ```
 
-When you are logged in (`hf auth login`), runs are also synced live to your private `<user>/lerobot-trackio` Hugging Face Space (created on first use), so you can follow them from anywhere. Pick another Space with `--trackio.space_id=<user>/<space>` or the `TRACKIO_SPACE_ID` environment variable; with `TRACKIO_SERVER_URL` set, runs go to that self-hosted Trackio server instead. Pass `--trackio.push_to_hub=false` to keep runs on your machine only, whatever these variables say. Logged-out and offline runs are tracked locally, with a warning.
+When you are logged in (`hf auth login`), runs are also synced live to a private `<user>/lerobot-trackio` Space, so you can follow them from anywhere. Pick another Space with `--trackio.space_id=<user>/<space>` (or `TRACKIO_SPACE_ID`), or pass `--trackio.push_to_hub=false` to keep runs local. Remote jobs (`--job.target`) always sync, since the pod's local database is lost when the job ends.
 
-A run that was only stored locally can be uploaded once it finishes:
+A Space you pick is created public unless you add `--trackio.private=true` or your organization defaults to private. If your `<user>/lerobot-trackio` Space already exists and is public, runs are not synced to it unless you pass `--trackio.private=false`.
 
-```bash
-trackio sync --project lerobot --space-id <user>/<space>
-```
-
-The sync uploads the whole local project and replaces the Space's copy of it, so use a Space that only holds this machine's runs of the project.
-
-Remote jobs (`--job.target`) with tracking enabled always log to a Space, chosen the same way, because the pod's local database is lost when the job ends; `--trackio.push_to_hub=false` is rejected for them.
-
-The automatically selected `<user>/lerobot-trackio` Space defaults to private, and so does the bucket that stores its data. If it already exists but is public (or its bucket is), or it has been frozen, a local run is tracked locally only, with a warning, and a job submission fails. Pass `--trackio.private=false` to use a public Space on purpose. For Spaces selected via `--trackio.space_id` or `$TRACKIO_SPACE_ID`, privacy defaults to `None`: new Spaces are public unless the organization's default is private. Pass `--trackio.private=true` to create a private Space. Privacy flags do not change the visibility of existing Spaces.
+To upload a local run once it finishes, run `trackio sync --project lerobot --space-id <user>/<space>`. It replaces the Space's copy of the project, so use a Space that only holds this machine's runs.
 
 Each run records the command that launched it and its console output (prints, logs, tracebacks), both shown on the run's page in the dashboard. On a Space they are as visible as the Space itself; pass `--trackio.capture_console=false` to keep the console output out of the run.
 

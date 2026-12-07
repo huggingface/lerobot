@@ -29,7 +29,7 @@ from unittest.mock import DEFAULT, MagicMock, call, sentinel
 
 import draccus
 import pytest
-from huggingface_hub.errors import OfflineModeIsEnabled, RepositoryNotFoundError
+from huggingface_hub.errors import RepositoryNotFoundError
 from huggingface_hub.utils import httpx
 
 from lerobot.common.trackio_utils import (
@@ -37,7 +37,6 @@ from lerobot.common.trackio_utils import (
     cfg_to_group,
     get_safe_artifact_name,
     make_trackio_logger,
-    resolve_default_space,
 )
 from lerobot.configs.default import TrackioConfig
 from lerobot.configs.train import TRAIN_CONFIG_NAME, TrainPipelineConfig
@@ -61,51 +60,6 @@ def trackio(monkeypatch):
     monkeypatch.delenv("TRACKIO_SPACE_ID", raising=False)
     monkeypatch.delenv("TRACKIO_SERVER_URL", raising=False)
     return module
-
-
-def _not_found() -> RepositoryNotFoundError:
-    return RepositoryNotFoundError(
-        "not found", response=httpx.Response(404, request=httpx.Request("GET", "https://huggingface.co"))
-    )
-
-
-class FakeHub:
-    """Stands in for ``HfApi``: user ``alice``, an optional existing default Space and its mounted buckets
-    (bucket id -> private), reported by the Space runtime or, failing that, by the Space info."""
-
-    def __init__(self, space=None, buckets=None, volumes_on_info=False):
-        self.space = space
-        self.buckets = buckets or {}
-        volumes = [
-            SimpleNamespace(type="bucket", source=bucket, mount_path="/data") for bucket in self.buckets
-        ]
-        self.runtime_volumes = [] if volumes_on_info else volumes
-        if space is not None:
-            space.runtime = SimpleNamespace(volumes=volumes if volumes_on_info else None)
-
-    def whoami(self):
-        return {"name": "alice"}
-
-    def space_info(self, space_id):
-        if self.space is None:
-            raise _not_found()
-        return self.space
-
-    def get_space_runtime(self, space_id):
-        return SimpleNamespace(volumes=self.runtime_volumes)
-
-    def bucket_info(self, bucket_id):
-        return SimpleNamespace(private=self.buckets[bucket_id])
-
-
-def make_space(private=True, sdk="gradio"):
-    return SimpleNamespace(id="alice/lerobot-trackio", private=private, sdk=sdk)
-
-
-def use_hub(monkeypatch, hub):
-    """Logs the user in to ``hub`` for the logger's default-Space resolution."""
-    monkeypatch.setattr("lerobot.common.trackio_utils.get_token", lambda: "tok")
-    monkeypatch.setattr("lerobot.common.trackio_utils.HfApi", lambda token=None: hub)
 
 
 def make_cfg(tmp_path: Path, **overrides) -> SimpleNamespace:
@@ -291,94 +245,44 @@ def test_trackio_logger_reports_run_location(
 
 
 @pytest.mark.parametrize(
-    ("hub", "private", "expected_private"),
+    ("env", "token", "space_private", "expected"),
     [
-        (FakeHub(), None, True),
-        (FakeHub(), False, False),
-        (FakeHub(make_space(), {"alice/lerobot-trackio-bucket": True}), None, True),
-        (FakeHub(make_space(private=False), {"alice/lerobot-trackio-bucket": False}), False, False),
+        pytest.param({}, None, None, (None, None), id="logged-out-stays-local"),
+        pytest.param({}, "tok", None, ("alice/lerobot-trackio", True), id="creates-private-space"),
+        pytest.param({}, "tok", True, ("alice/lerobot-trackio", True), id="reuses-private-space"),
+        pytest.param({}, "tok", False, (None, None), id="public-space-stays-local"),
+        pytest.param({"TRACKIO_SPACE_ID": "a/b"}, "tok", None, (None, None), id="space-env-wins"),
+        pytest.param({"TRACKIO_SERVER_URL": "https://x"}, "tok", None, (None, None), id="server-env-wins"),
     ],
 )
-def test_resolve_default_space(hub, private, expected_private):
-    assert resolve_default_space(hub, "alice", private) == ("alice/lerobot-trackio", expected_private)
+def test_trackio_logger_default_space(trackio, tmp_path, monkeypatch, env, token, space_private, expected):
+    """With no Space configured, a logged-in run syncs to its private ``<user>/lerobot-trackio`` Space
+    (``space_private=None``: not created yet); otherwise nothing is picked."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
 
+    def space_info(space_id):
+        if space_private is None:
+            response = httpx.Response(404, request=httpx.Request("GET", "https://huggingface.co"))
+            raise RepositoryNotFoundError("not found", response=response)
+        return SimpleNamespace(private=space_private)
 
-@pytest.mark.parametrize(
-    ("hub", "match"),
-    [
-        (FakeHub(make_space(private=False)), "is public"),
-        (FakeHub(make_space(), {"alice/lerobot-trackio-bucket": False}), "public bucket"),
-        (
-            FakeHub(make_space(), {"alice/lerobot-trackio-bucket": False}, volumes_on_info=True),
-            "public bucket",
-        ),
-        (FakeHub(make_space(sdk="static")), "frozen"),
-    ],
-)
-def test_resolve_default_space_rejects_unusable_space(hub, match):
-    with pytest.raises(ValueError, match=match):
-        resolve_default_space(hub, "alice", None)
-
-
-def test_trackio_logger_syncs_to_default_space_when_logged_in(trackio, tmp_path, monkeypatch):
-    use_hub(monkeypatch, FakeHub())
+    hub = SimpleNamespace(whoami=lambda: {"name": "alice"}, space_info=space_info)
+    monkeypatch.setattr("lerobot.common.trackio_utils.get_token", lambda: token)
+    monkeypatch.setattr("lerobot.common.trackio_utils.HfApi", lambda token: hub)
     cfg = make_cfg(tmp_path)
 
     TrackioLogger(cfg)
 
-    kwargs = trackio.init.call_args.kwargs
-    assert (kwargs["space_id"], kwargs["private"]) == ("alice/lerobot-trackio", True)
-    assert (cfg.trackio.space_id, cfg.trackio.private) == ("alice/lerobot-trackio", True)
+    assert trackio.init.call_args.kwargs["space_id"] == expected[0]
+    assert (cfg.trackio.space_id, cfg.trackio.private) == expected
 
 
-class _OfflineHub(FakeHub):
-    def whoami(self):
-        raise OfflineModeIsEnabled("offline")
-
-
-@pytest.mark.parametrize(
-    ("hub", "warning"),
-    [
-        (None, "Not logged in"),
-        (_OfflineHub(), "offline"),
-        (FakeHub(make_space(private=False)), "is public"),
-        (FakeHub(make_space(sdk="static")), "frozen"),
-    ],
-)
-def test_trackio_logger_tracks_locally_when_default_space_unusable(
-    trackio, tmp_path, monkeypatch, caplog, hub, warning
-):
-    """The default Space is an automatic choice, so a problem with it falls back to local tracking."""
-    if hub is not None:
-        use_hub(monkeypatch, hub)
-    cfg = make_cfg(tmp_path)
-
-    with caplog.at_level(logging.WARNING):
-        TrackioLogger(cfg)
-
-    assert trackio.init.call_args.kwargs["space_id"] is None
-    assert (cfg.trackio.space_id, cfg.trackio.private) == (None, None)
-    assert warning in caplog.text
-
-
-@pytest.mark.parametrize("env_var", ["TRACKIO_SPACE_ID", "TRACKIO_SERVER_URL"])
-def test_trackio_logger_leaves_env_choice_to_trackio(trackio, tmp_path, monkeypatch, env_var):
-    monkeypatch.setenv(env_var, "env-value")
-    use_hub(monkeypatch, None)  # Must not be used.
-
-    TrackioLogger(make_cfg(tmp_path))
-
-    assert trackio.init.call_args.kwargs["space_id"] is None
-
-
-@pytest.mark.parametrize("space_id", ["user/space", None])
-def test_trackio_logger_push_to_hub_false_stays_local(trackio, tmp_path, monkeypatch, space_id):
-    """With push_to_hub=false the run stays in the local database, whatever the Trackio environment
-    variables say, and the configured Space is kept for a later run."""
+def test_trackio_logger_push_to_hub_false_stays_local(trackio, tmp_path, monkeypatch):
+    """push_to_hub=false hides Trackio's remote env vars from init and keeps the configured Space."""
     env = {"TRACKIO_SPACE_ID": "env/space", "TRACKIO_SERVER_URL": "https://tracker.example.com"}
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    use_hub(monkeypatch, None)  # Must not be used.
     env_during_init = []
 
     def init(**kwargs):
@@ -386,14 +290,14 @@ def test_trackio_logger_push_to_hub_false_stays_local(trackio, tmp_path, monkeyp
         return DEFAULT
 
     trackio.init.side_effect = init
-    cfg = make_cfg(tmp_path, trackio=TrackioConfig(space_id=space_id, push_to_hub=False))
+    cfg = make_cfg(tmp_path, trackio=TrackioConfig(space_id="user/space", push_to_hub=False))
 
     TrackioLogger(cfg)
 
     assert trackio.init.call_args.kwargs["space_id"] is None
     assert env_during_init == [dict.fromkeys(env)]
     assert {name: os.environ[name] for name in env} == env
-    assert cfg.trackio.space_id == space_id
+    assert cfg.trackio.space_id == "user/space"
 
 
 # --- log_dict ---
