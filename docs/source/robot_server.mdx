@@ -97,7 +97,7 @@ with RobotClient() as robot:  # takes the robot; no other client can until this 
 | `move(target, timeout_s=10)`                        | Moves to `target`, a dictionary of positions by action name. Joints left out keep their target. Blocks until the move ends.                                                                                                                                                             |
 | `stop()`                                            | Ends the active move early, from any thread; the robot holds the last target sent.                                                                                                                                                                                                      |
 | `start_episode(task, seed=None, clock="real_time")` | Starts an attempt at `task`. A sim robot resets, to the same scene for the same `seed`, and the reply names that `scene`; reset a real scene by hand first, without a seed. `clock` says how time passes during the episode (see below). A recording server records every control step. |
-| `end_episode(success)`                              | Ends the attempt with its verdict. A recording server saves it, failed attempts included.                                                                                                                                                                                               |
+| `end_episode(claim=None)`                           | Ends the attempt and returns its `verdict`, decided by the server (see below), next to the client's `claim`. A recording server saves it, failed attempts included.                                                                                                                     |
 | `close()`                                           | Releases the robot. The `with` block calls it.                                                                                                                                                                                                                                          |
 
 A move ends with one of four statuses:
@@ -125,6 +125,13 @@ Each episode runs on one of two clocks:
 | `real_time` | The default. The robot is held at the control rate between calls, as a real robot is: while the client thinks, a sim keeps running and every step is recorded.                                                                                                            |
 | `stepped`   | Sim robots only. The sim is stepped only while a move runs, so the world waits for the client: nothing is sent, observed or recorded between moves. The record then depends only on what the client did, the same with the sim in-process or behind `lerobot-env-server`. |
 
+The server decides each episode's `verdict`: `success`, `progress` and the `source` that decided. A client can say whether it believes it succeeded with `claim`; the claim is returned beside the verdict and never changes it.
+
+| Robot | Verdict                                                                                                            |
+| ----- | ------------------------------------------------------------------------------------------------------------------ |
+| Sim   | `source` is `"sim"`. `success` is the sim's own success at the end of the episode, and `progress` its reward.      |
+| Real  | No checker yet: `source` is `"client"` and `success` is the client's `claim`. Without a claim, the attempt failed. |
+
 Every observation is numbered: a reply's `observation_id` says which one it reports, and its `frame_index` finds the same moment in the recorded episode. A started move's reply carries them too.
 
 The client never retries a request. A client that does must send it again with the same request ID: the server then answers with its first reply instead of running it twice, so a `move` runs at most once.
@@ -133,7 +140,7 @@ The client never retries a request. A client that does must send it again with t
 
 - **Position targets only.** The server holds the robot by sending the last target again at every step. That keeps a position-controlled arm still, but would move a robot that takes each action as a change of position. The server refuses a robot that does not declare `supports_position_hold`; SO, Koch, YAM and reBot followers declare it, and a sim robot declares it when its simulator takes position targets. Each action also needs an observation of the same name.
 - **One client at a time.** A second client is refused while the first holds the robot.
-- **A lost client stops the robot.** If the client disappears, or never announces itself within `initial_presence_timeout_s`, the server ends the move, saves the episode as failed and stops sending targets. The robot keeps its last target.
+- **A lost client stops the robot.** If the client disappears, or never announces itself within `initial_presence_timeout_s`, the server ends the move, saves the episode with its verdict (failed, on a real robot) and stops sending targets. The robot keeps its last target.
 - **A fault stops everything.** If a robot call fails, the server sends nothing more and refuses every move, observation and new session until it restarts.
 
 The server guards against mistakes, not against a client that opens the serial port itself. On one machine under one user account, nothing stops that: run the agent as another user, in a container or on another computer. Keep a way to cut the robot's power that does not depend on the server or the agent.

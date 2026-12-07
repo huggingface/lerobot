@@ -378,7 +378,7 @@ class RobotServer:
             self.fault = f"Robot failed: {exc}"
             self._end_move({"status": MoveStatus.FAULT, "reason": self.fault})
             try:
-                self._end_episode(success=False)
+                self._end_episode(claim=None)
             except Exception:
                 logger.exception("Could not save the episode the fault interrupted")
 
@@ -487,7 +487,7 @@ class RobotServer:
             )
             return message.reply(MessageType.ACK, episode)
         if operation == "end_episode":
-            return message.reply(MessageType.ACK, self._finish_episode(body.get("success")))
+            return message.reply(MessageType.ACK, self._finish_episode(body.get("claim")))
         if operation == "close":
             self._close_session()
             return message.reply(MessageType.ACK, {})
@@ -665,31 +665,47 @@ class RobotServer:
             "seed": seed,
         }
 
-    def _finish_episode(self, success: Any) -> dict[str, Any]:
-        if type(success) is not bool:
-            raise ProtocolError(ErrorCode.MALFORMED, "end_episode needs success: true or false")
+    def _finish_episode(self, claim: Any) -> dict[str, Any]:
+        if claim is not None and type(claim) is not bool:
+            raise ProtocolError(ErrorCode.MALFORMED, "claim must be true, false or absent")
         if self._task is None:
             raise ProtocolError(ErrorCode.INCOMPATIBLE, "No episode is active")
         if self._move_query is not None:
             raise ProtocolError(ErrorCode.BUSY, "A move is executing: stop it or wait for its result")
-        return self._end_episode(success)
+        return self._end_episode(claim)
 
-    def _end_episode(self, success: bool) -> dict[str, Any]:
+    def _end_episode(self, claim: bool | None) -> dict[str, Any]:
         """Save the active episode with its verdict on its last frame. Failed attempts are kept."""
         if self._task is None:
             return {}
+        verdict = self._verdict(claim)
+        ended = {"verdict": verdict, "claim": claim}
         index = self.dataset.num_episodes if self.dataset is not None else None
         last_frame, self._task, self._last_frame = self._last_frame, None, None
         self._clock = Clock.REAL_TIME
         if self.dataset is None:
-            return {"episode_index": None, "frames": 0}
+            return {"episode_index": None, "frames": 0, **ended}
         if last_frame is None:
             self.dataset.clear_episode_buffer()
-            return {"episode_index": None, "frames": 0}
-        last_frame[SUCCESS] = np.array([success])
+            return {"episode_index": None, "frames": 0, **ended}
+        last_frame[SUCCESS] = np.array([verdict["success"]])
         self.dataset.add_frame(last_frame)
         self.dataset.save_episode()
-        return {"episode_index": index, "frames": self._frames + 1}
+        return {"episode_index": index, "frames": self._frames + 1, **ended}
+
+    def _verdict(self, claim: bool | None) -> dict[str, Any]:
+        """Judge the active episode: a sim robot by its sim, whatever the client claims.
+
+        A real robot has no checker yet: its verdict is the client's claim, and a failure without one.
+        """
+        from lerobot.robots.sim_robot import SimRobot
+
+        if not isinstance(self.robot, SimRobot):
+            return {"success": claim is True, "progress": None, "source": "client"}
+        latest = self.robot.latest
+        if latest is None:  # Only before the sim's first reset.
+            return {"success": False, "progress": None, "source": "sim"}
+        return {"success": bool(latest.is_success[0]), "progress": float(latest.reward[0]), "source": "sim"}
 
     def _watch_client(self) -> None:
         """Close the session if its client left or never announced itself."""
@@ -716,7 +732,7 @@ class RobotServer:
         """End the move and the episode, then free the robot. The robot keeps its last target."""
         try:
             self._end_move({"status": MoveStatus.CANCELLED, "reason": "The session closed"})
-            self._end_episode(success=False)
+            self._end_episode(claim=None)
         finally:
             self._session_id = ""
             if self._presence is not None:

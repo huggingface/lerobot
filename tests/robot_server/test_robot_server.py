@@ -398,9 +398,18 @@ def test_without_a_dataset_episodes_record_nothing(zenoh_endpoint):
             "scene": None,
             "clock": Clock.REAL_TIME,
         }
-        assert client.end_episode(success=True) == {"episode_index": None, "frames": 0}
         with pytest.raises(ProtocolError) as error:
-            client.end_episode(success=True)
+            client._session_request("end_episode", {"claim": "yes"})
+        assert error.value.code is ErrorCode.MALFORMED
+        # A real robot has no checker: without a claim, the attempt failed.
+        assert client.end_episode() == {
+            "episode_index": None,
+            "frames": 0,
+            "verdict": {"success": False, "progress": None, "source": "client"},
+            "claim": None,
+        }
+        with pytest.raises(ProtocolError) as error:
+            client.end_episode(claim=True)
         assert error.value.code is ErrorCode.INCOMPATIBLE
 
 
@@ -423,7 +432,8 @@ def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endp
         assert moved["frame_index"] is not None
         # Thinking pauses are recorded too.
         time.sleep(0.1)
-        first = client.end_episode(success=True)
+        first = client.end_episode(claim=True)
+        assert first["verdict"] == {"success": True, "progress": None, "source": "client"}
         assert first["episode_index"] == 0
         assert first["frames"] >= 5 + 0.1 * FPS / 2
         client.start_episode("reach")
@@ -493,7 +503,7 @@ def drive(client: RobotClient, clock: str) -> dict[str, dict]:
     after = client.observe(cameras=[])
     refused = client.move({"x.pos": 5.0})
     stopped = client.stop()
-    saved = client.end_episode(success=False)
+    saved = client.end_episode(claim=True)
     return {
         "episode": episode,
         "moved": moved,
@@ -535,6 +545,9 @@ def test_one_client_script_sees_the_same_sim_in_process_and_served(zenoh_endpoin
         assert run["moved"]["state"]["x.pos"] == pytest.approx(0.5, abs=0.01)
         assert run["refused"]["status"] == MoveStatus.REFUSED
         assert run["stopped"] == {"cancelled": False}
+        # The sim judges the attempt, not the client's claim.
+        assert run["saved"]["verdict"] == {"success": False, "progress": 0.0, "source": "sim"}
+        assert run["saved"]["claim"] is True
         idle_steps = run["after"]["observation_id"] - run["before"]["observation_id"]
         if clock == Clock.STEPPED:
             # The world waited: no step, no observation and no frame while the client thought.
@@ -556,3 +569,16 @@ def test_a_real_robot_runs_in_real_time_only(zenoh_endpoint):
             client.start_episode("reach", clock="paused")
         assert error.value.code is ErrorCode.MALFORMED
         assert client.start_episode("reach")["clock"] == Clock.REAL_TIME
+
+
+@pytest.mark.parametrize("x, success", [(1.2, True), (0.5, False)])  # the sim succeeds once x is past 1
+def test_a_sim_robot_is_judged_by_its_sim_whatever_the_client_claims(zenoh_endpoint, tmp_path, x, success):
+    limits = {joint: replace(limit, min=-1.5, max=1.5) for joint, limit in TOY_LIMITS.items()}
+    robot = SimRobotConfig(env=TOY, calibration_dir=tmp_path)
+    config = make_config(zenoh_endpoint, robot=robot, limits=limits, fps=TOY_FPS)
+    with running(config), RobotClient(zenoh_endpoint) as client:
+        client.start_episode("reach", seed=0)
+        client.move({"x.pos": x}, timeout_s=5)
+        ended = client.end_episode(claim=not success)
+    assert ended["verdict"] == {"success": success, "progress": float(x >= 1), "source": "sim"}
+    assert ended["claim"] is (not success)

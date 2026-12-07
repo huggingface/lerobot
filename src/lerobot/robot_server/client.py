@@ -173,9 +173,14 @@ class RobotClient:
         """
         return self._session_request("start_episode", {"task": task, "seed": seed, "clock": clock})
 
-    def end_episode(self, success: bool) -> dict[str, Any]:
-        """End the attempt with its verdict. A recording server saves it, failed attempts included."""
-        return self._session_request("end_episode", {"success": success})
+    def end_episode(self, claim: bool | None = None) -> dict[str, Any]:
+        """End the attempt. A recording server saves it, failed attempts included.
+
+        The server decides the `verdict` (`success`, `progress`, `source`): a sim robot from its sim, whatever
+        `claim` says. `claim` is whether the client believes it succeeded, returned and kept apart from the
+        verdict; a real robot has no checker yet, so its verdict is the claim, with `source="client"`.
+        """
+        return self._session_request("end_episode", {"claim": claim})
 
     def close(self) -> None:
         """Release the robot and close the connection. If the server doesn't answer, log a warning instead."""

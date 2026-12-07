@@ -9,6 +9,7 @@ robot:
     hub_path: lerobot/so101-tabletop-mujoco@4f090101b57675e6f97c1c262655b30773d95bf3  # pinned: the code you read
     task: so101_tabletop
 fps: 30  # the sim's control rate
+# The sim decides success: all four cubes in the box.
 # Inside the arm model's joint ranges; degrees, and 0-100 for the gripper, as on the real follower.
 limits:
   shoulder_pan.pos: {min: -90, max: 90, max_speed: 60}
