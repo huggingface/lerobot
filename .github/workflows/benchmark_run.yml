@@ -71,8 +71,7 @@ jobs:
         with:
           version: "0.11.30"
           enable-cache: false
-      # The cache is a private container repository on the Hub. Trusted publisher: the job exchanges its GitHub OIDC
-      # token for a short-lived token scoped to that repository. Without it, the build runs uncached.
+      # Private build cache on the Hub, logged in through its trusted publisher. Without it, the build runs uncached.
       - name: Login to the Hub container registry
         continue-on-error: true
         env:

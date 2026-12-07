@@ -19,9 +19,9 @@ on:
   # Allows running this workflow manually from the Actions tab
   workflow_dispatch:
     inputs:
-      # release.yml publishes each release this way; run it by hand on main to publish an older one.
+      # release.yml publishes each release this way.
       version:
-        description: Release to publish as :<version>-cpu and -gpu (e.g. 0.7.0) instead of the nightly
+        description: Release to publish as :<version>-cpu and -gpu, also tagged :latest-cpu and -gpu (e.g. 0.7.0)
         type: string
         default: ""
 
@@ -60,26 +60,6 @@ jobs:
     outputs:
       image_tag: ${{ env.DOCKER_IMAGE_NAME_CPU }}
     steps:
-      - name: Pick the image tags
-        id: tags
-        env:
-          VARIANT: cpu
-          DOCKER_IMAGE: ${{ env.DOCKER_IMAGE_NAME_CPU }}
-        run: |
-          if [[ -z "$VERSION" ]]; then
-            echo "tags=$DOCKER_IMAGE,$HUB_IMAGE:nightly-$VARIANT" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::version must look like 0.7.0, got '$VERSION'"
-            exit 1
-          fi
-          # latest-<variant> follows the newest release, so publishing an older one leaves it in place.
-          newest=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'v*' \
-            | sed -n 's|.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -1)
-          tags="$HUB_IMAGE:$VERSION-$VARIANT"
-          if [[ "$VERSION" == "$newest" ]]; then tags+=",$HUB_IMAGE:latest-$VARIANT"; fi
-          echo "tags=$tags" >> "$GITHUB_OUTPUT"
       - name: Install Git LFS
         run: |
           sudo apt-get update
@@ -115,7 +95,7 @@ jobs:
           file: ./docker/Dockerfile.user
           push: true
           # A release only goes to the Hub; the nightly also updates Docker Hub's latest.
-          tags: ${{ steps.tags.outputs.tags }}
+          tags: ${{ env.VERSION && format('{0}:{1}-cpu,{0}:latest-cpu', env.HUB_IMAGE, env.VERSION) || format('{0},{1}:nightly-cpu', env.DOCKER_IMAGE_NAME_CPU, env.HUB_IMAGE) }}
           # The published image carries its own build cache (inline), which the test workflows also read.
           cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:nightly-cpu
           cache-to: type=inline
@@ -132,26 +112,6 @@ jobs:
     outputs:
       image_tag: ${{ env.DOCKER_IMAGE_NAME_GPU }}
     steps:
-      - name: Pick the image tags
-        id: tags
-        env:
-          VARIANT: gpu
-          DOCKER_IMAGE: ${{ env.DOCKER_IMAGE_NAME_GPU }}
-        run: |
-          if [[ -z "$VERSION" ]]; then
-            echo "tags=$DOCKER_IMAGE,$HUB_IMAGE:nightly-$VARIANT" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::version must look like 0.7.0, got '$VERSION'"
-            exit 1
-          fi
-          # latest-<variant> follows the newest release, so publishing an older one leaves it in place.
-          newest=$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'v*' \
-            | sed -n 's|.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' | sort -V | tail -1)
-          tags="$HUB_IMAGE:$VERSION-$VARIANT"
-          if [[ "$VERSION" == "$newest" ]]; then tags+=",$HUB_IMAGE:latest-$VARIANT"; fi
-          echo "tags=$tags" >> "$GITHUB_OUTPUT"
       - name: Install Git LFS
         run: |
           sudo apt-get update
@@ -187,7 +147,7 @@ jobs:
           file: ./docker/Dockerfile.internal
           push: true
           # A release only goes to the Hub; the nightly also updates Docker Hub's latest.
-          tags: ${{ steps.tags.outputs.tags }}
+          tags: ${{ env.VERSION && format('{0}:{1}-gpu,{0}:latest-gpu', env.HUB_IMAGE, env.VERSION) || format('{0},{1}:nightly-gpu', env.DOCKER_IMAGE_NAME_GPU, env.HUB_IMAGE) }}
           # The published image carries its own build cache (inline), which the test workflows also read.
           cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:nightly-gpu
           cache-to: type=inline
