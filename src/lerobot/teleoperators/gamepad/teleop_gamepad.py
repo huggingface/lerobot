@@ -66,8 +66,8 @@ class GamepadTeleop(Teleoperator):
 
         self.hidapi_fallback = config.hidapi_fallback
         if sys.platform == "darwin" and not self.hidapi_fallback:
-            logger.warning(
-                "On macOS, gamepad detection depends on the pygame/SDL version and controller mapping. "
+            logger.info(
+                "On macOS, gamepad support uses pygame-ce and defaults to SDL's IOKit backend. "
                 "The hidapi_fallback backend requires a compatible Logitech RumblePad 2 report layout."
             )
 

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,39 @@ from lerobot.processor.gamepad_base_processor import GamepadToBaseActionProcesso
 from lerobot.teleoperators.gamepad import GamepadTeleop, GamepadTeleopConfig, gamepad_utils
 from lerobot.teleoperators.utils import TeleopEvents
 from lerobot.utils.errors import DeviceNotConnectedError
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_sdl_platform_defaults_before_initialization(monkeypatch: pytest.MonkeyPatch, platform: str) -> None:
+    hints = {"SDL_JOYSTICK_HIDAPI": "0", "SDL_JOYSTICK_MFI": "0", "SDL_JOYSTICK_IOKIT": "1"}
+    monkeypatch.setattr(gamepad_utils.os, "environ", {})
+    monkeypatch.setattr(gamepad_utils.sys, "platform", platform)
+    monkeypatch.setattr(gamepad_utils, "require_package", lambda *args, **kwargs: None)
+    pygame = MagicMock()
+    sdl = MagicMock()
+    sdl.get_count.return_value = 0
+    pygame.init.side_effect = lambda: (
+        all(os.environ.get(key) == (value if platform == "darwin" else None) for key, value in hints.items())
+        or pytest.fail("Backend defaults must be applied before SDL initializes")
+    )
+    monkeypatch.setattr(gamepad_utils, "pygame", pygame)
+    monkeypatch.setattr(gamepad_utils, "sdl_controller", sdl)
+    backend = gamepad_utils.GamepadController()
+    backend.start()
+    assert not backend.running
+    backend.stop()
+
+
+def test_sdl_macos_preserves_explicit_backends(
+    monkeypatch: pytest.MonkeyPatch, sdl_gamepad: SimpleNamespace
+) -> None:
+    monkeypatch.setattr(gamepad_utils.sys, "platform", "darwin")
+    for key, value in (("SDL_JOYSTICK_HIDAPI", "1"), ("SDL_JOYSTICK_MFI", "1"), ("SDL_JOYSTICK_IOKIT", "0")):
+        monkeypatch.setenv(key, value)
+    sdl_gamepad.backend.start()
+    assert os.environ["SDL_JOYSTICK_HIDAPI"] == "1"
+    assert os.environ["SDL_JOYSTICK_MFI"] == "1"
+    assert os.environ["SDL_JOYSTICK_IOKIT"] == "0"
 
 
 @pytest.fixture
