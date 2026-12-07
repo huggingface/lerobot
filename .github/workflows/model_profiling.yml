@@ -83,12 +83,18 @@ jobs:
           TRACE: ${{ inputs.trace || 'false' }}
           PROFILE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          extra=$(jq -r --arg p "$POLICY" '.policies[$p].extra // ""' benchmarks/policies.json)
-          mapfile -t args < <(jq -r --arg p "$POLICY" '(.defaults + (.policies[$p].args // []))[]' benchmarks/policies.json)
-          mapfile -t pip_install < <(jq -r --arg p "$POLICY" '(.policies[$p].pip_install // [])[]' benchmarks/policies.json)
-          while IFS=$'\t' read -r key val; do
-            export "$key=$val"
-          done < <(jq -r --arg p "$POLICY" '(.policies[$p].env // {}) | to_entries[] | "\(.key)\t\(.value)"' benchmarks/policies.json)
+          # The image has no jq. The values are shell-quoted, so the output is safe to eval.
+          eval "$(uv run --no-project python - <<'PY'
+          import json, os, shlex
+          config = json.load(open("benchmarks/policies.json"))
+          policy = config["policies"][os.environ["POLICY"]]
+          print(f"extra={shlex.quote(policy.get('extra', ''))}")
+          print(f"args=({shlex.join(config['defaults'] + policy.get('args', []))})")
+          print(f"pip_install=({shlex.join(policy.get('pip_install', []))})")
+          for key, value in policy.get("env", {}).items():
+              print(f"export {key}={shlex.quote(value)}")
+          PY
+          )"
           extras=(--extra training)
           if [[ -n "$extra" ]]; then extras+=(--extra "$extra"); fi
           uv sync --locked "${extras[@]}"
