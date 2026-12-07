@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 
 from lerobot.streaming.episode_pool import StreamingSamplingStrategy
 from lerobot.transforms import ImageTransformsConfig
+from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .video import DEFAULT_DEPTH_UNIT, DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT
@@ -89,6 +90,7 @@ class DatasetConfig:
     def __post_init__(self) -> None:
         if self.repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {self.repo_type!r}")
+        validate_dataset_subfolder(self.subfolder)
         if self.streaming and self.storage_options is not None:
             raise ValueError("dataset.storage_options is not supported with dataset.streaming=true.")
         if self.storage_options and any(key.lower() == "revision" for key in self.storage_options):

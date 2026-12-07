@@ -64,8 +64,6 @@ def validate_dataset_subfolder(subfolder: str | None) -> None:
     """Validate that ``subfolder`` is ``None`` or a clean relative POSIX path."""
     if subfolder is None:
         return
-    if not isinstance(subfolder, str):
-        raise ValueError(f"subfolder must be a string or None, got {type(subfolder).__name__}.")
     if "\\" in subfolder or any(part in ("", ".", "..") for part in subfolder.split("/")):
         raise ValueError(
             f"subfolder={subfolder!r} must be a relative POSIX path "

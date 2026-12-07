@@ -842,6 +842,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         encoder_threads: int | None = None,
         video_files_size_in_mb: int | None = None,
         data_files_size_in_mb: int | None = None,
+        *,
         subfolder: str | None = None,
     ) -> "LeRobotDataset":
         """Create a new LeRobotDataset from scratch for recording data.
@@ -968,9 +969,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
         encoder_drop_on_full: bool = True,
-        subfolder: str | None = None,
         *,
         token: str | bool | None = None,
+        subfolder: str | None = None,
     ) -> "LeRobotDataset":
         """Resume recording on an existing dataset.
 
@@ -1010,10 +1011,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 frames rather than blocking once a camera's queue is full. Set to
                 ``False`` for offline conversion, where a dropped frame silently
                 shortens the video.
-            subfolder: Path of the dataset inside its Hub repository, for
-                repositories that hold several datasets.
             token: Authentication token used if metadata must be downloaded
                 from the Hub. The token is not retained on the dataset instance.
+            subfolder: Path of the dataset inside its Hub repository, for
+                repositories that hold several datasets.
 
         Returns:
             A :class:`LeRobotDataset` in write mode, ready to append episodes.

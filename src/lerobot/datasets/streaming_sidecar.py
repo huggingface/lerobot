@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import shutil
 from dataclasses import replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from uuid import uuid4
 
 import fsspec
@@ -63,7 +63,7 @@ def streaming_data_root(
     revision = meta.revision
     metadata_root = Path(meta.root) if hasattr(meta, "root") else None
     if metadata_root is not None and subfolder:
-        metadata_root = metadata_root.parents[len(PurePosixPath(subfolder).parts) - 1]
+        metadata_root = metadata_root.parents[subfolder.count("/")]
     if metadata_root is not None and metadata_root.parent.name == "snapshots":
         revision = metadata_root.name
     # Pin to an immutable commit for both sidecar identity and payload reads.

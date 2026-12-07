@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING
 
 from lerobot.datasets import LeRobotDataset
 from lerobot.utils.constants import HF_LEROBOT_HOME
-from lerobot.utils.hub import validate_dataset_subfolder
 
 if TYPE_CHECKING:
     from huggingface_hub import HfApi
@@ -46,7 +45,6 @@ def ensure_dataset_available(
     dataset is left untouched). Raises RuntimeError if the dataset is neither on
     the Hub nor in the local cache.
     """
-    validate_dataset_subfolder(subfolder)
     if api.repo_exists(repo_id, repo_type="dataset"):
         return
 
