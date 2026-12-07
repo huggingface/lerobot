@@ -16,6 +16,13 @@ On Asimov Edge, enable UDP control and configure `udp-state-host` to the IP addr
 
 The corresponding options are `--robot.host`, `--robot.command_port`, `--robot.state_host` (local bind address), `--robot.state_port`, and `--robot.version_port`. Incoming state is filtered to the robot's host address.
 
+Observations require telemetry no older than `--robot.max_state_age_s` (default 0.5 s).
+After a brief gap, recording waits up to `--robot.state_read_timeout_s` (default 1 s) for a fresh
+sample, then fails if the stream remains stale or the connection is lost. No old sample is saved
+and no motion command is refreshed during the wait. Action checks still reject stale state
+immediately. A persistent error means checking UDP state delivery and the network, rather than
+raising the allowed age of recorded telemetry.
+
 Connecting only reads state. **Use Asimov Manager to prepare the robot and enter MOVE before driving it.** Follow Menlo's setup procedure and keep Manager's E-Stop accessible. LeRobot will refuse walking commands in DAMP, STAND, unknown modes, or when a fault is reported. It does not automatically stand, arm, or damp the robot.
 
 ## Keyboard teleoperation

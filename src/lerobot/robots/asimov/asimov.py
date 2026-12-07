@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from functools import cached_property
 from math import degrees, isfinite, radians
 from typing import TYPE_CHECKING
@@ -184,13 +185,25 @@ class Asimov(Robot):
                 logger.exception("Failed to clean up Asimov after connection failure")
             raise
 
-    def _get_state(self) -> menlo.State:
-        if self._client is None or not self._client.connected:
-            raise DeviceNotConnectedError("Asimov's SDK connection is closed or lost. Reconnect the robot.")
-        state = self._client.get_state()
-        if not isfinite(state.age_s) or state.age_s > self.config.max_state_age_s:
-            raise RuntimeError("Asimov telemetry is stale; refusing to use it.")
-        return state
+    def _get_state(self, *, wait_for_fresh: bool = False) -> menlo.State:
+        deadline = time.monotonic() + (self.config.state_read_timeout_s if wait_for_fresh else 0.0)
+        while True:
+            if self._client is None or not self._client.connected:
+                raise DeviceNotConnectedError(
+                    "Asimov's SDK connection is closed or lost. Reconnect the robot."
+                )
+            state = self._client.get_state()
+            age = state.age_s
+            if isfinite(age) and age <= self.config.max_state_age_s:
+                return state
+            remaining = deadline - time.monotonic()
+            if not isfinite(age) or remaining <= 0:
+                raise RuntimeError(
+                    f"Asimov telemetry is stale (age {age:.3f}s, limit {self.config.max_state_age_s:.3f}s); "
+                    "refusing to use it. Check the robot's UDP telemetry and network connection."
+                )
+            # Only observations wait. Do not refresh motion: the SDK's command hold expires.
+            time.sleep(min(0.01, remaining))
 
     def _observation_from_state(self, state: menlo.State) -> RobotObservation:
         if tuple(joint.name for joint in state.joints) != ASIMOV_JOINTS:
@@ -210,7 +223,7 @@ class Asimov(Robot):
 
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
-        observation = self._observation_from_state(self._get_state())
+        observation = self._observation_from_state(self._get_state(wait_for_fresh=True))
         waited_for_camera = False
         for name, camera in self.cameras.items():
             if getattr(camera, "use_rgb", True):
@@ -227,7 +240,7 @@ class Asimov(Robot):
                 observation[f"{name}_depth"] = camera.read_latest_depth()
         if waited_for_camera:
             # A recovered image must not be paired with state from before the wait.
-            observation.update(self._observation_from_state(self._get_state()))
+            observation.update(self._observation_from_state(self._get_state(wait_for_fresh=True)))
         return observation
 
     @check_if_not_connected

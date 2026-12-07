@@ -42,6 +42,8 @@ class AsimovConfig(RobotConfig):
     connect_timeout_s: float = 5.0
     # Reject old observations, independently of the SDK's lost-link detection.
     max_state_age_s: float = 0.5
+    # Observations may wait for fresh telemetry after a brief gap; action checks never wait.
+    state_read_timeout_s: float = 1.0
     # Each command expires unless refreshed. The SDK sends zero when this expires.
     command_timeout_s: float = 0.25
     # Body-frame forward/left limits (m/s), and counter-clockwise yaw (deg/s).
@@ -59,7 +61,7 @@ class AsimovConfig(RobotConfig):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
                 raise ValueError(f"{name} must be an integer between 1 and 65535.")
-        for name in ("connect_timeout_s", "max_state_age_s", "command_timeout_s"):
+        for name in ("connect_timeout_s", "max_state_age_s", "state_read_timeout_s", "command_timeout_s"):
             value = getattr(self, name)
             if not isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive.")

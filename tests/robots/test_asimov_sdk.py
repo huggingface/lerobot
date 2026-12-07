@@ -15,6 +15,8 @@
 """Real SDK lifecycle/hold behavior over an in-memory transport, without network I/O."""
 
 import threading
+import time
+from dataclasses import replace
 from math import radians
 from unittest.mock import Mock
 
@@ -92,3 +94,39 @@ def test_real_sdk_expires_command_when_caller_stalls(sdk_robot):
     assert zero_sent.wait(timeout=1.0), "The SDK did not stop an expired command"
     assert commands[-1] == menlo.Velocity()
     assert all(isinstance(command, menlo.Velocity) for command in commands)
+
+
+def test_real_sdk_expires_motion_while_observation_waits(
+    sdk_robot: tuple[Asimov, Mock, list[menlo.Velocity], threading.Event],
+) -> None:
+    robot, _, commands, zero_sent = sdk_robot
+    robot.connect()
+    robot.send_action({"x.vel": 0.1})
+    robot.config.state_read_timeout_s = 0.4
+    # Simulate a telemetry gap without altering the real hold thread or its clock.
+    robot._client._state = replace(robot._client.get_state(), received_at=time.monotonic() - 0.6)
+    with pytest.raises(RuntimeError, match="telemetry is stale"):
+        robot.get_observation()
+    assert zero_sent.is_set(), "Waiting for telemetry must not prolong the motion hold"
+    assert commands[-1] == menlo.Velocity()
+
+
+def test_real_sdk_observation_recovers_when_telemetry_resumes(
+    sdk_robot: tuple[Asimov, Mock, list[menlo.Velocity], threading.Event],
+) -> None:
+    robot, transport, commands, _ = sdk_robot
+    robot.connect()
+    state = robot._client.get_state()
+    robot._client._state = replace(state, received_at=time.monotonic() - 0.6)
+
+    def resume() -> None:
+        transport.subscribe_state.call_args.args[0](replace(state, sequence=2, received_at=time.monotonic()))
+
+    timer = threading.Timer(0.05, resume)
+    timer.start()
+    try:
+        assert robot.get_observation()["L_Hip_Pitch.pos"] == 0.0
+        assert robot._client.get_state().sequence == 2
+        assert not commands
+    finally:
+        timer.join(timeout=1.0)
