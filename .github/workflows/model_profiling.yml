@@ -53,8 +53,8 @@ jobs:
     runs-on:
       group: ${{ vars.MODEL_PROFILING_RUNNER_GROUP || 'aws-g6e-4xlarge-cache' }}
     container:
-      # A release tag, because the registry deletes the untagged images a moving tag leaves behind.
-      image: cr.hf.co/lerobot/lerobot:0.7.0-gpu@sha256:7e153099fd1f5ec64b8bb411d2540460046bf53c801132138797d1345716ccad
+      # The nightly image. Not pinned by digest: the registry deletes the untagged images a moving tag leaves behind.
+      image: cr.hf.co/lerobot/lerobot:gpu # zizmor: ignore[unpinned-images]
       options: --gpus all --shm-size=16g
     defaults:
       run:
