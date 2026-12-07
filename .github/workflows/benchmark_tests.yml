@@ -66,6 +66,7 @@ jobs:
     name: policy image
     permissions:
       contents: read
+      id-token: write
     if: >-
       github.repository == 'huggingface/lerobot' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false)
@@ -73,7 +74,7 @@ jobs:
       group: aws-general-8-plus
     env:
       POLICY_IMAGE: lerobot-policy:${{ github.sha }}
-      BUILD_CACHE: cr.hf.co/lerobot/ci-build-cache:policy
+      BUILD_CACHE: cr.hf.co/lerobot/ci:policy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,16 +88,17 @@ jobs:
           password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
-      # The cache is a private container repository on the Hub; the registry authenticates the token, not the username.
-      - name: Login to the Hub container registry
-        if: ${{ env.HF_REGISTRY_TOKEN != '' }}
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
-          registry: cr.hf.co
-          username: lerobot
-          password: ${{ secrets.HF_REGISTRY_TOKEN }}
+          version: "0.11.30"
+          enable-cache: false
+      # The cache is a private container repository on the Hub. Trusted publisher: the job exchanges its GitHub OIDC
+      # token for a short-lived token scoped to that repository. Without it, the build runs uncached.
+      - name: Login to the Hub container registry
+        continue-on-error: true
         env:
-          HF_REGISTRY_TOKEN: ${{ secrets.HF_REGISTRY_TOKEN }}
+          HF_OIDC_RESOURCE: containers/lerobot/ci
+        run: uvx --from huggingface_hub==1.33.0 hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
       # Build in the daemon's (containerd) image store and compress with zstd: gzip-compressing the layers was most of
       # the time it took to get an image into Docker.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -127,6 +129,7 @@ jobs:
     needs: [matrix, policy]
     permissions:
       contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.benchmarks) }}
@@ -139,7 +142,6 @@ jobs:
       entry: ${{ toJSON(matrix) }}
     secrets:
       LEROBOT_HF_USER: ${{ secrets.LEROBOT_HF_USER }}
-      HF_REGISTRY_TOKEN: ${{ secrets.HF_REGISTRY_TOKEN }}
       DOCKERHUB_LEROBOT_USERNAME: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
       DOCKERHUB_LEROBOT_PASSWORD: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
   # The benchmarks build in-tree images only; this builds the server on an EnvHub repository's own image.
