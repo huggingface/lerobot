@@ -16,7 +16,7 @@
 Same shape as the training submitter in ``hf.py``, with one difference: the
 annotation pipeline serves its own VLM, so the pod starts from the official
 ``vllm/vllm-openai`` image (which has no lerobot) instead of the prebuilt
-``cr.hf.co/lerobot/lerobot:gpu`` image, and installs lerobot on top before running.
+``cr.hf.co/lerobot/lerobot:nightly-gpu`` image, and installs lerobot on top before running.
 
 Because there is no config repo to stage, the pod replays the user's own CLI
 flags — everything except the client-only ``--job.*`` and the host-local

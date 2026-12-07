@@ -273,7 +273,7 @@ class JobConfig:
     # List available flavors + pricing with `hf jobs hardware` command.
     target: str | None = None
     # Runtime image for the remote job (ignored for local runs).
-    image: str = "cr.hf.co/lerobot/lerobot:gpu"
+    image: str = "cr.hf.co/lerobot/lerobot:nightly-gpu"
     # Max wall-clock for the remote job as an HF Jobs duration string (e.g. "2h").
     # Defaults to "2d": We pass an explicit, generous cap instead. Set a smaller
     # value to fail fast, or a larger one for long runs.

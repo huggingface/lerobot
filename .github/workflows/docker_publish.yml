@@ -51,7 +51,7 @@ jobs:
       group: aws-general-8-plus
     if: github.repository == 'huggingface/lerobot'
     outputs:
-      image_tag: ${{ env.HUB_IMAGE }}:cpu
+      image_tag: ${{ env.HUB_IMAGE }}:nightly-cpu
     steps:
       - name: Install Git LFS
         run: |
@@ -104,7 +104,7 @@ jobs:
       group: aws-general-8-plus
     if: github.repository == 'huggingface/lerobot'
     outputs:
-      image_tag: ${{ env.HUB_IMAGE }}:gpu
+      image_tag: ${{ env.HUB_IMAGE }}:nightly-gpu
     steps:
       - name: Install Git LFS
         run: |

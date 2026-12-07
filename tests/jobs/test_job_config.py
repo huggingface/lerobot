@@ -23,7 +23,7 @@ def test_jobconfig_defaults_are_local():
     cfg = JobConfig()
     assert cfg.target is None
     assert cfg.is_remote is False
-    assert cfg.image == "cr.hf.co/lerobot/lerobot:gpu"
+    assert cfg.image == "cr.hf.co/lerobot/lerobot:nightly-gpu"
     assert cfg.timeout == "2d"
     assert cfg.detach is False
 

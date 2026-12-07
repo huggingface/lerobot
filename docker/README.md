@@ -1,29 +1,31 @@
 # Docker
 
-This directory contains Dockerfiles for running LeRobot in containerized environments. Both images are **built nightly from `main`** and published to the Hugging Face container registry as [`cr.hf.co/lerobot/lerobot`](https://huggingface.co/containers/lerobot/lerobot), with the full environment pre-baked — no dependency setup required.
+This directory contains Dockerfiles for running LeRobot in containerized environments. Both images are published to the Hugging Face container registry as [`cr.hf.co/lerobot/lerobot`](https://huggingface.co/containers/lerobot/lerobot), with the full environment pre-baked — no dependency setup required.
 
 ## Pre-built Images
 
 ```bash
 # CPU-only image (based on Dockerfile.user)
-docker pull cr.hf.co/lerobot/lerobot:cpu
+docker pull cr.hf.co/lerobot/lerobot:latest-cpu
 
 # GPU image with CUDA support (based on Dockerfile.internal)
-docker pull cr.hf.co/lerobot/lerobot:gpu
+docker pull cr.hf.co/lerobot/lerobot:latest-gpu
 ```
 
-`cpu` and `gpu` follow `main`. Each release, from 0.7.0 on, is also published as `<version>-cpu` and `<version>-gpu`, built from its tag:
+Each image comes in a `-cpu` and a `-gpu` variant:
 
-```bash
-docker pull cr.hf.co/lerobot/lerobot:0.7.0-gpu
-```
+| Tag                                            | Built from                        |
+| ---------------------------------------------- | --------------------------------- |
+| `latest-cpu`, `latest-gpu`                     | The newest release                |
+| `<version>-cpu`, `<version>-gpu` (`0.7.0-gpu`) | That release's tag, from 0.7.0 on |
+| `nightly-cpu`, `nightly-gpu`                   | `main`, every night               |
 
 ## Quick Start
 
 The fastest way to start training is to pull the GPU image and run `lerobot-train` directly. This is the same environment used for all of our CI, so it is a well-tested, batteries-included setup.
 
 ```bash
-docker run -it --rm --gpus all --shm-size 16gb cr.hf.co/lerobot/lerobot:gpu
+docker run -it --rm --gpus all --shm-size 16gb cr.hf.co/lerobot/lerobot:latest-gpu
 
 # inside the container:
 lerobot-train --policy.type=act --dataset.repo_id=lerobot/aloha_sim_transfer_cube_human
@@ -64,10 +66,10 @@ docker run -it --rm --runtime nvidia lerobot-jetson
 
 ```bash
 # CPU
-docker run -it --rm cr.hf.co/lerobot/lerobot:cpu
+docker run -it --rm cr.hf.co/lerobot/lerobot:latest-cpu
 
 # GPU
-docker run -it --rm --gpus all --shm-size 16gb cr.hf.co/lerobot/lerobot:gpu
+docker run -it --rm --gpus all --shm-size 16gb cr.hf.co/lerobot/lerobot:latest-gpu
 ```
 
 ### Building locally
@@ -97,11 +99,11 @@ To select specific GPUs, set `CUDA_VISIBLE_DEVICES` when launching the container
 # Use 4 GPUs
 docker run -it --rm --gpus all --shm-size 16gb \
   -e CUDA_VISIBLE_DEVICES=0,1,2,3 \
-  cr.hf.co/lerobot/lerobot:gpu
+  cr.hf.co/lerobot/lerobot:latest-gpu
 ```
 
 ### USB device access (e.g. robots, cameras)
 
 ```bash
-docker run -it --device=/dev/ -v /dev/:/dev/ --rm cr.hf.co/lerobot/lerobot:cpu
+docker run -it --device=/dev/ -v /dev/:/dev/ --rm cr.hf.co/lerobot/lerobot:latest-cpu
 ```
