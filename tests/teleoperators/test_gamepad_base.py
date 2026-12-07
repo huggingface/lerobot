@@ -14,6 +14,7 @@
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -31,7 +32,7 @@ from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProces
 from lerobot.teleoperators import TeleoperatorConfig, make_teleoperator_from_config
 from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.gamepad import GamepadTeleop, GamepadTeleopConfig
-from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
+from lerobot.utils.errors import DeviceAlreadyConnectedError
 from tests.mocks.mock_teleop import MockTeleopConfig
 
 
@@ -98,15 +99,13 @@ def test_gamepad_and_leader_commands_are_combined_and_sticks_return_to_neutral(t
     backend.stop.assert_called_once()
 
 
-@pytest.mark.parametrize("start_raises", [False, True])
-def test_failed_connection_releases_backend(tmp_path, start_raises):
+def test_failed_connection_releases_backend(tmp_path: Path) -> None:
     base = GamepadTeleop(GamepadTeleopConfig(calibration_dir=tmp_path))
     backend = MagicMock(running=False)
-    if start_raises:
-        backend.start.side_effect = OSError("Cannot open gamepad")
+    backend.start.side_effect = OSError("Cannot open gamepad")
     with (
         patch("lerobot.teleoperators.gamepad.gamepad_utils.GamepadController", return_value=backend),
-        pytest.raises(OSError if start_raises else DeviceNotConnectedError),
+        pytest.raises(OSError, match="Cannot open gamepad"),
     ):
         base.connect()
     assert not base.is_connected

@@ -290,7 +290,7 @@ To drive the base with a gamepad, install `lerobot[gamepad]` and replace `--tele
 
 `--teleop.base.right_stick_axis=x` selects horizontal movement of the physical right stick; `y` selects vertical movement. This changes only the input used for base rotation. If omitted, composite base control uses `x`, while standalone gamepad end-effector control uses `y` for Z motion.
 
-The pygame backend uses SDL controller mappings for axes and buttons. A device without an SDL mapping is rejected; supply a mapping through `SDL_GAMECONTROLLERCONFIG` before starting if needed. The optional `hidapi_fallback` backend still expects the existing Logitech RumblePad 2 report layout. On a detected disconnect or read error, gamepad movement and button commands are cleared and input stays disabled until you disconnect and reconnect the teleoperator. Check the commands before driving the robot.
+If your gamepad has no SDL mapping, set `SDL_GAMECONTROLLERCONFIG` before starting. After a disconnect or read error, commands are cleared; reconnect the teleoperator to resume. `hidapi_fallback` only supports controllers compatible with the Logitech RumblePad 2 report layout.
 
 ### Wired version
 

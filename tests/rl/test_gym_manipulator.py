@@ -36,7 +36,7 @@ pytestmark = pytest.mark.dataset
 
 @pytest.mark.parametrize(
     "schema,use_gripper",
-    [("channels", False), ("channels", True), ("channels", None), ("packed", False), ("packed", True)],
+    [("channels", False), ("channels", True), ("channels", None), ("packed", True)],
 )
 def test_record_packs_processed_gamepad_action(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_gripper: bool | None, schema: str

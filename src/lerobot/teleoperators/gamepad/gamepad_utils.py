@@ -15,6 +15,8 @@
 # limitations under the License.
 
 import logging
+import os
+import sys
 from typing import TYPE_CHECKING, Literal
 
 from lerobot.utils.import_utils import _hidapi_available, _pygame_available, require_package
@@ -238,7 +240,7 @@ class GamepadController(InputController):
         deadzone: float = 0.1,
         right_stick_axis: Literal["x", "y"] = "y",
     ) -> None:
-        require_package("pygame", extra="gamepad")
+        require_package("pygame-ce", extra="gamepad", import_name="pygame")
         super().__init__(x_step_size, y_step_size, z_step_size)
         self.deadzone = deadzone
         self.right_stick_axis = right_stick_axis
@@ -249,6 +251,12 @@ class GamepadController(InputController):
     def start(self) -> None:
         """Open the first device with an SDL controller mapping."""
         self._invalidate()
+        if sys.platform == "darwin":
+            # SDL's HIDAPI/MFi paths can hide Bluetooth gamepads (e.g. 8BitDo Ultimate 2C).
+            # IOKit enumerates them correctly; keep explicit user backend choices.
+            os.environ.setdefault("SDL_JOYSTICK_HIDAPI", "0")
+            os.environ.setdefault("SDL_JOYSTICK_MFI", "0")
+            os.environ.setdefault("SDL_JOYSTICK_IOKIT", "1")
         pygame.init()
         sdl_controller.init()
         index = next((i for i in range(sdl_controller.get_count()) if sdl_controller.is_controller(i)), None)
