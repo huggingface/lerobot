@@ -53,19 +53,12 @@ jobs:
     runs-on:
       group: ${{ vars.MODEL_PROFILING_RUNNER_GROUP || 'aws-g6e-4xlarge-cache' }}
     container:
-      # Root is required to use the runner's root-owned NFS cache.
       image: huggingface/lerobot-gpu@sha256:adc6313d3f7f183746cd84895b64f438cb818d8a61e9e903d877b13f497de633
-      options: --gpus all --shm-size=16g --user root
+      options: --gpus all --shm-size=16g
     defaults:
       run:
         shell: bash
     env:
-      HOME: /tmp
-      HF_HOME: /mnt/cache/.cache/huggingface
-      HF_HUB_CACHE: /mnt/cache/.cache/huggingface/hub
-      HF_LEROBOT_HOME: /mnt/cache/.cache/huggingface/lerobot
-      TORCH_HOME: /mnt/cache/.cache/torch
-      UV_CACHE_DIR: /mnt/cache/.cache/uv
       UV_PROJECT_ENVIRONMENT: /tmp/venv
     timeout-minutes: 10
     strategy:
