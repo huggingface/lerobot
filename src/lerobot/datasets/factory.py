@@ -250,7 +250,16 @@ def make_train_eval_datasets(
             raise ValueError("Reading per-frame tasks for eval_split requires a map-style dataset reader.")
         episode_starts = full_dataset.meta.episodes["dataset_from_index"]
         task_indices = full_dataset.reader.get_task_indices([episode_starts[ep] for ep in base_episodes])
-        task_keys = [task_name(full_dataset.meta.tasks, idx) for idx in task_indices]
+        tasks = full_dataset.meta.tasks
+        num_tasks = len(tasks) if tasks is not None else 0
+        task_keys = []
+        for ep, idx in zip(base_episodes, task_indices, strict=True):
+            if not 0 <= idx < num_tasks:
+                raise ValueError(
+                    f"eval_split: episode {ep} has an invalid first-frame task_index={idx}; "
+                    f"metadata defines {num_tasks} tasks."
+                )
+            task_keys.append(task_name(tasks, idx))
 
     task_to_episodes: dict[str, list[int]] = {}
     for ep_idx, task_key in zip(base_episodes, task_keys, strict=True):

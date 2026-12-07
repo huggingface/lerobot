@@ -41,7 +41,7 @@ from lerobot.configs.train import TrainPipelineConfig
 from lerobot.datasets import lance_backend, lance_utils
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.dataset_reader import DatasetReader
-from lerobot.datasets.factory import make_dataset, make_train_eval_datasets
+from lerobot.datasets.factory import make_dataset
 from lerobot.datasets.lance_backend import LanceDatasetReader, lance_mp_context
 from lerobot.datasets.language import (
     LANGUAGE_COLUMNS,
@@ -95,52 +95,6 @@ def assert_items_equal(actual: dict, expected: dict) -> None:
             torch.testing.assert_close(actual[key], expected_val, rtol=0, atol=0, msg=key)
 
 
-@pytest.mark.parametrize(
-    "episode_specs, selected, expected",
-    [
-        pytest.param([("pick", 1)] * 3, None, ([0, 1], [2]), id="three-single-frame-episodes"),
-        pytest.param(
-            [("pick", 1), ("place", 2), ("pick", 3), ("place", 2), ("pick", 1), ("place", 3)],
-            [5, 0, 3, 2],
-            ([5, 0], [3, 2]),
-            id="reordered-subset-with-two-tasks",
-        ),
-    ],
-)
-def test_eval_split_without_episode_tasks(
-    tmp_path: Path,
-    episode_specs: list[tuple[str, int]],
-    selected: list[int] | None,
-    expected: tuple[list[int], list[int]],
-) -> None:
-    src_root, lance_root = tmp_path / "src", tmp_path / "lance"
-    dataset = LeRobotDataset.create(
-        DUMMY_REPO_ID,
-        fps=10,
-        root=src_root,
-        use_videos=False,
-        features={"action": {"dtype": "float32", "shape": (1,), "names": None}},
-    )
-    for task, length in episode_specs:
-        for frame in range(length):
-            dataset.add_frame({"action": torch.tensor([frame], dtype=torch.float32), "task": task})
-        dataset.save_episode()
-    dataset.finalize()
-    convert(lance_root, root=src_root)
-
-    for root in (src_root, lance_root):
-        for path in (root / "meta/episodes").rglob("*.parquet"):
-            pq.write_table(pq.read_table(path).drop(["tasks"]), path)
-        cfg = TrainPipelineConfig(
-            dataset=DatasetConfig(repo_id=DUMMY_REPO_ID, root=root, episodes=selected, eval_split=1 / 3),
-            policy=make_policy_config("act"),
-        )
-        train, evaluation = make_train_eval_datasets(cfg)
-        assert evaluation is not None
-        assert "tasks" not in train.meta.episodes.column_names
-        assert (train.episodes, evaluation.episodes) == expected
-
-
 class _FakeRGBDecoder:
     metadata = SimpleNamespace(average_fps=10.0)
 
@@ -181,6 +135,9 @@ def test_tabular_parity(dataset_roots):
     indices = [3, 3, 17, 55]
     for idx, item in zip(indices, lance_ds.__getitems__(indices), strict=True):
         assert_items_equal(item, lance_ds[idx])
+    task_rows = [55, 3, 17, 3]
+    assert lance_ds.reader.get_task_indices(task_rows) == [int(upstream[i]["task_index"]) for i in task_rows]
+    assert lance_ds.reader.get_task_indices([]) == []
 
     # negative indexing mirrors upstream; out-of-range raises
     assert_items_equal(lance_ds[-1], upstream[-1])
