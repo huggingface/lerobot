@@ -31,10 +31,11 @@ class EpisodeAwareSampler:
 
     Each epoch is shuffled with a `torch.randperm` seeded from `(seed, epoch)`, so the data order
     is a pure function of `(seed, epoch)`: it reproduces on every rank without synchronizing the
-    global RNG (no `generator` to sync across distributed ranks), and `state_dict` /
-    `load_state_dict` resume a run sample-exactly by regenerating the epoch's permutation and
-    continuing from the saved offset. Each call to `__iter__` advances the epoch. During a
-    resumed epoch, `__len__` still reports the full length.
+    global RNG (no `generator` to sync across distributed ranks). Each call to `__iter__`
+    advances the epoch immediately. `state_dict` describes the next iterator to be created.
+    To resume partway through an epoch, use `compute_sampler_state` with the completed step
+    count and pass its result to `load_state_dict`. During a resumed epoch, `__len__` still
+    reports the full length.
 
     Epoch advancement: `__iter__` eagerly advances the epoch, and `set_epoch` / `load_state_dict`
     set it explicitly. Within a single run callers should rely on exactly one of these mechanisms,
