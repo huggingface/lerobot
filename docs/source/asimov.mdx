@@ -29,9 +29,9 @@ uv run --locked lerobot-teleoperate \
   --fps=30
 ```
 
-Replace the address with your robot's IP. The keyboard uses `w`/`s` for forward/backward, `a`/`d` for left/right translation, and `z`/`x` for counter-clockwise/clockwise rotation. Releasing movement keys sends zero velocity; opposing directions cancel. `+` and `-` change speed presets once per press. Ctrl+C exits and closes the SDK connection. A local keyboard backend must be available (for example, macOS with input permissions or an X11 desktop on Linux).
+Replace the address with your robot's IP. The keyboard uses `w`/`s` for forward/backward, `a`/`d` for left/right translation, and `z`/`x` for counter-clockwise/clockwise rotation. Releasing movement keys sends zero velocity; opposing directions cancel. Ctrl+C exits and closes the SDK connection. A local keyboard backend must be available (for example, macOS with input permissions or an X11 desktop on Linux).
 
-Linear presets default to `(0.1, 0.2, 0.3)` m/s; angular presets default to `(30, 60, 90)` deg/s. Asimov additionally clamps every command to its configured limits: **0.3 m/s forward, 0.2 m/s sideways, 30 deg/s turning** by default. For gentler keyboard presets, add:
+Without an explicit input mapping, Asimov uses one keyboard preset: **0.3 m/s and 30 deg/s**. Asimov clamps every command to its configured limits: **0.3 m/s forward, 0.2 m/s sideways, 30 deg/s turning** by default. Explicit `teleop.mapping` options take precedence over the robot's input defaults. To select gentler presets, add the following; `+` and `-` then move between presets once per press:
 
 ```bash
   --teleop.mapping.linear_speeds='[0.05,0.1,0.2]' \

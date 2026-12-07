@@ -58,7 +58,12 @@ def make_teleoperator_from_config(
         devices = [(base, "")]
         if config.arm is not None:
             devices.append((make_teleoperator_from_config(config.arm), arm_action_prefix))
-        return CompositeTeleoperator(devices, config, mapping=mapping)
+        return CompositeTeleoperator(
+            devices,
+            config,
+            mapping=mapping,
+            default_mapping_input=base.name if config.mapping is None else None,
+        )
     elif config.type == "keyboard":
         from .keyboard import KeyboardTeleop
 

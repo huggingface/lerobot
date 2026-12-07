@@ -70,7 +70,11 @@ def make_default_teleop_action_processor(
             raise ValueError("A robot is required to configure composite action processors.")
         steps = list(pipeline.steps)
         if teleop.mapping is not None:
-            steps.insert(0, replace(teleop.mapping))
+            mapping = teleop.mapping
+            default_mapping = getattr(robot, "default_base_input_mapping", None)
+            if teleop.default_mapping_input is not None and default_mapping is not None:
+                mapping = default_mapping(teleop.default_mapping_input) or mapping
+            steps.insert(0, replace(mapping))
         steps.append(
             HoldUncommandedJointsProcessorStep(
                 tuple(key for key in robot.action_features if key.endswith(".pos"))
