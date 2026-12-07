@@ -158,9 +158,8 @@ TRACKIO_RESUME_MODES = frozenset({"allow", "must", "never"})
 class TrackioConfig:
     """Training run tracking with Trackio (https://huggingface.co/docs/trackio).
 
-    On by default. Runs are stored in a local SQLite database under `~/.cache/huggingface/trackio`, viewed
-    with `trackio show --project <project>`, and synced live to a Hugging Face Space (see `space_id`) unless
-    `push_to_hub` is False.
+    On by default. Runs go to a Hugging Face Space (see `space_id`), or stay local (`trackio show`) with
+    `push_to_hub=false` or when no Space can be used.
     """
 
     enable: bool = True

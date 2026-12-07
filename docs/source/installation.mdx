@@ -266,19 +266,13 @@ pip install -e ".[feetech]" # or "[dynamixel]" for example
 
 ### Experiment Tracking
 
-[Trackio](https://huggingface.co/docs/trackio) is included in the `training` extra and tracks every training run (`--trackio.enable=false` turns it off). Runs are stored locally under `~/.cache/huggingface/trackio`; open the dashboard with:
+[Trackio](https://huggingface.co/docs/trackio) tracks every training run (`--trackio.enable=false` turns it off). When you are logged in, runs go live to a private `<user>/lerobot-trackio` Space; pick another with `--trackio.space_id=<user>/<space>`. Otherwise, or with `--trackio.push_to_hub=false`, runs stay local:
 
 ```bash
 trackio show --project lerobot
 ```
 
-When you are logged in (`hf auth login`), runs are also synced live to a private `<user>/lerobot-trackio` Space, so you can follow them from anywhere. Pick another Space with `--trackio.space_id=<user>/<space>` (or `TRACKIO_SPACE_ID`), or pass `--trackio.push_to_hub=false` to keep runs local. Remote jobs (`--job.target`) always sync, since the pod's local database is lost when the job ends.
-
-A Space you pick is created public unless you add `--trackio.private=true` or your organization defaults to private. If your `<user>/lerobot-trackio` Space already exists and is public, runs are not synced to it unless you pass `--trackio.private=false`.
-
-To upload a local run once it finishes, run `trackio sync --project lerobot --space-id <user>/<space>`. It replaces the Space's copy of the project, so use a Space that only holds this machine's runs.
-
-Each run records the command that launched it and its console output (prints, logs, tracebacks), both shown on the run's page in the dashboard. On a Space they are as visible as the Space itself; pass `--trackio.capture_console=false` to keep the console output out of the run.
+Runs also record their launch command and console output (`--trackio.capture_console=false` leaves the console out).
 
 #### Migrating from Weights & Biases
 

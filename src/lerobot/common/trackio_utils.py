@@ -15,10 +15,8 @@
 # limitations under the License.
 """Training run tracking with Trackio (https://huggingface.co/docs/trackio).
 
-Runs live in a local SQLite database under ``~/.cache/huggingface/trackio`` and are viewed with
-``trackio show --project <project>``. With ``--trackio.push_to_hub`` (the default) they are also synced live
-to a Hugging Face Space, the only option that survives a remote job. A local run can still be uploaded after
-training with ``trackio sync``.
+Runs go to a Hugging Face Space, or stay in a local database (``trackio show``) with
+``--trackio.push_to_hub=false`` or when no Space can be used.
 """
 
 import logging
@@ -127,7 +125,9 @@ def make_trackio_logger(cfg: TrainPipelineConfig) -> "TrackioLogger | None":
     """Return a TrackioLogger, or None when tracking is disabled (Trackio is then not required)."""
     if cfg.trackio.enable and cfg.trackio.project:
         return TrackioLogger(cfg)
-    logging.info(colored("Logs will be saved locally.", "yellow", attrs=["bold"]))
+    logging.info(
+        colored("Trackio is disabled: metrics are only printed to the console.", "yellow", attrs=["bold"])
+    )
     return None
 
 
