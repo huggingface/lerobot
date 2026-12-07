@@ -76,15 +76,12 @@ class CompositeTeleoperator(Teleoperator):
         config: CompositeTeleoperatorConfig | None = None,
         *,
         mapping: BaseInputMappingStep | None = None,
-        default_mapping_input: str | None = None,
     ) -> None:
         self.devices = list(devices)
         if not self.devices:
             raise ValueError("A composite requires at least one device.")
         super().__init__(config or TeleoperatorConfig())
         self.mapping = mapping
-        # Set only by the factory for an implicit mapping; explicit mappings always win.
-        self.default_mapping_input = default_mapping_input
 
     @staticmethod
     def _merge(target: dict, values: dict, prefix: str) -> None:
