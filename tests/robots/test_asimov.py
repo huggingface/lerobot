@@ -26,12 +26,15 @@ import pytest
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.processor import make_default_teleop_action_processor
+from lerobot.processor.gamepad_base_processor import GamepadToBaseActionProcessorStep
 from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.robots import RobotConfig, make_robot_from_config
 from lerobot.robots.asimov import Asimov, AsimovConfig, asimov as module
 from lerobot.robots.asimov.asimov import ASIMOV_JOINTS, BASE_ACTIONS
 from lerobot.robots.asimov.camera_asimov import AsimovCamera, AsimovCameraConfig
-from lerobot.teleoperators.composite import CompositeTeleoperator
+from lerobot.teleoperators import make_teleoperator_from_config
+from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
+from lerobot.teleoperators.gamepad import GamepadTeleopConfig
 from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 
@@ -245,6 +248,51 @@ def test_shared_keyboard_pipeline_drives_asimov(setup_robot, monkeypatch, tmp_pa
     keyboard.event_queue.put(("z", False))
     action = pipeline((teleop.get_action(), observation))
     assert robot.send_action(action) == dict.fromkeys(BASE_ACTIONS, 0.0)
+
+
+@pytest.mark.parametrize("input_type", ["keyboard", "gamepad"])
+@pytest.mark.parametrize("explicit_speed", [None, 0.05])
+def test_asimov_default_input_speeds_preserve_explicit_overrides(
+    setup_robot: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    input_type: str,
+    explicit_speed: float | None,
+) -> None:
+    monkeypatch.setattr("lerobot.teleoperators.keyboard.teleop_keyboard.require_package", Mock())
+    if input_type == "keyboard":
+        base = KeyboardTeleopConfig(calibration_dir=tmp_path)
+        mapping = (
+            KeyboardToBaseActionProcessorStep(linear_speeds=(explicit_speed,), angular_speeds=(10.0,))
+            if explicit_speed is not None
+            else None
+        )
+        raw_action = {"w": None, "z": None}
+        released_action = {}
+    else:
+        base = GamepadTeleopConfig(use_gripper=False, calibration_dir=tmp_path)
+        mapping = (
+            GamepadToBaseActionProcessorStep(linear_speed=explicit_speed, angular_speed=10.0)
+            if explicit_speed is not None
+            else None
+        )
+        raw_action = {"delta_x": 1.0, "delta_y": 0.0, "delta_z": 1.0}
+        released_action = dict.fromkeys(raw_action, 0.0)
+    config = CompositeTeleoperatorConfig(base=base, mapping=mapping)
+    teleop = make_teleoperator_from_config(config)
+    robot = setup_robot.make()
+    robot.connect()
+    pipeline = make_default_teleop_action_processor(teleop, robot)
+    sent = robot.send_action(pipeline((raw_action, robot.get_observation())))
+    assert sent == pytest.approx(
+        {
+            "x.vel": explicit_speed if explicit_speed is not None else 0.3,
+            "y.vel": 0.0,
+            "theta.vel": 10.0 if explicit_speed is not None else 30.0,
+        }
+    )
+    assert config.mapping is mapping
+    assert robot.send_action(pipeline((released_action, {}))) == dict.fromkeys(BASE_ACTIONS, 0.0)
 
 
 def test_depth_only_camera_matches_features(setup_robot):
