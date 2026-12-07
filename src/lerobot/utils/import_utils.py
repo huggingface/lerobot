@@ -64,14 +64,8 @@ def is_package_available(
             package_version = importlib.metadata.version(pkg_name)
 
         except importlib.metadata.PackageNotFoundError:
-            # pygame-ce provides the same pygame module, under its own distribution name.
-            if pkg_name == "pygame":
-                try:
-                    package_version = importlib.metadata.version("pygame-ce")
-                except importlib.metadata.PackageNotFoundError:
-                    package_exists = False
             # Fallback method: Only for "torch" and versions containing "dev"
-            elif pkg_name == "torch":
+            if pkg_name == "torch":
                 try:
                     package = importlib.import_module(import_name)
                     temp_version = getattr(package, "__version__", "N/A")
