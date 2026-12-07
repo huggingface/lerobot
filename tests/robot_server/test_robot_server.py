@@ -22,7 +22,9 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
+from pathlib import Path
 
+import draccus
 import numpy as np
 import pytest
 
@@ -30,10 +32,12 @@ import pytest
 pytest.importorskip("datasets")
 
 from lerobot.configs.dataset import DatasetRecordConfig
+from lerobot.envs.configs import HubEnvConfig
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.robot_server import MoveStatus, RobotClient
 from lerobot.robot_server.server import JointLimit, RobotServer, RobotServerConfig
 from lerobot.robots import Robot, RobotConfig
+from lerobot.robots.sim_robot import SimRobotConfig
 from lerobot.transport.protocol import ErrorCode, ProtocolError
 from lerobot.transport.zenoh import ZenohConfig
 from tests.fixtures.sim_server import free_port
@@ -190,6 +194,16 @@ def test_the_server_refuses_a_robot_that_takes_no_position_targets(zenoh_endpoin
         server.serve()
     assert not server.robot.is_connected
     assert server.robot.sent == []
+
+
+def test_the_so101_tabletop_sim_example_config_parses():
+    path = Path(__file__).parents[2] / "examples" / "robot_server" / "so101_tabletop_sim.yaml"
+    config = draccus.parse(RobotServerConfig, config_path=str(path), args=[])
+    assert isinstance(config.robot, SimRobotConfig) and isinstance(config.robot.env, HubEnvConfig)
+    assert "@" in config.robot.env.hub_path  # pinned to the revision a reader reviewed
+    assert not config.robot.env.trust_remote_code  # consent is given on the command line
+    joints = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+    assert list(config.limits) == [f"{joint}.pos" for joint in joints]
 
 
 def test_limits_must_be_a_range_with_a_positive_speed():

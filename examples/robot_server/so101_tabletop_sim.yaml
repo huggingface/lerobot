@@ -1,0 +1,19 @@
+# The SO-101 tabletop sim (MuJoCo, on EnvHub) behind lerobot-robot-server.
+# The sim runs in the server's process; its env.py comes from the Hub, so read it and add
+# --robot.env.trust_remote_code=true. Add --robot.env.server.endpoint=tcp/127.0.0.1:7448 to attach to a running
+# lerobot-env-server instead.
+robot:
+  type: sim
+  env:
+    type: envhub
+    hub_path: lerobot/so101-tabletop-mujoco@4f090101b57675e6f97c1c262655b30773d95bf3  # pinned: the code you read
+    task: so101_tabletop
+fps: 30  # the sim's control rate
+# Inside the arm model's joint ranges; degrees, and 0-100 for the gripper, as on the real follower.
+limits:
+  shoulder_pan.pos: {min: -90, max: 90, max_speed: 60}
+  shoulder_lift.pos: {min: -90, max: 90, max_speed: 60}
+  elbow_flex.pos: {min: -90, max: 90, max_speed: 60}
+  wrist_flex.pos: {min: -90, max: 90, max_speed: 90}
+  wrist_roll.pos: {min: -150, max: 150, max_speed: 90}
+  gripper.pos: {min: 0, max: 100, max_speed: 100}
