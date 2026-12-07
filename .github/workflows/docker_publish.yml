@@ -102,7 +102,7 @@ jobs:
           file: ./docker/Dockerfile.user
           push: true
           # A release only gets its version tag; the nightly also updates Docker Hub's latest.
-          tags: ${{ env.VERSION && format('{0}:{1}-cpu', env.HUB_IMAGE, env.VERSION) || format('{0}:cpu', env.HUB_IMAGE) }}
+          tags: ${{ env.VERSION && format('{0}:{1}-cpu', env.HUB_IMAGE, env.VERSION) || format('{0},{1}:cpu', env.DOCKER_IMAGE_NAME_CPU, env.HUB_IMAGE) }}
           # The published image carries its own build cache (inline), which the test workflows also read.
           cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:cpu
           cache-to: type=inline
@@ -161,14 +161,14 @@ jobs:
           file: ./docker/Dockerfile.internal
           push: true
           # A release only gets its version tag; the nightly also updates Docker Hub's latest.
-          tags: ${{ env.VERSION && format('{0}:{1}-gpu', env.HUB_IMAGE, env.VERSION) || format('{0}:gpu', env.HUB_IMAGE) }}
+          tags: ${{ env.VERSION && format('{0}:{1}-gpu', env.HUB_IMAGE, env.VERSION) || format('{0},{1}:gpu', env.DOCKER_IMAGE_NAME_GPU, env.HUB_IMAGE) }}
           # The published image carries its own build cache (inline), which the test workflows also read.
           cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:gpu
           cache-to: type=inline
 
   # This job runs the E2E tests + pytest with all extras in the CPU image
   cpu-tests:
-    if: false
+    if: ${{ !inputs.version }}
     permissions: {}
     name: CPU Tests
     needs: [build-docker-cpu]
@@ -203,7 +203,7 @@ jobs:
 
   # This job runs the E2E tests + pytest with all extras in the GPU image
   gpu-tests:
-    if: false
+    if: ${{ !inputs.version }}
     permissions: {}
     name: GPU Tests
     needs: [build-docker-gpu]
@@ -238,7 +238,7 @@ jobs:
 
   # This job runs the multi-GPU training tests (the suite needs 2+ GPUs)
   multi-gpu-tests:
-    if: false
+    if: ${{ !inputs.version }}
     permissions: {}
     name: Multi-GPU Tests
     needs: [build-docker-gpu]
