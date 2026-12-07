@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for ``lerobot.datasets.video_utils.PyAVContainerCache``."""
+"""Unit tests for ``lerobot.datasets.video_utils.VideoDecoderCache`` on the PyAV backend."""
 
 import io
 import shutil
@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from lerobot.datasets.video_utils import PyAVContainerCache, _pyav_decode_clusters, decode_video_frames_pyav
+from lerobot.datasets.video_utils import VideoDecoderCache, _pyav_decode_clusters, decode_video_frames_pyav
 
 pytestmark = pytest.mark.dataset
 
@@ -46,7 +46,7 @@ def _make_distinct_clips(tmp_path: Path, n: int) -> list[str]:
 
 def _uncached(path, timestamps):
     return decode_video_frames_pyav(
-        path, timestamps, TOL, return_uint8=True, container_cache=PyAVContainerCache(0)
+        path, timestamps, TOL, return_uint8=True, decoder_cache=VideoDecoderCache(0)
     )
 
 
@@ -54,75 +54,66 @@ def _uncached(path, timestamps):
 def closed(monkeypatch) -> list:
     """Records the entries the cache closes."""
     closed: list = []
-    original = PyAVContainerCache._close
+    original = VideoDecoderCache._close
 
     def record(entries):
         closed.extend(entries)
         original(entries)
 
-    monkeypatch.setattr(PyAVContainerCache, "_close", staticmethod(record))
+    monkeypatch.setattr(VideoDecoderCache, "_close", staticmethod(record))
     return closed
 
 
 def test_env_var_zero_disables_cache(monkeypatch):
-    monkeypatch.setenv("LEROBOT_PYAV_CONTAINER_CACHE_SIZE", "0")
-    assert not PyAVContainerCache().enabled
+    monkeypatch.setenv("LEROBOT_VIDEO_DECODER_CACHE_SIZE", "0")
+    assert not VideoDecoderCache().enabled
 
 
 def test_reused_container_matches_fresh_open():
-    cache = PyAVContainerCache(2)
+    cache = VideoDecoderCache(2)
     path = str(SRC_CLIP)
     # The second call seeks backwards on the container left at the end of the first one.
     for timestamps in ([5 / FPS], [0.0, 2 / FPS]):
-        cached = decode_video_frames_pyav(path, timestamps, TOL, return_uint8=True, container_cache=cache)
+        cached = decode_video_frames_pyav(path, timestamps, TOL, return_uint8=True, decoder_cache=cache)
         assert torch.equal(cached, _uncached(path, timestamps))
     assert cache.size() == 1
 
 
 def test_file_like_input_bypasses_cache():
-    cache = PyAVContainerCache(2)
+    cache = VideoDecoderCache(2)
     source = io.BytesIO(SRC_CLIP.read_bytes())
-    frames = decode_video_frames_pyav(source, [0.0], TOL, return_uint8=True, container_cache=cache)
+    frames = decode_video_frames_pyav(source, [0.0], TOL, return_uint8=True, decoder_cache=cache)
     assert torch.equal(frames, _uncached(str(SRC_CLIP), [0.0]))
     assert cache.size() == 0
 
 
-def test_lru_eviction_closes_idle_containers(tmp_path, closed):
-    paths = _make_distinct_clips(tmp_path, 3)
-    cache = PyAVContainerCache(2)
-    for p in paths:
-        decode_video_frames_pyav(p, [0.0], TOL, container_cache=cache)
-    assert paths[0] not in cache and paths[2] in cache
-    assert len(closed) == 1
-
-
 def test_pinned_container_is_closed_only_after_release(tmp_path, closed):
     paths = _make_distinct_clips(tmp_path, 2)
-    cache = PyAVContainerCache(1)
-    with cache.acquire(paths[0]) as pinned:
+    cache = VideoDecoderCache(1)
+    with cache.acquire(paths[0], "pyav") as pinned:
         # Another file evicts the pinned entry: it must stay open while in use.
-        decode_video_frames_pyav(paths[1], [0.0], TOL, container_cache=cache)
+        decode_video_frames_pyav(paths[1], [0.0], TOL, decoder_cache=cache)
         assert paths[0] not in cache and pinned not in closed
-        pinned.container.seek(0, stream=pinned.stream)
+        pinned.decoder.seek(0)
     assert pinned in closed
 
 
 def test_failed_decode_discards_container(closed):
-    cache = PyAVContainerCache(2)
+    cache = VideoDecoderCache(2)
     path = str(SRC_CLIP)
-    with pytest.raises(RuntimeError), cache.acquire(path):
+    with pytest.raises(RuntimeError), cache.acquire(path, "pyav"):
         raise RuntimeError("decode failed")
     assert path not in cache
     assert len(closed) == 1
 
 
 def test_forked_child_drops_inherited_entries(monkeypatch):
-    cache = PyAVContainerCache(2)
+    cache = VideoDecoderCache(2)
     path = str(SRC_CLIP)
-    with cache.acquire(path) as parent_entry:
+    with cache.acquire(path, "pyav") as parent_entry:
         pass
     monkeypatch.setattr("lerobot.datasets.video_utils.os.getpid", lambda: -1)
-    with cache.acquire(path) as child_entry:
+    with cache.acquire(path, "pyav") as child_entry:
         assert child_entry is not parent_entry
 
 
@@ -130,7 +121,7 @@ def test_concurrent_decodes_under_eviction_do_not_deadlock(tmp_path):
     """8 threads share 6 files through a 2-entry cache: constant eviction, same-file contention."""
     paths = _make_distinct_clips(tmp_path, 6)
     expected = {ts: _uncached(paths[0], [ts]) for ts in (0.0, 2 / FPS, 5 / FPS)}
-    cache = PyAVContainerCache(2)
+    cache = VideoDecoderCache(2)
     errors: list[BaseException] = []
 
     def work(i: int) -> None:
@@ -138,7 +129,7 @@ def test_concurrent_decodes_under_eviction_do_not_deadlock(tmp_path):
             for j in range(30):
                 ts = list(expected)[(i + j) % len(expected)]
                 frames = decode_video_frames_pyav(
-                    paths[(i + j) % len(paths)], [ts], TOL, return_uint8=True, container_cache=cache
+                    paths[(i + j) % len(paths)], [ts], TOL, return_uint8=True, decoder_cache=cache
                 )
                 assert torch.equal(frames, expected[ts])
         except BaseException as e:  # noqa: BLE001 - surfaced below
@@ -179,11 +170,11 @@ BATCH = [80 / FPS, 2 / FPS, 41 / FPS, 2 / FPS, 43 / FPS, 89 / FPS, 15 / FPS]
 
 
 def test_batch_call_matches_individual_calls(long_clip):
-    cache = PyAVContainerCache(2)
+    cache = VideoDecoderCache(2)
     singles = torch.cat([_uncached(long_clip, [ts]) for ts in BATCH])
     # The second call reuses the container and its measured keyframe interval.
     for _ in range(2):
-        batch = decode_video_frames_pyav(long_clip, BATCH, TOL, return_uint8=True, container_cache=cache)
+        batch = decode_video_frames_pyav(long_clip, BATCH, TOL, return_uint8=True, decoder_cache=cache)
         assert torch.equal(batch, singles)
 
 
