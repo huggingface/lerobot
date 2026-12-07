@@ -31,10 +31,42 @@ import os
 import select
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from threading import Thread
 from typing import IO
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class InteractiveCommand:
+    """A parsed ``/name args`` line from the interactive prompt."""
+
+    name: str
+    args: str = ""
+
+
+def strip_command_quotes(text: str) -> str:
+    """Drop one layer of matching surrounding quotes from a command argument."""
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return text[1:-1]
+    return text
+
+
+def parse_command(line: str) -> InteractiveCommand | None:
+    """Parse an input line into an :class:`InteractiveCommand`.
+
+    Commands are ``/name`` optionally followed by free-text arguments.  Returns ``None`` for lines
+    that are not commands (no leading ``/`` or a bare ``/``).
+    """
+    line = line.strip()
+    if not line.startswith("/"):
+        return None
+    head, *rest = line.split(maxsplit=1)
+    name = head[1:].lower()
+    if not name:
+        return None
+    return InteractiveCommand(name=name, args=rest[0].strip() if rest else "")
 
 
 class StdinCommandListener:

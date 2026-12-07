@@ -392,3 +392,61 @@ def test_control_loops_deliver_camera_observations(server, teleop, command):
     assert "next" in server.actions()
     assert any(action["x.vel"] > 0 for action in robot.sent)
     assert all(action["arm_shoulder.pos"] == 10.0 for action in robot.sent)
+
+
+def test_pause_discards_a_late_reply_and_new_goal_reuses_the_latest_camera(server, teleop):
+    release = threading.Event()
+    replied = threading.Event()
+
+    def slow_reply(data):
+        release.wait(5)
+        replied.set()
+        return prediction((0.2, 0.0, 0.0))
+
+    server.reply = slow_reply
+    frame = red_frame()
+    try:
+        teleop.get_action_with_observation({"front": frame})
+        wait_until(lambda: server.actions().count("next") == 1)
+        teleop.pause()
+        release.set()
+        assert replied.wait(5)
+        # A reset round-trip confirms the old prediction was handled and discarded.
+        teleop.reset_episode("Go to the door", paused=True)
+        wait_until(lambda: server.actions().count("reset") == 2)
+        assert teleop.last_prediction is None
+        assert teleop.get_action_with_observation({"front": frame}) == STOPPED
+        assert server.actions().count("next") == 1
+
+        server.reply = lambda data: prediction((0.1, 0.0, 0.0))
+        teleop.reset_episode()
+        teleop.get_action_with_observation({"front": frame})
+        wait_until(lambda: teleop.last_prediction is not None)
+        assert server.requests[-1]["data"]["instruction"] == "Go to the door"
+        assert teleop.get_action()["x.vel"] == pytest.approx(0.1)
+    finally:
+        release.set()
+
+
+def test_changing_goal_during_prediction_discards_the_old_action(server, teleop):
+    release = threading.Event()
+
+    def reply(data):
+        if data["instruction"] == INSTRUCTION:
+            release.wait(5)
+            return prediction((0.2, 0.0, 0.0), stop=True)
+        return prediction((0.1, 0.0, 0.0))
+
+    server.reply = reply
+    try:
+        teleop.get_action_with_observation({"front": red_frame()})
+        wait_until(lambda: server.actions().count("next") == 1)
+        teleop.reset_episode("Go to the door")
+        assert teleop.get_action_with_observation({"front": red_frame()}) == STOPPED
+        release.set()
+        wait_until(lambda: teleop.last_prediction is not None)
+        assert not teleop.arrived
+        assert teleop.get_action()["x.vel"] == pytest.approx(0.1)
+        assert server.actions() == ["login", "reset", "next", "reset", "next"]
+    finally:
+        release.set()

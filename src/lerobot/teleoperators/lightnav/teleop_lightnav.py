@@ -141,6 +141,7 @@ class LightNavTeleop(Teleoperator):
         self._reset_requested = False
         self._prediction: LightNavPrediction | None = None
         self._arrived = False
+        self._paused = False
         self._seq = 0
         # The last camera object seen, to recognise a camera that repeats its latest picture.
         self._last_image: Any = None
@@ -166,6 +167,25 @@ class LightNavTeleop(Teleoperator):
         """Whether the model reported that the goal is reached in the current episode."""
         with self._lock:
             return self._arrived
+
+    @property
+    def instruction(self) -> str:
+        with self._lock:
+            return self._instruction
+
+    @property
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+    def pause(self) -> None:
+        """Stop navigation and discard queued frames and replies already in flight."""
+        with self._lock:
+            self._paused = True
+            self._episode += 1
+            self._frame = None
+            self._prediction = None
+            self._last_image = None
 
     @property
     def last_prediction(self) -> LightNavPrediction | None:
@@ -234,7 +254,7 @@ class LightNavTeleop(Teleoperator):
     def get_action(self, observation: RobotObservation | None = None) -> RobotAction:
         stopped = dict.fromkeys(BASE_ACTION_KEYS, 0.0)
         # Keep emitting a stop after a server failure, including when composed with a leader arm.
-        if not self.is_connected:
+        if not self.is_connected or self.paused:
             return stopped
         if observation is not None:
             self._queue_frame(observation)
@@ -260,8 +280,8 @@ class LightNavTeleop(Teleoperator):
     def get_action_with_observation(self, observation: RobotObservation) -> RobotAction:
         return self.get_action(observation=observation)
 
-    def reset_episode(self, instruction: str | None = None) -> None:
-        """Clear the server's frame history and resume after an arrival, optionally with a new goal."""
+    def reset_episode(self, instruction: str | None = None, *, paused: bool = False) -> None:
+        """Clear history and pending predictions, optionally changing the goal or staying paused."""
         if instruction is not None and not instruction.strip():
             raise ValueError("LightNav needs a non-empty navigation instruction.")
         with self._lock:
@@ -269,6 +289,8 @@ class LightNavTeleop(Teleoperator):
                 self._instruction = instruction
             self._episode += 1
             self._reset_requested = True
+            self._paused = paused
+            self._last_image = None
             self._frame = None
             self._prediction = None
             self._arrived = False
@@ -292,7 +314,9 @@ class LightNavTeleop(Teleoperator):
 
     def _has_work(self) -> bool:
         return (
-            self._closing.is_set() or self._reset_requested or (self._frame is not None and not self._arrived)
+            self._closing.is_set()
+            or self._reset_requested
+            or (self._frame is not None and not self._arrived and not self._paused)
         )
 
     def _run(self) -> None:

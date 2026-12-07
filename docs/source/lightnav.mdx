@@ -60,6 +60,41 @@ LightNav emits the standard planar base actions: `x.vel` and `y.vel` in m/s (+y 
 
 Instructions work best with one action verb, an optional direction, and an unambiguous object, for example _"Turn left and walk to the red lamppost"_ or _"Walk to the vase on the dining table ahead."_ See LightNav's [prompt guide](https://github.com/lightorigins/LightNav-0#%EF%B8%8F-prompt-guide).
 
+## Change goals live
+
+Add `--interactive=true` to `lerobot-teleoperate` to use the same terminal command syntax as interactive rollout:
+
+```bash
+lerobot-teleoperate \
+    --interactive=true \
+    --robot.type=lekiwi_client \
+    --robot.remote_ip=<lekiwi-ip> \
+    --teleop.type=composite \
+    --teleop.base.type=lightnav \
+    --teleop.base.server_url=ws://<gpu-host>:8050 \
+    --teleop.base.camera_key=front \
+    --teleop.base.instruction="Go to the chair ahead and stop." \
+    --teleop.base.max_linear_speed=0.05 \
+    --teleop.base.max_angular_speed=10 \
+    --fps=30 \
+    --display_data=true
+```
+
+Include the matching `--robot.cameras` option described below. An initial instruction is still required. The base starts paused, so you can inspect the camera image before typing `/start`. Omit `--teleop_time_s` to keep the session open until you stop it; if supplied, that duration includes paused time.
+
+| Command                                | Behavior                                                                                                                               |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `/subtask Go to the doorway and stop.` | Change the goal and clear the previous visual history and pending prediction. Replan immediately if navigating; stay paused otherwise. |
+| `/subtask`                             | Show the current goal.                                                                                                                 |
+| `/start`                               | Start the current goal with fresh history, or restart after arrival.                                                                   |
+| `/reset`                               | Stop the base and clear history while keeping the connection open. This does not move the robot back to its starting pose.             |
+| `/stop`                                | Send a zero base command and exit.                                                                                                     |
+| `/help`                                | Show the commands.                                                                                                                     |
+
+An optional leader arm remains active while navigation is paused. Ctrl-D or a closed input pipe stops the session; Ctrl-C also exits. Commands are applied on the control thread, and replies from a previous goal or from before a pause are discarded. The per-frame terminal readout is hidden while typing; the image viewer remains available.
+
+This mode is currently supported by `lerobot-teleoperate` with a LightNav base. It reuses LeRobot's stdin listener and command parser, and does not add policy queries such as `/vqa` or `/autosteer`. A disconnected server still requires restarting the CLI.
+
 ## Prepare LeKiwi for the first test
 
 Start the LeKiwi host service on the robot and confirm that ports 5555/5556 are reachable. The host must publish a real forward-facing RGB camera named `front`; a host started with `--robot.cameras='{}'` is suitable for the gamepad test but cannot run LightNav. Configure the host's actual camera path and rotation, and mirror its camera names and image dimensions in the client's `--robot.cameras` option. For example, for a single 640×480 front camera:
@@ -73,7 +108,7 @@ The default LeKiwi camera configuration expects both `front` and `wrist`. Check 
 
 1. Finish the manual gamepad base test first. Gamepad and LightNav are alternative composite base devices, not simultaneous arbitration or an emergency override.
 2. Start `lightnav-serve` on the GPU host and wait for it to listen on port 8050. Use a short instruction with a visible nearby target and a clear test area.
-3. Run the command above with the matching camera configuration and `--display_data=true`. Its initial speed caps are 0.05 m/s and 10 deg/s. Keep the hardware stop available.
+3. Run the command above with the matching camera configuration, `--interactive=true`, and `--display_data=true`. Check that the front image is upright while the base is paused, then type `/start`. Its initial speed caps are 0.05 m/s and 10 deg/s. Keep the hardware stop available.
 4. Check that the arm holds its starting position, the model receives frames, and the base follows the intended direction. Interrupt the client to stop; the LeKiwi host's command watchdog also stops the base if commands cease.
 5. Test model-server disconnect: the client must emit zero base velocities after disconnect detection or the response timeout, while an attached leader remains responsive. The default response timeout is 5 seconds; an existing chunk may continue until it expires or the timeout is detected.
 
