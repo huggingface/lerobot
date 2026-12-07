@@ -18,6 +18,12 @@ name: Docker Publish & Test
 on:
   # Allows running this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      # release.yml publishes each release this way; run it by hand on main to publish an older one.
+      version:
+        description: Release to publish as :<version>-cpu and -gpu (e.g. 0.7.0) instead of the nightly
+        type: string
+        default: ""
 
   # Runs at 02:00
   schedule:
@@ -29,8 +35,10 @@ env:
   PYTHON_VERSION: "3.12"
   DOCKER_IMAGE_NAME_CPU: huggingface/lerobot-cpu:latest
   DOCKER_IMAGE_NAME_GPU: huggingface/lerobot-gpu:latest
-  # Also published on the Hub, one repository for both: cr.hf.co/lerobot/lerobot:cpu and :gpu.
+  # Also published on the Hub, one repository for both: cr.hf.co/lerobot/lerobot:cpu and :gpu from main, and
+  # :<version>-cpu and :<version>-gpu for each release.
   HUB_IMAGE: cr.hf.co/lerobot/lerobot
+  VERSION: ${{ inputs.version }}
 
 # Ensures that only the latest commit is built, canceling older runs.
 concurrency:
@@ -52,6 +60,13 @@ jobs:
     outputs:
       image_tag: ${{ env.DOCKER_IMAGE_NAME_CPU }}
     steps:
+      - name: Check release version
+        if: env.VERSION != ''
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must look like 0.7.0, got '$VERSION'"
+            exit 1
+          fi
       - name: Install Git LFS
         run: |
           sudo apt-get update
@@ -59,6 +74,7 @@ jobs:
           git lfs install
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.VERSION && format('v{0}', env.VERSION) || '' }}
           lfs: true
           persist-credentials: false
       - name: Set up Docker Buildx
@@ -85,7 +101,8 @@ jobs:
           context: .
           file: ./docker/Dockerfile.user
           push: true
-          tags: ${{ env.DOCKER_IMAGE_NAME_CPU }},${{ env.HUB_IMAGE }}:cpu
+          # A release only gets its version tag; the nightly also updates Docker Hub's latest.
+          tags: ${{ env.VERSION && format('{0}:{1}-cpu', env.HUB_IMAGE, env.VERSION) || format('{0},{1}:cpu', env.DOCKER_IMAGE_NAME_CPU, env.HUB_IMAGE) }}
           # The published image carries its own build cache (inline), which the test workflows also read.
           cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:cpu
           cache-to: type=inline
@@ -102,6 +119,13 @@ jobs:
     outputs:
       image_tag: ${{ env.DOCKER_IMAGE_NAME_GPU }}
     steps:
+      - name: Check release version
+        if: env.VERSION != ''
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must look like 0.7.0, got '$VERSION'"
+            exit 1
+          fi
       - name: Install Git LFS
         run: |
           sudo apt-get update
@@ -109,6 +133,7 @@ jobs:
           git lfs install
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.VERSION && format('v{0}', env.VERSION) || '' }}
           lfs: true
           persist-credentials: false
       - name: Set up Docker Buildx
@@ -135,13 +160,15 @@ jobs:
           context: .
           file: ./docker/Dockerfile.internal
           push: true
-          tags: ${{ env.DOCKER_IMAGE_NAME_GPU }},${{ env.HUB_IMAGE }}:gpu
+          # A release only gets its version tag; the nightly also updates Docker Hub's latest.
+          tags: ${{ env.VERSION && format('{0}:{1}-gpu', env.HUB_IMAGE, env.VERSION) || format('{0},{1}:gpu', env.DOCKER_IMAGE_NAME_GPU, env.HUB_IMAGE) }}
           # The published image carries its own build cache (inline), which the test workflows also read.
           cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:gpu
           cache-to: type=inline
 
   # This job runs the E2E tests + pytest with all extras in the CPU image
   cpu-tests:
+    if: ${{ !inputs.version }}
     permissions: {}
     name: CPU Tests
     needs: [build-docker-cpu]
@@ -176,6 +203,7 @@ jobs:
 
   # This job runs the E2E tests + pytest with all extras in the GPU image
   gpu-tests:
+    if: ${{ !inputs.version }}
     permissions: {}
     name: GPU Tests
     needs: [build-docker-gpu]
@@ -210,6 +238,7 @@ jobs:
 
   # This job runs the multi-GPU training tests (the suite needs 2+ GPUs)
   multi-gpu-tests:
+    if: ${{ !inputs.version }}
     permissions: {}
     name: Multi-GPU Tests
     needs: [build-docker-gpu]
