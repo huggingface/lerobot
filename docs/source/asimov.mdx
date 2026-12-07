@@ -55,6 +55,9 @@ Install the `gamepad` extra alongside the robot and recording dependencies:
 uv sync --locked --extra asimov --extra core_scripts --extra gamepad
 ```
 
+For controller mapping and reconnect troubleshooting, see the
+[gamepad setup notes](./lekiwi#from-the-command-line).
+
 Then run:
 
 ```bash
@@ -158,6 +161,6 @@ uv run --locked --extra test --extra asimov --extra core_scripts --extra gamepad
 
 The hardware-mocked tests include keyboard and gamepad recording through the real configuration, action mapping, camera adapter, dataset writer, and H.264 encoder. They check that saved actions are clamped and that the saved video decodes with the declared dimensions. Dataset tests skip when their optional dependencies are absent.
 
-Keyboard and gamepad recordings have also been uploaded from a physical Asimov 1 running Robot OS 0.2.4, and the onboard RGB stream has been read at 640×480. A complete physical locomotion recording with onboard video and upload still needs operator validation. Those checks do not establish locomotion tracking accuracy or recorded-policy performance.
+Keyboard and gamepad recordings have also been uploaded from a physical Asimov 1 running Robot OS 0.2.4. The operator confirmed locomotion recording with onboard video and upload: the [public gamepad recording](https://huggingface.co/datasets/cetiennec/asimov-gamepad-test_20261207_143159) contains 900 frames at 30 Hz, joint/IMU state, clamped velocity actions, and 640×480 H.264 RGB video. These checks do not establish locomotion tracking accuracy or recorded-policy performance.
 
 `tests/robots/test_asimov_sdk.py` exercises the real SDK's command clamping, timed expiry, and close behavior over an in-memory transport. It skips when the `asimov` extra is absent.
