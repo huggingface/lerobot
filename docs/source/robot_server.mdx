@@ -14,7 +14,7 @@ To run a trained policy on a robot, use [`lerobot-rollout`](./inference), or [Re
 
 ```mermaid
 flowchart LR
-  A["Agent or script<br/>(RobotClient)"] -->|describe, observe, move, stop,<br/>start_episode, end_episode| S
+  A["Agent or script<br/>(RobotClient)"] -->|describe, observe, move, move_to, stop,<br/>start_episode, end_episode| S
   subgraph S["lerobot-robot-server"]
     direction TB
     L["Limits and speed caps"] --> T["One target per control step"]
@@ -89,16 +89,17 @@ with RobotClient() as robot:  # takes the robot; no other client can until this 
 
 ## The calls
 
-| Call                                                | What it does                                                                                                                                                                                                                                                                            |
-| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `describe()`                                        | The robot card: `interface_version`, `robot_type`, `fps`, `joints`, `cameras` and their shapes, the `limits` in force, `max_move_s`, and whether the server records episodes. Needs no session.                                                                                         |
-| `connect()`                                         | Takes the robot. Another client gets an error until this one closes. Returns the robot card. The `with` block calls it.                                                                                                                                                                 |
-| `observe(cameras=None)`                             | The latest joint `state`, the `target` held, camera `images` and whether a move is running, with the observation's `observation_id`, capture `timestamp` and, in a recorded episode, the `frame_index` it is saved as. `cameras=[]` returns joint state only.                           |
-| `move(target, timeout_s=10)`                        | Moves to `target`, a dictionary of positions by action name. Joints left out keep their target. Blocks until the move ends.                                                                                                                                                             |
-| `stop()`                                            | Ends the active move early, from any thread; the robot holds the last target sent.                                                                                                                                                                                                      |
-| `start_episode(task, seed=None, clock="real_time")` | Starts an attempt at `task`. A sim robot resets, to the same scene for the same `seed`, and the reply names that `scene`; reset a real scene by hand first, without a seed. `clock` says how time passes during the episode (see below). A recording server records every control step. |
-| `end_episode(claim=None)`                           | Ends the attempt and returns its `verdict`, decided by the server (see below), next to the client's `claim`. A recording server saves it, failed attempts included.                                                                                                                     |
-| `close()`                                           | Releases the robot. The `with` block calls it.                                                                                                                                                                                                                                          |
+| Call                                                | What it does                                                                                                                                                                                                                                                                                                   |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `describe()`                                        | The robot card: `interface_version`, `robot_type`, `fps`, `joints`, `cameras` and their shapes, the `limits` in force, `max_move_s`, whether the server records episodes, and what `move_to` takes (`end_effector`). Needs no session.                                                                         |
+| `connect()`                                         | Takes the robot. Another client gets an error until this one closes. Returns the robot card. The `with` block calls it.                                                                                                                                                                                        |
+| `observe(cameras=None)`                             | The latest joint `state`, the `target` held, camera `images` and whether a move is running, with the observation's `observation_id`, capture `timestamp` and, in a recorded episode, the `frame_index` it is saved as. `cameras=[]` returns joint state only. With an `end_effector`, also the gripper's pose. |
+| `move(target, timeout_s=10)`                        | Moves to `target`, a dictionary of positions by action name. Joints left out keep their target. Blocks until the move ends.                                                                                                                                                                                    |
+| `move_to(targets, gripper=None, timeout_s=10)`      | Moves the gripper in a straight line to `targets`: `x`, `y`, `z` in metres and `pitch`, `roll` in degrees (see below). Dimensions left out keep their value; `gripper` moves the gripper on the way. Needs an `end_effector`.                                                                                  |
+| `stop()`                                            | Ends the active move early, from any thread; the robot holds the last target sent.                                                                                                                                                                                                                             |
+| `start_episode(task, seed=None, clock="real_time")` | Starts an attempt at `task`. A sim robot resets, to the same scene for the same `seed`, and the reply names that `scene`; reset a real scene by hand first, without a seed. `clock` says how time passes during the episode (see below). A recording server records every control step.                        |
+| `end_episode(claim=None)`                           | Ends the attempt and returns its `verdict`, decided by the server (see below), next to the client's `claim`. A recording server saves it, failed attempts included.                                                                                                                                            |
+| `close()`                                           | Releases the robot. The `with` block calls it.                                                                                                                                                                                                                                                                 |
 
 A move ends with one of four statuses:
 
@@ -135,6 +136,38 @@ The server decides each episode's `verdict`: `success`, `progress` and the `sour
 Every observation is numbered: a reply's `observation_id` says which one it reports, and its `frame_index` finds the same moment in the recorded episode. A started move's reply carries them too.
 
 The client never retries a request. A client that does must send it again with the same request ID: the server then answers with its first reply instead of running it twice, so a `move` runs at most once.
+
+## Move the gripper
+
+With an `end_effector` in the configuration, `move_to` takes a gripper pose instead of joint positions, and the server solves the joints with inverse kinematics on the robot's URDF (it needs the `kinematics` extra):
+
+- `x`, `y`, `z`: where the grasp point goes, in metres in the URDF's base frame.
+- `pitch`: the angle of the gripper below horizontal, in degrees. 90 points it straight down.
+- `roll`: the position of the joint that turns the gripper about its own axis, in that joint's units.
+
+The grasp point moves in a straight line at `max_linear_speed`, while pitch and roll turn along the way. The server solves every control step from the step before and refuses the whole move before anything moves if the target is outside the workspace, a step misses its point by more than `position_tolerance_m`, or a joint would leave its limit or turn faster than its `max_speed`. A five-joint arm such as the SO-101 controls position, pitch and roll; which way the gripper faces follows from where it goes. A completed move also reports the gripper pose reached (`end_effector`) and its distance from the goal (`error_m`). After any move, the reply carries the gripper pose too.
+
+```python
+with RobotClient() as robot:
+    robot.move_to({"x": 0.25, "y": 0.0, "z": 0.08, "pitch": 80}, gripper=100)  # above the cube, open
+    robot.move_to({"z": 0.02})  # straight down
+    result = robot.move_to({}, gripper=0)  # close: "contact" if it holds something
+```
+
+```yaml
+end_effector:
+  urdf: so101/so101_new_calib.urdf # a file in lerobot/robot-urdfs, or a local path
+  frame: gripper_frame_link
+  joints: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos]
+  roll_joint: wrist_roll.pos
+  gripper: gripper.pos
+  tool_offset_m: [0.0, 0.0, 0.0] # the grasp point in `frame`
+  workspace_min_m: [0.10, -0.25, 0.01] # measure on your rig
+  workspace_max_m: [0.40, 0.25, 0.30]
+  max_linear_speed: 0.05
+```
+
+Check that the URDF matches the robot before trusting `move_to`. In the SO-101 tabletop sim, the URDF's joint zeros and directions match exactly and only the grasp point differs, by 2 cm, which `examples/robot_server/so101_tabletop_sim.yaml` sets as `tool_offset_m`. On a real arm expect millimetres to centimetres of error from calibration and the gripper model; each reply's `error_m` reports the error the URDF can see, not the one on the table.
 
 ## Safety
 
@@ -182,6 +215,7 @@ Set `fps` to the simulator's control rate: each target sent advances the simulat
 | `name`                       | `robot`                         | Name clients find the server under: `RobotClient(name=...)`.                                  |
 | `max_move_s`                 | `30`                            | Longest a single move may take.                                                               |
 | `initial_presence_timeout_s` | `10`                            | How long a new session waits for its client to announce itself.                               |
+| `end_effector.*`             | none                            | The gripper `move_to` drives: its URDF, joints, workspace and speed (see below).              |
 | `zenoh.*`                    | listens on `tcp/127.0.0.1:7450` | Network settings, as for [Remote Inference](./remote_inference#configuration-and-networking). |
 | `dataset.*`                  | none                            | Where episodes are recorded.                                                                  |
 

@@ -125,7 +125,8 @@ class RobotClient:
         """Return the latest observation, numbered, with its capture time and recorded frame.
 
         The observation has the joint `state`, the `target` held and camera `images`, with its `observation_id`,
-        capture `timestamp` and, during a recorded episode, the `frame_index` it is saved as.
+        capture `timestamp` and, during a recorded episode, the `frame_index` it is saved as. A server with an
+        `end_effector` adds the gripper pose (`end_effector`).
 
         Args:
             cameras (`list[str]`, *optional*):
@@ -156,6 +157,34 @@ class RobotClient:
         """
         return self._session_request(
             "move", {"target": target, "timeout_s": timeout_s}, timeout=timeout_s + self.timeout_s
+        )
+
+    def move_to(
+        self, targets: dict[str, float], gripper: float | None = None, timeout_s: float = 10
+    ) -> dict[str, Any]:
+        """Move the gripper in a straight line to a pose, and return how the move ended.
+
+        Needs a server with an `end_effector`; the robot card's `end_effector` lists the workspace. The server
+        solves the joints for every step and refuses the whole move if a step is out of reach.
+
+        Args:
+            targets (`dict[str, float]`):
+                Goal by dimension: `x`, `y`, `z` in metres in the robot's base frame, `pitch` in degrees below
+                horizontal (90 points the gripper straight down) and `roll` in the roll joint's units. Dimensions
+                left out keep their current value.
+            gripper (`float`, *optional*):
+                Gripper target to reach on the way, in its action units.
+            timeout_s (`float`, *optional*, defaults to `10`):
+                Longest the move may take, settling included.
+
+        Returns:
+            `dict`: As `move`, plus the gripper pose reached (`end_effector`) and its distance from the goal
+            position (`error_m`).
+        """
+        return self._session_request(
+            "move_to",
+            {"targets": targets, "gripper": gripper, "timeout_s": timeout_s},
+            timeout=timeout_s + self.timeout_s,
         )
 
     def stop(self) -> dict[str, Any]:

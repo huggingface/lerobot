@@ -54,6 +54,7 @@ from lerobot.utils.constants import ACTION, OBS_STR, SUCCESS
 from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
 from lerobot.utils.robot_utils import precise_sleep
 
+from .kinematics import DIMENSIONS, EndEffectorConfig, GripperKinematics, MoveToRefusedError
 from .protocol import (
     DEFAULT_ENDPOINT,
     PROTOCOL_VERSION,
@@ -122,6 +123,9 @@ class RobotServerConfig:
             Longest a single move may take.
         initial_presence_timeout_s (`float`, *optional*, defaults to `10`):
             How long a new session waits for its client to announce itself before it is closed.
+        end_effector (`EndEffectorConfig`, *optional*):
+            The gripper, its URDF and how it may move. Enables `move_to` and adds the gripper's pose to
+            observations and move results; needs the `kinematics` extra.
     """
 
     robot: RobotConfig
@@ -132,6 +136,7 @@ class RobotServerConfig:
     dataset: DatasetRecordConfig | None = None
     max_move_s: float = 30
     initial_presence_timeout_s: float = 10
+    end_effector: EndEffectorConfig | None = None
 
     def __post_init__(self) -> None:
         """Reject a bad name, rate, move bound, limits or endpoint before the robot connects."""
@@ -146,6 +151,11 @@ class RobotServerConfig:
                 raise ValueError(
                     f"Limits of {joint} need min < max, a positive max_speed and a positive tolerance"
                 )
+        if self.end_effector is not None:
+            ee = self.end_effector
+            unlimited = [a for a in [*ee.joints, ee.roll_joint, ee.gripper] if a and a not in self.limits]
+            if unlimited:
+                raise ValueError(f"end_effector names actions without a limit: {unlimited}")
         if self.dataset is not None and not self.dataset.repo_id:
             raise ValueError("--dataset.repo_id is required to record episodes")
         self.zenoh.validate()
@@ -179,6 +189,7 @@ class RobotServer:
         self.joints = list(self.robot.action_features)
         self.cameras = [key for key, ft in self.robot.observation_features.items() if isinstance(ft, tuple)]
         self.dataset: LeRobotDataset | None = None
+        self.kinematics: GripperKinematics | None = None
         # Set when the robot fails; after that the server sends nothing and refuses every move.
         self.fault: str | None = None
         # The connected client's session, its key prefix and presence signals.
@@ -206,6 +217,8 @@ class RobotServer:
         # Once its waypoints are sent, the move waits for the robot to settle until this monotonic deadline.
         self._move_deadline = 0.0
         self._still_steps = 0
+        # The gripper pose the active move_to aims for, to report how far from it the robot settled.
+        self._move_goal: dict[str, float] | None = None
         # The active episode's task; its last frame waits for the verdict before it is added.
         self._task: str | None = None
         self._last_frame: dict[str, Any] | None = None
@@ -216,6 +229,9 @@ class RobotServer:
         try:
             self.transport.open()
             self._check_robot()
+            if self.config.end_effector is not None:
+                limits = {action: (limit.min, limit.max) for action, limit in self.config.limits.items()}
+                self.kinematics = GripperKinematics(self.config.end_effector, limits)
             self.robot.connect(calibrate=False)
             if not self.robot.is_calibrated:
                 raise RuntimeError(
@@ -297,6 +313,21 @@ class RobotServer:
             },
             "max_move_s": self.config.max_move_s,
             "records_episodes": self.dataset is not None,
+            "end_effector": self._end_effector_card(),
+        }
+
+    def _end_effector_card(self) -> dict[str, Any] | None:
+        """What `move_to` takes: its dimensions, the workspace and the speed, or None without an end effector."""
+        ee = self.config.end_effector
+        if ee is None:
+            return None
+        return {
+            "dimensions": [d for d in DIMENSIONS if d != "roll" or ee.roll_joint is not None],
+            "gripper": ee.gripper,
+            "workspace_min_m": ee.workspace_min_m,
+            "workspace_max_m": ee.workspace_max_m,
+            "max_linear_speed": ee.max_linear_speed,
+            "position_tolerance_m": ee.position_tolerance_m,
         }
 
     def _check_robot(self) -> None:
@@ -469,8 +500,8 @@ class RobotServer:
             raise ProtocolError(ErrorCode.STALE, "Unknown robot session")
         operation = pending.key.removeprefix(self._session_prefix + "/")
         body = message.body
-        if operation == "move":
-            result = self._start_move(body)
+        if operation in ("move", "move_to"):
+            result = self._start_move(body) if operation == "move" else self._start_move_to(body)
             if result is not None:
                 return message.reply(MessageType.ACK, result)
             self._move_query, self._move_request = pending, message
@@ -516,25 +547,35 @@ class RobotServer:
             cameras = self.cameras
         if not isinstance(cameras, list) or not set(cameras) <= set(self.cameras):
             raise ProtocolError(ErrorCode.INCOMPATIBLE, f"Cameras must be a list drawn from {self.cameras}")
-        return {
+        reply = {
             "state": self._state(),
             "target": dict(self._target),
             "images": {camera: self._observation[camera] for camera in cameras},
             "moving": self._move_query is not None,
             **self._observation_ref(),
         }
+        if self.kinematics is not None:
+            reply["end_effector"] = self.kinematics.pose(self._state())
+        return reply
 
-    def _start_move(self, body: dict[str, Any]) -> dict[str, Any] | None:
-        """Plan a move to `body["target"]` under the limits; return a result now, or None once it starts."""
+    def _move_refusal(self, timeout_s: Any) -> dict[str, Any] | None:
+        """Return why no move can start now, or None: a fault, a move already running or a bad `timeout_s`."""
         if self.fault is not None:
             return {"status": MoveStatus.FAULT, "reason": self.fault}
         if self._move_query is not None:
             return _refused("Another move is executing: stop it or wait for its result")
-        target, timeout_s = body.get("target"), body.get("timeout_s", self.config.max_move_s)
-        if not isinstance(target, dict) or not target:
-            return _refused("target must map action names to positions")
         if not isinstance(timeout_s, int | float) or not 0 < timeout_s <= self.config.max_move_s:
             return _refused(f"timeout_s must be in (0, {self.config.max_move_s:g}]")
+        return None
+
+    def _start_move(self, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Plan a move to `body["target"]` under the limits; return a result now, or None once it starts."""
+        target, timeout_s = body.get("target"), body.get("timeout_s", self.config.max_move_s)
+        refusal = self._move_refusal(timeout_s)
+        if refusal is not None:
+            return refusal
+        if not isinstance(target, dict) or not target:
+            return _refused("target must map action names to positions")
         for joint, value in target.items():
             if joint not in self.config.limits:
                 return _refused(f"Unknown action {joint!r}; the robot takes {self.joints}")
@@ -550,14 +591,65 @@ class RobotServer:
         # Enough steps that no action changes faster than its max_speed.
         duration = max(abs(goal[j] - start[j]) / self.config.limits[j].max_speed for j in self.joints)
         steps = max(1, math.ceil(duration * self.config.fps - 1e-9))
-        if steps / self.config.fps > timeout_s:
-            return _refused(
-                f"The move takes {steps / self.config.fps:.2f} s at the speed limits, more than timeout_s"
-            )
-        self._waypoints = [
+        waypoints = [
             {j: start[j] + (goal[j] - start[j]) * step / steps for j in self.joints}
             for step in range(1, steps + 1)
         ]
+        return self._begin_move(waypoints, timeout_s)
+
+    def _start_move_to(self, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Plan a straight-line gripper move to `body["targets"]`; return a result now, or None once it starts."""
+        targets, gripper = body.get("targets", {}), body.get("gripper")
+        timeout_s = body.get("timeout_s", self.config.max_move_s)
+        refusal = self._move_refusal(timeout_s)
+        if refusal is not None:
+            return refusal
+        ee = self.config.end_effector
+        if self.kinematics is None or ee is None:
+            return _refused("This server has no end_effector configured: use move")
+        if not isinstance(targets, dict) or not (targets or gripper is not None):
+            return _refused(f"targets must map some of {list(DIMENSIONS)} to values, or give gripper")
+        for name, value in targets.items():
+            if name not in DIMENSIONS:
+                return _refused(f"Unknown dimension {name!r}; move_to takes {list(DIMENSIONS)}")
+            if not isinstance(value, int | float) or not math.isfinite(value):
+                return _refused(f"{name} target must be a finite number")
+        if gripper is not None and (
+            ee.gripper is None or not isinstance(gripper, int | float) or not math.isfinite(gripper)
+        ):
+            return _refused(
+                "gripper must be a finite number, on a robot whose end_effector names its gripper"
+            )
+        speeds = {action: limit.max_speed for action, limit in self.config.limits.items()}
+        try:
+            waypoints = self.kinematics.plan_move_to(self._target, targets, speeds, self.config.fps)
+        except MoveToRefusedError as refused:
+            return _refused(str(refused))
+        if gripper is not None and ee.gripper is not None:
+            start = self._target[ee.gripper]
+            # Enough steps for the gripper to move within its speed limit; the arm holds its goal meanwhile.
+            needed = math.ceil(abs(gripper - start) * self.config.fps / speeds[ee.gripper] - 1e-9)
+            waypoints += [dict(waypoints[-1]) for _ in range(needed - len(waypoints))]
+            for step, waypoint in enumerate(waypoints, start=1):
+                waypoint[ee.gripper] = start + (gripper - start) * step / len(waypoints)
+        for joint in self.joints:
+            limit = self.config.limits[joint]
+            values = [waypoint[joint] for waypoint in waypoints]
+            if min(values) < limit.min - 1e-6 or max(values) > limit.max + 1e-6:
+                return _refused(f"The move needs {joint} outside its limit [{limit.min:g}, {limit.max:g}]")
+        goal = {**self.kinematics.pose(self._target), **targets}
+        return self._begin_move(waypoints, timeout_s, goal)
+
+    def _begin_move(
+        self, waypoints: list[dict[str, float]], timeout_s: float, goal: dict[str, float] | None = None
+    ) -> dict[str, Any] | None:
+        """Start sending `waypoints`, one per step, unless they take longer than `timeout_s`."""
+        if len(waypoints) / self.config.fps > timeout_s:
+            return _refused(
+                f"The move takes {len(waypoints) / self.config.fps:.2f} s at the speed limits, more than timeout_s"
+            )
+        self._waypoints = waypoints
+        self._move_goal = goal
         self._move_deadline = time.monotonic() + timeout_s
         self._still_steps = 0
         return None
@@ -597,8 +689,8 @@ class RobotServer:
 
     def _end_move(self, result: dict[str, Any]) -> None:
         """Answer the active move, if any, and hold the last target sent."""
-        query, request = self._move_query, self._move_request
-        self._move_query, self._move_request, self._waypoints = None, None, []
+        query, request, goal = self._move_query, self._move_request, self._move_goal
+        self._move_query, self._move_request, self._waypoints, self._move_goal = None, None, [], None
         if query is None or request is None:
             return
         if self._observation:
@@ -608,6 +700,12 @@ class RobotServer:
                 "target": dict(self._target),
                 **self._observation_ref(),
             }
+            if self.kinematics is not None:
+                reached = self.kinematics.pose(self._state())
+                result["end_effector"] = reached
+                if goal is not None:
+                    error = math.dist([reached[d] for d in "xyz"], [goal[d] for d in "xyz"])
+                    result["error_m"] = round(error, 4)
         self._send(query, request.reply(MessageType.ACK, result))
 
     def _start_episode(self, task: Any, seed: Any, clock: Any) -> dict[str, Any]:

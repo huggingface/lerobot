@@ -43,6 +43,7 @@ from lerobot.robots import Robot, RobotConfig
 from lerobot.robots.sim_robot import SimRobotConfig
 from lerobot.transport.protocol import ErrorCode, ProtocolError
 from lerobot.transport.zenoh import ZenohConfig
+from tests.fixtures.arm_urdf import ARM_ACTIONS, ARM_FPS, ARM_START, ARM_URDF, arm_config
 from tests.fixtures.sim_server import free_port, serve_toy
 from tests.fixtures.toy_env import ToyEnvConfig
 
@@ -582,3 +583,45 @@ def test_a_sim_robot_is_judged_by_its_sim_whatever_the_client_claims(zenoh_endpo
         ended = client.end_episode(claim=not success)
     assert ended["verdict"] == {"success": success, "progress": float(x >= 1), "source": "sim"}
     assert ended["claim"] is (not success)
+
+
+def arm_server(endpoint: str, tmp_path, with_end_effector: bool = True) -> RobotServerConfig:
+    """The stub robot set up as the five-joint test arm, with its end effector unless told otherwise."""
+    if with_end_effector:
+        pytest.importorskip("placo")  # IK runs on placo, from the `kinematics` extra
+    urdf = tmp_path / "arm.urdf"
+    urdf.write_text(ARM_URDF)
+    return make_config(
+        endpoint,
+        robot=FollowerStubConfig(joints=tuple(ARM_ACTIONS)),
+        limits={a: JointLimit(min=-160, max=160, max_speed=90, tolerance=0.5) for a in ARM_ACTIONS},
+        fps=ARM_FPS,
+        end_effector=arm_config(urdf) if with_end_effector else None,
+    )
+
+
+def test_move_to_runs_on_the_server_and_reports_where_it_landed(zenoh_endpoint, tmp_path):
+    with running(arm_server(zenoh_endpoint, tmp_path)), RobotClient(zenoh_endpoint) as robot:
+        assert robot.card["end_effector"]["dimensions"] == ["x", "y", "z", "pitch", "roll"]
+        robot.move(ARM_START, timeout_s=10)
+        start = robot.observe(cameras=[])["end_effector"]
+
+        result = robot.move_to({"z": start["z"] - 0.03}, gripper=0.0, timeout_s=10)
+        refused = robot.move_to({"w": 1.0})
+
+    assert result["status"] == MoveStatus.COMPLETED, result.get("reason")
+    assert result["outcome"] == MoveOutcome.REACHED
+    assert result["end_effector"]["z"] == pytest.approx(start["z"] - 0.03, abs=0.005)
+    assert result["error_m"] < 0.005
+    assert result["state"]["gripper.pos"] == pytest.approx(0.0, abs=0.5)
+    assert refused["status"] == MoveStatus.REFUSED and "Unknown dimension" in refused["reason"]
+
+
+def test_move_to_is_refused_without_an_end_effector(zenoh_endpoint, tmp_path):
+    config = arm_server(zenoh_endpoint, tmp_path, with_end_effector=False)
+    with running(config), RobotClient(zenoh_endpoint) as robot:
+        card = robot.card
+        result = robot.move_to({"z": 0.1})
+
+    assert card["end_effector"] is None
+    assert result["status"] == MoveStatus.REFUSED and "no end_effector" in result["reason"]
