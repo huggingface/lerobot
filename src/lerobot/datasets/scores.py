@@ -455,6 +455,11 @@ def _get_scores_path(dataset: LeRobotDataset, name: str, *, download: bool, toke
     searched = str(path)
     if download:
         root = Path(dataset.root)
+        subfolder = dataset.meta.subfolder
+        if subfolder:
+            # The local copy of the repository, which holds the dataset in its subfolder.
+            root = root.parents[subfolder.count("/")]
+        path_in_repo = path.relative_to(root).as_posix()
         in_snapshot = root.parent.name == "snapshots" and root.is_relative_to(HF_LEROBOT_HUB_CACHE)
         location = {"cache_dir": HF_LEROBOT_HUB_CACHE} if in_snapshot else {"local_dir": root}
         revision = root.name if in_snapshot else dataset.revision
@@ -463,12 +468,12 @@ def _get_scores_path(dataset: LeRobotDataset, name: str, *, download: bool, toke
                 dataset.repo_id,
                 repo_type="dataset",
                 revision=revision,
-                allow_patterns=[f"{SCORES_DIR}/{path.name}"],
+                allow_patterns=[path_in_repo],
                 token=token,
                 **location,
             )
         )
-        path = downloaded_root / SCORES_DIR / path.name
+        path = downloaded_root / path_in_repo
         searched += f" or hf://datasets/{dataset.repo_id} at revision {revision}"
     if not path.is_file():
         raise FileNotFoundError(
@@ -736,6 +741,8 @@ def push_scores_to_hub(
         raise FileNotFoundError(f"Score {name!r} does not exist")
 
     path_in_repo = f"{SCORES_DIR}/{local_path.name}"
+    if dataset.meta.subfolder:
+        path_in_repo = f"{dataset.meta.subfolder}/{path_in_repo}"
     hub_api = HfApi()
     if not overwrite and hub_api.file_exists(
         dataset.repo_id, path_in_repo, repo_type="dataset", revision=branch
