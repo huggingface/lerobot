@@ -198,10 +198,11 @@ class DM05TokenizerProcessorStep(ObservationProcessorStep):
         if missing := [key for key in image_keys if key not in observation]:
             present = sorted(key for key in observation if key.startswith(OBS_IMAGES))
             raise ValueError(f"DM05 expects images at {missing}; the observation has {present}.")
+        if self.memory_frames and self.memory_image_key not in image_keys:
+            raise ValueError("DM05-MEM requires memory_image_key to name an active camera.")
         image_batches = []
         history_images = None
         valid_history = None
-        remember_current_image = False
 
         def letterbox(images: torch.Tensor) -> torch.Tensor:
             images = images.float().div(255) if not images.is_floating_point() else images
@@ -217,23 +218,17 @@ class DM05TokenizerProcessorStep(ObservationProcessorStep):
             if images.ndim == 3:
                 images = images.unsqueeze(0)
             if self.memory_frames and key == self.memory_image_key:
-                if images.ndim == 4 and state.shape[0] == 1 and images.shape[0] == self.memory_frames + 1:
-                    images = images.unsqueeze(0)
-                    if (pad := observation.get(f"{key}_is_pad")) is not None and pad.ndim == 1:
-                        observation[f"{key}_is_pad"] = pad.unsqueeze(0)
-                if images.ndim == 5:
-                    if images.shape[1] != self.memory_frames + 1:
-                        raise ValueError("DM05-MEM dataset history length differs from memory_frames.")
-                    pad = observation.get(f"{key}_is_pad")
-                    if pad is None or tuple(pad.shape) != tuple(images.shape[:2]):
-                        raise ValueError("DM05-MEM dataset history requires a matching _is_pad mask.")
-                    valid_history = ~pad[:, :-1].to(torch.bool)
-                    history_images = letterbox(images[:, :-1][valid_history])
-                    images = images[:, -1]
-                elif images.ndim == 4:
-                    remember_current_image = True
-                else:
-                    raise ValueError("DM05-MEM expects its main camera as [B,T,C,H,W] or [B,C,H,W].")
+                # The config's training sampler and inference deltas window this camera: [B, T, C, H, W].
+                pad = observation.get(f"{key}_is_pad")
+                if images.ndim != 5 or images.shape[1] != self.memory_frames + 1:
+                    raise ValueError(
+                        f"DM05-MEM expects {key!r} as [B,{self.memory_frames + 1},C,H,W], got {tuple(images.shape)}."
+                    )
+                if pad is None or tuple(pad.shape) != tuple(images.shape[:2]):
+                    raise ValueError("DM05-MEM history requires a matching _is_pad mask.")
+                valid_history = ~pad[:, :-1].to(torch.bool)
+                history_images = letterbox(images[:, :-1][valid_history])
+                images = images[:, -1]
             if images.ndim != 4 or images.shape[0] != state.shape[0]:
                 raise ValueError(
                     f"DM05 expects images [B,C,H,W] with B={state.shape[0]} at {key!r}, "
@@ -260,32 +255,20 @@ class DM05TokenizerProcessorStep(ObservationProcessorStep):
             for index in range(batch_size)
         ]
         tokenized = self.tokenization.tokenize_robot_batch(samples)
-        if self.memory_frames:
-            memory_image_key = self.memory_image_key
-            if memory_image_key is None or memory_image_key not in image_keys:
-                raise ValueError("DM05-MEM requires memory_image_key to name an active camera.")
+        if valid_history is not None and history_images is not None:
             history_pixels = None
-            if history_images is not None and history_images.shape[0]:
+            if history_images.shape[0]:
                 history_pixels = self._load_processor().image_processor(
                     images=list(history_images), return_tensors="pt", do_rescale=False
                 )["pixel_values"]
-            if valid_history is not None:
-                tokenized = fill_memory_slots(
-                    tokenized, valid_history.to(device=tokenized["input_ids"].device), history_pixels
-                )
-            if remember_current_image:
-                pixels = tokenized["pixel_values"]
-                if pixels.shape[0] != batch_size * len(image_keys):
-                    raise ValueError("DM05-MEM requires one preprocessed image per camera and frame.")
-                camera_index = image_keys.index(memory_image_key)
-                tokenized["history_current_pixel_values"] = pixels[camera_index :: len(image_keys)]
+            tokenized = fill_memory_slots(
+                tokenized, valid_history.to(device=tokenized["input_ids"].device), history_pixels
+            )
         device = image_batches[0].device
         return {
             **observation,
             **{
-                f"{MODEL_INPUT_PREFIX}{key}": (
-                    value if key == "history_current_pixel_values" else value.to(device)
-                )
+                f"{MODEL_INPUT_PREFIX}{key}": value.to(device)
                 for key, value in tokenized.items()
                 if value is not None
             },

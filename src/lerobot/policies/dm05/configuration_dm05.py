@@ -285,8 +285,16 @@ class DM05Config(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        return FrameSampler(Deltas(action=range(self.chunk_size)), drop_last=self.drop_n_last_frames)
+        deltas = Deltas(observation=self._memory_window(), action=range(self.chunk_size))
+        return FrameSampler(deltas, drop_last=self.drop_n_last_frames)
 
     @property
     def inference_deltas(self) -> Deltas:
-        return Deltas()
+        return Deltas(observation=self._memory_window())
+
+    def _memory_window(self) -> dict[str, range]:
+        """DM05-MEM reads ``memory_frames`` past frames of its main camera, ``memory_stride`` apart."""
+        if not self.use_memory:
+            return {}
+        assert self.memory_image_key is not None
+        return {self.memory_image_key: range(-self.memory_frames * self.memory_stride, 1, self.memory_stride)}

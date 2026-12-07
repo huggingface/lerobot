@@ -255,8 +255,10 @@ def test_dm05_memory_real_forward_backward_and_checkpoint_roundtrip(tmp_path, mo
     assert vision_grad is not None and torch.isfinite(vision_grad).all() and vision_grad.abs().sum() > 0
     assert policy.model.model.action_out_proj.weight.grad is not None
 
+    policy.config.diffusion_steps = 1
     noise = torch.randn(1, 2, 3)
-    expected = post(policy.predict_action_chunk(pre(dict(observation)), noise=noise, diffusion_steps=1))
+    inference = pre(dict(observation))
+    expected = post({**inference, **policy.predict_action_chunk({**inference, NOISE: noise})})[ACTION]
     checkpoint = tmp_path / "checkpoint"
     policy.save_pretrained(checkpoint)
     pre.save_pretrained(checkpoint, config_filename=f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json")
@@ -274,9 +276,80 @@ def test_dm05_memory_real_forward_backward_and_checkpoint_roundtrip(tmp_path, mo
         torch.testing.assert_close(
             restored[f"{MODEL_INPUT_PREFIX}{key}"], batch[f"{MODEL_INPUT_PREFIX}{key}"]
         )
-    actual = loaded_post(reloaded.predict_action_chunk(restored, noise=noise, diffusion_steps=1))
+    reloaded.config.diffusion_steps = 1
+    actual = loaded_post({**restored, **reloaded.predict_action_chunk({**restored, NOISE: noise})})[ACTION]
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert torch.isfinite(actual).all()
+
+
+@pytest.mark.dataset
+def test_dm05_memory_inference_batches_are_the_training_samples(tmp_path, empty_lerobot_dataset_factory):
+    """At every chunk boundary DM05-MEM tokenizes the history a dataset sample holds at that frame."""
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    camera, frames = "observation.images.front", 10
+    processor_path = tmp_path / "processor"
+    _save_tiny_real_processor(processor_path, memory=True)
+    config = _dm05_config(
+        use_memory=True,
+        memory_image_key=camera,
+        memory_frames=2,
+        memory_stride=2,
+        diffusion_steps=1,
+        core_config=_tiny_core_config().to_dict(),
+        processor_name_or_path=str(processor_path),
+        dtype=torch.float32,
+    )
+    config.max_state_dim = config.max_action_dim = 4
+    names = ["a", "b", "c"]
+    features = {
+        OBS_STATE: {"dtype": "float32", "shape": (3,), "names": names},
+        camera: {"dtype": "image", "shape": (3, 16, 16), "names": ["channels", "height", "width"]},
+        ACTION: {"dtype": "float32", "shape": (3,), "names": names},
+    }
+    dataset = empty_lerobot_dataset_factory(root=tmp_path / "ds", features=features, use_videos=False)
+    for _ in range(frames):
+        image = torch.rand(3, 16, 16)
+        dataset.add_frame({OBS_STATE: torch.zeros(3), camera: image, ACTION: torch.zeros(3), "task": "pick"})
+    dataset.save_episode()
+    dataset.finalize()
+    loaded = LeRobotDataset(dataset.repo_id, root=dataset.root, sampler=config.training_sampler)
+
+    policy = DM05Policy(config)
+    stats = {key: {"q01": [-1.0] * 3, "q99": [1.0] * 3} for key in (OBS_STATE, ACTION)}
+    pre, post = make_dm05_pre_post_processors(config, stats)
+    batches = []
+    predict = policy.predict_action_chunk
+    policy.predict_action_chunk = lambda batch: batches.append(batch) or predict(batch)
+    engine = SyncInferenceEngine(policy, pre, post)
+    calls = []
+    for t in range(len(loaded)):  # the sampler drops the frames whose chunk ends past the episode
+        if not engine.queued_actions:
+            calls.append(t)
+        sample = loaded[t]
+        engine.step(
+            {OBS_STATE: sample[OBS_STATE][None], camera: sample[camera][-1][None], "task": ["pick"]}, t
+        )
+
+    assert calls == list(range(0, len(loaded), 2))
+    for t, batch in zip(calls, batches, strict=True):
+        sample = loaded[t]
+        expected = pre(
+            {
+                OBS_STATE: sample[OBS_STATE][None],
+                camera: sample[camera][None],  # offsets -4, -2, 0
+                f"{camera}_is_pad": sample[f"{camera}_is_pad"][None],
+                "task": [sample["task"]],
+            }
+        )
+        assert (
+            batch[f"{MODEL_INPUT_PREFIX}history_mask"].sum() == 16 * (~sample[f"{camera}_is_pad"][:-1]).sum()
+        )
+        for key in ("input_ids", "attention_mask", "history_mask", "history_pixel_values", "pixel_values"):
+            name = f"{MODEL_INPUT_PREFIX}{key}"
+            assert (name in batch) == (name in expected), (t, key)
+            if name in batch:
+                torch.testing.assert_close(batch[name], expected[name], atol=0, rtol=0)
 
 
 def test_dm05_config_defaults_and_validation(monkeypatch, tmp_path):
