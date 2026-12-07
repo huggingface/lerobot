@@ -72,6 +72,8 @@ jobs:
       - name: Profile ${{ matrix.policy }}
         env:
           POLICY: ${{ matrix.policy }}
+          # Some policies start from gated checkpoints.
+          HF_TOKEN: ${{ secrets.LEROBOT_HF_USER }}
           MODE: ${{ inputs.mode || 'both' }}
           TRACE: ${{ inputs.trace || 'false' }}
           PROFILE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
