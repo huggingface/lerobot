@@ -155,6 +155,105 @@ Each successful action refreshes the bounded hold. If the recording, policy, or 
 
 `stop()` ends this adapter's command while keeping MOVE balancing active. `disconnect()` lets the SDK send its final zero and closes cameras, including after a lost link or partial connection failure. Neither operation calls STAND or DAMP: DAMP removes actuator support, and STAND does not balance. Follow Menlo's supported shutdown procedure to put the robot away.
 
+## Local simulation
+
+Use `--robot.host=albert.simulation` in place of `albert.local` (or an IP address) to run
+Asimov locally. The standard robot factory selects the simulator without requiring the Menlo SDK
+or opening robot connections. Any `<name>.simulation` host works; no DNS entry, Manager profile,
+robot, or separate simulator process is needed. Install the optional simulation dependencies:
+
+```bash
+uv sync --locked --extra asimov-sim --extra core_scripts
+```
+
+Then launch keyboard teleoperation with a following overview camera in Rerun:
+
+```bash
+uv run --locked lerobot-teleoperate \
+  --robot.type=asimov --robot.host=albert.simulation \
+  --robot.max_linear_velocity=0.4 --robot.max_lateral_velocity=0.4 --robot.max_angular_velocity=45 \
+  --robot.cameras='{overview: {type: asimov, width: 640, height: 480}}' \
+  --teleop.type=composite --teleop.base.type=keyboard \
+  --teleop.mapping.type=keyboard --teleop.mapping.layout=azerty \
+  --teleop.mapping.linear_speeds='[0.4]' --teleop.mapping.angular_speeds='[45]' \
+  --fps=30 --display_data=true
+```
+
+This example uses AZERTY: `z`/`s` forward/backward, `q`/`d` left/right, `w`/`x` rotation.
+Choose `layout=qwerty` for the default keyboard layout. Gamepad teleoperation uses the same
+composite mapping as hardware; install `--extra gamepad` and select the gamepad options above.
+The requested velocities are inputs to a learned walking controller, not guaranteed motion.
+In particular, small lateral and yaw commands can produce very little travel; the example
+uses 0.4 m/s and 45 deg/s within Asimov's physical command caps to make these directions visible.
+
+For a local recording, the following command writes two episodes with both camera views and
+never uploads them:
+
+```bash
+uv run --locked lerobot-record \
+  --robot.type=asimov --robot.host=albert.simulation \
+  --robot.max_linear_velocity=0.4 --robot.max_lateral_velocity=0.4 --robot.max_angular_velocity=45 \
+  --robot.cameras='{front: {type: asimov, width: 640, height: 480}, overview: {type: asimov, width: 640, height: 480}}' \
+  --teleop.type=composite --teleop.base.type=keyboard \
+  --teleop.mapping.type=keyboard --teleop.mapping.layout=azerty \
+  --teleop.mapping.linear_speeds='[0.4]' --teleop.mapping.angular_speeds='[45]' \
+  --dataset.repo_id=local/asimov-simulation --dataset.root=./outputs/asimov-simulation \
+  --dataset.single_task='Walk on a flat floor' --dataset.fps=30 \
+  --dataset.num_episodes=2 --dataset.episode_time_s=20 --dataset.reset_time_s=0 \
+  --dataset.push_to_hub=false --dataset.rgb_encoder.vcodec=h264 --display_data=true
+```
+
+Choose a fresh output directory for each run. `front` is a synthetic head camera and `overview`
+is a following external camera; both return RGB at the configured dimensions. Rendering needs a
+working MuJoCo OpenGL backend (on headless Linux, configure EGL or OSMesa as appropriate).
+Without cameras the physics and ONNX controller run on CPU without a graphics context.
+
+The first connection downloads pinned XML/meshes and an ONNX policy from the public Hub, then
+reuses the Hugging Face cache. It does not execute downloaded Python, pickle, or YAML code.
+The model is [Asimov 1 25-DOF, revision 1b184a0](https://huggingface.co/datasets/lerobot/robot-urdfs/tree/1b184a0e9ea822b8f8bfd1382f3ae0b28e1bfad3/asimov/asimov_1_25dof),
+whose source design is CERN-OHL-S-2.0; the model files are not vendored here.
+The controller is [Menlo's October 26 lower-body 27-DOF export, revision f6a20ff](https://huggingface.co/Menlo/asimov1-locomotion-26-10-26-lower-body-27dof/tree/f6a20fffeed1acabc6aac2a6df80dcf748df14aa).
+Its 12 leg outputs are transferred onto the 25-DOF model, with the upper body held at a fixed
+rest pose. This is a reduced-body transfer, not a reconstruction of its training environment
+or the controller shipped in Robot OS. The simulator validates the policy's joint order,
+observation/action dimensions, and control rate before using it.
+
+The simulator advances free-base MuJoCo physics at 200 Hz, with torque-limited PD tracking
+and ONNX inference at 50 Hz. It does not move the base by integrating the commanded velocity.
+Outer rates of 30, 50, and 60 Hz are supported: set `--robot.simulation_fps` to match `--fps`
+or `--dataset.fps` (all default to 30 here). At 30/60 Hz, observation times lie within half a
+physics tick (2.5 ms) of the nominal sample grid. A slow rendering/recording loop slows simulated
+time; it does not skip physics. A stalled caller freezes the world, so hardware watchdog and
+command-expiry behavior are not simulated.
+
+Actions and the 37 scalar observation names match hardware, including degree/s yaw commands,
+radian joint positions, and pelvis IMU readings. Ankle pitch/roll are converted to the motor
+A/B coordinates used by the SDK. `mode=2` and `faulted=0` mean an active simulation; a fall
+sets `mode=5`, `faulted=1` and ends the episode. Episodes also end after 600 simulated seconds.
+Recording resets between episodes, teleoperation resets after an episode ends, and Python
+callers can use `robot.start_episode()` to reset pose and controller history.
+
+Python callers should use `make_robot_from_config(AsimovConfig(host="albert.simulation"))`.
+The same environment is available through `--robot.type=sim --robot.env.type=asimov_sim`,
+with `robot.env.fps`, `robot.env.cameras` (name to `[width, height]`), and
+`robot.env.velocity_limits` options. The Asimov host adapter additionally clamps partial
+command dictionaries and records the sent velocities using the hardware adapter's contract.
+
+This initial environment is an empty flat floor with idealized sensing, no latency, noise,
+domain randomization, objects, task rewards, or success criteria. It is useful for exercising
+teleoperation and dataset plumbing; it does not establish policy transfer to the physical robot.
+
+To run the opt-in physics tests (downloads the pinned assets) and camera recording tests:
+
+```bash
+LEROBOT_TEST_ASIMOV_SIM=1 LEROBOT_TEST_ASIMOV_RENDER=1 uv run --locked \
+  --extra test --extra asimov-sim --extra core_scripts \
+  pytest tests/sim/integrations/test_asimov_sim.py -q
+```
+
+Omit `LEROBOT_TEST_ASIMOV_RENDER=1` to skip OpenGL/encoding. With neither variable set,
+the offline routing, configuration, and feature-contract checks still run.
+
 ## Validation
 
 ```bash

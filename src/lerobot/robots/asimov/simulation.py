@@ -18,14 +18,11 @@ import math
 
 from lerobot.envs.configs import AsimovSimEnvConfig
 from lerobot.lerobot_types import RobotAction
-from lerobot.processor.base_input_mapping import BaseInputMappingStep
-from lerobot.processor.gamepad_base_processor import GamepadToBaseActionProcessorStep
-from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.utils.decorators import check_if_not_connected
 
 from ..sim_robot import SimRobot, SimRobotConfig
-from .constants import BASE_ACTIONS
 from .config_asimov import AsimovConfig
+from .constants import BASE_ACTIONS
 
 
 def is_simulation_host(host: str) -> bool:
@@ -34,7 +31,7 @@ def is_simulation_host(host: str) -> bool:
 
 
 class AsimovSimRobot(SimRobot):
-    """The Asimov command limits and teleop defaults around the shared simulation lifecycle."""
+    """The Asimov command limits around the shared simulation lifecycle."""
 
     record_sent_action = True
 
@@ -58,13 +55,6 @@ class AsimovSimRobot(SimRobot):
                 ),
             )
         )
-
-    def default_base_input_mapping(self, input_type: str) -> BaseInputMappingStep | None:
-        if input_type == "keyboard":
-            return KeyboardToBaseActionProcessorStep(linear_speeds=(0.3,), angular_speeds=(30.0,))
-        if input_type == "gamepad":
-            return GamepadToBaseActionProcessorStep(linear_speed=0.3, angular_speed=30.0)
-        return None
 
     @check_if_not_connected
     def send_action(self, action: RobotAction) -> RobotAction:

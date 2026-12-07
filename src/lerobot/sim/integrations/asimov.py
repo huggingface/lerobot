@@ -209,15 +209,26 @@ class AsimovEnv(gym.Env):
             }
         }
         if (
-            meta["joint_names"] != list(JOINT_NAMES[:12])
-            or meta["obs_dim"] != 45
-            or meta["action_dim"] != 12
-            or meta["sim_dt"] != 0.005
-            or meta["decimation"] != 4
+            meta.get("joint_names") != list(JOINT_NAMES[:12])
+            or meta.get("obs_dim") != 45
+            or meta.get("action_dim") != 12
+            or meta.get("sim_dt") != 0.005
+            or meta.get("decimation") != 4
+            or not {"action_scale", "action_clip", "action_offset"} <= meta.keys()
         ):
             raise ValueError("The pinned Asimov policy does not match the simulation controller.")
-        self.input_name = self.session.get_inputs()[0].name
-        self.scale = np.array(meta["action_scale"])
+        inputs, outputs = self.session.get_inputs(), self.session.get_outputs()
+        if (
+            len(inputs) != 1
+            or inputs[0].shape != [1, 45]
+            or inputs[0].type != "tensor(float)"
+            or len(outputs) != 1
+            or outputs[0].shape != [1, 12]
+            or outputs[0].type != "tensor(float)"
+        ):
+            raise ValueError("The Asimov policy must map float32 [1, 45] observations to [1, 12] actions.")
+        self.input_name = inputs[0].name
+        self.scale = np.array(meta["action_scale"], dtype=np.float64)
         self.clip = np.array(
             [
                 [(-np.inf if lo is None else lo), (np.inf if hi is None else hi)]
@@ -227,6 +238,16 @@ class AsimovEnv(gym.Env):
         self.rest = np.array(
             meta["action_offset"] + [-0.25, -0.05, 0.0, 0.4, 0.0, 0.25, 0.05, 0.0, -0.4, 0.0, 0.0, 0.0, 0.0]
         )
+        if (
+            self.scale.shape != (12,)
+            or not np.isfinite(self.scale).all()
+            or self.rest.shape != (25,)
+            or not np.isfinite(self.rest).all()
+            or self.clip.shape != (12, 2)
+            or np.isnan(self.clip).any()
+            or np.any(self.clip[:, 0] > self.clip[:, 1])
+        ):
+            raise ValueError("Invalid Asimov controller action scale, offset or limits.")
         spec = mujoco.MjSpec.from_file(str(xml))
         spec.option.timestep = 0.005
         for actuator in list(spec.actuators):
@@ -236,15 +257,25 @@ class AsimovEnv(gym.Env):
             joint.armature, joint.frictionloss = armature, friction
             joint.actfrcrange = (-effort, effort)
             actuator = spec.add_actuator(name=name, target=name, trntype=mujoco.mjtTrn.mjTRN_JOINT)
-            actuator.set_to_motor()
+            # A fixed unit gain and no bias implement a torque motor, including on MuJoCo 3.3.
+            actuator.gaintype = mujoco.mjtGain.mjGAIN_FIXED
+            actuator.biastype = mujoco.mjtBias.mjBIAS_NONE
+            actuator.gainprm[0] = 1.0
             actuator.ctrllimited = mujoco.mjtLimited.mjLIMITED_TRUE
             actuator.ctrlrange = (-effort, effort)
         spec.body("neck_pitch_link").add_camera(
             name="front", pos=(0.09, 0.0, 0.06), xyaxes=(0.0, -1.0, 0.0, 0.0, 0.0, 1.0), fovy=90.0
         )
         self.model = spec.compile()
-        self.model.jnt_stiffness[:] = 0.
-        self.model.dof_damping[:] = 0.
+        # Respect requested image sizes beyond the XML's default offscreen framebuffer.
+        self.model.vis.global_.offwidth = max(
+            self.model.vis.global_.offwidth, *(w for w, _ in self.cameras.values()), 1
+        )
+        self.model.vis.global_.offheight = max(
+            self.model.vis.global_.offheight, *(h for _, h in self.cameras.values()), 1
+        )
+        self.model.jnt_stiffness[:] = 0.0
+        self.model.dof_damping[:] = 0.0
         self.data = mujoco.MjData(self.model)
         self.qids = np.array([self.model.joint(name).qposadr[0] for name in JOINT_NAMES])
         self.vids = np.array([self.model.joint(name).dofadr[0] for name in JOINT_NAMES])
