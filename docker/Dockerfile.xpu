@@ -189,12 +189,12 @@ RUN uv pip install \
 # ------------------------------------------------------------------------------
 # Validate the installed software stack.
 # ------------------------------------------------------------------------------
-RUN python -c "\
+RUN python3 -c "\
 import torch, torchvision, torchaudio; \
 print('torch', torch.__version__); \
 print('torchvision', torchvision.__version__); \
 print('torchaudio', torchaudio.__version__); \
-assert hasattr(torch, 'xpu'), 'XPU backend missing'; \
+assert torch.xpu._is_compiled(), 'PyTorch was installed without XPU support'; \
 import av; print('pyav OK'); \
 print('XPU torch stack OK')"
 
