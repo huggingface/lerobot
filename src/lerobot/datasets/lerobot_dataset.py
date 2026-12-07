@@ -40,6 +40,7 @@ from .storage import (
     make_dataset_reader,
 )
 from .utils import (
+    SCORES_DIR,
     create_lerobot_dataset_card,
     get_safe_version,
     is_valid_version,
@@ -720,7 +721,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 "the data files are not managed by LeRobotDataset."
             )
         subfolder = self.meta.subfolder
-        ignore_patterns = ["images/"]
+        # Hidden entries under scores/ are unpublished parts of an interrupted scoring run.
+        ignore_patterns = ["images/", f"{SCORES_DIR}/.*"]
         if not push_videos:
             ignore_patterns.append("videos/")
 
@@ -771,17 +773,20 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
     def _download(self, download_videos: bool = True, *, token: str | bool | None = None) -> None:
         """Downloads the dataset from the given 'repo_id' at the provided version."""
-        ignore_patterns = None if download_videos else "videos/"
+        subfolder = self.meta.subfolder
+        prefix = f"{subfolder}/" if subfolder else ""
+        # Scores are fetched by name when a consumer explicitly loads them.
+        ignore_patterns = [f"{prefix}{SCORES_DIR}/"]
+        if not download_videos:
+            ignore_patterns.append(f"{prefix}videos/")
         files = None
         token_kwargs = {} if token is None else {"token": token}
         # Only the default format downloads data; __init__ builds its DatasetReader before _download.
         reader = cast(DatasetReader, self.reader)
         if self.episodes is not None:
-            files = reader.get_episodes_file_paths()
-        subfolder = self.meta.subfolder
-        if subfolder is not None:
-            files = [f"{subfolder}/{path}" for path in files] if files is not None else [f"{subfolder}/"]
-            ignore_patterns = None if download_videos else f"{subfolder}/videos/"
+            files = [f"{prefix}{path}" for path in reader.get_episodes_file_paths()]
+        elif subfolder:
+            files = [prefix]
 
         if self._requested_root is None:
             self.meta.root = Path(
