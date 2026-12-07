@@ -19,9 +19,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, TypeVar
 
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, constants as hf_constants
 from huggingface_hub.utils import validate_hf_hub_args
 
+from . import constants
 from .constants import CHECKPOINTS_DIR
 
 T = TypeVar("T", bound="HubMixin")
@@ -69,6 +70,21 @@ def validate_dataset_subfolder(subfolder: str | None) -> None:
             f"subfolder={subfolder!r} must be a relative POSIX path "
             "without leading or trailing '/', backslashes, '.', '..' or empty segments."
         )
+
+
+def is_hub_snapshot_cache_path(path: str | Path) -> bool:
+    """Return whether ``path`` lives inside a read-only Hub snapshot cache."""
+    resolved = Path(path).expanduser().resolve()
+    cache_roots = (
+        constants.HF_LEROBOT_HUB_CACHE.expanduser().resolve(),
+        Path(hf_constants.HF_HUB_CACHE).expanduser().resolve(),
+    )
+    if any(resolved == root or root in resolved.parents for root in cache_roots):
+        return True
+    for candidate in (resolved, *resolved.parents):
+        if candidate.parent.name == "snapshots" and candidate.parent.parent.name.startswith("datasets--"):
+            return True
+    return False
 
 
 # Sharded-training resume artifacts (torch DCP shard dirs + shard files). Published model repos
