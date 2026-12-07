@@ -140,7 +140,7 @@ Each successful action refreshes the bounded hold. If the recording, policy, or 
 ## Validation
 
 ```bash
-uv run --locked --extra test pytest \
+uv run --locked --extra test --extra asimov --extra core_scripts --extra gamepad pytest \
   tests/robots/test_asimov.py \
   tests/robots/test_asimov_sdk.py \
   tests/teleoperators/test_keyboard_base.py \
@@ -151,4 +151,4 @@ The hardware-mocked tests include keyboard and gamepad recording through the rea
 
 Keyboard and gamepad recordings have also been uploaded from a physical Asimov 1 running Robot OS 0.2.4, and the onboard RGB stream has been read at 640×480. A complete physical locomotion recording with onboard video and upload still needs operator validation. Those checks do not establish locomotion tracking accuracy or recorded-policy performance.
 
-With `--extra asimov`, also run `tests/robots/test_asimov_sdk.py` to exercise the real SDK's command clamping, timed expiry, and close behavior over an in-memory transport.
+`tests/robots/test_asimov_sdk.py` exercises the real SDK's command clamping, timed expiry, and close behavior over an in-memory transport. It skips when the `asimov` extra is absent.
