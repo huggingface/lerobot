@@ -167,6 +167,48 @@ def test_features_and_factory_before_connection(setup_robot):
     env.sdk.Robot.assert_not_called()
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_recording_camera_waits_for_fresh_frame_after_stall(
+    setup_robot: SimpleNamespace, recovers: bool
+) -> None:
+    env = setup_robot
+    camera_config = AsimovCameraConfig(width=4, height=2, read_timeout_s=1.5)
+    camera = AsimovCamera(camera_config)
+    env.cameras["front"] = camera
+    pixels = np.full((2, 4, 3), 100, dtype=np.uint8)
+    fresh = SimpleNamespace(encoding="rgb8", width=4, height=2, age_s=0.01, to_numpy=lambda: pixels)
+    env.client.camera.photo.return_value = fresh
+    env.sdk.ConnectionConfig.from_environment.return_value = SimpleNamespace(livekit=object())
+    robot = env.make(cameras={"front": camera_config})
+    robot.connect()
+    env.client.camera.latest.return_value = SimpleNamespace(age_s=1.0)
+    env.client.camera.photo.reset_mock()
+
+    def next_frame(*, timeout: float):
+        assert timeout == 1.5
+        if not recovers:
+            raise TimeoutError("stream stopped")
+        env.state.gyro = (0.0, 0.0, 0.7)
+        return fresh
+
+    env.client.camera.photo.side_effect = next_frame
+    if recovers:
+        observation = robot.get_observation()
+        np.testing.assert_array_equal(observation["front"], pixels)
+        assert observation["imu.gyro.z"] == 0.7
+    else:
+        with pytest.raises(TimeoutError, match="stream stopped"):
+            robot.get_observation()
+    env.client.camera.photo.assert_called_once_with(timeout=1.5)
+    env.client.set_velocity.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf")])
+def test_onboard_camera_rejects_invalid_read_timeout(timeout: float) -> None:
+    with pytest.raises(ValueError, match="read_timeout_s"):
+        AsimovCameraConfig(read_timeout_s=timeout)
+
+
 def test_connection_observes_without_changing_mode(setup_robot):
     env = setup_robot
     env.state.mode = 0  # DAMP can be observed, but not driven.

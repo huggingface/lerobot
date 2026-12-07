@@ -38,12 +38,16 @@ class AsimovCameraConfig(CameraConfig):
     width: int = 640
     height: int = 480
     connect_timeout_s: float = 5.0
+    # Allow a brief LiveKit stall to recover without recording a stale image.
+    read_timeout_s: float = 2.0
 
     def __post_init__(self) -> None:
         if any(value <= 0 for value in (self.fps, self.width, self.height)):
             raise ValueError("Asimov camera fps, width and height must be positive.")
         if not isfinite(self.connect_timeout_s) or self.connect_timeout_s <= 0:
             raise ValueError("Asimov camera connect_timeout_s must be finite and positive.")
+        if not isfinite(self.read_timeout_s) or self.read_timeout_s <= 0:
+            raise ValueError("Asimov camera read_timeout_s must be finite and positive.")
 
 
 class AsimovCamera(Camera):
@@ -102,7 +106,7 @@ class AsimovCamera(Camera):
         return self._pixels(self._stream.photo(timeout=timeout_ms / 1000))
 
     def read(self) -> NDArray[np.uint8]:
-        return self.async_read(timeout_ms=self.config.connect_timeout_s * 1000)
+        return self.async_read(timeout_ms=self.config.read_timeout_s * 1000)
 
     def disconnect(self) -> None:
         self._stream = None  # The robot owns and closes the shared SDK connection.

@@ -211,11 +211,23 @@ class Asimov(Robot):
     @check_if_not_connected
     def get_observation(self) -> RobotObservation:
         observation = self._observation_from_state(self._get_state())
+        waited_for_camera = False
         for name, camera in self.cameras.items():
             if getattr(camera, "use_rgb", True):
-                observation[name] = camera.read_latest()
+                try:
+                    observation[name] = camera.read_latest()
+                except TimeoutError:
+                    if not isinstance(camera, AsimovCamera):
+                        raise
+                    # LiveKit may briefly stall. Wait for a new frame rather than save
+                    # the stale one; no commands are refreshed during this bounded wait.
+                    observation[name] = camera.read()
+                    waited_for_camera = True
             if isinstance(camera, DepthCamera) and camera.use_depth:
                 observation[f"{name}_depth"] = camera.read_latest_depth()
+        if waited_for_camera:
+            # A recovered image must not be paired with state from before the wait.
+            observation.update(self._observation_from_state(self._get_state()))
         return observation
 
     @check_if_not_connected
