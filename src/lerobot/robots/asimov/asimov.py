@@ -29,6 +29,7 @@ from lerobot.utils.import_utils import _menlo_sdk_available, require_package
 from ..robot import Robot
 from .camera_asimov import AsimovCamera
 from .config_asimov import AsimovConfig
+from .constants import ASIMOV_JOINTS as ASIMOV_JOINTS, BASE_ACTIONS as BASE_ACTIONS
 
 if TYPE_CHECKING or _menlo_sdk_available:
     import menlo.asimov as menlo
@@ -36,37 +37,6 @@ else:
     menlo = None
 
 logger = logging.getLogger(__name__)
-
-# Fixed before connecting so dataset features can be built offline. Names/order from
-# menlo-sdk 0.1.0, menlo/asimov/robots.py: ASIMOV_1_BIPED_JOINTS.
-ASIMOV_JOINTS = (
-    "L_Hip_Pitch",
-    "L_Hip_Roll",
-    "L_Hip_Yaw",
-    "L_Knee",
-    "L_Ankle_A",
-    "L_Ankle_B",
-    "R_Hip_Pitch",
-    "R_Hip_Roll",
-    "R_Hip_Yaw",
-    "R_Knee",
-    "R_Ankle_A",
-    "R_Ankle_B",
-    "L_Shoulder_Pitch",
-    "L_Shoulder_Roll",
-    "L_Shoulder_Yaw",
-    "L_Elbow",
-    "L_Wrist_Yaw",
-    "R_Shoulder_Pitch",
-    "R_Shoulder_Roll",
-    "R_Shoulder_Yaw",
-    "R_Elbow",
-    "R_Wrist_Yaw",
-    "Waist_Yaw",
-    "Neck_Yaw",
-    "Neck_Pitch",
-)
-BASE_ACTIONS = ("x.vel", "y.vel", "theta.vel")
 
 
 class Asimov(Robot):
