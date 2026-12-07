@@ -417,14 +417,14 @@ class DAggerStrategy(RolloutStrategy):
                             correction_tick = 0
 
                     phase = events.phase
-                    with timer.section("observe"):
-                        obs = robot.get_observation()
 
                     # --- CORRECTING: human teleop control ---
                     # TODO(Steven): teleop runs at the same FPS as the policy. To
                     # decouple the two, sample teleop at its native rate and
                     # interpolate to the control loop's tick rate.
                     if phase == DAggerPhase.CORRECTING:
+                        with timer.section("observe"):
+                            obs = robot.get_observation()
                         with timer.section("process_obs"):
                             obs_processed = ctx.processors.robot_observation_processor(obs)
                         with timer.section("teleop"):
@@ -455,6 +455,7 @@ class DAggerStrategy(RolloutStrategy):
 
                     # --- PAUSED: hold position ---
                     elif phase == DAggerPhase.PAUSED:
+                        # The paused loop does not consume an observation.
                         if last_action:
                             with timer.section("send"):
                                 if robot.supports_hold:
@@ -464,6 +465,8 @@ class DAggerStrategy(RolloutStrategy):
 
                     # --- AUTONOMOUS: policy control ---
                     else:
+                        with timer.section("observe"):
+                            obs = robot.get_observation()
                         with timer.section("process_obs"):
                             obs_processed = self._process_observation_and_notify(ctx.processors, obs)
 
@@ -634,14 +637,14 @@ class DAggerStrategy(RolloutStrategy):
                         self._background_push(dataset, cfg)
 
                     phase = events.phase
-                    with timer.section("observe"):
-                        obs = robot.get_observation()
 
                     # --- CORRECTING: human teleop control + recording ---
                     # TODO(Steven): teleop runs at the same FPS as the policy. To
                     # decouple the two, sample teleop at its native rate and
                     # interpolate to the control loop's tick rate.
                     if phase == DAggerPhase.CORRECTING:
+                        with timer.section("observe"):
+                            obs = robot.get_observation()
                         with timer.section("process_obs"):
                             obs_processed = ctx.processors.robot_observation_processor(obs)
                         with timer.section("teleop"):
@@ -674,6 +677,7 @@ class DAggerStrategy(RolloutStrategy):
 
                     # --- PAUSED: hold position ---
                     elif phase == DAggerPhase.PAUSED:
+                        # The paused loop does not consume an observation.
                         if last_action:
                             with timer.section("send"):
                                 if robot.supports_hold:
@@ -683,6 +687,8 @@ class DAggerStrategy(RolloutStrategy):
 
                     # --- AUTONOMOUS: policy control (no recording) ---
                     else:
+                        with timer.section("observe"):
+                            obs = robot.get_observation()
                         with timer.section("process_obs"):
                             obs_processed = self._process_observation_and_notify(ctx.processors, obs)
 
