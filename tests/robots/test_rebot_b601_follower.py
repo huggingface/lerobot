@@ -18,6 +18,7 @@ import math
 from contextlib import contextmanager
 from unittest.mock import MagicMock, call, patch
 
+import numpy as np
 import pytest
 
 from lerobot.robots.bi_rebot_b601_follower import BiRebotB601Follower, BiRebotB601FollowerConfig
@@ -380,6 +381,71 @@ def test_send_action_clips_to_the_family_joint_limits(
         robot.motors["shoulder_pan"].send_mit.assert_called_once()
         motor_position = math.degrees(robot.motors["shoulder_pan"].send_mit.call_args.args[0])
         assert motor_position == pytest.approx(expected_motor_position)
+
+
+def _assert_no_motor_commands(robot: RebotB601Follower) -> None:
+    for motor in robot.motors.values():
+        motor.send_mit.assert_not_called()
+        motor.send_pos_vel.assert_not_called()
+        motor.send_force_pos.assert_not_called()
+
+
+@pytest.mark.parametrize("family", MotorFamily)
+@pytest.mark.parametrize("target", [math.nan, math.inf, -math.inf, True, False, np.float32("nan")])
+@pytest.mark.parametrize("relative_limit", [None, 5.0, dict.fromkeys(JOINT_NAMES, 5.0)])
+def test_send_action_rejects_invalid_positions_before_feedback(family, target, relative_limit):
+    with _connected(family, max_relative_target=relative_limit) as robot:
+        # A later invalid joint must prevent even the first valid command.
+        with pytest.raises(ValueError, match="wrist_yaw") as error:
+            robot.send_action({"shoulder_pan.pos": 10.0, "wrist_yaw.pos": target})
+
+        assert repr(target) in str(error.value)
+        robot.bus.poll_feedback_once.assert_not_called()
+        for motor in robot.motors.values():
+            motor.request_feedback.assert_not_called()
+        _assert_no_motor_commands(robot)
+
+
+@pytest.mark.parametrize("family", MotorFamily)
+@pytest.mark.parametrize("target", [math.nan, math.inf, -math.inf, True, False])
+def test_send_joint_rejects_invalid_positions(family, target):
+    with _connected(family) as robot:
+        with pytest.raises(ValueError, match="shoulder_pan") as error:
+            robot._send_joint("shoulder_pan", target)
+
+        assert repr(target) in str(error.value)
+        _assert_no_motor_commands(robot)
+
+
+@pytest.mark.parametrize("family", MotorFamily)
+@pytest.mark.parametrize("position", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("relative_limit", [5.0, dict.fromkeys(JOINT_NAMES, 5.0)])
+def test_send_action_rejects_non_finite_relative_targets_atomically(family, position, relative_limit):
+    positions = [0.0] * len(JOINT_NAMES)
+    positions[JOINT_NAMES.index("wrist_yaw")] = position
+    with _connected(family, positions_deg=positions, max_relative_target=relative_limit) as robot:
+        with pytest.raises(ValueError, match="wrist_yaw"):
+            robot.send_action({"shoulder_pan.pos": 10.0, "wrist_yaw.pos": 10.0})
+
+        robot.bus.poll_feedback_once.assert_called_once()
+        _assert_no_motor_commands(robot)
+
+
+@pytest.mark.parametrize("family", MotorFamily)
+@pytest.mark.parametrize("target", [10, 10.0, np.float32(10.0), np.float64(10.0), np.int64(10)])
+def test_send_action_accepts_finite_numeric_scalars(family, target):
+    with _connected(family) as robot:
+        assert robot.send_action({"shoulder_pan.pos": target}) == {"shoulder_pan.pos": 10.0}
+        expected_position = math.radians(10.0 * robot.profile.joint_directions["shoulder_pan"])
+        assert robot.motors["shoulder_pan"].send_mit.call_args.args[0] == pytest.approx(expected_position)
+        robot.motors["shoulder_pan"].send_mit.assert_called_once()
+
+
+@pytest.mark.parametrize("family", MotorFamily)
+def test_send_action_ignores_unknown_joints_and_non_position_features(family):
+    with _connected(family) as robot:
+        assert robot.send_action({"unknown.pos": math.nan, "shoulder_pan.vel": math.inf}) == {}
+        _assert_no_motor_commands(robot)
 
 
 @pytest.mark.parametrize(
