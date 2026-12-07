@@ -21,6 +21,10 @@ from typing import Any
 
 from torch.multiprocessing import Queue
 
+# Longest the macOS drain waits for each next item before deciding the queue is empty. The next
+# item of a backlog normally starts arriving within ~10 ms, even for 20 MB items under full CPU load.
+MACOS_DRAIN_TIMEOUT_S = 0.05
+
 
 def get_last_item_from_queue(queue: Queue, block=True, timeout: float = 0.1) -> Any:
     if block:
@@ -36,11 +40,21 @@ def get_last_item_from_queue(queue: Queue, block=True, timeout: float = 0.1) -> 
         # On Mac, avoid using `qsize` due to unreliable implementation.
         # There is a comment on `qsize` code in the Python source:
         # Raises NotImplementedError on Mac OSX because of broken sem_getvalue()
-        try:
-            while True:
+        #
+        # Without `qsize`, read until nothing more arrives. A multiprocessing queue sends each
+        # item through a pipe from a background thread, so `get_nowait()` raises `Empty` while
+        # the next item is still on its way. Stopping there returns an old item and leaves the
+        # newer ones queued (https://github.com/huggingface/lerobot/issues/1523), so wait a
+        # little for each next item instead, never longer than the caller waits for the first.
+        if not block:
+            try:
                 item = queue.get_nowait()
-        except Empty:
-            pass
+            except Empty:
+                return None
+        drain_timeout = min(timeout, MACOS_DRAIN_TIMEOUT_S)
+        with suppress(Empty):
+            while True:
+                item = queue.get(timeout=drain_timeout)
 
         return item
 
