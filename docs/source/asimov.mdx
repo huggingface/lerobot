@@ -108,6 +108,8 @@ Add these options to `lerobot-record` above. The adapter uses one hybrid SDK con
 
 `dataset.video=true` alone does not enable cameras. After recording, check for `observation.images.front` in the dataset features and MP4 files under `videos/`. For software H.264 encoding, use `--dataset.rgb_encoder.vcodec=h264`.
 
+If the onboard stream's latest frame is missing or older than 0.5 seconds, recording waits up to `read_timeout_s` (default 2 seconds) for a new frame. It never saves the stale image. A stream that does not recover still ends the recording with an error. Configure the wait in the camera block, for example `{type: asimov, width: 640, height: 480, fps: 30, read_timeout_s: 2}`. While waiting, the loop does not refresh motion commands; the SDK's existing command expiry remains active.
+
 Standard LeRobot cameras also work, for example a USB camera connected to the LeRobot computer:
 
 ```bash
