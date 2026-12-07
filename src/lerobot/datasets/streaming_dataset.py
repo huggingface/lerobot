@@ -19,12 +19,11 @@ import math
 import os
 import random
 import warnings
-from collections import defaultdict, deque
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from functools import cached_property, partial
-from itertools import batched, islice
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -33,9 +32,9 @@ import datasets
 import numpy as np
 import torch
 from datasets import load_dataset
+from datasets.iterable_dataset import _batch_to_examples, _examples_to_batch
 from fsspec.core import OpenFile
 from PIL import Image as PILImage
-from datasets.iterable_dataset import _batch_to_examples, _examples_to_batch
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DEPTH_METER_UNIT, DepthEncoderConfig
 from lerobot.utils.constants import HF_LEROBOT_HOME
@@ -279,11 +278,10 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
             self.delta_timestamps = delta_timestamps
             self.delta_indices = get_delta_indices(self.delta_timestamps, self.fps)
 
-        self._streaming_io_token = None if self.streaming_from_local else token
+        self._hf_token = None if self.streaming_from_local else token
         self._rank_episodes: list[int] | None = None
         self._spawned_rank: tuple[int, int] | None = None
         self._worker_source: tuple[list[int], datasets.IterableDataset] | None = None
-        self._epoch = 0
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -296,24 +294,25 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
     @cached_property
     def hf_dataset(self) -> datasets.IterableDataset:
         """Open the unfiltered source for a single consumer of the full dataset."""
-        token_kwargs = {} if self._streaming_io_token is None else {"token": self._streaming_io_token}
-        if self.streaming_from_local:
-            dataset_path = str(self.root)
-            data_files = "data/*/*.parquet"
-        elif self.repo_type == "dataset":
+        token_kwargs = {} if self._hf_token is None else {"token": self._hf_token}
+        if self.repo_type == "dataset":
             dataset_path = self.repo_id
-            data_files = "data/*/*.parquet"
+        elif self.repo_type == "bucket":
+            dataset_path = "buckets/" + self.repo_id
         else:
-            dataset_path = "parquet"
-            data_files = f"hf://buckets/{self.repo_id}/data/*/*.parquet"
+            dataset_path = str(self.root)
         return load_dataset(
             dataset_path,
             split="train",
             streaming=True,
-            data_files=data_files,
+            data_files="data/*/*.parquet",
             revision=self.revision,
             **token_kwargs,
         )
+
+    @property
+    def epoch(self) -> int:
+        return self.hf_dataset.epoch
 
     @property
     def num_shards(self) -> int:
@@ -388,10 +387,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
         return self.meta.url_root
 
     def set_epoch(self, epoch: int) -> None:
-        """Set the shuffle epoch before constructing a new iterator or spawning workers."""
-        if epoch < 0:
-            raise ValueError(f"Streaming epoch must be non-negative, got {epoch}")
-        self._epoch = epoch
+        self.hf_dataset.set_epoch(epoch)
 
     def _owned_parquet(self, episodes: list[int]) -> datasets.IterableDataset:
         if len(episodes) == self.meta.total_episodes:
@@ -414,7 +410,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
                 streaming=True,
                 data_files=paths,
                 filters=[("episode_index", "in", episodes)],
-                token=self._streaming_io_token,
+                token=self._hf_token,
             )
             self._worker_source = (episodes, ds)
         return self._worker_source[1]
@@ -434,20 +430,23 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
         owned_episodes = self._episodes_for_worker(worker_id, num_workers)
         if not owned_episodes:
             return
-        seed = self.seed + self._epoch if self.shuffle else None
-        self._epoch += 1
+        remaining_episodes = set(owned_episodes)
         ds = self._owned_parquet(owned_episodes).batch(by_column="episode_index")
-        if seed is not None:
+        if self.shuffle:
             # Shuffle the files. The sample pool mixes frames without a second episode buffer.
-            ds = ds.shuffle(seed=seed, buffer_size=1)
-        # self._iter_complete_episodes(ds, owned_episodes))
-        ds = ds.map(self._sample_pool_with_delta, batched=True, batch_size=self._episode_pool_size_for_worker(num_workers))
+            ds = ds.shuffle(seed=self.seed, buffer_size=1)
+        ds = ds.map(
+            self._sample_pool_with_delta,
+            batched=True,
+            batch_size=self._episode_pool_size_for_worker(num_workers),
+            fn_kwargs={"remaining_episodes": remaining_episodes}
+        )
         with (
             closing(
                 _StreamingVideoDecoderPool(
                     self._decoder_pool_capacity_for_worker(num_workers),
                     cache_bytes=self._video_cache_bytes_for_worker(num_workers),
-                    token=self._streaming_io_token if self.meta.video_keys else None,
+                    token=self._hf_token if self.meta.video_keys else None,
                 )
             ) as decoder_pool,
             ThreadPoolExecutor(self.decode_threads) as decode_executor
@@ -474,7 +473,15 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
                         return await self._decode_sample(item, decode_executor, decoder_pool)
 
                 ds = ds.map(decode_frames)
-            yield from ds
+            # The explicit batched API consumes this worker's complete source. The default
+            # Datasets iterator would again partition its files among DataLoader workers.
+            for batch in ds.iter(batch_size=1):
+                episode = {key: values[0] for key, values in batch.items()}
+                yield episode
+        if remaining_episodes:
+            raise ValueError(
+                f"Missing {len(remaining_episodes)} streaming episodes, including episode {min(remaining_episodes)}"
+            )
 
     def _episode_pool_size_for_worker(self, num_workers: int) -> int:
         if self.episode_pool_size is not None:
@@ -537,47 +544,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
                 "cache cap. Use streaming_video_cache_bytes for new runs."
             )
 
-#     def _prefetch_episodes(self, episodes: Iterator[dict[str, Any]]) -> Generator[dict[str, Any], None, None]:
-#         if not self.prefetch_episodes:
-#             yield from episodes
-#             return
-#
-#         executor = ThreadPoolExecutor(max_workers=1)
-#         try:
-#             pending = deque(executor.submit(next, episodes, None) for _ in range(self.prefetch_episodes))
-#             while pending:
-#                 episode = pending.popleft().result()
-#                 if episode is None:
-#                     break
-#                 pending.append(executor.submit(next, episodes, None))
-#                 yield episode
-#         finally:
-#             executor.shutdown(cancel_futures=True)
-
-    def _iter_complete_episodes(
-        self, ds: datasets.IterableDataset, owned_episodes: list[int]
-    ) -> Iterator[dict[str, Any]]:
-        remaining = set(owned_episodes)
-        # The explicit batched API consumes this worker's complete source. The default
-        # Datasets iterator would again partition its files among DataLoader workers.
-        for batch in ds.iter(batch_size=1):
-            episode = {key: values[0] for key, values in batch.items()}
-            episode_index = episode["episode_index"][0]
-            if episode_index not in remaining:
-                raise ValueError(f"Unexpected or repeated streaming episode {episode_index}")
-            expected = self._episode_frame_counts[episode_index]
-            actual = len(episode["episode_index"])
-            if actual != expected:
-                raise ValueError(
-                    f"Streaming episode {episode_index}: expected {expected} rows, found {actual}"
-                )
-            remaining.remove(episode_index)
-            yield episode
-        if remaining:
-            raise ValueError(
-                f"Missing {len(remaining)} streaming episodes, including episode {min(remaining)}"
-            )
-
     def _uses_default_video_query(self) -> bool:
         return (
             getattr(self.query_frames, "__func__", None) is StreamingLeRobotDataset.query_frames
@@ -610,13 +576,27 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
         return await asyncio.get_running_loop().run_in_executor(executor, query_frames, item)
 
     def _sample_pool_with_delta(
-        self, episodes_batch: dict[str, list[list[Any]]], *, shuffle_seed: int | None = 42
+        self, episodes_batch: dict[str, list[list[Any]]], *, remaining_episodes: set[int] | None = None
     ) -> dict[str, list[Any]]:
         episode_batches: list[dict[str, Any]] = [
             {col: episodes_batch[col][ep] for col in episodes_batch}
             for ep in range(len(episodes_batch["episode_index"]))
         ]
         for episode_batch in episode_batches:
+            # integrity checks
+            episode_index = episode_batch["episode_index"][0]
+            if remaining_episodes is not None:
+                if episode_index in remaining_episodes:
+                    remaining_episodes.remove(episode_index)
+                else:
+                    raise ValueError(f"Unexpected or repeated streaming episode {episode_index}")
+            expected = self._episode_frame_counts[episode_index]
+            actual = len(episode_batch["episode_index"])
+            if actual != expected:
+                raise ValueError(
+                    f"Streaming episode {episode_index}: expected {expected} rows, found {actual}"
+                )
+            # columns preparation
             for key, values in episode_batch.items():
                 if key == "task" or key in LANGUAGE_COLUMNS:
                     continue
@@ -634,7 +614,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
                 if array.dtype.kind in "biuf":
                     dtype = torch.get_default_dtype() if array.dtype.kind == "f" else None
                     episode_batch[key] = torch.as_tensor(array, dtype=dtype)
-
+            # delta frames
             if self.delta_indices is not None:
                 query_results, paddings = self._get_delta_frames(episode_batch)
                 episode_batch.update(query_results)
@@ -645,10 +625,10 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
             for ep in range(len(episode_batches))
             for frame in range(len(episode_batches[ep]["episode_index"]))
         ]
-        if shuffle_seed is not None:
+        # sampling
+        if self.shuffle:
             pool_key = "|".join(str(ep[0]) for ep in episodes_batch["episode_index"])
-            if shuffle_seed != 42:
-                pool_key = f"{shuffle_seed}:{pool_key}"
+            pool_key = f"{self.seed}:{self.epoch}:{pool_key}"
             random.Random(pool_key).shuffle(samples)
 
         return {col: [episode_batches[ep][col][frame] for ep, frame in samples] for col in episode_batches[0]}
@@ -809,7 +789,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
         if open_video is None:
             worker = torch.utils.data.get_worker_info()
             cache_bytes = self._video_cache_bytes_for_worker(worker.num_workers if worker is not None else 1)
-            open_video = _make_streaming_video_opener(cache_bytes, self._streaming_io_token)
+            open_video = _make_streaming_video_opener(cache_bytes, self._hf_token)
         for video_key, query_ts in query_timestamps.items():
             video_path = self._video_path(ep_idx, video_key)
             if video_key in self.meta.depth_keys:

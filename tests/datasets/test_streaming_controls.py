@@ -74,7 +74,6 @@ def test_streaming_cli_pool_size_keeps_per_worker_scope(streaming_factory, num_w
     cfg = streaming_factory(
         f"--num_workers={num_workers}",
         "--dataset.streaming_episode_pool_size=128",
-        "--dataset.streaming_prefetch_episodes=5",
         "--dataset.streaming_video_cache_bytes=8192",
         "--prefetch_factor=2",
         "--seed=91",
@@ -107,26 +106,6 @@ def test_streaming_default_pool_and_legacy_byte_budget(streaming_factory, num_wo
     assert dataset._episode_pool_size_for_worker(num_workers) == pool_size
     assert dataset._video_cache_bytes_for_worker(num_workers) == (8 << 30) // max(1, num_workers)
     assert dataset.decoded_queue_size == 8
-
-
-@pytest.mark.parametrize("prefetch", [0, 3])
-def test_episode_read_ahead_preserves_order_and_uses_its_own_limit(streaming_factory, prefetch):
-    dataset = factory.make_dataset(streaming_factory(f"--dataset.streaming_prefetch_episodes={prefetch}"))
-    complete = Event()
-    read = []
-
-    def episodes():
-        for episode in range(10):
-            read.append(episode)
-            if len(read) == prefetch + 1:
-                complete.set()
-            yield {"episode_index": episode}
-
-    with closing(dataset._prefetch_episodes(episodes())) as iterator:
-        assert next(iterator) == {"episode_index": 0}
-        assert complete.wait(timeout=5)
-        assert read == list(range(prefetch + 1))
-        assert list(iterator) == [{"episode_index": episode} for episode in range(1, 10)]
 
 
 def test_remote_video_byte_limit_is_applied_to_the_shared_datasets_store():

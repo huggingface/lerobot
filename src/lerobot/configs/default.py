@@ -61,8 +61,6 @@ class DatasetConfig:
     storage_options: dict[str, str] | None = None
     # Episodes to mix in each streaming worker. None divides a target of 32 across workers.
     streaming_episode_pool_size: int | None = None
-    # Complete Parquet episodes to read ahead per streaming worker. Set 0 for synchronous reads.
-    streaming_prefetch_episodes: int = 8
     # Cached remote video bytes per worker process. None uses Datasets' default. Set 0 to disable retention.
     streaming_video_cache_bytes: int | None = None
     # Decode threads and queued sample requests per streaming worker.
@@ -85,8 +83,6 @@ class DatasetConfig:
             raise ValueError("dataset.storage_options is not supported with dataset.streaming=true.")
         if self.streaming_episode_pool_size is not None and self.streaming_episode_pool_size <= 0:
             raise ValueError("streaming_episode_pool_size must be positive.")
-        if self.streaming_prefetch_episodes < 0:
-            raise ValueError("streaming_prefetch_episodes must be non-negative.")
         if self.streaming_video_cache_bytes is not None and self.streaming_video_cache_bytes < 0:
             raise ValueError("streaming_video_cache_bytes must be non-negative.")
         if self.streaming_byte_budget_gb is not None:

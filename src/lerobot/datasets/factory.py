@@ -181,7 +181,6 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
                 depth_output_unit=cfg.dataset.depth_output_unit,
                 repo_type=repo_type,
                 episode_pool_size=cfg.dataset.streaming_episode_pool_size,
-                prefetch_episodes=cfg.dataset.streaming_prefetch_episodes,
                 video_cache_bytes=cfg.dataset.streaming_video_cache_bytes,
                 byte_budget_gb=cfg.dataset.streaming_byte_budget_gb,
                 decode_threads=cfg.dataset.streaming_decode_threads,
