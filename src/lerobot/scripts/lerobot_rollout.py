@@ -211,6 +211,7 @@ from lerobot.teleoperators import (  # noqa: F401
     homunculus,
     keyboard,
     koch_leader,
+    lightnav,
     omx_leader,
     openarm_leader,
     openarm_mini,

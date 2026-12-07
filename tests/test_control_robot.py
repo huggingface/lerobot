@@ -339,7 +339,7 @@ def test_keyboard_pipeline_speed_survives_recording_and_reset_phases():
     robot.action_features = dict.fromkeys(obs, float)
     robot.get_observation.return_value = obs
     arm = MagicMock(spec=SO100Leader)
-    arm.get_action.return_value = {"shoulder.pos": 10.0}
+    arm.get_action_with_observation.return_value = {"shoulder.pos": 10.0}
     dataset = MagicMock()
     dataset.fps = 200
     dataset.features = {
@@ -383,7 +383,7 @@ def test_keyboard_pipeline_speed_survives_recording_and_reset_phases():
 
 
 @pytest.mark.parametrize("command", ["teleoperate", "record", "rollout"])
-@pytest.mark.parametrize("base_input", ["keyboard", "gamepad"])
+@pytest.mark.parametrize("base_input", ["keyboard", "gamepad", "lightnav"])
 def test_lekiwi_cli_registration_in_a_fresh_process(command, base_input):
     result = subprocess.run(
         [
@@ -393,7 +393,7 @@ def test_lekiwi_cli_registration_in_a_fresh_process(command, base_input):
             "--robot.type=lekiwi_client",
             "--teleop.type=composite",
             f"--teleop.base.type={base_input}",
-            f"--teleop.mapping.type={base_input}",
+            *([f"--teleop.mapping.type={base_input}"] if base_input != "lightnav" else []),
             "--help",
         ],
         capture_output=True,
@@ -401,8 +401,12 @@ def test_lekiwi_cli_registration_in_a_fresh_process(command, base_input):
         check=True,
     )
     assert "--robot.remote_ip" in result.stdout
-    mapping_option = "layout" if base_input == "keyboard" else "linear_speed"
-    assert f"--teleop.mapping.{mapping_option}" in result.stdout
+    if base_input == "lightnav":
+        assert "--teleop.base.camera_key" in result.stdout
+        assert "--teleop.base.instruction" in result.stdout
+    else:
+        mapping_option = "layout" if base_input == "keyboard" else "linear_speed"
+        assert f"--teleop.mapping.{mapping_option}" in result.stdout
     assert "--teleop.base.calibration_dir" in result.stdout
 
 
@@ -412,7 +416,7 @@ def test_record_loop_can_record_clamped_robot_actions(record_sent_action: bool, 
     robot.name = "mock_robot"
     robot.get_observation.return_value = {}
     teleop = Mock(spec=Teleoperator)
-    teleop.get_action.return_value = {"theta.vel": 90.0}
+    teleop.get_action_with_observation.return_value = {"theta.vel": 90.0}
     events = {"exit_early": False}
     dataset = Mock(
         fps=30,

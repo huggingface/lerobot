@@ -1317,7 +1317,7 @@ def test_dagger_records_policy_actions_after_a_correction_of_any_length(correcti
             strategy._events.request_transition(event)
 
     ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=last_correcting + 10, on_tick=on_tick)
-    ctx.hardware.teleop.get_action.return_value = {"m.pos": 0.0}
+    ctx.hardware.teleop.get_action_with_observation.return_value = {"m.pos": 0.0}
     strategy._engine = ctx.policy.inference
     strategy._interpolator = ActionInterpolator(multiplier=2)
     strategy._episode_duration_s = 1e9
@@ -1351,7 +1351,7 @@ def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
             strategy._events.request_transition("correction")
 
     ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8, on_tick=on_tick)
-    ctx.hardware.teleop.get_action.return_value = {"m.pos": 42.0}
+    ctx.hardware.teleop.get_action_with_observation.return_value = {"m.pos": 42.0}
     strategy._engine = ctx.policy.inference
     strategy._interpolator = ActionInterpolator(multiplier=2)
     strategy._episode_duration_s = 1e9

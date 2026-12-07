@@ -17,7 +17,7 @@
 The model runs on a GPU host behind LightNav's WebSocket server, ``lightnav-serve``
 (https://github.com/lightorigins/LightNav-0). This teleoperator is its robot-side client: it streams
 one camera from the robot's observation and follows the predicted waypoints. It emits the planar base
-actions of the mobile control pipeline, so ``--base_teleop.type=lightnav`` composes with a leader arm or holds
+actions of the mobile control pipeline, so ``--teleop.base.type=lightnav`` composes with a leader arm or holds
 the arm still, like any other base input device.
 """
 
@@ -35,13 +35,13 @@ import numpy as np
 
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
-from lerobot.utils.import_utils import require_package
+from lerobot.utils.import_utils import _websockets_available, require_package
 
 from ..teleoperator import Teleoperator
 from .config_lightnav import LightNavTeleopConfig
 
-if TYPE_CHECKING:
-    from websockets.sync.client import ClientConnection
+if TYPE_CHECKING or _websockets_available:
+    from websockets.sync.client import ClientConnection, connect
 
 logger = logging.getLogger(__name__)
 
@@ -175,7 +175,6 @@ class LightNavTeleop(Teleoperator):
     @check_if_already_connected
     def connect(self, calibrate: bool = True) -> None:
         require_package("websockets", extra="lightnav")
-        from websockets.sync.client import connect
 
         # Entered by hand because the connection outlives this call; disconnect() or the worker closes it.
         self._ws = connect(
@@ -218,7 +217,7 @@ class LightNavTeleop(Teleoperator):
         if key not in observation:
             raise KeyError(
                 f"LightNav camera {key!r} is not in the robot observation. "
-                f"Set --base_teleop.camera_key to one of {sorted(observation)}."
+                f"Set --teleop.base.camera_key to one of {sorted(observation)}."
             )
         if observation[key] is None or observation[key] is self._last_image:
             return
@@ -257,6 +256,9 @@ class LightNavTeleop(Teleoperator):
             self.config.max_angular_speed,
         )
         return dict(zip(BASE_ACTION_KEYS, (x_vel, y_vel, theta_vel), strict=True))
+
+    def get_action_with_observation(self, observation: RobotObservation) -> RobotAction:
+        return self.get_action(observation=observation)
 
     def reset_episode(self, instruction: str | None = None) -> None:
         """Clear the server's frame history and resume after an arrival, optionally with a new goal."""
@@ -313,6 +315,9 @@ class LightNavTeleop(Teleoperator):
             if not self._closing.is_set():
                 logger.error("LightNav client stopped (%s): %s", type(exc).__name__, exc)
         finally:
+            # Clear motion before a potentially slow WebSocket close handshake.
+            with self._lock:
+                self._prediction = None
             ws, self._ws = self._ws, None
             if ws is not None:
                 ws.close()

@@ -29,8 +29,9 @@ import pytest
 pytest.importorskip("websockets")
 from websockets.sync.server import serve  # noqa: E402
 
-from lerobot.common.teleop_setup import make_mobile_teleop  # noqa: E402
+from lerobot.processor import make_default_teleop_action_processor  # noqa: E402
 from lerobot.teleoperators import TeleoperatorConfig  # noqa: E402
+from lerobot.teleoperators.composite import CompositeTeleoperator  # noqa: E402
 from lerobot.teleoperators.lightnav import LightNavTeleop, LightNavTeleopConfig  # noqa: E402
 from lerobot.teleoperators.lightnav.teleop_lightnav import limit_velocity, waypoint_velocity  # noqa: E402
 from lerobot.teleoperators.utils import make_teleoperator_from_config  # noqa: E402
@@ -277,25 +278,27 @@ def test_missing_or_malformed_camera_frames_are_rejected(teleop):
 
 class FakeMobileRobot:
     name = "fake_mobile"
+    record_sent_action: bool = False
     action_features = dict.fromkeys(ARM + BASE, float)
     observation_features = action_features
 
 
 def test_drives_a_mobile_base_and_stops_it_when_the_server_goes_away(server, teleop):
-    mobile, processor = make_mobile_teleop(FakeMobileRobot(), base=teleop)
+    mobile = CompositeTeleoperator([(teleop, "")])
+    processor = make_default_teleop_action_processor(mobile, FakeMobileRobot())
     observation = {"arm_shoulder.pos": 10.0, "arm_gripper.pos": 50.0, **STOPPED, "front": red_frame()}
     assert mobile.action_features == dict.fromkeys(BASE, float)
 
-    mobile.get_action(observation=observation)
+    mobile.get_action_with_observation(observation=observation)
     wait_until(lambda: teleop.last_prediction is not None)
-    action = processor((mobile.get_action(observation=observation), observation))
+    action = processor((mobile.get_action_with_observation(observation=observation), observation))
     assert action["arm_shoulder.pos"] == 10.0 and action["arm_gripper.pos"] == 50.0
     assert action["x.vel"] == pytest.approx(0.2)
 
     server.drop.set()
-    mobile.get_action(observation={**observation, "front": red_frame()})
+    mobile.get_action_with_observation(observation={**observation, "front": red_frame()})
     wait_until(lambda: not teleop.is_connected)
-    action = processor((mobile.get_action(observation=observation), observation))
+    action = processor((mobile.get_action_with_observation(observation=observation), observation))
     assert {key: action[key] for key in BASE} == STOPPED
     assert action["arm_shoulder.pos"] == 10.0 and action["arm_gripper.pos"] == 50.0
 
@@ -306,19 +309,86 @@ def test_leader_keeps_responding_after_lightnav_disconnects(server, teleop, tmp_
             n_motors=2, random_values=False, static_values=[12.0, 34.0], calibration_dir=tmp_path
         )
     )
-    leader.motors = ["arm_shoulder", "arm_gripper"]
+    leader.motors = ["shoulder", "gripper"]
     leader.connect()
-    mobile, processor = make_mobile_teleop(FakeMobileRobot(), base=teleop, arm=leader)
+    mobile = CompositeTeleoperator([(teleop, ""), (leader, "arm_")])
+    processor = make_default_teleop_action_processor(mobile, FakeMobileRobot())
     observation = {"arm_shoulder.pos": 10.0, "arm_gripper.pos": 50.0, **STOPPED, "front": red_frame()}
     try:
-        mobile.get_action(observation=observation)
+        mobile.get_action_with_observation(observation=observation)
         wait_until(lambda: teleop.last_prediction is not None)
-        assert processor((mobile.get_action(observation=observation), observation))["x.vel"] > 0
+        assert (
+            processor((mobile.get_action_with_observation(observation=observation), observation))["x.vel"] > 0
+        )
         server.drop.set()
-        mobile.get_action(observation={**observation, "front": red_frame()})
+        mobile.get_action_with_observation(observation={**observation, "front": red_frame()})
         wait_until(lambda: not teleop.is_connected)
         leader.config.static_values = [20.0, 40.0]
-        action = processor((mobile.get_action(observation=observation), observation))
+        action = processor((mobile.get_action_with_observation(observation=observation), observation))
         assert action == {**STOPPED, "arm_shoulder.pos": 20.0, "arm_gripper.pos": 40.0}
     finally:
         mobile.disconnect()
+
+
+def test_response_timeout_stops_a_running_chunk(server, teleop):
+    teleop.config.response_timeout_s = 0.1
+    teleop.get_action_with_observation({"front": red_frame()})
+    wait_until(lambda: teleop.last_prediction is not None)
+    assert teleop.get_action()["x.vel"] > 0
+    release = threading.Event()
+
+    def stalled_reply(data):
+        release.wait(2.0)
+        return prediction((0.2, 0.0, 0.0))
+
+    server.reply = stalled_reply
+    try:
+        teleop.get_action_with_observation({"front": red_frame()})
+        wait_until(lambda: not teleop.is_connected)
+        assert teleop.get_action() == STOPPED
+    finally:
+        release.set()
+
+
+@pytest.mark.dataset
+@pytest.mark.hardware
+@pytest.mark.parametrize("command", ["teleoperate", "record"])
+def test_control_loops_deliver_camera_observations(server, teleop, command):
+    pytest.importorskip("datasets")
+    pytest.importorskip("deepdiff")
+    from lerobot.processor import make_default_processors
+    from lerobot.scripts.lerobot_record import record_loop
+    from lerobot.scripts.lerobot_teleoperate import teleop_loop
+
+    class Robot(FakeMobileRobot):
+        def __init__(self):
+            self.sent = []
+            self.frame = red_frame()
+
+        def get_observation(self):
+            return {"arm_shoulder.pos": 10.0, "arm_gripper.pos": 50.0, **STOPPED, "front": self.frame}
+
+        def send_action(self, action):
+            self.sent.append(action)
+            # Synchronize with the fake server so the next control tick can exercise its prediction.
+            wait_until(lambda: teleop.last_prediction is not None)
+            return action
+
+    robot = Robot()
+    mobile = CompositeTeleoperator([(teleop, "")])
+    processors = make_default_processors(mobile, robot)
+    kwargs = {
+        "robot": robot,
+        "teleop": mobile,
+        "fps": 30,
+        "teleop_action_processor": processors[0],
+        "robot_action_processor": processors[1],
+        "robot_observation_processor": processors[2],
+    }
+    if command == "teleoperate":
+        teleop_loop(**kwargs, duration=0.15)
+    else:
+        record_loop(**kwargs, events={"exit_early": False}, control_time_s=0.15)
+    assert "next" in server.actions()
+    assert any(action["x.vel"] > 0 for action in robot.sent)
+    assert all(action["arm_shoulder.pos"] == 10.0 for action in robot.sent)

@@ -294,7 +294,7 @@ def record_loop(
         with timer.section("teleop"):
             # Get action from teleop
             if isinstance(teleop, Teleoperator):
-                act = teleop.get_action()
+                act = teleop.get_action_with_observation(obs)
                 if robot.name == "unitree_g1":
                     teleop.send_feedback(obs)
 

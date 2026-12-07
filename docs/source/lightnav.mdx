@@ -2,7 +2,7 @@
 
 [LightNav-0](https://github.com/lightorigins/LightNav-0) is a vision-language navigation model built on Qwen3-VL-4B. From a robot's egocentric RGB history and an instruction such as _"Go to the chair on your right and stop."_, it predicts a short trajectory of waypoints in the robot's frame. One model covers instruction following, open-vocabulary object navigation, and visual tracking.
 
-LeRobot drives a mobile robot's base with it through `--base_teleop.type=lightnav`. The model runs on a GPU host behind LightNav's own server, `lightnav-serve`. LeRobot is the robot-side client: it streams one camera from the robot's observation and turns the predicted waypoints into base velocities. A leader arm can still drive the arm at the same time, and without one the arm holds its position.
+LeRobot drives a mobile robot's base with it through `--teleop.type=composite --teleop.base.type=lightnav`. The model runs on a GPU host behind LightNav's own server, `lightnav-serve`. LeRobot is the robot-side client: it streams one camera from the robot's observation and turns the predicted waypoints into base velocities. A leader arm can still drive the arm at the same time, and without one the arm holds its position.
 
 **In this guide you'll learn:**
 
@@ -12,10 +12,11 @@ LeRobot drives a mobile robot's base with it through `--base_teleop.type=lightna
 
 ## Install
 
-The robot computer needs only a WebSocket client:
+In the LeRobot checkout, install the robot-side client and CLI dependencies:
 
 ```bash
-pip install 'lerobot[lightnav]'
+uv sync --locked --extra lightnav --extra lekiwi --extra core_scripts
+# Optional manual base test: add --extra gamepad.
 ```
 
 ## Start the server
@@ -41,17 +42,42 @@ Pass the server address, the instruction, and the observation key of a forward-f
 lerobot-teleoperate \
     --robot.type=lekiwi_client \
     --robot.remote_ip=<lekiwi-ip> \
-    --base_teleop.type=lightnav \
-    --base_teleop.server_url=ws://<gpu-host>:8050 \
-    --base_teleop.camera_key=front \
-    --base_teleop.instruction="Go to the chair on your right and stop."
+    --teleop.type=composite \
+    --teleop.base.type=lightnav \
+    --teleop.base.server_url=ws://<gpu-host>:8050 \
+    --teleop.base.camera_key=front \
+    --teleop.base.instruction="Go to the chair on your right and stop." \
+    --teleop.base.max_linear_speed=0.05 \
+    --teleop.base.max_angular_speed=10 \
+    --fps=30
 ```
 
-Add `--teleop.type=so100_leader --teleop.port=<port>` to drive LeKiwi's arm from a leader arm while LightNav drives the base. The same flags work with `lerobot-record`, which records the navigation commands as `x.vel`, `y.vel`, and `theta.vel` actions next to the camera frames.
+Add `--teleop.arm.type=so101_leader --teleop.arm.port=<port> --teleop.arm.id=<leader-id>` to drive LeKiwi's arm from a leader arm while LightNav drives the base. The same flags work with `lerobot-record`, which records the navigation commands as `x.vel`, `y.vel`, and `theta.vel` actions next to the camera frames. Supply the usual `--dataset.repo_id` and `--dataset.single_task` options. For the first navigation test use one episode (`--dataset.num_episodes=1`); see the episode limitation below.
+
+`lerobot-rollout` also registers LightNav and forwards observations during episodic reset teleoperation and DAgger corrections. It still requires a policy and its strategy options: LightNav does not replace the rollout policy or run alongside policy actions. Use `--strategy.smooth_handover=false` with the navigation composite. The basic `lerobot-teleoperate` command is the initial hardware test.
 
 LightNav emits the standard planar base actions: `x.vel` and `y.vel` in m/s (+y is left) and `theta.vel` in deg/s (+ is counter-clockwise). Any robot whose base takes these actions can use it. Other conventions need a robot action processor.
 
 Instructions work best with one action verb, an optional direction, and an unambiguous object, for example _"Turn left and walk to the red lamppost"_ or _"Walk to the vase on the dining table ahead."_ See LightNav's [prompt guide](https://github.com/lightorigins/LightNav-0#%EF%B8%8F-prompt-guide).
+
+## Prepare LeKiwi for the first test
+
+Start the LeKiwi host service on the robot and confirm that ports 5555/5556 are reachable. The host must publish a real forward-facing RGB camera named `front`; a host started with `--robot.cameras='{}'` is suitable for the gamepad test but cannot run LightNav. Configure the host's actual camera path and rotation, and mirror its camera names and image dimensions in the client's `--robot.cameras` option. For example, for a single 640×480 front camera:
+
+```bash
+# Add this option to both the host and client commands, adjusting the device and rotation.
+--robot.cameras='{front: {type: opencv, index_or_path: /dev/video0, width: 640, height: 480, fps: 30, fourcc: MJPG, rotation: 180}}'
+```
+
+The default LeKiwi camera configuration expects both `front` and `wrist`. Check the image orientation and RGB colors in the viewer before navigation. LightNav raises an error for a missing camera key or an invalid image shape/type; this does not verify that the image is live or correctly oriented.
+
+1. Finish the manual gamepad base test first. Gamepad and LightNav are alternative composite base devices, not simultaneous arbitration or an emergency override.
+2. Start `lightnav-serve` on the GPU host and wait for it to listen on port 8050. Use a short instruction with a visible nearby target and a clear test area.
+3. Run the command above with the matching camera configuration and `--display_data=true`. Its initial speed caps are 0.05 m/s and 10 deg/s. Keep the hardware stop available.
+4. Check that the arm holds its starting position, the model receives frames, and the base follows the intended direction. Interrupt the client to stop; the LeKiwi host's command watchdog also stops the base if commands cease.
+5. Test model-server disconnect: the client must emit zero base velocities after disconnect detection or the response timeout, while an attached leader remains responsive. The default response timeout is 5 seconds; an existing chunk may continue until it expires or the timeout is detected.
+
+The repository tests use a local fake WebSocket server and simulated robot observations. They do not validate the GPU model, camera orientation, network latency, or physical motion on your LeKiwi.
 
 ## How the base is driven
 
@@ -74,23 +100,27 @@ A server error on one frame (`rc` 400 or 500) is logged, and the current chunk k
 ```python
 from lerobot.robots.lekiwi import LeKiwiClient, LeKiwiClientConfig
 from lerobot.teleoperators.lightnav import LightNavTeleop, LightNavTeleopConfig
-from lerobot.common.teleop_setup import make_mobile_teleop
+from lerobot.processor import make_default_teleop_action_processor
+from lerobot.teleoperators.composite import CompositeTeleoperator
 
 robot = LeKiwiClient(LeKiwiClientConfig(remote_ip="<lekiwi-ip>"))
 lightnav = LightNavTeleop(
     LightNavTeleopConfig(server_url="ws://<gpu-host>:8050", instruction="Go to the front-left TV")
 )
-teleop, action_processor = make_mobile_teleop(robot, base=lightnav)  # the arm holds its position
+teleop = CompositeTeleoperator([(lightnav, "")])
+action_processor = make_default_teleop_action_processor(teleop, robot)  # holds uncommanded joints
 
 robot.connect()
 teleop.connect()
 while not lightnav.arrived:
     observation = robot.get_observation()
-    raw_action = teleop.get_action(observation=observation)
+    raw_action = teleop.get_action_with_observation(observation)
     robot.send_action(action_processor((raw_action, observation)))
 
 lightnav.reset_episode("Walk to the leftmost curtain")
 ```
+
+The CLI calls `get_action_with_observation` with the raw robot observation. The composite forwards it to every child without renaming camera keys; legacy devices delegate to their existing `get_action()`. This observation adapter is included here because the merged mobile composition change did not provide camera delivery.
 
 A real loop also paces itself at the robot's control rate, as `lerobot-teleoperate` does.
 

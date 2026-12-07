@@ -47,7 +47,7 @@ class LightNavTeleopConfig(TeleoperatorConfig):
 
     def __post_init__(self) -> None:
         if not self.instruction.strip():
-            raise ValueError("LightNav needs a navigation instruction: set --base_teleop.instruction.")
+            raise ValueError("LightNav needs a navigation instruction: set --teleop.base.instruction.")
         if not self.server_url.startswith(("ws://", "wss://")):
             raise ValueError(f"LightNav server_url must start with ws:// or wss://, got {self.server_url!r}")
         for name in (

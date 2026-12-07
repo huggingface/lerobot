@@ -20,7 +20,7 @@ from typing import Any
 
 import draccus
 
-from lerobot.lerobot_types import RobotAction
+from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.motors import (
     MotorCalibration,
     MotorsBusBase,
@@ -208,6 +208,14 @@ class Teleoperator(abc.ABC):
                 structure should match :pymeth:`observation_features`.
         """
         pass
+
+    def get_action_with_observation(self, observation: RobotObservation) -> RobotAction:
+        """Read an action with the current raw robot observation.
+
+        Observation-aware devices override this method. Existing input devices keep their
+        argument-free ``get_action`` implementation.
+        """
+        return self.get_action()
 
     @abc.abstractmethod
     def send_feedback(self, feedback: dict[str, Any]) -> None:

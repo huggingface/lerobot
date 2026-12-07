@@ -218,7 +218,7 @@ def teleop_loop(
 
             with timer.section("teleop"):
                 # Get teleop action
-                raw_action = teleop.get_action()
+                raw_action = teleop.get_action_with_observation(obs)
 
                 # Process teleop action through pipeline
                 teleop_action = teleop_action_processor((raw_action, obs))

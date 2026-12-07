@@ -184,7 +184,7 @@ class EpisodicStrategy(RolloutStrategy):
                                     teleop.disable_torque()
                                 else:
                                     logger.info("Smooth handover: sliding follower to teleop position")
-                                    teleop_action = teleop.get_action()
+                                    teleop_action = teleop.get_action_with_observation(obs)
                                     processed = ctx.processors.teleop_action_processor((teleop_action, obs))
                                     target = ctx.processors.robot_action_processor((processed, obs))
                                     follower_smooth_move_to(robot, current_pos, target, duration_s=1)
@@ -325,7 +325,7 @@ class EpisodicStrategy(RolloutStrategy):
             obs = robot.get_observation()
 
             if teleop is not None:
-                act = teleop.get_action()
+                act = teleop.get_action_with_observation(obs)
                 act_teleop = processors.teleop_action_processor((act, obs))
                 robot_action = processors.robot_action_processor((act_teleop, obs))
                 robot.send_action(robot_action)
