@@ -25,6 +25,12 @@ import torch
 import torch.nn.functional as functional
 from torch import Tensor, nn
 
+from lerobot.policies.common.flow_matching import (
+    FlowConvention,
+    euler_integrate,
+    make_flow_matching_inputs,
+    sample_beta,
+)
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION
 from lerobot.utils.hub import split_hub_reference
@@ -364,8 +370,9 @@ class WallOSS05ActionProcessor(nn.Module):
     ) -> tuple[Tensor, Tensor, Tensor]:
         actions = actions.float()
         noise = torch.randn_like(actions)
-        expanded_time = sample_time[:, None, None]
-        noisy_actions = (1 - expanded_time) * noise + expanded_time * actions
+        noisy_actions, _, _ = make_flow_matching_inputs(
+            actions, noise, sample_time, convention=FlowConvention.NOISE_AT_ZERO
+        )
         return self.embed(sample_time, noisy_actions, dof_mask), noisy_actions, noise
 
 
@@ -765,9 +772,9 @@ class WallOSS05Model(nn.Module):
             use_cache=True,
             position_embeddings=tuple(value[..., :prefix_length, :] for value in position_embeddings),
         )
-        for index in range(num_inference_timesteps):
-            timestep = times[index].expand(batch_size)
-            action_embeddings = self.action_preprocessor.embed(timestep, noisy_actions, dof_mask)
+
+        def denoise_fn(x_t: Tensor, timestep: Tensor) -> Tensor:
+            action_embeddings = self.action_preprocessor.embed(timestep, x_t, dof_mask)
             hidden_states, _ = self.model(
                 action_embeddings.to(embeddings.dtype),
                 moe_token_types[:, prefix_length:].long(),
@@ -778,10 +785,15 @@ class WallOSS05Model(nn.Module):
             )
             action_hidden = hidden_states[..., : self.config.action_hidden_size]
             velocity = self.action_preprocessor.action_proj_back(action_hidden.float())
-            velocity = velocity.view(batch_size, action_horizon, action_dim)
-            noisy_actions = noisy_actions + (times[index + 1] - times[index]) * velocity
+            return velocity.view(batch_size, action_horizon, action_dim)
 
-        return {"predict_action": noisy_actions}
+        actions = euler_integrate(
+            denoise_fn,
+            noisy_actions,
+            convention=FlowConvention.NOISE_AT_ZERO,
+            time_grid=times,
+        )
+        return {"predict_action": actions}
 
 
 class WallOSS05Policy(PreTrainedPolicy):
@@ -853,8 +865,7 @@ class WallOSS05Policy(PreTrainedPolicy):
         beta = float(scheduler.get("beta_beta", 1.0))
         scale = float(scheduler.get("s", 0.999))
         time_shift = float(scheduler.get("time_shift", 1.0))
-        sample = torch.distributions.Beta(alpha, beta).sample((batch_size,)).to(device)
-        sample_time = 1 - sample
+        sample_time = 1 - sample_beta(alpha, beta, batch_size, device)
         if time_shift != 1:
             sample_time = (time_shift * sample_time) / (1 + (time_shift - 1) * sample_time)
         return sample_time * scale
