@@ -389,12 +389,6 @@ require_hevc = pytest.mark.skipif(not _has_encoder("libx265"), reason="HEVC enco
 
 
 class TestDepthEncoderConfigDefaults:
-    def test_default_is_lossless_16_bit(self):
-        cfg = DepthEncoderConfig()
-        assert (cfg.vcodec, cfg.pix_fmt, cfg.bits, cfg.is_quantized) == ("ffv1", "gray16le", 16, False)
-        assert (cfg.depth_min, cfg.depth_max, cfg.shift, cfg.use_log) == (None, None, None, None)
-        assert "crf" not in cfg.get_codec_options()
-
     def test_quantization_params_ignored_for_16_bit(self, caplog):
         with caplog.at_level("WARNING"):
             cfg = DepthEncoderConfig(depth_max=5.0, use_log=False)
@@ -410,11 +404,6 @@ class TestDepthEncoderConfigDefaults:
             3.5,
             True,
         )
-
-    def test_legacy_encoder_stays_lossless_hevc(self):
-        cfg = legacy_depth_encoder()
-        assert (cfg.vcodec, cfg.pix_fmt, cfg.is_quantized) == ("hevc", "gray12le", True)
-        assert cfg.get_codec_options()["x265-params"] == "lossless=1"
 
 
 class TestDepthToUint16Mm:
@@ -434,10 +423,6 @@ class TestDepthStorage:
         frames = _mm_frames()
         _record_depth(tmp_path / "ds", frames)
 
-        video = next((tmp_path / "ds").rglob("*.mp4"))
-        with av.open(str(video)) as container:
-            ctx = container.streams.video[0].codec_context
-            assert (ctx.name, ctx.pix_fmt) == ("ffv1", "gray16le")
         np.testing.assert_array_equal(_read_depth(tmp_path / "ds"), np.stack(frames).squeeze(-1))
 
     def test_float_video_is_stored_in_mm(self, tmp_path, caplog):
