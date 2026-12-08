@@ -26,7 +26,7 @@ from torch.multiprocessing import Queue
 MACOS_DRAIN_TIMEOUT_S = 0.05
 
 
-def get_last_item_from_queue(queue: Queue, block=True, timeout: float = 0.1) -> Any:
+def get_last_item_from_queue(queue: Queue, block=True, timeout: float | None = 0.1) -> Any:
     if block:
         try:
             item = queue.get(timeout=timeout)
@@ -51,7 +51,7 @@ def get_last_item_from_queue(queue: Queue, block=True, timeout: float = 0.1) -> 
                 item = queue.get_nowait()
             except Empty:
                 return None
-        drain_timeout = min(timeout, MACOS_DRAIN_TIMEOUT_S)
+        drain_timeout = MACOS_DRAIN_TIMEOUT_S if timeout is None else min(timeout, MACOS_DRAIN_TIMEOUT_S)
         with suppress(Empty):
             while True:
                 item = queue.get(timeout=drain_timeout)

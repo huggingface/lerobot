@@ -212,6 +212,17 @@ def test_get_last_item_macos_waits_for_items_in_flight(monkeypatch, block):
     assert queue.empty()
 
 
+@pytest.mark.parametrize("block", [True, False])
+def test_get_last_item_macos_no_timeout(monkeypatch, block):
+    """With timeout=None the macOS drain still waits a little for each next item instead of failing."""
+    monkeypatch.setattr("lerobot.rl.queue.platform.system", lambda: "Darwin")
+    queue = Queue()
+    for i in range(3):
+        queue.put(i)
+
+    assert get_last_item_from_queue(queue, block=block, timeout=None) == 2
+
+
 def test_get_last_item_macos_large_items_with_torch_queue(monkeypatch):
     """Large items take a while to pass through the queue's pipe; the macOS drain must still reach the last one."""
     monkeypatch.setattr("lerobot.rl.queue.platform.system", lambda: "Darwin")
