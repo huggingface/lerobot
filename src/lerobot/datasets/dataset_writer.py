@@ -42,7 +42,6 @@ from lerobot.configs import (
 
 from .compute_stats import compute_episode_stats
 from .dataset_metadata import LeRobotDatasetMetadata
-from .depth_utils import warn_once
 from .feature_utils import (
     get_hf_features_from_features,
     validate_episode_buffer,
@@ -205,6 +204,18 @@ class DatasetWriter:
         else:
             self.image_writer.save_image(image=image, fpath=fpath, compress_level=compress_level)
 
+    def _warn_float_depth_video(self, frame: dict) -> None:
+        if self._depth_encoder.is_quantized:
+            return
+        for depth_key in self._meta.depth_keys:
+            if depth_key not in frame or self._meta.features[depth_key]["dtype"] != "video":
+                continue
+            if np.issubdtype(np.asarray(frame[depth_key]).dtype, np.floating):
+                logger.warning(
+                    f"'{depth_key}': float depth is stored in the video as uint16 millimetres (±0.5 mm). "
+                    "To keep float32 values exactly, declare this feature as an `image` instead of a `video`."
+                )
+
     def add_frame(self, frame: dict) -> None:
         """
         Add a single frame to the current episode buffer.
@@ -233,32 +244,21 @@ class DatasetWriter:
         self.episode_buffer["timestamp"].append(timestamp)
         self.episode_buffer["task"].append(frame.pop("task"))
 
-        # Record each depth feature's input unit once, inferred from the first frame's dtype.
         if frame_index == 0:
+            # Record each depth feature's input unit once, inferred from the first frame's dtype.
             for depth_key in self._meta.depth_keys:
                 if depth_key not in frame:
                     continue
                 info = self._meta.features[depth_key].setdefault("info", {})
-                depth_dtype = np.asarray(frame[depth_key]).dtype
                 if info.get("depth_unit") is None:
-                    info["depth_unit"] = infer_depth_unit(depth_dtype)
-                if (
-                    self._meta.features[depth_key]["dtype"] == "video"
-                    and np.issubdtype(depth_dtype, np.floating)
-                    and not self._depth_encoder.is_quantized
-                ):
-                    warn_once(
-                        f"'{depth_key}': float depth is stored in the video as uint16 millimetres (±0.5 mm). "
-                        "To keep float32 values exactly, declare this feature as an `image` instead of a `video`."
-                    )
-
-        # Start streaming encoder on first frame of episode
-        if frame_index == 0 and self._streaming_encoder is not None:
-            self._streaming_encoder.start_episode(
-                video_keys=list(self._meta.video_keys),
-                depth_video_keys=list(self._meta.depth_keys),
-                temp_dir=self._root,
-            )
+                    info["depth_unit"] = infer_depth_unit(np.asarray(frame[depth_key]).dtype)
+            self._warn_float_depth_video(frame)
+            if self._streaming_encoder is not None:
+                self._streaming_encoder.start_episode(
+                    video_keys=list(self._meta.video_keys),
+                    depth_video_keys=list(self._meta.depth_keys),
+                    temp_dir=self._root,
+                )
 
         # Add frame features to episode_buffer
         for key in frame:

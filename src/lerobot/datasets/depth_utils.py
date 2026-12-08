@@ -278,14 +278,15 @@ def dequantize_depth(
     return buf.astype(np.uint16, copy=False)
 
 
-_warned_messages: set[str] = set()
-
-
-def warn_once(message: str) -> None:
-    """Log *message* as a warning the first time it is seen in this process."""
-    if message not in _warned_messages:
-        _warned_messages.add(message)
-        logger.warning(message)
+def warn_if_quantized(encoder: DepthEncoderConfig) -> None:
+    if not encoder.is_quantized:
+        return
+    depth_min, depth_max, shift, use_log = encoder.quantization_params()
+    logger.warning(
+        f"Depth is quantized to {encoder.bits}-bit {'logarithmic' if use_log else 'linear'} codes over "
+        f"[{depth_min}, {depth_max}] m (pix_fmt={encoder.pix_fmt!r}): this is lossy and clips depth outside "
+        "that range. Use the default DepthEncoderConfig() (FFV1, gray16le) for lossless storage."
+    )
 
 
 def depth_to_uint16_mm(depth: NDArray[np.integer] | NDArray[np.floating]) -> NDArray[np.uint16]:
@@ -310,8 +311,7 @@ def encode_depth_frame(
     """Turn a depth map into the ``av.VideoFrame`` stored by *encoder*.
 
     16-bit pixel formats store ``uint16`` millimetres losslessly (see :func:`depth_to_uint16_mm`).
-    Lower bit depths quantize depth with the encoder parameters (:func:`quantize_depth`), which is
-    lossy: a warning is logged once per setting.
+    Lower bit depths quantize depth with the encoder parameters (:func:`quantize_depth`), which is lossy.
     """
     if isinstance(depth, torch.Tensor):
         depth = depth.detach().cpu().numpy()
@@ -324,11 +324,6 @@ def encode_depth_frame(
         return frame
 
     depth_min, depth_max, shift, use_log = encoder.quantization_params()
-    warn_once(
-        f"Depth is quantized to {encoder.bits}-bit {'logarithmic' if use_log else 'linear'} codes over "
-        f"[{depth_min}, {depth_max}] m (pix_fmt={encoder.pix_fmt!r}): this is lossy and clips depth outside "
-        "that range. Use the default DepthEncoderConfig() (FFV1, gray16le) for lossless storage."
-    )
     frame = quantize_depth(
         depth,
         depth_min=depth_min,

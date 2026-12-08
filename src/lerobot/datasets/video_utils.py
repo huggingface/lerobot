@@ -49,7 +49,7 @@ from lerobot.configs import (
 )
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
-from .depth_utils import MM_PER_METRE, dequantize_depth, encode_depth_frame, warn_once
+from .depth_utils import MM_PER_METRE, dequantize_depth, encode_depth_frame, warn_if_quantized
 from .pyav_utils import get_pix_fmt_bits, get_pix_fmt_channels
 
 if TYPE_CHECKING:
@@ -79,28 +79,19 @@ def dequantize_depth_frames(
     encoder: DepthEncoderConfig,
     output_unit: str,
     pix_fmt: str | None = None,
-    source: Any = None,
 ) -> torch.Tensor:
     """Turn decoded depth-video codes back into physical depth in ``output_unit``.
 
     The stored pixel format decides how codes map to depth, per file (``pix_fmt`` defaults to the
     encoder's): 16-bit codes are millimetres, lower bit depths are dequantized with the encoder
     parameters. A low-bit-depth file in a dataset recorded with 16-bit depth (parameters unset)
-    can only have been appended by an older LeRobot version: it is decoded with that version's
-    default quantization, with a warning.
+    is decoded with that version's default quantization.
     """
     pix_fmt = pix_fmt or encoder.pix_fmt
     if get_pix_fmt_bits(pix_fmt) >= 16:
         depth = frames.to(torch.float32)
         return depth / MM_PER_METRE if output_unit == DEPTH_METER_UNIT else depth
 
-    if not encoder.is_quantized:
-        warn_once(
-            f"{source or 'A depth video'} holds {get_pix_fmt_bits(pix_fmt)}-bit depth in a dataset recorded with "
-            "16-bit depth: it was most likely appended by an older LeRobot version. Decoding it with that "
-            "version's default quantization (logarithmic, 0.01-10 m). If custom depth settings were used "
-            "when appending, these episodes decode incorrectly."
-        )
     depth_min, depth_max, shift, use_log = encoder.quantization_params()
     return dequantize_depth(
         frames,
@@ -231,7 +222,8 @@ def decode_depth_video_frames(
     """Decode depth frames at *timestamps* and return physical depth in ``output_unit``.
 
     The conversion follows each file's own pixel format (see :func:`dequantize_depth_frames`),
-    so datasets mixing 16-bit and quantized files decode correctly.
+    so datasets mixing 16-bit and quantized files decode correctly. A low-bit-depth file in a
+    dataset recorded with 16-bit depth was most likely appended by an older LeRobot version.
 
     Returns:
         ``float32`` tensor of shape ``(len(timestamps), 1, H, W)``.
@@ -240,7 +232,14 @@ def decode_depth_video_frames(
         video_path, timestamps, tolerance_s, return_uint8=False, is_depth=True
     )
     source = video_path if isinstance(video_path, (str, Path)) else None
-    return dequantize_depth_frames(codes, encoder, output_unit, pix_fmt=pix_fmt, source=source)
+    if pix_fmt is not None and get_pix_fmt_bits(pix_fmt) < 16 and not encoder.is_quantized:
+        logger.warning(
+            f"{source or 'A depth video'} holds {get_pix_fmt_bits(pix_fmt)}-bit depth in a dataset recorded with "
+            "16-bit depth: it was most likely appended by an older LeRobot version. Decoding it with that "
+            "version's default quantization (logarithmic, 0.01-10 m). If custom depth settings were used "
+            "when appending, these episodes decode incorrectly."
+        )
+    return dequantize_depth_frames(codes, encoder, output_unit, pix_fmt=pix_fmt)
 
 
 def _decode_video_frames_pyav(
@@ -629,6 +628,9 @@ def encode_video_frames(
         output_stream.width = width
         output_stream.height = height
 
+        if depth_encoder is not None:
+            warn_if_quantized(depth_encoder)
+
         # Loop through input frames and encode them
         for input_data in input_list:
             with Image.open(input_data) as input_image:
@@ -943,6 +945,8 @@ class _CameraEncoderThread(threading.Thread):
                     output_stream.width = width
                     output_stream.height = height
                     output_stream.time_base = Fraction(1, self.fps)
+                    if self._depth_encoder is not None:
+                        warn_if_quantized(self._depth_encoder)
 
                 # Encode frame with explicit timestamps
                 if self._depth_encoder is None:

@@ -24,7 +24,6 @@ import PIL.Image
 import pyarrow.parquet as pq
 import torch
 
-import lerobot.datasets.depth_utils as depth_utils_module
 from lerobot.configs import DepthEncoderConfig, legacy_depth_encoder
 from lerobot.configs.video import (
     DEFAULT_DEPTH_MAX,
@@ -389,12 +388,6 @@ def _has_encoder(name: str) -> bool:
 require_hevc = pytest.mark.skipif(not _has_encoder("libx265"), reason="HEVC encoder (libx265) unavailable")
 
 
-@pytest.fixture
-def reset_warn_once(monkeypatch):
-    """Let ``warn_once`` messages fire again in each test."""
-    monkeypatch.setattr(depth_utils_module, "_warned_messages", set())
-
-
 class TestDepthEncoderConfigDefaults:
     def test_default_is_lossless_16_bit(self):
         cfg = DepthEncoderConfig()
@@ -447,7 +440,7 @@ class TestDepthStorage:
             assert (ctx.name, ctx.pix_fmt) == ("ffv1", "gray16le")
         np.testing.assert_array_equal(_read_depth(tmp_path / "ds"), np.stack(frames).squeeze(-1))
 
-    def test_float_video_is_stored_in_mm(self, tmp_path, caplog, reset_warn_once):
+    def test_float_video_is_stored_in_mm(self, tmp_path, caplog):
         metres = [(frame / 1000.0).astype(np.float32) for frame in _mm_frames()]
         with caplog.at_level("WARNING"):
             _record_depth(tmp_path / "ds", metres)
@@ -457,7 +450,7 @@ class TestDepthStorage:
         np.testing.assert_allclose(decoded, np.stack(metres).squeeze(-1) * 1000.0, atol=0.5 + 1e-3)
 
     @require_hevc
-    def test_legacy_encoder_quantizes_with_warning(self, tmp_path, caplog, reset_warn_once):
+    def test_legacy_encoder_quantizes_with_warning(self, tmp_path, caplog):
         frames = _mm_frames()
         with caplog.at_level("WARNING"):
             _record_depth(tmp_path / "ds", frames, depth_encoder=legacy_depth_encoder())
@@ -469,9 +462,7 @@ class TestDepthStorage:
         assert np.abs(decoded - np.stack(frames).squeeze(-1))[valid].max() <= 2.5
 
     @require_hevc
-    def test_quantized_file_appended_to_16_bit_dataset_uses_legacy_parameters(
-        self, tmp_path, caplog, reset_warn_once
-    ):
+    def test_quantized_file_appended_to_16_bit_dataset_uses_legacy_parameters(self, tmp_path, caplog):
         """A 12-bit file in a dataset recorded as 16-bit was written by an older LeRobot version."""
         root = tmp_path / "ds"
         first = _mm_frames()
