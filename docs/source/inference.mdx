@@ -336,7 +336,7 @@ shared by asynchronous backends.
 **Waiting requires a supported robot.** Ordinary local RTC remains available without
 that capability, but planned text/instruction-change pauses and recoverable starvation
 need it. Position-controlled SO, OMX, Koch, HopeJr and Rebot followers support it;
-OpenArm, Reachy2 and bimanual wrappers have configuration constraints listed in the
+OpenArm and bimanual wrappers have configuration constraints listed in the
 [robot support table](./integrate_hardware#waiting-between-predictions).
 With support, an empty buffer can retain the last applied target for
 `action_starvation_grace_s` (default 1 second), including the time needed to drain old
