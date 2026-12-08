@@ -777,7 +777,12 @@ class MoEFeedForward(nn.Module):
         if self.routing_hook is not None:
             self.routing_hook(self, logits, top_idx)
         y_shared = self.shared(x_flat)
-        if self.dispatch_chunk_size is not None:
+        if not isinstance(self.routed, RoutedExperts):
+            assert self.dispatch_chunk_size is not None
+            y_routed = self.routed(
+                x_flat, top_idx, gate, scaling=self.routed_scaling_factor, chunk_size=self.dispatch_chunk_size
+            )
+        elif self.dispatch_chunk_size is not None:
             # The chunked path applies the scaling factor itself.
             y_routed = self._routed_forward_chunked(x_flat, top_idx, gate)
         else:
