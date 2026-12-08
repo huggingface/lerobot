@@ -107,7 +107,7 @@ lancedb-convert = [
 ]
 dataset = [
     "datasets>=4.8.0,<6.0.0",
-    "pandas>=2.0.0,<3.0.0", # NOTE: Transitive dependency of datasets
+    "pandas>=2.2.3,<3.2.0", # NOTE: Transitive dependency of datasets
     "pyarrow>=21.0.0,<30.0.0", # NOTE: Transitive dependency of datasets
     "lerobot[av-dep]",
 
@@ -137,8 +137,8 @@ hardware = [
     "lerobot[deepdiff-dep]",
 ]
 viz = [
-    "rerun-sdk>=0.38.1,<0.45.0",
-    "foxglove-sdk>=0.25.1,<0.26.0",
+    "rerun-sdk>=0.38.1,<0.46.0",
+    "foxglove-sdk>=0.25.1,<0.33.0",
 ]
 # ── User-facing composite extras (map to CLI scripts) ─────
 # lerobot-record, lerobot-replay, lerobot-calibrate, lerobot-teleoperate, etc.
@@ -297,7 +297,7 @@ peft = ["lerobot[transformers-dep]", "lerobot[peft-dep]"]
 annotations = [
     "lerobot[dataset]",
     "lerobot[transformers-dep]",
-    "openai>=1.40,<2.0",
+    "openai>=1.40,<4.0",
     # ``vllm`` is intentionally NOT a hard dep: it pins torch, and uv's single unified lock would
     # then cap ``torch`` for every extra. The HF Jobs image (``vllm/vllm-openai``) provides vLLM;
     # install it locally only if you run your own ``vllm serve``.
@@ -307,7 +307,7 @@ annotations = [
 dev = ["pre-commit>=3.7.0,<5.0.0", "debugpy>=1.8.1,<1.9.0", "lerobot[grpcio-dep]", "grpcio-tools>=1.73.1,<2.0.0", "mypy>=2.0.0,<3.0.0", "ruff>=0.14.1", "lerobot[notebook]"]
 notebook = ["jupyter>=1.0.0,<2.0.0", "ipykernel>=6.0.0,<8.0.0"]
 test = ["pytest>=8.1.0,<10.0.0", "pytest-timeout>=2.4.0,<3.0.0", "pytest-cov>=5.0.0,<8.0.0", "mock-serial>=0.0.1,<0.1.0 ; sys_platform != 'win32'"]
-video_benchmark = ["scikit-image>=0.23.2,<0.27.0", "pandas>=2.2.2,<2.4.0"]
+video_benchmark = ["scikit-image>=0.23.2,<0.27.0", "pandas>=2.2.3,<3.2.0"]
 
 # Simulation
 # NOTE: Explicitly listing scipy helps flatten the dependency tree.
