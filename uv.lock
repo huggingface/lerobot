@@ -1853,22 +1853,23 @@ wheels = [
 
 [[package]]
 name = "foxglove-sdk"
-version = "0.25.3"
+version = "0.32.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ca/25/a0bb15179539bf144f8bf13b176518886191710b40fe4a8173b461d90313/foxglove_sdk-0.25.3.tar.gz", hash = "sha256:32f1066401c37538d478b4a8ecaaae4e9dd019f9f75d3ef47494bfe7d4273dee", size = 549908, upload-time = "2026-06-25T00:24:26.614Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b0/1f/392d01f272c00a72aeb8b8eccddfe6c23b83028a5a12d9fc3609e5a5fa35/foxglove_sdk-0.32.1.tar.gz", hash = "sha256:5e64e3746087c4592e4f45621ff6a81e7fde8808841abfbfd9dcbcb5cdb50985", size = 783808, upload-time = "2026-12-03T03:39:57.801Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4f/48/b8d36edbaeef75f52197fd08fe5e431cb73ab32b975377facb468da57b22/foxglove_sdk-0.25.3-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:9667615b342651b3960dd82e6a8403678c1fc701799bf0b28e41be0392eb507d", size = 17812618, upload-time = "2026-06-25T00:24:06.335Z" },
-    { url = "https://files.pythonhosted.org/packages/e7/49/2dee8063e2bf2d8cf0db97e732a66a1c75f1faa519ff87f86c9f735d0944/foxglove_sdk-0.25.3-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:d88faf89da6da3d904b6aa1371b809f4d9dcabb8981fcedcfafccdf07b200a49", size = 16379537, upload-time = "2026-06-25T00:24:09.088Z" },
-    { url = "https://files.pythonhosted.org/packages/15/3b/2bf924ee1ba5bd9eb49322d8c04850abc444e3323baba425d48112d4cbde/foxglove_sdk-0.25.3-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:dcdcb054c198e892ac271c88e685e292d1ef8f1f21a14e2d3a9de5988474e60a", size = 2261344, upload-time = "2026-06-25T00:24:10.961Z" },
-    { url = "https://files.pythonhosted.org/packages/5f/dc/1765ec5b19b0ddecdaff1dad1bc5a332668784e7d99924ebdf003d7e73ad/foxglove_sdk-0.25.3-cp310-abi3-manylinux_2_17_armv7l.manylinux2014_armv7l.whl", hash = "sha256:510c7fe47c45428e9d76eddfae1b9966b7976819a3a194a00f7e8d0f4b3eacc3", size = 2178418, upload-time = "2026-06-25T00:24:12.359Z" },
-    { url = "https://files.pythonhosted.org/packages/b2/15/a9182e0d3bbee09261e79249a9d608af4739e6e25791bcd59b23b6522b34/foxglove_sdk-0.25.3-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:18d7dd5e61afc65163438b858a70bec3a30126de1664a97358d4403e20db5eb1", size = 2209079, upload-time = "2026-06-25T00:24:13.575Z" },
-    { url = "https://files.pythonhosted.org/packages/df/7b/82cfe8ee2bdef5a0f81c9a9993f587bb322848475f8b94d6d814fef9675a/foxglove_sdk-0.25.3-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:e00cdb87d0a1623cd60a66f7fd531bf492164433e313d4c7f77cb42fdd613420", size = 18620792, upload-time = "2026-06-25T00:24:15.059Z" },
-    { url = "https://files.pythonhosted.org/packages/a1/37/6313a16cecd97b0b733967a92f85e4d1929cbbd521433a4db5e070aa850a/foxglove_sdk-0.25.3-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:bcc894b88188d8169973cfbb1370300f671760adea9d6e9447e5a03b2289527d", size = 19220466, upload-time = "2026-06-25T00:24:17.491Z" },
-    { url = "https://files.pythonhosted.org/packages/cf/68/120868313bea126b893432f0a0b5143e4042d85946a8aaa4d32039e6484d/foxglove_sdk-0.25.3-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:139bb1f2ae284673ecb17a1b47955989a58ab3a8639c1fd0f6d3f3afbbbd0fda", size = 2445762, upload-time = "2026-06-25T00:24:19.301Z" },
-    { url = "https://files.pythonhosted.org/packages/10/79/3d0744e87c6bd1d72417574df84d94d1b5711c2b0196a3325f7b52c9930d/foxglove_sdk-0.25.3-cp310-abi3-musllinux_1_2_armv7l.whl", hash = "sha256:3d9e671be05e7539a99d84dbd254581616f7ebae8ee8430766788dd6093d58a3", size = 2452345, upload-time = "2026-06-25T00:24:20.511Z" },
-    { url = "https://files.pythonhosted.org/packages/53/bd/93dd3cd685b4605877facc12b4f1b7ffb4894cd5040813c9c6fd262e2e55/foxglove_sdk-0.25.3-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:2dbdef29d2b6115bbbc478f309ac4937fb8765b42681537db99a15282ebaac6f", size = 2468866, upload-time = "2026-06-25T00:24:21.775Z" },
-    { url = "https://files.pythonhosted.org/packages/b4/ff/c5f4f8f75c4a6c8b0822da3bf8af8bcb3db27403439dc032c2d7f0b890dc/foxglove_sdk-0.25.3-cp310-abi3-win32.whl", hash = "sha256:a2a1716cade8a9dd842df18f7b1306a9931fa114f485fc552fc14c44ddba8351", size = 1537215, upload-time = "2026-06-25T00:24:22.99Z" },
-    { url = "https://files.pythonhosted.org/packages/c7/e1/8ccb4a985c5baf82947e48cff18483c2125ea11e55e8a28950730ab6c065/foxglove_sdk-0.25.3-cp310-abi3-win_amd64.whl", hash = "sha256:ac881ae307ba432766e6141d9098ced2059838226d225fbeb20de1c57d782a9f", size = 16496466, upload-time = "2026-06-25T00:24:24.906Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/1a/e792339eb77165251edb67d29859777dc8d258666374a650c822ba49786f/foxglove_sdk-0.32.1-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:dd12cb696a110853aae812086311bf90093809642ecd603cb5aba6250a761138", size = 17741174, upload-time = "2026-12-03T03:39:30.178Z" },
+    { url = "https://files.pythonhosted.org/packages/9b/35/f62be6a8526c16c2ab1934f487ef5dbc8f86806d14f994b85f32c51962d6/foxglove_sdk-0.32.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:66a92f76b4bcd12b4e71dcd4cee2ccc08e1726dc37f0a255b1bf1c518bda2199", size = 16357137, upload-time = "2026-12-03T03:39:33.706Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/0f/0edfcb7f57b737ac31d23ed6432b5a62e959e94935b39e7bac28d04931fe/foxglove_sdk-0.32.1-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:6f260d93c860ef487aa33748625a1fc5b0e9b213942a7534123331239d1ed412", size = 3807081, upload-time = "2026-12-03T03:39:35.875Z" },
+    { url = "https://files.pythonhosted.org/packages/51/ac/6cd3b103c559577493ddd3c58774de020ab299b87d6df21ca3b7fc08fdd8/foxglove_sdk-0.32.1-cp310-abi3-manylinux2014_armv7l.manylinux_2_17_armv7l.whl", hash = "sha256:9f12cb533ffc0907b9af9a8df57b952cf85c10556b372f4d49e6c46518f59bed", size = 3301618, upload-time = "2026-12-03T03:39:37.37Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/65/cf7b5ce9b922800b37b47c853ab0397de74721a46f7ba5525884ec1535e3/foxglove_sdk-0.32.1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:a8bcd0e74812a46d85ffab0a251cd9b68965b1833d871b9e20dbe029bd0ec799", size = 3791267, upload-time = "2026-12-03T03:39:38.855Z" },
+    { url = "https://files.pythonhosted.org/packages/60/ad/29033d3ea04422f556e751943b2cee1d822d933e83b049cbc206c6f1d4d2/foxglove_sdk-0.32.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:e0e9f7eac31a527169af10f37c54be51241174fcb334f29b49dae965ad1a9fe9", size = 19246514, upload-time = "2026-12-03T03:39:41.289Z" },
+    { url = "https://files.pythonhosted.org/packages/29/62/0520e8df4b5ac862295658b0e1c4393549b1afd5123d54f4207d2628edeb/foxglove_sdk-0.32.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:317af00f56e1b864785d4ee65eb0c77ce3f649d7f9c0bdc3219b26d65a9a8df2", size = 19168608, upload-time = "2026-12-03T03:39:44.733Z" },
+    { url = "https://files.pythonhosted.org/packages/8e/3a/9119c8316d24c4786c8afdc46568fafd345388daceb9a72f14359ed88a3f/foxglove_sdk-0.32.1-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:cfbfa6b7e9dc70b2b115925961c830794d1a0742fb48d5d32ed1b1b4d6f51bb9", size = 3989067, upload-time = "2026-12-03T03:39:46.925Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/41/bfa72edf5a767f8e96f42793c18d52fd7028c8621095c863b2c3913a6c76/foxglove_sdk-0.32.1-cp310-abi3-musllinux_1_2_armv7l.whl", hash = "sha256:b154589ba74e08482c1f4359fbcef1fd086cd6b31630fe658e80cdf3b9f5851a", size = 3532194, upload-time = "2026-12-03T03:39:48.571Z" },
+    { url = "https://files.pythonhosted.org/packages/4b/f8/2e0c8ae41e6b3bdba372ca0b7755b240adc7c434b83397b04b326b80a28c/foxglove_sdk-0.32.1-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:42eea63b90ea774722bf0f0a23aaa90dc5dfc01730b49e5bc4629693caf5c738", size = 4131936, upload-time = "2026-12-03T03:39:50.256Z" },
+    { url = "https://files.pythonhosted.org/packages/01/0e/2dea09aa1948bbafd77e4b29c836167a4cc9efb8eead3cfca95c5619b54c/foxglove_sdk-0.32.1-cp310-abi3-pyemscripten_2026_0_wasm32.whl", hash = "sha256:2d03ce62d2edca59cbb88bb80a1a4559f06bcad704f25d93c62c88378659d3f1", size = 714940, upload-time = "2026-12-03T03:39:51.605Z" },
+    { url = "https://files.pythonhosted.org/packages/52/c2/7415830b6aabb98718ba229ff3c0edb2589ca27f49d315a00c8639ef7d42/foxglove_sdk-0.32.1-cp310-abi3-win32.whl", hash = "sha256:8e8e9dc070d18e49740db35fc637c87b5adc954f67dae1743df2f3e29a8ca862", size = 2464733, upload-time = "2026-12-03T03:39:53.172Z" },
+    { url = "https://files.pythonhosted.org/packages/70/2b/449f8dde96269d4cfead81d1cca18dcd05543af192ff18ac2b633223d953/foxglove_sdk-0.32.1-cp310-abi3-win_amd64.whl", hash = "sha256:eaf5609d82e04295ab34106158b0c716f433f5a40b66c9011a8b09df838d8c46", size = 16561041, upload-time = "2026-12-03T03:39:55.47Z" },
 ]
 
 [[package]]
@@ -3755,7 +3756,7 @@ requires-dist = [
     { name = "faker", marker = "extra == 'sarm'", specifier = ">=33.0.0,<41.0.0" },
     { name = "fastapi", marker = "extra == 'phone'", specifier = "<1.0" },
     { name = "filelock", specifier = ">=4.2.1,<5.0.0" },
-    { name = "foxglove-sdk", marker = "extra == 'viz'", specifier = ">=0.25.1,<0.26.0" },
+    { name = "foxglove-sdk", marker = "extra == 'viz'", specifier = ">=0.25.1,<0.33.0" },
     { name = "fsspec", specifier = ">=2023.5.0,<2027.0.0" },
     { name = "grpcio", marker = "extra == 'grpcio-dep'", specifier = ">=1.73.1,<2.0.0" },
     { name = "grpcio-tools", marker = "extra == 'dev'", specifier = ">=1.73.1,<2.0.0" },
@@ -3976,7 +3977,7 @@ requires-dist = [
     { name = "pyzmq", marker = "extra == 'pyzmq-dep'", specifier = ">=26.2.1,<28.0.0" },
     { name = "qwen-vl-utils", marker = "extra == 'qwen-vl-utils-dep'", specifier = ">=0.0.11,<0.1.0" },
     { name = "requests", specifier = ">=2.32.0,<3.0.0" },
-    { name = "rerun-sdk", marker = "extra == 'viz'", specifier = ">=0.38.1,<0.45.0" },
+    { name = "rerun-sdk", marker = "extra == 'viz'", specifier = ">=0.38.1,<0.46.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.14.1" },
     { name = "rustypot", marker = "extra == 'rustypot-dep'", specifier = ">=1.13.1,<2.0.0" },
     { name = "safetensors", specifier = ">=0.4.3,<1.0.0" },
@@ -6622,7 +6623,7 @@ wheels = [
 
 [[package]]
 name = "rerun-sdk"
-version = "0.44.0"
+version = "0.45.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
@@ -6633,10 +6634,10 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8c/ff/32b0ef2e44831023a9ed0dc25b09676b6121930b494f5b9f96e9f9eddfa9/rerun_sdk-0.44.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:5f55f31b6cc96e2538f7a53714de18af4ea70bc580dcca8a1c8bdbd76011032e", size = 163100121, upload-time = "2026-11-25T14:37:51.73Z" },
-    { url = "https://files.pythonhosted.org/packages/8b/3d/524dc7bb6327dd389dd5828cd624f2a2448bee74f5692f419b16bcc83fd3/rerun_sdk-0.44.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:1787693f6aa15e8ef1a3f2e29af106b0d268da60e7aa841b02a54e3f2ea3aa28", size = 176570226, upload-time = "2026-11-25T14:38:02.272Z" },
-    { url = "https://files.pythonhosted.org/packages/4d/3e/7d9ece1e02f1269afbce6c2af406670914dcbc41fa136768963472d4137b/rerun_sdk-0.44.0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:04a3ad9ef9fa3fb1913c6384b2181f359fbcca4036a8bc21014d6cf1719b543e", size = 181383742, upload-time = "2026-11-25T14:38:12.277Z" },
-    { url = "https://files.pythonhosted.org/packages/2c/63/772dcaa0cb59ae1c4ca2806b311d9a2c9be7d7698227c7c252e7d1fe7a70/rerun_sdk-0.44.0-cp311-abi3-win_amd64.whl", hash = "sha256:2e3d91bbcaf69a36c19e9f5734a9beefc1a5676e7cf7256da566fe8a04d4f751", size = 158334501, upload-time = "2026-11-25T14:38:22.664Z" },
+    { url = "https://files.pythonhosted.org/packages/95/26/21008e3e481119631021e023b6ddbdfda74126a8a83ac2397f133b953463/rerun_sdk-0.45.0-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:703b76cb50d8a27c3fd07e01a3bb5a078211618c93505122f27e7493ca46b788", size = 164281842, upload-time = "2026-12-03T14:24:25.883Z" },
+    { url = "https://files.pythonhosted.org/packages/01/6f/048c28c700df406fdcd5a18cbf4cdccd54750266b76f72c03f8bb0d0fe01/rerun_sdk-0.45.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:d16888bdbb2de74d7da0cb9a149d30d8db6a5c5da30ddbdd0c68be57747b3a3a", size = 177894929, upload-time = "2026-12-03T14:24:34.972Z" },
+    { url = "https://files.pythonhosted.org/packages/14/32/0bc97394697614982bc2e05bda655f58c20a1b5292d792058bd59c9bc659/rerun_sdk-0.45.0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:23b7aadb5e1a926fb5b5947f613a55a64b29bffb77bc7404b77e96905a62087e", size = 182619844, upload-time = "2026-12-03T14:24:42.266Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/3b/c84ef88fd585bbe61ddb6689256e28d30aaec6cd29318c8572c38c7a8a3d/rerun_sdk-0.45.0-cp311-abi3-win_amd64.whl", hash = "sha256:24f02de62cae30fcc8f57a1a4e510b28d691078ac3d9ae43c0f4ac649f7b55af", size = 159352954, upload-time = "2026-12-03T14:24:49.666Z" },
 ]
 
 [[package]]
