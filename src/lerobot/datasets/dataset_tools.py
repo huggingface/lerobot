@@ -1375,7 +1375,12 @@ def _save_episode_images_for_video(
     # Define function to save a single image
     def save_single_image(i_item_tuple):
         i, item = i_item_tuple
-        write_image(item[img_key], imgs_dir / frame_pattern.format(frame_index=i))
+        name = (
+            frame_pattern.format(frame_index=i, suffix=".tiff")
+            if is_depth
+            else frame_pattern.format(frame_index=i)
+        )
+        write_image(item[img_key], imgs_dir / name)
         return i
 
     items = list(enumerate(episode_dataset))
@@ -1416,7 +1421,13 @@ def _save_batch_episodes_images(
     # Defined once outside the loop to avoid repeated closure creation
     def save_single_image(i_item_tuple, base_frame_idx, img_key_param):
         i, item = i_item_tuple
-        write_image(item[img_key_param], imgs_dir / frame_pattern.format(frame_index=base_frame_idx + i))
+        frame_index = base_frame_idx + i
+        name = (
+            frame_pattern.format(frame_index=frame_index, suffix=".tiff")
+            if is_depth
+            else frame_pattern.format(frame_index=frame_index)
+        )
+        write_image(item[img_key_param], imgs_dir / name)
         return i
 
     episode_durations = []
@@ -1550,7 +1561,12 @@ def _estimate_frame_size_via_calibration(
         is_depth = img_key in dataset.meta.depth_keys
         frame_pattern = DEPTH_FILE_PATTERN if is_depth else IMAGE_FILE_PATTERN
         for i, idx in enumerate(sample_indices):
-            write_image(hf_dataset[idx][img_key], calibration_dir / frame_pattern.format(frame_index=i))
+            name = (
+                frame_pattern.format(frame_index=i, suffix=".tiff")
+                if is_depth
+                else frame_pattern.format(frame_index=i)
+            )
+            write_image(hf_dataset[idx][img_key], calibration_dir / name)
 
         # Encode calibration video
         calibration_video_path = calibration_dir / "calibration.mp4"

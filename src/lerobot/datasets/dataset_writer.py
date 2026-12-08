@@ -32,6 +32,7 @@ import pyarrow.parquet as pq
 import torch
 
 from lerobot.configs import (
+    DEPTH_MILLIMETER_UNIT,
     DepthEncoderConfig,
     RGBEncoderConfig,
     VideoEncoderConfig,
@@ -49,7 +50,6 @@ from .feature_utils import (
 )
 from .image_writer import AsyncImageWriter, write_image
 from .io_utils import (
-    UINT16_PIL_MODES,
     embed_images,
     get_file_size_in_mb,
     load_episodes,
@@ -85,7 +85,12 @@ def _encode_video_worker(
         if video_encoder is not None and isinstance(video_encoder, DepthEncoderConfig)
         else DEFAULT_IMAGE_PATH
     )
-    fpath = path_template.format(image_key=video_key, episode_index=episode_index, frame_index=0)
+    fpath = path_template.format(
+        image_key=video_key,
+        episode_index=episode_index,
+        frame_index=0,
+        suffix=".tiff",
+    )
     img_dir = (root / fpath).parent
     encode_video_frames(
         img_dir,
@@ -166,12 +171,17 @@ class DatasetWriter:
     def _get_image_file_path(
         self, episode_index: int, image_key: str, frame_index: int, suffix: str | None = None
     ) -> Path:
-        path_template = DEFAULT_DEPTH_PATH if image_key in self._meta.depth_keys else DEFAULT_IMAGE_PATH
-        if suffix is not None:
-            path_template = path_template.removesuffix(".tiff") + suffix
-        fpath = path_template.format(
-            image_key=image_key, episode_index=episode_index, frame_index=frame_index
-        )
+        if image_key in self._meta.depth_keys:
+            fpath = DEFAULT_DEPTH_PATH.format(
+                image_key=image_key,
+                episode_index=episode_index,
+                frame_index=frame_index,
+                suffix=".tiff" if suffix is None else suffix,
+            )
+        else:
+            fpath = DEFAULT_IMAGE_PATH.format(
+                image_key=image_key, episode_index=episode_index, frame_index=frame_index
+            )
         return self._root / fpath
 
     def _get_image_file_dir(self, episode_index: int, image_key: str) -> Path:
@@ -249,9 +259,10 @@ class DatasetWriter:
             for depth_key in self._meta.depth_keys:
                 if depth_key not in frame:
                     continue
+                depth = np.asarray(frame[depth_key])
                 info = self._meta.features[depth_key].setdefault("info", {})
                 if info.get("depth_unit") is None:
-                    info["depth_unit"] = infer_depth_unit(np.asarray(frame[depth_key]).dtype)
+                    info["depth_unit"] = infer_depth_unit(depth.dtype)
             self._warn_float_depth_video(frame)
             if self._streaming_encoder is not None:
                 self._streaming_encoder.start_episode(
@@ -271,16 +282,15 @@ class DatasetWriter:
                 self._streaming_encoder.feed_frame(key, frame[key])
                 self.episode_buffer[key].append(None)
             elif self._meta.features[key]["dtype"] in ["image", "video"]:
-                # uint16 depth images are stored as PNG. float32 depth stays TIFF, the format that keeps it exactly.
+                # The recorded unit is fixed for the dataset: millimetres are uint16 PNG, metres are float32 TIFF.
+                # Video temps stay TIFF because the encoder globs them.
                 suffix = None
-                if key in self._meta.depth_keys and self._meta.features[key]["dtype"] == "image":
-                    image = frame[key]
-                    is_uint16 = (
-                        image.dtype == np.uint16
-                        if isinstance(image, np.ndarray)
-                        else image.mode in UINT16_PIL_MODES
-                    )
-                    suffix = ".png" if is_uint16 else ".tiff"
+                if key in self._meta.depth_keys:
+                    if self._meta.features[key]["dtype"] == "image":
+                        unit = (self._meta.features[key].get("info") or {}).get("depth_unit")
+                        suffix = ".png" if unit == DEPTH_MILLIMETER_UNIT else ".tiff"
+                    else:
+                        suffix = ".tiff"
                 img_path = self._get_image_file_path(
                     episode_index=self.episode_buffer["episode_index"],
                     image_key=key,

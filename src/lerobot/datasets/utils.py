@@ -170,7 +170,8 @@ def task_name(tasks: "pd.DataFrame", task_index: int | torch.Tensor) -> str:
     return str(tasks.iloc[int(task_index)].name)
 
 
-DEPTH_FILE_PATTERN = "frame-{frame_index:06d}.tiff"
+# ``suffix`` is ``.png`` for uint16 millimetre images and ``.tiff`` for float32 images and video temps.
+DEPTH_FILE_PATTERN = "frame-{frame_index:06d}{suffix}"
 DEFAULT_TASKS_PATH = "meta/tasks.parquet"
 DEFAULT_EPISODES_PATH = EPISODES_DIR + "/" + CHUNK_FILE_PATTERN + ".parquet"
 DEFAULT_DATA_PATH = DATA_DIR + "/" + CHUNK_FILE_PATTERN + ".parquet"
