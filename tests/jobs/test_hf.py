@@ -391,7 +391,7 @@ def test_submit_passes_validation_and_submits(monkeypatch, consent):
     assert call["command"][1].startswith("--config_path=")
     assert ("--policy.trust_remote_code=true" in call["command"]) is consent
     assert call["flavor"] == "a10g-small"
-    assert call["image"] == "cr.hf.co/lerobot/lerobot:nightly-gpu"
+    assert call["image"] == "cr.hf.co/lerobot/lerobot-images:latest-gpu"
     # The Hub token is forwarded so the pod can pull the (possibly private) dataset.
     assert call["secrets"]["HF_TOKEN"] == "tok"
     # Every job carries the lerobot tag as a queryable label.
