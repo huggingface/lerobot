@@ -27,10 +27,16 @@ import pytest
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.robots import make_robot_from_config
 from lerobot.robots.asimov import Asimov, AsimovConfig, asimov as module
-from lerobot.robots.asimov.asimov import ASIMOV_JOINTS, BASE_ACTIONS
 from lerobot.robots.asimov.camera_asimov import AsimovCamera, AsimovCameraConfig
+from lerobot.robots.asimov.constants import ASIMOV_JOINTS, BASE_ACTIONS
 from lerobot.teleoperators.keyboard import KeyboardTeleop
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
+
+
+def profile(livekit: object | None = None, host: str | None = "192.0.2.10") -> SimpleNamespace:
+    """A saved Menlo SDK robot profile with Manager credentials."""
+    udp = SimpleNamespace(host=host) if host is not None else None
+    return SimpleNamespace(livekit=object() if livekit is None else livekit, udp=udp)
 
 
 @dataclass
@@ -110,7 +116,7 @@ def test_onboard_camera_shares_connection_and_cleans_up(setup_robot):
     env.client.camera.photo.return_value = frame
     env.client.camera.latest.return_value = frame
     livekit = object()
-    env.sdk.ConnectionConfig.from_environment.return_value = SimpleNamespace(livekit=livekit)
+    env.sdk.ConnectionConfig.from_environment.return_value = profile(livekit)
     robot = env.make(sdk_robot="test_robot", cameras={"front": config})
     assert robot.observation_features["front"] == (2, 4, 3)
     robot.connect()
@@ -172,8 +178,8 @@ def test_recording_camera_waits_for_fresh_frame_after_stall(
     pixels = np.full((2, 4, 3), 100, dtype=np.uint8)
     fresh = SimpleNamespace(encoding="rgb8", width=4, height=2, age_s=0.01, to_numpy=lambda: pixels)
     env.client.camera.photo.return_value = fresh
-    env.sdk.ConnectionConfig.from_environment.return_value = SimpleNamespace(livekit=object())
-    robot = env.make(cameras={"front": camera_config})
+    env.sdk.ConnectionConfig.from_environment.return_value = profile()
+    robot = env.make(sdk_robot="test_robot", cameras={"front": camera_config})
     robot.connect()
     env.client.camera.latest.return_value = SimpleNamespace(age_s=1.0)
     env.client.camera.photo.reset_mock()
@@ -244,14 +250,18 @@ def test_observation_contains_measured_state_and_camera(setup_robot):
     assert robot.observation_features["front"] == image.shape
 
 
-def test_actions_convert_units_clip_and_return_sent_values(setup_robot):
+def test_actions_convert_units_and_return_sdk_command(setup_robot, caplog):
     env = setup_robot
     robot = env.make(max_angular_velocity=40.0)
     robot.connect()
     action = {"x.vel": 0.9, "y.vel": -0.8, "theta.vel": 90.0}
-    sent = robot.send_action(action)
+    with caplog.at_level("WARNING"):
+        sent = robot.send_action(action)
+        robot.send_action(action)
+    # Datasets store the requested action, so clamping is reported once.
+    assert [record.message.startswith("Asimov clamped") for record in caplog.records] == [True]
     assert sent == pytest.approx({"x.vel": 0.3, "y.vel": -0.2, "theta.vel": 40.0})
-    env.client.set_velocity.assert_called_once_with(
+    env.client.set_velocity.assert_any_call(
         vx=0.9,
         vy=-0.8,
         vyaw=radians(90),
@@ -259,6 +269,7 @@ def test_actions_convert_units_clip_and_return_sent_values(setup_robot):
         wait=False,
         timeout=0.0,
     )
+    env.client.set_velocity.reset_mock()
     assert action["theta.vel"] == 90.0
     assert robot.send_action({"x.vel": -0.1}) == {"x.vel": -0.1, "y.vel": 0.0, "theta.vel": 0.0}
     assert robot.send_action({}) == dict.fromkeys(BASE_ACTIONS, 0.0)
@@ -392,21 +403,6 @@ def test_disconnect_after_link_loss_still_releases_resources(setup_robot):
     assert not robot.is_connected
 
 
-def test_stop_keeps_balance_and_does_not_override_operator_mode(setup_robot):
-    env = setup_robot
-    robot = env.make()
-    robot.connect()
-    robot.stop()
-    env.client.balance.assert_not_called()
-    robot.send_action({"x.vel": 0.1})
-    robot.stop()
-    env.client.balance.assert_called_once_with(wait=False, timeout=0.0)
-    robot.send_action({"x.vel": 0.1})
-    env.state.mode = 1
-    robot.stop()
-    assert env.client.balance.call_count == 1
-
-
 @pytest.mark.parametrize("failure", ["sdk", "body", "state", "camera"])
 def test_connect_failure_closes_sdk_and_connected_cameras(setup_robot, failure):
     env = setup_robot
@@ -475,7 +471,7 @@ def test_invalid_config(kwargs):
 @pytest.mark.dataset
 @pytest.mark.hardware
 @pytest.mark.parametrize("input_type", ["keyboard", "gamepad"])
-def test_record_onboard_video_and_clamped_actions(
+def test_record_onboard_video_and_actions(
     setup_robot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, input_type: str
 ) -> None:
     pytest.importorskip("datasets")
@@ -490,7 +486,7 @@ def test_record_onboard_video_and_clamped_actions(
     frame = SimpleNamespace(encoding="rgb8", width=64, height=48, age_s=0.01, to_numpy=lambda: pixels)
     env.client.camera.photo.return_value = frame
     env.client.camera.latest.return_value = frame
-    env.sdk.ConnectionConfig.from_environment.return_value = SimpleNamespace(livekit=object())
+    env.sdk.ConnectionConfig.from_environment.return_value = profile()
     monkeypatch.setattr(
         lerobot_record,
         "init_keyboard_listener",
@@ -506,7 +502,7 @@ def test_record_onboard_video_and_clamped_actions(
             self.event_queue.put(("z", True))
 
         monkeypatch.setattr(KeyboardTeleop, "connect", connect_keyboard)
-        input_args = ["--teleop.mapping.linear_speeds=[0.9]", "--teleop.mapping.angular_speeds=[90]"]
+        input_args = ["--teleop.mapping.linear_speeds=[0.3]", "--teleop.mapping.angular_speeds=[30]"]
     else:
         backend = Mock(running=True)
         backend.get_deltas.return_value = (1.0, 0.0, 1.0)
@@ -515,8 +511,8 @@ def test_record_onboard_video_and_clamped_actions(
         )
         input_args = [
             "--teleop.base.use_gripper=false",
-            "--teleop.mapping.linear_speed=0.9",
-            "--teleop.mapping.angular_speed=90",
+            "--teleop.mapping.linear_speed=0.3",
+            "--teleop.mapping.angular_speed=30",
         ]
     cfg = draccus.parse(
         lerobot_record.RecordConfig,
@@ -559,6 +555,22 @@ def test_record_onboard_video_and_clamped_actions(
     env.client.close.assert_called_once()
     env.client.stand.assert_not_called()
     env.client.damp.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "sdk_robot,saved",
+    [(None, profile()), ("other", profile(host="192.0.2.99")), ("other", profile(host=None))],
+)
+def test_onboard_video_requires_profile_for_the_same_robot(setup_robot, sdk_robot, saved):
+    env = setup_robot
+    camera_config = AsimovCameraConfig(width=4, height=2)
+    env.cameras["front"] = AsimovCamera(camera_config)
+    env.sdk.ConnectionConfig.from_environment.return_value = saved
+    robot = env.make(sdk_robot=sdk_robot, cameras={"front": camera_config})
+    with pytest.raises(ValueError, match="sdk_robot|same robot"):
+        robot.connect()
+    env.sdk.Robot.assert_not_called()
+    assert not robot.is_connected
 
 
 def test_missing_sdk_has_actionable_install_error(monkeypatch, tmp_path):

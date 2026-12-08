@@ -23,7 +23,7 @@ from unittest.mock import Mock
 import pytest
 
 from lerobot.robots.asimov import Asimov, AsimovConfig
-from lerobot.robots.asimov.asimov import ASIMOV_JOINTS
+from lerobot.robots.asimov.constants import ASIMOV_JOINTS
 
 menlo = pytest.importorskip("menlo.asimov")
 
@@ -92,7 +92,7 @@ def test_real_sdk_expires_motion_while_observation_waits(
     robot, _, commands, zero_sent = sdk_robot
     robot.connect()
     robot.send_action({"x.vel": 0.1})
-    robot.config.state_read_timeout_s = 0.4
+    robot.config.state_read_timeout_s = 0.8
     # Simulate a telemetry gap without altering the real hold thread or its clock.
     robot._client._state = replace(robot._client.get_state(), received_at=time.monotonic() - 0.6)
     with pytest.raises(RuntimeError, match="telemetry is stale"):

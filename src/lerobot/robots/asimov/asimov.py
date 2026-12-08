@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import socket
 import time
 from functools import cached_property
 from math import degrees, isfinite, radians
@@ -29,7 +30,7 @@ from lerobot.utils.import_utils import _menlo_sdk_available, require_package
 from ..robot import Robot
 from .camera_asimov import AsimovCamera
 from .config_asimov import AsimovConfig
-from .constants import ASIMOV_JOINTS as ASIMOV_JOINTS, BASE_ACTIONS as BASE_ACTIONS
+from .constants import ASIMOV_JOINTS, BASE_ACTIONS
 
 if TYPE_CHECKING or _menlo_sdk_available:
     import menlo.asimov as menlo
@@ -37,6 +38,17 @@ else:
     menlo = None
 
 logger = logging.getLogger(__name__)
+
+
+def _same_host(first: str, second: str) -> bool:
+    """Whether two names or addresses resolve to a common address (e.g. albert.local and its IP)."""
+    if first == second:
+        return True
+    try:
+        resolved = [{info[4][0] for info in socket.getaddrinfo(host, None)} for host in (first, second)]
+    except OSError:
+        return False
+    return bool(resolved[0] & resolved[1])
 
 
 class Asimov(Robot):
@@ -49,7 +61,6 @@ class Asimov(Robot):
 
     config_class = AsimovConfig
     name = "asimov"
-    record_sent_action = True
 
     def __init__(self, config: AsimovConfig) -> None:
         require_package("menlo-sdk", extra="asimov", import_name="menlo")
@@ -57,7 +68,7 @@ class Asimov(Robot):
         self.config = config
         self._client: menlo.Robot | None = None
         self.cameras = make_cameras_from_configs(config.cameras)
-        self._command_sent = False
+        self._warned_clamping = False
         # Validate camera names before any resources are opened.
         _ = self.observation_features
 
@@ -103,9 +114,7 @@ class Asimov(Robot):
         onboard_video = any(isinstance(camera, AsimovCamera) for camera in self.cameras.values())
         livekit = None
         if onboard_video:
-            livekit = menlo.ConnectionConfig.from_environment(robot=self.config.sdk_robot).livekit
-            if livekit is None:
-                raise ValueError("Onboard video requires a Menlo SDK profile with Manager credentials.")
+            livekit = self._onboard_video_credentials()
         connection = menlo.ConnectionConfig(
             udp=menlo.UdpConfig(
                 host=self.config.host,
@@ -131,7 +140,7 @@ class Asimov(Robot):
             )
             if tuple(self._client.info.joint_names or ()) != ASIMOV_JOINTS:
                 raise ValueError("Expected the Asimov 1 25-joint body reported by menlo-sdk 0.1.x.")
-            self._observation_from_state(self._get_state())
+            self._observation_from_state(self._get_state(wait_for_fresh=True))
             for camera in self.cameras.values():
                 if isinstance(camera, AsimovCamera):
                     camera.connect(stream=self._client.camera)
@@ -143,6 +152,24 @@ class Asimov(Robot):
             except Exception:
                 logger.exception("Failed to clean up Asimov after connection failure")
             raise
+
+    def _onboard_video_credentials(self) -> menlo.LiveKitConfig | menlo.ManagerConfig:
+        """Manager credentials for the robot at `host`, never for another saved robot."""
+        if self.config.sdk_robot is None:
+            raise ValueError(
+                "Onboard video requires --robot.sdk_robot naming this robot's Menlo SDK profile."
+            )
+        # MENLO_* environment variables take precedence over the named profile.
+        profile = menlo.ConnectionConfig.from_environment(robot=self.config.sdk_robot)
+        if profile.livekit is None:
+            raise ValueError("Onboard video requires a Menlo SDK profile with Manager credentials.")
+        profile_host = profile.udp.host if profile.udp is not None else None
+        if profile_host is None or not _same_host(profile_host, self.config.host):
+            raise ValueError(
+                f"Menlo SDK profile {self.config.sdk_robot!r} is for {profile_host or 'no UDP host'}, "
+                f"not robot.host={self.config.host}: video and control must come from the same robot."
+            )
+        return profile.livekit
 
     def _get_state(self, *, wait_for_fresh: bool = False) -> menlo.State:
         deadline = time.monotonic() + (self.config.state_read_timeout_s if wait_for_fresh else 0.0)
@@ -223,20 +250,23 @@ class Asimov(Robot):
             wait=False,
             timeout=0.0,
         )
-        self._command_sent = True
         # Sent.command includes SDK clamping. Sent is not a firmware acknowledgement.
         command = sent.command
         if not isinstance(command, menlo.Velocity):
             raise TypeError("Menlo SDK returned a non-velocity command.")
-        return {"x.vel": command.vx, "y.vel": command.vy, "theta.vel": degrees(command.vyaw)}
-
-    def stop(self) -> None:
-        """End our velocity hold, keeping onboard balancing active."""
-        if self._client is not None and self._command_sent:
-            # An operator may already have changed mode. Do not re-enter MOVE.
-            if self._client.get_state().mode == menlo.Mode.MOVE:
-                self._client.balance(wait=False, timeout=0.0)
-            self._command_sent = False
+        sent_values = {"x.vel": command.vx, "y.vel": command.vy, "theta.vel": degrees(command.vyaw)}
+        if not self._warned_clamping and any(
+            abs(sent_values[key] - values[key]) > 1e-6 for key in BASE_ACTIONS
+        ):
+            # lerobot-record stores the requested velocity, not this clamped one.
+            logger.warning(
+                "Asimov clamped %s to %s. Recorded actions keep the requested values; keep teleop "
+                "speeds within max_linear_velocity, max_lateral_velocity and max_angular_velocity.",
+                values,
+                sent_values,
+            )
+            self._warned_clamping = True
+        return sent_values
 
     def disconnect(self) -> None:
         """The SDK sends zero before closing; never STAND or DAMP a balancing biped."""
@@ -245,7 +275,6 @@ class Asimov(Robot):
             try:
                 self._client.close()
                 self._client = None
-                self._command_sent = False
             except Exception as exc:
                 errors.append(exc)
         for camera in self.cameras.values():

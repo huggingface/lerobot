@@ -33,7 +33,7 @@ The connection details that matter for LeRobot are:
 
 - `--robot.host` is the **robot's** hostname or IP address.
 - Asimov Manager's `udp-state-host` is the **computer running LeRobot's** IP address. Enable UDP control and keep both machines reachable on the same network.
-- For onboard video, `--robot.sdk_robot` selects a saved Menlo profile pointing to that same robot. Credentials stay in the SDK profile or environment.
+- For onboard video, `--robot.sdk_robot` selects a saved Menlo profile pointing to that same robot. Connecting fails if the profile's UDP host does not resolve to `--robot.host`, so video cannot come from another robot. Credentials stay in the SDK profile or environment.
 
 The examples below use `albert.local` and the saved profile `albert`; replace these with your own. The default ports are 8850 for commands, 8851 for received state and 3000 for the robot's version endpoint. Override them with `robot.command_port`, `robot.state_port` and `robot.version_port` if needed; run one UDP client per local state port.
 
@@ -80,7 +80,7 @@ Asimov limits commands to **0.3 m/s forward, 0.2 m/s sideways and 30 deg/s turni
 
 ## Record with onboard video
 
-Save a Menlo connection profile using the SDK guide above before enabling the onboard camera. The following command records joint/IMU state, clamped velocity actions and front-camera RGB video, with a live preview:
+Save a Menlo connection profile using the SDK guide above before enabling the onboard camera. The following command records joint/IMU state, velocity actions and front-camera RGB video, with a live preview:
 
 ```bash
 uv run --locked lerobot-record \
@@ -138,7 +138,7 @@ Replay sends walking commands to the physical robot. Prepare MOVE mode and clear
 | `mode`, `faulted`          | Firmware mode and fault indicator                                  |
 | `observation.images.front` | RGB video when the front camera is configured                      |
 
-Recorded actions are the clamped commands returned by the SDK. Custom processors that change the recorded action representation are not supported with this option. Joint positions are observations only; this adapter does not provide direct arm-joint control, joint velocities, base odometry or audio recording.
+Recorded actions are the requested velocities. Asimov clamps commands to its limits (by default 0.3 m/s forward, 0.2 m/s sideways and 30 deg/s turning); sideways input uses the linear mapping speed, so keep teleop speeds within these limits. LeRobot logs a warning the first time a command is clamped. Joint positions are observations only; this adapter does not provide direct arm-joint control, joint velocities, base odometry or audio recording.
 
 Commands expire unless refreshed (`robot.command_timeout_s`, default 0.25 seconds). A stalled control or camera loop therefore stops renewing motion. Disconnecting ends the command while leaving MOVE balancing active; use Menlo's shutdown procedure to put the robot away.
 
