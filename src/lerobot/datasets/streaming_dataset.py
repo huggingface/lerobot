@@ -22,7 +22,6 @@ import warnings
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing
 from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, Literal
@@ -282,6 +281,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
         self._rank_episodes: list[int] | None = None
         self._spawned_rank: tuple[int, int] | None = None
         self._worker_source: tuple[list[int], datasets.IterableDataset] | None = None
+        self._remaining_episodes: set[int] | None = None
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -292,7 +292,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
         return state
 
     @cached_property
-    def hf_dataset(self) -> datasets.IterableDataset:
+    def raw_hf_dataset(self) -> datasets.IterableDataset:
         """Open the unfiltered source for a single consumer of the full dataset."""
         token_kwargs = {} if self._hf_token is None else {"token": self._hf_token}
         if self.repo_type == "dataset":
@@ -391,7 +391,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
 
     def _owned_parquet(self, episodes: list[int]) -> datasets.IterableDataset:
         if len(episodes) == self.meta.total_episodes:
-            return self.hf_dataset
+            return self.raw_hf_dataset
         if self._worker_source is None or self._worker_source[0] != episodes:
             chunk_column, file_column = "data/chunk_index", "data/file_index"
             locations = self.meta.episodes.select_columns([chunk_column, file_column])[episodes]
@@ -424,13 +424,11 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
         """Physical unit (``"m"`` or ``"mm"``) depth maps are returned in on read."""
         return self._depth_output_unit
 
-    def __iter__(self) -> Iterator[dict[str, Any]]:
+    @cached_property
+    def hf_dataset(self) -> datasets.IterableDataset:
         worker = torch.utils.data.get_worker_info()
         worker_id, num_workers = (worker.id, worker.num_workers) if worker is not None else (0, 1)
         owned_episodes = self._episodes_for_worker(worker_id, num_workers)
-        if not owned_episodes:
-            return
-        remaining_episodes = set(owned_episodes)
         ds = self._owned_parquet(owned_episodes).batch(by_column="episode_index")
         if self.shuffle:
             # Shuffle the files. The sample pool mixes frames without a second episode buffer.
@@ -439,48 +437,52 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
             self._sample_pool_with_delta,
             batched=True,
             batch_size=self._episode_pool_size_for_worker(num_workers),
-            fn_kwargs={"remaining_episodes": remaining_episodes}
         )
-        with (
-            closing(
-                _StreamingVideoDecoderPool(
-                    self._decoder_pool_capacity_for_worker(num_workers),
-                    cache_bytes=self._video_cache_bytes_for_worker(num_workers),
-                    token=self._hf_token if self.meta.video_keys else None,
-                )
-            ) as decoder_pool,
-            ThreadPoolExecutor(self.decode_threads) as decode_executor
+        decoder_pool =_StreamingVideoDecoderPool(
+            self._decoder_pool_capacity_for_worker(num_workers),
+            cache_bytes=self._video_cache_bytes_for_worker(num_workers),
+            token=self._hf_token if self.meta.video_keys else None,
+        )
+        decode_executor = ThreadPoolExecutor(self.decode_threads)
+        if (
+            self.delta_indices is None
+            and self.image_transforms is None
+            and not self.meta.depth_keys
+            and self.meta.video_keys
+            and self._uses_default_video_query()
         ):
-            if (
-                self.delta_indices is None
-                and self.image_transforms is None
-                and not self.meta.depth_keys
-                and self.meta.video_keys
-                and self._uses_default_video_query()
-            ):
-                group_size = min(_RGB_DECODE_GROUP_SIZE, self.decoded_queue_size)
-                decode_group_semaphore = asyncio.Semaphore(self.decoded_queue_size // group_size)
-                async def decode_grouped_frames(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
-                    async with decode_group_semaphore:
-                        samples = list(_batch_to_examples(batch))
-                        decoded_samples = await self._decode_rgb_group(samples, decode_executor, decoder_pool)
-                        return _examples_to_batch(decoded_samples)
-                ds = ds.map(decode_grouped_frames, batched=True, batch_size=group_size)
-            else:
-                decode_semaphore = asyncio.Semaphore(self.decode_threads)
-                async def decode_frames(item: dict[str, Any]) -> dict[str, list[Any]]:
-                    async with decode_semaphore:
-                        return await self._decode_sample(item, decode_executor, decoder_pool)
+            group_size = min(_RGB_DECODE_GROUP_SIZE, self.decoded_queue_size)
+            decode_group_semaphore = asyncio.Semaphore(self.decoded_queue_size // group_size)
+            async def decode_grouped_frames(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
+                async with decode_group_semaphore:
+                    samples = list(_batch_to_examples(batch))
+                    decoded_samples = await self._decode_rgb_group(samples, decode_executor, decoder_pool)
+                    return _examples_to_batch(decoded_samples)
+            ds = ds.map(decode_grouped_frames, batched=True, batch_size=group_size)
+        else:
+            decode_semaphore = asyncio.Semaphore(self.decode_threads)
+            async def decode_frames(item: dict[str, Any]) -> dict[str, list[Any]]:
+                async with decode_semaphore:
+                    return await self._decode_sample(item, decode_executor, decoder_pool)
 
-                ds = ds.map(decode_frames)
-            # The explicit batched API consumes this worker's complete source. The default
-            # Datasets iterator would again partition its files among DataLoader workers.
-            for batch in ds.iter(batch_size=1):
-                episode = {key: values[0] for key, values in batch.items()}
-                yield episode
-        if remaining_episodes:
+            ds = ds.map(decode_frames)
+        return ds
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        worker = torch.utils.data.get_worker_info()
+        worker_id, num_workers = (worker.id, worker.num_workers) if worker is not None else (0, 1)
+        owned_episodes = self._episodes_for_worker(worker_id, num_workers)
+        if not owned_episodes:
+            return
+        self._remaining_episodes = set(owned_episodes)
+        # The explicit batched API consumes this worker's complete source. The default
+        # Datasets iterator would again partition its files among DataLoader workers.
+        for batch in self.hf_dataset.iter(batch_size=1):
+            episode = {key: values[0] for key, values in batch.items()}
+            yield episode
+        if self._remaining_episodes:
             raise ValueError(
-                f"Missing {len(remaining_episodes)} streaming episodes, including episode {min(remaining_episodes)}"
+                f"Missing {len(self._remaining_episodes)} streaming episodes, including episode {min(self._remaining_episodes)}"
             )
 
     def _episode_pool_size_for_worker(self, num_workers: int) -> int:
@@ -576,7 +578,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
         return await asyncio.get_running_loop().run_in_executor(executor, query_frames, item)
 
     def _sample_pool_with_delta(
-        self, episodes_batch: dict[str, list[list[Any]]], *, remaining_episodes: set[int] | None = None
+        self, episodes_batch: dict[str, list[list[Any]]]
     ) -> dict[str, list[Any]]:
         episode_batches: list[dict[str, Any]] = [
             {col: episodes_batch[col][ep] for col in episodes_batch}
@@ -585,9 +587,9 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
         for episode_batch in episode_batches:
             # integrity checks
             episode_index = episode_batch["episode_index"][0]
-            if remaining_episodes is not None:
-                if episode_index in remaining_episodes:
-                    remaining_episodes.remove(episode_index)
+            if self._remaining_episodes is not None:
+                if episode_index in self._remaining_episodes:
+                    self._remaining_episodes.remove(episode_index)
                 else:
                     raise ValueError(f"Unexpected or repeated streaming episode {episode_index}")
             expected = self._episode_frame_counts[episode_index]
@@ -876,3 +878,30 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset):
                 f"The following delta_timestamp keys do not correspond to dataset features: {invalid_keys}. "
                 f"Available features are: {sorted(available_features)}"
             )
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return the iterator's current rank-local position.
+
+        Returns:
+            `dict[str, Any]`: Epoch and underlying examples iterable state.
+
+        Note:
+            With DataLoader prefetch, yielded samples may not yet have been consumed by training.
+            The training pipeline restores its position from completed steps instead. With several
+            DataLoader workers, each worker process holds only its own position.
+        """
+        return self.hf_dataset.state_dict()
+
+    def load_state_dict(self, state: dict[str, int]) -> None:
+        """Restore the next iterator's anchor position without fetching skipped samples.
+
+        Args:
+            state (`dict[str, int]`):
+                Rank-local epoch and underlying examples iterable state.
+
+        Note:
+            Reproducing anchor order requires the same dataset, seed, sampler, pool settings,
+            distributed topology and number of DataLoader workers. Random image transforms
+            are not restored by this method.
+        """
+        self.hf_dataset.load_state_dict(state)
