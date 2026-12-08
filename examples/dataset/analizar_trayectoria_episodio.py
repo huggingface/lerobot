@@ -109,10 +109,15 @@ def main():
     print(f"\nEpisodio {EPISODIO}: {dataset.num_frames} pasos")
     print(f"Duración: {dataset.num_frames / dataset.fps:.2f} segundos")
 
-    # 3. Extraemos los estados y las acciones paso a paso. Cada elemento del
-    #    dataset es un diccionario de tensores de PyTorch.
-    estados = torch.stack([dataset[i][CLAVE_ESTADO] for i in range(dataset.num_frames)])
-    acciones = torch.stack([dataset[i][CLAVE_ACCION] for i in range(dataset.num_frames)])
+    # 3. Extraemos los estados y las acciones sin tocar las cámaras. Con
+    #    download_videos=False no se descargan los MP4, pero dataset[i]
+    #    seguiría decodificando los fotogramas de cámara de cada paso antes
+    #    de darnos el estado o la acción. Con select_columns leemos solo
+    #    estas dos columnas: cada fila es un diccionario de tensores de
+    #    PyTorch y nunca se decodifica una imagen.
+    columnas = dataset.select_columns([CLAVE_ESTADO, CLAVE_ACCION])
+    estados = torch.stack([columnas[i][CLAVE_ESTADO] for i in range(dataset.num_frames)])
+    acciones = torch.stack([columnas[i][CLAVE_ACCION] for i in range(dataset.num_frames)])
     print(f"Estados: {tuple(estados.shape)}  Acciones: {tuple(acciones.shape)}")
 
     # 4. Estadísticas de la trayectoria.
