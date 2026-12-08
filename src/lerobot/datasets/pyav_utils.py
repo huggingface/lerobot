@@ -61,6 +61,12 @@ def get_pix_fmt_channels(pix_fmt: str) -> int:
 
 
 @functools.cache
+def get_pix_fmt_bits(pix_fmt: str) -> int:
+    """Return the bit depth of the first component of *pix_fmt* (e.g. 16 for ``gray16le``)."""
+    return av.VideoFormat(pix_fmt).components[0].bits
+
+
+@functools.cache
 def get_codec(vcodec: str) -> av.codec.Codec | None:
     """PyAV write-mode ``Codec`` for *vcodec*, or ``None`` if unavailable."""
     try:

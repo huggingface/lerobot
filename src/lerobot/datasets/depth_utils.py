@@ -35,11 +35,10 @@ from lerobot.configs.video import (
     DEPTH_MILLIMETER_UNIT,
     DepthEncoderConfig,
     infer_depth_unit,
-    pix_fmt_bits,
 )
 
 from .image_writer import squeeze_single_channel
-from .pyav_utils import write_u16_plane
+from .pyav_utils import get_pix_fmt_bits, write_u16_plane
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +48,7 @@ _UINT16_MAX = 65535
 
 def depth_qmax(pix_fmt: str) -> int:
     """Highest code of *pix_fmt* (4095 for ``gray12le``, 65535 for ``gray16le``)."""
-    return (1 << pix_fmt_bits(pix_fmt)) - 1
+    return (1 << get_pix_fmt_bits(pix_fmt)) - 1
 
 
 def _validate_log_quant_params(depth_min: float, shift: float) -> None:

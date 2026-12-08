@@ -47,11 +47,10 @@ from lerobot.configs import (
     depth_encoder_defaults,
     rgb_encoder_defaults,
 )
-from lerobot.configs.video import pix_fmt_bits
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .depth_utils import MM_PER_METRE, dequantize_depth, encode_depth_frame, warn_once
-from .pyav_utils import get_pix_fmt_channels
+from .pyav_utils import get_pix_fmt_bits, get_pix_fmt_channels
 
 if TYPE_CHECKING:
     from .dataset_metadata import LeRobotDatasetMetadata
@@ -91,13 +90,13 @@ def dequantize_depth_frames(
     default quantization, with a warning.
     """
     pix_fmt = pix_fmt or encoder.pix_fmt
-    if pix_fmt_bits(pix_fmt) >= 16:
+    if get_pix_fmt_bits(pix_fmt) >= 16:
         depth = frames.to(torch.float32)
         return depth / MM_PER_METRE if output_unit == DEPTH_METER_UNIT else depth
 
     if not encoder.is_quantized:
         warn_once(
-            f"{source or 'A depth video'} holds {pix_fmt_bits(pix_fmt)}-bit depth in a dataset recorded with "
+            f"{source or 'A depth video'} holds {get_pix_fmt_bits(pix_fmt)}-bit depth in a dataset recorded with "
             "16-bit depth: it was most likely appended by an older LeRobot version. Decoding it with that "
             "version's default quantization (logarithmic, 0.01-10 m). If custom depth settings were used "
             "when appending, these episodes decode incorrectly."

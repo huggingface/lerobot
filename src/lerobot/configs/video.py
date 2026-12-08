@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import functools
 import logging
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Self
@@ -73,15 +72,6 @@ DEFAULT_DEPTH_PIX_FMT: str = "gray12le"
 DEPTH_METER_UNIT: str = "m"
 DEPTH_MILLIMETER_UNIT: str = "mm"
 DEFAULT_DEPTH_UNIT: str = DEPTH_MILLIMETER_UNIT
-
-
-@functools.cache
-def pix_fmt_bits(pix_fmt: str) -> int:
-    """Bit depth of the first component of *pix_fmt* (e.g. 16 for ``gray16le``, 12 for ``gray12le``)."""
-    require_package("av", extra="dataset")
-    import av
-
-    return av.VideoFormat(pix_fmt).components[0].bits
 
 
 def infer_depth_unit(dtype: np.dtype | type) -> str:
@@ -350,7 +340,10 @@ class DepthEncoderConfig(VideoEncoderConfig):
     @property
     def bits(self) -> int:
         """Bit depth of ``pix_fmt`` (16 for ``gray16le``, 12 for ``gray12le``)."""
-        return pix_fmt_bits(self.pix_fmt)
+        require_package("av", extra="dataset")
+        from lerobot.datasets.pyav_utils import get_pix_fmt_bits
+
+        return get_pix_fmt_bits(self.pix_fmt)
 
     @property
     def is_quantized(self) -> bool:

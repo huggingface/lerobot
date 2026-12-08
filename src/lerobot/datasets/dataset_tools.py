@@ -47,7 +47,7 @@ from lerobot.configs import (
     encoder_config_from_video_info,
     rgb_encoder_defaults,
 )
-from lerobot.configs.video import DEPTH_ENCODER_INFO_FIELD_NAMES, pix_fmt_bits
+from lerobot.configs.video import DEPTH_ENCODER_INFO_FIELD_NAMES
 from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME, OBS_IMAGE, OBS_STATE
 from lerobot.utils.utils import flatten_dict
 
@@ -68,6 +68,7 @@ from .io_utils import (
     write_tasks,
 )
 from .lerobot_dataset import LeRobotDataset
+from .pyav_utils import get_pix_fmt_bits
 from .utils import (
     DATA_DIR,
     DEFAULT_CHUNK_SIZE,
@@ -2156,13 +2157,13 @@ def _depth_bit_depth_preserved(video_key: str, paths: list[Path], target_encoder
     quantized codes described by the recorded quantization parameters. Changing the bit depth would
     rescale the codes and silently change their meaning, so such keys are skipped.
     """
-    target_bits = pix_fmt_bits(target_encoder.pix_fmt)
+    target_bits = get_pix_fmt_bits(target_encoder.pix_fmt)
     for path in paths:
         source_pix_fmt = get_video_info(path)["video.pix_fmt"]
-        if pix_fmt_bits(source_pix_fmt) != target_bits:
+        if get_pix_fmt_bits(source_pix_fmt) != target_bits:
             logger.warning(
                 f"Skipping re-encoding of depth video '{video_key}': {path.name} stores "
-                f"{pix_fmt_bits(source_pix_fmt)}-bit depth ({source_pix_fmt}) and {target_encoder.pix_fmt!r} "
+                f"{get_pix_fmt_bits(source_pix_fmt)}-bit depth ({source_pix_fmt}) and {target_encoder.pix_fmt!r} "
                 f"has {target_bits} bits. Changing the bit depth of depth videos is not supported by "
                 f"re-encoding; use a depth encoder with pix_fmt={source_pix_fmt!r}."
             )
