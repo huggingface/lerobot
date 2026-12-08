@@ -99,6 +99,46 @@ class TestCameraEncoderThread:
             total_frames = sum(1 for _ in container.decode(stream))
         assert total_frames == num_frames
 
+    def test_stats_count_is_frame_count(self, tmp_path):
+        """Stats count must equal the number of frames, not the number of sampled pixels.
+
+        Regression test for #5370: _CameraEncoderThread fed each frame as (H*W, C)
+        rows to RunningQuantileStats, so count accumulated pixels. aggregate_feature_stats
+        uses count as a weight, causing streaming episodes to dominate the weighted mean.
+        """
+        num_frames = 5
+        height, width = 32, 48
+        fps = 10
+        video_path = tmp_path / "test_count" / "test.mp4"
+
+        frame_queue: queue.Queue = queue.Queue(maxsize=60)
+        result_queue: queue.Queue = queue.Queue(maxsize=1)
+        stop_event = threading.Event()
+
+        enc_cfg = RGBEncoderConfig(vcodec="libsvtav1", pix_fmt="yuv420p", g=2, crf=0, preset=13)
+        encoder_thread = _CameraEncoderThread(
+            video_path=video_path,
+            fps=fps,
+            video_encoder=enc_cfg,
+            frame_queue=frame_queue,
+            result_queue=result_queue,
+            stop_event=stop_event,
+        )
+        encoder_thread.start()
+
+        for _ in range(num_frames):
+            frame_queue.put(np.full((height, width, 3), 255, dtype=np.uint8))
+
+        frame_queue.put(None)
+        encoder_thread.join(timeout=60)
+
+        status, stats = result_queue.get(timeout=5)
+        assert status == "ok"
+        assert stats is not None
+        assert stats["count"] == np.array([num_frames]), (
+            f"count should be frame count ({num_frames}), got {stats['count']}"
+        )
+
     def test_handles_chw_input(self, tmp_path):
         """Test that CHW format input is handled correctly."""
         num_frames = 5
