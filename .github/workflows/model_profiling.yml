@@ -36,7 +36,7 @@ jobs:
     outputs:
       policies: ${{ steps.matrix.outputs.policies }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: matrix
@@ -66,7 +66,7 @@ jobs:
       max-parallel: 4
       matrix: ${{ fromJSON(needs.matrix.outputs.policies) }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Profile ${{ matrix.policy }}
@@ -100,7 +100,7 @@ jobs:
             --profile_mode="$MODE" --trace="$TRACE" --output_dir="profiling-results/$POLICY"
       - name: Upload results even when profiling fails
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: model-profiling-${{ matrix.policy }}
           path: profiling-results/
