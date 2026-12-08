@@ -2,22 +2,14 @@
 
 Teleoperate Asimov 1 with a keyboard or gamepad, record onboard video and robot state, and replay locomotion actions through LeRobot. The robot's onboard controller handles balancing and walking.
 
-<video
-  src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/asimov/asimov-walking.mp4"
-  poster="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/asimov/asimov-walking-poster.jpg"
-  controls
-  loop
-  muted
-  playsinline
-  preload="metadata"
-  aria-label="Asimov 1 walking demonstration"
-  style={{
-    width: "100%",
-    maxWidth: "360px",
-    display: "block",
-    margin: "0 auto",
-  }}
-/>
+<div style="display: flex; justify-content: center;">
+  <img
+    src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/asimov/asimov-walking.gif"
+    alt="Asimov 1 walking toward the camera"
+    width="360"
+    style="max-width: 100%; height: auto;"
+  />
+</div>
 
 ## Connect to LeRobot
 
@@ -35,9 +27,22 @@ The connection details that matter for LeRobot are:
 - Asimov Manager's `udp-state-host` is the **computer running LeRobot's** IP address. Enable UDP control and keep both machines reachable on the same network.
 - For onboard video, `--robot.sdk_robot` selects a saved Menlo profile pointing to that same robot. Connecting fails if the profile's UDP host does not resolve to `--robot.host`, so video cannot come from another robot. Credentials stay in the SDK profile or environment.
 
-The examples below use `albert.local` and the saved profile `albert`; replace these with your own. The default ports are 8850 for commands, 8851 for received state and 3000 for the robot's version endpoint. Override them with `robot.command_port`, `robot.state_port` and `robot.version_port` if needed; run one UDP client per local state port.
+The examples below use `asimov.local` and the saved profile `asimov`; replace these with your own. The default ports are 8850 for commands, 8851 for received state and 3000 for the robot's version endpoint. Override them with `robot.command_port`, `robot.state_port` and `robot.version_port` if needed; run one UDP client per local state port.
 
 **Prepare the robot in MOVE mode through Asimov Manager before sending actions.** Connecting from LeRobot only reads state; it does not stand or arm the robot. Follow Menlo's operating procedure and keep Manager's E-Stop accessible.
+
+### Save the onboard-video profile
+
+For onboard video, obtain an **SDK credential** from Asimov Manager's **Developer** page, following [Menlo's credential instructions](https://docs.menlo.ai/asimov/1/operate/drive/python-sdk#get-an-sdk-credential). This is separate from the Hugging Face token used to upload datasets.
+
+```bash
+uv run --locked menlo setup --robot asimov --mode hybrid
+uv run --locked menlo status --robot asimov
+```
+
+In the setup wizard, use `asimov.local` as the robot address, the Manager URL shown on the Developer page (typically `http://asimov.local`), and paste the SDK credential when prompted. The wizard checks the connection and saves the profile; `menlo status` reads the robot's status without moving it.
+
+The SDK stores the credential in `~/.menlo/robots.toml`; keep that file out of Git and datasets. LeRobot takes the **profile name**, `--robot.sdk_robot=asimov`, not the credential itself. Revoke credentials in Manager’s Developer page; to replace one, issue a new credential and rerun setup for the same profile. State-only UDP operation needs no SDK credential or saved profile.
 
 ## Teleoperate
 
@@ -46,7 +51,7 @@ The examples below use `albert.local` and the saved profile `albert`; replace th
 ```bash
 uv run --locked lerobot-teleoperate \
   --robot.type=asimov \
-  --robot.host=albert.local \
+  --robot.host=asimov.local \
   --teleop.type=composite \
   --teleop.base.type=keyboard \
   --teleop.mapping.type=keyboard \
@@ -64,7 +69,7 @@ Add `--extra gamepad` to the installation command above, then run:
 ```bash
 uv run --locked lerobot-teleoperate \
   --robot.type=asimov \
-  --robot.host=albert.local \
+  --robot.host=asimov.local \
   --teleop.type=composite \
   --teleop.base.type=gamepad \
   --teleop.base.use_gripper=false \
@@ -85,8 +90,8 @@ Save a Menlo connection profile using the SDK guide above before enabling the on
 ```bash
 uv run --locked lerobot-record \
   --robot.type=asimov \
-  --robot.host=albert.local \
-  --robot.sdk_robot=albert \
+  --robot.host=asimov.local \
+  --robot.sdk_robot=asimov \
   --robot.cameras='{front: {type: asimov, width: 640, height: 480, fps: 30}}' \
   --teleop.type=composite \
   --teleop.base.type=keyboard \
@@ -118,7 +123,7 @@ For state-only recording, omit `robot.sdk_robot` and `robot.cameras`; no Manager
 ```bash
 uv run --locked lerobot-replay \
   --robot.type=asimov \
-  --robot.host=albert.local \
+  --robot.host=asimov.local \
   --dataset.repo_id="${HF_USER}/asimov-walking" \
   --dataset.episode=0
 ```
