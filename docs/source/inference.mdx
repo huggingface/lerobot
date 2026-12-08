@@ -381,6 +381,33 @@ out. Prefer changing tasks between runs on those robots.
 
 </details>
 
+### DuoRT (`--inference.type=duort`)
+
+Optional local CUDA-Graph backend powered by [DuoRT](https://github.com/duort-project/duort) for supported dual-system VLA checkpoints (`pi05`, `groot`, `lingbot_vla_v2`, and `smolvla`; raw NVIDIA GR00T checkpoints are passed via `--policy.type=groot --policy.base_model_path=<repo_or_dir>`). When `duort` is installed in the CUDA environment, `lerobot-rollout` loads the checkpoint directly into `duort.Engine` without loading duplicate PyTorch policy weights, separating VLM conditioning and flow-matching denoising across dedicated CUDA streams.
+
+```bash
+lerobot-rollout \
+    --strategy.type=base \
+    --inference.type=duort \
+    --inference.async_slow=true \
+    --inference.embodiment_tag=so100 \
+    --policy.path=lerobot/smolvla_base \
+    --robot.type=so100_follower \
+    --robot.port=/dev/ttyACM0 \
+    --robot.cameras="{ camera1: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
+    --task="Pick up the cube" \
+    --duration=60 \
+    --device=cuda
+```
+
+| Flag                         | Description                                                                                         |
+| ---------------------------- | --------------------------------------------------------------------------------------------------- |
+| `--inference.async_slow`     | Refresh VLM conditioning asynchronously at `slow_rate_hz` while replaying the CUDA-Graph head       |
+| `--inference.replan_steps`   | Actions dispatched per chunk (defaults to `1` when `async_slow=true`, or `policy.n_action_steps`)   |
+| `--inference.action_horizon` | Flow-matching chunk horizon override (defaults to `policy.chunk_size` capped by checkpoint maximum) |
+| `--inference.fast_precision` | Flow-matching head precision: `bf16` (default), `fp8` (SM89+), or `auto`                            |
+| `--inference.embodiment_tag` | Optional multi-embodiment statistics tag override (for example `libero_sim` on GR00T checkpoints)   |
+
 ---
 
 ## Interactive Sessions
