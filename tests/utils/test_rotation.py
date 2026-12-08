@@ -77,3 +77,22 @@ def test_batched_conversions_have_scipy_bits():
     )
     back = Rotation.matrix_to_euler_xyz(matrices[4:])
     np.testing.assert_allclose(Rotation.euler_xyz_to_matrix(back), matrices[4:], atol=1e-12)
+
+
+@pytest.mark.parametrize("shape", [(), (0,), (2,), (4,), (1, 3), (3, 1)])
+@pytest.mark.parametrize("value", [0.0, 1.0])
+def test_rotvec_wrong_shape_rejected(shape: tuple[int, ...], value: float) -> None:
+    with pytest.raises(ValueError, match=r"Rotation vector must have shape \(3,\)"):
+        Rotation.from_rotvec(np.full(shape, value))
+
+
+@pytest.mark.parametrize("shape", [(), (3,), (2, 2), (3, 4), (4, 3), (4, 4), (1, 3, 3)])
+def test_matrix_wrong_shape_rejected(shape: tuple[int, ...]) -> None:
+    with pytest.raises(ValueError, match=r"Rotation matrix must have shape \(3, 3\)"):
+        Rotation.from_matrix(np.zeros(shape))
+
+
+@pytest.mark.parametrize("rotvec", [[0.0, 0.0, 0.0], [0.1, -0.2, 0.3], [np.pi, 0.0, 0.0]])
+def test_matrix_roundtrip(rotvec: list[float]) -> None:
+    matrix = Rotation.from_rotvec(np.array(rotvec)).as_matrix()
+    np.testing.assert_allclose(Rotation.from_matrix(matrix).as_matrix(), matrix, atol=1e-15)
