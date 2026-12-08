@@ -37,6 +37,7 @@ The connection details that matter for LeRobot are:
 
 - `--robot.host` is the **robot's** hostname or IP address.
 - Asimov Manager's `udp-state-host` is the **computer running LeRobot's** IP address. Enable UDP control and keep both machines reachable on the same network.
+- LeRobot automatically selects the computer's local IPv4 address used to reach the robot and logs it when connecting. Set Manager's `udp-state-host` to that address; LeRobot does not change Manager settings. Override the receiver address with `--robot.state_host=<computer-IP>` if your network requires a different interface. Recheck Manager's destination after switching networks or changing IP addresses.
 - For onboard video, `--robot.sdk_robot` selects a saved Menlo profile pointing to that same robot. Connecting fails if the profile's UDP host does not resolve to `--robot.host`, so video cannot come from another robot. Credentials stay in the SDK profile or environment.
 
 The examples below use `asimov.local` and the saved profile `my_asimov`; replace these with your own. The default ports are 8850 for commands, 8851 for received state and 3000 for the robot's version endpoint. Override them with `robot.command_port`, `robot.state_port` and `robot.version_port` if needed; run one UDP client per local state port.

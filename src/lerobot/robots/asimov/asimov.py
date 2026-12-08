@@ -40,6 +40,21 @@ else:
 logger = logging.getLogger(__name__)
 
 
+def _local_address_for_robot(host: str, port: int) -> str:
+    """Ask the OS for the route's local IPv4 address without sending a datagram."""
+    try:
+        # Match the SDK's IPv4 UDP transport. UDP connect selects a route locally;
+        # it neither sends a robot command nor checks that the robot is online.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((host, port))
+            return sock.getsockname()[0]
+    except OSError as exc:
+        raise ConnectionError(
+            f"Cannot select a local telemetry address for {host!r}. "
+            "Check robot.host and the network route, or set --robot.state_host to your computer's IP."
+        ) from exc
+
+
 def _same_host(first: str, second: str) -> bool:
     """Whether two names or addresses resolve to a common address (e.g. albert.local and its IP)."""
     if first == second:
@@ -115,11 +130,19 @@ class Asimov(Robot):
         livekit = None
         if onboard_video:
             livekit = self._onboard_video_credentials()
+        state_host = self.config.state_host
+        if state_host is None:
+            state_host = _local_address_for_robot(self.config.host, self.config.command_port)
+        logger.info(
+            "Asimov telemetry receiver: %s:%s. Set Asimov Manager's udp-state-host to this computer's IP.",
+            state_host,
+            self.config.state_port,
+        )
         connection = menlo.ConnectionConfig(
             udp=menlo.UdpConfig(
                 host=self.config.host,
                 command_port=self.config.command_port,
-                state_bind=(self.config.state_host, self.config.state_port),
+                state_bind=(state_host, self.config.state_port),
                 state_source=self.config.host,
                 version_port=self.config.version_port,
                 version_timeout=self.config.connect_timeout_s,

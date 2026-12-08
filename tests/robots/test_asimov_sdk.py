@@ -65,7 +65,7 @@ def sdk_robot(monkeypatch, tmp_path):
     transport.open.side_effect = open_transport
     # Leave ConnectionConfig/UdpConfig, Robot, Limits, State and the SDK hold thread real.
     monkeypatch.setattr(menlo.ConnectionConfig, "transport_for", lambda *args, **kwargs: transport)
-    robot = Asimov(AsimovConfig(host="192.0.2.10", calibration_dir=tmp_path))
+    robot = Asimov(AsimovConfig(host="192.0.2.10", state_host="127.0.0.1", calibration_dir=tmp_path))
     try:
         yield robot, transport, commands, zero_sent
     finally:

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from math import radians
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import draccus
 import numpy as np
@@ -83,6 +83,20 @@ def setup_robot(monkeypatch, tmp_path):
     client.set_velocity.side_effect = set_velocity
     monkeypatch.setattr(module, "menlo", sdk)
     monkeypatch.setattr(module, "require_package", Mock())
+    route_socket = MagicMock()
+    route_socket.__enter__.return_value = route_socket
+    route_socket.getsockname.return_value = ("192.0.2.20", 49152)
+    socket_factory = Mock(return_value=route_socket)
+    monkeypatch.setattr(
+        module,
+        "socket",
+        SimpleNamespace(
+            AF_INET=module.socket.AF_INET,
+            SOCK_DGRAM=module.socket.SOCK_DGRAM,
+            getaddrinfo=module.socket.getaddrinfo,
+            socket=socket_factory,
+        ),
+    )
     cameras = {}
     monkeypatch.setattr(module, "make_cameras_from_configs", lambda configs: cameras)
     robots = []
@@ -93,7 +107,15 @@ def setup_robot(monkeypatch, tmp_path):
         robots.append(robot)
         return robot
 
-    yield SimpleNamespace(make=make, client=client, sdk=sdk, state=state, cameras=cameras)
+    yield SimpleNamespace(
+        make=make,
+        client=client,
+        sdk=sdk,
+        state=state,
+        cameras=cameras,
+        route_socket=route_socket,
+        socket_factory=socket_factory,
+    )
     for robot in robots:
         # Tests explicitly exercise failures; remove those before fixture teardown.
         client.close.side_effect = None
@@ -209,26 +231,48 @@ def test_onboard_camera_rejects_invalid_read_timeout(timeout: float) -> None:
         AsimovCameraConfig(read_timeout_s=timeout)
 
 
-def test_connection_observes_without_changing_mode(setup_robot):
+@pytest.mark.parametrize("state_host", [None, "192.0.2.30"])
+def test_connection_observes_without_changing_mode(
+    setup_robot: SimpleNamespace, state_host: str | None
+) -> None:
     env = setup_robot
     env.state.mode = 0  # DAMP can be observed, but not driven.
-    robot = env.make()
+    robot = env.make(state_host=state_host)
     robot.connect()
     assert robot.is_connected
     env.client.connect.assert_called_once_with("udp", timeout=5.0, persist=False)
     env.sdk.UdpConfig.assert_called_once_with(
         host="192.0.2.10",
         command_port=8850,
-        state_bind=("0.0.0.0", 8851),
+        state_bind=(state_host or "192.0.2.20", 8851),
         state_source="192.0.2.10",
         version_port=3000,
         version_timeout=5.0,
     )
+    if state_host is None:
+        env.socket_factory.assert_called_once_with(module.socket.AF_INET, module.socket.SOCK_DGRAM)
+        env.route_socket.connect.assert_called_once_with(("192.0.2.10", 8850))
+        env.route_socket.send.assert_not_called()
+        env.route_socket.sendto.assert_not_called()
+        env.route_socket.__exit__.assert_called_once()
+    else:
+        env.socket_factory.assert_not_called()
     env.client.stand.assert_not_called()
     env.client.damp.assert_not_called()
     env.client.set_velocity.assert_not_called()
     with pytest.raises(DeviceAlreadyConnectedError):
         robot.connect()
+
+
+def test_address_detection_failure_does_not_open_sdk_connection(setup_robot: SimpleNamespace) -> None:
+    env = setup_robot
+    env.route_socket.connect.side_effect = OSError("No route to host")
+    robot = env.make()
+    with pytest.raises(ConnectionError, match="--robot.state_host"):
+        robot.connect()
+    env.route_socket.__exit__.assert_called_once()
+    env.sdk.Robot.assert_not_called()
+    assert not robot.is_connected
 
 
 def test_observation_contains_measured_state_and_camera(setup_robot):

@@ -35,8 +35,8 @@ class AsimovConfig(RobotConfig):
     # Saved Menlo SDK profile for onboard video; credentials stay in the SDK store/environment.
     sdk_robot: str | None = None
     command_port: int = 8850
-    # Receive LAN telemetry on all local interfaces; the SDK filters by robot source IP.
-    state_host: str = "0.0.0.0"  # nosec B104
+    # None selects the local IPv4 address used to reach the robot.
+    state_host: str | None = None
     state_port: int = 8851
     version_port: int = 3000
     connect_timeout_s: float = 5.0
