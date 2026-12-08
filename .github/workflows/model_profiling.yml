@@ -53,19 +53,12 @@ jobs:
     runs-on:
       group: ${{ vars.MODEL_PROFILING_RUNNER_GROUP || 'aws-g6e-4xlarge-cache' }}
     container:
-      # Root is required to use the runner's root-owned NFS cache.
       image: huggingface/lerobot-gpu@sha256:adc6313d3f7f183746cd84895b64f438cb818d8a61e9e903d877b13f497de633
-      options: --gpus all --shm-size=16g --user root
+      options: --gpus all --shm-size=16g
     defaults:
       run:
         shell: bash
     env:
-      HOME: /tmp
-      HF_HOME: /mnt/cache/.cache/huggingface
-      HF_HUB_CACHE: /mnt/cache/.cache/huggingface/hub
-      HF_LEROBOT_HOME: /mnt/cache/.cache/huggingface/lerobot
-      TORCH_HOME: /mnt/cache/.cache/torch
-      UV_CACHE_DIR: /mnt/cache/.cache/uv
       UV_PROJECT_ENVIRONMENT: /tmp/venv
     timeout-minutes: 10
     strategy:
@@ -79,16 +72,24 @@ jobs:
       - name: Profile ${{ matrix.policy }}
         env:
           POLICY: ${{ matrix.policy }}
+          # Some policies start from gated checkpoints.
+          HF_TOKEN: ${{ secrets.LEROBOT_HF_USER }}
           MODE: ${{ inputs.mode || 'both' }}
           TRACE: ${{ inputs.trace || 'false' }}
           PROFILE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          extra=$(jq -r --arg p "$POLICY" '.policies[$p].extra // ""' benchmarks/policies.json)
-          mapfile -t args < <(jq -r --arg p "$POLICY" '(.defaults + (.policies[$p].args // []))[]' benchmarks/policies.json)
-          mapfile -t pip_install < <(jq -r --arg p "$POLICY" '(.policies[$p].pip_install // [])[]' benchmarks/policies.json)
-          while IFS=$'\t' read -r key val; do
-            export "$key=$val"
-          done < <(jq -r --arg p "$POLICY" '(.policies[$p].env // {}) | to_entries[] | "\(.key)\t\(.value)"' benchmarks/policies.json)
+          # The image has no jq. The values are shell-quoted, so the output is safe to eval.
+          eval "$(uv run --no-project python - <<'PY'
+          import json, os, shlex
+          config = json.load(open("benchmarks/policies.json"))
+          policy = config["policies"][os.environ["POLICY"]]
+          print(f"extra={shlex.quote(policy.get('extra', ''))}")
+          print(f"args=({shlex.join(config['defaults'] + policy.get('args', []))})")
+          print(f"pip_install=({shlex.join(policy.get('pip_install', []))})")
+          for key, value in policy.get("env", {}).items():
+              print(f"export {key}={shlex.quote(value)}")
+          PY
+          )"
           extras=(--extra training)
           if [[ -n "$extra" ]]; then extras+=(--extra "$extra"); fi
           uv sync --locked "${extras[@]}"
