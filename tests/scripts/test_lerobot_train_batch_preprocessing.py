@@ -88,3 +88,29 @@ def test_preprocess_dataset_batch_does_not_apply_rename_map_twice():
     assert f"{OBS_IMAGES}.exterior" in processed
     assert f"{OBS_IMAGES}.wrist" in processed
     assert step.rename_map is rename_map
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_preprocess_dataset_batch_restores_rename_after_failure(error_type):
+    from lerobot.processor.pipeline import DataProcessorPipeline
+    from lerobot.processor.rename_processor import RenameObservationsProcessorStep
+
+    rename_map = {"observation.old": "observation.new"}
+    step = RenameObservationsProcessorStep(rename_map=rename_map)
+    failure = error_type("processor interrupted")
+
+    def fail_after_step(index, transition):
+        assert step.rename_map == {}
+        raise failure
+
+    pipeline = DataProcessorPipeline(steps=[step], after_step_hooks=[fail_after_step])
+    batch = {"observation.old": torch.tensor([2.0])}
+    with pytest.raises(error_type) as caught:
+        _preprocess_dataset_batch(batch, [], rename_map, pipeline)
+    assert caught.value is failure
+    assert step.rename_map is rename_map
+
+    pipeline.after_step_hooks.clear()
+    result = pipeline(batch)
+    assert "observation.old" not in result
+    torch.testing.assert_close(result["observation.new"], torch.tensor([2.0]))
