@@ -37,7 +37,7 @@ import os
 from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, ClassVar, TypeVar, Unpack
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, Unpack, cast
 
 import numpy as np
 import torch
@@ -83,6 +83,9 @@ from .praxis_core.train.objective import FinetuneModel, encode_window
 from .praxis_core.train.optim import derive_seed
 from .praxis_core.vae import Autoencoder
 from .processor_praxis import droid7_to_pose8
+
+if TYPE_CHECKING:
+    from .praxis_core.cuda_graphs import CudaGraphPool
 
 logger = logging.getLogger(__name__)
 
@@ -142,8 +145,8 @@ def resolve_attention_backend(
                 "FlashAttention-4 has no block-sparse forward there; use 'triton' or 'auto'"
             )
         return "flash", True
-    if requested == "triton":
-        return "triton", True
+    if requested in ("triton", "cudnn"):
+        return cast(praxis_layers.AttentionBackend, requested), True
     flash = flash_backend_available() and flash_takes_block_masks(device)
     return ("flash" if flash else "triton"), True
 
@@ -471,8 +474,10 @@ class PraxisPolicy(PreTrainedPolicy):
     _max_shard_size: ClassVar[int | str] = "5GB"
     _action_queue_attrs: ClassVar[tuple[str, ...]] = ()
 
-    def __init__(self, config: PraxisConfig, **kwargs: Any) -> None:
+    def __init__(self, config: PraxisConfig, *, _loading_pretrained: bool = False, **kwargs: Any) -> None:
         super().__init__(config)
+        if config.routed_precision == "nvfp4" and not _loading_pretrained:
+            raise ValueError("Load Praxis routed_precision='nvfp4' with PraxisPolicy.from_pretrained")
         kwargs.pop("dataset_stats", None)
         kwargs.pop("dataset_meta", None)
         config.validate_features()
@@ -485,7 +490,16 @@ class PraxisPolicy(PreTrainedPolicy):
         model_config = copy.deepcopy(config.model_config)
         attention = model_config["backbone"]["attention"]
         attention["backend"] = backend
-        attention["flex_block_size"] = mask_block_size(attention["flex_block_size"], backend, device)
+        base_block = attention["flex_block_size"]
+        for key in ("encoder", "decoder"):
+            requested = getattr(config, f"{key}_attention_backend")
+            selected = resolve_attention_backend(requested, device)[0] if requested and compiled else backend
+            model_config["backbone"][key] = {
+                **model_config["backbone"][key],
+                "attention_backend": selected,
+                "flex_block_size": mask_block_size(base_block, selected, device),
+            }
+        self._graph_pools: list[CudaGraphPool] = []
         if not compiled:
             # The compiled dynamic flex attention of the expert has no CPU kernel either.
             model_config["action_expert"]["attention"] = "sdpa"
@@ -561,7 +575,9 @@ class PraxisPolicy(PreTrainedPolicy):
         device = self.model.device
         if self._frozen.vae is None:
             path = _resolve_weight_file(self.config.vae_id, "Wan2.2_VAE.pth", **self._hub_kwargs)
-            self._frozen.vae = Autoencoder.from_pretrained(path, device=device)
+            self._frozen.vae = Autoencoder.from_pretrained(
+                path, device=device, decoder_impl=self.config.vae_decoder_impl
+            )
         if self._frozen.text_encoder is None:
             path = _resolve_model_dir(self.config.text_encoder_id, **self._hub_kwargs)
             self._frozen.text_encoder = TextEncoder(
@@ -569,10 +585,15 @@ class PraxisPolicy(PreTrainedPolicy):
             )
             self._text.clear()
 
+    def _apply(self, fn, recurse: bool = True) -> PraxisPolicy:
+        self._clear_cuda_graphs()
+        return super()._apply(fn, recurse)
+
     def to(self, *args: Any, **kwargs: Any) -> PraxisPolicy:
+        old_device = self.model.device
         out = super().to(*args, **kwargs)
         device = self.model.device
-        if device.type != self._backend_device_type:
+        if device != old_device or device.type != self._backend_device_type:
             self._apply_attention_backend(device)
         if self._frozen.vae is not None:
             self._frozen.vae.to(device)
@@ -593,14 +614,15 @@ class PraxisPolicy(PreTrainedPolicy):
         """
         backend, compiled = resolve_attention_backend(self.config.attention_backend, device)
         praxis_layers.set_flex_attention_compiled(compiled)
-        for module in self.model.modules():
-            if isinstance(module, praxis_layers.Attention):
-                module.set_backend(backend)
-        block = mask_block_size(
-            self.config.model_config["backbone"]["attention"]["flex_block_size"], backend, device
-        )
-        self.model.config["backbone"]["attention"]["flex_block_size"] = block
-        for tower in (self.model.backbone.encoder, self.model.backbone.decoder):
+        base_block = self.config.model_config["backbone"]["attention"]["flex_block_size"]
+        for name in ("encoder", "decoder"):
+            tower = getattr(self.model.backbone, name)
+            requested = getattr(self.config, f"{name}_attention_backend")
+            selected = resolve_attention_backend(requested, device)[0] if requested and compiled else backend
+            for module in tower.modules():
+                if isinstance(module, praxis_layers.Attention):
+                    module.set_backend(selected)
+            block = mask_block_size(base_block, selected, device)
             if tower._tf_masks.block_size != block:
                 tower._tf_masks = _TeacherForcingMaskCache(block)
         expert_config = self.config.model_config["action_expert"]
@@ -658,6 +680,12 @@ class PraxisPolicy(PreTrainedPolicy):
             )
         if not isinstance(config, PraxisConfig):
             raise TypeError(f"PraxisPolicy needs a PraxisConfig, got {type(config).__name__}")
+        # A bare "cuda" refers to the current CUDA device of the rank.
+        device = torch.device(resolve_safetensors_device(config.device or "cpu"))
+        if config.routed_precision == "nvfp4":
+            from .praxis_core.quantization.loading import check_nvfp4_device
+
+            check_nvfp4_device(device)
         weight_files = cls._resolve_weight_files(
             str(pretrained_name_or_path),
             revision=revision,
@@ -668,10 +696,8 @@ class PraxisPolicy(PreTrainedPolicy):
             token=token,
             local_files_only=local_files_only,
         )
-        # "cuda" means the current device of the rank (safetensors maps the bare string to cuda:0)
-        device = torch.device(resolve_safetensors_device(config.device or "cpu"))
         with torch.device("meta"):
-            policy = cls(config)
+            policy = cls(config, _loading_pretrained=True)
         policy._hub_kwargs = {
             "cache_dir": cache_dir,
             "force_download": force_download,
@@ -712,8 +738,21 @@ class PraxisPolicy(PreTrainedPolicy):
         dtype = policy.config.dtype
         parameter_names = {name for name, _ in target.named_parameters()}
         unexpected: list[str] = []
+        routed_weights = {}
+        if policy.config.routed_precision == "nvfp4":
+            from .praxis_core.quantization.loading import routed_weight_files
+
+            routed_weights = routed_weight_files(target, files)
         for file in files:
-            state = load_safetensors_file(str(file), device=str(device))
+            if routed_weights:
+                with safe_open(str(file), framework="pt", device="cpu") as reader:
+                    state = {
+                        name: reader.get_tensor(name).to(device)
+                        for name in reader.keys()  # noqa: SIM118
+                        if name not in routed_weights
+                    }
+            else:
+                state = load_safetensors_file(str(file), device=str(device))
             if dtype is not None:
                 for name, tensor in state.items():
                     if name in parameter_names and tensor.is_floating_point() and tensor.dtype != dtype:
@@ -724,7 +763,11 @@ class PraxisPolicy(PreTrainedPolicy):
         if policy.train_counter.calls.device.type == "meta":
             # A checkpoint from before the counter, or a converted praxis checkpoint: start at zero.
             policy.train_counter.calls = torch.zeros((), dtype=torch.int64, device=device)
-        missing = [name for name, tensor in target.state_dict().items() if tensor.device.type == "meta"]
+        missing = [
+            name
+            for name, tensor in target.state_dict().items()
+            if tensor.is_meta and name not in routed_weights
+        ]
         if unexpected and not strict and not missing:
             logger.warning(
                 "praxis checkpoint: %d tensors the model does not have were skipped (e.g. %s)",
@@ -736,6 +779,56 @@ class PraxisPolicy(PreTrainedPolicy):
                 f"praxis checkpoint does not match the model: {len(missing)} missing tensors "
                 f"(e.g. {missing[:3]}), {len(unexpected)} unexpected (e.g. {unexpected[:3]})"
             )
+        if routed_weights:
+            from .praxis_core.quantization.loading import pack_routed_weights
+
+            pack_routed_weights(target, routed_weights, device, policy.config.nvfp4_cache)
+            policy.model.routed_quantization = {"format": "nvfp4"}
+
+    def train(self, mode: bool = True) -> PraxisPolicy:
+        if mode and self.config.routed_precision == "nvfp4":
+            raise RuntimeError("Praxis routed NVFP4 supports inference only")
+        if mode:
+            self._clear_cuda_graphs()
+        return super().train(mode)
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        self._clear_cuda_graphs()
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def _clear_cuda_graphs(self) -> None:
+        for pool in self._graph_pools:
+            pool.close()
+        self._graph_pools.clear()
+
+    def _maybe_enable_cuda_graphs(self) -> None:
+        device = self.model.device
+        if self._graph_pools or device.type != "cuda":
+            return
+        if self.config.nvfp4_moe_cuda_graphs and torch.cuda.get_device_capability(device) not in (
+            (10, 0),
+            (10, 3),
+        ):
+            raise ValueError("Praxis NVFP4 MoE CUDA Graphs require SM100 or SM103")
+        if self.config.action_cuda_graphs:
+            from .praxis_core.cuda_graphs import CudaGraphPool
+
+            pool = CudaGraphPool(device, allow_streams=True)
+            pool.wrap(self.model.action_expert, "forward_trunk_rope", "action_expert")
+            self._graph_pools.append(pool)
+        if self.config.nvfp4_moe_cuda_graphs:
+            from .praxis_core.cuda_graphs import CudaGraphPool
+
+            pool = CudaGraphPool(device)
+            for name, module in self.model.backbone.named_modules():
+                if isinstance(module, praxis_layers.MoEFeedForward):
+                    pool.wrap(module, "forward", name)
+            self._graph_pools.append(pool)
+
+    def _save_pretrained(self, save_directory: Path) -> None:
+        if self.config.routed_precision == "nvfp4":
+            raise RuntimeError("Praxis NVFP4 requires the original checkpoint and supports a packed cache")
+        super()._save_pretrained(save_directory)
 
     # ------------------------------------------------------------------
     # LeRobot policy surface
@@ -1190,6 +1283,7 @@ class PraxisPolicy(PreTrainedPolicy):
         state = env.state
         if state is None:
             raise RuntimeError("the environment has no praxis session; `reset()` runs first")
+        self._maybe_enable_cuda_graphs()
         with _praxis_numerics():
             inputs = state.prepare(self._observation_dict(env))
             text = env.text if env.text is not None else self._text.encode_text(inputs.prompt)
@@ -1202,6 +1296,10 @@ class PraxisPolicy(PreTrainedPolicy):
                 proprio_all=inputs.proprio_all,
                 seed=env.seed + inputs.chunk_index,
                 settings=self.sampler_settings,
+                skip_last_video=not self.config.return_prediction,
+                ctx_cache=self.config.cache_encoder_context,
+                overlap_expert=self.config.overlap_expert,
+                pair_cfg=self.config.pair_cfg,
             )
             rows_norm, arms = _finish_chunk(state, inputs, actions)  # one (poses, grips) per arm
             commands = [

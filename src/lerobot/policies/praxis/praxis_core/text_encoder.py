@@ -99,6 +99,13 @@ def pin_fla_kernels() -> dict[str, str]:
             for c in getattr(kernel, "configs", [])
             if (c.kwargs, c.num_warps, c.num_stages) == (kwargs, num_warps, num_stages)
         ]
+        if not same and path == "fla.ops.common.chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64":
+            # FLA omits three stages on GPUs with less shared memory.
+            same = [
+                c
+                for c in getattr(kernel, "configs", [])
+                if (c.kwargs, c.num_warps, c.num_stages) == (kwargs, num_warps, 2)
+            ]
         if not same:
             logger.warning("%s: no launch setting %s to fix", name, kwargs)
             continue
@@ -226,7 +233,7 @@ class TextEncoder:
             "input_ids": input_ids.to(self.device),
             "attention_mask": attention_mask.to(self.device),
         }
-        hidden = self.model(**batch, output_hidden_states=True).hidden_states
+        hidden = self.model(**batch, output_hidden_states=True, use_cache=False).hidden_states
         states = hidden[self.hidden_layer]
         lengths = batch["attention_mask"].sum(dim=-1).cpu().tolist()
         return [states[j : j + 1, : lengths[j]] for j in range(states.shape[0])]

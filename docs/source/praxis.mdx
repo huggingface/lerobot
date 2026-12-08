@@ -58,7 +58,35 @@ pip install "flash-linear-attention==0.6.0"       # 0.5.0 does not run on triton
 CAUSAL_CONV1D_FORCE_BUILD=TRUE MAX_JOBS=16 pip install --no-build-isolation "causal-conv1d==1.6.1"   # compiles against torch; the praxis repository's setup
 ```
 
-Inference needs one GPU with 80 GB of memory (the weights are 54 GB in bfloat16).
+BF16 inference needs one GPU with 80 GB of memory (the weights are 54 GB in bfloat16).
+
+On SM120 GPUs (RTX 5090 and RTX PRO 6000 Blackwell) and SM100/SM103 GPUs,
+install the CUDA 13 toolkit and `lerobot[praxis-nvfp4]`. On Jetson Thor (SM110),
+install `lerobot[praxis-thor]` for the QuACK grouped GEMMs. Then pass `--policy.routed_precision=nvfp4` to `lerobot-rollout`
+or `lerobot-eval` when loading a Praxis checkpoint. The loader packs the routed expert
+weights in NVFP4 on the CPU before transferring them to CUDA. The rest of the policy uses
+the requested BF16 configuration. Pass `--policy.nvfp4_cache=/path/to/cache` to reuse
+packed experts on subsequent loads. Keep the source checkpoint for reloading. Use BF16
+for fine-tuning. Measure rollout success with the checkpoint and sampler settings you
+plan to deploy, since NVFP4 changes the model's predictions.
+
+### CUDA inference options
+
+Praxis caches encoder context within one sampling call and can overlap the
+action expert with video decoding when guidance runs both branches.
+`--policy.cache_encoder_context=false` and `--policy.overlap_expert=false` disable
+those optimizations. NVFP4 uses full encoder rows for activation scaling.
+`--policy.pair_cfg=true` enables paired guidance dispatch on compatible kernels.
+`--policy.action_cuda_graphs=true` enables lazy shape-specific capture of the
+action expert. The first call for each shape captures and checks the graph.
+SM100 and SM103 NVFP4 can also use `--policy.nvfp4_moe_cuda_graphs=true`.
+
+The sampler skips the last video decoder evaluation when it only needs actions.
+With `--policy.return_prediction=true`, the default reference decoder preserves
+the existing RGB path. Select `--policy.vae_decoder_impl=fused` to use the
+streaming CUDA decoder. Compare its RGB output with the reference before using
+it for video evaluation. `--policy.encoder_attention_backend` and
+`--policy.decoder_attention_backend` can override the shared attention backend.
 
 On datacenter Blackwell GPUs (B200 and GB200 are SM100, B300 and GB300 are SM103; Jetson Thor,
 SM110, has the same FlashAttention-4 forward):
