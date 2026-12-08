@@ -129,7 +129,7 @@ class TrunkPlan:
     """Encoder taps and video produced before the current proprioception arrives."""
 
     taps: list[tuple[ChunkCausalTaps, ChunkCausalTaps | None]]
-    video: Tensor
+    video: Tensor | None  # None: planned with skip_last_video
     n_chunks: int
     seed: int
     settings: SamplerSettings
@@ -384,18 +384,26 @@ class PraxisModel(nn.Module):
         cleans: list[Tensor],
         seed: int,
         settings: SamplerSettings,
+        skip_last_video: bool | None = None,
     ) -> TrunkPlan:
         """Run the video Euler steps that depend only on the completed camera window.
 
         Adapted from the precompute in runwayml/praxis-1-oss at bd0b693. The
         action expert evaluates the saved taps with current proprioception
         in :meth:`finish_window_joint`.
+
+        The passes are those of :meth:`sample_window_joint` without a trace.
+        ``skip_last_video`` (default None: ``self.skip_last_video``) has the
+        meaning it has there: the last step runs without the video decoder,
+        and its unguided pass runs only for action guidance. The actions keep
+        their bits, and the plan has no video (None).
         """
         n_chunks = len(cleans) + 1
         chunking = self.config["chunking"]
         if n_chunks > int(chunking["n_chunks"]):
             raise ValueError(f"Invalid window depth {n_chunks - 1}")
-        if settings.guided and text_uncond is None:
+        guided = settings.guided
+        if guided and text_uncond is None:
             raise ValueError("Text guidance needs the encoded blank caption")
         latents = int(chunking["latents_per_chunk"])
         device, dtype = self.device, self.dtype
@@ -406,33 +414,44 @@ class PraxisModel(nn.Module):
         anchor = anchor.to(device, dtype)
         clean = torch.cat([z.to(device, dtype) for z in cleans], dim=2) if cleans else None
         text = text.to(device, dtype)
-        uncond = text_uncond.to(device, dtype) if settings.guided and text_uncond is not None else None
+        uncond = text_uncond.to(device, dtype) if guided and text_uncond is not None else None
         backbone = cast(ChunkCausalBackbone, self.backbone)
         steps = window_time_grid(settings.num_steps, settings.t_shift)
+        skip = bool(self.skip_last_video if skip_last_video is None else skip_last_video)
+        # The unguided pass computes only what a guidance scale reads, as in sample_window_joint.
+        decode_uncond = float(settings.cfg_video_scale) != 1.0
+        act_uncond = float(settings.cfg_scale) != 1.0
         taps = []
-        for t_cur, t_next in zip(steps[:-1], steps[1:], strict=True):
+        for step, (t_cur, t_next) in enumerate(zip(steps[:-1], steps[1:], strict=True)):
+            # the last step's video moves only the returned latent: skip its decoder
+            decode = not (skip and step == settings.num_steps - 1)
             timestep = torch.full((1, n_chunks), t_cur, dtype=dtype, device=device)
             noised = video.to(dtype)
-            cond = backbone.forward_chunk_causal(text, anchor, clean, noised, timestep)
-            if cond.velocity is None:
+            cond = backbone.forward_chunk_causal(text, anchor, clean, noised, timestep, decode=decode)
+            if decode and cond.velocity is None:
                 raise RuntimeError("The conditional backbone pass did not return a video velocity")
-            velocity = cond.velocity.float()
+            velocity = None if cond.velocity is None else cond.velocity.float()
             uncond_taps = None
-            if uncond is not None:
+            if uncond is not None and (decode or act_uncond):
                 other = backbone.forward_chunk_causal(
-                    uncond, anchor, clean, noised, timestep, decode=settings.cfg_video_scale != 1.0
+                    uncond, anchor, clean, noised, timestep, decode=decode and decode_uncond
                 )
-                if other.velocity is not None:
+                if velocity is not None and other.velocity is not None:
                     velocity = guidance_combine(velocity, other.velocity.float(), settings.cfg_video_scale)
-                if settings.cfg_scale != 1.0:
+                if act_uncond:
                     uncond_taps = other.taps
             taps.append((cond.taps, uncond_taps))
-            video = video + (t_next - t_cur) * velocity
-        return TrunkPlan(taps, video[:, :, -latents:].contiguous(), n_chunks, seed, replace(settings))
+            if velocity is not None:
+                video = video + (t_next - t_cur) * velocity
+        video_last = None if skip else video[:, :, -latents:].contiguous()
+        return TrunkPlan(taps, video_last, n_chunks, seed, replace(settings))
 
     @torch.no_grad()
-    def finish_window_joint(self, plan: TrunkPlan, proprio_all: Tensor) -> tuple[Tensor, Tensor]:
-        """Denoise the actions using the planned video passes and current proprioception."""
+    def finish_window_joint(self, plan: TrunkPlan, proprio_all: Tensor) -> tuple[Tensor | None, Tensor]:
+        """Denoise the actions using the planned video passes and current proprioception.
+
+        The video is None if the plan skipped the last video step.
+        """
         n_chunks = plan.n_chunks
         proprio = proprio_all if proprio_all.ndim == 3 else proprio_all[None]
         if proprio.shape[:2] != (1, n_chunks):
