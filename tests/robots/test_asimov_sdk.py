@@ -20,12 +20,31 @@ from dataclasses import replace
 from math import radians
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from lerobot.robots.asimov import Asimov, AsimovConfig
+from lerobot.robots.asimov.camera_asimov import AsimovCamera, AsimovCameraConfig
 from lerobot.robots.asimov.constants import ASIMOV_JOINTS
 
 menlo = pytest.importorskip("menlo.asimov")
+
+
+def test_real_sdk_latest_reads_cache_without_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = Mock(kind="livekit", capabilities=frozenset({"camera"}))
+    stream = menlo.Camera("camera", lambda: transport)
+    # Fail on the SDK's frame-wait path instead of relying on a timing threshold.
+    monkeypatch.setattr(stream, "_wait_past", Mock(side_effect=AssertionError("Must not wait for a frame")))
+    camera = AsimovCamera(AsimovCameraConfig(width=4, height=2))
+    camera.connect(stream=stream, warmup=False)
+    with pytest.raises(TimeoutError, match="recent frame"):
+        camera.read_latest()
+    pixels = np.full((2, 4, 3), 100, dtype=np.uint8)
+    frame = menlo.Frame(width=4, height=2, encoding="rgb8", data=pixels.tobytes())
+    transport.subscribe_frames.call_args.args[0](frame)
+    np.testing.assert_array_equal(camera.read_latest(), pixels)
+    transport.subscribe_frames.assert_called_once()
+    camera.disconnect()
 
 
 @pytest.fixture

@@ -264,8 +264,10 @@ class Asimov(Robot):
         state = self._get_state()
         if state.faulted or state.mode != menlo.Mode.MOVE:
             raise RuntimeError("Asimov must be in MOVE without faults. Prepare it using Asimov Manager.")
-        assert self._client is not None
-        sent = self._client.set_velocity(
+        client = self._client
+        if client is None:
+            raise DeviceNotConnectedError("Asimov's SDK connection is closed. Reconnect the robot.")
+        sent = client.set_velocity(
             vx=values["x.vel"],
             vy=values["y.vel"],
             vyaw=radians(values["theta.vel"]),

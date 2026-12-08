@@ -23,7 +23,8 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from lerobot.cameras import Camera, CameraConfig
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.decorators import check_if_already_connected
+from lerobot.utils.errors import DeviceNotConnectedError
 
 if TYPE_CHECKING:
     import menlo.asimov as menlo
@@ -92,18 +93,22 @@ class AsimovCamera(Camera):
             )
         return pixels
 
-    @check_if_not_connected
     def read_latest(self, max_age_ms: int = 500) -> NDArray[np.uint8]:
-        assert self._stream is not None
-        frame = self._stream.latest()
+        """Read a cached frame without waiting for a new one; reject absent or stale frames."""
+        stream = self._stream
+        if stream is None:
+            raise DeviceNotConnectedError("Asimov camera is not connected. Connect the robot first.")
+        # SDK latest() briefly locks stream setup, then reads the cache; photo() waits for a new frame.
+        frame = stream.latest()
         if frame is None or not isfinite(frame.age_s) or frame.age_s > max_age_ms / 1000:
             raise TimeoutError("Asimov camera has no recent frame.")
         return self._pixels(frame)
 
-    @check_if_not_connected
     def async_read(self, timeout_ms: float = 200) -> NDArray[np.uint8]:
-        assert self._stream is not None
-        return self._pixels(self._stream.photo(timeout=timeout_ms / 1000))
+        stream = self._stream
+        if stream is None:
+            raise DeviceNotConnectedError("Asimov camera is not connected. Connect the robot first.")
+        return self._pixels(stream.photo(timeout=timeout_ms / 1000))
 
     def read(self) -> NDArray[np.uint8]:
         return self.async_read(timeout_ms=self.config.read_timeout_s * 1000)
