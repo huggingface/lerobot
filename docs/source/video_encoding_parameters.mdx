@@ -67,15 +67,13 @@ All flags below are prefixed with `--dataset.rgb_encoder.` on the CLI.
 Depth maps (Intel RealSense, Reachy 2) are stored as their **own video streams** alongside the RGB streams. By default they are stored **losslessly** with [FFV1](https://datatracker.ietf.org/doc/html/rfc9043) in a 16-bit grayscale pixel format (`gray16le`):
 
 - `uint16` depth (millimetres, e.g. straight from a RealSense) is written as-is and read back bit-exact, holes (`0`) included.
-- `float32` depth (metres) is rounded to the nearest millimetre (±0.5 mm); non-finite values become `0`. A warning is logged once: declare the feature as an `image` instead of a `video` to keep `float32` values exactly.
+- `float32` depth (metres) is rounded to the nearest millimetre (±0.5 mm) and non-finite values become `0`. A warning is logged once: declare the feature as an `image` instead of a `video` to keep `float32` values exactly.
 
 On real sensor data, FFV1 files are about a third of the size of raw depth, and encode several times faster than real time.
 
 #### Optional quantization
 
-Pixel formats with fewer than 16 bits (e.g. `gray12le`) **quantize** depth before encoding: each map is mapped to an integer code (`[0, 4095]` for 12 bits) — logarithmically by default, to match the `1/depth` error profile of depth sensors — and encoded with any codec supporting that format (FFV1, or HEVC Main 12). This is **lossy**: depth outside `[depth_min, depth_max]` is clipped, and holes decode to `depth_min`. A warning is logged whenever quantization runs. It can save space (about 25% on real sensor data with FFV1), and HEVC gives the smallest files on clean, simulated depth.
-
-`legacy_depth_encoder()` returns the setup used before 16-bit storage became the default (12-bit log codes over `[0.01, 10]` m, lossless HEVC Main 12). Datasets recorded that way keep decoding as before.
+Pixel formats with fewer than 16 bits (e.g. `gray12le`) **quantize** depth before encoding: each map is mapped to an integer code (`[0, 4095]` for 12 bits) — logarithmically by default, to match the `1/depth` error profile of depth sensors — and encoded with any codec supporting that format (FFV1, or HEVC Main 12). This is **lossy**: depth outside `[depth_min, depth_max]` is clipped, and holes decode to `depth_min`. A warning is logged whenever quantization runs. On real sensor data, quantized FFV1 files are about 25% smaller than lossless ones, and on clean, simulated depth HEVC produces the smallest files.
 
 <div style="margin:28px 0;padding:14px 0;">
   <div style="margin:0 auto;display:flex;flex-wrap:wrap;justify-content:center;align-items:stretch;gap:6px;font-family:'Source Sans 3',ui-sans-serif,system-ui,sans-serif;font-size:14px;font-weight:600;color:#1B1B1D;">
@@ -164,7 +162,7 @@ Pixel formats with fewer than 16 bits (e.g. `gray12le`) **quantize** depth befor
   </div>
 </div>
 
-Configure the depth pipeline through a parallel **`depth_encoder`** block (`DepthEncoderConfig`). It shares every `RGBEncoderConfig` field (`vcodec`, `pix_fmt`, `g`, …) and adds four quantizer knobs, only used when `pix_fmt` has fewer than 16 bits. Set them via `--dataset.depth_encoder.<field>`:
+Configure the depth pipeline through a parallel **`depth_encoder`** block (`DepthEncoderConfig`). It shares every `RGBEncoderConfig` field (`vcodec`, `pix_fmt`, `g`, …) and adds four quantizer knobs, only used when `pix_fmt` has fewer than 16 bits (ignored with a warning otherwise). Set them via `--dataset.depth_encoder.<field>`:
 
 ```bash
 lerobot-record \
@@ -187,7 +185,6 @@ lerobot-record \
 
 > [!TIP]
 > `depth_min`, `depth_max`, and `shift` are always interpreted in **metres**, regardless of the input depth's unit. Inputs are auto-detected: integer arrays (e.g. `uint16` millimetres straight from a RealSense) are treated as millimetres, floating arrays as metres.
-> They are ignored (with a warning) for 16-bit pixel formats.
 
 Depth features are flagged with `"is_depth_map": true` in `meta/info.json`, along with their quantizer settings (`video.depth_min`, `video.depth_max`, `video.shift`, `video.use_log`; `null` for 16-bit storage). On load, each video file is decoded according to its own pixel format: 16-bit codes are millimetres, lower bit depths are dequantized with the recorded settings.
 

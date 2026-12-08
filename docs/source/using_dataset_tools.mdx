@@ -257,10 +257,7 @@ lerobot-edit-dataset \
     --repo_id lerobot/pusht_image \
     --operation.type convert_image_to_video \
     --operation.output_dir outputs/pusht_video \
-    --operation.depth_encoder.pix_fmt gray12le \
-    --operation.depth_encoder.depth_min 0.01 \
-    --operation.depth_encoder.depth_max 10.0 \
-    --operation.depth_encoder.use_log true
+    --operation.depth_encoder.pix_fmt gray12le
 
 # Convert only specific episodes
 lerobot-edit-dataset \
@@ -288,7 +285,7 @@ lerobot-edit-dataset \
 
 - `output_dir`: Custom output directory (optional - by default uses `new_repo_id` or `{repo_id}_video`)
 - `rgb_encoder`: Video encoder settings applied to RGB cameras — all sub-fields accessible via `--operation.rgb_encoder.<field>`. See [Video Encoding Parameters](./video_encoding_parameters) for more details.
-- `depth_encoder`: Video encoder settings applied to depth-map cameras (e.g. from an Intel RealSense). By default depth is stored losslessly (FFV1, 16-bit). In addition to the standard encoder fields it exposes the depth quantization knobs (`depth_min`, `depth_max`, `shift`, `use_log`), used when `pix_fmt` has fewer than 16 bits and accessible via `--operation.depth_encoder.<field>`. These quantization settings are persisted to the dataset metadata so depth can be dequantized back to physical units on load. See the [Depth streams](./video_encoding_parameters#depth-streams) section for details.
+- `depth_encoder`: Video encoder settings applied to depth-map cameras (e.g. from an Intel RealSense), accessible via `--operation.depth_encoder.<field>`. Depth is stored losslessly by default; see the [Depth streams](./video_encoding_parameters#depth-streams) section for its fields and the optional quantization.
 - `episode_indices`: List of specific episodes to convert (default: all episodes)
 - `num_workers`: Number of parallel workers for processing (default: 4)
 

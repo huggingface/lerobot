@@ -100,16 +100,7 @@ lerobot-record \
     --dataset.single_task="put the red brick in a bowl"
 ```
 
-To trade accuracy for smaller files, quantize depth to 12-bit codes (lossy, clipped to `[depth_min, depth_max]`):
-
-```bash
-lerobot-record \
-    ... \
-    --dataset.depth_encoder.pix_fmt=gray12le \
-    --dataset.depth_encoder.depth_min=0.01 \
-    --dataset.depth_encoder.depth_max=10.0 \
-    --dataset.depth_encoder.use_log=true
-```
+To trade accuracy for smaller files, quantize depth to 12-bit codes with `--dataset.depth_encoder.pix_fmt=gray12le` (lossy, see [Depth streams](./video_encoding_parameters#depth-streams)).
 
 ### Video encoding parameters
 
@@ -120,9 +111,7 @@ lerobot-record \
     ... \
     --dataset.rgb_encoder.vcodec=h264 \
     --dataset.rgb_encoder.pix_fmt=yuv420p \
-    --dataset.rgb_encoder.crf=23 \
-    --dataset.depth_encoder.vcodec=ffv1 \
-    --dataset.depth_encoder.pix_fmt=gray16le
+    --dataset.rgb_encoder.crf=23
 ```
 
 ### Training
