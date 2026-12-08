@@ -14,16 +14,15 @@
 
 """Keys and result statuses shared by the robot server and its client.
 
-Keys carry the protocol version, so a client and a server of different versions never connect.
+Keys carry the protocol version, so a client and a server of different versions never talk to each other.
 """
 
 from enum import StrEnum
 
 from lerobot.transport.protocol import validate_segment
 
-# The robot server's own version, separate from the env server and envelope versions.
-# Version 2: seeded episodes, observation IDs, replies replayed for a repeated request ID, and moves that
-# answer once the robot settles, with an outcome, and a per-episode clock.
+# Version of the robot server protocol, separate from the env server and envelope versions.
+# Version 2: seeded episodes, observation IDs, replayed replies, and moves that reply once settled.
 PROTOCOL_VERSION = 2
 DEFAULT_ENDPOINT = "tcp/127.0.0.1:7450"
 # Largest message, in bytes: a few uncompressed camera frames.
@@ -33,37 +32,29 @@ DEFAULT_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
 class MoveStatus(StrEnum):
     """How a move or a policy run ended."""
 
-    # A move sent every waypoint and the robot settled or ran out of time, or a policy run ran its course:
-    # `outcome` says which, and the reply carries the state measured then.
+    # The move or policy run finished: `outcome` says how, and the reply carries the final state.
     COMPLETED = "completed"
-    # Nothing moved: the reason names the limit or the request field at fault.
-    REFUSED = "refused"
-    # A stop, a session close or the server's shutdown ended it early; the robot holds the last target sent.
+    # Nothing moved: `reason` names the limit or request field at fault.
+    REJECTED = "rejected"
+    # Ended early by a stop, a session close or a shutdown. The robot holds the last target sent.
     CANCELLED = "cancelled"
-    # The robot failed; the server sends no further commands until it restarts.
+    # The robot failed. The server sends no more commands until it restarts.
     FAULT = "fault"
-
-
-class Clock(StrEnum):
-    """How time passes during an episode."""
-
-    # The robot moves on at the control rate, as a real robot does: a slow client sees the world change.
-    REAL_TIME = "real_time"
-    # A sim robot steps only while a move runs, so the world waits for the client. Sim robots only.
-    STEPPED = "stepped"
 
 
 class MoveOutcome(StrEnum):
     """Where a completed move left the robot."""
 
-    # Every joint settled within its tolerance of the target.
+    # Every joint settled within its tolerance of its target.
     REACHED = "reached"
-    # Only gripper joints settled short of their target, as when a gripper closes on an object.
+    # Only gripper joints settled short of their target: the gripper closed on an object.
     CONTACT = "contact"
-    # Another joint settled short of its target: something blocks the arm. Never reported as a grasp.
-    STALLED = "stalled"
-    # The robot was still moving when the move's timeout_s ran out.
+    # Another joint settled short of its target, or after move_to the end effector stopped short of its goal.
+    BLOCKED = "blocked"
+    # The robot was still moving when timeout_s ran out.
     TIMED_OUT = "timed_out"
+    # The environment ended the episode: the task succeeded, failed for good or ran out of steps.
+    EPISODE_END = "episode_end"
 
 
 class RunOutcome(StrEnum):
@@ -71,7 +62,7 @@ class RunOutcome(StrEnum):
 
     # The policy ran for the run's max_s.
     TIME_LIMIT = "time_limit"
-    # The sim ended its episode: the task succeeded, failed for good or ran out of steps.
+    # The environment ended the episode: the task succeeded, failed for good or ran out of steps.
     EPISODE_END = "episode_end"
 
 

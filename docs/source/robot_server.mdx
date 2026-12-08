@@ -1,64 +1,57 @@
-# Robot Server
+# Let an agent drive your robot (Robot Server)
 
-An agent that drives a robot through tool calls, such as a vision-language model deciding "move the elbow to 30°", should not open the motor port itself. The **robot server** is the one process that holds the robot. It enforces joint limits and speed caps, keeps the arm still while the agent thinks, stops when the agent goes away and records each attempt as a `LeRobotDataset`. Agents talk to it over the network with `RobotClient`, a small Python client that needs no torch.
+An agent, such as a vision-language model that calls tools, should not open the robot's motor port itself. The **robot server** is the one process that holds the robot. It keeps every move inside your limits, holds the arm still while the agent thinks, stops when the agent goes away, and can record each attempt as a dataset. Your agent talks to it over the network with `RobotClient`, a small Python client that needs no PyTorch.
 
 Use it when:
 
-- a program other than a LeRobot script decides what the robot does next: an agent harness, a notebook, a test script;
-- several clients should share the same limits and the same recording, one at a time;
-- the robot is a simulated one today and a real one tomorrow, behind the same calls.
+- a program other than a LeRobot script decides what the robot does next: an agent, a notebook or a test script;
+- several programs take turns on the robot, with the same limits and the same recording;
+- you develop on a simulated robot today and run on a real one tomorrow, with the same calls.
 
-To run a trained policy on a robot, use [`lerobot-rollout`](./inference), or [Remote Inference](./remote_inference) when the policy needs a GPU elsewhere. `lerobot-policy-server` serves a **policy** to the robot's computer; the robot server serves the **robot** to a client.
+> [!NOTE]
+> To run a trained policy on a robot, use [`lerobot-rollout`](./inference), or [Remote Inference](./remote_inference) when the policy needs a GPU on another computer. Remote inference serves a **policy** to the robot's computer. The robot server serves the **robot** to a client.
 
 ## How it works
 
 ```mermaid
-flowchart LR
-  A["Agent or script<br/>(RobotClient)"] -->|describe, observe, move, move_to, run_policy,<br/>stop, start_episode, end_episode| S
-  subgraph S["lerobot-robot-server"]
-    direction TB
-    L["Limits and speed caps"] --> T["One target per control step"]
-  end
-  T --> R["Robot<br/>(real or sim)"]
-  R -->|state and cameras| S
-  S --> D[("LeRobotDataset")]
+%%{init: {"theme": "neutral"}}%%
+flowchart TB
+  A["Agent or script<br/>(RobotClient)"] -->|moves, observations, episodes| S["Robot server<br/>limits, one target per control step"]
+  S --> R["Robot<br/>(real or simulated)"]
+  R -->|joint state and cameras| S
+  S --> D[("Dataset")]
 ```
 
-While a client is connected, the server sends one target to the robot at every control step (`fps`, 30 by default): the next waypoint of the active move, or else the last target again. Sending the last target again is how the robot holds its position between calls, however long the agent takes to answer. Without a client the server sends nothing.
+While a client is connected, the server sends the robot one target at every control step (30 per second by default): the next point of the current move, or the last target again. Sending the last target again is what holds the arm still between calls, however long the agent takes. Without a client, the server sends nothing.
 
-A `move` is checked whole before anything moves. If any target is outside its limit, names an unknown joint, or cannot be reached within `timeout_s` at the speed caps, the move is refused and the reply says why. An accepted move is interpolated at the control rate so that no joint changes faster than its `max_speed`. The reply comes once the robot has settled on the target, with the measured state and where the robot ended up: on the target, with a gripper stopped on an object, blocked short of it, or still moving when `timeout_s` ran out.
+The server checks a whole move before anything moves. A move that breaks a limit is rejected, and the reply says why. An accepted move runs no faster than each joint's speed limit, and the reply comes once the robot has settled.
 
-## Quick start
+## Start the robot server
+
+The examples use an SO-101 follower arm.
 
 ### 1. Install
 
-The server needs the `remote` extra and your robot's motor extra; a client needs only `remote`:
+The server needs the `remote` extra and your robot's motor extra. The client needs only `remote`:
 
 ```bash
-uv sync --locked --extra remote --extra feetech   # server, SO-101
-uv sync --locked --extra remote                   # client
+# On the robot's computer (SO-101):
+uv sync --locked --extra remote --extra feetech
+# On the agent's computer:
+uv sync --locked --extra remote
 ```
 
 ### 2. Write the limits
 
-The limits live in the config file, one per action of the robot, in the robot's own action units. No client call can change them. Measure the ranges of your arm with `lerobot-find-joint-limits` and keep a margin. The values below are only an example, `so101_server.yaml`:
+Every action needs a limit, in the robot's action units. Clients cannot change them. Copy the [SO-101 profile](https://github.com/huggingface/lerobot/blob/main/examples/robot_server/so101_follower.yaml):
 
-```yaml
-robot:
-  type: so101_follower
-  port: /dev/ttyACM0
-  id: my_follower
-fps: 30
-limits:
-  shoulder_pan.pos: { min: -90, max: 90, max_speed: 60 }
-  shoulder_lift.pos: { min: -90, max: 90, max_speed: 60 }
-  elbow_flex.pos: { min: -90, max: 90, max_speed: 60 }
-  wrist_flex.pos: { min: -90, max: 90, max_speed: 90 }
-  wrist_roll.pos: { min: -150, max: 150, max_speed: 90 }
-  gripper.pos: { min: 0, max: 100, max_speed: 100 }
+```bash
+cp examples/robot_server/so101_follower.yaml so101_server.yaml
 ```
 
-`max_speed` is the largest change of target per second. An optional `tolerance`, 2 by default, is how far from its target a settled joint may stop and still count as having reached it. The server refuses to start if an action has no limit, if a limit names an unknown action, or if the robot is not calibrated: run `lerobot-calibrate` first.
+Set `robot.port` and `robot.id` to your arm's. The profile's limits are example ranges, such as `shoulder_pan.pos: {min: -90, max: 90, max_velocity: 60}`: measure your arm's with `lerobot-find-joint-limits`, keep a margin, and edit them.
+
+`max_velocity` is the largest change of target per second. An optional `tolerance` (2 by default) is how far from its target a joint may stop and still count as arrived.
 
 ### 3. Start the server
 
@@ -66,178 +59,229 @@ limits:
 lerobot-robot-server --config_path=so101_server.yaml
 ```
 
-The server connects the robot and logs `Serving <robot> as 'robot' at 30 Hz on tcp/127.0.0.1:7450`. Any field accepts a CLI override, for example `--fps=50`. Joint names contain a dot, so a limit is overridden as a whole dictionary: `--limits='{"gripper.pos": {"min": 0, "max": 80, "max_speed": 50}}'`; the other limits keep their values from the file.
+Any field accepts a command-line override, for example `--fps=50`. Joint names contain a dot, so override a limit as a whole dictionary: `--limits='{"gripper.pos": {"min": 0, "max": 80, "max_velocity": 50}}'`. The other limits keep their values from the file.
 
-### 4. Drive it from Python
+### 4. Drive the robot from Python
 
 ```python
 from lerobot.robot_server import RobotClient
 
-with RobotClient() as robot:  # takes the robot; no other client can until this block ends
-    card = robot.describe()
-    print(card["joints"], card["limits"])
+# Takes the robot: no other client can until this block ends.
+with RobotClient() as robot:
+    print(robot.describe()["limits"])
+    print(robot.observe(cameras=[])["state"])  # joint state only
 
-    obs = robot.observe(cameras=[])  # joint state only
-    print(obs["state"])
+    result = robot.move_joints({"elbow_flex.pos": 120.0})
+    print(result["status"], result["reason"])  # rejected: outside its limit [-90, 90]
 
-    result = robot.move({"elbow_flex.pos": 120.0})
-    print(result["status"], result["reason"])  # refused: elbow_flex.pos target 120 is outside its limit [-90, 90]
-
-    result = robot.move({"elbow_flex.pos": 30.0}, timeout_s=5)
-    print(result["status"], result["state"])  # completed, with the measured state
+    result = robot.move_joints({"elbow_flex.pos": 30.0}, timeout_s=5)
+    print(result["status"], result["outcome"])  # completed reached
 ```
 
-## The calls
+## Check it worked
 
-| Call                                                | What it does                                                                                                                                                                                                                                                                                                   |
-| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `describe()`                                        | The robot card: `interface_version`, `robot_type`, `fps`, `joints`, `cameras` and their shapes, the `limits` in force, `max_move_s`, whether the server records episodes, what `move_to` takes (`end_effector`) and the `policy` `run_policy` runs. Needs no session.                                          |
-| `connect()`                                         | Takes the robot. Another client gets an error until this one closes. Returns the robot card. The `with` block calls it.                                                                                                                                                                                        |
-| `observe(cameras=None)`                             | The latest joint `state`, the `target` held, camera `images` and whether a move is running, with the observation's `observation_id`, capture `timestamp` and, in a recorded episode, the `frame_index` it is saved as. `cameras=[]` returns joint state only. With an `end_effector`, also the gripper's pose. |
-| `move(target, timeout_s=10)`                        | Moves to `target`, a dictionary of positions by action name. Joints left out keep their target. Blocks until the move ends.                                                                                                                                                                                    |
-| `move_to(targets, gripper=None, timeout_s=10)`      | Moves the gripper in a straight line to `targets`: `x`, `y`, `z` in metres and `pitch`, `roll` in degrees (see below). Dimensions left out keep their value; `gripper` moves the gripper on the way. Needs an `end_effector`.                                                                                  |
-| `run_policy(instruction=None, max_s=10)`            | Runs the server's policy on `instruction` (by default the episode's task) for up to `max_s` (see below). Needs a `policy`.                                                                                                                                                                                     |
-| `stop()`                                            | Ends the active move or policy run early, from any thread; the robot holds the last target sent.                                                                                                                                                                                                               |
-| `start_episode(task, seed=None, clock="real_time")` | Starts an attempt at `task`. A sim robot resets, to the same scene for the same `seed`, and the reply names that `scene`; reset a real scene by hand first, without a seed. `clock` says how time passes during the episode (see below). A recording server records every control step.                        |
-| `end_episode(claim=None, timeout_s=60)`             | Ends the attempt and returns its `verdict`, decided by the server (see below), next to the client's `claim`. A recording server saves it, failed attempts included. It answers once the episode is saved; raise `timeout_s` for long episodes, whose videos take longer to encode.                             |
-| `close()`                                           | Releases the robot. The `with` block calls it.                                                                                                                                                                                                                                                                 |
+- The server logs `Serving <robot> as 'robot' at 30 Hz on tcp/127.0.0.1:7450`.
+- The first move is `rejected` and nothing moves.
+- The second move is `completed` with the outcome `reached`, and the elbow is at 30°.
 
-A move or a policy run ends with one of four statuses:
+<details>
+<summary>If something goes wrong</summary>
 
-| Status      | Meaning                                                                                                                                                               |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `completed` | A move sent every waypoint and the robot settled, or ran out of time; a policy run ran its course. `outcome` says how, and the reply carries the state measured then. |
-| `refused`   | Nothing moved. `reason` names the limit or the field at fault.                                                                                                        |
-| `cancelled` | A `stop`, the session closing or the server shutting down ended it. The robot holds the last target sent.                                                             |
-| `fault`     | The robot failed. The server sends no further commands until it restarts.                                                                                             |
+- **"motors do not match its calibration file"**: run `lerobot-calibrate` for this robot, then start the server again.
+- **The server stops and lists actions**: each listed action needs a limit in `limits`.
+- **"Could not connect to a robot server"**: start the server first, or check the client's `endpoint`.
+- **A second client gets an error**: one client holds the robot at a time. Close the first one.
+- **A move ends `timed_out`**: give `timeout_s` time for the robot to settle after the motion.
 
-A completed move has one of four outcomes. The robot has settled when every joint moves slower than 5% of its `max_speed` for 3 control steps in a row.
+</details>
 
-| Outcome     | Meaning                                                                                                                                                                                                                     |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `reached`   | Every joint settled within its `tolerance` of the target.                                                                                                                                                                   |
-| `contact`   | Only gripper joints settled short of the target, as when a gripper closes on an object.                                                                                                                                     |
-| `stalled`   | Another joint settled short of the target: something blocks the arm. A blocked arm is never reported as a grasp, even when the gripper stopped short too. `reason` names each joint and how far it stopped from its target. |
-| `timed_out` | The robot was still moving when the move's `timeout_s` ran out. Give a move time to settle beyond its motion.                                                                                                               |
+## What the client can do
 
-Each episode runs on one of two clocks:
+| Call                                           | What it does                                                                                                 |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `describe()`                                   | Returns the robot descriptor: robot type, control rate, joints, cameras, limits, and what the server can do. |
+| `connect()`                                    | Takes the robot. The `with` block calls it.                                                                  |
+| `observe(cameras=None)`                        | Returns the latest joint `state`, the `target` held and camera `images`. `cameras=[]` skips the images.      |
+| `move_joints(targets, timeout_s=10)`           | Moves the joints to `targets`, by action name. Joints left out keep their target.                            |
+| `move_to(targets, gripper=None, timeout_s=10)` | Moves the end effector in a straight line to a pose. See [Move the end effector](#move-the-end-effector).    |
+| `run_policy(instruction=None, max_s=10)`       | Runs the server's policy. See [Run a policy](#run-a-policy).                                                 |
+| `stop()`                                       | Ends the current move or policy run, from any thread. The robot holds the last target.                       |
+| `start_episode(task, seed=None)`               | Starts an attempt at `task`. See [Record episodes](#record-episodes).                                        |
+| `end_episode(claim=None, timeout_s=60)`        | Ends the attempt and returns its verdict.                                                                    |
+| `close()`                                      | Releases the robot. The `with` block calls it.                                                               |
 
-| Clock       | Meaning                                                                                                                                                                                                                                                                                        |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `real_time` | The default. The robot is held at the control rate between calls, as a real robot is: while the client thinks, a sim keeps running and every step is recorded.                                                                                                                                 |
-| `stepped`   | Sim robots only. The sim is stepped only while a move or a policy run is active, so the world waits for the client: nothing is sent, observed or recorded between moves. The record then depends only on what the client did, the same with the sim in-process or behind `lerobot-env-server`. |
+`move_joints`, `move_to` and `run_policy` block until they end. Each reply has a `status`:
 
-The server decides each episode's `verdict`: `success`, `progress` and the `source` that decided. A client can say whether it believes it succeeded with `claim`; the claim is returned beside the verdict and never changes it.
+| Status      | Meaning                                                                                     |
+| ----------- | ------------------------------------------------------------------------------------------- |
+| `completed` | The move or policy run finished. `outcome` says how, and the reply carries the final state. |
+| `rejected`  | Nothing moved. `reason` names the limit or field at fault.                                  |
+| `cancelled` | A `stop`, a closed session or a shutdown ended it. The robot holds the last target.         |
+| `fault`     | The robot failed. The server sends no more commands until it restarts.                      |
 
-| Robot | Verdict                                                                                                            |
-| ----- | ------------------------------------------------------------------------------------------------------------------ |
-| Sim   | `source` is `"sim"`. `success` is the sim's own success at the end of the episode, and `progress` its reward.      |
-| Real  | No checker yet: `source` is `"client"` and `success` is the client's `claim`. Without a claim, the attempt failed. |
+A completed move has one of these outcomes:
 
-Every observation is numbered: a reply's `observation_id` says which one it reports, and its `frame_index` finds the same moment in the recorded episode. A started move's reply carries them too.
+| Outcome       | Meaning                                                                                                                                                             |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reached`     | Every joint stopped within its `tolerance` of the target. After `move_to`, the end effector also stopped within `position_tolerance_m` of its goal.                 |
+| `contact`     | Only the gripper stopped short: it closed on an object.                                                                                                             |
+| `blocked`     | Another joint stopped short, or after `move_to` the end effector stopped farther than `position_tolerance_m` from its goal. `reason` says which joints and how far. |
+| `timed_out`   | The robot was still moving when `timeout_s` ran out.                                                                                                                |
+| `episode_end` | The environment ended the episode. New moves are rejected until `end_episode`.                                                                                      |
 
-The client never retries a request. A client that does must send it again with the same request ID: the server then answers with its first reply instead of running it twice, so a `move` runs at most once.
+<details>
+<summary>Observation numbers and repeated requests</summary>
 
-## Move the gripper
+Every observation is numbered. A reply's `observation_id` says which observation it reports, and its `frame_index` finds the same moment in the recorded episode.
 
-With an `end_effector` in the configuration, `move_to` takes a gripper pose instead of joint positions, and the server solves the joints with inverse kinematics on the robot's URDF (it needs the `kinematics` extra):
+`RobotClient` never retries a request. A client of your own that retries must send the same request ID again: the server then returns its first reply instead of running the request twice, so a move runs at most once.
 
-- `x`, `y`, `z`: where the grasp point goes, in metres in the URDF's base frame.
-- `pitch`: the angle of the gripper below horizontal, in degrees. 90 points it straight down.
-- `roll`: the position of the joint that turns the gripper about its own axis, in that joint's units.
+</details>
 
-The grasp point moves in a straight line at `max_linear_speed`, while pitch and roll turn along the way. The server solves every control step from the step before and refuses the whole move before anything moves if the target is outside the workspace, a step misses its point by more than `position_tolerance_m`, or a joint would leave its limit or turn faster than its `max_speed`. A five-joint arm such as the SO-101 controls position, pitch and roll; which way the gripper faces follows from where it goes. A completed move also reports the gripper pose reached (`end_effector`) and its distance from the goal (`error_m`). After any move, the reply carries the gripper pose too.
+## Move the end effector
+
+With an `end_effector` in the configuration, `move_to` takes a pose instead of joint positions. The server solves the joints with inverse kinematics on the robot's URDF. Install the `kinematics` extra for it.
+
+- `x`, `y`, `z`: position of the tool center point (TCP), the point the arm moves, in metres in the URDF base frame.
+- `roll`, `pitch`, `yaw`: orientation of the end effector in degrees, as in a URDF `rpy`. On the SO-101 and YAM, `roll` 180 and `pitch` 0 point the gripper straight down.
 
 ```python
 with RobotClient() as robot:
-    robot.move_to({"x": 0.25, "y": 0.0, "z": 0.08, "pitch": 80}, gripper=100)  # above the cube, open
+    robot.move_to({"x": 0.25, "y": 0.0, "z": 0.08, "roll": 180, "pitch": 0}, gripper=100)  # above the cube, open
     robot.move_to({"z": 0.02})  # straight down
     result = robot.move_to({}, gripper=0)  # close: "contact" if it holds something
 ```
 
+The TCP moves in a straight line, at up to `max_linear_velocity`. The server plans every step before anything moves, and rejects the whole move if the target is outside `end_effector_bounds` or any step is out of reach. Each reply carries the end-effector pose, and a completed `move_to` also carries its distance from the goal (`error_m`).
+
+An arm with 6 joints or more, such as YAM or reBot, reaches the full pose. An arm with fewer, such as the SO-101, reaches the position only: its heading depends on where the TCP goes. `end_effector.full_pose` in the robot descriptor says which kind your arm is.
+
+<details>
+<summary>End-effector configuration for the SO-101 and YAM</summary>
+
+SO-101:
+
 ```yaml
 end_effector:
-  urdf: so101/so101_new_calib.urdf # a file in lerobot/robot-urdfs, or a local path
-  frame: gripper_frame_link
-  joints: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos]
-  roll_joint: wrist_roll.pos
+  urdf_path: so101/so101_new_calib.urdf # in lerobot/robot-urdfs, or a local path
+  target_frame_name: gripper_frame_link
+  joints:
+    [
+      shoulder_pan.pos,
+      shoulder_lift.pos,
+      elbow_flex.pos,
+      wrist_flex.pos,
+      wrist_roll.pos,
+    ]
   gripper: gripper.pos
-  tool_offset_m: [0.0, 0.0, 0.0] # the grasp point in `frame`
-  workspace_min_m: [0.10, -0.25, 0.01] # measure on your rig
-  workspace_max_m: [0.40, 0.25, 0.30]
-  max_linear_speed: 0.05
+  tool_offset_m: [0.0, 0.0, 0.0] # TCP in target_frame_name
+  end_effector_bounds: { min: [0.10, -0.25, 0.01], max: [0.40, 0.25, 0.30] } # measure on your setup
+  max_linear_velocity: 0.05
 ```
 
-Check that the URDF matches the robot before trusting `move_to`. In the SO-101 tabletop sim, the URDF's joint zeros and directions match exactly and only the grasp point differs, by 2 cm, which `examples/robot_server/so101_tabletop_sim.yaml` sets as `tool_offset_m`. On a real arm expect millimetres to centimetres of error from calibration and the gripper model; each reply's `error_m` reports the error the URDF can see, not the one on the table.
+YAM names its actions differently from its URDF joints, so `urdf_joint_names` maps them. With `use_degrees: false`, also add `joint_units: radians`.
+
+```yaml
+end_effector:
+  urdf_path: yam/v1/linear_4310.urdf
+  target_frame_name: gripper
+  joints:
+    [
+      joint_1.pos,
+      joint_2.pos,
+      joint_3.pos,
+      joint_4.pos,
+      joint_5.pos,
+      joint_6.pos,
+    ]
+  urdf_joint_names: [joint1, joint2, joint3, joint4, joint5, joint6]
+  gripper: gripper.pos
+  end_effector_bounds: { min: [0.10, -0.40, 0.01], max: [0.55, 0.40, 0.50] } # measure on your setup
+```
+
+Other settings: `max_angular_velocity` (degrees per second, 45 by default) and `position_tolerance_m` (largest error at any planned step and where the move ends, 0.005 by default).
+
+</details>
+
+> [!WARNING]
+> Check that the URDF matches your robot before you trust `move_to`. On a real arm, expect millimetres to centimetres of error from calibration and the gripper model. `error_m` only reports the error the URDF can see. In the SO-101 tabletop simulation, the TCP is 2 cm off, which `examples/robot_server/so101_tabletop_sim.yaml` corrects with `tool_offset_m`.
 
 ## Run a policy
 
-With `--policy.path` (a Hub repository or a local directory, pinned with `--policy.pretrained_revision`), the server loads a LeRobot policy and `run_policy` runs it on the robot. The policy runs in the server's control loop, one action per control step, and every action passes the same limits as a move: it is clipped to each joint's range and to its `max_speed`. Moves and policy runs never overlap: either is refused while the other runs. Each run starts from a fresh policy state, so no action queued by an earlier run is sent, and `stop` ends a run early.
+Start the server with `--policy.path` (a Hub repository or a local folder, pinned with `--policy.pretrained_revision`), and `run_policy` runs that policy on the robot:
 
 ```bash
-lerobot-robot-server --config_path=examples/robot_server/so101_tabletop_sim.yaml --robot.env.trust_remote_code=true \
-    --policy.path=<user>/<policy>
+lerobot-robot-server --config_path=so101_server.yaml --policy.path=${HF_USER}/YOUR_POLICY
 ```
 
 ```python
 with RobotClient() as robot:
-    robot.start_episode("Put one cube in the green box.", seed=0)
-    result = robot.run_policy(max_s=15)  # the episode's task
-    robot.move({"gripper.pos": 50})  # moves and policy runs take turns
-    ended = robot.end_episode()
+    robot.start_episode("Put one cube in the green box.")
+    result = robot.run_policy(max_s=15)  # follows the episode's task
+    robot.move_joints({"gripper.pos": 50})  # moves and policy runs take turns
+    robot.end_episode()
 ```
 
-A completed run's `outcome` is `time_limit`, after `max_s` of control steps, or `episode_end`, when a sim ended its episode. Its reply also counts the control `steps` run. The policy must take this robot's observations and give its actions, as one trained on episodes this server recorded does; the server checks its cameras and state and action sizes before the robot connects.
-
-## Safety
-
-- **Position targets only.** The server holds the robot by sending the last target again at every step. That keeps a position-controlled arm still, but would move a robot that takes each action as a change of position. The server refuses a robot that does not declare `supports_position_hold`; SO, Koch, YAM and reBot followers declare it, and a sim robot declares it when its simulator takes position targets. Each action also needs an observation of the same name.
-- **One client at a time.** A second client is refused while the first holds the robot.
-- **A lost client stops the robot.** If the client disappears, or never announces itself within `initial_presence_timeout_s`, the server ends the move, saves the episode with its verdict (failed, on a real robot) and stops sending targets. The robot keeps its last target.
-- **A fault stops everything.** If a robot call fails, the server sends nothing more and refuses every move, observation and new session until it restarts.
-
-The server guards against mistakes, not against a client that opens the serial port itself. On one machine under one user account, nothing stops that: run the agent as another user, in a container or on another computer. Keep a way to cut the robot's power that does not depend on the server or the agent.
+The policy runs in the server's control loop, one action per step, inside the same limits as a move. Each run starts fresh, and `stop` ends it early. A completed run's `outcome` is `time_limit`, or `episode_end` when the environment ended the episode. The server checks before connecting that the policy takes this robot's cameras and joints.
 
 ## Record episodes
 
-Add `--dataset.repo_id` and every episode a client starts is recorded at the control rate: the robot's observations, the targets sent and the verdict, stored as `next.success` on the last frame, as `lerobot-eval` records it. The task text comes from `start_episode`.
+Add `--dataset.repo_id` and every episode a client starts is recorded at the control rate: the robot's observations, the targets sent, and the verdict on the last frame, as `lerobot-eval` records it.
 
 ```bash
-lerobot-robot-server --config_path=so101_server.yaml --dataset.repo_id=<user>/agent_attempts
+lerobot-robot-server --config_path=so101_server.yaml --dataset.repo_id=${HF_USER}/agent_attempts
 ```
 
-The repository name gets a date-time suffix, unless `--dataset.no_stamp=true`. When the server stops, the dataset is pushed to the Hub if it has episodes, unless `--dataset.push_to_hub=false`. Without `--dataset.repo_id`, episodes record nothing and only reset a sim robot.
+`start_episode(task)` starts an attempt and `end_episode()` saves it, failed attempts included. Reset a real scene by hand before `start_episode`. When the server stops, it pushes the dataset to the Hub, unless you add `--dataset.push_to_hub=false`.
 
-## A simulated robot
+The server decides each episode's `verdict`. A simulated robot is judged by its environment (`source: "environment"`). A real robot has no checker yet, so its verdict is the client's `claim` (`source: "client"`): without a claim, the attempt failed.
 
-A simulator behind the robot interface, `--robot.type=sim`, works the same way: same calls, same limits, same recording, and `start_episode` resets the scene. The environment options go under `robot.env`, as for [teleoperating or recording a sim robot](./simulation#run-a-sim-robot). For example, with an environment served by `lerobot-env-server` (see [EnvHub](./envhub)):
+## Use a simulated robot
 
-```yaml
-robot:
-  type: sim
-  env:
-    type: envhub
-    server:
-      endpoint: tcp/127.0.0.1:7448
-fps: 30 # the simulator's own control rate
-limits: {} # one {min, max, max_speed} per action the environment declares
+A simulated robot (`--robot.type=sim`) works the same way: same calls, same limits, same recording. `start_episode` resets the scene, to the same scene for the same `seed`.
+
+One difference comes from the simulation itself: it advances only when the server sends it an action, as in `lerobot-rollout`. So between moves the simulated world waits for the client, however long the client thinks, and nothing is recorded meanwhile. A real robot keeps running, and the server holds it and records every step. `waits_for_client` in the robot descriptor says which one you have. The environment options go under `robot.env`, as in [Run a sim robot](./simulation#run-a-sim-robot). To try it, use the SO-101 tabletop simulation:
+
+```bash
+lerobot-robot-server --config_path=examples/robot_server/so101_tabletop_sim.yaml --robot.env.trust_remote_code=true
 ```
 
-Set `fps` to the simulator's control rate: each target sent advances the simulation by one step, so the server refuses any other rate and names the right one. The limits name the environment's actions, in its own units. Started without them, the server stops before connecting and lists every action that needs one. A simulator whose actions are changes of position (`control_mode: delta`) is refused, since the server could not hold it still.
+Set `fps` to the simulation's own control rate: the server rejects any other rate and names the right one. Started without limits, the server lists every action that needs one. A simulation whose actions are position changes (`control_mode: delta`) is rejected, because the server could not hold it still.
 
-## Configuration
+## Safety
 
-| Field                        | Default                         | Meaning                                                                                       |
-| ---------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------- |
-| `robot`                      | required                        | The robot, real or `sim`.                                                                     |
-| `limits`                     | required                        | One `{min, max, max_speed}` per action, and optionally its `tolerance` (default `2`).         |
-| `fps`                        | `30`                            | Control rate: one target per step, and one recorded frame per step of an episode.             |
-| `name`                       | `robot`                         | Name clients find the server under: `RobotClient(name=...)`.                                  |
-| `max_move_s`                 | `30`                            | Longest a single move may take.                                                               |
-| `initial_presence_timeout_s` | `10`                            | How long a new session waits for its client to announce itself.                               |
-| `end_effector.*`             | none                            | The gripper `move_to` drives: its URDF, joints, workspace and speed (see below).              |
-| `policy.*`                   | none                            | The policy `run_policy` runs: `--policy.path` and `--policy.pretrained_revision`.             |
-| `zenoh.*`                    | listens on `tcp/127.0.0.1:7450` | Network settings, as for [Remote Inference](./remote_inference#configuration-and-networking). |
-| `dataset.*`                  | none                            | Where episodes are recorded.                                                                  |
+- **Position targets only.** The server holds the robot by resending its last target, so the robot must accept position targets (`supports_position_hold`). SO, Koch, YAM and reBot followers do.
+- **One client at a time.** A second client is rejected while the first holds the robot.
+- **A lost client stops the robot.** If the client disappears, the server ends the move, saves the episode as failed on a real robot, and stops sending targets.
+- **A fault stops everything.** If a robot call fails, the server rejects every request until it restarts.
 
-By default the server listens on the local machine only. To reach it from another computer, listen on its address, `--zenoh.listen_endpoints='["tcp/0.0.0.0:7450"]'`, and connect with `RobotClient(endpoint="tcp/<server-ip>:7450")`. Across an untrusted network, set TLS and access control in a Zenoh configuration file (`--zenoh.config_file` on the server, `RobotClient(zenoh_config_path=...)` on the client).
+> [!WARNING]
+> The server guards against mistakes, not against a program that opens the motor port itself. Run the agent as another user, in a container or on another computer. Keep a way to cut the robot's power that does not depend on the server or the agent.
+
+## Configuration and networking
+
+| Field                        | Default                         | Meaning                                                                 |
+| ---------------------------- | ------------------------------- | ----------------------------------------------------------------------- |
+| `robot`                      | required                        | The robot, real or `sim`.                                               |
+| `limits`                     | required                        | One `{min, max, max_velocity}` per action, and optionally `tolerance`.  |
+| `fps`                        | `30`                            | Control rate: one target and one recorded frame per step.               |
+| `name`                       | `robot`                         | Name clients find the server under: `RobotClient(name=...)`.            |
+| `max_move_s`                 | `30`                            | Longest a move or policy run may take.                                  |
+| `initial_presence_timeout_s` | `10`                            | How long a new session waits for its client to show up.                 |
+| `end_effector.*`             | none                            | Enables `move_to`. See [Move the end effector](#move-the-end-effector). |
+| `policy.*`                   | none                            | Enables `run_policy`. See [Run a policy](#run-a-policy).                |
+| `dataset.*`                  | none                            | Where episodes are recorded. See [Record episodes](#record-episodes).   |
+| `zenoh.*`                    | listens on `tcp/127.0.0.1:7450` | Network settings.                                                       |
+
+<details>
+<summary>Reach the server from another computer</summary>
+
+By default the server listens on its own computer only. To reach it from another one, listen on its address:
+
+```bash
+lerobot-robot-server --config_path=so101_server.yaml --zenoh.listen_endpoints='["tcp/0.0.0.0:7450"]'
+```
+
+Then connect with `RobotClient(endpoint="tcp/YOUR_SERVER_IP:7450")`. On an untrusted network, set TLS and access control in a Zenoh configuration file: `--zenoh.config_file` on the server, `RobotClient(zenoh_config_path=...)` on the client. See [Remote Inference](./remote_inference#configuration-and-networking).
+
+</details>

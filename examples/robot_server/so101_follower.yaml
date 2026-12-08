@@ -1,0 +1,26 @@
+# A real SO-101 follower behind lerobot-robot-server. Copy this file, then set your port and id.
+# Calibrate the arm with lerobot-calibrate first: the server never prompts for calibration.
+robot:
+  type: so101_follower
+  port: /dev/ttyACM0  # find yours with lerobot-find-port
+  id: my_follower  # the id you calibrated the arm with
+fps: 30
+# Example ranges in degrees, and 0-100 for the gripper. Measure your arm's with lerobot-find-joint-limits and keep a
+# margin: the server never sends a target outside them, whatever the client asks.
+# shoulder_lift and elbow_flex carry the arm's weight and settle up to about 3 degrees short of their target, so a
+# move counts as reached within 4 degrees of it (2 by default).
+limits:
+  shoulder_pan.pos: {min: -90, max: 90, max_velocity: 60}
+  shoulder_lift.pos: {min: -90, max: 90, max_velocity: 60, tolerance: 4}
+  elbow_flex.pos: {min: -90, max: 90, max_velocity: 60, tolerance: 4}
+  wrist_flex.pos: {min: -90, max: 90, max_velocity: 90}
+  wrist_roll.pos: {min: -150, max: 150, max_velocity: 90}
+  gripper.pos: {min: 0, max: 100, max_velocity: 100}
+# To use move_to, install the kinematics extra and uncomment this section. Measure the bounds on your setup.
+# end_effector:
+#   urdf_path: so101/so101_new_calib.urdf  # in lerobot/robot-urdfs, or a local path
+#   target_frame_name: gripper_frame_link
+#   joints: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos, wrist_roll.pos]
+#   gripper: gripper.pos
+#   end_effector_bounds: {min: [0.10, -0.25, 0.01], max: [0.40, 0.25, 0.30]}
+#   max_linear_velocity: 0.05

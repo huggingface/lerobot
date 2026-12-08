@@ -14,32 +14,19 @@
 
 """Serve a robot to an agent, which drives it with `lerobot.robot_server.RobotClient`.
 
-The server is the only process that holds the robot. It refuses targets outside its limits, holds position
-between calls, stops when its client goes away, and records each episode an agent starts.
+The server is the only process that holds the robot. It rejects targets outside its limits, holds position
+between calls, stops when its client leaves, and records each episode the agent starts.
 
-Limits are required for every action, in the robot's action units, and live in the config file. Measure the
-ranges of your arm with `lerobot-find-joint-limits`; the values below are only an example, `so101_server.yaml`:
+Every action needs a limit in the config file, in the robot's action units. Start from a profile in
+`examples/robot_server/`, such as `so101_follower.yaml`, and measure your arm's ranges with
+`lerobot-find-joint-limits`:
 
-```yaml
-robot:
-  type: so101_follower
-  port: /dev/ttyACM0
-  id: my_follower
-fps: 30
-limits:
-  shoulder_pan.pos: {min: -90, max: 90, max_speed: 60}
-  shoulder_lift.pos: {min: -90, max: 90, max_speed: 60}
-  elbow_flex.pos: {min: -90, max: 90, max_speed: 60}
-  wrist_flex.pos: {min: -90, max: 90, max_speed: 90}
-  wrist_roll.pos: {min: -150, max: 150, max_speed: 90}
-  gripper.pos: {min: 0, max: 100, max_speed: 100}
-```
-
+cp examples/robot_server/so101_follower.yaml so101_server.yaml
 lerobot-robot-server --config_path=so101_server.yaml
-lerobot-robot-server --config_path=so101_server.yaml --dataset.repo_id=<user>/agent_attempts  # record episodes
+lerobot-robot-server --config_path=so101_server.yaml --dataset.repo_id=${HF_USER}/agent_attempts  # record episodes
 
-On one machine under one user account the server guards against mistakes, not against an agent that opens the
-serial port itself: run the agent as another user, in a container or on another machine for that.
+On one machine and user account, the server guards against mistakes, not against an agent that opens the serial
+port itself. For that, run the agent as another user, in a container, or on another machine.
 """
 
 import logging
@@ -73,7 +60,7 @@ from lerobot.utils.utils import init_logging
 
 @parser.wrap()
 def serve(cfg: RobotServerConfig) -> None:
-    """Serve the configured robot until an operator stops it."""
+    """Serve the configured robot until stopped."""
     init_logging()
     logging.info(pformat(asdict(cfg)))
     server = RobotServer(cfg)

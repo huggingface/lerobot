@@ -1,7 +1,7 @@
 # The SO-101 tabletop sim (MuJoCo, on EnvHub) behind lerobot-robot-server.
-# The sim runs in the server's process; its env.py comes from the Hub, so read it and add
-# --robot.env.trust_remote_code=true. Add --robot.env.server.endpoint=tcp/127.0.0.1:7448 to attach to a running
-# lerobot-env-server instead.
+# The sim runs in the server process. Its env.py comes from the Hub: read it, then add
+# --robot.env.trust_remote_code=true. To attach to a running lerobot-env-server instead, add
+# --robot.env.server.endpoint=tcp/127.0.0.1:7448.
 robot:
   type: sim
   env:
@@ -10,23 +10,21 @@ robot:
     task: so101_tabletop
 fps: 30  # the sim's control rate
 # The sim decides success: all four cubes in the box.
-# Inside the arm model's joint ranges; degrees, and 0-100 for the gripper, as on the real follower.
+# Inside the arm model's joint ranges: degrees, and 0-100 for the gripper, as on the real follower.
 limits:
-  shoulder_pan.pos: {min: -90, max: 90, max_speed: 60}
-  shoulder_lift.pos: {min: -90, max: 90, max_speed: 60}
-  elbow_flex.pos: {min: -90, max: 90, max_speed: 60}
-  wrist_flex.pos: {min: -90, max: 90, max_speed: 90}
-  wrist_roll.pos: {min: -150, max: 150, max_speed: 90}
-  gripper.pos: {min: 0, max: 100, max_speed: 100}
-# The gripper move_to drives (needs the kinematics extra). The URDF's joint zeros and directions match the
-# sim's; its gripper frame sits 2 cm from the point between the sim's jaws, which the tool offset moves to.
+  shoulder_pan.pos: {min: -90, max: 90, max_velocity: 60}
+  shoulder_lift.pos: {min: -90, max: 90, max_velocity: 60}
+  elbow_flex.pos: {min: -90, max: 90, max_velocity: 60}
+  wrist_flex.pos: {min: -90, max: 90, max_velocity: 90}
+  wrist_roll.pos: {min: -150, max: 150, max_velocity: 90}
+  gripper.pos: {min: 0, max: 100, max_velocity: 100}
+# The end effector for move_to (needs the kinematics extra). The URDF's joint zeros and directions match the sim.
+# Its end-effector frame is 2 cm from the point between the sim's jaws: tool_offset_m moves the TCP there.
 end_effector:
-  urdf: so101/so101_new_calib.urdf
-  frame: gripper_frame_link
-  joints: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos]
-  roll_joint: wrist_roll.pos
+  urdf_path: so101/so101_new_calib.urdf
+  target_frame_name: gripper_frame_link
+  joints: [shoulder_pan.pos, shoulder_lift.pos, elbow_flex.pos, wrist_flex.pos, wrist_roll.pos]
   gripper: gripper.pos
   tool_offset_m: [-0.0199, 0.0, 0.0]
-  workspace_min_m: [0.10, -0.30, 0.005]
-  workspace_max_m: [0.45, 0.30, 0.30]
-  max_linear_speed: 0.1
+  end_effector_bounds: {min: [0.10, -0.30, 0.005], max: [0.45, 0.30, 0.30]}
+  max_linear_velocity: 0.1
