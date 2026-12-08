@@ -21,7 +21,7 @@ Checks degrade to a no-op when the target codec isn't available locally.
 
 import functools
 import logging
-from typing import Any
+from typing import Any, Protocol
 
 import av
 import numpy as np
@@ -75,8 +75,22 @@ def get_codec(vcodec: str) -> av.codec.Codec | None:
         return None
 
 
+class _Named(Protocol):
+    name: str
+
+
+class _CodecOption(Protocol):
+    """Attributes shared by ``av.option.Option`` and PyAV 18.1's ``CodecOption``."""
+
+    name: str
+    min: int | float
+    max: int | float
+    type: _Named
+    choices: tuple[_Named, ...] | None
+
+
 @functools.cache
-def _get_codec_options_by_name(vcodec: str) -> dict[str, Any] | None:
+def _get_codec_options_by_name(vcodec: str) -> dict[str, _CodecOption] | None:
     """Private-option name → PyAV option object for *vcodec*.
 
     Returns an empty dict when the codec is unavailable, and ``None`` when this PyAV
@@ -124,7 +138,7 @@ def detect_available_encoders_pyav(encoders: list[str] | str) -> list[str]:
     return available
 
 
-def _check_option_value(vcodec: str, label: str, value: Any, opt: Any) -> None:
+def _check_option_value(vcodec: str, label: str, value: Any, opt: _CodecOption) -> None:
     """Range-check numeric *value* and choice-check string *value* against *opt*."""
     type_name = opt.type.name
     if type_name in FFMPEG_NUMERIC_OPTION_TYPES:
