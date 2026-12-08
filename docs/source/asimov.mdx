@@ -1,19 +1,31 @@
 # Asimov 1
 
-Teleoperate Asimov 1 with a keyboard or gamepad, record onboard video and robot state, and replay locomotion actions through LeRobot. The robot's onboard controller handles balancing and walking.
-
-<div style="display: flex; justify-content: center;">
+<div class="flex flex-col md:flex-row gap-6 items-start">
+  <div class="flex-1 min-w-0">
+    <p>
+      Teleoperate Asimov 1 with a keyboard or gamepad, record onboard video and
+      robot state, and replay locomotion actions through LeRobot. The robot's
+      onboard controller handles balancing and walking.
+    </p>
+    <p>
+      Follow{" "}
+      <a href="https://docs.menlo.ai/asimov/1/program/sdk">Menlo's SDK guide</a>
+      for robot setup, Manager configuration and saved connection profiles. This
+      integration uses <code>menlo-sdk</code> 0.1.x and requires Robot OS 0.2.3
+      or newer on the SDK-supported 0.2 line. Calibration is managed by the
+      robot; there is no LeRobot calibration step.
+    </p>
+  </div>
   <img
     src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/asimov/asimov-walking.gif"
     alt="Asimov 1 walking toward the camera"
-    width="360"
-    style="max-width: 100%; height: auto;"
+    width="240"
+    class="shrink-0 self-center md:self-start"
+    style="width: 240px; max-width: 100%; height: auto;"
   />
 </div>
 
 ## Connect to LeRobot
-
-Follow [Menlo's SDK guide](https://docs.menlo.ai/asimov/1/program/sdk) for robot setup, Manager configuration and saved connection profiles. This integration uses `menlo-sdk` 0.1.x and requires Robot OS 0.2.3 or newer on the SDK-supported 0.2 line. Calibration is managed by the robot; there is no LeRobot calibration step.
 
 From your [LeRobot source installation](./installation#from-source), install the Asimov and CLI dependencies:
 
@@ -27,7 +39,7 @@ The connection details that matter for LeRobot are:
 - Asimov Manager's `udp-state-host` is the **computer running LeRobot's** IP address. Enable UDP control and keep both machines reachable on the same network.
 - For onboard video, `--robot.sdk_robot` selects a saved Menlo profile pointing to that same robot. Connecting fails if the profile's UDP host does not resolve to `--robot.host`, so video cannot come from another robot. Credentials stay in the SDK profile or environment.
 
-The examples below use `asimov.local` and the saved profile `asimov`; replace these with your own. The default ports are 8850 for commands, 8851 for received state and 3000 for the robot's version endpoint. Override them with `robot.command_port`, `robot.state_port` and `robot.version_port` if needed; run one UDP client per local state port.
+The examples below use `asimov.local` and the saved profile `my_asimov`; replace these with your own. The default ports are 8850 for commands, 8851 for received state and 3000 for the robot's version endpoint. Override them with `robot.command_port`, `robot.state_port` and `robot.version_port` if needed; run one UDP client per local state port.
 
 **Prepare the robot in Balance/Walk mode (`MOVE` in the SDK) through Asimov Manager before sending actions.** Connecting from LeRobot only reads state; it does not stand or arm the robot. Follow Menlo's operating procedure and keep Manager's E-Stop accessible.
 
@@ -36,13 +48,13 @@ The examples below use `asimov.local` and the saved profile `asimov`; replace th
 For onboard video, obtain an **SDK credential** from Asimov Manager's **Developer** page, following [Menlo's credential instructions](https://docs.menlo.ai/asimov/1/operate/drive/python-sdk#get-an-sdk-credential). This is separate from the Hugging Face token used to upload datasets.
 
 ```bash
-uv run --locked menlo setup --robot asimov --mode hybrid
-uv run --locked menlo status --robot asimov
+uv run --locked menlo setup --robot my_asimov --mode hybrid
+uv run --locked menlo status --robot my_asimov
 ```
 
 In the setup wizard, use `asimov.local` as the robot address, the Manager URL shown on the Developer page (typically `http://asimov.local`), and paste the SDK credential when prompted. The wizard checks the connection and saves the profile; `menlo status` reads the robot's status without moving it.
 
-The SDK stores the credential in `~/.menlo/robots.toml`; keep that file out of Git and datasets. LeRobot takes the **profile name**, `--robot.sdk_robot=asimov`, not the credential itself. Revoke credentials in Manager’s Developer page; to replace one, issue a new credential and rerun setup for the same profile. State-only UDP operation needs no SDK credential or saved profile.
+The SDK stores the credential in `~/.menlo/robots.toml`; keep that file out of Git and datasets. LeRobot takes the **profile name**, `--robot.sdk_robot=my_asimov`, not the credential itself. Revoke credentials in Manager’s Developer page; to replace one, issue a new credential and rerun setup for the same profile. State-only UDP operation needs no SDK credential or saved profile.
 
 ## Teleoperate
 
@@ -91,7 +103,7 @@ Save a Menlo connection profile using the SDK guide above before enabling the on
 uv run --locked lerobot-record \
   --robot.type=asimov \
   --robot.host=asimov.local \
-  --robot.sdk_robot=asimov \
+  --robot.sdk_robot=my_asimov \
   --robot.cameras='{front: {type: asimov, width: 640, height: 480, fps: 30}}' \
   --teleop.type=composite \
   --teleop.base.type=keyboard \
