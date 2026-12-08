@@ -119,7 +119,15 @@ jobs:
         github.event_name == 'workflow_dispatch'
       )
     env:
+      # Where the tests download models and datasets inside the container (the image sets the same values).
+      HF_HOME: /home/user_lerobot/.cache/huggingface
+      HF_LEROBOT_HOME: /home/user_lerobot/.cache/huggingface/lerobot
+      TORCH_HOME: /home/user_lerobot/.cache/torch
+      TRITON_CACHE_DIR: /home/user_lerobot/.cache/triton
       HF_USER_TOKEN: ${{ secrets.LEROBOT_HF_USER }}
+      # Named per run, so runs sharing a host don't collide.
+      TEST_IMAGE: lerobot-gpu:${{ github.run_id }}-${{ github.run_attempt }}
+      TEST_CONTAINER: lerobot-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -140,20 +148,25 @@ jobs:
         with:
           context: .
           file: ./docker/Dockerfile.internal
-          tags: lerobot-gpu:test
-          cache-from: type=registry,ref=cr.hf.co/lerobot/lerobot:nightly-gpu
+          tags: ${{ env.TEST_IMAGE }}
+          cache-from: type=registry,ref=cr.hf.co/lerobot/lerobot-images:latest-gpu
           # Cached layers keep their blobs; only the new layers are compressed, with zstd.
           outputs: type=docker,compression=zstd,compression-level=3,oci-mediatypes=true
       # CI and GITHUB_ACTIONS are passed on as a job container would: some tests skip on CI (see tests/).
       - name: Start test container
-        run: docker run -d --name lerobot --gpus all --shm-size 16g -e CI -e GITHUB_ACTIONS lerobot-gpu:test sleep infinity
+        run: |
+          docker run -d --name "$TEST_CONTAINER" --gpus all --shm-size 16g -e CI -e GITHUB_ACTIONS \
+            -e HF_HOME -e HF_LEROBOT_HOME -e TORCH_HOME -e TRITON_CACHE_DIR "$TEST_IMAGE" sleep infinity
       - name: Login to Hugging Face
         if: env.HF_USER_TOKEN != ''
-        run: docker exec -e HF_USER_TOKEN lerobot bash -c 'hf auth login --token "$HF_USER_TOKEN" --add-to-git-credential && hf auth whoami'
+        run: docker exec -e HF_USER_TOKEN "$TEST_CONTAINER" bash -c 'hf auth login --token "$HF_USER_TOKEN" --add-to-git-credential && hf auth whoami'
       # Tests without the `gpu` mark do not use the GPU and already ran in the Full Tests job (see tests/conftest.py)
       - name: Run pytest on GPU
-        run: docker exec lerobot pytest tests -vv --maxfail=10 -m gpu
+        run: docker exec "$TEST_CONTAINER" pytest tests -vv --maxfail=10 -m gpu
       - name: Run end-to-end tests
-        run: docker exec lerobot make test-end-to-end
+        run: docker exec "$TEST_CONTAINER" make test-end-to-end
+      - name: Remove test container and image
+        if: always()
+        run: docker rm -f "$TEST_CONTAINER" && docker image rm -f "$TEST_IMAGE"
 
 # TODO(Steven): Check dockerimages pull in ubuntu

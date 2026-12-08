@@ -18,12 +18,6 @@ name: Docker Publish & Test
 on:
   # Allows running this workflow manually from the Actions tab
   workflow_dispatch:
-    inputs:
-      # release.yml publishes each release this way.
-      version:
-        description: Release to publish as :<version>-cpu and -gpu, also tagged :latest-cpu and -gpu (e.g. 0.7.0)
-        type: string
-        default: ""
 
   # Runs at 02:00
   schedule:
@@ -35,10 +29,9 @@ env:
   PYTHON_VERSION: "3.12"
   DOCKER_IMAGE_NAME_CPU: huggingface/lerobot-cpu:latest
   DOCKER_IMAGE_NAME_GPU: huggingface/lerobot-gpu:latest
-  # Also published on the Hub, one repository for both variants: :nightly-<variant> from main, :<version>-<variant>
-  # for each release and :latest-<variant> for the newest release.
-  HUB_IMAGE: cr.hf.co/lerobot/lerobot
-  VERSION: ${{ inputs.version }}
+  # Also published on the Hub, one repository for both variants.
+  HUB_IMAGE_CPU: cr.hf.co/lerobot/lerobot-images:latest-cpu
+  HUB_IMAGE_GPU: cr.hf.co/lerobot/lerobot-images:latest-gpu
 
 # Ensures that only the latest commit is built, canceling older runs.
 concurrency:
@@ -67,7 +60,6 @@ jobs:
           git lfs install
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.VERSION && format('v{0}', env.VERSION) || '' }}
           lfs: true
           persist-credentials: false
       - name: Set up Docker Buildx
@@ -86,7 +78,7 @@ jobs:
       # Trusted publisher: the job exchanges its GitHub OIDC token for a short-lived token scoped to the repository.
       - name: Login to the Hub container registry
         env:
-          HF_OIDC_RESOURCE: containers/lerobot/lerobot
+          HF_OIDC_RESOURCE: containers/lerobot/lerobot-images
         run: uvx --from huggingface_hub==1.33.0 hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
       - name: Build and push Docker image CPU
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -94,11 +86,13 @@ jobs:
           context: .
           file: ./docker/Dockerfile.user
           push: true
-          # A release only goes to the Hub; the nightly also updates Docker Hub's latest.
-          tags: ${{ env.VERSION && format('{0}:{1}-cpu,{0}:latest-cpu', env.HUB_IMAGE, env.VERSION) || format('{0},{1}:nightly-cpu', env.DOCKER_IMAGE_NAME_CPU, env.HUB_IMAGE) }}
-          # The published image carries its own build cache (inline), which the test workflows also read.
-          cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:nightly-cpu
+          tags: ${{ env.DOCKER_IMAGE_NAME_CPU }},${{ env.HUB_IMAGE_CPU }}
+          # Built from scratch every night, so system packages stay up to date. The image carries its build cache
+          # (inline), which the GPU test jobs build from.
           cache-to: type=inline
+      - name: Logout from the Hub container registry
+        if: always()
+        run: docker logout cr.hf.co
 
   # This job builds a GPU image for testing & distribution
   build-docker-gpu:
@@ -119,7 +113,6 @@ jobs:
           git lfs install
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.VERSION && format('v{0}', env.VERSION) || '' }}
           lfs: true
           persist-credentials: false
       - name: Set up Docker Buildx
@@ -138,7 +131,7 @@ jobs:
       # Trusted publisher: the job exchanges its GitHub OIDC token for a short-lived token scoped to the repository.
       - name: Login to the Hub container registry
         env:
-          HF_OIDC_RESOURCE: containers/lerobot/lerobot
+          HF_OIDC_RESOURCE: containers/lerobot/lerobot-images
         run: uvx --from huggingface_hub==1.33.0 hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
       - name: Build and push Docker image GPU
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -146,15 +139,16 @@ jobs:
           context: .
           file: ./docker/Dockerfile.internal
           push: true
-          # A release only goes to the Hub; the nightly also updates Docker Hub's latest.
-          tags: ${{ env.VERSION && format('{0}:{1}-gpu,{0}:latest-gpu', env.HUB_IMAGE, env.VERSION) || format('{0},{1}:nightly-gpu', env.DOCKER_IMAGE_NAME_GPU, env.HUB_IMAGE) }}
-          # The published image carries its own build cache (inline), which the test workflows also read.
-          cache-from: type=registry,ref=${{ env.HUB_IMAGE }}:nightly-gpu
+          tags: ${{ env.DOCKER_IMAGE_NAME_GPU }},${{ env.HUB_IMAGE_GPU }}
+          # Built from scratch every night, so system packages stay up to date. The image carries its build cache
+          # (inline), which the GPU test jobs build from.
           cache-to: type=inline
+      - name: Logout from the Hub container registry
+        if: always()
+        run: docker logout cr.hf.co
 
   # This job runs the E2E tests + pytest with all extras in the CPU image
   cpu-tests:
-    if: ${{ !inputs.version }}
     permissions: {}
     name: CPU Tests
     needs: [build-docker-cpu]
@@ -189,7 +183,6 @@ jobs:
 
   # This job runs the E2E tests + pytest with all extras in the GPU image
   gpu-tests:
-    if: ${{ !inputs.version }}
     permissions: {}
     name: GPU Tests
     needs: [build-docker-gpu]
@@ -224,7 +217,6 @@ jobs:
 
   # This job runs the multi-GPU training tests (the suite needs 2+ GPUs)
   multi-gpu-tests:
-    if: ${{ !inputs.version }}
     permissions: {}
     name: Multi-GPU Tests
     needs: [build-docker-gpu]
