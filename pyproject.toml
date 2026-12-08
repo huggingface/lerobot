@@ -137,8 +137,8 @@ hardware = [
     "lerobot[deepdiff-dep]",
 ]
 viz = [
-    "rerun-sdk>=0.38.1,<0.45.0",
-    "foxglove-sdk>=0.25.1,<0.26.0",
+    "rerun-sdk>=0.38.1,<0.46.0",
+    "foxglove-sdk>=0.25.1,<0.33.0",
 ]
 # ── User-facing composite extras (map to CLI scripts) ─────
 # lerobot-record, lerobot-replay, lerobot-calibrate, lerobot-teleoperate, etc.
@@ -297,7 +297,7 @@ peft = ["lerobot[transformers-dep]", "lerobot[peft-dep]"]
 annotations = [
     "lerobot[dataset]",
     "lerobot[transformers-dep]",
-    "openai>=1.40,<2.0",
+    "openai>=1.40,<4.0",
     # ``vllm`` is intentionally NOT a hard dep: it pins torch, and uv's single unified lock would
     # then cap ``torch`` for every extra. The HF Jobs image (``vllm/vllm-openai``) provides vLLM;
     # install it locally only if you run your own ``vllm serve``.
