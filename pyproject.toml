@@ -297,7 +297,7 @@ peft = ["lerobot[transformers-dep]", "lerobot[peft-dep]"]
 annotations = [
     "lerobot[dataset]",
     "lerobot[transformers-dep]",
-    "openai>=1.40,<2.0",
+    "openai>=1.40,<4.0",
     # ``vllm`` is intentionally NOT a hard dep: it pins torch, and uv's single unified lock would
     # then cap ``torch`` for every extra. The HF Jobs image (``vllm/vllm-openai``) provides vLLM;
     # install it locally only if you run your own ``vllm serve``.
