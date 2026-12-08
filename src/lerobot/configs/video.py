@@ -332,10 +332,7 @@ class DepthEncoderConfig(VideoEncoderConfig):
                 )
                 self.depth_min = self.depth_max = self.shift = self.use_log = None
             return
-        self.depth_min = DEFAULT_DEPTH_MIN if self.depth_min is None else self.depth_min
-        self.depth_max = DEFAULT_DEPTH_MAX if self.depth_max is None else self.depth_max
-        self.shift = DEFAULT_DEPTH_SHIFT if self.shift is None else self.shift
-        self.use_log = DEFAULT_DEPTH_USE_LOG if self.use_log is None else self.use_log
+        self.depth_min, self.depth_max, self.shift, self.use_log = self.quantization_params()
 
     @property
     def bits(self) -> int:
