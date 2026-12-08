@@ -407,6 +407,8 @@ def make_processors(
         )
 
     # Full processor pipeline for real robot environment
+    # Keep the default consistent with RobotEnv and the recording action schema.
+    use_gripper = cfg.processor.gripper.use_gripper if cfg.processor.gripper is not None else True
     # Get robot and motor information for kinematics
     motor_names = list(env.robot.bus.motors.keys())
 
@@ -488,7 +490,7 @@ def make_processors(
         AddTeleopActionAsComplimentaryDataStep(teleop_device=teleop_device),
         AddTeleopEventsAsInfoStep(teleop_device=teleop_device),
         InterventionActionProcessorStep(
-            use_gripper=cfg.processor.gripper.use_gripper if cfg.processor.gripper is not None else False,
+            use_gripper=use_gripper,
             terminate_on_success=terminate_on_success,
         ),
     ]
@@ -497,9 +499,7 @@ def make_processors(
     if cfg.processor.inverse_kinematics is not None and kinematics_solver is not None:
         # Add EE bounds and safety processor
         inverse_kinematics_steps = [
-            MapTensorToDeltaActionDictStep(
-                use_gripper=cfg.processor.gripper.use_gripper if cfg.processor.gripper is not None else False
-            ),
+            MapTensorToDeltaActionDictStep(use_gripper=use_gripper),
             MapDeltaActionToRobotActionStep(),
             EEReferenceAndDelta(
                 kinematics=kinematics_solver,
@@ -643,14 +643,15 @@ def control_loop(
 
     dataset = None
     if cfg.mode == "record":
-        if teleop_device:
-            action_features = teleop_device.action_features
-        else:
-            action_features = {
-                "dtype": "float32",
-                "shape": (4,),
-                "names": ["delta_x", "delta_y", "delta_z", "gripper"],
-            }
+        # Match the packed vector produced by InterventionActionProcessorStep.
+        action_names = ["delta_x", "delta_y", "delta_z"]
+        if use_gripper:
+            action_names.append("gripper")
+        action_features = {
+            "dtype": "float32",
+            "shape": (len(action_names),),
+            "names": action_names,
+        }
         features = {
             ACTION: action_features,
             REWARD: {"dtype": "float32", "shape": (1,), "names": None},
