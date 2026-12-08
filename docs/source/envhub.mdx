@@ -23,7 +23,7 @@ The commands below use `my-org/my-env@<commit>`. Replace it with the Space ID an
 
 ### Serve it
 
-From a LeRobot source checkout (the image is built from it), with Docker and GPU access for its containers:
+From a LeRobot source checkout (the image is built from it), on a computer with Docker and an NVIDIA GPU that containers can use (the NVIDIA Container Toolkit):
 
 ```bash
 lerobot-env-server \
@@ -31,7 +31,7 @@ lerobot-env-server \
   --trust_remote_code=true --docker=true
 ```
 
-This builds an image with the repository and its `requirements.txt` on first use, and starts the server on `localhost:7448`. `--trust_remote_code=true` is your consent to run the repository's code, in the container: read `env.py`, `requirements.txt` and `packages.txt` first, and pin the commit you read, so that you run exactly that code and results stay reproducible. Without it, the server refuses to start. The client side needs the `remote` extra (`pip install 'lerobot[remote]'`).
+This builds an image with the repository and its `requirements.txt` on first use, and starts the server on `localhost:7448`. `--trust_remote_code=true` is your consent to run the repository's code, in the container: read `env.py`, `requirements.txt`, `packages.txt` and `envhub.Dockerfile` first, and pin the commit you read, so that you run exactly that code and results stay reproducible. Without it, the server refuses to start. The client side needs the `remote` extra (`pip install 'lerobot[remote]'`).
 
 The server can as well run on another machine, such as a GPU workstation or a cloud instance, while the policy runs on yours: see [Where the server runs](./simulation#where-the-server-runs).
 
@@ -66,7 +66,7 @@ Without `--env.server.endpoint` (or `--robot.env.server.endpoint`), the environm
 
 ### From a local folder
 
-A folder holding `env.py` works everywhere a Hub repository does, for an environment you are writing or a clone you have read: `--env.hub_path=./my-env`, `--robot.env.hub_path=./my-env`, `--envhub=./my-env`. It needs the same consent, since it is code all the same. To serve it without building an image, drop `--docker=true`: the server then runs in your current Python environment, with the folder's `requirements.txt` installed there.
+A folder holding `env.py` works everywhere a Hub repository does, for an environment you are writing or a clone you have read: `--env.hub_path=./my-env`, `--robot.env.hub_path=./my-env`, `--envhub=./my-env`. It needs the same consent, since it is code all the same. To serve it without building an image, drop `--docker=true`: the server then runs in your current Python environment, which needs the folder's `requirements.txt` and the `remote` extra installed, since the server installs nothing itself.
 
 ```bash
 lerobot-env-server --envhub=./my-env --trust_remote_code=true                  # in your Python environment
@@ -113,7 +113,7 @@ RUN python -m venv "$VIRTUAL_ENV" && pip install --no-cache-dir gymnasium numpy
 `lerobot-env-server --docker=true` builds this image, then adds the server to it from your LeRobot checkout, so the server always matches its clients. The repository's `requirements.txt` and `packages.txt` are not installed. The image must:
 
 - set `VIRTUAL_ENV` to the Python 3.12 (or newer) environment `env.py` runs in, with its `bin` first on `PATH`. The server is installed there, along with the requirements it is missing. Packages already installed keep their versions, and one outside the range the server needs fails the build.
-- set what the simulator needs to start with `ENV`, or in its `ENTRYPOINT`, which runs the server.
+- set what the simulator needs to start with `ENV`, or in its `ENTRYPOINT`, which receives the server command as arguments: end an entrypoint script with `exec "$@"`.
 
 The server image preserves the simulator image's `USER`, `WORKDIR` and `ENTRYPOINT`. Installation runs as
 root during the build; the server then runs as the image's original user, in its original working directory.
@@ -139,15 +139,15 @@ def make_env(n_envs: int = 1, use_async_envs: bool = False, **kwargs):
 
 Each environment is a `gym.Env` that follows these conventions. A stock Gymnasium environment usually doesn't: CartPole's observation is a flat vector and its action is discrete, so LeRobot refuses it. Wrap such an environment to return this observation dictionary and a continuous action `Box`.
 
-| What                 | Contract                                                                                                                                                                                       |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Observation          | A dict of NumPy arrays: `pixels` (one HWC `uint8` RGB image, or a dict of them, one per camera), `agent_pos` (the robot's state) and optionally `environment_state`. Other arrays pass through |
-| Action               | A one-dimensional continuous `Box`                                                                                                                                                             |
-| `task_description`   | The language instruction given to the policy (falls back to `task`)                                                                                                                            |
-| `_max_episode_steps` | The step limit, after which LeRobot truncates the episode (500 if absent)                                                                                                                      |
-| `step()` return      | `terminated` when the episode ends (success or failure), `truncated` when it is cut short                                                                                                      |
-| `info["is_success"]` | Whether the task is achieved, on every `step()`                                                                                                                                                |
-| `info["metrics"]`    | Optional: other numbers to report, `{name: float}`; `lerobot-eval` keeps them per episode, taken at the step it ended                                                                          |
+| What                 | Contract                                                                                                                                                                                                                  |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Observation          | A dict of NumPy arrays: `pixels` (one HWC `uint8` RGB image, or a dict of them, one per camera), `agent_pos` (the robot's state) and optionally `environment_state`. Other arrays reach the policy as `observation.<key>` |
+| Action               | A one-dimensional continuous `Box`                                                                                                                                                                                        |
+| `task_description`   | The language instruction given to the policy (falls back to `task`)                                                                                                                                                       |
+| `_max_episode_steps` | The step limit, after which LeRobot truncates the episode (500 if absent)                                                                                                                                                 |
+| `step()` return      | `terminated` when the episode ends (success or failure), `truncated` when it is cut short                                                                                                                                 |
+| `info["is_success"]` | Whether the task is achieved, on every `step()`                                                                                                                                                                           |
+| `info["metrics"]`    | Optional: other numbers to report, `{name: float}`; `lerobot-eval` keeps them per episode, taken at the step it ended                                                                                                     |
 
 LeRobot maps the observation to `observation.images.<camera>` (`observation.image` for a single unnamed image), `observation.state` and `observation.environment_state`. Convert your simulator's outputs to these conventions inside the environment: camera images upright, state in the units and order of your actions where they share joints.
 
@@ -176,11 +176,11 @@ def sim_settings(task: str, **make_env_kwargs) -> dict:
 
 Declare it whenever the defaults do not match your environment. An unknown key is an error, naming the closest valid one. A server's `--sim.*` options override it, e.g. `--sim.fps=15`.
 
-With `features`, LeRobot describes a suite without building it: in your process, no simulator starts before the first reset, and a server starts without building one, then builds the suite each session opens. Once built, a simulator is checked against its declared features. Without them, LeRobot builds the first suite's simulator to read them. LeRobot still calls `make_env` to list your suites, which builds the environments it returns: to have nothing built before it runs, list them with `vector_env_fns` (see [Batches](#batches)).
+With `features`, LeRobot describes a suite without stepping it: in your process, the simulator LeRobot steps starts at the first reset, and a server starts it when a session opens the suite. Once built, a simulator is checked against its declared features. Without them, LeRobot builds the first suite's simulator to read them. Either way, LeRobot calls `make_env` to list your suites, which builds the environments it returns, then closes them: to have nothing built before the first reset, list your suites with `vector_env_fns` (see [Batches](#batches)).
 
 The suites of one run must have the same observations and actions, since one policy runs them all. A suite that differs stops the run, naming the differences: before any simulator is built when the suites declare their features, else when it is built. Separate runs can use suites that differ, for example a humanoid suite and an arm suite of one server, each evaluated with its own policy. Without declared features, a server describes its other suites with its first suite's observations and actions, and refuses a session whose suite turns out to differ: to serve suites that differ, declare their features.
 
-A repository written for LeRobot 0.7 sets the dictionary as a module-level `LEROBOT_SIM` instead. LeRobot still reads it, with a deprecation warning. Define both to also run on older versions; `sim_settings` then takes precedence.
+A repository written for LeRobot 0.7.0 sets the dictionary as a module-level `LEROBOT_SIM` instead. LeRobot still reads it, with a deprecation warning. Define both to also run on 0.7.0, which loads model repositories and local folders but not Spaces, and leave `features` out of `LEROBOT_SIM`: 0.7.0 refuses that key. `sim_settings` then takes precedence.
 
 To make an environment a twin of a real robot LeRobot supports, use that robot's names, units and `robot_type`. A teleoperator then drives it as it drives the real follower, datasets recorded in simulation and on hardware match, and a checkpoint trained on one runs on the other. For an SO-101, that is `shoulder_pan.pos` ... `gripper.pos`, in degrees with the gripper from 0 to 100, and `robot_type: "so_follower"`. When LeRobot has no class for your robot, pick a short snake_case `robot_type` (`panda`, `sawyer`).
 
@@ -318,6 +318,7 @@ Every step takes the local folder that holds `env.py` in place of a Hub reposito
    print(robot.robot_type, list(robot.action_features))
    robot.connect()
    observation = robot.get_observation()
+   # Hold the current position: works when the action names are also state names, as in the example
    robot.send_action({name: observation[name] for name in robot.action_features})
    robot.disconnect()
    ```
@@ -330,7 +331,7 @@ Every step takes the local folder that holds `env.py` in place of a Hub reposito
    lerobot-env-server --envhub=./my-env --trust_remote_code=true --docker=true
    ```
 
-   `--build=true` rebuilds only what changed: the apt packages when `packages.txt` changes, the requirements when `requirements.txt` changes, and otherwise just the repository's files.
+   After you change the folder, add `--build=true`: without it, the server reuses the image it already built. The rebuild redoes only what changed: the apt packages when `packages.txt` changes, the requirements when `requirements.txt` or `packages.txt` changes, and otherwise just the repository's files.
 
 ## Publish
 
@@ -413,7 +414,7 @@ Updates are new commits: users pinned to an older commit keep running the code t
 An environment's versions are its Hub commits. A revision after `@` (a commit, a branch or a tag) selects one, in your process and on the server:
 
 - **In your process**, the repository at that revision is downloaded and cached. Without a revision, each run follows the latest commit of `main`.
-- **On the server**, `--envhub=user/repo@<revision>` builds the image from that revision's files, and each revision gets its own image. Without a revision, the image holds the commit that was latest when it was built, until `--build=true` rebuilds it from the latest one.
+- **On the server**, `--envhub=user/repo@<revision>` builds the image from that revision's files, once, and each revision gets its own image. Without a revision, or with a branch or a tag, the image holds the commit it pointed to when it was built, until `--build=true` rebuilds it from the latest one.
 - **Tag releases** so users can pin a name rather than a hash, and keep `main` for development. Pin a commit for papers and comparisons: unlike a tag or a branch, it cannot move.
 
 ### Options
@@ -434,7 +435,7 @@ An environment's versions are its Hub commits. A revision after `@` (a commit, a
 
 Running an EnvHub environment runs its code, with your permissions. LeRobot never runs it without your explicit consent: `trust_remote_code` in your process, `--trust_remote_code=true` on the server. Before giving it:
 
-1. Read `env.py`, `requirements.txt` and `packages.txt`.
+1. Read `env.py`, `requirements.txt`, `packages.txt` and `envhub.Dockerfile`.
 2. Pin the commit you read.
 3. Prefer serving it: in its container, the code sees its image and the server's configuration, not your files. The container shares your host network.
 
@@ -445,8 +446,9 @@ Running an EnvHub environment runs its code, with your permissions. LeRobot neve
 | `Refusing to run the EnvHub environment`                                     | Add `--env.trust_remote_code=true` (`--robot.env.trust_remote_code=true`) after reading the code, or serve the environment                                                                   |
 | `failed to import because the dependency '<name>' is not installed`          | Install the repository's `requirements.txt` next to LeRobot, or serve the environment                                                                                                        |
 | `requires an unwrapped SyncVectorEnv or AsyncVectorEnv`                      | Return the vector env built from factories, without wrappers                                                                                                                                 |
-| `sim_settings has unknown keys`                                              | Use the keys listed in [`sim_settings`](#sim_settings); the error names the closest one                                                                                                      |
+| `sim_settings has unknown keys`                                              | Use the keys listed in [`sim_settings`](#simsettings); the error names the closest one                                                                                                       |
 | `Suite '<suite>' has other observations or actions than ...`                 | The suite's simulator differs from its declared `features`, or the suite differs from the run's other suites in its observations, actions or `control_mode`; the error lists the differences |
 | `The env server at ... runs another environment than this command describes` | The server runs another environment than `--env.*` describes; pass the same options, or restart the server with yours                                                                        |
+| `The env server at ... differs in kwargs.make_env_kwargs` (a warning)        | The server's `--sim.kwargs` differ from your `--env.make_env_kwargs`, and the server's apply. It also appears when you set them on the server only, as recommended: then ignore it           |
 | `A sim robot needs an observation.state feature with component names`        | Return `agent_pos` in the observation                                                                                                                                                        |
 | `images must be HWC uint8 with three channels`                               | Convert camera images to height x width x 3, `uint8`                                                                                                                                         |
