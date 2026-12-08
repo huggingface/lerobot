@@ -13,7 +13,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import io
 from pathlib import Path
 from typing import Any
 
@@ -101,24 +100,6 @@ def get_file_size_in_mb(file_path: Path) -> float:
 
 # PIL modes for 16-bit unsigned depth maps.
 UINT16_PIL_MODES = {"I;16", "I;16B", "I;16L"}
-
-# PNG compression level for 16-bit depth images stored in Parquet (same as RGB images).
-DEPTH_PNG_COMPRESS_LEVEL = 6
-
-
-def depth_image_for_storage(fpath: str | Path) -> dict[str, Any]:
-    """Return how a temporary depth image is stored in Parquet, as an HF ``Image`` value.
-
-    ``uint16`` depth (millimetres) is re-encoded as a 16-bit grayscale PNG, about half the size
-    of raw TIFF and still lossless. Float depth (metres) keeps its TIFF file, the only format
-    that stores ``float32`` exactly.
-    """
-    with PILImage.open(fpath) as img:
-        if img.mode in UINT16_PIL_MODES:
-            buffer = io.BytesIO()
-            img.save(buffer, format="PNG", compress_level=DEPTH_PNG_COMPRESS_LEVEL)
-            return {"bytes": buffer.getvalue(), "path": Path(fpath).with_suffix(".png").name}
-    return {"bytes": None, "path": str(fpath)}
 
 
 def embed_images(dataset: datasets.Dataset) -> datasets.Dataset:

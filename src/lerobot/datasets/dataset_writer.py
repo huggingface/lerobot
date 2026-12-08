@@ -50,7 +50,7 @@ from .feature_utils import (
 )
 from .image_writer import AsyncImageWriter, write_image
 from .io_utils import (
-    depth_image_for_storage,
+    UINT16_PIL_MODES,
     embed_images,
     get_file_size_in_mb,
     load_episodes,
@@ -164,8 +164,12 @@ class DatasetWriter:
             ep_buffer[key] = current_ep_idx if key == "episode_index" else []
         return ep_buffer
 
-    def _get_image_file_path(self, episode_index: int, image_key: str, frame_index: int) -> Path:
+    def _get_image_file_path(
+        self, episode_index: int, image_key: str, frame_index: int, suffix: str | None = None
+    ) -> Path:
         path_template = DEFAULT_DEPTH_PATH if image_key in self._meta.depth_keys else DEFAULT_IMAGE_PATH
+        if suffix is not None:
+            path_template = path_template.removesuffix(".tiff") + suffix
         fpath = path_template.format(
             image_key=image_key, episode_index=episode_index, frame_index=frame_index
         )
@@ -267,8 +271,21 @@ class DatasetWriter:
                 self._streaming_encoder.feed_frame(key, frame[key])
                 self.episode_buffer[key].append(None)
             elif self._meta.features[key]["dtype"] in ["image", "video"]:
+                # uint16 depth images are stored as PNG. float32 depth stays TIFF, the format that keeps it exactly.
+                suffix = None
+                if key in self._meta.depth_keys and self._meta.features[key]["dtype"] == "image":
+                    image = frame[key]
+                    is_uint16 = (
+                        image.dtype == np.uint16
+                        if isinstance(image, np.ndarray)
+                        else image.mode in UINT16_PIL_MODES
+                    )
+                    suffix = ".png" if is_uint16 else ".tiff"
                 img_path = self._get_image_file_path(
-                    episode_index=self.episode_buffer["episode_index"], image_key=key, frame_index=frame_index
+                    episode_index=self.episode_buffer["episode_index"],
+                    image_key=key,
+                    frame_index=frame_index,
+                    suffix=suffix,
                 )
                 if frame_index == 0:
                     img_path.parent.mkdir(parents=True, exist_ok=True)
@@ -455,11 +472,6 @@ class DatasetWriter:
         # Use metadata features as the authoritative schema
         hf_features = get_hf_features_from_features(self._meta.features)
         ep_dict = {key: episode_buffer[key] for key in hf_features}
-        # Depth images are written as TIFF while recording; uint16 ones are stored as PNG16.
-        for key in self._meta.depth_keys:
-            if key in ep_dict and self._meta.features[key]["dtype"] == "image":
-                with concurrent.futures.ThreadPoolExecutor() as pool:
-                    ep_dict[key] = list(pool.map(depth_image_for_storage, ep_dict[key]))
         ep_dataset = datasets.Dataset.from_dict(ep_dict, features=hf_features, split="train")
         ep_dataset = embed_images(ep_dataset)
         ep_num_frames = len(ep_dataset)

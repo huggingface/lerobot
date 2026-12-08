@@ -205,8 +205,8 @@ class TestFeatureFileRouting:
 
     NUM_FRAMES = 5
 
-    def test_image_mode_depth_tiff_rgb_png(self, tmp_path, features_factory):
-        """Without video encoding: depth → .tiff, RGB → .png."""
+    def test_image_mode_uint16_depth_png_rgb_png(self, tmp_path, features_factory):
+        """Without video encoding: uint16 depth → .png, RGB → .png."""
         features = features_factory(camera_features=DUMMY_CAMERA_FEATURES_WITH_DEPTH, use_videos=False)
         dataset = LeRobotDataset.create(
             repo_id=DUMMY_REPO_ID,
@@ -219,7 +219,7 @@ class TestFeatureFileRouting:
         add_frames(dataset, num_frames=self.NUM_FRAMES)
 
         buf = dataset.writer.episode_buffer
-        assert all(Path(p).suffix == ".tiff" for p in buf[DEPTH_KEY])
+        assert all(Path(p).suffix == ".png" for p in buf[DEPTH_KEY])
         assert all(Path(p).suffix == ".png" for p in buf[RGB_KEY])
 
         dataset.save_episode()
