@@ -147,7 +147,6 @@ _kernels_available = is_package_available("kernels")
 _serial_available = is_package_available("pyserial", import_name="serial")
 _deepdiff_available = is_package_available("deepdiff")
 _rustypot_available = is_package_available("rustypot")
-_reachy2_sdk_available = is_package_available("reachy2_sdk")
 _can_available = is_package_available("python-can", "can")
 _motorbridge_available = is_package_available("motorbridge")
 _motorbridge_smart_servo_available = is_package_available(
