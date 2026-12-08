@@ -107,7 +107,7 @@ lancedb-convert = [
 ]
 dataset = [
     "datasets>=4.8.0,<6.0.0",
-    "pandas>=2.0.0,<3.0.0", # NOTE: Transitive dependency of datasets
+    "pandas>=2.2.3,<3.2.0", # NOTE: Transitive dependency of datasets
     "pyarrow>=21.0.0,<30.0.0", # NOTE: Transitive dependency of datasets
     "lerobot[av-dep]",
 
@@ -307,7 +307,7 @@ annotations = [
 dev = ["pre-commit>=3.7.0,<5.0.0", "debugpy>=1.8.1,<1.9.0", "lerobot[grpcio-dep]", "grpcio-tools>=1.73.1,<2.0.0", "mypy>=2.0.0,<3.0.0", "ruff>=0.14.1", "lerobot[notebook]"]
 notebook = ["jupyter>=1.0.0,<2.0.0", "ipykernel>=6.0.0,<8.0.0"]
 test = ["pytest>=8.1.0,<10.0.0", "pytest-timeout>=2.4.0,<3.0.0", "pytest-cov>=5.0.0,<8.0.0", "mock-serial>=0.0.1,<0.1.0 ; sys_platform != 'win32'"]
-video_benchmark = ["scikit-image>=0.23.2,<0.27.0", "pandas>=2.2.2,<2.4.0"]
+video_benchmark = ["scikit-image>=0.23.2,<0.27.0", "pandas>=2.2.3,<3.2.0"]
 
 # Simulation
 # NOTE: Explicitly listing scipy helps flatten the dependency tree.
