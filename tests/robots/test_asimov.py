@@ -516,9 +516,13 @@ def test_invalid_config(kwargs):
 @pytest.mark.hardware
 @pytest.mark.parametrize("input_type", ["keyboard", "gamepad"])
 def test_record_onboard_video_and_actions(
-    setup_robot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, input_type: str
+    setup_robot: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    input_type: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    pytest.importorskip("datasets")
+    pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
     pytest.importorskip("deepdiff")
     av = pytest.importorskip("av")
     from lerobot.scripts import lerobot_record
@@ -542,14 +546,14 @@ def test_record_onboard_video_and_actions(
 
         def connect_keyboard(self: KeyboardTeleop, calibrate: bool = True) -> None:
             self.listener = Mock()
-            self.event_queue.put(("w", True))
+            self.event_queue.put(("a", True))
             self.event_queue.put(("z", True))
 
         monkeypatch.setattr(KeyboardTeleop, "connect", connect_keyboard)
         input_args = ["--teleop.mapping.linear_speeds=[0.3]", "--teleop.mapping.angular_speeds=[30]"]
     else:
         backend = Mock(running=True)
-        backend.get_deltas.return_value = (1.0, 0.0, 1.0)
+        backend.get_deltas.return_value = (0.0, 1.0, 1.0)
         monkeypatch.setattr(
             "lerobot.teleoperators.gamepad.gamepad_utils.GamepadController", lambda **kwargs: backend
         )
@@ -563,6 +567,7 @@ def test_record_onboard_video_and_actions(
         args=[
             "--robot.type=asimov",
             "--robot.host=192.0.2.10",
+            "--robot.max_lateral_velocity=0.3",
             f"--robot.calibration_dir={tmp_path}",
             "--robot.sdk_robot=test_robot",
             "--robot.cameras={front: {type: asimov, width: 32, height: 24, fps: 30}}",
@@ -587,7 +592,8 @@ def test_record_onboard_video_and_actions(
     assert dataset.num_frames > 0
     assert dataset.features["action"]["names"] == list(BASE_ACTIONS)
     for action in dataset.hf_dataset["action"]:
-        np.testing.assert_allclose(action, [0.3, 0.0, 30.0])
+        np.testing.assert_allclose(action, [0.0, 0.3, 30.0])
+    assert not any("Asimov clamped" in record.message for record in caplog.records)
     assert dataset.features["observation.images.front"]["dtype"] == "video"
     videos = list(dataset.root.glob("videos/**/*.mp4"))
     assert len(videos) == 1

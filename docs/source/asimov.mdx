@@ -65,6 +65,7 @@ The SDK stores the credential in `~/.menlo/robots.toml`; keep that file out of G
 uv run --locked lerobot-teleoperate \
   --robot.type=asimov \
   --robot.host=asimov.local \
+  --robot.max_lateral_velocity=0.3 \
   --teleop.type=composite \
   --teleop.base.type=keyboard \
   --teleop.mapping.type=keyboard \
@@ -83,6 +84,7 @@ Add `--extra gamepad` to the installation command above, then run:
 uv run --locked lerobot-teleoperate \
   --robot.type=asimov \
   --robot.host=asimov.local \
+  --robot.max_lateral_velocity=0.3 \
   --teleop.type=composite \
   --teleop.base.type=gamepad \
   --teleop.base.use_gripper=false \
@@ -94,7 +96,7 @@ uv run --locked lerobot-teleoperate \
 
 For controller mappings, reconnect behavior and the optional macOS detection workaround, see the [shared gamepad instructions](./lekiwi#from-the-command-line).
 
-Asimov limits commands to **0.3 m/s forward, 0.2 m/s sideways and 30 deg/s turning** by default. Change these with `robot.max_linear_velocity`, `robot.max_lateral_velocity` and `robot.max_angular_velocity`. To request faster movement, increase both the input mapping speed and the corresponding robot limit, within the firmware caps: 0.4 m/s forward/sideways and 0.8 rad/s (about 45.84 deg/s) turning. The walking controller determines the actual response; commanded velocities are not measured motion.
+Asimov limits commands to **0.3 m/s forward, 0.2 m/s sideways and 30 deg/s turning** by default. The examples explicitly raise the sideways limit to 0.3 m/s to match the linear mapping speed and avoid clipping recorded actions. Change these with `robot.max_linear_velocity`, `robot.max_lateral_velocity` and `robot.max_angular_velocity`. To request faster movement, increase both the input mapping speed and the corresponding robot limit, within the firmware caps: 0.4 m/s forward/sideways and 0.8 rad/s (about 45.84 deg/s) turning. The walking controller determines the actual response; commanded velocities are not measured motion.
 
 ## Record with onboard video
 
@@ -104,6 +106,7 @@ Save a Menlo connection profile using the SDK guide above before enabling the on
 uv run --locked lerobot-record \
   --robot.type=asimov \
   --robot.host=asimov.local \
+  --robot.max_lateral_velocity=0.3 \
   --robot.sdk_robot=my_asimov \
   --robot.cameras='{front: {type: asimov, width: 640, height: 480, fps: 30}}' \
   --teleop.type=composite \
@@ -137,6 +140,7 @@ For state-only recording, omit `robot.sdk_robot` and `robot.cameras`; no Manager
 uv run --locked lerobot-replay \
   --robot.type=asimov \
   --robot.host=asimov.local \
+  --robot.max_lateral_velocity=0.3 \
   --dataset.repo_id="${HF_USER}/asimov-walking" \
   --dataset.episode=0
 ```
