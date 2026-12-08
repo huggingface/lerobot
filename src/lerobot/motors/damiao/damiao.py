@@ -18,6 +18,7 @@
 
 import logging
 import time
+from collections.abc import Iterable
 from contextlib import contextmanager
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, TypedDict
@@ -46,13 +47,16 @@ from .tables import (
     CAN_CMD_ENABLE,
     CAN_CMD_REFRESH,
     CAN_CMD_SET_ZERO,
+    CAN_CMD_WRITE_PARAM,
     CAN_PARAM_ID,
     DEFAULT_BAUDRATE,
     DEFAULT_TIMEOUT_MS,
     MIT_KD_RANGE,
     MIT_KP_RANGE,
     MOTOR_LIMIT_PARAMS,
+    ControlMode,
     MotorType,
+    MotorVariable,
 )
 
 logger = logging.getLogger(__name__)
@@ -150,6 +154,8 @@ class DamiaoMotorsBus(MotorsBusBase):
         # Defaults: Kp=10.0 (Stiffness), Kd=0.5 (Damping)
         self._gains: dict[str, dict[str, float]] = {name: {"kp": 10.0, "kd": 0.5} for name in self.motors}
 
+        self.operation_mode: dict[str, ControlMode | None] = dict.fromkeys(self.motors)
+
     @property
     def is_connected(self) -> bool:
         """Check if the CAN bus is connected."""
@@ -160,10 +166,14 @@ class DamiaoMotorsBus(MotorsBusBase):
         """
         Open the CAN bus and initialize communication.
 
+        The handshake reads feedback without enabling torque. Call configure_motors()
+        after each connection before sending MIT control commands.
+
         Args:
             handshake: If True, ping all motors to verify they're present
         """
 
+        self.operation_mode = dict.fromkeys(self.motors)
         try:
             # Auto-detect interface type based on port name
             if self.can_interface == "auto":
@@ -197,7 +207,8 @@ class DamiaoMotorsBus(MotorsBusBase):
 
             logger.debug(f"{self.__class__.__name__} connected via {self.can_interface}.")
         except Exception as e:
-            self._is_connected = False
+            if self.is_connected:
+                self.disconnect(disable_torque=False)
             raise ConnectionError(f"Failed to connect to CAN bus: {e}") from e
 
     def _handshake(self) -> None:
@@ -216,23 +227,7 @@ class DamiaoMotorsBus(MotorsBusBase):
 
         missing_motors = []
         for motor_name in self.motors:
-            motor_id = self._get_motor_id(motor_name)
-            recv_id = self._get_motor_recv_id(motor_name)
-
-            # Send enable command
-            data = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, CAN_CMD_ENABLE]
-            msg = can.Message(arbitration_id=motor_id, data=data, is_extended_id=False, is_fd=self.use_can_fd)
-            self.canbus.send(msg)
-
-            # Wait for response with longer timeout
-            response = None
-            start_time = time.time()
-            while time.time() - start_time < 0.1:
-                response = self.canbus.recv(timeout=0.1)
-                if response and response.arbitration_id == recv_id:
-                    break
-                response = None
-
+            response = self._refresh_motor(motor_name, timeout=LONG_TIMEOUT_SEC)
             if response is None:
                 missing_motors.append(motor_name)
             else:
@@ -265,15 +260,70 @@ class DamiaoMotorsBus(MotorsBusBase):
             self.canbus.shutdown()
             self.canbus = None
         self._is_connected = False
+        self.operation_mode = dict.fromkeys(self.motors)
         logger.debug(f"{self.__class__.__name__} disconnected.")
 
+    def _switch_operation_mode(self, motor: NameOrID, mode: ControlMode) -> None:
+        """Write the mode to RAM and confirm the echoed parameter acknowledgement."""
+        motor_id = self._get_motor_id(motor)
+        motor_name = self._get_motor_name(motor)
+        recv_id = self._get_motor_recv_id(motor)
+        data = (
+            motor_id.to_bytes(2, "little")
+            + bytes((CAN_CMD_WRITE_PARAM, MotorVariable.CTRL_MODE))
+            + mode.to_bytes(4, "little")
+        )
+
+        if self.canbus is None:
+            raise RuntimeError("CAN bus is not initialized.")
+
+        msg = can.Message(arbitration_id=CAN_PARAM_ID, data=data, is_extended_id=False, is_fd=self.use_can_fd)
+        # A failed write must not leave a previously confirmed mode in the cache.
+        self.operation_mode[motor_name] = None
+        self.canbus.send(msg)
+        deadline = time.monotonic() + LONG_TIMEOUT_SEC
+        while (remaining := deadline - time.monotonic()) > 0:
+            response = self.canbus.recv(timeout=remaining)
+            if response is None:
+                break
+            # State replies (including late DISABLE replies) share the same CAN ID.
+            # A parameter acknowledgement echoes the motor ID, command, RID and value.
+            if (
+                not response.is_error_frame
+                and not response.is_remote_frame
+                and not response.is_extended_id
+                and response.arbitration_id == recv_id
+                and response.dlc == len(data)
+                and response.data == data
+            ):
+                self.operation_mode[motor_name] = mode
+                return
+
+        raise TimeoutError(
+            f"Motor '{motor_name}' did not acknowledge CTRL_MODE={mode.name} "
+            f"within {LONG_TIMEOUT_SEC}s. Check the CAN connection and motor configuration."
+        )
+
     def configure_motors(self) -> None:
-        """Configure all motors with default settings."""
-        # Damiao motors don't require much configuration in MIT mode
-        # Just ensure they're enabled
+        """Disable torque, confirm MIT mode in RAM on every motor, then enable torque.
+
+        Call after each connect(), before sending MIT control commands.
+        Raises TimeoutError if a motor does not acknowledge the mode write.
+        """
+        self.operation_mode = dict.fromkeys(self.motors)
+        self.disable_torque()
         for motor in self.motors:
-            self._send_simple_command(motor, CAN_CMD_ENABLE)
-            time.sleep(MEDIUM_TIMEOUT_SEC)
+            self._switch_operation_mode(motor, ControlMode.MIT)
+        try:
+            for motor in self.motors:
+                self._send_simple_command(motor, CAN_CMD_ENABLE)
+                time.sleep(MEDIUM_TIMEOUT_SEC)
+        except BaseException:
+            try:
+                self.disable_torque()
+            except Exception:
+                logger.exception("Failed to disable torque after enabling Damiao motors failed")
+            raise
 
     def _send_simple_command(self, motor: NameOrID, command_byte: int) -> None:
         """Helper to send simple 8-byte commands (Enable, Disable, Zero)."""
@@ -306,24 +356,28 @@ class DamiaoMotorsBus(MotorsBusBase):
                     time.sleep(MEDIUM_TIMEOUT_SEC)
 
     def disable_torque(self, motors: str | list[str] | None = None, num_retry: int = 0) -> None:
-        """Disable torque on selected motors."""
+        """Try every selected motor before propagating the first CAN error."""
         target_motors = self._get_motors_list(motors)
+        first_error: Exception | None = None
         for motor in target_motors:
-            for _ in range(num_retry + 1):
+            for attempt in range(num_retry + 1):
                 try:
                     self._send_simple_command(motor, CAN_CMD_DISABLE)
                     break
-                except Exception as e:
-                    if _ == num_retry:
-                        raise e
-                    time.sleep(MEDIUM_TIMEOUT_SEC)
+                except Exception as exc:
+                    if attempt < num_retry:
+                        time.sleep(MEDIUM_TIMEOUT_SEC)
+                    elif first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
 
     @contextmanager
     def torque_disabled(self, motors: str | list[str] | None = None):
         """
         Context manager that guarantees torque is re-enabled.
 
-        This helper is useful to temporarily disable torque when configuring motors.
+        Call configure_motors() directly for mode changes; it manages torque itself.
         """
         self.disable_torque(motors)
         try:
@@ -338,7 +392,7 @@ class DamiaoMotorsBus(MotorsBusBase):
             self._send_simple_command(motor, CAN_CMD_SET_ZERO)
             time.sleep(MEDIUM_TIMEOUT_SEC)
 
-    def _refresh_motor(self, motor: NameOrID) -> can.Message | None:
+    def _refresh_motor(self, motor: NameOrID, timeout: float = SHORT_TIMEOUT_SEC) -> can.Message | None:
         """Refresh motor status and return the response."""
         motor_id = self._get_motor_id(motor)
         recv_id = self._get_motor_recv_id(motor)
@@ -349,7 +403,23 @@ class DamiaoMotorsBus(MotorsBusBase):
             raise RuntimeError("CAN bus is not initialized.")
 
         self.canbus.send(msg)
-        return self._recv_motor_response(expected_recv_id=recv_id)
+        return self._recv_motor_response(expected_recv_id=recv_id, timeout=timeout)
+
+    def _is_state_frame(self, msg: can.Message) -> bool:
+        if (
+            msg.is_error_frame
+            or msg.is_remote_frame
+            or msg.is_extended_id
+            or msg.dlc != 8
+            or len(msg.data) != 8
+        ):
+            return False
+        # A CTRL_MODE write echo can arrive after its timeout, during a feedback read.
+        if msg.data[2] == CAN_CMD_WRITE_PARAM and msg.data[3] == MotorVariable.CTRL_MODE:
+            motor = self._recv_id_to_motor.get(msg.arbitration_id)
+            if motor is not None and int.from_bytes(msg.data[:2], "little") == self.motors[motor].id:
+                return msg.data[5:] != bytes(3)
+        return True
 
     def _recv_motor_response(
         self, expected_recv_id: int | None = None, timeout: float = 0.001
@@ -374,7 +444,9 @@ class DamiaoMotorsBus(MotorsBusBase):
                 msg = self.canbus.recv(timeout=PRECISE_TIMEOUT_SEC)
                 if msg:
                     messages_seen.append(f"0x{msg.arbitration_id:02X}")
-                    if expected_recv_id is None or msg.arbitration_id == expected_recv_id:
+                    if (
+                        expected_recv_id is None or msg.arbitration_id == expected_recv_id
+                    ) and self._is_state_frame(msg):
                         return msg
                     logger.debug(
                         f"Ignoring message from 0x{msg.arbitration_id:02X}, expected 0x{expected_recv_id:02X}"
@@ -416,7 +488,7 @@ class DamiaoMotorsBus(MotorsBusBase):
             while len(responses) < len(expected_recv_ids) and (time.time() - start_time) < timeout:
                 # 100us poll timeout
                 msg = self.canbus.recv(timeout=PRECISE_TIMEOUT_SEC)
-                if msg and msg.arbitration_id in expected_set:
+                if msg and msg.arbitration_id in expected_set and self._is_state_frame(msg):
                     responses[msg.arbitration_id] = msg
                     if len(responses) == len(expected_recv_ids):
                         break
@@ -461,6 +533,14 @@ class DamiaoMotorsBus(MotorsBusBase):
         data[7] = tau_uint & 0xFF
         return data
 
+    def _require_mit_mode(self, motors: Iterable[NameOrID]) -> None:
+        for motor in motors:
+            name = self._get_motor_name(motor)
+            if self.operation_mode.get(name) != ControlMode.MIT:
+                raise RuntimeError(
+                    f"Motor '{name}' is not in MIT control mode. Call configure_motors() after connect()."
+                )
+
     def _mit_control(
         self,
         motor: NameOrID,
@@ -474,6 +554,8 @@ class DamiaoMotorsBus(MotorsBusBase):
         motor_id = self._get_motor_id(motor)
         motor_name = self._get_motor_name(motor)
         motor_type = self._motor_types[motor_name]
+
+        self._require_mit_mode((motor_name,))
 
         if self.canbus is None:
             raise RuntimeError("CAN bus is not initialized.")
@@ -507,6 +589,8 @@ class DamiaoMotorsBus(MotorsBusBase):
 
         if self.canbus is None:
             raise RuntimeError("CAN bus is not initialized.")
+
+        self._require_mit_mode(commands)
 
         # Step 1: Send all MIT control commands
         for motor, (kp, kd, position_degrees, velocity_deg_per_sec, torque) in commands.items():
@@ -713,6 +797,7 @@ class DamiaoMotorsBus(MotorsBusBase):
 
         elif data_name == "Goal_Position":
             # Step 1: Send all MIT control commands
+            self._require_mit_mode(values)
             recv_id_to_motor: dict[int, str] = {}
             if self.canbus is None:
                 raise RuntimeError("CAN bus is not initialized.")
