@@ -85,7 +85,7 @@ def test_score_config_applies_yaml_overrides(monkeypatch: pytest.MonkeyPatch, tm
     assert len(received) == 1
     reward_model = received[0].reward_model
     assert isinstance(reward_model, TOPRewardConfig)
-    assert reward_model.pretrained_path == str(checkpoint)
+    assert reward_model.pretrained_path == checkpoint.as_posix()
     assert reward_model.image_key == "observation.images.front"
     assert reward_model.fps == 7.0
     assert reward_model.num_samples == 5

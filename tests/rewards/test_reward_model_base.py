@@ -772,7 +772,7 @@ def test_from_pretrained_records_loaded_checkpoint(tmp_path):
 
     loaded = _DummyHubReward.from_pretrained(tmp_path)
 
-    assert loaded.config.pretrained_path == str(tmp_path)
+    assert loaded.config.pretrained_path == tmp_path.as_posix()
     assert loaded.config.pretrained_revision is None
 
 
