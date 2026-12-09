@@ -349,6 +349,16 @@ Remote rollout checks this driver capability automatically; no additional hold-m
 
 These declarations reflect the driver command contract, not physical validation of every embodiment or controller configuration. The generic `Robot` default remains false. Capability checks do not establish checkpoint compatibility, controller tuning, load support or hardware health.
 
+## Run Your Robot in Simulation
+
+A robot runs in a simulator with `--robot.type=my_cool_robot --robot.env.*` (see [Simulation](./simulation)). LeRobot builds your robot class, then replaces its transport with a simulated twin that reads the simulator's state and writes its action. Your robot's code runs unchanged, with its features, unit conversions and limits. For that, your robot must:
+
+- **Use a transport that has a twin.** `SerialMotorsBus` (Feetech and Dynamixel) has one: `Present_Position` and `Present_Velocity` reads come from the simulator, `Goal_Position` and `Goal_Velocity` writes go to it, setup calls (`configure_motors`, torque) do nothing and the bus counts as calibrated. Another transport needs its own twin in `lerobot.robots.sim_robot.twins`.
+- **Create the transport in `__init__`**, as an attribute of the robot, of a list or dict it holds, or of a LeRobot object it holds. A transport created in `connect()` is never replaced.
+- **Leave `cameras` empty in simulation.** The simulator provides the camera frames.
+
+The simulator must declare your robot's `name` as its robot type and use your bus's names and units: `<motor>.pos` and `<motor>.vel`, normalized as your bus normalizes them. A robot whose transport has no twin is refused, and its simulator runs with `--robot.type=sim` instead.
+
 ## Adding a Teleoperator
 
 For implementing teleoperation devices, we also provide a [`Teleoperator`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/teleoperators/teleoperator.py) base class. This class is very similar to the `Robot` base class and also doesn't assume anything on form factor.
