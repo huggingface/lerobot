@@ -69,7 +69,7 @@ from lerobot.processor import (
 )
 from lerobot.remote_inference import RemoteClient, RemoteInferenceEngine
 from lerobot.robots import Robot, make_robot_from_config
-from lerobot.robots.sim_robot import SimRobot
+from lerobot.robots.sim_robot import SimRobot, SimRobotConfig
 from lerobot.robots.utils import check_control_rate
 from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
 from lerobot.utils.constants import OBS_STATE
@@ -352,7 +352,8 @@ def _prepare_rollout_devices(
     try:
         check_control_rate(robot, cfg.fps, "--fps", cfg.interpolation_multiplier)
         # TODO: Consider refactoring the validation methods in the future.
-        if isinstance(robot, SimRobot):
+        # `--robot.type=sim` speaks its env's conventions; a robot class run in an env speaks its own.
+        if isinstance(robot, SimRobot) and isinstance(robot.config, SimRobotConfig):
             if validate_simulator is not None:
                 validate_simulator(robot)
             elif cfg.policy is not None:
@@ -573,8 +574,8 @@ def build_rollout_context(
 
     try:
         # Retain position and base-velocity channels for mobile manipulators, plus cameras.
-        # Keep every state and action component of a sim robot, whatever its name.
-        keep_all = isinstance(robot, SimRobot)
+        # Keep every state and action component of a `--robot.type=sim` env, whatever its name.
+        keep_all = isinstance(robot, SimRobot) and isinstance(robot.config, SimRobotConfig)
         all_obs_features = robot.observation_features
         observation_features_hw: dict[str, type | tuple] = {
             k: v
@@ -645,7 +646,7 @@ def build_rollout_context(
             },
         )
         # TODO: Consider compatibility for remote inference
-        if isinstance(robot, SimRobot):
+        if isinstance(robot, SimRobot) and isinstance(robot.config, SimRobotConfig):
             # A sim robot runs the processors of its env around the policy's, in the order of evaluation.
             env_preprocessor, env_postprocessor = make_env_pre_post_processors(
                 robot.config.env, policy_config

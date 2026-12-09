@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
 import draccus
 import pytest
@@ -20,11 +21,13 @@ import pytest
 from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
 from lerobot.processor import BaseInputMappingStep, RobotProcessorPipeline
 from lerobot.processor.converters import robot_action_observation_to_transition, transition_to_robot_action
+from lerobot.processor.factory import make_default_teleop_action_processor
 from lerobot.processor.hold_joints_processor import HoldUncommandedJointsProcessorStep
 from lerobot.processor.keyboard_base_processor import (
     KeyboardToBaseActionProcessorStep,
     default_base_key_bindings,
 )
+from lerobot.teleoperators.composite import CompositeTeleoperator
 
 
 def make_pipeline(*steps):
@@ -82,6 +85,22 @@ def test_holding_latches_positions_until_reset():
     assert pipeline(({"joint.pos": 20.0}, {"joint.pos": 8.0})) == {"joint.pos": 20.0}
     pipeline.reset()
     assert pipeline(({}, {"joint.pos": 30.0})) == {"joint.pos": 30.0}
+
+
+def test_composite_holds_joints_and_zeroes_other_uncommanded_commands():
+    # A Unitree G1 with a locomotion controller: `.q` arm joints, joystick axes and buttons.
+    robot = SimpleNamespace(action_features=dict.fromkeys(("arm.q", "remote.ly", "remote.button.0"), float))
+    teleop = CompositeTeleoperator([(SimpleNamespace(), "")], mapping=KeyboardToBaseActionProcessorStep())
+    pipeline = make_default_teleop_action_processor(teleop, robot)
+    expected = {
+        "x.vel": 0.1,
+        "y.vel": 0.0,
+        "theta.vel": 0.0,
+        "arm.q": 0.5,
+        "remote.ly": 0.0,
+        "remote.button.0": 0.0,
+    }
+    assert pipeline(({"w": None}, {"arm.q": 0.5})) == expected
 
 
 def test_features_and_serialization_preserve_arm_and_held_channels(tmp_path):

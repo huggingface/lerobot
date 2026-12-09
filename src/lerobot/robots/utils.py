@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 
 def make_robot_from_config(config: RobotConfig) -> Robot:
     # TODO(Steven): Consider just using the make_device_from_device_class for all types
-    if config.type == "sim":
+    # A sim robot: an env alone, or a robot class run in an env (--robot.type=so101_follower --robot.env.*).
+    if config.type == "sim" or config.env is not None:
         from .sim_robot import SimRobot
 
         return SimRobot(config)
@@ -100,10 +101,13 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
 
 # A sim robot is imported where it is used, as in make_robot_from_config: it pulls the env configs.
 def check_control_rate(robot: Robot, fps: float, flag: str | None = None, multiplier: int = 1) -> None:
-    """Raise unless `fps * multiplier` commands per second match a sim robot's control rate."""
+    """Raise unless `fps * multiplier` commands per second match a sim robot's control rate.
+
+    A robot whose own control loop steps its env runs at the env's rate whatever the commands' rate, as on hardware.
+    """
     from .sim_robot import SimRobot
 
-    if not isinstance(robot, SimRobot):
+    if not isinstance(robot, SimRobot) or not robot.steps_on_action:
         return
     sent, rate = fps * multiplier, robot.descriptor.fps
     if not math.isclose(sent, rate):

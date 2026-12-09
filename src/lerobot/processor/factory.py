@@ -71,11 +71,10 @@ def make_default_teleop_action_processor(
         steps = list(pipeline.steps)
         if teleop.mapping is not None:
             steps.insert(0, replace(teleop.mapping))
-        steps.append(
-            HoldUncommandedJointsProcessorStep(
-                tuple(key for key in robot.action_features if key.endswith(".pos"))
-            )
-        )
+        # Joint positions are `.pos`, or `.q` for the Unitree G1.
+        positions = tuple(key for key in robot.action_features if key.endswith((".pos", ".q")))
+        others = tuple(key for key in robot.action_features if key not in positions)
+        steps.append(HoldUncommandedJointsProcessorStep(positions, zero_keys=others))
         pipeline = replace(pipeline, steps=steps)
     return pipeline
 
