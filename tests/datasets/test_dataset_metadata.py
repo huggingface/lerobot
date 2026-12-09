@@ -101,6 +101,8 @@ def test_create_produces_valid_info_on_disk(tmp_path):
     with open(root / INFO_PATH) as f:
         info_on_disk = json.load(f)
 
+    assert meta.repo_type == "dataset"
+    assert meta.url_root == "hf://datasets/test/meta"
     assert meta.fps == DEFAULT_FPS
     assert meta.robot_type == DUMMY_ROBOT_TYPE
     assert "state" in meta.features

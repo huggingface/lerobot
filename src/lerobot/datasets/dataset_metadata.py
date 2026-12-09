@@ -874,6 +874,7 @@ class LeRobotDatasetMetadata:
         validate_dataset_subfolder(subfolder)
         obj = cls.__new__(cls)
         obj.repo_id = repo_id
+        obj.repo_type = "dataset"
         obj.subfolder = subfolder
         obj._requested_root = Path(root) if root is not None else None
         repo_root = obj._requested_root if obj._requested_root is not None else HF_LEROBOT_HOME / repo_id
