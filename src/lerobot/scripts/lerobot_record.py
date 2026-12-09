@@ -331,6 +331,7 @@ def record_loop(
             # so action actually sent is saved in the dataset. action = postprocessor.process(action)
             # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
             sent_action = robot.send_action(robot_action_to_send)
+            # Opted-in drivers record returned commands after clamping; others keep the teleop action.
             if robot.record_sent_action:
                 action_values = sent_action
 
