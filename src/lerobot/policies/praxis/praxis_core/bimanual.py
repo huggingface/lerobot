@@ -595,8 +595,11 @@ class BimanualServeSession:
         th, tw = self.tile_size
         return canvas_clip(views, th, tw, self.aspect_tol, self.device, self.antialias)
 
-    def prepare(self, obs: dict) -> BimanualChunkInputs:
-        """Update the context from ``obs`` and return the inputs of this chunk."""
+    def prepare(
+        self, obs: dict, *, encode: Callable[[torch.Tensor], torch.Tensor] | None = None
+    ) -> BimanualChunkInputs:
+        """Update the context and optionally reuse an encode of matching frames."""
+        encode = self.encode if encode is None else encode
         if bool(obs.get("reset_context") or obs.get("__reset_context__")):
             self.restart()
         override = obs.get("task") or obs.get("prompt")
@@ -618,13 +621,13 @@ class BimanualServeSession:
             else:
                 clip = self._clip({v: s[-(need + 1) : -1] for v, s in stacks.items()})
                 self.stream.append_executed(clip, pose16_history(obs, need))
-        cur = self.encode(cur_clip)
+        cur = encode(cur_clip)
         self._boundary_latents = [*self._boundary_latents, cur.detach()][-self._cap :]
         self._boundary_poses = [*self._boundary_poses, pose16][-self._cap :]
-        cleans = self.stream.cleans(self.encode)
+        cleans = self.stream.cleans(encode)
         d = len(cleans)
         af = self.stream.anchor_frame()
-        anchor = self._boundary_latents[-1] if af is None else self.encode(af)
+        anchor = self._boundary_latents[-1] if af is None else encode(af)
         bp = self.stream.boundary_poses() if d else None
         if d == 0:
             poses: np.ndarray = pose16[None].astype(np.float32)

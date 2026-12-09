@@ -540,8 +540,11 @@ class So101ServeSession:
             raise ValueError(f"stack lengths differ: {STATE_KEY} {n}, views {[len(s) for s in stacks]}")
         return lerobot_to_model(state, self.grip), stacks
 
-    def prepare(self, obs: dict) -> So101ChunkInputs:
-        """Update the context from ``obs`` and return the inputs of this chunk."""
+    def prepare(
+        self, obs: dict, *, encode: Callable[[torch.Tensor], torch.Tensor] | None = None
+    ) -> So101ChunkInputs:
+        """Update the context and optionally reuse an encode of matching frames."""
+        encode = self.encode if encode is None else encode
         if bool(obs.get("reset_context") or obs.get("__reset_context__")):
             self.restart()
         override = obs.get("task") or obs.get("prompt")
@@ -564,10 +567,10 @@ class So101ServeSession:
                 clip = self._clip([s[-(need + 1) : -1] for s in stacks])
                 self.stream.append_executed(clip, rows[-(need + 1) : -1])
         self._boundary_poses = [*self._boundary_poses, pose_now][-self._cap :]
-        cleans = self.stream.cleans(self.encode)
+        cleans = self.stream.cleans(encode)
         d = len(cleans)
         af = self.stream.anchor_frame()
-        anchor = self.encode(cur_clip) if af is None else self.encode(af)
+        anchor = encode(cur_clip) if af is None else encode(af)
         bp = self.stream.boundary_poses() if d else None
         if d == 0:
             poses = pose_now[None]

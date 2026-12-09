@@ -105,6 +105,7 @@ class PraxisConfig(PreTrainedConfig):
         n_action_steps: Commands executed per call. Below ``chunk_size`` every call
             is a cold start (no context), as in praxis.
         max_context_chunks: Executed chunks kept as context (0 to 3).
+        precompute_context: On CUDA, encode context and plan video passes during queued playback.
         num_steps: Euler steps of the flow sampler per call.
         t_shift: Shift of the timestep grid (1.0 = uniform).
         cfg_scale: Text guidance scale of the actions (1.0 = off).
@@ -147,6 +148,7 @@ class PraxisConfig(PreTrainedConfig):
     chunk_size: int = 24
     n_action_steps: int = 24
     max_context_chunks: int = 1
+    precompute_context: bool = False
 
     # The recommended sampler settings of `praxis-1-droid` (the praxis repository's `configs/inference_droid.yaml`).
     num_steps: int = 2
