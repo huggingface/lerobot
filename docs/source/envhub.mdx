@@ -311,7 +311,7 @@ Every step takes the local folder that holds `env.py` in place of a Hub reposito
 2. Check it as a robot: the state and action names, and the camera views:
 
    ```python
-   from lerobot.envs.configs import HubEnvConfig
+   from lerobot.envs import HubEnvConfig
    from lerobot.robots.sim_robot import SimRobot, SimRobotConfig
 
    robot = SimRobot(SimRobotConfig(env=HubEnvConfig(hub_path="./my-env", trust_remote_code=True)))

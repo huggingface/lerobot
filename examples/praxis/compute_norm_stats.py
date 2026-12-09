@@ -134,7 +134,7 @@ def load_episodes(
     The columns are read once, as Arrow; each episode is a slice of them given by the frame range
     that the episode metadata stores. No video is downloaded or read.
     """
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from lerobot.datasets import LeRobotDataset
 
     dataset = LeRobotDataset(repo_id, root=root, revision=revision, episodes=episodes, download_videos=False)
     table = dataset.hf_dataset.with_format("arrow").select_columns(["index", state_key, action_key])[:]

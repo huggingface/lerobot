@@ -162,7 +162,7 @@ def init_heads(
     # The directory's own SHA256SUMS: the base digests of the base shards, the heads shard, the
     # index and the config computed here.
     write_checksums(dst, read_checksums(src))
-    from lerobot.policies.praxis.processor_praxis import make_praxis_pre_post_processors
+    from lerobot.policies.praxis import make_praxis_pre_post_processors
 
     pre, post = make_praxis_pre_post_processors(config)
     pre.save_pretrained(dst)
