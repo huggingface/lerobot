@@ -25,15 +25,7 @@ from safetensors.torch import load_file, save_file
 
 pytest.importorskip("transformers")
 
-from tokenizers import Tokenizer  # noqa: E402
-from tokenizers.models import WordLevel  # noqa: E402
-from tokenizers.pre_tokenizers import Whitespace  # noqa: E402
-from transformers import (  # noqa: E402
-    AutoProcessor,
-    Lfm2VlImageProcessor,
-    Lfm2VlProcessor,
-    PreTrainedTokenizerFast,
-)
+from transformers import AutoProcessor  # noqa: E402
 
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature  # noqa: E402
 from lerobot.inference.rtc import supports_rtc_inference, validate_local_chunk_policy  # noqa: E402
@@ -72,10 +64,9 @@ TOKENIZER = {
         "group_norm_groups": 8,
     },
 }
-# Two layers of LFM2-VL with the released vocabulary size and a local processor.
+# Two layers of LFM2-VL with its text vocabulary, for the public LFM2-VL processor.
 TINY_VLM = {
     "model_type": "lfm2_vl",
-    "image_token_id": 7,
     "projector_hidden_size": 64,
     "text_config": {
         "model_type": "lfm2",
@@ -86,7 +77,7 @@ TINY_VLM = {
         "layer_types": ["conv", "full_attention"],
         "num_attention_heads": 4,
         "num_key_value_heads": 2,
-        "eos_token_id": 2,
+        "eos_token_id": 7,
     },
     "vision_config": {
         "model_type": "siglip2_vision_model",
@@ -109,14 +100,7 @@ def make_config(tmp_path_factory):
     """Configs of policies whose `vlm` is a folder holding a pretrained NAT VLA as the Hub repository does: the
     policy's config and weights, and vlm/ with the VLM's config and processor."""
     pretrained = tmp_path_factory.mktemp("pretrained")
-    special = ["<unk>", "<s>", "</s>", "<pad>", "<|image_start|>", "<|image_end|>", "<|im_start|>", "<image>"]
-    backend = Tokenizer(WordLevel({token: index for index, token in enumerate(special)}, unk_token="<unk>"))
-    backend.pre_tokenizer = Whitespace()
-    tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=backend, unk_token="<unk>", bos_token="<s>", eos_token="</s>", pad_token="<pad>"
-    )
-    tokenizer.add_tokens(special[4:], special_tokens=True)
-    Lfm2VlProcessor(Lfm2VlImageProcessor(), tokenizer).save_pretrained(pretrained / "vlm")
+    AutoProcessor.from_pretrained("LiquidAI/LFM2-VL-450M").save_pretrained(pretrained / "vlm")
     (pretrained / "vlm" / "config.json").write_text(json.dumps(TINY_VLM))
     tokenizer = tokenizer_folder(pretrained / "tokenizer", TOKENIZER)
 

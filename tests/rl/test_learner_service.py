@@ -13,15 +13,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import threading
+import time
 from concurrent import futures
-from queue import Empty, Queue
-from threading import Event
-from types import SimpleNamespace
+from multiprocessing import Event
+from queue import Queue
 
 import pytest
 
-from tests.fixtures.cadence import FakeClock
-from tests.utils import skip_if_package_missing
+from tests.utils import skip_if_package_missing  # our gRPC servicer class
 
 
 @pytest.fixture(scope="function")
@@ -212,34 +212,60 @@ def test_send_transitions_empty_stream():
 
 @skip_if_package_missing("grpcio", "grpc")
 @pytest.mark.timeout(10)  # force cross-platform watchdog
-def test_stream_parameters(monkeypatch):
+def test_stream_parameters():
+    import time
+
     from lerobot.transport import services_pb2
 
+    """Test the StreamParameters method."""
     shutdown_event = Event()
     parameters_queue = Queue()
     transitions_queue = Queue()
     interactions_queue = Queue()
-    seconds_between_pushes = 0.25
-    clock = FakeClock()
-    clock.advance(1)
-    monkeypatch.setattr("lerobot.rl.learner_service.time", SimpleNamespace(time=clock.perf_counter))
-    monkeypatch.setattr(shutdown_event, "wait", clock.precise_sleep)
+    seconds_between_pushes = 0.2  # Short delay for testing
 
     client, channel, server = create_learner_service_stub(
         shutdown_event, parameters_queue, transitions_queue, interactions_queue, seconds_between_pushes
     )
 
-    try:
-        parameters_queue.put(b"param_batch_1")
-        parameters_queue.put(b"param_batch_2")
-        stream = client.StreamParameters(services_pb2.Empty(), timeout=5)
-        assert next(stream).data == b"param_batch_2"
-        parameters_queue.put(b"param_batch_3")
-        assert next(stream).data == b"param_batch_3"
-        assert clock.sleeps[0] == seconds_between_pushes
-    finally:
-        shutdown_event.set()
-        close_learner_service_stub(channel, server)
+    # Add test parameters to the queue
+    test_params = [b"param_batch_1", b"param_batch_2"]
+    for param in test_params:
+        parameters_queue.put(param)
+
+    # Start streaming parameters
+    request = services_pb2.Empty()
+    stream = client.StreamParameters(request)
+
+    # Collect streamed parameters and timestamps
+    received_params = []
+    timestamps = []
+
+    for response in stream:
+        received_params.append(response.data)
+        timestamps.append(time.time())
+
+        # We should receive one last item
+        break
+
+    parameters_queue.put(b"param_batch_3")
+
+    for response in stream:
+        received_params.append(response.data)
+        timestamps.append(time.time())
+
+        # We should receive only one item
+        break
+
+    shutdown_event.set()
+    close_learner_service_stub(channel, server)
+
+    assert received_params == [b"param_batch_2", b"param_batch_3"]
+
+    # Check the time difference between the two sends
+    time_diff = timestamps[1] - timestamps[0]
+    # Check if the time difference is close to the expected push frequency
+    assert time_diff == pytest.approx(seconds_between_pushes, abs=0.1)
 
 
 @skip_if_package_missing("grpcio", "grpc")
@@ -247,59 +273,103 @@ def test_stream_parameters(monkeypatch):
 def test_stream_parameters_with_shutdown():
     from lerobot.transport import services_pb2
 
+    """Test StreamParameters handles shutdown gracefully."""
     shutdown_event = Event()
     parameters_queue = Queue()
     transitions_queue = Queue()
     interactions_queue = Queue()
+    seconds_between_pushes = 0.1
+    queue_get_timeout = 0.001
+
     client, channel, server = create_learner_service_stub(
         shutdown_event,
         parameters_queue,
         transitions_queue,
         interactions_queue,
-        seconds_between_pushes=0,
+        seconds_between_pushes,
+        queue_get_timeout=queue_get_timeout,
     )
 
-    try:
-        parameters_queue.put(b"param_batch_1")
-        stream = client.StreamParameters(services_pb2.Empty(), timeout=5)
-        assert next(stream).data == b"param_batch_1"
-        shutdown_event.set()
-        with pytest.raises(StopIteration):
-            next(stream)
-    finally:
-        shutdown_event.set()
-        close_learner_service_stub(channel, server)
+    test_params = [b"param_batch_1", b"stop", b"param_batch_3", b"param_batch_4"]
+
+    # create a thread that will put the parameters in the queue
+    def producer():
+        for param in test_params:
+            parameters_queue.put(param)
+            time.sleep(0.1)
+
+    producer_thread = threading.Thread(target=producer)
+    producer_thread.start()
+
+    # Start streaming
+    request = services_pb2.Empty()
+    stream = client.StreamParameters(request)
+
+    # Collect streamed parameters
+    received_params = []
+
+    for response in stream:
+        received_params.append(response.data)
+
+        if response.data == b"stop":
+            shutdown_event.set()
+
+    producer_thread.join()
+    close_learner_service_stub(channel, server)
+
+    assert received_params == [b"param_batch_1", b"stop"]
 
 
 @skip_if_package_missing("grpcio", "grpc")
 @pytest.mark.timeout(3)  # force cross-platform watchdog
-def test_stream_parameters_waits_and_retries_on_empty_queue(monkeypatch):
+def test_stream_parameters_waits_and_retries_on_empty_queue():
+    import threading
+    import time
+
     from lerobot.transport import services_pb2
 
+    """Test that StreamParameters waits and retries when the queue is empty."""
     shutdown_event = Event()
     parameters_queue = Queue()
     transitions_queue = Queue()
     interactions_queue = Queue()
-    get = parameters_queue.get
-
-    def time_out_first_get(*_args, **_kwargs):
-        monkeypatch.setattr(parameters_queue, "get", get)
-        raise Empty
-
-    monkeypatch.setattr(parameters_queue, "get", time_out_first_get)
+    seconds_between_pushes = 0.05
+    queue_get_timeout = 0.01
 
     client, channel, server = create_learner_service_stub(
         shutdown_event,
         parameters_queue,
         transitions_queue,
         interactions_queue,
-        seconds_between_pushes=0,
+        seconds_between_pushes,
+        queue_get_timeout=queue_get_timeout,
     )
 
-    try:
+    request = services_pb2.Empty()
+    stream = client.StreamParameters(request)
+
+    received_params = []
+
+    def producer():
+        # Let the consumer start and find an empty queue.
+        # It will wait `seconds_between_pushes` (0.05s), then `get` will timeout after `queue_get_timeout` (0.01s).
+        # Total time for the first empty loop is > 0.06s. We wait a bit longer to be safe.
+        time.sleep(0.06)
         parameters_queue.put(b"param_after_wait")
-        stream = client.StreamParameters(services_pb2.Empty(), timeout=5)
-        assert next(stream).data == b"param_after_wait"
-    finally:
-        shutdown_event.set()
-        close_learner_service_stub(channel, server)
+        time.sleep(0.05)
+        parameters_queue.put(b"param_after_wait_2")
+
+    producer_thread = threading.Thread(target=producer)
+    producer_thread.start()
+
+    # The consumer will block here until the producer sends an item.
+    for response in stream:
+        received_params.append(response.data)
+        if response.data == b"param_after_wait_2":
+            break  # We only need one item for this test.
+
+    shutdown_event.set()
+    producer_thread.join()
+    close_learner_service_stub(channel, server)
+
+    assert received_params == [b"param_after_wait", b"param_after_wait_2"]

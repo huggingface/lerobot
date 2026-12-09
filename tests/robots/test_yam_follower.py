@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -211,9 +212,9 @@ def feedback_clock(monkeypatch):
     ],
     ids=["a motor never answered", "old feedback", "motor fault", "motor disabled after the enable grace"],
 )
-def test_bad_feedback_fails(snapshots, enabled, error, feedback_clock):
+def test_bad_feedback_fails(snapshots, enabled, error):
     bus = feedback_bus(snapshots)
-    bus.enabled, bus._enabled_at = enabled, feedback_clock.now - 1
+    bus.enabled, bus._enabled_at = enabled, time.monotonic() - 1
     with pytest.raises(ConnectionError, match=error):
         bus.read_states()
 

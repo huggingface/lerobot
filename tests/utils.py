@@ -207,26 +207,6 @@ def wait_for(predicate: Callable[[], bool], timeout: float = 3.0) -> bool:
     return predicate()
 
 
-def observe_idle(monkeypatch: pytest.MonkeyPatch, obj: object, method: str) -> Callable[[], None]:
-    """Wait for a polling worker to make an idle pass after the caller changes its inputs."""
-    generations = 0
-    idle = getattr(obj, method)
-
-    def counted_idle(*args, **kwargs):
-        nonlocal generations
-        generations += 1
-        return idle(*args, **kwargs)
-
-    monkeypatch.setattr(obj, method, counted_idle)
-
-    def wait_for_pass() -> None:
-        # The first idle call may belong to a pass already in progress.
-        target = generations + 2
-        assert wait_for(lambda: generations >= target), "worker did not return to idle"
-
-    return wait_for_pass
-
-
 def import_without_simulator(name: str, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """Import the integration ``name``, stubbing the simulator's own packages when they are not installed."""
     before = set(sys.modules)

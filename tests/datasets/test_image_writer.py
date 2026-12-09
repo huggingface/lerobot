@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import queue
-from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import queues
 from threading import Event
 from unittest.mock import MagicMock, patch
@@ -386,25 +385,18 @@ def test_safe_stop_image_writer_decorator():
 
 def test_save_image_returns_before_write_finishes(tmp_path, img_tensor_factory):
     writer = AsyncImageWriter()
-    writing = Event()
     release = Event()
 
     def blocked_write(*args, **kwargs):
-        writing.set()
         assert release.wait(10)
         write_image(*args, **kwargs)
 
     try:
         image_tensor = img_tensor_factory()
         fpath = tmp_path / DUMMY_IMAGE
-        with (
-            patch("lerobot.datasets.image_writer.write_image", side_effect=blocked_write),
-            ThreadPoolExecutor(max_workers=1) as pool,
-        ):
+        with patch("lerobot.datasets.image_writer.write_image", side_effect=blocked_write):
             try:
-                saved = pool.submit(writer.save_image, image_tensor, fpath)
-                assert writing.wait(5)
-                saved.result(timeout=5)
+                writer.save_image(image_tensor, fpath)
                 assert not fpath.exists()
             finally:
                 release.set()

@@ -15,8 +15,8 @@
 # limitations under the License.
 
 import threading
+import time
 from queue import Queue
-from unittest.mock import patch
 
 import pytest
 
@@ -54,16 +54,18 @@ def test_get_last_item_multiple_items():
     assert queue.empty()
 
 
-def test_get_last_item_with_torch_queue():
-    """Test receiving an item through the multiprocessing queue's feeder."""
+def test_get_last_item_multiple_items_with_torch_queue():
+    """Test getting the last item when queue has multiple items."""
     queue = TorchMPQueue()
-    try:
-        queue.put("item")
-        assert get_last_item_from_queue(queue, timeout=5) == "item"
-        assert queue.empty()
-    finally:
-        queue.close()
-        queue.join_thread()
+    items = ["first", "second", "third", "fourth", "last"]
+
+    for item in items:
+        queue.put(item)
+
+    result = get_last_item_from_queue(queue)
+
+    assert result == "last"
+    assert queue.empty()
 
 
 def test_get_last_item_different_types():
@@ -88,6 +90,9 @@ def test_get_last_item_maxsize_queue():
     for i in range(5):
         queue.put(i)
 
+    # Give the queue time to fill
+    time.sleep(0.1)
+
     result = get_last_item_from_queue(queue)
 
     assert result == 4
@@ -101,6 +106,9 @@ def test_get_last_item_with_none_values():
 
     for item in items:
         queue.put(item)
+
+    # Give the queue time to fill
+    time.sleep(0.1)
 
     result = get_last_item_from_queue(queue)
 
@@ -129,6 +137,9 @@ def test_get_last_item_non_blocking_success():
     for item in items:
         queue.put(item)
 
+    # Give the queue time to fill
+    time.sleep(0.1)
+
     result = get_last_item_from_queue(queue, block=False)
     assert result == "last"
     assert queue.empty()
@@ -137,23 +148,25 @@ def test_get_last_item_non_blocking_success():
 def test_get_last_item_blocking_waits_for_item():
     """Test that get_last_item_from_queue waits for an item if block=True."""
     queue = Queue()
-    receiving = threading.Event()
-    get = queue.get
+    result = []
 
     def producer():
-        if receiving.wait(5):
-            queue.put("item")
+        queue.put("item1")
+        queue.put("item2")
 
-    def signal_get(block=True, timeout=None):
-        if block:
-            receiving.set()
-        return get(block=block, timeout=timeout)
+    def consumer():
+        # This will block until the producer puts the first item
+        item = get_last_item_from_queue(queue, block=True, timeout=0.2)
+        result.append(item)
 
     producer_thread = threading.Thread(target=producer)
+    consumer_thread = threading.Thread(target=consumer)
+
     producer_thread.start()
-    try:
-        with patch.object(queue, "get", side_effect=signal_get):
-            assert get_last_item_from_queue(queue, block=True, timeout=5) == "item"
-    finally:
-        producer_thread.join()
+    consumer_thread.start()
+
+    producer_thread.join()
+    consumer_thread.join()
+
+    assert result == ["item2"]
     assert queue.empty()

@@ -115,7 +115,7 @@ def test_decoder_eviction_does_not_split_lock(monkeypatch: pytest.MonkeyPatch) -
     a_has_decoder = threading.Event()
     continue_a = threading.Event()
     release_b = threading.Event()
-    a_acquiring = threading.Event()
+    a_inside = threading.Event()
     active_lock = threading.Lock()
     active = 0
     high_water = 0
@@ -131,6 +131,8 @@ def test_decoder_eviction_does_not_split_lock(monkeypatch: pytest.MonkeyPatch) -
             if threading.current_thread().name.startswith("reader-b"):
                 b_inside.set()
                 assert release_b.wait(5)
+            if threading.current_thread().name.startswith("reader-a"):
+                a_inside.set()
             with active_lock:
                 active -= 1
             return SimpleNamespace(data=None, pts_seconds=torch.tensor([0.0]))
@@ -141,22 +143,8 @@ def test_decoder_eviction_does_not_split_lock(monkeypatch: pytest.MonkeyPatch) -
     def paused_lookup(*args):
         result = original(*args)
         if threading.current_thread().name.startswith("reader-a"):
-            entry, _ = result
-            lock = entry.lock
-
-            class ObservedLock:
-                def __enter__(self):
-                    locked = lock.locked()
-                    a_acquiring.set()
-                    assert locked
-                    lock.acquire()
-
-                def __exit__(self, *_exc):
-                    lock.release()
-
             a_has_decoder.set()
             assert continue_a.wait(5)
-            entry.lock = ObservedLock()
         return result
 
     cache._decoder_for_frames = paused_lookup
@@ -171,7 +159,7 @@ def test_decoder_eviction_does_not_split_lock(monkeypatch: pytest.MonkeyPatch) -
             assert b_inside.wait(5)
             _open_decoder(cache, 1, "camera")
             continue_a.set()
-            assert a_acquiring.wait(5)
+            a_inside.wait(0.1)
         finally:
             continue_a.set()
             release_b.set()

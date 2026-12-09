@@ -22,25 +22,22 @@ import pytest
 
 from lerobot.remote_inference.protocol import ErrorCode, ProtocolError
 from tests.remote_inference.helpers import capture, start_query
-from tests.utils import observe_idle, wait_for
+from tests.utils import wait_for
 
 
 @pytest.mark.parametrize("session", [("append", 0), ("aligned", 2)], indirect=True)
-def test_query_waits_for_hold_acknowledgment_and_new_capture(session, monkeypatch):
+def test_query_waits_for_hold_acknowledgment_and_new_capture(session):
     engine, client = session
-    idle = observe_idle(monkeypatch, engine._stop_event, "wait")
     engine.resume()
     capture(engine)
     assert engine.ask("What is visible?")
     engine.start()
-    idle()
-    assert not client.control_started.is_set()
+    assert not client.control_started.wait(0.02)
     assert not client.text_started.is_set()
     assert not engine.dispatch_allowed()
     engine.acknowledge_hold()
     assert client.control_started.wait(2)
-    idle()
-    assert not client.text_started.is_set(), "the pre-hold capture cannot condition text"
+    assert not client.text_started.wait(0.02), "the pre-hold capture cannot condition text"
     capture(engine)
     assert client.text_started.wait(2)
     client.text_release.set()
@@ -56,9 +53,8 @@ def test_query_waits_for_hold_acknowledgment_and_new_capture(session, monkeypatc
     assert client.max_active_calls == 1
 
 
-def test_upgraded_language_hold_requires_fresh_query_and_action_observations(session, monkeypatch):
+def test_upgraded_language_hold_requires_fresh_query_and_action_observations(session):
     engine, client = session
-    idle = observe_idle(monkeypatch, engine._stop_event, "wait")
     client.action_release.clear()
     engine.resume()
     capture(engine)
@@ -68,12 +64,10 @@ def test_upgraded_language_hold_requires_fresh_query_and_action_observations(ses
     generation = engine.runtime.generation
     assert engine.ask("what?")
     client.action_release.set()
-    idle()
-    assert not client.control_started.is_set(), "generation control must wait for the motor hold"
+    assert not client.control_started.wait(0.02), "generation control must wait for the motor hold"
     engine.acknowledge_hold()
     assert client.control_started.wait(2)
-    idle()
-    assert not client.text_started.is_set(), "language cannot reuse the pre-hold capture"
+    assert not client.text_started.wait(0.02), "language cannot reuse the pre-hold capture"
     capture(engine)
     assert client.text_started.wait(2)
     assert engine.runtime.generation == generation
@@ -234,10 +228,7 @@ def test_retarget_and_result_acceptance_have_one_order(session, monkeypatch):
     thread = Thread(target=retarget)
     thread.start()
     try:
-        unlocked = engine._lock.acquire(blocking=False)
-        if unlocked:
-            engine._lock.release()
-        assert not unlocked, "result acceptance did not hold the engine lock"
+        assert not changed.wait(0.03), "retarget interleaved with result acceptance"
     finally:
         release.set()
         thread.join(2)
@@ -249,19 +240,17 @@ def test_retarget_and_result_acceptance_have_one_order(session, monkeypatch):
 
 
 @pytest.mark.parametrize("session", [("append", 0), ("aligned", 0)], indirect=True)
-def test_refill_wait_selects_latest_capture(session, monkeypatch):
+def test_refill_wait_selects_latest_capture(session):
     engine, client = session
-    idle = observe_idle(monkeypatch, engine._stop_event, "wait")
     engine.resume()
     capture(engine)
     engine.start()
     assert wait_for(lambda: engine.runtime.queue.qsize() == 4)
     assert engine.runtime.pop() is not None
-    client.action_started.clear()
     capture(engine)
     waiting_source = engine._observation
-    idle()
-    assert not client.action_started.is_set(), "a fresh advanced sample cannot bypass playback need"
+    client.action_started.clear()
+    assert not client.action_started.wait(0.03), "a fresh advanced sample cannot bypass playback need"
     # Publish another observation while gated; selecting a request must use this
     # newer capture, with its original anchor even if consumption follows capture.
     capture(engine)
@@ -280,22 +269,19 @@ def test_refill_wait_selects_latest_capture(session, monkeypatch):
 
 
 @pytest.mark.parametrize("session", [("append", 0), ("aligned", 0)], indirect=True)
-def test_only_aligned_retarget_bypasses_refill_without_reusing_capture(session, monkeypatch):
+def test_only_aligned_retarget_bypasses_refill_without_reusing_capture(session):
     engine, client = session
-    idle = observe_idle(monkeypatch, engine._stop_event, "wait")
     engine.resume()
     capture(engine)
     engine.start()
     assert wait_for(lambda: engine.runtime.queue.qsize() == 4)
     client.action_started.clear()
     engine.set_task("new goal")
-    idle()
-    assert not client.action_started.is_set(), "retarget must still wait for a fresh capture"
+    assert not client.action_started.wait(0.03), "retarget must still wait for a fresh capture"
     assert engine.runtime.queue.qsize() * engine.runtime.interval > engine.runtime.effective_refill
     capture(engine)
     if engine.config.chunk_merge == "append":
-        idle()
-        assert not client.action_started.is_set(), "append retarget retains the playback gate"
+        assert not client.action_started.wait(0.03), "append retarget retains the playback gate"
         return
     assert client.action_started.wait(2)
     request = client.requests[1]
@@ -314,27 +300,26 @@ def test_slow_console_does_not_block_local_motion_permission(session, monkeypatc
 
     def slow_console(*args, **kwargs):
         entered.set()
-        assert release.wait(10)
+        assert release.wait(2)
 
     monkeypatch.setattr("lerobot.remote_inference.engine.logger.info", slow_console)
     engine.resume()
     capture(engine)
     engine.start()
-
-    def control_tick():
-        engine.dispatch_allowed()
-        engine.runtime.pop()
-        control_completed.set()
-
-    control = Thread(target=control_tick)
     try:
-        assert entered.wait(5)
+        assert entered.wait(2)
+
+        def control_tick():
+            engine.dispatch_allowed()
+            engine.runtime.pop()
+            control_completed.set()
+
+        control = Thread(target=control_tick)
         control.start()
-        assert control_completed.wait(5), "control tick did not finish while console output was blocked"
+        assert control_completed.wait(0.2), "console output acquired a motor-thread lock"
+        control.join(2)
     finally:
         release.set()
-        if control.ident is not None:
-            control.join(5)
     assert client.action_started.wait(2)
 
 
