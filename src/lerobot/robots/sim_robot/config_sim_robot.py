@@ -13,52 +13,8 @@
 # limitations under the License.
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, get_args, get_type_hints
 
-from draccus.choice_types import ChoiceType
-
-from lerobot.envs.configs import EnvConfig
-
-from ..config import RobotConfig
-
-
-def _embeds_robot(config_class: type) -> bool:
-    return any(
-        isinstance(arg, type) and issubclass(arg, RobotConfig)
-        for hint in get_type_hints(config_class).values()
-        for arg in (hint, *get_args(hint))
-    )
-
-
-class _SimulatedEnvChoices(ChoiceType):
-    """The `--robot.env.type` choices: every `EnvConfig` except those that embed a robot config.
-
-    Those (`gym_manipulator`) would make draccus expand robot and env choices into each other forever. This is a
-    separate `ChoiceType` because draccus doesn't treat an `EnvConfig` subclass as its own set of choices.
-    """
-
-    @classmethod
-    def get_known_choices(cls) -> dict[str, Any]:
-        return {name: c for name, c in EnvConfig.get_known_choices().items() if not _embeds_robot(c)}
-
-    @classmethod
-    def get_choice_class(cls, name: str) -> Any:
-        return cls.get_known_choices()[name]
-
-    @classmethod
-    def get_choice_name(cls, subcls: type) -> str:
-        return EnvConfig.get_choice_name(subcls)
-
-    @classmethod
-    def default_choice_name(cls) -> str | None:
-        return None
-
-
-# Type checkers see an EnvConfig; draccus parses the filtered choices.
-if TYPE_CHECKING:
-    type SimulatedEnvConfig = EnvConfig
-else:
-    SimulatedEnvConfig = _SimulatedEnvChoices
+from ..config import RobotConfig, SimulatedEnvConfig
 
 
 @RobotConfig.register_subclass("sim")

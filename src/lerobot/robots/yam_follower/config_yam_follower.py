@@ -164,6 +164,8 @@ class YamFollowerRobotConfig(RobotConfig, YamFollowerConfig):
             Robot identifier, used to name the saved gripper calibration.
         calibration_dir (`pathlib.Path | None`, *optional*):
             Directory of the gripper calibration file.
+        env (`EnvConfig | None`, *optional*):
+            Sim env to run the robot in instead of the hardware (`--robot.env.type=...`).
     """
 
     def __post_init__(self) -> None:

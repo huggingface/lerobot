@@ -1,0 +1,216 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Robot classes run in an env (`--robot.type=<robot> --robot.env.*`), on toy envs that speak their transport."""
+
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+
+import draccus
+import pytest
+
+from lerobot.envs.configs import HubEnvConfig
+from lerobot.robots import RobotConfig, make_robot_from_config
+from lerobot.robots.sim_robot import SimRobot
+from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
+from tests.mocks.mock_robot import MockRobot, MockRobotConfig
+
+
+@RobotConfig.register_subclass("sdk_arm")
+@dataclass
+class SdkArmConfig(MockRobotConfig):
+    pass
+
+
+class SdkArm(MockRobot):
+    """An arm driven through its vendor SDK's client, which has no simulated twin."""
+
+    config_class = SdkArmConfig
+    name = "sdk_arm"
+
+    def __init__(self, config: SdkArmConfig):
+        super().__init__(config)
+        self.bus = SimpleNamespace(client="vendor SDK")
+
+
+# An SO follower's bus as an env: each joint moves halfway to its goal per step, in the bus's units.
+SO_ENV = """
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+
+NAMES = [f"{j}.pos" for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")]
+
+
+def sim_settings(task, **_):
+    return {"fps": 30, "state_names": NAMES, "action_names": NAMES, "robot_type": ROBOT_TYPE}
+
+
+class Arm(gym.Env):
+    def __init__(self):
+        self.observation_space = spaces.Dict({
+            "agent_pos": spaces.Box(-360, 360, (6,), np.float32),
+            "pixels": spaces.Dict({"front": spaces.Box(0, 255, (4, 4, 3), np.uint8)}),
+        })
+        self.action_space = spaces.Box(-360, 360, (6,), np.float32)
+        self._max_episode_steps = 100
+        self.task = "arm"
+
+    def _obs(self):
+        return {"agent_pos": self.q.astype(np.float32), "pixels": {"front": np.zeros((4, 4, 3), np.uint8)}}
+
+    def reset(self, seed=None, **_):
+        self.q = np.array([0.0, -60.0, 60.0, 35.0, 0.0, 30.0])
+        return self._obs(), {}
+
+    def step(self, action):
+        self.q += (np.asarray(action) - self.q) / 2
+        return self._obs(), 0.0, False, False, {}
+
+
+def make_env(n_envs=1, use_async_envs=False, **_):
+    return {"arm": {0: gym.vector.SyncVectorEnv([Arm] * n_envs)}}
+"""
+
+
+def _env(tmp_path: Path, source: str, robot_type: str) -> HubEnvConfig:
+    (tmp_path / "env.py").write_text(f"ROBOT_TYPE = {robot_type!r}\n{source}")
+    return HubEnvConfig(hub_path=str(tmp_path), trust_remote_code=True)
+
+
+def test_so_follower_runs_through_its_own_class(tmp_path):
+    config = SOFollowerRobotConfig(
+        port="unused",
+        max_relative_target=5.0,
+        calibration_dir=tmp_path,
+        env=_env(tmp_path, SO_ENV, "so_follower"),
+    )
+    robot = make_robot_from_config(config)
+    try:
+        assert isinstance(robot, SimRobot) and isinstance(robot.robot, SOFollower)
+        assert (robot.name, robot.robot_type) == ("so_follower", "so_follower")
+        assert robot.action_features == robot.robot.action_features
+        assert robot.observation_features == {**robot.robot.observation_features, "front": (4, 4, 3)}
+
+        robot.connect()
+        start = robot.get_observation()
+        target = {name: start[name] for name in robot.action_features}
+        target["shoulder_pan.pos"] = 20.0
+        # The follower's own limit clips the goal to 5 degrees from the present position.
+        assert robot.send_action(target)["shoulder_pan.pos"] == pytest.approx(5.0)
+        # One step per action: halfway to the goal.
+        assert robot.get_observation()["shoulder_pan.pos"] == pytest.approx(2.5)
+        assert robot.get_observation()["front"].shape == (4, 4, 3)
+
+        robot.start_episode()
+        assert robot.get_observation()["shoulder_pan.pos"] == 0.0
+        assert robot.robot.is_connected
+    finally:
+        robot.disconnect()
+    assert not robot.robot.is_connected
+
+
+def test_env_round_trips_through_a_saved_config():
+    config = SOFollowerRobotConfig(
+        port="unused", env=HubEnvConfig(hub_path="user/env", trust_remote_code=True)
+    )
+    saved = draccus.encode(config, RobotConfig)
+    assert saved["env"]["type"] == "envhub"
+    assert draccus.decode(RobotConfig, saved) == config
+
+
+def test_env_must_simulate_the_robot(tmp_path):
+    config = SOFollowerRobotConfig(
+        port="unused", calibration_dir=tmp_path, env=_env(tmp_path, SO_ENV, "koch_follower")
+    )
+    with pytest.raises(ValueError, match="not 'so_follower'.*--robot.type=sim"):
+        make_robot_from_config(config)
+
+
+def test_robot_without_a_simulated_transport_is_refused(tmp_path):
+    config = SdkArmConfig(calibration_dir=tmp_path, env=_env(tmp_path, SO_ENV, "sdk_arm"))
+    with pytest.raises(NotImplementedError, match="sdk_arm doesn't run in simulation yet.*--robot.type=sim"):
+        make_robot_from_config(config)
+
+
+# The G1's socket bridge as an env: lowcmd in, lowstate out, each motor at its commanded position after a step.
+G1_ENV = """
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+
+ACTIONS = [f"motor_cmd.{i}.{f}" for i in range(29) for f in ("q", "dq", "kp", "kd", "tau")]
+STATES = [f"motor_state.{i}.{f}" for i in range(29) for f in ("q", "dq", "tau_est")] + [
+    f"imu_state.{f}.{i}" for f, n in (("quaternion", 4), ("gyroscope", 3), ("accelerometer", 3)) for i in range(n)
+]
+
+
+def sim_settings(task, **_):
+    return {"fps": 250, "state_names": STATES, "action_names": ACTIONS, "robot_type": ROBOT_TYPE}
+
+
+class Body(gym.Env):
+    def __init__(self):
+        self.observation_space = spaces.Dict({"agent_pos": spaces.Box(-np.inf, np.inf, (len(STATES),), np.float32)})
+        self.action_space = spaces.Box(-np.inf, np.inf, (len(ACTIONS),), np.float32)
+        self._max_episode_steps = 10**6
+        self.task = "body"
+
+    def _obs(self):
+        state = np.zeros((29, 3))
+        state[:, 0] = self.q
+        return {"agent_pos": np.concatenate([state.ravel(), [1, 0, 0, 0], np.zeros(6)]).astype(np.float32)}
+
+    def reset(self, seed=None, **_):
+        self.q = np.zeros(29)
+        return self._obs(), {}
+
+    def step(self, action):
+        self.q = np.asarray(action).reshape(29, 5)[:, 0]
+        return self._obs(), 0.0, False, False, {}
+
+
+def make_env(n_envs=1, use_async_envs=False, **_):
+    return {"body": {0: gym.vector.SyncVectorEnv([Body] * n_envs)}}
+"""
+
+
+def test_unitree_g1_runs_through_its_own_class(tmp_path):
+    pytest.importorskip("unitree_sdk2py")
+    pytest.importorskip("zmq")
+    from lerobot.robots.unitree_g1 import UnitreeG1, UnitreeG1Config
+
+    config = UnitreeG1Config(
+        calibration_dir=tmp_path, ease_in_s=0.0, env=_env(tmp_path, G1_ENV, "unitree_g1")
+    )
+    robot = make_robot_from_config(config)
+    try:
+        assert isinstance(robot.robot, UnitreeG1)
+        assert robot.action_features == robot.robot.action_features
+        robot.connect()
+        # The robot's own state loop steps the env and reads its lowstate; its lowcmd is the env's action.
+        robot.send_action({"kLeftElbow.q": 0.5})
+        deadline = time.monotonic() + 5
+        while robot.get_observation()["kLeftElbow.q"] != pytest.approx(0.5) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert robot.get_observation()["kLeftElbow.q"] == pytest.approx(0.5)
+
+        robot.start_episode()
+        assert robot.robot.subscribe_thread.is_alive()
+        assert robot.get_observation()["kLeftElbow.q"] == pytest.approx(0.0)
+    finally:
+        robot.disconnect()
+    assert not robot.robot.subscribe_thread.is_alive()

@@ -574,10 +574,7 @@ class IsaaclabArenaEnvConfig(HubEnvConfig):
 
 
 class G1EndEffector(StrEnum):
-    """What the G1's arms carry, by hardware name.
-
-    Shared with UnitreeG1Config, which owns the robot-level flag.
-    """
+    """What the G1's arms carry, by hardware name."""
 
     DUMMY = "dummy"  # bare wrists
     DEX1 = "dex1"  # parallel grippers
@@ -591,37 +588,32 @@ class G1EndEffector(StrEnum):
 @EnvConfig.register_subclass("unitree_g1_mujoco")
 @dataclass
 class UnitreeG1MujocoEnvConfig(HubEnvConfig):
-    """Config for the MuJoCo simulation of the Unitree G1.
+    """The Unitree G1 in MuJoCo, driven by the `unitree_g1` robot's own low-level commands.
 
-    The end effector selects the MuJoCo model, and with it the finger actuators and the
-    wrist cameras that exist: "dummy" for bare wrists, "dex1" for the parallel grippers,
-    "dex3" for the three-finger hands.
+    Run it as the robot: `--robot.type=unitree_g1 --robot.env.type=unitree_g1_mujoco`. The end effector selects
+    the MuJoCo model, and with it the finger actuators and the wrist cameras that exist: "dummy" for bare wrists,
+    "dex1" for the parallel grippers, "dex3" for the three-finger hands.
 
-    The sim renders either its cameras or its window, never both: the offscreen contexts
-    are bound to the thread that creates them, which is not the one driving the viewer.
-    `onscreen` is therefore resolved from `publish_images` unless it is set explicitly.
+    `onscreen` opens MuJoCo's viewer instead of rendering the cameras: the offscreen contexts are bound to the
+    thread that creates them, which is not the one driving the viewer.
     """
 
     hub_path: str = "lerobot/unitree-g1-mujoco"
-    # Run the repo's own vector env locally, as an EnvHub native batch.
-    use_native_batch: bool = True
     end_effector: G1EndEffector = G1EndEffector.DEX1
-    publish_images: bool = True
-    camera_port: int = 5555
-    onscreen: bool | None = None
+    onscreen: bool = False
 
     def __post_init__(self) -> None:
         if self.make_env_kwargs:
             raise ValueError(f"--env.type={self.type} is configured by its own options, not make_env_kwargs")
         self.end_effector = G1EndEffector(self.end_effector)
-        if self.onscreen is None:
-            self.onscreen = not self.publish_images
-        elif self.onscreen and self.publish_images:
-            raise ValueError(
-                "The G1 sim cannot publish camera images and open its viewer in the same "
-                "process. Set publish_images=False to watch the window, or onscreen=False "
-                "to take the image stream."
-            )
+
+    def sim_settings(self) -> dict[str, Any]:
+        settings = super().sim_settings()
+        options: dict[str, Any] = {"end_effector": self.end_effector.value, "onscreen": self.onscreen}
+        if self.onscreen:
+            options["cameras"] = []
+        settings["kwargs"]["make_env_kwargs"] = options
+        return settings
 
 
 @EnvConfig.register_subclass("libero_plus")
