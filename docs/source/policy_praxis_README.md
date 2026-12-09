@@ -7,6 +7,7 @@ about 3B active per token) with an action expert that denoises 24 Cartesian comm
 `praxis-1-droid` (224 x 416 camera tiles with an antialiased
 resize; 2 Euler steps, flow shift 12.5, video guidance 4.0) drives a single-arm DROID rig (Franka
 arm, exterior and wrist camera). `praxis-1-yam` drives two YAM arms with a top camera and two wrist
+cameras. `praxis-1-so101` drives an SO-100 / SO-101 follower arm in joint space with one or two
 cameras. `praxis-1-base` is the start of a fine-tune for a new single-arm rig.
 
 ## Project
@@ -25,7 +26,8 @@ backend: 54 of 56 episodes with `praxis-1-droid`, on LeRobot 0.6's stack and on 
 (torch 2.15, transformers 5.22); the praxis repository's own runner also scores 54 of 56 on the
 same episodes. Given the same inputs the policy's commands are bitwise equal to the praxis
 repository's. See `docs/source/praxis.mdx` for the per-task numbers of both checkpoints and the
-paired comparison with the praxis repository's runner.
+paired comparison with the praxis repository's runner. The EnvHub Space
+[`runwayml/praxis-sim`](https://huggingface.co/spaces/runwayml/praxis-sim) runs the suite.
 
 ## Fine-tuning
 
