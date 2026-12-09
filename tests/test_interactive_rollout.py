@@ -169,6 +169,18 @@ def _serve_thread(controller) -> Thread:
     return thread
 
 
+def _observe_idle(controller, monkeypatch):
+    idle = Event()
+    wait = controller._wake.wait
+
+    def signal_idle(timeout):
+        idle.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(controller._wake, "wait", signal_idle)
+    return idle
+
+
 def test_controller_requires_linked_event():
     ctx = SimpleNamespace(runtime=SimpleNamespace(shutdown_event=Event()))
     with pytest.raises(TypeError, match="LinkedEvent"):
@@ -185,12 +197,13 @@ def test_controller_rejects_one_shot_strategies():
         RolloutController(strategy, ctx)
 
 
-def test_controller_start_reset_stop_flow_and_events():
+def test_controller_start_reset_stop_flow_and_events(monkeypatch):
     controller, events, strategy, engine, _parent, run_started = _make_controller()
+    idle = _observe_idle(controller, monkeypatch)
     thread = _serve_thread(controller)
 
     # Idle until start(): the strategy loop must not run on its own.
-    time.sleep(0.05)
+    assert idle.wait(5)
     strategy.run.assert_not_called()
     assert not controller.running
 
@@ -229,14 +242,15 @@ def test_controller_start_reset_stop_flow_and_events():
     assert events[-1] is RolloutEvent.STOPPED
 
 
-def test_controller_last_command_wins_over_a_pending_start():
+def test_controller_last_command_wins_over_a_pending_start(monkeypatch):
     """Robot safety: a queued start must never fire after a later reset or stop."""
     controller, _events, strategy, _engine, _parent, _run_started = _make_controller()
     assert controller.start() is True  # queued; no serve thread has consumed it yet
     controller.reset()
+    idle = _observe_idle(controller, monkeypatch)
     thread = _serve_thread(controller)
-    assert _wait_for(lambda: strategy.return_to_initial_position.call_count == 1)
-    time.sleep(0.05)
+    assert idle.wait(5)
+    strategy.return_to_initial_position.assert_called_once()
     strategy.run.assert_not_called()
     controller.stop()
     _join_session(thread)
@@ -270,7 +284,6 @@ def test_controller_is_one_shot_and_refuses_commands_after_stop():
     assert controller.set_task("fold the towel") is False
     assert engine.task == initial  # the refused set_task touched nothing
     assert controller.ask("what do you see?") is AskResult.NOT_RUNNING
-    time.sleep(0.05)
     strategy.run.assert_not_called()
 
     with pytest.raises(RuntimeError, match="one-shot"):
@@ -422,10 +435,11 @@ def _start_session_thread(session) -> Thread:
     return thread
 
 
-def test_session_flow_over_the_command_stream():
+def test_session_flow_over_the_command_stream(monkeypatch):
     """/start, /reset, /start, /stop through the pipe and the stdin listener thread."""
     with _pipe_stream() as (reader, writer):
         session, strategy, engine, _parent, run_started = _make_session(reader)
+        idle = _observe_idle(session.controller, monkeypatch)
         thread = _start_session_thread(session)
 
         def send(line):
@@ -433,7 +447,7 @@ def test_session_flow_over_the_command_stream():
             writer.flush()
 
         # Idle until /start: the strategy loop must not run on its own.
-        time.sleep(0.05)
+        assert idle.wait(5)
         strategy.run.assert_not_called()
 
         send("/start")
@@ -457,15 +471,15 @@ def test_session_flow_over_the_command_stream():
         strategy.teardown.assert_not_called()
 
 
-def test_session_unknown_input_does_not_start(capsys):
+def test_session_unknown_input_does_not_start(capsys, monkeypatch):
     with _pipe_stream() as (reader, _writer):
         session, strategy, _engine, _parent, _run_started = _make_session(reader)
-        thread = _start_session_thread(session)
-
         session._handle_line("/frobnicate")
         session._handle_line("hello robot")
         session._handle_line("/help")
-        time.sleep(0.05)
+        idle = _observe_idle(session.controller, monkeypatch)
+        thread = _start_session_thread(session)
+        assert idle.wait(5)
         strategy.run.assert_not_called()
 
         out = capsys.readouterr().out
@@ -1268,7 +1282,7 @@ def test_controller_autosteer_stopped_by_reset_set_task_and_segment_end():
     # Taking the wheel by hand stops it, and the hand-set task sticks.
     controller.set_task("put the cube down")
     assert engine.autosteer_goal is None
-    time.sleep(0.05)
+    engine.pump_query({"joint.pos": 0.0})
     assert controller.task == "put the cube down"
 
     # A segment end stops it too: restarting resets the policy, where the plan lives.
@@ -1318,7 +1332,7 @@ def test_session_autosteer_reports_status_and_hands_control_back(capsys):
 
         # The last subtask stays in effect once the sequencer is off.
         steady = session.controller.task
-        time.sleep(0.05)
+        engine.pump_query({"joint.pos": 0.0})
         assert session.controller.task == steady
 
         session._handle_line("/stop")

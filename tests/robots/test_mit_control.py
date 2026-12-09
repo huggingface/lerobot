@@ -16,11 +16,13 @@
 
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from lerobot.robots.yam_follower import mit_control
+from tests.fixtures.cadence import FakeClock
 
 
 def gripper(closed=1.0, opened=3.0):
@@ -391,10 +393,12 @@ def test_gripper_params_change_only_while_stopped():
     )  # raw 2.0 read with the new limits
 
 
-def test_foreground_watchdog_allows_one_late_feedback_window():
+def test_foreground_watchdog_allows_one_late_feedback_window(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(mit_control, "time", SimpleNamespace(monotonic=clock.perf_counter))
     controller = make_controller()
-    controller._updated_at = time.monotonic() - 1.5 * 0.2
+    clock.advance(1.5 * 0.2)
     controller.latest()
-    controller._updated_at = time.monotonic() - 3 * 0.2
+    clock.advance(1.5 * 0.2)
     with pytest.raises(ConnectionError, match="stale"):
         controller.latest()

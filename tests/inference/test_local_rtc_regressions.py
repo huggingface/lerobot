@@ -20,6 +20,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -33,7 +34,7 @@ from lerobot.rollout import RolloutConfig, context
 from lerobot.rollout.robot_wrapper import ThreadSafeRobot
 from tests.inference.rtc_helpers import ControlledPolicy, make_engine, observe, stop
 from tests.mocks.mock_robot import MockRobot, MockRobotConfig
-from tests.utils import wait_for
+from tests.utils import observe_idle, wait_for
 
 pytestmark = pytest.mark.dataset
 
@@ -166,8 +167,11 @@ def test_instruction_hold_language_upgrade_preserves_ack_and_bounded_budget(
     assert "Language request deadline exceeded" in engine.failure_traceback
 
 
-def test_upgraded_language_hold_requires_fresh_query_and_action_observations():
+def test_upgraded_language_hold_requires_fresh_query_and_action_observations(monkeypatch):
     engine = make_engine()
+    worker_time = SimpleNamespace(monotonic=time.monotonic, sleep=time.sleep)
+    monkeypatch.setattr(rtc, "time", worker_time)
+    idle = observe_idle(monkeypatch, worker_time, "sleep")
     generating, finish = Event(), Event()
     text_observations = []
 
@@ -187,10 +191,12 @@ def test_upgraded_language_hold_requires_fresh_query_and_action_observations():
         generation = engine._runtime.generation
         assert engine.ask("what?")
         engine._policy.release.release()
-        assert not generating.wait(0.02), "language cannot precede the control-thread hold"
+        idle()
+        assert not generating.is_set(), "language cannot precede the control-thread hold"
         engine.acknowledge_hold()
         assert engine._runtime.generation == generation
-        assert not generating.wait(0.02), "language cannot reuse the pre-hold capture"
+        idle()
+        assert not generating.is_set(), "language cannot reuse the pre-hold capture"
         observe(engine, 2)
         assert generating.wait(3)
         assert engine.action_queue.empty(), "old-task inference cannot restore motion"

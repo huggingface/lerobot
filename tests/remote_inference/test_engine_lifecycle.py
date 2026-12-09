@@ -137,7 +137,7 @@ def test_pause_invalidates_inflight_request_before_resuming_acknowledged_generat
         engine.resume()
         capture(engine)
         client.action_started.clear()
-        assert not client.action_started.wait(0.02)
+        assert not client.action_started.is_set()
         assert len(client.requests) == 1
         assert not engine.dispatch_allowed()
         acknowledge.set()

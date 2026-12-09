@@ -183,21 +183,22 @@ def test_rotation_keeps_bytes_until_last_decode(
     monkeypatch.setattr(ds, "_apply_image_transforms", lambda item: None)
     first_decoding = threading.Event()
     finish_first = threading.Event()
-    admission_attempted = threading.Event()
-    admission_finished = threading.Event()
+    admission_waiting = threading.Event()
     first_episode = ExactCoveragePool([(0, 1), (1, 1), (2, 1)], 1, seed=42).resident[0]
     retain = cache.retain_episode
+    wait_for_space = cache._space_available.wait
+
+    def signal_admission_wait():
+        admission_waiting.set()
+        return wait_for_space()
 
     def retain_with_rotation_gate(episode: int, *, wait: bool = False) -> None:
-        rotation = episode != first_episode and not finish_first.is_set()
-        if rotation:
+        if episode != first_episode and not finish_first.is_set():
             assert first_decoding.wait(5)
-            admission_attempted.set()
         retain(episode, wait=wait)
-        if rotation:
-            admission_finished.set()
 
     monkeypatch.setattr(cache, "retain_episode", retain_with_rotation_gate)
+    monkeypatch.setattr(cache._space_available, "wait", signal_admission_wait)
     attempted: list[int] = []
 
     def decode(_: object, episode: int, frame_index: int, **kwargs: Any) -> dict[str, torch.Tensor]:
@@ -214,8 +215,7 @@ def test_rotation_keeps_bytes_until_last_decode(
         result = executor.submit(lambda: [int(item["index"]) for item in ds])
         try:
             assert first_decoding.wait(5)
-            assert admission_attempted.wait(5)
-            assert not admission_finished.wait(0.05)
+            assert admission_waiting.wait(5)
         finally:
             finish_first.set()
         expected = [episode for episode, _ in ExactCoveragePool([(0, 1), (1, 1), (2, 1)], 1, seed=42)]

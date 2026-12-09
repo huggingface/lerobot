@@ -22,7 +22,7 @@ Pure helper/config tests live in ``test_unitree_g1_utils.py``.
 """
 
 import threading
-import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -453,7 +453,7 @@ class TestPublishLowcmd:
         instead of relying on timing.
         """
         first_joint_written = threading.Event()
-        other_publish_done = threading.Event()
+        other_publish_started = threading.Event()
 
         class ParkedAction(dict):
             """Blocks once the first joint has been written, inviting an interleaved publish."""
@@ -464,7 +464,7 @@ class TestPublishLowcmd:
                 self.reads += 1
                 if self.reads == 2:
                     first_joint_written.set()
-                    other_publish_done.wait(timeout=0.5)
+                    assert other_publish_started.wait(5)
                 return super().__getitem__(key)
 
         factory, mocks = make_robot
@@ -480,15 +480,17 @@ class TestPublishLowcmd:
             robot.publish_lowcmd(ParkedAction({f"{knee.name}.q": 1.0 for knee in knees}))
 
         def publish_other():
-            first_joint_written.wait(timeout=1.0)
+            assert first_joint_written.wait(5)
+            locked = robot._lowcmd_lock.locked()
+            other_publish_started.set()
+            assert locked
             robot.publish_lowcmd({f"{knee.name}.q": 2.0 for knee in knees})
-            other_publish_done.set()
 
-        threads = [threading.Thread(target=publish_parked), threading.Thread(target=publish_other)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            parked = pool.submit(publish_parked)
+            other = pool.submit(publish_other)
+            parked.result(timeout=10)
+            other.result(timeout=10)
 
         assert len(published) == 2
         for left, right in published:
@@ -674,36 +676,24 @@ class TestReset:
         assert robot.msg.motor_cmd[shoulder.value].q == pytest.approx(1.25)
 
     def test_holds_control_authority(self, make_robot):
-        """A controller tick starting mid-reset must wait instead of fighting the sweep.
-
-        The tick is launched from inside reset's own publish, so it is guaranteed to land while
-        the homing sweep is in progress rather than depending on thread scheduling.
-        """
+        """Check that the controller lock is held when reset publishes its homing command."""
         factory, mocks = make_robot
         controller = TokenController()
         robot = sim_ready(arm_for_publish(factory(controller=controller), mocks))
 
-        ticks: list[threading.Thread] = []
         blocked: list[bool] = []
 
-        def controller_tick():
-            with robot._control_lock:  # what the controller loop holds around a tick
-                pass
-
         def on_write(msg):
-            tick = threading.Thread(target=controller_tick)
-            tick.start()
-            tick.join(timeout=0.2)
-            blocked.append(tick.is_alive())
-            ticks.append(tick)
+            acquired = robot._control_lock.acquire(blocking=False)
+            if acquired:
+                robot._control_lock.release()
+            blocked.append(not acquired)
 
         robot.lowcmd_publisher.Write = on_write
         robot.reset()
-        for tick in ticks:
-            tick.join(timeout=1.0)
 
-        assert blocked == [True], "a controller tick got through while reset was homing"
-        assert all(not tick.is_alive() for tick in ticks), "tick never got control back"
+        assert blocked == [True], "reset published without holding control authority"
+        assert not robot._control_lock.locked(), "reset never released control authority"
 
 
 # ---------------------------------------------------------------------------
@@ -723,29 +713,27 @@ class TestDisconnect:
         robot = arm_for_publish(hardware_mode(factory()), mocks)
 
         published = []
-        robot._send_zero_torque = lambda: published.append("zero_torque")
         tick_started = threading.Event()
 
         def controller_loop():
-            """Mirrors the real loop: check the flag, spend time in inference, then publish.
-
-            The publish is unconditional, so a tick already under way still sends stiff
-            targets even though the shutdown flag flipped while it was running.
-            """
-            while not robot._shutdown_event.is_set():
-                tick_started.set()
-                time.sleep(0.05)
+            tick_started.set()
+            # A tick already in flight still publishes when shutdown begins.
+            if robot._shutdown_event.wait(5):
                 published.append("controller")
 
-        robot._controller_thread = threading.Thread(target=controller_loop)
-        robot._controller_thread.start()
-        assert tick_started.wait(timeout=1.0), "controller loop never started a tick"
+        def send_zero_torque():
+            assert not controller.is_alive()
+            published.append("zero_torque")
+
+        controller = threading.Thread(target=controller_loop)
+        robot._controller_thread = controller
+        robot._send_zero_torque = send_zero_torque
+        controller.start()
+        assert tick_started.wait(timeout=5), "controller loop never started a tick"
 
         robot.disconnect()
 
-        assert "zero_torque" in published
-        after_going_passive = published[published.index("zero_torque") :]
-        assert "controller" not in after_going_passive, "controller published after zero torque"
+        assert published == ["controller", "zero_torque"]
 
     def test_simulation_skips_zero_torque(self, make_robot):
         factory, mocks = make_robot

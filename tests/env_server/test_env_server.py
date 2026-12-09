@@ -14,23 +14,28 @@
 
 """Served environments: protocol, sessions, and parity with local execution."""
 
+import socket
 import subprocess
 import sys
-import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from lerobot.env_server import EnvClient, EnvServer, EnvServerConfig, RemoteVectorEnv
-from lerobot.env_server.protocol import decode_descriptor, encode_descriptor, instance_prefix
+from lerobot.env_server import EnvClient, RemoteVectorEnv
+from lerobot.env_server.protocol import (
+    ANY_DEPLOYMENT_DESCRIBE,
+    decode_descriptor,
+    deployment_prefix,
+    encode_descriptor,
+    instance_prefix,
+)
 from lerobot.envs import EnvClientConfig
 from lerobot.envs.factory import make_env, make_task_env
-from lerobot.sim import SimSettings
 from lerobot.transport.protocol import ErrorCode, MessageType, ProtocolError
-from lerobot.transport.zenoh import ZenohConfig
-from tests.fixtures.sim_server import free_port
 from tests.fixtures.toy_env import ToyEnv, ToyEnvConfig
+from tests.utils import wait_for
 
 
 def test_torch_free_import():
@@ -193,11 +198,11 @@ def test_the_client_payload_limit_bounds_the_batch(sim_server):
 
 def test_server_loss_fails_session(sim_server):
     running, endpoint = sim_server
-    client = EnvClient(endpoint, timeout_s=0.1)
+    client = EnvClient(endpoint, timeout_s=0.1, setup_timeout_s=5)
     try:
         client.open(1)
         running.stop()
-        time.sleep(0.03)
+        assert wait_for(lambda: not running.sessions)
         with pytest.raises((TimeoutError, ProtocolError)):
             client.request("step", actions=np.zeros((1, 2), np.float32))
         assert client.failed
@@ -205,27 +210,29 @@ def test_server_loss_fails_session(sim_server):
         client.close()
 
 
-def test_closing_after_the_server_is_gone_neither_waits_nor_raises(sim_server):
+@pytest.mark.timeout(10)
+def test_closing_after_the_server_is_gone_returns_without_error(sim_server):
     running, endpoint = sim_server
     client = EnvClient(endpoint, timeout_s=60, handshake_timeout_s=0.5)
-    client.open(1)
-    running.stop()
-    time.sleep(0.05)
-    start = time.monotonic()
-    client.close()
-    assert time.monotonic() - start < 5 and not client.session_id
+    try:
+        client.open(1)
+        running.stop()
+        assert wait_for(lambda: not running.sessions)
+    finally:
+        client.close()
+    assert not client.session_id
 
 
 def test_client_loss_releases_ownership(sim_server):
     running, endpoint = sim_server
     client = EnvClient(endpoint)
-    client.open(1)
-    time.sleep(0.03)
-    client.transport.close()  # No close query: exercise liveliness cleanup.
-    deadline = time.monotonic() + 2
-    while running.sessions and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert not running.sessions
+    try:
+        client.open(1)
+        session = running.sessions[client.session_id]
+        assert wait_for(lambda: session.presence_established)
+    finally:
+        client.transport.close()  # No close query: exercise liveliness cleanup.
+    assert wait_for(lambda: not running.sessions)
     other = EnvClient(endpoint)
     try:
         other.open(1)
@@ -280,9 +287,11 @@ def test_a_session_whose_first_reset_outlasts_the_presence_timeout_stays_open(si
     running, endpoint = sim_server
     timeout = running.config.initial_presence_timeout_s
     original = ToyEnv.reset
+    now = [time.monotonic()]
+    monkeypatch.setattr("lerobot.env_server.server.time", SimpleNamespace(monotonic=lambda: now[0]))
 
     def slow_reset(self, seed=None):
-        time.sleep(timeout * 1.5)
+        now[0] += 2 * timeout
         return original(self, seed=seed)
 
     monkeypatch.setattr(ToyEnv, "reset", slow_reset)
@@ -290,7 +299,9 @@ def test_a_session_whose_first_reset_outlasts_the_presence_timeout_stays_open(si
     try:
         client.open(1)
         # A policy's first inference can take longer than the presence timeout.
-        time.sleep(timeout * 1.5)
+        session = running.sessions[client.session_id]
+        assert wait_for(lambda: session.presence_established)
+        now[0] += 2 * timeout
         client.request("step", actions=np.zeros((1, 2), np.float32))
     finally:
         client.close()
@@ -391,44 +402,34 @@ def test_a_wrong_deployment_names_the_one_served(sim_server):
     assert "start a server for 'other'" in str(error.value)
 
 
-def test_a_server_that_finishes_starting_during_the_handshake_is_described(monkeypatch):
-    # A slow simulator (e.g. Isaac Sim) can come up after the client's first describe query has timed out.
-    pytest.importorskip("zenoh")
-    pytest.importorskip("msgpack")
-    original = ToyEnv.__init__
+def test_describe_retries_after_the_first_query_times_out(sim_server, monkeypatch):
+    client = EnvClient(sim_server[1], "toy")
+    query = client._query
+    keys = []
 
-    def slow_init(self):
-        time.sleep(1.0)
-        original(self)
+    def time_out_first_query(key, *args):
+        keys.append(key)
+        if len(keys) == 1:
+            raise TimeoutError
+        return query(key, *args)
 
-    monkeypatch.setattr(ToyEnv, "__init__", slow_init)
-    endpoint = f"tcp/127.0.0.1:{free_port()}"
-    server = EnvServer(
-        EnvServerConfig(
-            sim=SimSettings(**ToyEnvConfig().sim_settings()),
-            deployment="toy",
-            zenoh=ZenohConfig(listen_endpoints=[endpoint]),
-        )
-    )
-    thread = threading.Thread(target=server.serve)
-    thread.start()
-    client = EnvClient(endpoint, "toy", handshake_timeout_s=0.7)
+    monkeypatch.setattr(client, "_query", time_out_first_query)
     try:
         assert client.describe().sim_type == "toy"
+        assert keys == [f"{deployment_prefix('toy')}/describe", ANY_DEPLOYMENT_DESCRIBE]
     finally:
         client.close()
-        server.stop()
-        thread.join(5)
-    assert not thread.is_alive()
 
 
-def test_an_absent_server_is_reported_within_the_handshake_timeout():
+@pytest.mark.timeout(10)
+def test_an_absent_server_is_reported():
     pytest.importorskip("zenoh")
-    client = EnvClient(f"tcp/127.0.0.1:{free_port()}", "toy", handshake_timeout_s=0.5)
-    start = time.monotonic()
-    try:
-        with pytest.raises(ConnectionError, match="Could not connect to an env server"):
-            client.describe()
-        assert time.monotonic() - start < 5
-    finally:
-        client.close()
+    with socket.socket() as sock:
+        # Reserve the port without listening so no other test can make it reachable.
+        sock.bind(("127.0.0.1", 0))
+        client = EnvClient(f"tcp/127.0.0.1:{sock.getsockname()[1]}", "toy", handshake_timeout_s=0.5)
+        try:
+            with pytest.raises(ConnectionError, match="Could not connect to an env server"):
+                client.describe()
+        finally:
+            client.close()

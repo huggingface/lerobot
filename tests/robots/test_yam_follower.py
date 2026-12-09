@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import math
-import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -32,6 +31,7 @@ from lerobot.robots.yam_follower.config_yam_follower import (
     YAM_FEATURE_NAMES,
 )
 from lerobot.utils import DeviceNotConnectedError
+from tests.fixtures.cadence import FakeClock
 from tests.mocks.mock_yam import (
     attach_bus,
     calibrate_gripper,
@@ -192,6 +192,15 @@ def feedback_bus(snapshots):
     return bus
 
 
+@pytest.fixture
+def feedback_clock(monkeypatch):
+    clock = FakeClock()
+    fake_time = SimpleNamespace(monotonic=clock.perf_counter, sleep=clock.precise_sleep)
+    monkeypatch.setattr(robot_module, "time", fake_time)
+    monkeypatch.setattr(mit_control, "time", fake_time)
+    return clock
+
+
 @pytest.mark.parametrize(
     ("snapshots", "enabled", "error"),
     [
@@ -202,9 +211,9 @@ def feedback_bus(snapshots):
     ],
     ids=["a motor never answered", "old feedback", "motor fault", "motor disabled after the enable grace"],
 )
-def test_bad_feedback_fails(snapshots, enabled, error):
+def test_bad_feedback_fails(snapshots, enabled, error, feedback_clock):
     bus = feedback_bus(snapshots)
-    bus.enabled, bus._enabled_at = enabled, time.monotonic() - 1
+    bus.enabled, bus._enabled_at = enabled, feedback_clock.now - 1
     with pytest.raises(ConnectionError, match=error):
         bus.read_states()
 
@@ -218,9 +227,9 @@ def test_bad_feedback_fails(snapshots, enabled, error):
     ],
     ids=["fresh", "torque disabled", "torque just enabled"],
 )
-def test_fresh_feedback_is_accepted(snapshots, enabled, enabled_ago_s):
+def test_fresh_feedback_is_accepted(snapshots, enabled, enabled_ago_s, feedback_clock):
     bus = feedback_bus(snapshots)
-    bus.enabled, bus._enabled_at = enabled, time.monotonic() - enabled_ago_s
+    bus.enabled, bus._enabled_at = enabled, feedback_clock.now - enabled_ago_s
     states = bus.read_states()
     np.testing.assert_allclose(states.position, np.full(7, 0.1))
     np.testing.assert_allclose(states.velocity, np.full(7, 0.2))
@@ -466,7 +475,7 @@ def test_calibration_refuses_an_implausible_stroke(robot, monkeypatch, opened):
     robot.disconnect()
 
 
-def test_controller_waits_for_asynchronous_feedback(robot):
+def test_controller_waits_for_asynchronous_feedback(robot, feedback_clock):
     bus = attach_bus(robot, feedback_bus([None] * 7))
 
     def poll_feedback_once():

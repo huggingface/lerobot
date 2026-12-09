@@ -227,7 +227,7 @@ def test_async_read():
     config = RealSenseCameraConfig(serial_number_or_name="042", width=640, height=480, fps=30, warmup_s=0)
 
     with RealSenseCamera(config) as camera:
-        img = camera.async_read()
+        img = camera.async_read(timeout_ms=5000)
 
         assert camera.thread is not None
         assert camera.thread.is_alive()
@@ -236,9 +236,12 @@ def test_async_read():
 
 def test_async_read_timeout():
     config = RealSenseCameraConfig(serial_number_or_name="042", width=640, height=480, fps=30, warmup_s=0)
-    with RealSenseCamera(config) as camera, pytest.raises(TimeoutError):
-        camera.async_read(timeout_ms=0)  # consumes any available frame by then
-        camera.async_read(timeout_ms=0)  # request immediately another one
+    camera = RealSenseCamera(config)
+    camera.rs_pipeline, camera.rs_profile = MagicMock(), MagicMock()
+    camera.thread = MagicMock()
+
+    with pytest.raises(TimeoutError, match="Timed out waiting for frame"):
+        camera.async_read(timeout_ms=0)
 
 
 def test_async_read_before_connect():

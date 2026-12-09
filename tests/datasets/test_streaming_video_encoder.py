@@ -34,6 +34,7 @@ from lerobot.datasets.video_utils import (
     _CameraEncoderThread,
 )
 from lerobot.utils.constants import OBS_IMAGES
+from tests.datasets.test_video_encoding import require_libsvtav1
 
 pytestmark = pytest.mark.dataset
 
@@ -48,6 +49,7 @@ _videotoolbox_only = pytest.mark.skipif(
 # ─── _CameraEncoderThread tests ───
 
 
+@require_libsvtav1
 class TestCameraEncoderThread:
     def test_encodes_valid_mp4(self, tmp_path):
         """Test that the encoder thread creates a valid MP4 file with correct frame count."""
@@ -171,6 +173,7 @@ class TestStreamingVideoEncoder:
         """Helper to build an RGBEncoderConfig."""
         return RGBEncoderConfig(**kwargs)
 
+    @require_libsvtav1
     def test_single_camera_episode(self, tmp_path):
         """Test encoding a single camera episode."""
         video_keys = [f"{OBS_IMAGES}.laptop"]
@@ -203,6 +206,7 @@ class TestStreamingVideoEncoder:
 
         encoder.close()
 
+    @require_libsvtav1
     def test_multi_camera_episode(self, tmp_path):
         """Test encoding multiple cameras simultaneously."""
         video_keys = [f"{OBS_IMAGES}.laptop", f"{OBS_IMAGES}.phone"]
@@ -229,6 +233,7 @@ class TestStreamingVideoEncoder:
 
         encoder.close()
 
+    @require_libsvtav1
     def test_sequential_episodes(self, tmp_path):
         """Test that multiple sequential episodes work correctly."""
         video_keys = [f"{OBS_IMAGES}.cam"]
@@ -255,6 +260,7 @@ class TestStreamingVideoEncoder:
 
         encoder.close()
 
+    @require_libsvtav1
     def test_cancel_episode(self, tmp_path):
         """Test that canceling an episode cleans up properly."""
         video_keys = [f"{OBS_IMAGES}.cam"]
@@ -301,6 +307,7 @@ class TestStreamingVideoEncoder:
         encoder.close()
         encoder.close()  # Should not raise
 
+    @require_libsvtav1
     def test_video_duration_matches_frame_count(self, tmp_path):
         """Test that encoded video duration matches num_frames / fps."""
         video_keys = [f"{OBS_IMAGES}.cam"]
@@ -309,6 +316,7 @@ class TestStreamingVideoEncoder:
             rgb_encoder=self._make_encoder_config(
                 vcodec="libsvtav1", pix_fmt="yuv420p", g=2, crf=30, preset=13
             ),
+            drop_on_full=False,
         )
         encoder.start_episode(video_keys, tmp_path)
 
@@ -338,6 +346,7 @@ class TestStreamingVideoEncoder:
 
         encoder.close()
 
+    @require_libsvtav1
     def test_multi_camera_start_episode_called_once(self, tmp_path):
         """Test that with multiple cameras, no frames are lost due to double start_episode."""
         video_keys = [f"{OBS_IMAGES}.cam1", f"{OBS_IMAGES}.cam2"]
@@ -369,6 +378,7 @@ class TestStreamingVideoEncoder:
 
         encoder.close()
 
+    @require_libsvtav1
     def test_encoder_threads_passed_to_thread(self, tmp_path):
         """Test that encoder_threads is stored and passed through to encoder threads."""
         video_keys = [f"{OBS_IMAGES}.cam"]
@@ -415,6 +425,7 @@ class TestStreamingVideoEncoder:
         assert encoder._encoder_threads is None
         encoder.close()
 
+    @require_libsvtav1
     def test_graceful_frame_dropping(self, tmp_path):
         """Test that full queue drops frames instead of crashing."""
         video_keys = [f"{OBS_IMAGES}.cam"]
@@ -464,6 +475,7 @@ class TestStreamingVideoEncoder:
         encoder._frame_queues[video_key] = stalled
         return stalled
 
+    @require_libsvtav1
     def test_stalled_queue_drops_by_default(self, tmp_path):
         """Test that a full queue drops frames instead of blocking the caller."""
         video_key = f"{OBS_IMAGES}.cam"
@@ -487,6 +499,7 @@ class TestStreamingVideoEncoder:
         encoder.cancel_episode()
         encoder.close()
 
+    @require_libsvtav1
     def test_stalled_queue_waits_when_not_dropping(self, tmp_path):
         """Test that drop_on_full=False waits for a slot instead of losing frames."""
         video_key = f"{OBS_IMAGES}.cam"

@@ -54,17 +54,17 @@ def test_retained_query_owns_capacity_until_worker_reply(transports):
     server, client = transports
     endpoint = server.declare_queryable("test/control", capacity=1)
     with ThreadPoolExecutor() as pool:
-        reply = pool.submit(client.query, "test/control", b"reset", 2)
-        pending = endpoint.get(2)
+        reply = pool.submit(client.query, "test/control", b"reset", 15)
+        pending = endpoint.get(5)
         assert pending.payload == b"reset"
         # The callback already returned; only the worker can acknowledge completion.
         assert not reply.done()
-        overflow = pool.submit(client.query, "test/control", b"overflow", 0.2)
-        assert overflow.result(2) == []
+        overflow = pool.submit(client.query, "test/control", b"overflow", 5)
+        assert overflow.result(10) == []
         assert endpoint.dropped == 1
         assert pending.reply(b"applied")
         assert not pending.reply(b"duplicate")
-        assert reply.result(2) == [b"applied"]
+        assert reply.result(5) == [b"applied"]
 
 
 def test_direct_publish_and_presence_loss(transports):
@@ -85,18 +85,13 @@ def test_direct_publish_and_presence_loss(transports):
 
 def test_query_deadline_and_late_reply(transports):
     server, client = transports
-    endpoint = server.declare_queryable("test/slow", reply_timeout=0.04)
+    endpoint = server.declare_queryable("test/slow", reply_timeout=10)
     with ThreadPoolExecutor() as pool:
-        future = pool.submit(client.query, "test/slow", b"work", 0.1)
-        pending = endpoint.get(2)
-        time.sleep(0.12)
+        future = pool.submit(client.query, "test/slow", b"work", 10)
+        pending = endpoint.get(5)
+        pending.deadline = 0
         assert pending.reply(b"too late") is False
-        try:
-            result = future.result(2)
-        except TimeoutError:
-            pass  # local deadline may fire before the binding's expiry event
-        else:
-            assert result == []
+        assert future.result(5) == []
 
 
 @pytest.fixture

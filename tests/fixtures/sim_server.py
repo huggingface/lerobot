@@ -44,7 +44,6 @@ def sim_server():
             # Served env configs address the deployment named after their --env.type.
             deployment="toy",
             zenoh=ZenohConfig(listen_endpoints=[endpoint]),
-            initial_presence_timeout_s=0.5,
         )
     )
     thread = threading.Thread(target=server.serve)
