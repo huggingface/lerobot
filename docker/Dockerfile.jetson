@@ -1,4 +1,4 @@
-# Community-maintained, not part of the nightly CI/Docker Hub pipeline that builds
+# Community-maintained, not part of the nightly image pipeline that builds
 # Dockerfile.user / Dockerfile.internal. Maintained by @ravediamond outside this repo;
 # this file is a manually-synced mirror, kept up to date on a best-effort basis.
 #

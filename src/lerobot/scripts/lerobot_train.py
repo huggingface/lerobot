@@ -34,7 +34,6 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from functools import partial
 from pprint import pformat
 from typing import TYPE_CHECKING, Any
 
@@ -47,7 +46,7 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from tqdm import tqdm
 
-from lerobot.common.trackio_utils import TrackioLogger
+from lerobot.common.trackio_utils import make_trackio_logger
 from lerobot.common.train_utils import (
     get_step_checkpoint_dir,
     get_step_identifier,
@@ -60,17 +59,16 @@ from lerobot.common.train_utils import (
     should_save_checkpoint,
     update_last_checkpoint,
 )
-from lerobot.configs import EvalConfig, JobConfig, parser
-from lerobot.configs.rewards import RewardModelConfig
+from lerobot.configs import EvalConfig, JobConfig, RewardModelConfig, parser
 from lerobot.configs.train import CheckpointFormat, TrainPipelineConfig
 from lerobot.datasets import (
     EpisodeAwareSampler,
     LeRobotDataset,
+    MultiLeRobotDataset,
     StreamingLeRobotDataset,
     compute_sampler_state,
+    make_train_eval_datasets,
 )
-from lerobot.datasets.factory import make_train_eval_datasets
-from lerobot.datasets.multi_dataset import MultiLeRobotDataset
 from lerobot.distributed import (
     ParallelDims,
     finalize_sharded_policy,
@@ -80,12 +78,9 @@ from lerobot.distributed import (
 )
 from lerobot.envs import EnvConfig, close_envs, make_env, make_env_pre_post_processors
 from lerobot.jobs import submit_to_hf
-from lerobot.optim.ema import EMA
-from lerobot.optim.factory import make_optimizer_and_scheduler
-from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
-from lerobot.policies.factory import ProcessorConfigKwargs
-from lerobot.processor import ImageAugmentationProcessorStep
-from lerobot.processor.rename_processor import rename_batch_keys, rename_stats
+from lerobot.optim import EMA, make_optimizer_and_scheduler
+from lerobot.policies import PreTrainedPolicy, ProcessorConfigKwargs, make_policy, make_pre_post_processors
+from lerobot.processor import ImageAugmentationProcessorStep, rename_batch_keys, rename_stats
 from lerobot.rewards import make_reward_pre_post_processors
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.constants import PRETRAINED_MODEL_DIR, TRAINING_STATE_DIR
@@ -98,13 +93,7 @@ from lerobot.utils.import_utils import (
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
 from lerobot.utils.random_utils import set_seed
 from lerobot.utils.sample_weighting import SampleWeighter
-from lerobot.utils.utils import (
-    cycle,
-    format_big_number,
-    has_method,
-    init_logging,
-    inside_slurm,
-)
+from lerobot.utils.utils import cycle, format_big_number, has_method, init_logging, inside_slurm
 
 if TYPE_CHECKING or _peft_available:
     from peft import PeftModel
@@ -250,20 +239,15 @@ def update_policy(
                 # Note: Policies supporting sample weighting must implement forward(batch, reduction="none")
                 per_sample_loss, output_dict = policy(batch, reduction="none")
 
-                # Use the weight mass of this whole data-parallel micro-batch. RA-BC
-                # normalization also shares raw sums, so ranks retain comparable weights.
-                # DDP/FSDP average gradients: undo that averaging for the local numerator.
-                epsilon = 1e-6
-                weight_sum = sample_weights.sum()
-                if accelerator.num_processes > 1:
-                    weight_sum = accelerator.reduce(weight_sum, reduction="sum")
                 if per_sample_loss.ndim != 1 or sample_weights.shape != per_sample_loss.shape:
                     raise ValueError(
                         "Expected 1D per-sample losses and sample weights with matching shapes, "
                         f"got {tuple(per_sample_loss.shape)} and {tuple(sample_weights.shape)}."
                     )
-                loss = (per_sample_loss * sample_weights).sum() / (weight_sum + epsilon)
-                loss = loss * accelerator.num_processes
+                # A mean over the samples, like the unweighted loss, so that ranks and accumulated
+                # micro-batches combine in the same way. Weighters scale their weights with constants
+                # of the dataset, never with statistics of the batch.
+                loss = (per_sample_loss * sample_weights).mean()
 
                 # Log weighting statistics
                 if output_dict is None:
@@ -573,12 +557,7 @@ def train(cfg: TrainPipelineConfig) -> None:
     if is_main_process():
         logging.info(pformat(cfg.to_dict()))
 
-    if cfg.trackio.enable and cfg.trackio.project and is_main_process():
-        trackio_logger = TrackioLogger(cfg)
-    else:
-        trackio_logger = None
-        if is_main_process():
-            logging.info(colored("Logs will be saved locally.", "yellow", attrs=["bold"]))
+    trackio_logger = make_trackio_logger(cfg) if is_main_process() else None
 
     if cfg.seed is not None:
         set_seed(cfg.seed, accelerator=accelerator)
@@ -784,9 +763,6 @@ def train(cfg: TrainPipelineConfig) -> None:
             accelerator.unwrap_model(policy),
             device,
             dataset=dataset,
-            normalization_stats_reducer=(
-                partial(accelerator.reduce, reduction="sum") if accelerator.num_processes > 1 else None
-            ),
         )
 
     # --- banner (main process only; numel() reads metadata — on DTensors it is the GLOBAL shape,

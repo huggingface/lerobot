@@ -186,7 +186,6 @@ from lerobot.robots import (  # noqa: F401
     lekiwi,
     omx_follower,
     openarm_follower,
-    reachy2,
     rebot_b601_follower,
     sim_robot,
     so_follower,
@@ -215,13 +214,13 @@ from lerobot.teleoperators import (  # noqa: F401
     omx_leader,
     openarm_leader,
     openarm_mini,
-    reachy2_teleoperator,
     rebot_102_leader,
     so_leader,
     unitree_g1,
 )
-from lerobot.utils import init_logging, register_third_party_plugins
+from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.process import ProcessSignalHandler
+from lerobot.utils.utils import init_logging
 from lerobot.utils.visualization_utils import init_visualization, shutdown_visualization
 
 logger = logging.getLogger(__name__)

@@ -28,13 +28,9 @@ from lerobot.cameras import make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.model import GravityCompensation
 from lerobot.motors import MotorCalibration
-from lerobot.utils import (
-    check_if_already_connected,
-    check_if_not_connected,
-    require_package,
-)
 from lerobot.utils.constants import ROBOT_URDFS_REPO_ID
-from lerobot.utils.import_utils import _motorbridge_available
+from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.import_utils import _motorbridge_available, require_package
 
 from ..robot import Robot
 from .config_yam_follower import (
