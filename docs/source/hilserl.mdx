@@ -455,6 +455,8 @@ The `Teleoperator` defines the teleoperation device. You can check the list of a
 
 The gamepad provides a very convenient way to control the robot and the episode state.
 
+The pygame backend uses SDL's controller mappings, with Xbox-style names for the button positions. Hold the right shoulder button for intervention; use the left trigger to close the gripper and the right trigger to open it. Y marks success, A marks failure, and X requests rerecording. The left stick controls X/Y motion, and the right stick controls Z motion vertically by default. Exit with Ctrl+C. A detected disconnect or read error clears movement and button commands until the teleoperator is reconnected.
+
 To setup the gamepad, you need to set the `control_mode` to `"gamepad"` and define the `teleop` section in the configuration file.
 
 ```json
