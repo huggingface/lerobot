@@ -21,13 +21,12 @@ from typing import Any
 
 import torch
 
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.configs.types import NormalizationMode
-from lerobot.optim.optimizers import PraxisAdamWConfig
-from lerobot.optim.schedulers import CosineDecayWithWarmupSchedulerConfig, LRSchedulerConfig
-from lerobot.policies.praxis.praxis_core.robot_io import contiguous_chunk_geometry
-from lerobot.policies.praxis.praxis_core.so101 import DEFAULT_GRIP_CLOSED, DEFAULT_GRIP_OPEN, GripRange
+from lerobot.configs import NormalizationMode, PreTrainedConfig
+from lerobot.optim import CosineDecayWithWarmupSchedulerConfig, LRSchedulerConfig, PraxisAdamWConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
+
+from .praxis_core.robot_io import contiguous_chunk_geometry
+from .praxis_core.so101 import DEFAULT_GRIP_CLOSED, DEFAULT_GRIP_OPEN, GripRange
 
 #: The praxis action row: the DROID Cartesian pose and the gripper, in the Franka flange frame.
 PRAXIS_ACTION_NAMES: tuple[str, ...] = ("x", "y", "z", "roll", "pitch", "yaw", "gripper")
@@ -378,7 +377,7 @@ class PraxisConfig(PreTrainedConfig):
 
     def objective_settings(self):  # noqa: ANN201 (the objective module is heavy; imported on use)
         """The `ObjectiveSettings` of the fine-tuning objective, from the fields above."""
-        from lerobot.policies.praxis.praxis_core.train.objective import ObjectiveSettings
+        from .praxis_core.train.objective import ObjectiveSettings
 
         return ObjectiveSettings(
             video_weight=self.video_weight,

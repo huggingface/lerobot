@@ -38,7 +38,7 @@ import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 from torch.nn.attention.flex_attention import BlockMask
 
-from lerobot.policies.praxis.praxis_core.layers import (
+from .layers import (
     Attention,
     Transformer,
     modulate as layer_modulate,

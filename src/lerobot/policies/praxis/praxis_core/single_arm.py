@@ -50,7 +50,9 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from lerobot.policies.praxis.praxis_core.robot_io import (
+from lerobot.utils.rotation import Rotation
+
+from .robot_io import (
     ACTION_CHUNK,
     ASPECT_TOL,
     FPS,
@@ -68,7 +70,6 @@ from lerobot.policies.praxis.praxis_core.robot_io import (
     text_encoder_prompt,
     unit_quat_wxyz_to_matrix,
 )
-from lerobot.utils.rotation import Rotation
 
 # ---------------------------------------------------------------------------
 # Geometry constants

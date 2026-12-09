@@ -33,9 +33,9 @@ from huggingface_hub.errors import RepositoryNotFoundError
 from huggingface_hub.utils import httpx
 from termcolor import colored
 
-from lerobot.configs.default import TrackioConfig
+from lerobot.configs import TrackioConfig
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.policies.checkpoint import safetensors_shard_names
+from lerobot.policies import safetensors_shard_names
 from lerobot.utils.constants import PRETRAINED_MODEL_DIR
 from lerobot.utils.import_utils import _trackio_available, require_package
 
