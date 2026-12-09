@@ -232,21 +232,13 @@ class RecordConfig:
 """
 
 
-def check_sent_action_features(robot: Robot, dataset_features: dict[str, dict]) -> None:
-    """Reject a dataset whose actions cannot hold what ``robot.send_action()`` returns.
-
-    A robot with ``record_sent_action`` records its sent commands, which use its own
-    action space. A pipeline that stores another representation is incompatible.
-    """
-    if not robot.record_sent_action:
-        return
-    recorded = set(dataset_features.get(ACTION, {}).get("names") or [])
-    expected = set(robot.action_features)
-    if recorded != expected:
+def _check_sent_action_names(robot: Robot, dataset_features: dict[str, dict]) -> None:
+    """Sent commands must use the dataset's action names."""
+    if robot.record_sent_action and set(dataset_features.get(ACTION, {}).get("names") or []) != set(
+        robot.action_features
+    ):
         raise ValueError(
-            f"Robot '{robot.name}' records the actions it sent, so the dataset action names must "
-            f"match robot.action_features. Missing: {sorted(expected - recorded)}. "
-            f"Unexpected: {sorted(recorded - expected)}."
+            "Recording sent commands requires dataset action names to match robot.action_features."
         )
 
 
@@ -287,7 +279,7 @@ def record_loop(
     if control_time_s is None:
         raise ValueError("`control_time_s` is required: it is how long the loop runs.")
     if dataset is not None:
-        check_sent_action_features(robot, dataset.features)
+        _check_sent_action_names(robot, dataset.features)
 
     if timer is None:
         timer = CycleTimer(fps, records_data=dataset is not None)
@@ -432,7 +424,7 @@ def record(
         ),
     )
     # Fail before a dataset is created on disk or the robot is connected.
-    check_sent_action_features(robot, dataset_features)
+    _check_sent_action_names(robot, dataset_features)
 
     dataset = None
     listener = None

@@ -455,7 +455,7 @@ def test_record_sent_actions_rejects_another_dataset_action_space(tmp_path):
     robot.send_action = Mock()
     dataset = Mock(fps=30, features={"action": {"names": ["end_effector.x"]}})
     teleop_processor, action_processor, observation_processor = make_default_processors()
-    with pytest.raises(ValueError, match=r"dataset action names.*Unexpected: \['end_effector\.x'\]"):
+    with pytest.raises(ValueError, match="dataset action names"):
         record_loop(
             robot=robot,
             events={},
