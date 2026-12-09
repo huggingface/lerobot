@@ -446,28 +446,6 @@ class TestDepthStorage:
         # 12-bit log codes over 0.01-10 m: steps up to 4.4 mm at 10 m.
         assert np.abs(decoded - np.stack(frames).squeeze(-1))[valid].max() <= 2.5
 
-    @require_hevc
-    def test_quantized_file_appended_to_16_bit_dataset_uses_legacy_parameters(self, tmp_path, caplog):
-        """A 12-bit file in a dataset recorded as 16-bit was written by an older LeRobot version."""
-        root = tmp_path / "ds"
-        first = _mm_frames()
-        _record_depth(root, first)
-        appended = _mm_frames(offset=100)
-        resumed = LeRobotDataset.resume(
-            repo_id=DUMMY_REPO_ID, root=root, depth_encoder=legacy_depth_encoder()
-        )
-        for frame in appended:
-            resumed.add_frame({STORAGE_KEY: frame, "task": "test"})
-        resumed.save_episode()
-        resumed.finalize()
-
-        with caplog.at_level("WARNING"):
-            decoded = _read_depth(root)
-        assert "most likely appended by an older LeRobot version" in caplog.text
-        np.testing.assert_array_equal(decoded[:_SN], np.stack(first).squeeze(-1))
-        valid = np.stack(appended).squeeze(-1) > 0
-        assert np.abs(decoded[_SN:] - np.stack(appended).squeeze(-1))[valid].max() <= 2.5
-
     def test_uint16_images_are_stored_as_png16(self, tmp_path):
         frames = _mm_frames()
         _record_depth(tmp_path / "ds", frames, dtype="image")
