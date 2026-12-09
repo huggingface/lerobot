@@ -232,6 +232,8 @@ ssh unitree@<ROBOT_WIFI_IP>
 
 Here, **controller** refers to the robot's whole-body control policy selected with `--robot.controller.type`, such as GR00T, Holosoma, or SONIC. The Unitree wireless remote and the exoskeleton thumbsticks are **input devices**.
 
+The 23-joint G1 reports the same 29 state slots as the 29-joint model, but not every slot has a motor. LeRobot checks the controller's required joints by name before connecting. GR00T and Holosoma can run on either model: they drive the legs and waist, skipping waist roll and pitch on the 23-joint model. SONIC requires all 29 motors.
+
 The G1 teleoperator represents their axes and buttons as `JoystickState`.
 
 With GR00T, pressing the right exo thumbstick raises the waist (`remote.button.0`, R1), and pressing the left lowers it (`remote.button.4`, R2).

@@ -179,3 +179,24 @@ class G1_29_JointIndex(IntEnum):
     kRightWristRoll = 26
     kRightWristPitch = 27
     kRightWristYaw = 28
+
+
+def _left_then_right(*joints: str) -> tuple[str, ...]:
+    return tuple(f"k{side}{joint}.q" for side in ("Left", "Right") for joint in joints)
+
+
+# Deploy order expected by the G1 checkpoints. Do not derive it from DDS indices:
+# changing a transport's ordering must not change the meaning of a trained model's weights.
+G1_LOCOMOTION_JOINTS = (
+    *_left_then_right("HipPitch", "HipRoll", "HipYaw", "Knee", "AnklePitch", "AnkleRoll"),
+    "kWaistYaw.q",
+    "kWaistRoll.q",
+    "kWaistPitch.q",
+)
+G1_POLICY_JOINTS = (
+    *G1_LOCOMOTION_JOINTS,
+    *_left_then_right(
+        "ShoulderPitch", "ShoulderRoll", "ShoulderYaw", "Elbow", "WristRoll", "WristPitch", "WristYaw"
+    ),
+)
+G1_OPTIONAL_WAIST_JOINTS = frozenset({"kWaistRoll.q", "kWaistPitch.q"})

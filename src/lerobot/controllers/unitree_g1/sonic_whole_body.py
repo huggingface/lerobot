@@ -37,10 +37,10 @@ import onnxruntime as ort
 import torch
 
 from lerobot.robots.unitree_g1.g1_utils import (
+    G1_POLICY_JOINTS,
     ISAACLAB_TO_MUJOCO,
     MUJOCO_TO_ISAACLAB,
     NUM_MOTORS,
-    G1_29_JointIndex,
     get_gravity_orientation,
 )
 
@@ -102,6 +102,7 @@ class SonicWholeBodyController(Controller):
     """
 
     control_dt = CONTROL_DT
+    state_joint_names = target_joint_names = G1_POLICY_JOINTS
     # Re-sending the last token keeps the decoder balancing, unlike a held joystick velocity.
     supports_position_hold = True
 
@@ -206,4 +207,4 @@ class SonicWholeBodyController(Controller):
         )
         self.last_action_mj = action_mj.copy()
         target = self.postprocessor(torch.from_numpy(action_mj)).numpy()
-        return {f"{m.name}.q": float(target[m.value]) for m in G1_29_JointIndex}
+        return dict(zip(self.target_joint_names, map(float, target), strict=True))

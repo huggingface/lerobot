@@ -25,6 +25,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -34,6 +35,9 @@ import pytest
 from lerobot.controllers import Controller
 from lerobot.robots.unitree_g1.config_unitree_g1 import UnitreeG1Config
 from lerobot.robots.unitree_g1.g1_utils import (
+    G1_LOCOMOTION_JOINTS,
+    G1_OPTIONAL_WAIST_JOINTS,
+    G1_POLICY_JOINTS,
     NUM_MOTORS,
     REMOTE_KEYS,
     G1_29_JointArmIndex,
@@ -52,6 +56,7 @@ class TokenController(Controller):
     """Stand-in for SonicWholeBodyController: declares its own action and proprio spaces."""
 
     control_dt = 0.02
+    state_joint_names = target_joint_names = G1_POLICY_JOINTS
     supports_position_hold = True
 
     def __init__(self, dim: int = TOKEN_DIM):
@@ -76,6 +81,9 @@ class LocomotionOnlyController(Controller):
     """Stand-in for GR00T/Holosoma: takes the joystick, leaves the arms to the caller."""
 
     control_dt = 0.02
+    state_joint_names = G1_POLICY_JOINTS
+    target_joint_names = G1_LOCOMOTION_JOINTS
+    optional_target_joint_names = G1_OPTIONAL_WAIST_JOINTS
     action_ft = dict.fromkeys(REMOTE_KEYS, float)
     passthrough = True
 
@@ -476,6 +484,153 @@ class TestPositionHold:
 # ---------------------------------------------------------------------------
 # Low-level state decoding
 # ---------------------------------------------------------------------------
+
+
+class TestJointLayout:
+    def test_permutation_applies_to_feedback_gains_and_home_in_opposite_directions(self, make_robot):
+        order = np.roll(np.arange(NUM_MOTORS), -1)
+        seen = []
+
+        class PermutedController(TokenController):
+            state_joint_names = tuple(G1_POLICY_JOINTS[i] for i in order)
+
+            def run_step(self, action, state):
+                seen.append(state)
+                return {"kLeftKnee.q": float(state.q[0])}
+
+        factory, mocks = make_robot
+        ctrl = PermutedController()
+        ctrl.kp = order.astype(np.float32) + 10
+        ctrl.kd = ctrl.kp + 100
+        ctrl.default_angles = ctrl.kp / 100
+        robot = arm_for_publish(factory(controller=ctrl), mocks)
+        inner = g1(robot)
+        inner._lowstate = decoded_lowstate()
+        for i, motor in enumerate(inner._lowstate.motor_state):
+            motor.q, motor.dq = float(i), -float(i)
+
+        with (
+            patch.object(inner, "connect"),
+            patch.object(inner, "reset") as home,
+            patch.object(inner, "set_gains") as set_gains,
+            patch.object(
+                inner, "write_joint_targets", side_effect=lambda *a, **kw: robot._stop.set()
+            ) as write,
+        ):
+            robot.connect()
+            robot._thread.join(timeout=2)
+            assert not robot._thread.is_alive()
+            expected_kp = np.arange(NUM_MOTORS) + 10
+            np.testing.assert_array_equal(set_gains.call_args.args[0], expected_kp)
+            np.testing.assert_array_equal(set_gains.call_args.args[1], expected_kp + 100)
+            np.testing.assert_allclose(home.call_args.kwargs["default_positions"], expected_kp / 100)
+            np.testing.assert_array_equal(seen[0].q, order)
+            np.testing.assert_array_equal(seen[0].dq, -order)
+            assert write.call_args.args[0] == {"kLeftKnee.q": float(order[0])}
+            np.testing.assert_array_equal(write.call_args.kwargs["kp"], expected_kp)
+            np.testing.assert_array_equal(write.call_args.kwargs["kd"], expected_kp + 100)
+            robot.reset()
+            np.testing.assert_allclose(home.call_args.kwargs["default_positions"], expected_kp / 100)
+            robot.reset(default_positions=expected_kp)  # Explicit caller pose is already in robot order.
+            np.testing.assert_array_equal(home.call_args.kwargs["default_positions"], expected_kp)
+
+    @pytest.mark.parametrize(
+        "field,value,error",
+        [
+            (
+                "state_joint_names",
+                (*G1_POLICY_JOINTS[:-1], "typo.q"),
+                "missing controller state joints.*typo",
+            ),
+            ("state_joint_names", (*G1_POLICY_JOINTS[:-1], G1_POLICY_JOINTS[0]), "Duplicate joint names"),
+            ("target_joint_names", ("not_a_motor.q",), "cannot drive required.*not_a_motor"),
+            ("optional_target_joint_names", frozenset({"other.q"}), "not declared.*other"),
+            ("kp", np.zeros(NUM_MOTORS - 1), "kp must supply one value"),
+        ],
+    )
+    def test_bad_layout_fails_before_connect(self, make_robot, field, value, error):
+        from lerobot.controllers import ControlledRobot
+
+        factory, mocks = make_robot
+        inner = factory()
+        ctrl = TokenController()
+        setattr(ctrl, field, value)
+        with (
+            patch.object(inner, "connect") as connect,
+            patch.object(inner, "set_gains") as gains,
+            patch.object(inner, "reset") as home,
+            pytest.raises(ValueError, match=error),
+        ):
+            ControlledRobot(inner, ctrl).connect()
+        connect.assert_not_called()
+        gains.assert_not_called()
+        home.assert_not_called()
+        mocks["publisher_mock"].Write.assert_not_called()
+
+    @pytest.mark.parametrize("bad_output", [False, True], ids=["short-feedback", "undeclared-arm-target"])
+    def test_bad_tick_is_stopped_before_any_target_write(self, make_robot, bad_output):
+        factory, mocks = make_robot
+        ctrl = LocomotionOnlyController()
+        robot = arm_for_publish(factory(controller=ctrl), mocks)
+        inner = g1(robot)
+        inner._lowstate = decoded_lowstate()
+        state = inner.read_state()
+        if not bad_output:
+            state = replace(state, q=state.q[:-1])
+        with (
+            patch.object(inner, "read_state", return_value=state),
+            patch.object(ctrl, "run_step", return_value={"kLeftElbow.q": 0.1}) as step,
+            patch.object(
+                inner, "write_joint_targets", side_effect=lambda *a, **kw: robot._stop.set()
+            ) as write,
+            patch.object(inner, "stop") as stop,
+        ):
+            robot._loop()
+            write.assert_not_called()
+            stop.assert_called_once()
+            assert step.called == bad_output
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.get_observation()
+        assert isinstance(err.value.__cause__, ValueError)
+
+    @pytest.mark.parametrize("model", ["gr00t", "holosoma", "sonic"])
+    @pytest.mark.parametrize("embodiment", ["g1_23", "g1_29"])
+    def test_builtin_controller_outputs_match_physical_joints(self, make_robot, model, embodiment):
+        pytest.importorskip("onnxruntime")
+        from lerobot.controllers.unitree_g1 import gr00t_locomotion, holosoma_locomotion, sonic_whole_body
+
+        session = MagicMock()
+        width = 15 if model == "gr00t" else NUM_MOTORS
+        session.run.return_value = [np.zeros((1, width), dtype=np.float32)]
+        vector = np.ones(NUM_MOTORS, dtype=np.float32)
+        if model == "gr00t":
+            with patch.object(gr00t_locomotion, "load_groot_policies", return_value=(session, session)):
+                ctrl = gr00t_locomotion.GrootLocomotionController()
+        elif model == "holosoma":
+            with patch.object(holosoma_locomotion, "load_policy", return_value=(session, vector, vector)):
+                ctrl = holosoma_locomotion.HolosomaLocomotionController()
+        else:
+            constants = (session, vector, vector, vector, vector, np.zeros(64, dtype=np.float32))
+            with patch.object(sonic_whole_body, "load_policy", return_value=constants):
+                ctrl = sonic_whole_body.SonicWholeBodyController()
+
+        factory, _ = make_robot
+        if model == "sonic" and embodiment == "g1_23":
+            with pytest.raises(ValueError, match="cannot drive required.*kWaistPitch"):
+                factory(controller=ctrl, embodiment=embodiment)
+            return
+        robot = factory(controller=ctrl, embodiment=embodiment)
+        inner = g1(robot)
+        inner._lowstate = decoded_lowstate()
+        with patch.object(
+            inner, "write_joint_targets", side_effect=lambda *a, **kw: robot._stop.set()
+        ) as write:
+            robot._loop()
+        write.assert_called_once()
+        expected = set(inner.writable_joint_names)
+        if model != "sonic":
+            expected -= inner.passthrough_features.keys()
+        assert write.call_args.args[0].keys() == expected
 
 
 class TestReadState:

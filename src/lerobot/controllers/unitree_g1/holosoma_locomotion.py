@@ -21,10 +21,11 @@ import onnxruntime as ort
 import torch
 
 from lerobot.robots.unitree_g1.g1_utils import (
+    G1_LOCOMOTION_JOINTS,
+    G1_OPTIONAL_WAIST_JOINTS,
+    G1_POLICY_JOINTS,
     REMOTE_AXES,
     REMOTE_KEYS,
-    G1_29_JointArmIndex,
-    G1_29_JointIndex,
 )
 
 from ..configs import HolosomaLocomotionConfig
@@ -82,6 +83,9 @@ class HolosomaLocomotionController(Controller):
     """Holosoma lower-body locomotion controller for Unitree G1."""
 
     control_dt = CONTROL_DT
+    state_joint_names = G1_POLICY_JOINTS
+    target_joint_names = G1_LOCOMOTION_JOINTS
+    optional_target_joint_names = G1_OPTIONAL_WAIST_JOINTS
     # Joystick velocities and buttons; the arms stay the caller's.
     action_ft = dict.fromkeys(REMOTE_KEYS, float)
     passthrough = True
@@ -147,9 +151,9 @@ class HolosomaLocomotionController(Controller):
 
         # Hide arm positions from policy (show DEFAULT_ANGLES instead)
         # This prevents policy from reacting to teleop arm movements
-        for arm_joint in G1_29_JointArmIndex:
-            qj[arm_joint.value] = DEFAULT_ANGLES[arm_joint.value]
-            dqj[arm_joint.value] = 0.0
+        arms = slice(len(G1_LOCOMOTION_JOINTS), None)
+        qj[arms] = DEFAULT_ANGLES[arms]
+        dqj[arms] = 0.0
 
         obs = self.preprocessor(
             {
@@ -194,9 +198,4 @@ class HolosomaLocomotionController(Controller):
         # Transform action back to target joint positions (first 15 joints only)
         target = self.postprocessor(torch.as_tensor(policy_action)).numpy()
 
-        action_dict = {}
-        for i in range(15):
-            motor_name = G1_29_JointIndex(i).name
-            action_dict[f"{motor_name}.q"] = float(target[i])
-
-        return action_dict
+        return dict(zip(self.target_joint_names, map(float, target), strict=True))

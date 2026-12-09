@@ -26,8 +26,8 @@ class LowLevelState:
 
     The robot decodes its transport messages into these arrays, so controllers (and the sims and
     tests feeding them) never parse robot-specific messages. Joint arrays are in the robot's
-    canonical joint order — the order of its joint enumeration (the G1's DDS slot order) — and
-    every array crossing the controller/robot boundary (gains, poses) uses the same order.
+    declared ``state_joint_names`` order. The wrapper presents q and dq in the controller's
+    declared order before calling ``run_step``.
     """
 
     q: np.ndarray
@@ -48,12 +48,27 @@ class Controller(abc.ABC):
     Each tick, ``ControlledRobot`` hands the controller the robot's latest :class:`LowLevelState`
     plus a snapshot of the last command, and writes the joint targets it returns (G1:
     ``<joint>.q``). The class attributes below are defaults; subclasses override the ones they
-    use, as class or instance attributes. Arrays are in the robot's canonical joint order (the
-    order of ``read_state().q``).
+    use, as class or instance attributes. Joint arrays, including gains and the home pose, are
+    in the controller's ``state_joint_names`` order.
     """
 
     control_dt: float
     """Control period in seconds; sets the rate of the controller thread."""
+
+    @property
+    @abc.abstractmethod
+    def state_joint_names(self) -> tuple[str, ...]:
+        """Joint keys in the order expected for q, dq and per-joint parameters."""
+        ...
+
+    @property
+    @abc.abstractmethod
+    def target_joint_names(self) -> tuple[str, ...]:
+        """Joint keys run_step can write, e.g. ``kLeftKnee.q``. Other joints are not its outputs."""
+        ...
+
+    optional_target_joint_names: frozenset[str] = frozenset()
+    """Declared targets a supported embodiment may lack; only these may be dropped."""
 
     action_ft: dict[str, type] = {}
     """The command features callers send (SONIC's 64-D token, GR00T's joystick)."""

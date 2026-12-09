@@ -26,6 +26,7 @@ from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.robots.config import RobotConfig
 from lerobot.robots.robot import Robot
 
+from ._joint_map import JointMap
 from .controller import Controller, LowLevelState
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,17 @@ class LowLevelControl(Protocol):
     """
 
     config: RobotConfig
+
+    @property
+    def state_joint_names(self) -> tuple[str, ...]:
+        """Joint keys in read_state().q/dq and hardware gain/home array order."""
+        ...
+
+    @property
+    def writable_joint_names(self) -> tuple[str, ...]:
+        """Joint keys accepted by write_joint_targets on this embodiment (not all telemetry slots)."""
+        ...
+
     control_lock: Any
     """Reentrant lock deciding who drives the joints over a span of time: one controller tick, or a
     whole reset sweep."""
@@ -101,6 +113,7 @@ class ControlledRobot(Robot):
     def __init__(self, robot: Robot, controller: Controller):
         if not isinstance(robot, LowLevelControl):
             raise TypeError(f"{robot.name} does not expose the low-level control a controller needs")
+        self._joints = JointMap(robot.state_joint_names, robot.writable_joint_names, controller)
         # Robot.__init__ is deliberately not called: it would give the wrapper its own calibration
         # state, drifting from the robot's once calibrate() runs. __getattr__ delegates instead.
         self.robot = robot
@@ -155,18 +168,26 @@ class ControlledRobot(Robot):
     def configure(self) -> None:
         self.robot.configure()
 
+    def _gains(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        return (
+            self._joints.robot_parameter(self.controller.kp, "kp"),
+            self._joints.robot_parameter(self.controller.kd, "kd"),
+        )
+
     def connect(self, calibrate: bool = True) -> None:
         """Connect the robot with the controller's gains, ease into its home pose, then start the thread."""
         if self._thread is not None:
             self._raise_if_failed()
             raise RuntimeError("Controller is already running")
-        if self.controller.kp is not None and self.controller.kd is not None:
-            self.robot.set_gains(self.controller.kp, self.controller.kd)
+        kp, kd = self._gains()
+        home = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
+        if kp is not None and kd is not None:
+            self.robot.set_gains(kp, kd)
         self.robot.connect(calibrate)
         with self.robot.control_lock:
-            if self.controller.default_angles is not None:
-                self.robot.reset(default_positions=self.controller.default_angles)
-            if self.controller.default_angles is not None or self._controller_error is not None:
+            if home is not None:
+                self.robot.reset(default_positions=home)
+            if home is not None or self._controller_error is not None:
                 self.controller.reset()
             if self._controller_error is not None:
                 # Never replay a command from a failed session on reconnect.
@@ -196,7 +217,7 @@ class ControlledRobot(Robot):
 
     def _run_ticks(self) -> None:
         control_dt = self.controller.control_dt
-        kp, kd = self.controller.kp, self.controller.kd
+        kp, kd = self._gains()
         ticks, since = 0, time.perf_counter()
         while not self._stop.is_set():
             start = time.perf_counter()
@@ -204,8 +225,8 @@ class ControlledRobot(Robot):
                 try:
                     state = self.robot.read_state()
                     if state is not None:
-                        targets = self.controller.run_step(self.command.copy(), state)
-                        self.robot.write_joint_targets(targets, kp=kp, kd=kd)
+                        targets = self.controller.run_step(self.command.copy(), self._joints.state(state))
+                        self.robot.write_joint_targets(self._joints.targets(targets), kp=kp, kd=kd)
                 except Exception as exc:
                     # Latch before releasing control: even an already queued arm write must see the fault.
                     self._controller_error = exc
@@ -253,7 +274,7 @@ class ControlledRobot(Robot):
         being cleared.
         """
         if default_positions is None:
-            default_positions = self.controller.default_angles
+            default_positions = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
         with self.robot.control_lock:
             self._raise_if_failed()
             self.robot.reset(control_dt=control_dt, default_positions=default_positions)

@@ -21,10 +21,12 @@ import onnxruntime as ort
 import torch
 
 from lerobot.robots.unitree_g1.g1_utils import (
+    G1_LOCOMOTION_JOINTS,
+    G1_OPTIONAL_WAIST_JOINTS,
+    G1_POLICY_JOINTS,
     REMOTE_AXES,
     REMOTE_BUTTONS,
     REMOTE_KEYS,
-    G1_29_JointIndex,
 )
 
 from ..configs import GrootLocomotionConfig
@@ -67,6 +69,9 @@ class GrootLocomotionController(Controller):
     """GR00T lower-body locomotion controller for the Unitree G1."""
 
     control_dt = CONTROL_DT
+    state_joint_names = G1_POLICY_JOINTS
+    target_joint_names = G1_LOCOMOTION_JOINTS
+    optional_target_joint_names = G1_OPTIONAL_WAIST_JOINTS
     # Joystick velocities and buttons; the arms stay the caller's.
     action_ft = dict.fromkeys(REMOTE_KEYS, float)
     passthrough = True
@@ -168,10 +173,4 @@ class GrootLocomotionController(Controller):
         # Transform action back to target joint positions
         target_dof_pos_15 = self.postprocessor(torch.as_tensor(self.groot_action)).numpy()
 
-        # Build action dict
-        action_dict = {}
-        for i in range(15):
-            motor_name = G1_29_JointIndex(i).name
-            action_dict[f"{motor_name}.q"] = float(target_dof_pos_15[i])
-
-        return action_dict
+        return dict(zip(self.target_joint_names, map(float, target_dof_pos_15), strict=True))

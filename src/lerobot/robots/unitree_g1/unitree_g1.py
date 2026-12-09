@@ -34,7 +34,7 @@ from ..robot import Robot
 from .config_unitree_g1 import UnitreeG1Config
 from .g1_embodiments import get_g1_embodiment
 from .g1_kinematics import G1_29_ArmIK
-from .g1_utils import NUM_MOTORS, get_gravity_orientation
+from .g1_utils import NUM_MOTORS, G1_29_JointIndex, get_gravity_orientation
 
 if TYPE_CHECKING or _unitree_sdk_available:
     from unitree_sdk2py.core.channel import (
@@ -103,6 +103,7 @@ G1_29_LowState = G1LowState
 class UnitreeG1(Robot):
     config_class = UnitreeG1Config
     name = "unitree_g1"
+    state_joint_names = tuple(f"{G1_29_JointIndex(slot).name}.q" for slot in range(NUM_MOTORS))
 
     def __init__(self, config: UnitreeG1Config) -> None:
         require_package("unitree-sdk2py", extra="unitree_g1", import_name="unitree_sdk2py")
@@ -255,6 +256,10 @@ class UnitreeG1(Robot):
     @property
     def control_lock(self) -> threading.RLock:
         return self._control_lock
+
+    @cached_property
+    def writable_joint_names(self) -> tuple[str, ...]:
+        return tuple(self.action_features)  # Only the selected embodiment's physical joints.
 
     @property
     def passthrough_features(self) -> dict[str, type]:
