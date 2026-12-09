@@ -232,6 +232,24 @@ class RecordConfig:
 """
 
 
+def check_sent_action_features(robot: Robot, dataset_features: dict[str, dict]) -> None:
+    """Reject a dataset whose actions cannot hold what ``robot.send_action()`` returns.
+
+    A robot with ``record_sent_action`` records its sent commands, which use its own
+    action space. A pipeline that stores another representation is incompatible.
+    """
+    if not robot.record_sent_action:
+        return
+    recorded = set(dataset_features.get(ACTION, {}).get("names") or [])
+    expected = set(robot.action_features)
+    if recorded != expected:
+        raise ValueError(
+            f"Robot '{robot.name}' records the actions it sent, so the dataset action names must "
+            f"match robot.action_features. Missing: {sorted(expected - recorded)}. "
+            f"Unexpected: {sorted(recorded - expected)}."
+        )
+
+
 @safe_stop_image_writer
 def record_loop(
     robot: Robot,
@@ -268,12 +286,8 @@ def record_loop(
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
     if control_time_s is None:
         raise ValueError("`control_time_s` is required: it is how long the loop runs.")
-    if dataset is not None and robot.record_sent_action:
-        recorded_names = dataset.features.get(ACTION, {}).get("names", [])
-        if set(recorded_names) != set(robot.action_features):
-            raise ValueError(
-                "Recording sent actions requires dataset action names to match robot.action_features."
-            )
+    if dataset is not None:
+        check_sent_action_features(robot, dataset.features)
 
     if timer is None:
         timer = CycleTimer(fps, records_data=dataset is not None)
@@ -417,6 +431,8 @@ def record(
             use_videos=cfg.dataset.video,
         ),
     )
+    # Fail before a dataset is created on disk or the robot is connected.
+    check_sent_action_features(robot, dataset_features)
 
     dataset = None
     listener = None

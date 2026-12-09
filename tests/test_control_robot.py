@@ -455,7 +455,7 @@ def test_record_sent_actions_rejects_another_dataset_action_space(tmp_path):
     robot.send_action = Mock()
     dataset = Mock(fps=30, features={"action": {"names": ["end_effector.x"]}})
     teleop_processor, action_processor, observation_processor = make_default_processors()
-    with pytest.raises(ValueError, match="dataset action names"):
+    with pytest.raises(ValueError, match=r"dataset action names.*Unexpected: \['end_effector\.x'\]"):
         record_loop(
             robot=robot,
             events={},
@@ -467,3 +467,35 @@ def test_record_sent_actions_rejects_another_dataset_action_space(tmp_path):
             robot_observation_processor=observation_processor,
         )
     robot.send_action.assert_not_called()
+
+
+def test_record_rejects_sent_actions_before_creating_the_dataset(tmp_path):
+    robot = make_robot_from_config(MockRobotConfig(calibration_dir=tmp_path))
+    robot.record_sent_action = True
+    robot.connect = Mock()
+    cfg = RecordConfig(
+        robot=MockRobotConfig(),
+        dataset=DatasetRecordConfig(
+            repo_id=DUMMY_REPO_ID,
+            single_task="Dummy task",
+            root=tmp_path / "record",
+            num_episodes=1,
+            episode_time_s=0.1,
+            reset_time_s=0,
+            push_to_hub=False,
+        ),
+        teleop=MockTeleopConfig(),
+        play_sounds=False,
+    )
+    # A pipeline that stores end-effector actions for a joint-space robot.
+    other_action_space = {"action": {"dtype": "float32", "shape": (1,), "names": ["end_effector.x"]}}
+    with (
+        patch("lerobot.scripts.lerobot_record.make_robot_from_config", return_value=robot),
+        patch("lerobot.scripts.lerobot_record.combine_feature_dicts", return_value=other_action_space),
+        patch("lerobot.scripts.lerobot_record.LeRobotDataset") as dataset_cls,
+        pytest.raises(ValueError, match="dataset action names"),
+    ):
+        record(cfg)
+    dataset_cls.create.assert_not_called()
+    robot.connect.assert_not_called()
+    assert not (tmp_path / "record").exists()

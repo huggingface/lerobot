@@ -52,8 +52,11 @@ class Robot(abc.ABC):
     # Mixed velocity/torque robots require their own stop implementation.
     supports_position_hold: bool = False
     # Opt in when lerobot-record should store send_action()'s returned values, e.g.
-    # clamped base velocities. Requires the dataset and robot action spaces to match.
-    # Other robots may record a pre-processor representation (e.g. end-effector actions).
+    # base velocities clamped by the driver while a keyboard requests faster speeds.
+    # send_action() must then return every key of action_features, in the same units.
+    # The value is the command sent, not a measurement of what the robot achieved.
+    # The dataset must use the robot's action space: robots whose datasets store another
+    # representation (e.g. end-effector actions turned into joints) must not opt in.
     record_sent_action: bool = False
 
     def hold(self) -> None:
