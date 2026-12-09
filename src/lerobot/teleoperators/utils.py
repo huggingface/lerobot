@@ -38,12 +38,17 @@ def make_teleoperator_from_config(
 ) -> "Teleoperator":
     # TODO(Steven): Consider just using the make_device_from_device_class for all types
     if config.type == "composite":
-        from lerobot.processor.base_input_mapping import BaseInputMappingStep
+        from lerobot.processor import BaseInputMappingStep
 
         from .composite import CompositeTeleoperator, CompositeTeleoperatorConfig
+        from .gamepad import GamepadTeleop
 
         config = cast(CompositeTeleoperatorConfig, config)
         base = make_teleoperator_from_config(config.base)
+        if isinstance(base, GamepadTeleop) and base.config.use_gripper:
+            raise ValueError("A gamepad base input requires --teleop.base.use_gripper=false.")
+        if isinstance(base, GamepadTeleop) and base.config.right_stick_axis is None:
+            base.right_stick_axis = "x"
         mapping_type = BaseInputMappingStep.get_known_choices().get(base.name)
         mapping = config.mapping
         if mapping is None:
@@ -102,10 +107,6 @@ def make_teleoperator_from_config(
         from .bi_so_leader import BiSOLeader
 
         return BiSOLeader(config)
-    elif config.type == "reachy2_teleoperator":
-        from .reachy2_teleoperator import Reachy2Teleoperator
-
-        return Reachy2Teleoperator(config)
     elif config.type == "openarm_leader":
         from .openarm_leader import OpenArmLeader
 

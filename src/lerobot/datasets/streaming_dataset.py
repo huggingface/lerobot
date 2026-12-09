@@ -30,19 +30,20 @@ import datasets
 import numpy as np
 import torch
 
-from lerobot.configs import DEFAULT_DEPTH_UNIT
-from lerobot.streaming.episode_cache import EpisodeByteCache
-from lerobot.streaming.episode_parquet import EpisodeParquetReader
-from lerobot.streaming.episode_pool import ExactCoveragePool, StreamingSamplingStrategy
-from lerobot.streaming.location import StorageLocation
-from lerobot.streaming.manifest import EpisodeVideoManifest
-from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.configs import DEFAULT_DEPTH_UNIT, StreamingSamplingStrategy
+from lerobot.streaming import (
+    EpisodeByteCache,
+    EpisodeParquetReader,
+    EpisodeVideoManifest,
+    ExactCoveragePool,
+    StorageLocation,
+)
+from lerobot.utils.constants import HF_LEROBOT_HOME, LANGUAGE_COLUMNS
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .feature_utils import check_delta_timestamps, get_delta_indices, get_hf_features_from_features
 from .io_utils import hf_transform_to_torch
-from .language import LANGUAGE_COLUMNS
 from .storage import is_bucket_root
 from .streaming_sidecar import (
     ensure_dataset_mp4_sidecar,
@@ -180,7 +181,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
     Example:
         Basic usage:
         ```python
-        from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
+        from lerobot.datasets import StreamingLeRobotDataset
 
         # Create a streaming dataset with delta timestamps
         delta_timestamps = {
@@ -242,6 +243,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         native_http_subranges: int = 1,
         sidecar_lock_timeout_s: float = 30 * 60,
         sampling_strategy: StreamingSamplingStrategy | str = StreamingSamplingStrategy.REMAINING,
+        subfolder: str | None = None,
     ) -> None:
         """Initialize an episode-scoped streaming reader.
 
@@ -320,6 +322,10 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
             sampling_strategy (`StreamingSamplingStrategy | str`, *optional*, defaults to `"remaining"`):
                 Weight episodes by remaining anchors, or draw one anchor per episode each
                 shuffled round. Neither strategy is a global uniform shuffle.
+            subfolder (`str | None`, *optional*):
+                Path of the dataset inside its Hub repository, for repositories that hold several
+                datasets. ``root`` is then the local copy of the repository and the dataset lives in
+                ``root/subfolder``. A ``data_root`` override points at the dataset itself.
         """
         super().__init__()
         if is_bucket_root(repo_id, root):
@@ -336,7 +342,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self.image_transforms = image_transforms
         self.episodes = episodes
         self.tolerance_s = tolerance_s
-        self.revision: str | None = revision if revision else CODEBASE_VERSION
         self.seed = seed
         if rng is not None:
             warnings.warn(
@@ -391,10 +396,11 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self.meta = LeRobotDatasetMetadata(
             self.repo_id,
             self._requested_root,
-            self.revision,
+            revision,
             force_cache_sync=force_cache_sync,
             repo_type=repo_type,
             token=token,
+            subfolder=subfolder,
         )
         self.root = self.meta.root
         self.revision = self.meta.revision
