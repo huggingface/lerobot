@@ -64,7 +64,8 @@ from lerobot.inference import InferenceEngine
 from lerobot.lerobot_types import RobotAction
 from lerobot.processor import robot_action_to_transition, transition_to_robot_action
 from lerobot.teleoperators import Teleoperator
-from lerobot.utils import ACTION, OBS_STR, ActionInterpolator
+from lerobot.utils import ACTION, OBS_STR
+from lerobot.utils.action_interpolator import ActionInterpolator
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame
 from lerobot.utils.keyboard_input import create_key_listener
@@ -764,6 +765,8 @@ class DAggerStrategy(RolloutStrategy):
 
         elif old_phase == DAggerPhase.PAUSED and new_phase == DAggerPhase.CORRECTING:
             logger.info("Entering correction mode - human teleop control")
+            # The policy may have moved the robot: drop targets held from the previous correction.
+            ctx.processors.teleop_action_processor.reset()
             if (
                 self.config.smooth_handover
                 and not teleop_supports_feedback(teleop)

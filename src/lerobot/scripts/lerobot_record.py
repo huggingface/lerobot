@@ -96,7 +96,6 @@ from pprint import pformat
 
 from lerobot.cameras import CameraConfig  # noqa: F401
 from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
-from lerobot.cameras.reachy2_camera import Reachy2CameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
 from lerobot.cameras.zmq import ZMQCameraConfig  # noqa: F401
 from lerobot.common.control_utils import sanity_check_dataset_robot_compatibility
@@ -114,24 +113,30 @@ from lerobot.processor import (
     RobotObservation,
     RobotProcessorPipeline,
     make_default_processors,
+    make_default_teleop_action_processor,
 )
+from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.robots import (  # noqa: F401
     Robot,
     RobotConfig,
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
+    bi_yam_follower,
     earthrover_mini_plus,
     hope_jr,
     koch_follower,
+    lekiwi,
     make_robot_from_config,
     omx_follower,
     openarm_follower,
-    reachy2,
     rebot_b601_follower,
+    sim_robot,
     so_follower,
     unitree_g1 as unitree_g1_robot,
+    yam_follower,
 )
+from lerobot.robots.utils import check_control_rate, episode_ended, start_episode
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
     TeleoperatorConfig,
@@ -139,18 +144,19 @@ from lerobot.teleoperators import (  # noqa: F401
     bi_openarm_mini,
     bi_rebot_102_leader,
     bi_so_leader,
+    composite,
+    gamepad,
     homunculus,
+    keyboard,
     koch_leader,
     make_teleoperator_from_config,
     omx_leader,
     openarm_leader,
     openarm_mini,
-    reachy2_teleoperator,
     rebot_102_leader,
     so_leader,
     unitree_g1,
 )
-from lerobot.teleoperators.keyboard import KeyboardTeleop
 from lerobot.utils.constants import ACTION, OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts
@@ -171,7 +177,6 @@ from lerobot.utils.visualization_utils import (
 class RecordConfig:
     robot: RobotConfig
     dataset: DatasetRecordConfig
-    # Teleoperator to control the robot (required)
     teleop: TeleoperatorConfig | None = None
     # Display all cameras on screen
     display_data: bool = False
@@ -239,7 +244,7 @@ def record_loop(
         RobotObservation, RobotObservation
     ],  # runs after robot
     dataset: LeRobotDataset | None = None,
-    teleop: Teleoperator | list[Teleoperator] | None = None,
+    teleop: Teleoperator | None = None,
     control_time_s: float | None = None,
     single_task: str | None = None,
     display_data: bool = False,
@@ -260,33 +265,6 @@ def record_loop(
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
     if control_time_s is None:
         raise ValueError("`control_time_s` is required: it is how long the loop runs.")
-
-    # Multi-teleop is LeKiwi-only: one arm leader plus a keyboard that drives the base.
-    multi_teleop: tuple[Teleoperator, KeyboardTeleop] | None = None
-    if isinstance(teleop, list):
-        teleop_keyboard = next((t for t in teleop if isinstance(t, KeyboardTeleop)), None)
-        teleop_arm = next(
-            (
-                t
-                for t in teleop
-                if isinstance(
-                    t,
-                    (
-                        so_leader.SO100Leader
-                        | so_leader.SO101Leader
-                        | koch_leader.KochLeader
-                        | omx_leader.OmxLeader
-                    ),
-                )
-            ),
-            None,
-        )
-
-        if not (teleop_arm and teleop_keyboard and len(teleop) == 2 and robot.name == "lekiwi_client"):
-            raise ValueError(
-                "For multi-teleop, the list must contain exactly one KeyboardTeleop and one arm teleoperator. Currently only supported for LeKiwi robot."
-            )
-        multi_teleop = (teleop_arm, teleop_keyboard)
 
     if timer is None:
         timer = CycleTimer(fps, records_data=dataset is not None)
@@ -326,16 +304,6 @@ def record_loop(
                 action_values = act_processed_teleop
                 robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
 
-            elif multi_teleop is not None:
-                arm_teleop, keyboard_teleop = multi_teleop
-                arm_action = arm_teleop.get_action()
-                arm_action = {f"arm_{k}": v for k, v in arm_action.items()}
-                keyboard_action = keyboard_teleop.get_action()
-                base_action = robot._from_keyboard_to_base_action(keyboard_action)  # type: ignore[attr-defined]
-                act = {**arm_action, **base_action} if len(base_action) > 0 else arm_action
-                act_processed_teleop = teleop_action_processor((act, obs))
-                action_values = act_processed_teleop
-                robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
             else:
                 robot_action_to_send = None
                 no_action_count += 1
@@ -377,6 +345,10 @@ def record_loop(
                     compress_images=display_compressed_images,
                 )
 
+        # End the recorded episode when the sim robot's episode ends (success, failure or step limit).
+        if dataset is not None and episode_ended(robot):
+            break
+
         timer.wait()
 
         timestamp = time.perf_counter() - start_episode_t
@@ -402,7 +374,12 @@ def record(
     )
 
     robot = make_robot_from_config(cfg.robot)
-    teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
+    check_control_rate(robot, cfg.dataset.fps, "--dataset.fps")
+    teleop = (
+        make_teleoperator_from_config(cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", ""))
+        if cfg.teleop is not None
+        else None
+    )
 
     # Fall back to identity pipelines when the caller doesn't supply processors.
     if (
@@ -414,6 +391,8 @@ def record(
         teleop_action_processor = teleop_action_processor or _t
         robot_action_processor = robot_action_processor or _r
         robot_observation_processor = robot_observation_processor or _o
+
+    teleop_action_processor = make_default_teleop_action_processor(teleop, robot, teleop_action_processor)
 
     dataset_features = combine_feature_dicts(
         aggregate_pipeline_dataset_features(
@@ -470,7 +449,7 @@ def record(
                 cfg.dataset.repo_id,
                 cfg.dataset.fps,
                 root=cfg.dataset.root,
-                robot_type=robot.name,
+                robot_type=robot.robot_type,
                 features=dataset_features,
                 use_videos=cfg.dataset.video,
                 image_writer_processes=cfg.dataset.num_image_writer_processes,
@@ -489,7 +468,13 @@ def record(
             teleop.connect()
         robot.connect()
 
-        listener, events = init_keyboard_listener()
+        reserved_keys = {
+            key
+            for step in teleop_action_processor.steps
+            if isinstance(step, KeyboardToBaseActionProcessorStep)
+            for key in (step.key_bindings or {}).values()
+        }
+        listener, events = init_keyboard_listener(reserved_keys=reserved_keys)
 
         if not cfg.dataset.streaming_encoding:
             logging.info(
@@ -500,6 +485,7 @@ def record(
             recorded_episodes = 0
             while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
                 episode_index = dataset.num_episodes
+                start_episode(robot)
                 log_say(f"Recording episode {episode_index}", cfg.play_sounds)
                 record_loop(
                     robot=robot,
@@ -570,7 +556,7 @@ def record(
 
         if robot.is_connected:
             robot.disconnect()
-        if teleop and teleop.is_connected:
+        if teleop is not None and teleop.is_connected:
             teleop.disconnect()
 
         if listener is not None:
