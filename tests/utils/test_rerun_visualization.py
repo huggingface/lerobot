@@ -357,6 +357,27 @@ def test_log_rerun_prediction_named_after_what_it_predicts(mock_rerun):
     assert {v.name for v in _views_by_kind(bp, "TimeSeriesView")} == {"observation"}
 
 
+@pytest.mark.parametrize(
+    ("dtype", "numpy_dtype"), [("bfloat16", np.float32), ("float64", np.float64), ("uint8", np.uint8)]
+)
+def test_log_rerun_prediction_tensor_dtypes(mock_rerun, dtype, numpy_dtype):
+    import torch
+
+    rv, calls, _ = mock_rerun
+    frames = torch.stack([torch.zeros(3, 4, 6), torch.ones(3, 4, 6)]).to(getattr(torch, dtype))
+    state = torch.tensor([[1, 2], [3, 4]], dtype=getattr(torch, dtype))
+    rv.log_rerun_data(
+        prediction={"observation": {"observation.images.top": frames, "observation.state": state}}
+    )
+
+    image = _obj_for(calls, "prediction.images.top").arr
+    assert image.dtype == numpy_dtype
+    np.testing.assert_array_equal(image, np.zeros((4, 6, 3), dtype=numpy_dtype))
+    np.testing.assert_array_equal(_obj_for(calls, "prediction.state").value, [1, 2])
+    assert frames.dtype == getattr(torch, dtype)
+    assert state.dtype == getattr(torch, dtype)
+
+
 def test_log_rerun_shows_the_first_env_of_a_batched_prediction(mock_rerun):
     rv, calls, _ = mock_rerun
     import torch

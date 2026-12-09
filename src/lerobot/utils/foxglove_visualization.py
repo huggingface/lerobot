@@ -27,6 +27,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+import torch
 
 from lerobot.lerobot_types import BboxAnswer, PolicyPrediction, RobotAction, RobotObservation
 
@@ -359,7 +360,10 @@ def _log_foxglove_prediction(prediction: PolicyPrediction, *, compress_images: b
     scalars: dict[str, float] = {}
     for key, value in prediction.get("observation", {}).items():
         name = key.removeprefix(OBS_PREFIX)
-        arr = value[0].numpy(force=True)
+        tensor = value[0]
+        if tensor.dtype == torch.bfloat16:
+            tensor = tensor.float()  # NumPy has no bfloat16 dtype.
+        arr = tensor.numpy(force=True)
         if arr.ndim == 1:
             scalars.update(_labeled_scalars(name, arr))
         else:

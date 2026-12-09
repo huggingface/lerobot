@@ -174,6 +174,38 @@ def test_prediction_logs_the_first_env_on_prediction_topics(monkeypatch):
     assert "/observation/images/wrist/prediction" not in logged
 
 
+@pytest.mark.parametrize(
+    ("dtype", "numpy_dtype"), [("bfloat16", np.float32), ("float64", np.float64), ("uint8", np.uint8)]
+)
+def test_prediction_tensor_dtypes(monkeypatch, dtype, numpy_dtype):
+    import sys
+    from types import SimpleNamespace
+
+    import torch
+
+    logged = {}
+    monkeypatch.setitem(sys.modules, "foxglove", SimpleNamespace())
+    monkeypatch.setattr(fv.log_foxglove_data, "channels", {}, raising=False)
+    monkeypatch.setattr(fv, "_log_foxglove_image", lambda topic, name, arr, **k: logged.update({topic: arr}))
+    monkeypatch.setattr(
+        fv, "_log_foxglove_scalars", lambda topic, values, **k: logged.update({topic: values})
+    )
+    frames = torch.stack([torch.zeros(3, 4, 6), torch.ones(3, 4, 6)]).to(getattr(torch, dtype))
+    state = torch.tensor([[1, 2], [3, 4]], dtype=getattr(torch, dtype))
+    fv._log_foxglove_prediction(
+        {"observation": {"observation.images.top": frames, "observation.state": state}},
+        compress_images=False,
+        log_time=0,
+    )
+
+    image = logged["/prediction/images/top"]
+    assert image.dtype == numpy_dtype
+    np.testing.assert_array_equal(image, np.zeros((3, 4, 6), dtype=numpy_dtype))
+    assert logged["/prediction/state"] == {"state_0": 1.0, "state_1": 2.0}
+    assert frames.dtype == getattr(torch, dtype)
+    assert state.dtype == getattr(torch, dtype)
+
+
 @pytest.mark.viz
 def test_dataset_playback_logs_each_score_on_its_own_topic(monkeypatch):
     pytest.importorskip("foxglove")

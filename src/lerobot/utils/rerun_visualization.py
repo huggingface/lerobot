@@ -24,6 +24,7 @@ import numbers
 import os
 
 import numpy as np
+import torch
 
 from lerobot.configs import DEPTH_MILLIMETER_UNIT, infer_depth_unit
 from lerobot.lerobot_types import PolicyPrediction, RobotAction, RobotObservation
@@ -188,7 +189,10 @@ def _log_prediction(
     """
     for key, value in prediction.get("observation", {}).items():
         path = f"{PREDICTION}.{key.removeprefix(OBS_PREFIX)}"
-        arr = value[0].numpy(force=True)
+        tensor = value[0]
+        if tensor.dtype == torch.bfloat16:
+            tensor = tensor.float()  # NumPy has no bfloat16 dtype.
+        arr = tensor.numpy(force=True)
         if arr.ndim == 1:
             rr.log(path, rr.Scalars(arr.astype(float)))
             observation_paths.add(path)
