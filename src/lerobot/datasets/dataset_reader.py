@@ -39,9 +39,9 @@ from .utils import delta_window, resolve_episode_indices, shift_timestamps, task
 from .video_utils import (
     apply_rgb_transforms,
     convert_image_depth_units,
+    decode_depth_video_frames,
     decode_video_frames,
     depth_encoder_configs,
-    dequantize_depth_frames,
     image_depth_units,
 )
 
@@ -436,17 +436,21 @@ class DatasetReader(BaseDatasetReader):
         def _decode_single(vid_key: str, query_ts: list[float]) -> tuple[str, torch.Tensor]:
             shifted_query_ts = shift_timestamps(query_ts, ep[f"videos/{vid_key}/from_timestamp"])
             video_path = self.root / self._meta.get_video_file_path(ep_idx, vid_key)
-            frames = decode_video_frames(
-                video_path,
-                shifted_query_ts,
-                self._tolerance_s,
-                self._video_backend,
-                return_uint8=self._return_uint8,
-                is_depth=vid_key in self._meta.depth_keys,
-            )
             if vid_key in self._meta.depth_keys:
-                frames = dequantize_depth_frames(
-                    frames, self._depth_encoder_configs[vid_key], self._depth_output_unit
+                frames = decode_depth_video_frames(
+                    video_path,
+                    shifted_query_ts,
+                    self._tolerance_s,
+                    self._depth_encoder_configs[vid_key],
+                    self._depth_output_unit,
+                )
+            else:
+                frames = decode_video_frames(
+                    video_path,
+                    shifted_query_ts,
+                    self._tolerance_s,
+                    self._video_backend,
+                    return_uint8=self._return_uint8,
                 )
             return vid_key, frames.squeeze(0)
 

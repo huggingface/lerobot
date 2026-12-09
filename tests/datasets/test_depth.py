@@ -11,6 +11,7 @@ Depth metadata detection on ``LeRobotDatasetMetadata.depth_keys`` lives in
 ``test_video_encoding.py``.
 """
 
+import io
 from pathlib import Path
 
 import pytest
@@ -20,9 +21,10 @@ pytest.importorskip("av", reason="av is required (install lerobot[dataset])")
 import av
 import numpy as np
 import PIL.Image
+import pyarrow.parquet as pq
 import torch
 
-from lerobot.configs import DepthEncoderConfig
+from lerobot.configs import DepthEncoderConfig, legacy_depth_encoder
 from lerobot.configs.video import (
     DEFAULT_DEPTH_MAX,
     DEFAULT_DEPTH_MIN,
@@ -30,7 +32,7 @@ from lerobot.configs.video import (
     DEPTH_MILLIMETER_UNIT,
     DEPTH_QMAX,
 )
-from lerobot.datasets.depth_utils import dequantize_depth, quantize_depth
+from lerobot.datasets.depth_utils import depth_to_uint16_mm, dequantize_depth, quantize_depth
 from lerobot.datasets.image_writer import image_array_to_pil_image, write_image
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
@@ -202,8 +204,8 @@ class TestFeatureFileRouting:
 
     NUM_FRAMES = 5
 
-    def test_image_mode_depth_tiff_rgb_png(self, tmp_path, features_factory):
-        """Without video encoding: depth → .tiff, RGB → .png."""
+    def test_image_mode_uint16_depth_png_rgb_png(self, tmp_path, features_factory):
+        """Without video encoding: uint16 depth → .png, RGB → .png."""
         features = features_factory(camera_features=DUMMY_CAMERA_FEATURES_WITH_DEPTH, use_videos=False)
         dataset = LeRobotDataset.create(
             repo_id=DUMMY_REPO_ID,
@@ -216,7 +218,7 @@ class TestFeatureFileRouting:
         add_frames(dataset, num_frames=self.NUM_FRAMES)
 
         buf = dataset.writer.episode_buffer
-        assert all(Path(p).suffix == ".tiff" for p in buf[DEPTH_KEY])
+        assert all(Path(p).suffix == ".png" for p in buf[DEPTH_KEY])
         assert all(Path(p).suffix == ".png" for p in buf[RGB_KEY])
 
         dataset.save_episode()
@@ -322,3 +324,143 @@ class TestDepthUnitMetadata:
         reference_depth = read_dataset[int(stream_item["index"])][DEPTH_KEY]
         assert torch.allclose(stream_depth, reference_depth)
         assert torch.allclose(stream_depth, torch.full_like(stream_depth, expected), rtol=0.05)
+
+
+# ─── 16-bit depth storage ─────────────────────────────────────────────
+
+_SH, _SW, _SN = 48, 64, 4
+STORAGE_KEY = "observation.images.depth"
+
+
+def _storage_features(dtype: str) -> dict:
+    return {
+        STORAGE_KEY: {
+            "dtype": dtype,
+            "shape": (_SH, _SW, 1),
+            "names": ["height", "width", "channels"],
+            "info": {"is_depth_map": True},
+        }
+    }
+
+
+def _mm_frames(offset: int = 0) -> list[np.ndarray]:
+    """uint16 depth in mm from 0.8 to 9 m, with a block of holes (0)."""
+    ramp = np.linspace(800, 9000, _SH * _SW).reshape(_SH, _SW, 1)
+    frames = []
+    for t in range(_SN):
+        frame = (ramp + 37 * t + offset).astype(np.uint16)
+        frame[:4, :4] = 0
+        frames.append(frame)
+    return frames
+
+
+def _record_depth(
+    root: Path, frames: list[np.ndarray], dtype: str = "video", **create_kwargs
+) -> LeRobotDataset:
+    dataset = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID,
+        fps=DEFAULT_FPS,
+        features=_storage_features(dtype),
+        root=root,
+        use_videos=dtype == "video",
+        **create_kwargs,
+    )
+    for frame in frames:
+        dataset.add_frame({STORAGE_KEY: frame, "task": "test"})
+    dataset.save_episode()
+    dataset.finalize()
+    return dataset
+
+
+def _read_depth(root: Path) -> np.ndarray:
+    reader = LeRobotDataset(repo_id=DUMMY_REPO_ID, root=root)
+    return np.stack([reader[i][STORAGE_KEY].squeeze().numpy() for i in range(len(reader))])
+
+
+def _has_encoder(name: str) -> bool:
+    try:
+        av.codec.Codec(name, "w")
+    except Exception:
+        return False
+    return True
+
+
+require_hevc = pytest.mark.skipif(not _has_encoder("libx265"), reason="HEVC encoder (libx265) unavailable")
+
+
+class TestDepthEncoderConfigDefaults:
+    def test_quantization_params_ignored_for_16_bit(self, caplog):
+        with caplog.at_level("WARNING"):
+            cfg = DepthEncoderConfig(depth_max=5.0, use_log=False)
+        assert cfg.depth_max is None and cfg.use_log is None
+        assert "ignored" in caplog.text
+
+    def test_lower_bit_depth_fills_legacy_parameters(self):
+        cfg = DepthEncoderConfig(pix_fmt="gray12le", depth_max=5.0)
+        assert cfg.is_quantized
+        assert (cfg.depth_min, cfg.depth_max, cfg.shift, cfg.use_log) == (
+            DEFAULT_DEPTH_MIN,
+            5.0,
+            3.5,
+            True,
+        )
+
+
+class TestDepthToUint16Mm:
+    def test_uint16_passthrough(self):
+        depth = np.arange(65536, dtype=np.uint16).reshape(256, 256)
+        assert depth_to_uint16_mm(depth) is depth
+
+    def test_float_metres_round_to_mm_and_invalid_values_become_holes(self):
+        depth = np.array([[1.2344, 1.2346, 0.0, np.nan, np.inf, -np.inf, -1.0, 70.0]], dtype=np.float32)
+        np.testing.assert_array_equal(
+            depth_to_uint16_mm(depth), np.array([[1234, 1235, 0, 0, 0, 0, 0, 65535]], dtype=np.uint16)
+        )
+
+
+class TestDepthStorage:
+    def test_uint16_video_is_lossless(self, tmp_path):
+        frames = _mm_frames()
+        _record_depth(tmp_path / "ds", frames)
+
+        np.testing.assert_array_equal(_read_depth(tmp_path / "ds"), np.stack(frames).squeeze(-1))
+
+    def test_float_video_is_stored_in_mm(self, tmp_path, caplog):
+        metres = [(frame / 1000.0).astype(np.float32) for frame in _mm_frames()]
+        with caplog.at_level("WARNING"):
+            _record_depth(tmp_path / "ds", metres)
+        assert "float depth is stored in the video as uint16 millimetres" in caplog.text
+
+        decoded = _read_depth(tmp_path / "ds")
+        np.testing.assert_allclose(decoded, np.stack(metres).squeeze(-1) * 1000.0, atol=0.5 + 1e-3)
+
+    @require_hevc
+    def test_legacy_encoder_quantizes_with_warning(self, tmp_path, caplog):
+        frames = _mm_frames()
+        with caplog.at_level("WARNING"):
+            _record_depth(tmp_path / "ds", frames, depth_encoder=legacy_depth_encoder())
+        assert "this is lossy" in caplog.text
+
+        decoded = _read_depth(tmp_path / "ds")
+        valid = np.stack(frames).squeeze(-1) > 0
+        # 12-bit log codes over 0.01-10 m: steps up to 4.4 mm at 10 m.
+        assert np.abs(decoded - np.stack(frames).squeeze(-1))[valid].max() <= 2.5
+
+    def test_uint16_images_are_stored_as_png16(self, tmp_path):
+        frames = _mm_frames()
+        _record_depth(tmp_path / "ds", frames, dtype="image")
+
+        assert _stored_image_format(tmp_path / "ds") == ("PNG", "I;16")
+        np.testing.assert_array_equal(_read_depth(tmp_path / "ds"), np.stack(frames).squeeze(-1))
+
+    def test_float_images_stay_tiff(self, tmp_path):
+        metres = [(frame / 1000.0).astype(np.float32) for frame in _mm_frames()]
+        _record_depth(tmp_path / "ds", metres, dtype="image")
+
+        assert _stored_image_format(tmp_path / "ds")[0] == "TIFF"
+
+
+def _stored_image_format(root: Path) -> tuple[str, str]:
+    table = pq.read_table(next((root / "data").rglob("*.parquet")), columns=[STORAGE_KEY])
+    with PIL.Image.open(io.BytesIO(table.column(STORAGE_KEY)[0].as_py()["bytes"])) as img:
+        return img.format, img.mode

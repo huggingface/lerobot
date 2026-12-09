@@ -21,7 +21,7 @@ Checks degrade to a no-op when the target codec isn't available locally.
 
 import functools
 import logging
-from typing import Any
+from typing import Any, Protocol
 
 import av
 import numpy as np
@@ -61,6 +61,12 @@ def get_pix_fmt_channels(pix_fmt: str) -> int:
 
 
 @functools.cache
+def get_pix_fmt_bits(pix_fmt: str) -> int:
+    """Return the bit depth of the first component of *pix_fmt* (e.g. 16 for ``gray16le``)."""
+    return av.VideoFormat(pix_fmt).components[0].bits
+
+
+@functools.cache
 def get_codec(vcodec: str) -> av.codec.Codec | None:
     """PyAV write-mode ``Codec`` for *vcodec*, or ``None`` if unavailable."""
     try:
@@ -69,13 +75,40 @@ def get_codec(vcodec: str) -> av.codec.Codec | None:
         return None
 
 
+class _Named(Protocol):
+    name: str
+
+
+class _CodecOption(Protocol):
+    """Attributes shared by ``av.option.Option`` and PyAV 18.1's ``CodecOption``."""
+
+    name: str
+    min: int | float
+    max: int | float
+    type: _Named
+    choices: tuple[_Named, ...] | None
+
+
 @functools.cache
-def _get_codec_options_by_name(vcodec: str) -> dict[str, av.option.Option]:
-    """Private-option name → PyAV ``Option`` for *vcodec* (empty if unavailable)."""
+def _get_codec_options_by_name(vcodec: str) -> dict[str, _CodecOption] | None:
+    """Private-option name → PyAV option object for *vcodec*.
+
+    Returns an empty dict when the codec is unavailable, and ``None`` when this PyAV
+    release can't list codec options. The introspection API moved across releases:
+    ``Codec.descriptor.options`` up to PyAV 17.0, nothing in 17.1 and 18.0, and
+    ``CodecContext.supported_options.private`` from 18.1 on. Option objects expose the
+    same ``name`` / ``type.name`` / ``min`` / ``max`` / ``choices`` attributes in both cases.
+    """
     codec = get_codec(vcodec)
     if codec is None:
         return {}
-    return {opt.name: opt for opt in codec.descriptor.options}
+    descriptor = getattr(codec, "descriptor", None)
+    if descriptor is not None:
+        return {opt.name: opt for opt in descriptor.options}
+    supported = getattr(codec.create(), "supported_options", None)
+    if supported is not None:
+        return {opt.name: opt for opt in supported.private}
+    return None
 
 
 @functools.cache
@@ -105,7 +138,7 @@ def detect_available_encoders_pyav(encoders: list[str] | str) -> list[str]:
     return available
 
 
-def _check_option_value(vcodec: str, label: str, value: Any, opt: av.option.Option) -> None:
+def _check_option_value(vcodec: str, label: str, value: Any, opt: _CodecOption) -> None:
     """Range-check numeric *value* and choice-check string *value* against *opt*."""
     type_name = opt.type.name
     if type_name in FFMPEG_NUMERIC_OPTION_TYPES:
@@ -184,6 +217,9 @@ def _check_pix_fmt_channels(pix_fmt: str, channels: int) -> None:
 def _check_codec_options(vcodec: str, codec_options: dict[str, Any]) -> None:
     """Validate merged encoder options (typed) against the codec's published AVOptions."""
     supported_options = _get_codec_options_by_name(vcodec)
+    if supported_options is None:
+        logger.debug("This PyAV release can't list codec options; skipping option checks for %r", vcodec)
+        supported_options = {}
     for key, value in codec_options.items():
         # GOP size is not a codec-specific option, it has to be validated separately.
         if key == "g":
@@ -212,8 +248,7 @@ def check_video_encoder_parameters_pyav(
     Raises:
         ValueError: on the first incompatibility encountered.
     """
-    options = _get_codec_options_by_name(vcodec)
-    if not options:
+    if get_codec(vcodec) is None:
         raise ValueError(f"Codec {vcodec!r} is not available in the bundled FFmpeg build")
     _check_pixel_format(vcodec, pix_fmt)
     if channels is not None:

@@ -40,6 +40,7 @@ import torch
 from tqdm import tqdm
 
 from lerobot.configs import (
+    DEPTH_ENCODER_INFO_KEYS,
     DepthEncoderConfig,
     RGBEncoderConfig,
     VideoEncoderConfig,
@@ -47,7 +48,6 @@ from lerobot.configs import (
     encoder_config_from_video_info,
     rgb_encoder_defaults,
 )
-from lerobot.configs.video import DEPTH_ENCODER_INFO_KEYS
 from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME, OBS_IMAGE, OBS_STATE
 from lerobot.utils.utils import flatten_dict
 
@@ -68,6 +68,7 @@ from .io_utils import (
     write_tasks,
 )
 from .lerobot_dataset import LeRobotDataset
+from .pyav_utils import get_pix_fmt_bits
 from .utils import (
     DATA_DIR,
     DEFAULT_CHUNK_SIZE,
@@ -81,6 +82,7 @@ from .utils import (
 )
 from .video_utils import (
     encode_video_frames,
+    get_video_info,
     reencode_video,
 )
 
@@ -1373,7 +1375,12 @@ def _save_episode_images_for_video(
     # Define function to save a single image
     def save_single_image(i_item_tuple):
         i, item = i_item_tuple
-        write_image(item[img_key], imgs_dir / frame_pattern.format(frame_index=i))
+        name = (
+            frame_pattern.format(frame_index=i, suffix=".tiff")
+            if is_depth
+            else frame_pattern.format(frame_index=i)
+        )
+        write_image(item[img_key], imgs_dir / name)
         return i
 
     items = list(enumerate(episode_dataset))
@@ -1414,7 +1421,13 @@ def _save_batch_episodes_images(
     # Defined once outside the loop to avoid repeated closure creation
     def save_single_image(i_item_tuple, base_frame_idx, img_key_param):
         i, item = i_item_tuple
-        write_image(item[img_key_param], imgs_dir / frame_pattern.format(frame_index=base_frame_idx + i))
+        frame_index = base_frame_idx + i
+        name = (
+            frame_pattern.format(frame_index=frame_index, suffix=".tiff")
+            if is_depth
+            else frame_pattern.format(frame_index=frame_index)
+        )
+        write_image(item[img_key_param], imgs_dir / name)
         return i
 
     episode_durations = []
@@ -1548,7 +1561,12 @@ def _estimate_frame_size_via_calibration(
         is_depth = img_key in dataset.meta.depth_keys
         frame_pattern = DEPTH_FILE_PATTERN if is_depth else IMAGE_FILE_PATTERN
         for i, idx in enumerate(sample_indices):
-            write_image(hf_dataset[idx][img_key], calibration_dir / frame_pattern.format(frame_index=i))
+            name = (
+                frame_pattern.format(frame_index=i, suffix=".tiff")
+                if is_depth
+                else frame_pattern.format(frame_index=i)
+            )
+            write_image(hf_dataset[idx][img_key], calibration_dir / name)
 
         # Encode calibration video
         calibration_video_path = calibration_dir / "calibration.mp4"
@@ -2148,6 +2166,27 @@ def convert_image_to_video_dataset(
     return LeRobotDataset(repo_id=repo_id, root=output_dir)
 
 
+def _depth_bit_depth_preserved(video_key: str, paths: list[Path], target_encoder: VideoEncoderConfig) -> bool:
+    """Whether every depth video in *paths* already has the bit depth of *target_encoder*.
+
+    Re-encoding transcodes the stored codes: 16-bit codes are millimetres, lower bit depths are
+    quantized codes described by the recorded quantization parameters. Changing the bit depth would
+    rescale the codes and silently change their meaning, so such keys are skipped.
+    """
+    target_bits = get_pix_fmt_bits(target_encoder.pix_fmt)
+    for path in paths:
+        source_pix_fmt = get_video_info(path)["video.pix_fmt"]
+        if get_pix_fmt_bits(source_pix_fmt) != target_bits:
+            logger.warning(
+                f"Skipping re-encoding of depth video '{video_key}': {path.name} stores "
+                f"{get_pix_fmt_bits(source_pix_fmt)}-bit depth ({source_pix_fmt}) and {target_encoder.pix_fmt!r} "
+                f"has {target_bits} bits. Changing the bit depth of depth videos is not supported by "
+                f"re-encoding; use a depth encoder with pix_fmt={source_pix_fmt!r}."
+            )
+            return False
+    return True
+
+
 def _reencode_video_worker(args: tuple) -> Path:
     """Picklable worker for :func:`reencode_dataset`'s process pool."""
     video_path, video_encoder, encoder_threads = args
@@ -2205,7 +2244,12 @@ def reencode_dataset(
         if target_encoder is None:
             logger.info(f"No encoder provided for {video_key} video. Skipping re-encoding.")
         elif current_encoder != target_encoder:
-            video_keys_paths_dict[video_key] = list((meta.root / VIDEO_DIR / video_key).rglob("*.mp4"))
+            paths = list((meta.root / VIDEO_DIR / video_key).rglob("*.mp4"))
+            if video_key in meta.depth_keys and not _depth_bit_depth_preserved(
+                video_key, paths, target_encoder
+            ):
+                continue
+            video_keys_paths_dict[video_key] = paths
             video_keys_encoders_dict[video_key] = target_encoder
         else:
             logger.info(f"{video_key} videos are already encoded with {target_encoder}. Nothing to do.")

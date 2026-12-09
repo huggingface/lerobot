@@ -29,7 +29,7 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 import pandas as pd
 import pyarrow.parquet as pq
 
-from lerobot.configs import DepthEncoderConfig, RGBEncoderConfig
+from lerobot.configs import DepthEncoderConfig, RGBEncoderConfig, legacy_depth_encoder
 from lerobot.datasets.dataset_tools import (
     _drop_stale_episode_feature_columns,
     _fractions_to_episode_indices,
@@ -1837,6 +1837,28 @@ def test_reencode_dataset_depth_uses_depth_encoder(tmp_path, empty_lerobot_datas
     assert DepthEncoderConfig.from_video_info(depth_info) == target_cfg
     # ... while preserving the depth marker.
     assert depth_info["is_depth_map"] is True
+
+
+@require_hevc
+def test_reencode_dataset_skips_depth_bit_depth_changes(tmp_path, empty_lerobot_dataset_factory, caplog):
+    """Re-encoding 12-bit quantized depth to 16-bit would rescale the codes: the key is skipped."""
+    dataset = empty_lerobot_dataset_factory(
+        root=tmp_path / "ds",
+        features=DUMMY_DEPTH_FEATURES,
+        use_videos=True,
+        depth_encoder=legacy_depth_encoder(),
+    )
+    add_frames(dataset, num_frames=4)
+    dataset.save_episode()
+    dataset.finalize()
+    video_path = next((dataset.root / "videos").rglob("*.mp4"))
+    original_bytes = video_path.read_bytes()
+
+    with caplog.at_level("WARNING"):
+        reencode_dataset(dataset, depth_encoder=DepthEncoderConfig(), num_workers=0)
+
+    assert "Changing the bit depth of depth videos is not supported" in caplog.text
+    assert video_path.read_bytes() == original_bytes
 
 
 @require_libsvtav1

@@ -57,9 +57,8 @@ from .utils import (
 from .video_utils import (
     apply_rgb_transforms,
     convert_image_depth_units,
-    decode_video_frames_pyav,
+    decode_depth_video_frames,
     depth_encoder_configs,
-    dequantize_depth_frames,
     image_depth_units,
     normalize_rgb_frames,
 )
@@ -912,15 +911,12 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 )
                 if video_key in self.meta.depth_keys:
                     source_start = video_cache.manifest.lookup(episode_index, video_key).source_start_pts
-                    frames = decode_video_frames_pyav(
+                    frames = decode_depth_video_frames(
                         io.BytesIO(video_cache.get_bytes(episode_index, video_key)),
                         [timestamp - source_start for timestamp in query_timestamps],
                         self.tolerance_s,
-                        return_uint8=False,
-                        is_depth=True,
-                    )
-                    frames = dequantize_depth_frames(
-                        frames, self._depth_encoder_configs[video_key], self._depth_output_unit
+                        self._depth_encoder_configs[video_key],
+                        self._depth_output_unit,
                     )
                 else:
                     frames = normalize_rgb_frames(

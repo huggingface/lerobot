@@ -48,6 +48,7 @@ from .video import (
     encoder_config_from_video_info,
     infer_depth_unit,
     is_depth_map,
+    legacy_depth_encoder,
     rgb_encoder_defaults,
 )
 
@@ -73,6 +74,7 @@ __all__ = [
     # Defaults
     "rgb_encoder_defaults",
     "depth_encoder_defaults",
+    "legacy_depth_encoder",
     # Factories
     "encoder_config_from_video_info",
     "infer_depth_unit",

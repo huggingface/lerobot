@@ -51,7 +51,6 @@ if TYPE_CHECKING or _lancedb_available:
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader
-from .depth_utils import dequantize_depth
 from .feature_utils import check_delta_timestamps, get_delta_indices
 
 # Re-exported: storage.py resolves localize_root on this module; the others are
@@ -75,7 +74,7 @@ from .lance_utils import (  # noqa: F401
     to_lance_column,
 )
 from .utils import resolve_episode_indices
-from .video_utils import FrameTimestampError, decode_video_frames_pyav
+from .video_utils import FrameTimestampError, decode_depth_video_frames
 
 # Per-call limits for multi-sample RGB decoding within each DataLoader worker.
 # Concurrent file decodes have independent budgets; final sample outputs,
@@ -778,17 +777,12 @@ class LanceDatasetReader(BaseDatasetReader):
     def _decode_depth_frames(self, source, shifted_ts: list[float], file_key: tuple) -> torch.Tensor:
         """Decode and dequantize to (N, C, H, W), preserving timestamp order and the time axis."""
         source.seek(0)
-        frames = decode_video_frames_pyav(
-            source, shifted_ts, self.tolerance_s, return_uint8=False, is_depth=True
-        )
-        config = self._depth_encoder_configs[file_key[0]]
-        return dequantize_depth(
-            frames,
-            depth_min=config.depth_min,
-            depth_max=config.depth_max,
-            shift=config.shift,
-            use_log=config.use_log,
-            output_unit=self._depth_output_unit,
+        return decode_depth_video_frames(
+            source,
+            shifted_ts,
+            self.tolerance_s,
+            self._depth_encoder_configs[file_key[0]],
+            self._depth_output_unit,
         )
 
     def _decode_depth_file_requests(
