@@ -232,16 +232,6 @@ class RecordConfig:
 """
 
 
-def _check_sent_action_names(robot: Robot, dataset_features: dict[str, dict]) -> None:
-    """Sent commands must use the dataset's action names."""
-    if robot.record_sent_action and set(dataset_features.get(ACTION, {}).get("names") or []) != set(
-        robot.action_features
-    ):
-        raise ValueError(
-            "Recording sent commands requires dataset action names to match robot.action_features."
-        )
-
-
 @safe_stop_image_writer
 def record_loop(
     robot: Robot,
@@ -278,8 +268,6 @@ def record_loop(
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
     if control_time_s is None:
         raise ValueError("`control_time_s` is required: it is how long the loop runs.")
-    if dataset is not None:
-        _check_sent_action_names(robot, dataset.features)
 
     if timer is None:
         timer = CycleTimer(fps, records_data=dataset is not None)
@@ -423,8 +411,6 @@ def record(
             use_videos=cfg.dataset.video,
         ),
     )
-    # Fail before a dataset is created on disk or the robot is connected.
-    _check_sent_action_names(robot, dataset_features)
 
     dataset = None
     listener = None
