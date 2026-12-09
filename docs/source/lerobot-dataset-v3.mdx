@@ -366,6 +366,18 @@ python -m lerobot.scripts.convert_dataset_v21_to_v30 --repo-id=<HF_USER/DATASET_
 - Aggregates mp4 files: `episode_000000.mp4`, `episode_000001.mp4`, … → **`file-000.mp4`**, …
 - Updates `meta/episodes/*` (chunked Parquet) with per‑episode lengths, tasks, and byte/frame offsets.
 
+## Custom episode metadata
+
+Pass episode-level values, such as the mass of an object or the surface material, when you save the episode.
+
+```python
+dataset.save_episode(episode_metadata={"object_mass_kg": 0.25, "surface": "wood"})
+```
+
+These values are stored once per episode in `meta/episodes/`, alongside built-in episode metadata. The names and scalar types must match the first episode on every subsequent save, including after resuming. Supported values are UTF-8 strings, booleans, signed 64-bit integers, and finite floats. Names must be valid UTF-8, non-empty, and cannot contain `/`.
+
+After finalizing and reopening the dataset, read a value from `dataset.meta.episodes[episode_index]["custom/object_mass_kg"]`. Datasets can be merged when their custom episode metadata has the same names and types.
+
 ## Common Issues
 
 ### Always call `finalize()` before pushing

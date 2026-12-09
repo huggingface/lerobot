@@ -29,7 +29,7 @@ from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig, RGBEncoderCo
 from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
-from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
+from .dataset_metadata import CODEBASE_VERSION, EpisodeMetadataValue, LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader, DatasetReader
 from .dataset_writer import DatasetWriter
 from .storage import (
@@ -531,7 +531,13 @@ class LeRobotDataset(torch.utils.data.Dataset):
         """
         self._require_writer("add_frame").add_frame(frame)
 
-    def save_episode(self, episode_data: dict | None = None, parallel_encoding: bool = True) -> None:
+    def save_episode(
+        self,
+        episode_data: dict | None = None,
+        parallel_encoding: bool = True,
+        *,
+        episode_metadata: Mapping[str, EpisodeMetadataValue] | None = None,
+    ) -> None:
         """Save the current episode buffer to disk.
 
         Delegates to :meth:`DatasetWriter.save_episode`. Encodes videos, writes
@@ -542,11 +548,18 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 internal episode buffer populated by :meth:`add_frame`.
             parallel_encoding: If ``True`` and multiple cameras exist, encode
                 videos in parallel using a process pool.
+            episode_metadata: Optional UTF-8 string, boolean, signed 64-bit integer, or finite
+                float values stored as ``custom/<name>`` columns in episode metadata. Names must
+                be valid UTF-8 and cannot contain a slash. The first episode establishes the names
+                and types for all later episodes, including after resuming.
 
         Raises:
             RuntimeError: If the dataset is read-only (no writer).
+            ValueError: If custom episode metadata is invalid or differs from the established schema.
         """
-        self._require_writer("save_episode").save_episode(episode_data, parallel_encoding)
+        self._require_writer("save_episode").save_episode(
+            episode_data, parallel_encoding, episode_metadata=episode_metadata
+        )
 
     def clear_episode_buffer(self, delete_images: bool = True) -> None:
         """Discard the current episode buffer without saving.

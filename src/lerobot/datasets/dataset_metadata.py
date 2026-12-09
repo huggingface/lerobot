@@ -15,7 +15,8 @@
 # limitations under the License.
 import contextlib
 import logging
-from collections.abc import Callable, Iterable
+import math
+from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from pathlib import Path
 from typing import Literal
@@ -62,6 +63,9 @@ from .video_utils import get_video_info
 logger = logging.getLogger(__name__)
 
 CODEBASE_VERSION = "v3.0"
+CUSTOM_EPISODE_METADATA_PREFIX = "custom/"
+
+type EpisodeMetadataValue = str | bool | int | float
 
 
 class LeRobotDatasetMetadata:
@@ -568,6 +572,48 @@ class LeRobotDatasetMetadata:
         if len(new_tasks) > 0:
             # Update on disk
             write_tasks(self.tasks, self.root)
+
+    def _prepare_custom_episode_metadata(
+        self, metadata: Mapping[str, EpisodeMetadataValue] | None
+    ) -> dict[str, EpisodeMetadataValue]:
+        """Validate and prefix caller metadata before writing frames or mutating the episode buffer."""
+        columns = {}
+        for name, value in (metadata or {}).items():
+            if not isinstance(name, str) or not name.strip() or "/" in name:
+                raise ValueError(f"Invalid episode metadata name {name!r}: use a non-empty name without '/'.")
+            if type(value) not in (str, bool, int, float):
+                raise ValueError(
+                    f"Episode metadata field {name!r} must be a str, bool, int, or float scalar."
+                )
+            if type(value) is int and not -(2**63) <= value < 2**63:
+                raise ValueError(f"Episode metadata field {name!r} must fit in a signed 64-bit integer.")
+            if type(value) is float and not math.isfinite(value):
+                raise ValueError(f"Episode metadata field {name!r} must be a finite float.")
+            try:
+                name.encode("utf-8")
+                if isinstance(value, str):
+                    value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    f"Episode metadata field {name!r} must have a valid UTF-8 name and string value."
+                ) from exc
+            columns[f"{CUSTOM_EPISODE_METADATA_PREFIX}{name}"] = value
+
+        if self.latest_episode is not None:
+            previous = {name: value[0] for name, value in self.latest_episode.items()}
+        elif self.episodes is not None and len(self.episodes) > 0:
+            previous = self.episodes[0]
+        else:
+            return columns
+
+        expected_types = {
+            name: type(value)
+            for name, value in previous.items()
+            if name.startswith(CUSTOM_EPISODE_METADATA_PREFIX)
+        }
+        if {name: type(value) for name, value in columns.items()} != expected_types:
+            raise ValueError("Every episode must use the same names and types for custom episode metadata.")
+        return columns
 
     def _save_episode_metadata(self, episode_dict: dict) -> None:
         """Buffer episode metadata and write to parquet in batches for efficiency.

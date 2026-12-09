@@ -57,7 +57,7 @@ from .compute_stats import (
     compute_episode_stats,
     compute_relative_action_stats,
 )
-from .dataset_metadata import LeRobotDatasetMetadata
+from .dataset_metadata import CUSTOM_EPISODE_METADATA_PREFIX, LeRobotDatasetMetadata
 from .dataset_reader import DatasetReader
 from .image_writer import write_image
 from .io_utils import (
@@ -1067,6 +1067,11 @@ def _copy_and_reindex_episodes_metadata(
             "length": src_episode["length"],
         }
         episode_dict.update(episode_meta)
+        episode_dict.update(
+            (name, value)
+            for name, value in src_episode.items()
+            if name.startswith(CUSTOM_EPISODE_METADATA_PREFIX)
+        )
         episode_dict.update(flatten_dict({"stats": episode_stats}))
         dst_meta._save_episode_metadata(episode_dict)
 
@@ -2018,6 +2023,11 @@ def convert_image_to_video_dataset(
             if "data/chunk_index" in src_episode:
                 ep_meta["data/chunk_index"] = src_episode["data/chunk_index"]
                 ep_meta["data/file_index"] = src_episode["data/file_index"]
+            ep_meta.update(
+                (name, value)
+                for name, value in src_episode.items()
+                if name.startswith(CUSTOM_EPISODE_METADATA_PREFIX)
+            )
             all_episode_metadata[ep_idx] = ep_meta
             cumulative_frame_idx += ep_length
 
