@@ -17,7 +17,7 @@ import contextlib
 import logging
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, cast, overload
+from typing import Any, Literal, cast, overload
 
 import datasets
 import torch
@@ -71,7 +71,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
         *,
-        repo_type: str = "dataset",
+        repo_type: Literal["dataset", "bucket"] = "dataset",
         token: str | bool | None = None,
         video_decoder_cache_size: int | None = None,
         storage_options: dict[str, str] | None = None,
@@ -245,10 +245,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
         # Datasets can live at an object-store root (e.g. ``hf://datasets/...``): a
         # non-default reader reads the data in place and only ``meta/`` is localized.
         self._storage_root = root if root is not None and is_remote_uri(root) else None
-        if subfolder and self._storage_root is not None:
+        if subfolder is not None and self._storage_root is not None:
             raise ValueError(
-                f"subfolder={subfolder!r} cannot be combined with the object-store root "
-                f"{str(self._storage_root)!r}. Write the subfolder into the root URI instead."
+                f"subfolder={subfolder!r} cannot be combined with object-store root {str(self._storage_root)!r}. "
+                "Include the subfolder in root for remote map-style loading, or use StreamingLeRobotDataset "
+                "for default-format buckets."
             )
         if self._storage_root is not None:
             root = localize_remote_root(

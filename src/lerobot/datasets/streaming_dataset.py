@@ -323,16 +323,16 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 Weight episodes by remaining anchors, or draw one anchor per episode each
                 shuffled round. Neither strategy is a global uniform shuffle.
             subfolder (`str | None`, *optional*):
-                Path of the dataset inside its Hub repository, for repositories that hold several
-                datasets. ``root`` is then the local copy of the repository and the dataset lives in
-                ``root/subfolder``. A ``data_root`` override points at the dataset itself.
+                Path of the dataset inside its Hub repository or Storage Bucket, for repositories
+                or buckets that hold several datasets. ``root`` is then the local copy of the
+                repository or local metadata cache and the dataset lives in ``root/subfolder``. A
+                ``data_root`` override points at the dataset itself.
         """
         super().__init__()
-        if is_bucket_root(repo_id, root):
-            # Metadata then uses the regular bucket cache, as with repo_type="bucket".
-            root, repo_type = None, "bucket"
         if repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {repo_type!r}")
+        if is_bucket_root(repo_id, root):
+            root, repo_type = None, "bucket"
         self.repo_id = repo_id
         self.repo_type = repo_type
         self._requested_root = Path(root) if root else None

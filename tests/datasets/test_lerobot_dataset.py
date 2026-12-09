@@ -193,6 +193,7 @@ def test_metadata_without_root_uses_hub_cache_snapshot_download(
 
     assert meta.subfolder == subfolder
     assert meta.root == snapshot_root / (subfolder or "")
+    assert meta.url_root == f"hf://datasets/{repo_id}" + (f"/{subfolder}" if subfolder else "")
     assert snapshot_download.call_count == 1
     assert snapshot_download.call_args.args == (repo_id,)
     assert snapshot_download.call_args.kwargs == {
@@ -202,6 +203,15 @@ def test_metadata_without_root_uses_hub_cache_snapshot_download(
         "allow_patterns": f"{subfolder}/meta/" if subfolder else "meta/",
         "ignore_patterns": None,
     }
+
+
+def test_lerobot_dataset_rejects_bucket_subfolder_before_remote_io(monkeypatch):
+    def unexpected_localize(*_args, **_kwargs):
+        pytest.fail("localize_remote_root must not run for bucket subfolder")
+
+    monkeypatch.setattr(lerobot_dataset_module, "localize_remote_root", unexpected_localize)
+    with pytest.raises(ValueError, match="StreamingLeRobotDataset"):
+        LeRobotDataset(DUMMY_REPO_ID, repo_type="bucket", subfolder="datasets/dataset-a")
 
 
 @pytest.mark.parametrize("token", ["hf_test_token", True, False])

@@ -16,7 +16,7 @@
 import logging
 import math
 from pprint import pformat
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -127,12 +127,10 @@ def make_dataset(cfg: "TrainPipelineConfig") -> LeRobotDataset | StreamingLeRobo
     )
 
     if isinstance(cfg.dataset.repo_id, str):
-        root, repo_type_name = cfg.dataset.root, cfg.dataset.repo_type
+        root = cfg.dataset.root
+        repo_type = cfg.dataset.repo_type
         if cfg.dataset.streaming and is_bucket_root(cfg.dataset.repo_id, root):
-            # Streaming reads default-format buckets directly, so a bucket URI root selects
-            # bucket mode instead of the object-store localization used by other formats.
-            root, repo_type_name = None, "bucket"
-        repo_type = cast(Literal["dataset", "bucket"], repo_type_name)
+            root, repo_type = None, "bucket"
         # Storage-aware loader: same as LeRobotDatasetMetadata(...), plus support
         # for datasets whose root is an object-store URI (e.g. ``hf://``).
         ds_meta = load_dataset_metadata(
@@ -162,7 +160,7 @@ def make_dataset(cfg: "TrainPipelineConfig") -> LeRobotDataset | StreamingLeRobo
                 )
             dataset = LeRobotDataset(
                 cfg.dataset.repo_id,
-                root=cfg.dataset.root,
+                root=root,
                 episodes=episodes,
                 delta_timestamps=delta_timestamps,
                 image_transforms=image_transforms,

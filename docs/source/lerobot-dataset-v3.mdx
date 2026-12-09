@@ -203,11 +203,12 @@ The same reader is available in Python, for Hub datasets and for datasets stored
 from lerobot.datasets import StreamingLeRobotDataset
 
 dataset = StreamingLeRobotDataset("yaak-ai/L2D-v3")
-bucket_dataset = StreamingLeRobotDataset("my-org/my-bucket", repo_type="bucket")
+bucket_dataset = StreamingLeRobotDataset("my-org/my-bucket", repo_type="bucket", subfolder="dataset-a")
 ```
 
-From the CLI, select a bucket with `--dataset.repo_type=bucket` or
-`--dataset.root=hf://buckets/my-org/my-bucket`.
+From the CLI, select a bucket with `--dataset.repo_id=my-org/my-bucket --dataset.repo_type=bucket` or
+`--dataset.root=hf://buckets/my-org/my-bucket`. If the dataset lives in a subfolder of the bucket,
+add `--dataset.subfolder=dataset-a`.
 
 See [Training Dataset Streaming](./training_dataset_streaming) for how workers and shards map to
 streaming concurrency, the MP4 sidecar index, memory settings, resume and troubleshooting.

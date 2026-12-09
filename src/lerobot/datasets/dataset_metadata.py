@@ -30,7 +30,6 @@ from huggingface_hub.constants import DEFAULT_REVISION
 from huggingface_hub.utils import WeakFileLock
 
 from lerobot.configs import DEPTH_METER_UNIT, VideoEncoderConfig, is_depth_map
-from lerobot.streaming import hf_bucket_uri
 from lerobot.utils.constants import DEFAULT_FEATURES, HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE, LANGUAGE_COLUMNS
 from lerobot.utils.feature_utils import _validate_feature_names
 from lerobot.utils.hub import validate_dataset_subfolder
@@ -116,16 +115,13 @@ class LeRobotDatasetMetadata:
                 token, ``True`` to require the locally stored token, ``False``
                 to disable authentication, or ``None`` to use the Hugging Face
                 Hub default.
-            subfolder: Path of the dataset inside its Hub repository, for
-                repositories that hold several datasets. Only this folder of
-                the repository is downloaded. Not supported with
-                ``repo_type="bucket"``.
+            subfolder: Path of the dataset inside its Hub repository or Storage
+                Bucket, for repositories or buckets that hold several datasets.
+                Only this folder is downloaded or synced.
         """
         if repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {repo_type!r}")
         validate_dataset_subfolder(subfolder)
-        if subfolder is not None and repo_type == "bucket":
-            raise ValueError(f"subfolder={subfolder!r} is not supported with repo_type='bucket'.")
         self.subfolder = subfolder
 
         self.repo_id = repo_id
@@ -296,7 +292,7 @@ class LeRobotDatasetMetadata:
         if self.repo_type == "bucket":
             self.root.mkdir(parents=True, exist_ok=True)
             sync_bucket(
-                hf_bucket_uri(self.repo_id, "meta"),
+                f"{self.url_root}/meta",
                 str(self.root / "meta"),
                 delete=True,
                 quiet=True,
@@ -333,7 +329,7 @@ class LeRobotDatasetMetadata:
     @property
     def url_root(self) -> str:
         """Hugging Face Hub URL root for this dataset."""
-        return dataset_location(self.repo_id, repo_type=self.repo_type).uri
+        return dataset_location(self.repo_id, repo_type=self.repo_type, subfolder=self.subfolder).uri
 
     @property
     def _version(self) -> packaging.version.Version:

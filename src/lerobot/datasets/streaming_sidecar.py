@@ -62,11 +62,11 @@ def streaming_data_root(
     """
     if configured_data_root is not None:
         return StorageLocation.parse(configured_data_root.rstrip("/")).pinned(token=token).uri
+    if meta.repo_type == "bucket":
+        return meta.url_root
     subfolder = meta.subfolder
     if requested_root is not None:
         return str(Path(requested_root).expanduser() / (subfolder or ""))
-    if meta.repo_type == "bucket":
-        return meta.url_root
     revision = meta.revision
     metadata_root = meta.root
     if subfolder:
@@ -74,8 +74,7 @@ def streaming_data_root(
     if metadata_root.parent.name == "snapshots":
         revision = metadata_root.name
     # Pin to an immutable commit for both sidecar identity and payload reads.
-    suffix = f"/{subfolder}" if subfolder else ""
-    return StorageLocation.parse(f"{meta.url_root}@{revision}{suffix}").pinned(token=token).uri
+    return StorageLocation.parse(hf_dataset_uri(meta.repo_id, revision, subfolder)).pinned(token=token).uri
 
 
 def make_sidecar_spec(
@@ -199,8 +198,7 @@ def published_sidecar_url(spec: SidecarSpec, cache_root: str | Path = DEFAULT_SI
         if commit is None or location.repo_id is None:
             raise ValueError("Repository sidecar publication requires a pinned source commit")
         spec = replace(spec, revision=commit)
-        suffix = f"/{location.path_in_repo}" if location.path_in_repo else ""
-        root = f"{hf_dataset_uri(location.repo_id, SIDECAR_REPO_BRANCH)}{suffix}"
+        root = hf_dataset_uri(location.repo_id, SIDECAR_REPO_BRANCH, location.path_in_repo)
     return f"{root}/meta/mp4-sidecars/{sidecar_cache_path(cache_root, spec).name}"
 
 
