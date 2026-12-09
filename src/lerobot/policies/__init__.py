@@ -83,8 +83,6 @@ from .xvla.processor_xvla import make_xvla_libero_pre_post_processors
 # NOT re-exported here to avoid pulling heavy optional dependencies. get_policy_class() loads the modeling
 # classes lazily.
 # Import from submodules: ``from lerobot.policies.act.modeling_act import ACTPolicy``
-# lerobot.optim loads the Praxis optimizer lazily for the same reason:
-# ``from lerobot.policies.praxis.praxis_core.train.optim import AdamW``
 
 # TODO: rename the homonymic MLP classes so the exported name is unambiguous:
 # gaussian_actor.modeling_gaussian_actor.MLP (exported), vqbet.modeling_vqbet.MLP, vla_jepa.world_model.MLP.

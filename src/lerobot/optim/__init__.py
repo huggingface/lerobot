@@ -30,6 +30,12 @@ from .optimizers import (
     load_optimizer_state,
     save_optimizer_state,
 )
+from .praxis_adamw import (
+    SR_BLOCK as SR_BLOCK,
+    AdamW as AdamW,
+    derive_seed as derive_seed,
+    round_stochastic_ as round_stochastic_,
+)
 from .schedulers import (
     ConstantWithWarmupSchedulerConfig,
     CosineAnnealingWithWarmupSchedulerConfig,
@@ -53,6 +59,11 @@ __all__ = [
     "PraxisAdamWConfig",
     "SGDConfig",
     "XVLAAdamWConfig",
+    # Praxis AdamW (stochastic rounding)
+    "AdamW",
+    "SR_BLOCK",
+    "derive_seed",
+    "round_stochastic_",
     # Scheduler configs
     "ConstantWithWarmupSchedulerConfig",
     "CosineAnnealingWithWarmupSchedulerConfig",
