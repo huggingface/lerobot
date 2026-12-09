@@ -67,6 +67,16 @@ lerobot-teleoperate \
   --display_data=true
 ```
 
+Example driving a mobile robot's base from the keyboard, with no leader arm (the arm holds its position):
+
+```shell
+lerobot-teleoperate \
+  --robot.type=lekiwi_client \
+  --robot.remote_ip=172.18.134.136 \
+  --teleop.type=composite \
+  --teleop.base.type=keyboard
+```
+
 """
 
 import logging
@@ -90,17 +100,21 @@ from lerobot.robots import (  # noqa: F401
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
+    bi_yam_follower,
     earthrover_mini_plus,
     hope_jr,
     koch_follower,
+    lekiwi,
     make_robot_from_config,
     omx_follower,
     openarm_follower,
-    reachy2,
     rebot_b601_follower,
+    sim_robot,
     so_follower,
     unitree_g1 as unitree_g1_robot,
+    yam_follower,
 )
+from lerobot.robots.utils import check_control_rate, episode_ended, start_episode
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
     TeleoperatorConfig,
@@ -108,6 +122,7 @@ from lerobot.teleoperators import (  # noqa: F401
     bi_openarm_mini,
     bi_rebot_102_leader,
     bi_so_leader,
+    composite,
     gamepad,
     homunculus,
     keyboard,
@@ -116,7 +131,6 @@ from lerobot.teleoperators import (  # noqa: F401
     omx_leader,
     openarm_leader,
     openarm_mini,
-    reachy2_teleoperator,
     rebot_102_leader,
     so_leader,
     unitree_g1,
@@ -133,7 +147,6 @@ from lerobot.utils.visualization_utils import (
 
 @dataclass
 class TeleoperateConfig:
-    # TODO: pepijn, steven: if more robots require multiple teleoperators (like lekiwi) its good to make this possibele in teleop.py and record.py with List[Teleoperator]
     teleop: TeleoperatorConfig
     robot: RobotConfig
     # Limit the maximum frames per second.
@@ -195,10 +208,6 @@ def teleop_loop(
             loop_start = time.perf_counter()  # for the live readout below
 
             with timer.section("observe"):
-                # Get robot observation
-                # Not really needed for now other than for visualization
-                # teleop_action_processor can take None as an observation
-                # given that it is the identity processor as default
                 obs = robot.get_observation()
 
                 if robot.name == "unitree_g1":
@@ -217,6 +226,11 @@ def teleop_loop(
             with timer.section("send"):
                 # Send processed action to robot (robot_action_processor.to_output should return RobotAction)
                 _ = robot.send_action(robot_action_to_send)
+
+            # A sim robot stops when its episode ends: start a new one, without counting the reset as loop time.
+            if episode_ended(robot):
+                start_episode(robot)
+                timer.restart()
 
             if display_data:
                 with timer.section("telemetry"):
@@ -263,9 +277,14 @@ def teleoperate(cfg: TeleoperateConfig):
         else cfg.display_compressed_images
     )
 
-    teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
-    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
+    check_control_rate(robot, cfg.fps, "--fps")
+    teleop = make_teleoperator_from_config(
+        cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", "")
+    )
+    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors(
+        teleop, robot
+    )
 
     teleop.connect()
     robot.connect()
