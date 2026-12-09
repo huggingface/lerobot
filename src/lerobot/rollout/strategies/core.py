@@ -83,8 +83,8 @@ class RolloutStrategy(abc.ABC):
     Every autonomous motor tick must use :func:`send_next_action`, including
     ticks spent holding or interpolating; see its dispatch contract below.
 
-    A sim robot ignores actions once its episode ends: ``run()`` must then end the
-    recorded episode, if any, and call :meth:`_start_episode`.
+    A sim robot ignores actions once its episode ends, until :meth:`_start_episode`
+    starts the next one. A strategy that keeps running is responsible for calling it.
     """
 
     def __init__(self, config: RolloutStrategyConfig) -> None:
