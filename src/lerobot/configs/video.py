@@ -80,6 +80,9 @@ def infer_depth_unit(dtype: np.dtype | type) -> str:
 
 # Depth-specific tuning fields persisted under ``features[*]["info"]`` as ``video.<name>``.
 DEPTH_ENCODER_INFO_FIELD_NAMES: frozenset[str] = frozenset({"depth_min", "depth_max", "shift", "use_log"})
+DEPTH_ENCODER_INFO_KEYS: frozenset[str] = frozenset(
+    f"video.{name}" for name in DEPTH_ENCODER_INFO_FIELD_NAMES
+)
 
 
 @dataclass
