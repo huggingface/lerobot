@@ -34,9 +34,9 @@ from pathlib import Path
 
 import torch
 
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.policies.praxis.configuration_praxis import PraxisConfig
-from lerobot.policies.praxis.modeling_praxis import PraxisPolicy
+from lerobot.configs import PreTrainedConfig
+from lerobot.policies import PraxisConfig
+from lerobot.policies.praxis import PraxisPolicy
 from lerobot.utils.import_utils import require_package
 
 __all__ = ["merge_adapter"]

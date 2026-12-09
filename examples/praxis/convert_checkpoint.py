@@ -36,13 +36,14 @@ import shutil
 from collections.abc import Mapping
 from pathlib import Path
 
-from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.policies import PraxisConfig
+from lerobot.policies.praxis import make_praxis_pre_post_processors
 from lerobot.policies.praxis.configuration_praxis import (
     BIMANUAL_CAMERA_KEYS,
     EMBODIMENT_ARMS,
     PRAXIS_ACTION_DIM,
     SO101_JOINT_DIM,
-    PraxisConfig,
 )
 from lerobot.policies.praxis.praxis_core.checkpoint import (
     BASE_EMBODIMENT,
@@ -55,7 +56,6 @@ from lerobot.policies.praxis.praxis_core.checkpoint import (
     verify_checksums,
     weight_map,
 )
-from lerobot.policies.praxis.processor_praxis import make_praxis_pre_post_processors
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 logger = logging.getLogger(__name__)

@@ -80,7 +80,7 @@ def main() -> None:
     parser.add_argument("--max-episodes", type=int, default=None)
     parser.add_argument("--out", default=None, help="write the JSON list here (default: stdout)")
     args = parser.parse_args()
-    from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+    from lerobot.datasets import LeRobotDatasetMetadata
 
     meta = LeRobotDatasetMetadata(args.repo_id, root=args.root, revision=args.revision)
     episodes = meta.episodes.to_pandas() if hasattr(meta.episodes, "to_pandas") else meta.episodes

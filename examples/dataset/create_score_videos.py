@@ -69,9 +69,8 @@ if TYPE_CHECKING or (_datasets_available and _av_available):
     import av
     from av.video.reformatter import ColorRange, Colorspace
 
-    from lerobot.datasets import LeRobotDataset, load_episode_scores, load_scores_info
+    from lerobot.datasets import LeRobotDataset, decode_video_frames, load_episode_scores, load_scores_info
     from lerobot.datasets.utils import task_name
-    from lerobot.datasets.video_utils import decode_video_frames
 
 Color = tuple[int, int, int]
 Font = ImageFont.FreeTypeFont | ImageFont.ImageFont

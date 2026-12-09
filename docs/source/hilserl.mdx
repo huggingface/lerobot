@@ -778,7 +778,7 @@ Custom encoder consent must also be supplied when deploying the classifier.
 For direct Python loading, after reviewing the encoder code:
 
 ```python
-from lerobot.rewards.classifier.modeling_classifier import Classifier
+from lerobot.rewards import Classifier
 
 classifier = Classifier.from_pretrained(
     "hf_username/model_repo", trust_remote_code=True
