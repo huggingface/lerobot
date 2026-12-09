@@ -158,18 +158,21 @@ TRACKIO_RESUME_MODES = frozenset({"allow", "must", "never"})
 class TrackioConfig:
     """Training run tracking with Trackio (https://huggingface.co/docs/trackio).
 
-    Runs are stored in a local SQLite database under `~/.cache/huggingface/trackio` and viewed with
-    `trackio show --project <project>`. Set `space_id` to sync the run to a Hugging Face Space instead.
+    On by default. Runs go to a Hugging Face Space (see `space_id`), or stay local (`trackio show`) with
+    `push_to_hub=false` or when no Space can be used.
     """
 
-    enable: bool = False
+    enable: bool = True
     # Opt in with False to duplicate checkpoint weights in Trackio; Hub uploads are configured separately.
     disable_artifact: bool = True
     project: str = "lerobot"
-    # Hugging Face Space (`user/space`) to log to instead of the local database; created if missing.
-    # Required for remote jobs (--job.target), whose local database vanishes with the pod.
+    # Hugging Face Space (`user/space`) to sync the run to, created if missing. Defaults to
+    # `$TRACKIO_SPACE_ID`, else the private `<user>/lerobot-trackio` when logged in to the Hub.
     space_id: str | None = None
+    # False keeps the run in the local database only, ignoring `$TRACKIO_SPACE_ID`. Remote jobs need True.
+    push_to_hub: bool = True
     # Whether a newly created Space is private. Ignored if the Space already exists.
+    # Defaults to True for the automatically selected <user>/lerobot-trackio Space.
     private: bool | None = None
     # Run name. Defaults to "<job_name>-<short id>", persisted in the checkpoint so resuming reattaches to it.
     run_name: str | None = None
