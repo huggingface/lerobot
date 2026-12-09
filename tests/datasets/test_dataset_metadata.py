@@ -196,6 +196,21 @@ def test_create_raises_on_existing_directory(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "subfolder",
+    ["", "/dataset-a", "dataset-a/", "datasets//dataset-a", "../dataset-a", "datasets\\dataset-a"],
+)
+def test_invalid_subfolder_is_rejected(tmp_path, subfolder):
+    """An invalid subfolder raises before anything is read or created."""
+    with pytest.raises(ValueError, match="relative POSIX path"):
+        LeRobotDatasetMetadata("test/meta", root=tmp_path, subfolder=subfolder)
+    with pytest.raises(ValueError, match="relative POSIX path"):
+        LeRobotDatasetMetadata.create(
+            repo_id="test/meta", fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=tmp_path, subfolder=subfolder
+        )
+    assert not any(tmp_path.iterdir())
+
+
 def test_init_loads_existing_metadata(tmp_path, lerobot_dataset_metadata_factory, info_factory):
     """When metadata files exist on disk, __init__ loads them correctly."""
     root = tmp_path / "load_test"

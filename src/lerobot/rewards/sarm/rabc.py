@@ -31,7 +31,6 @@ See: https://arxiv.org/abs/2509.25358 for the SARM paper.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -67,9 +66,6 @@ class RABCWeights(SampleWeighter):
         epsilon: Small constant for numerical stability (default: 1e-6).
         fallback_weight: Weight to use for frames without valid delta (default: 1.0).
         device: Device to return tensors on.
-        normalization_stats_reducer: Optional sum reduction of the raw weight sum,
-            sample count, and indexed sample count. Distributed training normalizes one global batch;
-            standalone calls retain local batch normalization.
     """
 
     def __init__(
@@ -82,8 +78,6 @@ class RABCWeights(SampleWeighter):
         epsilon: float = 1e-6,
         fallback_weight: float = 1.0,
         device: torch.device | None = None,
-        *,
-        normalization_stats_reducer: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
         require_package("datasets", extra="dataset")
         require_package("av", extra="dataset")
@@ -94,7 +88,6 @@ class RABCWeights(SampleWeighter):
         self.epsilon = epsilon
         self.fallback_weight = fallback_weight
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self._normalization_stats_reducer = normalization_stats_reducer
 
         logging.info("Loading signal %s from dataset scores %s", signal_name, score_name)
         descriptors = load_signal_descriptors(dataset, score_name)
@@ -169,36 +162,23 @@ class RABCWeights(SampleWeighter):
         self._compute_global_stats()
 
     def _compute_global_stats(self) -> None:
-        """Compute global mean and std of progress deltas for weight calculation."""
-        all_deltas = []
+        """Compute the global mean and std of progress deltas, and the mean weight they give."""
+        deltas = np.array([self._compute_delta(global_idx) for global_idx in self.episode_lookup])
+        valid_deltas = deltas[~np.isnan(deltas)]
 
-        for global_idx, progress in self.progress_lookup.items():
-            episode_idx = self.episode_lookup.get(global_idx)
-            if episode_idx is None:
-                continue
-
-            bounds = self.episode_boundaries.get(episode_idx)
-            if bounds is None:
-                continue
-
-            future_idx = global_idx + self.chunk_size
-            if future_idx >= bounds["end"]:
-                # Near end of episode: use last frame's progress
-                future_idx = bounds["end"] - 1
-
-            future_progress = self.progress_lookup.get(future_idx)
-            if future_progress is not None:
-                delta = future_progress - progress
-                all_deltas.append(delta)
-
-        if all_deltas:
-            self.delta_mean = max(float(np.mean(all_deltas)), 0.0)
-            self.delta_std = max(float(np.std(all_deltas)), self.epsilon)
+        if valid_deltas.size > 0:
+            self.delta_mean = max(float(np.mean(valid_deltas)), 0.0)
+            self.delta_std = max(float(np.std(valid_deltas)), self.epsilon)
             logging.info(f"Progress delta stats: mean={self.delta_mean:.4f}, std={self.delta_std:.4f}")
         else:
             self.delta_mean = 0.0
             self.delta_std = self.epsilon
             logging.warning("No valid progress deltas found, using default stats")
+
+        # Mean weight of the scored frames, where frames without a valid delta get `fallback_weight`.
+        weights = self._compute_weights(deltas.astype(np.float32))
+        self.dataset_mean_weight = max(float(weights.mean()), self.epsilon) if weights.size > 0 else 1.0
+        logging.info(f"Dataset mean weight: {self.dataset_mean_weight:.4f}")
 
     def compute_batch_weights(self, batch: dict) -> tuple[torch.Tensor, dict]:
         """
@@ -215,8 +195,8 @@ class RABCWeights(SampleWeighter):
 
         Returns:
             Tuple of:
-            - Weights tensor (batch_size,) normalized over the local batch, or the
-              global batch when a normalization stats reducer is supplied.
+            - Weights tensor (batch_size,): the weights of Eq. 8-9 divided by their mean over the
+              scored frames. Frames without a valid delta use ``fallback_weight``.
             - Stats dict with weighting statistics for logging.
         """
         indices = batch.get("index")
@@ -224,11 +204,7 @@ class RABCWeights(SampleWeighter):
             logging.warning("RA-BC: Batch missing 'index' key, using uniform weights")
             batch_size = self._get_batch_size(batch)
             stats = {"mean_weight": 1.0, "num_zero_weight": 0, "num_full_weight": batch_size}
-            weights_tensor = torch.ones(batch_size, device=self.device, dtype=torch.float32)
-            # All distributed ranks must take part even when one has no frame indices.
-            if self._normalization_stats_reducer is not None:
-                weights_tensor = self._normalize_weights(weights_tensor, missing_indices=True)
-            return weights_tensor, stats
+            return torch.ones(batch_size, device=self.device, dtype=torch.float32), stats
 
         # Convert to list of ints
         if isinstance(indices, torch.Tensor):
@@ -258,25 +234,12 @@ class RABCWeights(SampleWeighter):
             "num_full_weight": num_full_weight,
         }
 
-        weights_tensor = torch.tensor(weights, device=self.device, dtype=torch.float32)
+        # Normalize by the dataset mean, a constant, so the weights do not depend on the batch
+        weights_tensor = torch.tensor(
+            weights / self.dataset_mean_weight, device=self.device, dtype=torch.float32
+        )
 
-        return self._normalize_weights(weights_tensor), batch_stats
-
-    def _normalize_weights(self, weights: torch.Tensor, *, missing_indices: bool = False) -> torch.Tensor:
-        """Keep relative raw weights across ranks before normalizing their shared batch."""
-        weight_sum = weights.sum()
-        if self._normalization_stats_reducer is None:
-            return weights * len(weights) / (weight_sum + self.epsilon)
-
-        batch_size = weights.new_tensor(weights.numel())
-        indexed_count = torch.zeros_like(batch_size) if missing_indices else batch_size
-        weight_sum, batch_size, indexed_count = self._normalization_stats_reducer(
-            torch.stack((weight_sum, batch_size, indexed_count))
-        ).unbind()
-        normalized = weights * batch_size / (weight_sum + self.epsilon)
-        # Preserve the existing unnormalized-ones fallback when the entire batch
-        # lacks indices; mixed batches share the same normalization on every rank.
-        return torch.where(indexed_count > 0, normalized, weights)
+        return weights_tensor, batch_stats
 
     def _compute_delta(self, global_idx: int) -> float:
         """Compute progress delta for a single frame."""
@@ -361,5 +324,6 @@ class RABCWeights(SampleWeighter):
             "signal_name": self.signal_name,
             "delta_mean": self.delta_mean,
             "delta_std": self.delta_std,
+            "dataset_mean_weight": self.dataset_mean_weight,
             "kappa": self.kappa,
         }
