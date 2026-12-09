@@ -43,7 +43,7 @@ from huggingface_hub.utils import httpx
 
 from lerobot.common.train_utils import push_checkpoint_to_hub
 from lerobot.configs import parser
-from lerobot.envs.configs import HubEnvConfig
+from lerobot.envs import HubEnvConfig
 from lerobot.utils.hub import sanitize_checkpoint_consent
 
 from .dataset import ensure_dataset_available

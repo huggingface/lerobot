@@ -38,7 +38,7 @@ def make_teleoperator_from_config(
 ) -> "Teleoperator":
     # TODO(Steven): Consider just using the make_device_from_device_class for all types
     if config.type == "composite":
-        from lerobot.processor.base_input_mapping import BaseInputMappingStep
+        from lerobot.processor import BaseInputMappingStep
 
         from .composite import CompositeTeleoperator, CompositeTeleoperatorConfig
         from .gamepad import GamepadTeleop

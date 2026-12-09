@@ -19,9 +19,10 @@ import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from lerobot.sim.integrations import simulator_required
-from lerobot.sim.types import CONTROL_MODES
 from lerobot.utils.constants import ACTION, OBS_PREFIX
+
+from .integrations import simulator_required
+from .types import CONTROL_MODES
 
 
 @dataclass

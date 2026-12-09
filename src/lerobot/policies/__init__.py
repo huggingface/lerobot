@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from .act.configuration_act import ACTConfig as ACTConfig
+from .checkpoint import safetensors_shard_names
 from .chunk import ChunkPolicySpec, ExecutionMode
 from .cosmos3.configuration_cosmos3 import (
     Cosmos3Config,
@@ -82,6 +83,8 @@ from .xvla.processor_xvla import make_xvla_libero_pre_post_processors
 # NOT re-exported here to avoid pulling heavy optional dependencies. get_policy_class() loads the modeling
 # classes lazily.
 # Import from submodules: ``from lerobot.policies.act.modeling_act import ACTPolicy``
+# lerobot.optim loads the Praxis optimizer lazily for the same reason:
+# ``from lerobot.policies.praxis.praxis_core.train.optim import AdamW``
 
 # TODO: rename the homonymic MLP classes so the exported name is unambiguous:
 # gaussian_actor.modeling_gaussian_actor.MLP (exported), vqbet.modeling_vqbet.MLP, vla_jepa.world_model.MLP.
@@ -143,6 +146,7 @@ __all__ = [
     "get_device_from_parameters",
     "make_robot_action",
     "prepare_observation_for_inference",
+    "safetensors_shard_names",
     # Factory functions
     "ProcessorConfigKwargs",
     "get_policy_class",

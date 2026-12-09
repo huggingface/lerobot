@@ -52,7 +52,6 @@ from torch.utils.checkpoint import checkpoint
 
 from lerobot.configs import PreTrainedConfig
 from lerobot.lerobot_types import PolicyOutput
-from lerobot.policies.pretrained import ActionSelectKwargs, PreTrainedPolicy
 from lerobot.utils.constants import (
     ACTION,
     OBS_LANGUAGE_ATTENTION_MASK,
@@ -64,6 +63,7 @@ from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.import_utils import require_package
 
 from ..chunk import ChunkPolicySpec
+from ..pretrained import ActionSelectKwargs, PreTrainedPolicy
 from .configuration_praxis import PRAXIS_ACTION_DIM, PRAXIS_POSE_DIM, SO101_JOINT_DIM, PraxisConfig
 from .praxis_core import bimanual, layers as praxis_layers, so101
 from .praxis_core.action_expert import FLEX_DYNAMIC_KERNEL_OPTIONS

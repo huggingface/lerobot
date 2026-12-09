@@ -34,7 +34,7 @@ import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
-from lerobot.policies.praxis.praxis_core.kernels.layers_triton import (
+from .kernels.layers_triton import (
     HAS_TRITON,
     modulate_fused,
     swiglu_packed,

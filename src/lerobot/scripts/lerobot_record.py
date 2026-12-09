@@ -108,13 +108,13 @@ from lerobot.datasets import (
     safe_stop_image_writer,
 )
 from lerobot.processor import (
+    KeyboardToBaseActionProcessorStep,
     RobotAction,
     RobotObservation,
     RobotProcessorPipeline,
     make_default_processors,
     make_default_teleop_action_processor,
 )
-from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.robots import (  # noqa: F401
     Robot,
     RobotConfig,
@@ -122,7 +122,9 @@ from lerobot.robots import (  # noqa: F401
     bi_rebot_b601_follower,
     bi_so_follower,
     bi_yam_follower,
+    check_control_rate,
     earthrover_mini_plus,
+    episode_ended,
     hope_jr,
     koch_follower,
     lekiwi,
@@ -132,10 +134,10 @@ from lerobot.robots import (  # noqa: F401
     rebot_b601_follower,
     sim_robot,
     so_follower,
+    start_episode,
     unitree_g1 as unitree_g1_robot,
     yam_follower,
 )
-from lerobot.robots.utils import check_control_rate, episode_ended, start_episode
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
     TeleoperatorConfig,

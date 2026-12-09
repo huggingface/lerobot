@@ -25,10 +25,10 @@ from safetensors.torch import load_file, load_model
 from torch import Tensor
 from torch.nn import functional
 
-from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION
 from lerobot.utils.import_utils import _transformers_available, require_package
 
+from ..pretrained import PreTrainedPolicy
 from .configuration_nat_vla import NATVLAConfig, downloaded
 from .nat_tokenizer import NATTokenizer, StreamingDecoder
 from .processor_nat_vla import IMAGE_INPUTS, Vocabulary, vlm_config_of

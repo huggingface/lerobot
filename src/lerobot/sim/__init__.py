@@ -20,7 +20,7 @@ when used.
 """
 
 from .config import SimConfig, SimSettings
-from .local_vector_env import LocalVectorEnv
+from .local_vector_env import LocalVectorEnv, describe_suite
 from .types import EnvDescriptor, StepResult
 
 __all__ = [
@@ -29,4 +29,5 @@ __all__ = [
     "SimConfig",
     "SimSettings",
     "StepResult",
+    "describe_suite",
 ]

@@ -23,11 +23,11 @@ from typing import Protocol, cast
 import torch
 from torch import Tensor, nn
 
-from lerobot.policies.praxis.praxis_core.action_expert import ActionExpert, run_expert_on_taps_k
-from lerobot.policies.praxis.praxis_core.backbone import VideoBackbone, build_backbone
-from lerobot.policies.praxis.praxis_core.checkpoint import load_checkpoint, load_config, model_variant
-from lerobot.policies.praxis.praxis_core.layers import to_device_async
-from lerobot.policies.praxis.praxis_core.sampler import (
+from .action_expert import ActionExpert, run_expert_on_taps_k
+from .backbone import VideoBackbone, build_backbone
+from .checkpoint import load_checkpoint, load_config, model_variant
+from .layers import to_device_async
+from .sampler import (
     ACTION_SALT,
     VIDEO_SALT,
     check_guidance,

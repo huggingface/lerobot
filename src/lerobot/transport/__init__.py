@@ -19,6 +19,20 @@ Zenoh requires ``lerobot[remote]`` only when used. Importing this namespace
 requires neither backend.
 """
 
+from .protocol import (
+    CodecLimits,
+    Envelope,
+    ErrorCode,
+    MessageType,
+    ProtocolError,
+    RGBImage,
+    decode_message,
+    decode_reply,
+    encode_message,
+    query_reply,
+    validate_reply,
+    validate_segment,
+)
 from .zenoh import (
     BoundedQueryable,
     BoundedSubscriber,
@@ -36,6 +50,20 @@ from .zenoh import (
 # Import from submodules: ``from lerobot.transport.utils import send_bytes_in_chunks``
 
 __all__ = [
+    # Protocol
+    "CodecLimits",
+    "Envelope",
+    "ErrorCode",
+    "MessageType",
+    "ProtocolError",
+    "RGBImage",
+    "decode_message",
+    "decode_reply",
+    "encode_message",
+    "query_reply",
+    "validate_reply",
+    "validate_segment",
+    # Zenoh
     "BoundedQueryable",
     "BoundedSubscriber",
     "PendingQuery",
