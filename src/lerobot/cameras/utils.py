@@ -42,11 +42,6 @@ def make_cameras_from_configs(camera_configs: dict[str, CameraConfig]) -> dict[s
 
             cameras[key] = OrbbecCamera(cfg)
 
-        elif cfg.type == "reachy2_camera":
-            from .reachy2_camera.reachy2_camera import Reachy2Camera
-
-            cameras[key] = Reachy2Camera(cfg)
-
         elif cfg.type == "zmq":
             from .zmq.camera_zmq import ZMQCamera
 

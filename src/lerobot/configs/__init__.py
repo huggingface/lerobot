@@ -21,9 +21,13 @@ are intentionally NOT re-exported here to avoid circular dependencies
 Import them directly: ``from lerobot.configs.train import TrainPipelineConfig``
 """
 
+from lerobot.optim.ema import EMAConfig
+
+from . import parser  # registers the draccus codec of torch.dtype
 from .dataset import DatasetRecordConfig
-from .default import DatasetConfig, EMAConfig, EvalConfig, JobConfig, PeftConfig, WandBConfig
+from .default import DatasetConfig, EvalConfig, JobConfig, PeftConfig, TrackioConfig
 from .policies import PreTrainedConfig
+from .rewards import RewardModelConfig
 from .types import (
     FeatureType,
     NormalizationMode,
@@ -62,7 +66,8 @@ __all__ = [
     "JobConfig",
     "PeftConfig",
     "PreTrainedConfig",
-    "WandBConfig",
+    "RewardModelConfig",
+    "TrackioConfig",
     "VideoEncoderConfig",
     "RGBEncoderConfig",
     "DepthEncoderConfig",

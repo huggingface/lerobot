@@ -25,9 +25,7 @@ This docs will guide you to:
 
 ## Installation
 
-`LeRobotDataset v3.0` will be included in `lerobot >= 0.4.0`.
-
-Until that stable release, you can use the main branch by following the [build from source instructions](./installation#from-source).
+`LeRobotDataset v3.0` is included in `lerobot >= 0.4.0`. Follow the [Installation Guide](./installation) to install it.
 
 ## Record a dataset
 
@@ -82,23 +80,24 @@ A core v3 principle is **decoupling storage from the user API**: data is stored 
 
 - **`meta/info.json`**: canonical schema (features, shapes/dtypes), FPS, codebase version, and **path templates** to locate data/video shards.
 - **`meta/stats.json`**: global feature statistics (mean/std/min/max) used for normalization; exposed as `dataset.meta.stats`.
-- **`meta/tasks.jsonl`**: natural‑language task descriptions mapped to integer IDs for task‑conditioned policies.
+- **`meta/tasks.parquet`**: natural‑language task descriptions mapped to integer IDs for task‑conditioned policies.
 - **`meta/episodes/`**: per‑episode records (lengths, tasks, offsets) stored as **chunked Parquet** for scalability.
 - **`data/`**: frame‑by‑frame **Parquet** shards; each file typically contains **many episodes**.
 - **`videos/`**: **MP4** shards per camera; each file typically contains **many episodes**.
+- **`scores/`** (optional): named Parquet files of per-frame scores, such as reward-model predictions, stored without modifying `data/`. See [Dataset scores](#dataset-scores).
 
 ## Load a dataset for training
 
-`LeRobotDataset` returns Python dictionaries of PyTorch tensors and integrates with `torch.utils.data.DataLoader`. Here is a code example showing its use:
+`LeRobotDataset` returns Python dictionaries of PyTorch tensors and integrates with `torch.utils.data.DataLoader`. This example uses the first episode of `lerobot/pusht`, which has `observation.state`, `action`, and `observation.image` features. Feature names depend on the dataset; check `dataset.meta.features` when adapting the example to another dataset.
 
 ```python
 import torch
 from lerobot.datasets import LeRobotDataset
 
-repo_id = "yaak-ai/L2D-v3"
+repo_id = "lerobot/pusht"
 
-# 1) Load from the Hub (cached locally)
-dataset = LeRobotDataset(repo_id)
+# 1) Load the first episode from the Hub (cached locally)
+dataset = LeRobotDataset(repo_id, episodes=[0])
 
 # 2) Random access by index
 sample = dataset[100]
@@ -106,21 +105,21 @@ print(sample)
 # {
 #   'observation.state': tensor([...]),
 #   'action': tensor([...]),
-#   'observation.images.front_left': tensor([C, H, W]),
+#   'observation.image': tensor([C, H, W]),
 #   'timestamp': tensor(1.234),
 #   ...
 # }
 
 # 3) Temporal windows via delta_timestamps (seconds relative to t)
 delta_timestamps = {
-    "observation.images.front_left": [-0.2, -0.1, 0.0]  # 0.2s and 0.1s before current frame
+    "observation.image": [-0.2, -0.1, 0.0]  # 0.2s and 0.1s before current frame
 }
 
-dataset = LeRobotDataset(repo_id, delta_timestamps=delta_timestamps)
+dataset = LeRobotDataset(repo_id, episodes=[0], delta_timestamps=delta_timestamps)
 
 # Accessing an index now returns a stack for the specified key(s)
 sample = dataset[100]
-print(sample["observation.images.front_left"].shape)  # [T, C, H, W], where T=3
+print(sample["observation.image"].shape)  # [T, C, H, W], where T=3
 
 # 4) Wrap with a DataLoader for training
 batch_size = 16
@@ -130,9 +129,58 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 for batch in data_loader:
     observations = batch["observation.state"].to(device)
     actions = batch["action"].to(device)
-    images = batch["observation.images.front_left"].to(device)
+    images = batch["observation.image"].to(device)
     # model.forward(batch)
 ```
+
+## Dataset scores
+
+A score holds values computed for frames, such as a reward model's progress prediction. Each
+score is stored in its own Parquet file, `scores/<name>.parquet`, next to `data/`, which is not
+modified.
+
+The usual way to write scores is to score the dataset with a reward model:
+
+```python
+from lerobot.datasets import LeRobotDataset
+from lerobot.rewards import score_dataset
+from lerobot.rewards.robometer import RobometerRewardModel
+from lerobot.rewards.robometer.scoring_robometer import make_robometer_frame_scorer
+
+# Scores need a writable local copy of the dataset, not the Hub cache.
+dataset = LeRobotDataset("user/my_dataset", root="/path/to/local/dataset")
+model = RobometerRewardModel.from_pretrained("lerobot/Robometer-4B")
+
+score_dataset(dataset, make_robometer_frame_scorer(model), name="robometer")
+```
+
+This writes `scores/robometer.parquet` with one row per scored frame. The values below are
+illustrative:
+
+| index | episode_index | frame_index | robometer.progress | robometer.success_probability |
+| ----- | ------------- | ----------- | ------------------ | ----------------------------- |
+| 0     | 0             | 0           | 0.02               | 0.01                          |
+| 1     | 0             | 1           | 0.05               | 0.01                          |
+| ...   | ...           | ...         | ...                | ...                           |
+| 300   | 1             | 0           | 0.03               | 0.02                          |
+
+`episode_index` and `frame_index` identify the frame. `index` is the frame's position in the whole
+dataset when it was scored. Read a score back with `load_scores`:
+
+```python
+from lerobot.datasets import list_scores, load_scores
+
+list_scores(dataset)  # ["robometer"]
+scores = load_scores(dataset, "robometer")  # a datasets.Dataset
+
+# Load only the columns you need.
+progress = load_scores(
+    dataset, "robometer", columns=["episode_index", "frame_index", "robometer.progress"]
+)
+```
+
+See [Offline Reward-Model Scoring](./reward_scoring) for the `lerobot-score` command, resuming an
+interrupted run, scoring in parallel and uploading scores.
 
 ## Stream a dataset during training
 
@@ -251,7 +299,7 @@ dataset = LeRobotDataset(
 
 ### Available transform types
 
-LeRobot provides several transform types:
+The `type` of a transform can be any class from `torchvision.transforms.v2`, for example:
 
 - **`ColorJitter`**: Adjusts brightness, contrast, saturation, and hue
 - **`SharpnessJitter`**: Randomly adjusts image sharpness
@@ -308,17 +356,14 @@ Things to know:
 A converter aggregates per‑episode files into larger shards and writes episode offsets/metadata. Convert your dataset using the instructions below.
 
 ```bash
-# Pre-release build with v3 support:
-pip install "https://github.com/huggingface/lerobot/archive/33cad37054c2b594ceba57463e8f11ee374fa93c.zip"
-
 # Convert an existing v2.1 dataset hosted on the Hub:
 python -m lerobot.scripts.convert_dataset_v21_to_v30 --repo-id=<HF_USER/DATASET_ID>
 ```
 
 **What it does**
 
-- Aggregates parquet files: `episode-0000.parquet`, `episode-0001.parquet`, … → **`file-0000.parquet`**, …
-- Aggregates mp4 files: `episode-0000.mp4`, `episode-0001.mp4`, … → **`file-0000.mp4`**, …
+- Aggregates parquet files: `episode_000000.parquet`, `episode_000001.parquet`, … → **`file-000.parquet`**, …
+- Aggregates mp4 files: `episode_000000.mp4`, `episode_000001.mp4`, … → **`file-000.mp4`**, …
 - Updates `meta/episodes/*` (chunked Parquet) with per‑episode lengths, tasks, and byte/frame offsets.
 
 ## Common Issues

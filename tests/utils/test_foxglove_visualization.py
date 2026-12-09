@@ -22,6 +22,7 @@ the functions that talk to the server, so the helpers below run in the base test
 """
 
 import numpy as np
+import pytest
 
 from lerobot.utils import foxglove_visualization as fv
 from lerobot.utils.constants import ACTION, OBS_STATE
@@ -117,3 +118,114 @@ def test_playback_times_ns():
 
     assert fv._playback_times_ns(WithHF()) == [0, 100_000_000, 200_000_000]
     assert fv._playback_times_ns(NoHF()) == [0, 100_000_000, 200_000_000]
+
+
+def test_prediction_logs_the_first_env_on_prediction_topics(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    import torch
+
+    logged = {}
+
+    class FakeChannel:
+        def __init__(self, topic, **kwargs):
+            self.topic = topic
+
+        def log(self, message, **kwargs):
+            logged[self.topic] = message
+
+    monkeypatch.setitem(sys.modules, "foxglove", SimpleNamespace(Channel=FakeChannel))
+    monkeypatch.setattr(fv.log_foxglove_data, "channels", {}, raising=False)
+    monkeypatch.setitem(fv._IMAGE_SIZES, "/observation/images/top", (100, 200))
+    monkeypatch.setattr(fv, "_log_foxglove_image", lambda topic, name, arr, **k: logged.update({topic: arr}))
+    monkeypatch.setattr(
+        fv, "_log_foxglove_scalars", lambda topic, values, **k: logged.update({topic: values})
+    )
+    monkeypatch.setattr(
+        fv,
+        "_log_foxglove_boxes",
+        lambda topic, answer, size, log_time: logged.update({topic: (answer, size)}),
+    )
+
+    fv._log_foxglove_prediction(
+        {
+            "observation": {
+                "observation.images.top": torch.stack([torch.zeros(3, 4, 6), torch.ones(3, 4, 6)]),
+                "observation.state": torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
+            },
+            "language": {"subtask": ["reach", "grasp"]},
+            "boxes": {
+                "observation.images.top": [
+                    {"detections": []},
+                    {"detections": [{"label": "c", "bbox": [0, 0, 1, 1]}]},
+                ],
+                "observation.images.wrist": [{"detections": []}, {"detections": []}],  # camera never logged
+            },
+        },
+        compress_images=False,
+        log_time=0,
+    )
+
+    assert logged["/prediction/images/top"].shape == (3, 4, 6) and logged["/prediction/images/top"].max() == 0
+    assert logged["/prediction/state"] == {"state_0": 1.0, "state_1": 2.0}
+    assert logged["/prediction/subtask"] == {"text": "reach"}
+    assert logged["/observation/images/top/prediction"] == ({"detections": []}, (100, 200))
+    assert "/observation/images/wrist/prediction" not in logged
+
+
+@pytest.mark.viz
+def test_dataset_playback_logs_each_score_on_its_own_topic(monkeypatch):
+    pytest.importorskip("foxglove")
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    import foxglove
+    import torch
+
+    class FakeServer:
+        def broadcast_time(self, time_ns):
+            pass
+
+        def broadcast_playback_state(self, state):
+            pass
+
+        def stop(self):
+            pass
+
+    class Dataset:
+        repo_id = "test/dataset"
+        fps = 10
+        meta = SimpleNamespace(camera_keys=[], depth_keys=[], stats={}, features={})
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, index):
+            return {"frame_index": torch.tensor(index)}
+
+    def interrupt(seconds):
+        raise KeyboardInterrupt
+
+    logged = []
+    monkeypatch.setattr(foxglove, "start_server", lambda **kwargs: FakeServer())
+    monkeypatch.setattr(threading.Thread, "start", lambda self: None)
+    monkeypatch.setattr(threading.Thread, "join", lambda self, timeout=None: None)
+    monkeypatch.setattr(time, "sleep", interrupt)
+    monkeypatch.setattr(
+        fv, "_log_foxglove_scalars", lambda topic, values, **k: logged.append((topic, values))
+    )
+
+    fv.serve_foxglove_dataset_playback(
+        Dataset(),
+        0,
+        scores={
+            "robometer-4b": {
+                "robometer.progress": np.asarray([0.25, 0.5]),
+                "robometer.success_probability": np.asarray([np.nan, 1.0]),
+            }
+        },
+    )
+
+    assert ("/scores/robometer-4b", {"robometer.progress": 0.25}) in logged

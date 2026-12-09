@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import importlib
 import threading
 import time
 from itertools import islice
@@ -24,6 +25,8 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset, _balanced_episode_shards
 from lerobot.utils.utils import cycle
 from tests.fixtures.constants import DUMMY_REPO_ID
+
+pytestmark = pytest.mark.dataset
 
 
 def _indices(dataset: StreamingLeRobotDataset) -> list[int]:
@@ -191,6 +194,35 @@ def test_streaming_rgb_video_matches_map_style(
             )
 
 
+@pytest.mark.parametrize("video_backend", ["torchcodec", "pyav"])
+def test_torchcodec_is_imported_before_episode_tables_load(
+    tmp_path: Path, lerobot_dataset_factory, monkeypatch, video_backend: str
+) -> None:
+    # datasets fails to build a table on one thread while another thread imports TorchCodec.
+    root = tmp_path / "dataset"
+    lerobot_dataset_factory(root=root, repo_id=DUMMY_REPO_ID, total_episodes=2, total_frames=20)
+    events: list[str] = []
+    import_module = importlib.import_module
+    load_episode = StreamingLeRobotDataset._load_episode_dataset
+
+    def recording_import_module(name, *args):
+        if name == "torchcodec.decoders":
+            events.append("import")
+        return import_module(name, *args)
+
+    def recording_load_episode(self, *args):
+        events.append("load")
+        return load_episode(self, *args)
+
+    monkeypatch.setattr(importlib, "import_module", recording_import_module)
+    monkeypatch.setattr(StreamingLeRobotDataset, "_load_episode_dataset", recording_load_episode)
+    next(iter(StreamingLeRobotDataset(DUMMY_REPO_ID, root=root, video_backend=video_backend)))
+
+    imports_torchcodec = video_backend == "torchcodec"
+    assert events[0] == ("import" if imports_torchcodec else "load")
+    assert events.count("import") == int(imports_torchcodec)
+
+
 def test_streaming_applies_rgb_transforms_and_preserves_uint8(
     tmp_path: Path, lerobot_dataset_factory
 ) -> None:
@@ -223,7 +255,7 @@ def test_streaming_applies_rgb_transforms_and_preserves_uint8(
         assert torch.equal(sample[camera_key], reference[camera_key])
 
 
-def test_streaming_applies_rgb_transforms_on_decode_threads(tmp_path: Path, lerobot_dataset_factory) -> None:
+def test_streaming_applies_transforms_on_consumer_thread(tmp_path: Path, lerobot_dataset_factory) -> None:
     root = tmp_path / "dataset"
     lerobot_dataset_factory(root=root, repo_id=DUMMY_REPO_ID, total_episodes=2, total_frames=10)
     thread_names: set[str] = set()
@@ -243,7 +275,32 @@ def test_streaming_applies_rgb_transforms_on_decode_threads(tmp_path: Path, lero
 
     assert len(list(streaming)) == 10
     assert thread_names
-    assert all(name.startswith("lerobot-decode") for name in thread_names), thread_names
+    assert thread_names == {threading.current_thread().name}
+
+
+def test_streaming_random_transforms_are_reproducible_in_process(
+    tmp_path: Path, lerobot_dataset_factory
+) -> None:
+    root = tmp_path / "dataset"
+    lerobot_dataset_factory(root=root, repo_id=DUMMY_REPO_ID, total_episodes=4, total_frames=40)
+
+    def random_fill(image: torch.Tensor) -> torch.Tensor:
+        time.sleep(0.002 * float(torch.rand(1)))  # Jitter reorders decode threads.
+        return torch.full_like(image, float(torch.rand(1)), dtype=torch.float32)
+
+    def run() -> list[float]:
+        streaming = StreamingLeRobotDataset(
+            DUMMY_REPO_ID,
+            root=root,
+            shuffle=False,
+            buffer_size=3,
+            image_transforms=random_fill,
+            decode_threads=3,
+        )
+        torch.manual_seed(1000)
+        return [float(item[key].flatten()[0]) for item in streaming for key in streaming.meta.camera_keys]
+
+    assert run() == run()
 
 
 def test_streaming_argument_is_deprecated(tmp_path: Path, lerobot_dataset_factory) -> None:
@@ -403,6 +460,27 @@ def test_streaming_rank_shards_are_disjoint(
 
     assert per_rank[0].isdisjoint(per_rank[1])
     assert per_rank[0] | per_rank[1] == set(range(len(map_dataset)))
+
+
+def test_explicit_shard_beats_environment_in_spawned_worker(
+    tmp_path: Path, lerobot_dataset_factory, monkeypatch
+) -> None:
+    root = tmp_path / "dataset"
+    lerobot_dataset_factory(
+        root=root, repo_id=DUMMY_REPO_ID, total_episodes=8, total_frames=80, use_videos=False
+    )
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    expected = set(_indices(StreamingLeRobotDataset(DUMMY_REPO_ID, root=root, shuffle=False, buffer_size=2)))
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    streaming = StreamingLeRobotDataset(DUMMY_REPO_ID, root=root, shuffle=False, buffer_size=2)
+    streaming.set_data_parallel_shard(1, 2)
+    loader = torch.utils.data.DataLoader(
+        streaming, batch_size=None, num_workers=1, multiprocessing_context="spawn"
+    )
+
+    assert {int(item["index"]) for item in loader} == expected < set(range(80))
 
 
 def test_rank_shards_are_greedily_balanced_by_frame_count() -> None:
