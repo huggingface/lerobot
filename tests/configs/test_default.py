@@ -105,6 +105,8 @@ def test_bucket_streaming_cli_and_round_trip() -> None:
 def test_dataset_config_invalid_repo_type():
     with pytest.raises(ValueError, match="repo_type"):
         DatasetConfig(repo_id="user/repo", repo_type="model")
+    with pytest.raises(ValueError, match="relative POSIX path"):
+        DatasetConfig(repo_id="user/repo", subfolder="../bad")
 
 
 def test_dataset_config_eval_split():

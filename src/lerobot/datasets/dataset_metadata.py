@@ -33,6 +33,7 @@ from lerobot.configs import DEPTH_METER_UNIT, VideoEncoderConfig, is_depth_map
 from lerobot.streaming.location import hf_bucket_uri
 from lerobot.utils.constants import DEFAULT_FEATURES, HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE
 from lerobot.utils.feature_utils import _validate_feature_names
+from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.utils import flatten_dict
 
 from .compute_stats import aggregate_stats
@@ -84,6 +85,7 @@ class LeRobotDatasetMetadata:
         *,
         repo_type: Literal["dataset", "bucket"] = "dataset",
         token: str | bool | None = None,
+        subfolder: str | None = None,
     ) -> None:
         """Load or download metadata for an existing LeRobot dataset.
 
@@ -98,7 +100,9 @@ class LeRobotDatasetMetadata:
                 existing local datasets are still looked up under
                 ``$HF_LEROBOT_HOME/{repo_id}``, but Hub downloads use a
                 revision-safe snapshot cache under
-                ``$HF_LEROBOT_HOME/hub``.
+                ``$HF_LEROBOT_HOME/hub``. With a ``subfolder``, this is the
+                local copy of the repository and the dataset lives in
+                ``root/subfolder``.
             revision: Git revision (branch, tag, or commit hash). Defaults to
                 the current codebase version, falling back to the default Hub
                 branch when the repository has no version tags.
@@ -112,9 +116,17 @@ class LeRobotDatasetMetadata:
                 token, ``True`` to require the locally stored token, ``False``
                 to disable authentication, or ``None`` to use the Hugging Face
                 Hub default.
+            subfolder: Path of the dataset inside its Hub repository, for
+                repositories that hold several datasets. Only this folder of
+                the repository is downloaded. Not supported with
+                ``repo_type="bucket"``.
         """
         if repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {repo_type!r}")
+        validate_dataset_subfolder(subfolder)
+        if subfolder is not None and repo_type == "bucket":
+            raise ValueError(f"subfolder={subfolder!r} is not supported with repo_type='bucket'.")
+        self.subfolder = subfolder
 
         self.repo_id = repo_id
         self.repo_type = repo_type
@@ -122,11 +134,12 @@ class LeRobotDatasetMetadata:
         self.revision: str | None = self._requested_revision or CODEBASE_VERSION
         self._requested_root = Path(root) if root is not None else None
         if self._requested_root is not None:
-            self.root = self._requested_root
+            repo_root = self._requested_root
         elif self.repo_type == "bucket":
-            self.root = HF_LEROBOT_HUB_CACHE / ("buckets--" + self.repo_id.replace("/", "--"))
+            repo_root = HF_LEROBOT_HUB_CACHE / ("buckets--" + self.repo_id.replace("/", "--"))
         else:
-            self.root = HF_LEROBOT_HOME / repo_id
+            repo_root = HF_LEROBOT_HOME / repo_id
+        self.root = repo_root / (self.subfolder or "")
         self._pq_writer: pq.ParquetWriter | None = None
         self.latest_episode: dict | None = None
         self._metadata_buffer: list[dict] = []
@@ -141,14 +154,15 @@ class LeRobotDatasetMetadata:
         with metadata_lock:
             try:
                 if force_cache_sync or (
-                    self._requested_root is None and has_legacy_hub_download_metadata(self.root)
+                    self._requested_root is None and has_legacy_hub_download_metadata(repo_root)
                 ):
                     raise FileNotFoundError
                 self._load_metadata()
             except (FileNotFoundError, NotADirectoryError):
                 self.revision = self._resolve_revision(token=token)
 
-                self._pull_from_repo(allow_patterns="meta/", token=token)
+                meta_pattern = f"{self.subfolder}/meta/" if self.subfolder else "meta/"
+                self._pull_from_repo(allow_patterns=meta_pattern, token=token)
                 self._load_metadata()
 
     def _flush_metadata_buffer(self) -> None:
@@ -301,7 +315,7 @@ class LeRobotDatasetMetadata:
                     ignore_patterns=ignore_patterns,
                     **token_kwargs,
                 )
-            )
+            ) / (self.subfolder or "")
             return
 
         self._requested_root.mkdir(exist_ok=True, parents=True)
@@ -314,7 +328,7 @@ class LeRobotDatasetMetadata:
             ignore_patterns=ignore_patterns,
             **token_kwargs,
         )
-        self.root = self._requested_root
+        self.root = self._requested_root / (self.subfolder or "")
 
     @property
     def url_root(self) -> str:
@@ -824,6 +838,8 @@ class LeRobotDatasetMetadata:
         chunks_size: int | None = None,
         data_files_size_in_mb: int | None = None,
         video_files_size_in_mb: int | None = None,
+        *,
+        subfolder: str | None = None,
     ) -> "LeRobotDatasetMetadata":
         """Create metadata for a new LeRobot dataset from scratch.
 
@@ -837,7 +853,9 @@ class LeRobotDatasetMetadata:
                 type/shape metadata.
             robot_type: Optional robot type string stored in metadata.
             root: Local directory for the dataset. Defaults to
-                ``$HF_LEROBOT_HOME/{repo_id}``. Must not already exist.
+                ``$HF_LEROBOT_HOME/{repo_id}``. With a ``subfolder``, this is the
+                local copy of the repository and the dataset lives in
+                ``root/subfolder``. The dataset directory must not already exist.
             use_videos: If ``True``, visual modalities are encoded as MP4 videos.
             metadata_buffer_size: Number of episode metadata records to buffer
                 before flushing to parquet.
@@ -847,14 +865,19 @@ class LeRobotDatasetMetadata:
                 default.
             video_files_size_in_mb: Max video file size in MB. ``None`` uses the
                 default.
+            subfolder: Path of the dataset inside its Hub repository, for
+                repositories that hold several datasets.
 
         Returns:
             A new :class:`LeRobotDatasetMetadata` instance.
         """
+        validate_dataset_subfolder(subfolder)
         obj = cls.__new__(cls)
         obj.repo_id = repo_id
+        obj.subfolder = subfolder
         obj._requested_root = Path(root) if root is not None else None
-        obj.root = obj._requested_root if obj._requested_root is not None else HF_LEROBOT_HOME / repo_id
+        repo_root = obj._requested_root if obj._requested_root is not None else HF_LEROBOT_HOME / repo_id
+        obj.root = repo_root / (obj.subfolder or "")
 
         obj.root.mkdir(parents=True, exist_ok=False)
 

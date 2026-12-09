@@ -370,7 +370,8 @@ def test_submit_passes_validation_and_submits(monkeypatch, consent):
 
     # ensure_dataset_available returns None; patch it out so no Hub access happens
     # (hf.py imports it at module level, so patch it on lerobot.jobs.hf).
-    monkeypatch.setattr("lerobot.jobs.hf.ensure_dataset_available", lambda *a, **kw: None)
+    ensure_available = MagicMock()
+    monkeypatch.setattr("lerobot.jobs.hf.ensure_dataset_available", ensure_available)
 
     # Patch _stage_config_on_hub to skip network
     monkeypatch.setattr(
@@ -394,6 +395,10 @@ def test_submit_passes_validation_and_submits(monkeypatch, consent):
         args=[
             "--dataset.repo_id",
             "u/d",
+            "--dataset.root",
+            "/local/repo",
+            "--dataset.subfolder",
+            "datasets/dataset-a",
             "--policy.type",
             "act",
             "--job.target",
@@ -407,6 +412,9 @@ def test_submit_passes_validation_and_submits(monkeypatch, consent):
     # Must NOT raise (pre-fix this raised ValueError about missing repo_id)
     cfg.trackio.enable = False
     submit_to_hf(cfg)
+
+    assert ensure_available.call_args.kwargs["root"] == "/local/repo"
+    assert ensure_available.call_args.kwargs["subfolder"] == "datasets/dataset-a"
 
     assert len(run_job_calls) == 1, "run_job should have been called exactly once"
     assert cfg.policy.repo_id is not None
