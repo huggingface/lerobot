@@ -242,28 +242,33 @@ def test_trackio_logger_reports_run_location(
 # --- default Space / push_to_hub ---
 
 
+def _space(private=True, sdk="gradio"):
+    return SimpleNamespace(private=private, sdk=sdk)
+
+
 @pytest.mark.parametrize(
-    ("env", "token", "space_private", "expected"),
+    ("env", "token", "space", "expected"),
     [
         pytest.param({}, None, None, (None, None), id="logged-out-stays-local"),
         pytest.param({}, "tok", None, ("alice/lerobot-trackio", True), id="creates-private-space"),
-        pytest.param({}, "tok", True, ("alice/lerobot-trackio", True), id="reuses-private-space"),
-        pytest.param({}, "tok", False, (None, None), id="public-space-stays-local"),
+        pytest.param({}, "tok", _space(), ("alice/lerobot-trackio", True), id="reuses-private-space"),
+        pytest.param({}, "tok", _space(private=False), (None, None), id="public-space-stays-local"),
+        pytest.param({}, "tok", _space(sdk="static"), (None, None), id="frozen-space-stays-local"),
         pytest.param({"TRACKIO_SPACE_ID": "a/b"}, "tok", None, (None, None), id="space-env-wins"),
         pytest.param({"TRACKIO_SERVER_URL": "https://x"}, "tok", None, (None, None), id="server-env-wins"),
     ],
 )
-def test_trackio_logger_default_space(trackio, tmp_path, monkeypatch, env, token, space_private, expected):
+def test_trackio_logger_default_space(trackio, tmp_path, monkeypatch, env, token, space, expected):
     """With no Space configured, a logged-in run syncs to its private ``<user>/lerobot-trackio`` Space
-    (``space_private=None``: not created yet); otherwise nothing is picked."""
+    (``space=None``: not created yet); otherwise nothing is picked."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
     def space_info(space_id):
-        if space_private is None:
+        if space is None:
             response = httpx.Response(404, request=httpx.Request("GET", "https://huggingface.co"))
             raise RepositoryNotFoundError("not found", response=response)
-        return SimpleNamespace(private=space_private)
+        return space
 
     hub = SimpleNamespace(whoami=lambda: {"name": "alice"}, space_info=space_info)
     monkeypatch.setattr("lerobot.common.trackio_utils.get_token", lambda: token)

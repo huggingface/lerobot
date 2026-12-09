@@ -68,28 +68,32 @@ def resolve_default_space(api: HfApi, username: str, private: bool | None) -> tu
     """Return ``(space_id, private)`` for the user's ``<username>/lerobot-trackio`` Space, private by default.
 
     Trackio applies ``private`` only when it creates the Space, so an existing public one raises ValueError
-    unless ``private`` is False. Nothing is stored on the config, so a caller can retry after fixing it.
+    unless ``private`` is False, and so does a frozen one, which can't take new logs. Nothing is stored on the
+    config, so a caller can retry after fixing it.
     """
     space_id = f"{username}/{DEFAULT_TRACKIO_SPACE}"
     private = True if private is None else private
-    if private:
-        try:
-            space = api.space_info(space_id)
-        except RepositoryNotFoundError:
-            return space_id, private
-        if not space.private:
-            raise ValueError(
-                f"The default Trackio Space {space_id} is public. Make it private, choose another with "
-                "`--trackio.space_id`, or pass `--trackio.private=false` to use it publicly."
-            )
+    try:
+        space = api.space_info(space_id)
+    except RepositoryNotFoundError:
+        return space_id, private
+    if space.sdk == "static":
+        raise ValueError(
+            f"The default Trackio Space {space_id} is frozen. Choose another with `--trackio.space_id`."
+        )
+    if private and not space.private:
+        raise ValueError(
+            f"The default Trackio Space {space_id} is public. Make it and its storage bucket private, choose "
+            "another with `--trackio.space_id`, or pass `--trackio.private=false` to use it publicly."
+        )
     return space_id, private
 
 
 def _resolve_space(cfg: TrackioConfig) -> None:
     """Point a run with no Space at the user's default one, unless Trackio's env vars name a remote.
 
-    When the default Space can't be used (logged out, offline, public) the run is tracked locally with a
-    warning: an automatic choice must not stop training.
+    When the default Space can't be used (logged out, offline, public or frozen) the run is tracked locally
+    with a warning: an automatic choice must not stop training.
     """
     if cfg.space_id or os.environ.get("TRACKIO_SPACE_ID") or os.environ.get("TRACKIO_SERVER_URL"):
         return
@@ -123,12 +127,7 @@ def _without_env_vars(*names: str) -> Iterator[None]:
 
 def make_trackio_logger(cfg: TrainPipelineConfig) -> "TrackioLogger | None":
     """Return a TrackioLogger, or None when tracking is disabled (Trackio is then not required)."""
-    if cfg.trackio.enable and cfg.trackio.project:
-        return TrackioLogger(cfg)
-    logging.info(
-        colored("Trackio is disabled: metrics are only printed to the console.", "yellow", attrs=["bold"])
-    )
-    return None
+    return TrackioLogger(cfg) if cfg.trackio.enable and cfg.trackio.project else None
 
 
 class TrackioLogger:
