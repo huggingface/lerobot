@@ -55,8 +55,8 @@ import logging
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 from functools import partial
@@ -171,6 +171,40 @@ def _build_raw_frame(
     return frame
 
 
+class _InferenceTimer:
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.total_s = 0.0
+        self.calls = 0
+
+    def _synchronize(self) -> None:
+        if self.device.type == "mps":
+            torch.mps.synchronize()
+        elif self.device.type in ("cuda", "xpu"):
+            torch.get_device_module(self.device).synchronize(self.device)
+        elif self.device.type != "cpu":
+            torch.accelerator.synchronize(self.device)
+
+    @contextmanager
+    def measure(self) -> Iterator[None]:
+        self._synchronize()
+        start = time.perf_counter()
+        yield
+        self._synchronize()
+        self.total_s += time.perf_counter() - start
+        self.calls += 1
+
+    def summary(self) -> dict[str, str | float | int | None]:
+        return {
+            "device": str(self.device),
+            "select_action_calls": self.calls,
+            "mean_select_action_ms": 1_000 * self.total_s / self.calls if self.calls else None,
+            "peak_cuda_memory_bytes": (
+                torch.cuda.max_memory_allocated(self.device) if self.device.type == "cuda" else None
+            ),
+        }
+
+
 def rollout(
     env: gym.vector.VectorEnv,
     policy: PreTrainedPolicy,
@@ -187,6 +221,7 @@ def rollout(
     recording_private: bool = False,
     predicted_latents_callback: Callable[[PreTrainedPolicy], None] | None = None,
     max_episode_steps: int | None = None,
+    inference_timer: _InferenceTimer | None = None,
 ) -> dict:
     """Run a batched policy rollout once through a batch of environments.
 
@@ -323,9 +358,9 @@ def rollout(
 
             observation = preprocessor(observation)
             with torch.inference_mode():
-                action = transition_to_policy_action(
-                    policy_output_to_transition(policy.select_action(observation))
-                )
+                with inference_timer.measure() if inference_timer is not None else nullcontext():
+                    policy_output = policy.select_action(observation)
+                action = transition_to_policy_action(policy_output_to_transition(policy_output))
             if predicted_latents_callback is not None:
                 predicted_latents_callback(policy)
             action = postprocessor(action)
@@ -478,6 +513,7 @@ def eval_policy(
     recording_private: bool = False,
     save_predicted_video: bool = False,
     max_episode_steps: int | None = None,
+    inference_timer: _InferenceTimer | None = None,
 ) -> dict:
     """
     Args:
@@ -599,6 +635,7 @@ def eval_policy(
             recording_private=recording_private,
             predicted_latents_callback=collect_predicted_latents if save_predicted_video else None,
             max_episode_steps=max_episode_steps,
+            inference_timer=inference_timer,
         )
 
         # Figure out where in each rollout sequence the first done condition was encountered (results after
@@ -826,6 +863,13 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
     # Check device is available
     device = get_safe_torch_device(cfg.policy.device, log=True)
 
+    if cfg.eval.profile and cfg.env.max_parallel_tasks > 1:
+        raise ValueError("eval.profile requires env.max_parallel_tasks=1 to time policy calls in isolation.")
+    inference_timer = _InferenceTimer(device) if cfg.eval.profile else None
+    # A fresh CUDA allocator has no historical peak and cannot be reset before initialization.
+    if cfg.eval.profile and device.type == "cuda" and torch.cuda.is_initialized():
+        torch.cuda.reset_peak_memory_stats(device)
+
     torch.backends.cudnn.benchmark = True
     if cfg.tf32 is not None:
         torch.backends.cuda.matmul.allow_tf32 = cfg.tf32
@@ -883,8 +927,8 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
     )
 
     recording_dir = Path(cfg.output_dir) / "recordings" if cfg.eval.recording else None
-    max_episodes_rendered = 0 if cfg.eval.recording else 10
-    videos_dir = None if cfg.eval.recording else Path(cfg.output_dir) / "videos"
+    max_episodes_rendered = 0 if cfg.eval.recording or cfg.eval.profile else 10
+    videos_dir = Path(cfg.output_dir) / "videos" if max_episodes_rendered else None
 
     with torch.no_grad(), torch.autocast(device_type=device.type) if cfg.policy.use_amp else nullcontext():
         info = eval_policy_all(
@@ -905,6 +949,7 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
             recording_repo_id=cfg.eval.recording_repo_id,
             recording_private=cfg.eval.recording_private,
             max_episode_steps=cfg.eval.max_episode_steps,
+            inference_timer=inference_timer,
         )
         logger.info("Overall Aggregated Metrics:")
         logger.info(info["overall"])
@@ -924,6 +969,10 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
             logger.info(task_group_info)
     # Close all vec envs
     close_envs(envs)
+
+    if inference_timer is not None:
+        info["profile"] = inference_timer.summary()
+    Path(cfg.output_dir).mkdir(parents=True, exist_ok=True)
 
     # Save each task's language instruction next to the metrics; the benchmark CI report reads it.
     descriptions = {
@@ -974,6 +1023,7 @@ def eval_one(
     recording_repo_id: str | None = None,
     recording_private: bool = False,
     max_episode_steps: int | None = None,
+    inference_timer: _InferenceTimer | None = None,
 ) -> TaskMetrics:
     """Evaluates one task_id of one suite using the provided vec env."""
 
@@ -996,6 +1046,7 @@ def eval_one(
         recording_repo_id=recording_repo_id,
         recording_private=recording_private,
         max_episode_steps=max_episode_steps,
+        inference_timer=inference_timer,
     )
 
     per_episode = task_result["per_episode"]
@@ -1030,6 +1081,7 @@ def run_one(
     recording_repo_id: str | None = None,
     recording_private: bool = False,
     max_episode_steps: int | None = None,
+    inference_timer: _InferenceTimer | None = None,
 ):
     """
     Run eval_one for a single (task_group, task_id, env).
@@ -1065,6 +1117,7 @@ def run_one(
         recording_repo_id=task_repo_id,
         recording_private=recording_private,
         max_episode_steps=max_episode_steps,
+        inference_timer=inference_timer,
     )
 
     if max_episodes_rendered > 0:
@@ -1102,6 +1155,7 @@ def eval_policy_all(
     start_seed: int | None = None,
     max_parallel_tasks: int = 1,
     max_episode_steps: int | None = None,
+    inference_timer: _InferenceTimer | None = None,
 ) -> dict:
     """
     Evaluate a nested `envs` dict: {task_group: {task_id: vec_env}}.
@@ -1162,6 +1216,7 @@ def eval_policy_all(
         recording_repo_id=recording_repo_id,
         recording_private=recording_private,
         max_episode_steps=max_episode_steps,
+        inference_timer=inference_timer,
     )
 
     # Set the shared policy's mode before launching any workers. Restoring it
