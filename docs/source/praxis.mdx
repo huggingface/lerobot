@@ -28,7 +28,9 @@ Resources:
 The model code lives in-tree under `lerobot/policies/praxis/praxis_core` (vendored from the praxis
 repository at commit 8dad1a4 plus the canvas rule of `praxis-1-droid`, import paths rewritten; the file headers
 name the upstream commits). The MuJoCo simulation is the `praxis-sim` package on PyPI (developed in
-the praxis repository's `packages/praxis-sim`, no torch); LeRobot has no environment for it.
+the praxis repository's `packages/praxis-sim`, no torch); the Space
+[`runwayml/praxis-sim`](https://huggingface.co/spaces/runwayml/praxis-sim) runs it as an
+[EnvHub](./envhub) environment (see "Simulation").
 
 ## Installation
 
@@ -160,6 +162,17 @@ The canvas comes from the checkpoint's `config.json` (`video.tile_height`, `vide
 converter; the sampler settings are `PraxisConfig` fields, so a run of the earlier DROID checkpoint passes its own
 (`--policy.t_shift=8.0 --policy.cfg_video_scale=1.0 --policy.max_context_chunks=3`).
 
+### Precompute the next context window
+
+Set `--policy.precompute_context=true` for in-process CUDA evaluation or
+`lerobot-rollout --inference.type=sync` with one environment and full-chunk
+execution. Praxis encodes observed frames as queued actions play. Once the
+window is complete, a worker runs the video backbone and saves the encoder
+features. At refill, the action expert reads the current pose and those
+features. The first chunk and any window that differs from the planned
+frames or instruction use a fresh sample.
+The option is off by default.
+
 ## Convert the checkpoint
 
 A praxis checkpoint is a directory with `config.json`, 17 safetensors shards,
@@ -179,12 +192,52 @@ The base checkpoint gets a directory without processors that `init_heads.py` com
 the shards, the index and its own `SHA256SUMS` (`sha256sum -c` passes in it) (LeRobot policies read and write sharded safetensors in the transformers
 layout; `PraxisPolicy.save_pretrained` writes 5 GB shards), and the two processor files. `--vae-id` and `--text-encoder-id` set where the frozen parts come from (Hub ids by default).
 
+## Simulation
+
+The MuJoCo rig of the praxis repository is an [EnvHub](./envhub) environment, the Space
+[`runwayml/praxis-sim`](https://huggingface.co/spaces/runwayml/praxis-sim): a Franka arm with a
+Robotiq 2F-85 gripper, an exterior and a wrist camera, 15 Hz control, and the evaluation suites
+`droid`, `droid_guard` and `hard`. Its observations and actions are the ones of `praxis-1-droid`, so
+the checkpoint runs in it without a rename map, as a batched env for `lerobot-eval` and as a sim
+robot for `lerobot-rollout` and `lerobot-record` (see [Simulation](./simulation)). The Space's README
+has the installation, the options and the tasks.
+
+Serve the environment, once you have read its code, and evaluate on `droid_guard` (7 tasks x 8
+scenes):
+
+```bash
+lerobot-env-server --envhub=runwayml/praxis-sim@c2c89c0 --trust_remote_code=true --docker=true
+
+lerobot-eval --policy.path=runwayml/praxis-1-droid-lerobot --policy.device=cuda \
+    --env.type=envhub --env.server.endpoint=tcp/127.0.0.1:7448 \
+    --eval.n_episodes=8 --eval.batch_size=8 --seed=0 --output_dir=outputs/eval/praxis_guard
+```
+
+The same environment as a robot, here the third task of the suite:
+
+```bash
+lerobot-rollout --strategy.type=base \
+    --robot.type=sim --robot.env.type=envhub --robot.env.server.endpoint=tcp/127.0.0.1:7448 \
+    --robot.task_id=2 --task="Put the red block in the bowl." \
+    --policy.path=runwayml/praxis-1-droid-lerobot --device=cuda --inference.type=sync --fps=15 \
+    --duration=60 --return_to_initial_position=false --play_sounds=false
+```
+
+- `--inference.type=sync` is the only backend: the policy conditions on the frames of the executed
+  chunk, which the RTC and remote runners do not provide (see "Known limits").
+- `--fps=15` is the rate of the rig and of the policy. Leave `--interpolation_multiplier` at 1: the
+  commands hold Euler angles, and the roll of a downward gripper sits at the wrap from -pi to pi.
+- The episodic strategy and `lerobot-record` record a dataset with the keys the policy reads (the
+  body `Franka`, 15 Hz), so the commands of "Training" below run on it without a rename map. A
+  training window is 93 frames: the Space's `after_success_s` option keeps episodes long enough.
+
 ## Results
 
 The closed-loop numbers below come from the MuJoCo rig of the praxis repository (the `praxis-sim`
 package: Franka + Robotiq 2F-85, 512 x 288 cameras, 15 Hz) and its fixed evaluation suites; the
-LeRobot seed of an episode is its scene seed. The environment that runs the suites through
-`lerobot-eval` is not part of LeRobot.
+LeRobot seed of an episode is its scene seed. They were measured through `lerobot-eval` with an
+environment config that is not part of LeRobot; the environment of "Simulation" above runs the same
+episodes.
 
 While it samples, the policy pins the numerical settings praxis runs with (no cuDNN benchmark
 mode, float32 matmuls for the MoE router, TF32 allowed in cuDNN) and restores the host settings
@@ -543,7 +596,7 @@ ported.
   (`bimanual`). Fine-tuning and the simulation are single-arm.
 - Praxis outputs Cartesian pose targets for an arm with an impedance controller; LeRobot's robot
   classes do not include a Franka, so real-robot use goes through a client that executes
-  Cartesian targets.
+  Cartesian targets. In simulation `lerobot-rollout` drives the rig (see "Simulation").
 - A `select_action` batch runs its environments sequentially (one model call per environment).
 - Remote serving is not supported. The default chunk runner (`lerobot/inference/policy_runner.py`)
   refuses a policy that conditions on past observations, and Praxis conditions on the frames of the

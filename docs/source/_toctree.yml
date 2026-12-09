@@ -15,6 +15,8 @@
     title: Adding a Policy
   - local: integrate_hardware
     title: Bring Your Own Hardware
+  - local: integrate_mobile_robot
+    title: Adding a Mobile Robot
   - local: hilserl
     title: Train a Robot with RL
   - local: hilserl_sim
@@ -83,6 +85,8 @@
     title: LingBot-VLA 2.0
   - local: g05
     title: OpenGalaxea G0.5
+  - local: nat_vla
+    title: NAT VLA
   - local: fastwam
     title: FastWAM
   - local: longwam
@@ -107,6 +111,8 @@
     title: Cosmos3
   title: "Policies"
 - sections:
+  - local: reward_scoring
+    title: Offline Scoring
   - local: sarm
     title: SARM
   - local: robometer
@@ -181,8 +187,6 @@
     title: LeKiwi
   - local: hope_jr
     title: Hope Jr
-  - local: reachy2
-    title: Reachy 2
   - local: unitree_g1
     title: Unitree G1
   - local: earthrover_mini_plus

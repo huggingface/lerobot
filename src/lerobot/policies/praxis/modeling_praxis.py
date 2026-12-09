@@ -35,8 +35,11 @@ import logging
 import math
 import os
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import Any, ClassVar, TypeVar, Unpack
 
 import numpy as np
@@ -67,8 +70,15 @@ from .praxis_core.action_expert import FLEX_DYNAMIC_KERNEL_OPTIONS
 from .praxis_core.backbone import _TeacherForcingMaskCache
 from .praxis_core.bimanual import BimanualChunkInputs, BimanualServeSession
 from .praxis_core.checkpoint import model_variant, validate_config
-from .praxis_core.model import PraxisModel, SamplerSettings
-from .praxis_core.robot_io import ASPECT_TOL, FPS, NormStats, contiguous_chunk_geometry, pose8_to_10d
+from .praxis_core.model import PraxisModel, SamplerSettings, TrunkPlan
+from .praxis_core.robot_io import (
+    ASPECT_TOL,
+    FPS,
+    NormStats,
+    contiguous_chunk_geometry,
+    pose8_to_10d,
+    text_encoder_prompt,
+)
 from .praxis_core.single_arm import (
     N_CHUNKS,
     SingleArmChunkInputs,
@@ -81,10 +91,13 @@ from .praxis_core.train.data import TrainingWindow, droid_pose8
 from .praxis_core.train.moe import update_expert_biases
 from .praxis_core.train.objective import FinetuneModel, encode_window
 from .praxis_core.train.optim import derive_seed
-from .praxis_core.vae import Autoencoder
+from .praxis_core.vae import Autoencoder, StreamEncode
 from .processor_praxis import droid7_to_pose8
 
 logger = logging.getLogger(__name__)
+
+# The backend flags are process-wide. A planning worker shares them with policy calls.
+_NUMERICS_LOCK = RLock()
 
 K = TypeVar("K")
 
@@ -282,30 +295,31 @@ def _praxis_numerics():
     Pinning the settings here keeps the policy bitwise equal to the praxis pipeline in every
     harness and for every batch size. The host settings are restored afterwards.
     """
-    cudnn = torch.backends.cudnn
-    matmul = torch.backends.cuda.matmul
-    saved_cudnn = (cudnn.benchmark, cudnn.allow_tf32)
-    # The float32 matmul precision is one global switch (`set_float32_matmul_precision`, which
-    # `matmul.allow_tf32` also moves) with per-backend switches behind it (`fp32_precision`,
-    # PyTorch 2.9+). Moving the switches through different APIs leaves torch unable to report the
-    # global value, so the guard reads and writes the global switch only; when the host has
-    # already mixed them it saves and restores the cuBLAS switch instead.
-    try:
-        saved_precision: str | None = torch.get_float32_matmul_precision()
-    except RuntimeError:  # the host set a backend precision the global switch cannot report
-        saved_precision = None
-    saved_cublas = getattr(matmul, "fp32_precision", None) if saved_precision is None else None
-    cudnn.benchmark = False
-    cudnn.allow_tf32 = True
-    torch.set_float32_matmul_precision("highest")  # float32 matmuls in full precision, no TF32
-    try:
-        yield
-    finally:
-        cudnn.benchmark, cudnn.allow_tf32 = saved_cudnn
-        if saved_precision is not None:
-            torch.set_float32_matmul_precision(saved_precision)
-        elif saved_cublas is not None:
-            matmul.fp32_precision = saved_cublas
+    with _NUMERICS_LOCK:
+        cudnn = torch.backends.cudnn
+        matmul = torch.backends.cuda.matmul
+        saved_cudnn = (cudnn.benchmark, cudnn.allow_tf32)
+        # The float32 matmul precision is one global switch (`set_float32_matmul_precision`, which
+        # `matmul.allow_tf32` also moves) with per-backend switches behind it (`fp32_precision`,
+        # PyTorch 2.9+). Moving the switches through different APIs leaves torch unable to report the
+        # global value, so the guard reads and writes the global switch only; when the host has
+        # already mixed them it saves and restores the cuBLAS switch instead.
+        try:
+            saved_precision: str | None = torch.get_float32_matmul_precision()
+        except RuntimeError:  # the host set a backend precision the global switch cannot report
+            saved_precision = None
+        saved_cublas = getattr(matmul, "fp32_precision", None) if saved_precision is None else None
+        cudnn.benchmark = False
+        cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("highest")  # float32 matmuls in full precision, no TF32
+        try:
+            yield
+        finally:
+            cudnn.benchmark, cudnn.allow_tf32 = saved_cudnn
+            if saved_precision is not None:
+                torch.set_float32_matmul_precision(saved_precision)
+            elif saved_cublas is not None:
+                matmul.fp32_precision = saved_cublas
 
 
 def _backward_under_praxis_numerics(grad: Tensor) -> Tensor:
@@ -407,7 +421,8 @@ class _TextCache:
         key = tuple(int(i) for i in token_ids.reshape(-1).tolist())
         if key in self._by_tokens:
             return self._by_tokens[key]
-        embedding = self._policy.text_encoder.encode_token_ids(torch.tensor(key, dtype=torch.int64))
+        with _praxis_numerics():
+            embedding = self._policy.text_encoder.encode_token_ids(torch.tensor(key, dtype=torch.int64))
         return self._put(self._by_tokens, key, embedding)
 
     def encode_uncond(self) -> Tensor:
@@ -442,6 +457,26 @@ def _finish_chunk(
     raise TypeError(f"{type(inputs).__name__} is not the input of a {type(state).__name__}")
 
 
+@dataclass
+class _WindowPrecompute:
+    clip: Tensor
+    latent: Tensor
+    anchor: Tensor
+    text: Tensor
+    plan: TrunkPlan | Future[TrunkPlan]
+    used_context: bool = False
+
+    def encode(self, clip: Tensor, fallback: Callable[[Tensor], Tensor]) -> Tensor:
+        """Use cached latents only when the actual clip matches the planned one."""
+        if clip.shape == self.clip.shape and torch.equal(clip, self.clip):
+            self.used_context = True
+            return self.latent
+        anchor_frame = self.clip[:, :, :1]
+        if clip.shape == anchor_frame.shape and torch.equal(clip, anchor_frame):
+            return self.anchor
+        return fallback(clip)
+
+
 class _EnvState:
     """The per-environment state: the frame history, the praxis session, the instruction and the queues."""
 
@@ -458,6 +493,19 @@ class _EnvState:
         # The real commands of the last `predict_action_chunk` row block (21 for the first chunk of a
         # context window, padded to `chunk_size`): the frames handed over after it count up to there.
         self.chunk_rows: int | None = None
+        self.stream_encode: StreamEncode | None = None
+        self.stream_frames: list[Tensor] = []
+        self.precompute: _WindowPrecompute | None = None
+
+    def clear_precompute(self, *, wait: bool = False) -> None:
+        if wait and self.precompute is not None:
+            plan = self.precompute.plan
+            if isinstance(plan, Future) and not plan.cancel():
+                with contextlib.suppress(Exception):
+                    plan.result()
+        self.stream_encode = None
+        self.stream_frames.clear()
+        self.precompute = None
 
 
 class PraxisPolicy(PreTrainedPolicy):
@@ -514,6 +562,8 @@ class PraxisPolicy(PreTrainedPolicy):
         self._text = _TextCache(self)
         self._stack_rows = config.chunk_size + 1
         self._envs: list[_EnvState] = []
+        self._planning_worker: ThreadPoolExecutor | None = None
+        self._planning_stream: torch.cuda.Stream | None = None
         # The canvas rule of the checkpoint applies to raw frames only. The preprocessor's tiles must
         # not go through it again: the fit rule of an antialiased canvas (`praxis-1-droid`) is not idempotent.
         self._tile_hw: tuple[int, int] = (int(self.variant.tile_size[0]), int(self.variant.tile_size[1]))
@@ -570,6 +620,8 @@ class PraxisPolicy(PreTrainedPolicy):
             self._text.clear()
 
     def to(self, *args: Any, **kwargs: Any) -> PraxisPolicy:
+        for env in self._envs:
+            env.clear_precompute(wait=True)
         out = super().to(*args, **kwargs)
         device = self.model.device
         if device.type != self._backend_device_type:
@@ -752,6 +804,8 @@ class PraxisPolicy(PreTrainedPolicy):
 
     def reset(self) -> None:
         """Start a new episode: drop the frame histories, the sessions and the queues."""
+        for env in self._envs:
+            env.clear_precompute(wait=True)
         self._envs = []
 
     def drop_queued_actions(self) -> None:
@@ -766,6 +820,7 @@ class PraxisPolicy(PreTrainedPolicy):
                 env.state.restart()
             env.actions.clear()
             env.frames.clear()
+            env.clear_precompute(wait=True)
 
     def count_queued_actions(self) -> int:
         return sum(len(env.actions) for env in self._envs)
@@ -1035,6 +1090,8 @@ class PraxisPolicy(PreTrainedPolicy):
                 env.frames.clear()
                 if predicted is not None:
                     env.frames.extend(predicted)
+            if self.config.precompute_context and len(self._envs) == 1:
+                self._advance_precompute(env)
             out.append(env.actions.popleft())
             frames.append(env.frames.popleft() if env.frames else None)
         action = torch.from_numpy(np.stack(out)).to(torch.float32)
@@ -1145,8 +1202,7 @@ class PraxisPolicy(PreTrainedPolicy):
                 ids = tokens[row_index]
                 if isinstance(masks, Tensor):
                     ids = ids[masks[row_index].bool()]
-                with _praxis_numerics():  # the text encoder runs with the praxis numerics too
-                    env.text = self._text.encode_tokens(ids.cpu())
+                env.text = self._text.encode_tokens(ids.cpu())
             if env.state is None:
                 env.scene_seed = _scene_seed(batch, i)
                 env.seed = self.config.seed + self.config.seed_stride * env.scene_seed
@@ -1177,6 +1233,82 @@ class PraxisPolicy(PreTrainedPolicy):
             obs["task"] = env.task
         return obs
 
+    def _advance_precompute(self, env: _EnvState) -> None:
+        """Encode the next window while the current chunk is being played."""
+        state = env.state
+        device = self.model.device
+        if state is None or state.stateless:
+            return
+        prefix, retained_rows = state.stream.next_window_prefix()
+        remaining = len(env.actions)
+        if remaining > retained_rows or (remaining < retained_rows and env.stream_encode is None):
+            return
+        frames = env.history[-1][0]
+        tiles = [tile for tile in frames if isinstance(tile, Tensor) and tile.device == device]
+        if len(tiles) != len(frames):
+            env.clear_precompute()
+            return
+        with _praxis_numerics():
+            if env.stream_encode is None:
+                env.stream_encode = self.vae.stream_encode()
+                if env.stream_encode is None:
+                    return
+                if prefix is not None:
+                    env.stream_frames.append(prefix)
+                    env.stream_encode.add(prefix)
+            frame = torch.cat(tiles, dim=-1).float()[None, :, None]
+            env.stream_frames.append(frame)
+            env.stream_encode.add(frame)
+            if remaining == 1:
+                latent = env.stream_encode.latent()
+                anchor = latent[:, :, :1].contiguous()
+                n = state.stream.lat_per_chunk
+                cleans = [chunk.contiguous() for chunk in latent.split(n, dim=2)]
+                text = (
+                    env.text
+                    if env.text is not None
+                    else self._text.encode_text(text_encoder_prompt(env.task or state.prompt))
+                )
+                uncond = self._text.encode_uncond() if self.sampler_settings.guided else None
+                clip = torch.cat(env.stream_frames, dim=2)
+                env.clear_precompute()
+                plan = self._submit_plan(text, uncond, anchor, cleans, env.seed + state.chunk_index)
+                env.precompute = _WindowPrecompute(clip, latent, anchor, text, plan)
+
+    def _submit_plan(
+        self, text: Tensor, uncond: Tensor | None, anchor: Tensor, cleans: list[Tensor], seed: int
+    ) -> TrunkPlan | Future[TrunkPlan]:
+        settings = copy.copy(self.sampler_settings)
+        if not anchor.is_cuda:
+            return self.model.plan_window_joint(text, uncond, anchor, cleans, seed, settings)
+
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(anchor.device))
+        if self._planning_stream is None or self._planning_stream.device != anchor.device:
+            self._planning_stream = torch.cuda.Stream(device=anchor.device)
+        stream = self._planning_stream
+        inference_mode = torch.is_inference_mode_enabled()
+        amp = torch.is_autocast_enabled("cuda")
+        amp_dtype = torch.get_autocast_dtype("cuda")
+
+        def run() -> TrunkPlan:
+            try:
+                with (
+                    _praxis_numerics(),
+                    torch.inference_mode(inference_mode),
+                    torch.autocast("cuda", enabled=amp, dtype=amp_dtype),
+                    torch.cuda.stream(stream),
+                ):
+                    stream.wait_event(ready)
+                    return self.model.plan_window_joint(text, uncond, anchor, cleans, seed, settings)
+            finally:
+                # The caller consumes the taps on its own stream after the future completes.
+                stream.synchronize()
+
+        if self._planning_worker is None:
+            self._planning_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="praxis-precompute")
+        return self._planning_worker.submit(run)
+
     def _sample_chunk(self, env: _EnvState) -> tuple[list[np.ndarray], list[np.ndarray] | None]:
         """Run one praxis call for one environment. Return the command rows (and the predicted frames).
 
@@ -1190,22 +1322,47 @@ class PraxisPolicy(PreTrainedPolicy):
         state = env.state
         if state is None:
             raise RuntimeError("the environment has no praxis session; `reset()` runs first")
+        window = env.precompute if self.config.precompute_context else None
+        env.clear_precompute(wait=window is None)
+        plan = None
+        if window is not None:
+            try:
+                plan = window.plan.result() if isinstance(window.plan, Future) else window.plan
+            except (RuntimeError, ValueError):
+                logger.warning("Praxis precompute failed. Sampling the window at refill.", exc_info=True)
+                window = None
         with _praxis_numerics():
-            inputs = state.prepare(self._observation_dict(env))
-            text = env.text if env.text is not None else self._text.encode_text(inputs.prompt)
-            uncond = self._text.encode_uncond() if self.sampler_settings.guided else None
-            video, actions = self.model.sample_window_joint(
-                text=text,
-                text_uncond=uncond,
-                anchor=inputs.anchor,
-                cleans=inputs.cleans,
-                proprio_all=inputs.proprio_all,
-                seed=env.seed + inputs.chunk_index,
-                settings=self.sampler_settings,
-                # Only `return_prediction` reads the video: without it the last Euler step skips the
-                # video decoder (the commands keep their bits).
-                skip_last_video=not self.config.return_prediction,
+            obs = self._observation_dict(env)
+            inputs = (
+                state.prepare(obs)
+                if window is None
+                else state.prepare(obs, encode=functools.partial(window.encode, fallback=state.encode))
             )
+            text = env.text if env.text is not None else self._text.encode_text(inputs.prompt)
+            seed = env.seed + inputs.chunk_index
+            if (
+                plan is not None
+                and window is not None
+                and window.used_context
+                and inputs.anchor is window.anchor
+                and text is window.text
+                and plan.seed == seed
+                and plan.settings == self.sampler_settings
+            ):
+                video, actions = self.model.finish_window_joint(plan, inputs.proprio_all)
+            else:
+                uncond = self._text.encode_uncond() if self.sampler_settings.guided else None
+                video, actions = self.model.sample_window_joint(
+                    text=text,
+                    text_uncond=uncond,
+                    anchor=inputs.anchor,
+                    cleans=inputs.cleans,
+                    proprio_all=inputs.proprio_all,
+                    seed=seed,
+                    settings=self.sampler_settings,
+                    # Only return_prediction reads the final video latent.
+                    skip_last_video=not self.config.return_prediction,
+                )
             rows_norm, arms = _finish_chunk(state, inputs, actions)  # one (poses, grips) per arm
             commands = [
                 np.concatenate([np.concatenate([poses[t], [grips[t]]]) for poses, grips in arms]).astype(
