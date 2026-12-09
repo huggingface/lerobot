@@ -1963,8 +1963,10 @@ def test_vlm_planner_logs_each_exchange(tmp_path):
     assert lines[1]["reply"] == {}  # the raw reply is kept when parsing fails
 
 
-def test_training_vocabulary_reads_dataset_tasks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("as_path", [False, True])
+def test_training_vocabulary_reads_dataset_tasks(tmp_path, monkeypatch, as_path):
     import json
+    from pathlib import Path
 
     import pandas as pd
 
@@ -1979,7 +1981,8 @@ def test_training_vocabulary_reads_dataset_tasks(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "lerobot.rollout.planner.hf_hub_download", lambda repo_id, filename, **kw: downloads[repo_id]
     )
-    assert training_vocabulary("lerobot/pol") == ["close the drawer", "open the drawer", "pick up the cup"]
+    checkpoint = Path("lerobot/pol") if as_path else "lerobot/pol"
+    assert training_vocabulary(checkpoint) == ["close the drawer", "open the drawer", "pick up the cup"]
 
 
 def test_vlm_planner_replays_past_assessments_and_drops_them_with_history():

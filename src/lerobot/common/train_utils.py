@@ -80,7 +80,7 @@ from lerobot.utils.constants import (
     TRAINING_STATE_DIR,
     TRAINING_STEP,
 )
-from lerobot.utils.hub import find_latest_hub_checkpoint
+from lerobot.utils.hub import find_latest_hub_checkpoint, hub_safe_id
 from lerobot.utils.io_utils import load_json, write_json
 from lerobot.utils.random_utils import load_rng_state, save_rng_state
 
@@ -883,7 +883,7 @@ def _hub_parent(model_cfg: PreTrainedConfig | RewardModelConfig) -> tuple[str | 
     if pretrained_path is None or os.path.isdir(pretrained_path) or is_offline_mode():
         return None, None
     try:
-        info = model_info(str(pretrained_path))
+        info = model_info(hub_safe_id(pretrained_path))
     except (httpx.HTTPError, HFValidationError, OfflineModeIsEnabled):
         return None, None
     license_tag = next(

@@ -38,6 +38,7 @@ from lerobot.datasets.utils import DEFAULT_TASKS_PATH
 from lerobot.inference import EXTERNAL_HISTORY_DEFAULT, PlannerReply, PolicyQuery, QueryKind
 from lerobot.processor import RenderRuntimeMessagesStep
 from lerobot.utils.constants import MESSAGES_RENDERED, QUERY_KIND, QUERY_TEXT
+from lerobot.utils.hub import hub_safe_id
 
 logger = logging.getLogger(__name__)
 
@@ -280,7 +281,7 @@ class VlmPlanner:
         return PlannerReply(text=text)
 
 
-def training_vocabulary(pretrained_path: str) -> list[str]:
+def training_vocabulary(pretrained_path: str | Path) -> list[str]:
     """The task strings a checkpoint was trained on, read from its training dataset.
 
     Follows ``train_config.json`` next to the checkpoint to the dataset repo, then the
@@ -291,7 +292,7 @@ def training_vocabulary(pretrained_path: str) -> list[str]:
     config_file = (
         path / "train_config.json"
         if path.is_dir()
-        else Path(hf_hub_download(pretrained_path, "train_config.json"))
+        else Path(hf_hub_download(hub_safe_id(pretrained_path), "train_config.json"))
     )
     data = json.loads(config_file.read_text())
     repo_id = data.get("dataset", {}).get("repo_id")

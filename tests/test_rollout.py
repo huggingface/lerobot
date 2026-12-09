@@ -410,13 +410,14 @@ def test_load_pretrained_policy_use_peft_on_base_model_loads_base(monkeypatch):
     )
 
 
-def test_load_pretrained_peft_policy_keeps_adapter_and_base_revisions_separate(monkeypatch):
+@pytest.mark.parametrize("pretrained_path", ["user/adapter", Path("user/adapter")])
+def test_load_pretrained_peft_policy_keeps_adapter_and_base_revisions_separate(monkeypatch, pretrained_path):
     import lerobot.rollout.context as rollout_context
 
     policy_config = SimpleNamespace(
         type="mock",
         use_peft=True,
-        pretrained_path="user/adapter",
+        pretrained_path=pretrained_path,
         pretrained_revision="adapter-sha",
     )
     policy_class = MagicMock()

@@ -61,6 +61,7 @@ from lerobot.utils.constants import (
     PREDICTION,
 )
 from lerobot.utils.device_utils import resolve_safetensors_device
+from lerobot.utils.hub import hub_safe_id
 from lerobot.utils.import_utils import require_package
 
 from ..chunk import ChunkPolicySpec
@@ -711,7 +712,7 @@ class PraxisPolicy(PreTrainedPolicy):
         if not isinstance(config, PraxisConfig):
             raise TypeError(f"PraxisPolicy needs a PraxisConfig, got {type(config).__name__}")
         weight_files = cls._resolve_weight_files(
-            str(pretrained_name_or_path),
+            hub_safe_id(pretrained_name_or_path),
             revision=revision,
             cache_dir=cache_dir,
             force_download=force_download,

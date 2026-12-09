@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import json
 import logging
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -32,6 +35,10 @@ def write_shards(tmp_path, *states):
         save_file(state, file)
         files.append(file)
     return files
+
+
+class _DownloadReachedError(Exception):
+    pass
 
 
 def test_strict_load_rejects_missing_empty_buffer(tmp_path):
@@ -152,3 +159,53 @@ def test_overriding_both_hooks_loads_shards(tmp_path):
     assert seen == [2]
     torch.testing.assert_close(loaded.weight, weight)
     torch.testing.assert_close(loaded.bias, bias)
+
+
+@pytest.mark.parametrize(
+    ("policy_type", "class_name"),
+    [("pi0", "PI0Policy"), ("pi05", "PI05Policy"), ("pi0_fast", "PI0FastPolicy")],
+)
+@pytest.mark.parametrize("repo", ["user/checkpoint", Path("user/checkpoint")])
+def test_openpi_policies_request_weights_with_a_posix_repo_id(monkeypatch, policy_type, class_name, repo):
+    # These loaders return a model without its pretrained weights when the download fails,
+    # so a repo id the Hub rejects is never raised to the caller.
+    transformers_utils = pytest.importorskip("transformers.utils")
+    module = importlib.import_module(f"lerobot.policies.{policy_type}.modeling_{policy_type}")
+    policy_cls = getattr(module, class_name)
+    requested = []
+
+    def cached_file(repo_id, filename, **kwargs):
+        requested.append((repo_id, filename))
+        raise OSError("no download in tests")
+
+    monkeypatch.setattr(policy_cls, "__init__", lambda self, *args, **kwargs: None)
+    monkeypatch.setattr(transformers_utils, "cached_file", cached_file)
+    policy_cls.from_pretrained(repo, config=SimpleNamespace())
+
+    assert requested == [("user/checkpoint", "model.safetensors")]
+
+
+@pytest.mark.parametrize("repo", ["user/checkpoint", Path("user/checkpoint")])
+def test_g05_requests_its_checkpoint_with_a_posix_repo_id(monkeypatch, repo):
+    pytest.importorskip("transformers")
+    from lerobot.policies.g05 import modeling_g05
+
+    def snapshot_download(repo_id, **kwargs):
+        raise _DownloadReachedError(repo_id)
+
+    monkeypatch.setattr(modeling_g05, "snapshot_download", snapshot_download)
+    with pytest.raises(_DownloadReachedError, match="^user/checkpoint$"):
+        modeling_g05.G05Policy.from_pretrained(repo)
+
+
+@pytest.mark.parametrize("repo", ["user/checkpoint", Path("user/checkpoint")])
+def test_praxis_requests_its_weights_with_a_posix_repo_id(monkeypatch, repo):
+    pytest.importorskip("transformers")
+    from lerobot.policies.praxis.modeling_praxis import PraxisConfig, PraxisPolicy
+
+    def resolve_weight_files(model_id, **kwargs):
+        raise _DownloadReachedError(model_id)
+
+    monkeypatch.setattr(PraxisPolicy, "_resolve_weight_files", resolve_weight_files)
+    with pytest.raises(_DownloadReachedError, match="^user/checkpoint$"):
+        PraxisPolicy.from_pretrained(repo, config=object.__new__(PraxisConfig))

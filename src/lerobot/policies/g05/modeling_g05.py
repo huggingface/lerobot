@@ -21,6 +21,7 @@ import torch.nn.functional as functional
 from huggingface_hub import snapshot_download
 from torch import Tensor, nn
 
+from lerobot.utils.hub import hub_safe_id
 from lerobot.utils.import_utils import _transformers_available, require_package
 
 if TYPE_CHECKING or _transformers_available:
@@ -1840,7 +1841,7 @@ class G05Policy(PreTrainedPolicy):
             # before any weight is loaded, so both sidecars must be on disk up front.
             resolved_path = Path(
                 snapshot_download(
-                    repo_id=str(pretrained_name_or_path),
+                    repo_id=hub_safe_id(pretrained_name_or_path),
                     token=kwargs.get("token"),
                     cache_dir=kwargs.get("cache_dir"),
                     local_files_only=kwargs.get("local_files_only", False),
