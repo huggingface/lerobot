@@ -23,7 +23,7 @@ from typing import Any
 from lerobot.configs.default import JobConfig
 
 # The annotation pipeline boots its own vLLM server, so the pod starts from the
-# official vLLM runtime rather than the prebuilt `lerobot-gpu` training image;
+# official vLLM runtime rather than the `cr.hf.co/lerobot/lerobot-images:latest-gpu` image;
 # `lerobot` is pip-installed on top (see `lerobot.jobs.annotate`).
 DEFAULT_ANNOTATE_JOB_IMAGE = "vllm/vllm-openai:latest"
 
