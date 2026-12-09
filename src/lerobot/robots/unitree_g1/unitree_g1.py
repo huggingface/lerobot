@@ -304,6 +304,12 @@ class UnitreeG1(Robot):
     def connect(self, calibrate: bool = True) -> None:  # connect to DDS
         if self.config.is_simulation and not self.embodiment.supports_simulation:
             raise NotImplementedError(f"Simulation is not implemented for {self.embodiment.name}")
+        if self._shutdown_event.is_set():
+            if self.subscribe_thread is not None and self.subscribe_thread.is_alive():
+                raise RuntimeError("Previous G1 state subscriber has not stopped")
+            with self._lowstate_lock:
+                self._lowstate = None
+            self._shutdown_event.clear()
 
         # Initialize DDS channel and simulation environment
         if self.config.is_simulation:
@@ -368,19 +374,12 @@ class UnitreeG1(Robot):
 
         self._arm_ease_in()
 
-    def _send_zero_torque(self) -> None:
-        """Send a zero-gain command to make joints passive before shutting down."""
-        try:
-            with self._lowstate_lock:
-                lowstate = self._lowstate
-            if lowstate is None:
-                return
-            action = {f"{motor.name}.q": lowstate.motor_state[motor.value].q for motor in self.joint_index}
-            zero_gains = np.zeros(NUM_MOTORS, dtype=np.float32)
-            self.publish_lowcmd(action, kp=zero_gains, kd=zero_gains, tau=zero_gains)
-            logger.info("Sent zero-torque command for safe shutdown")
-        except Exception as e:
-            logger.warning(f"Failed to send zero-torque on disconnect: {e}")
+    def stop(self) -> None:
+        """Make every active joint passive, even if the feedback that failed the tick is unreadable."""
+        # With zero gains, position and velocity do not contribute any torque.
+        action = dict.fromkeys((f"{motor.name}.q" for motor in self.joint_index), 0.0)
+        zeros: np.ndarray = np.zeros(NUM_MOTORS, dtype=np.float32)
+        self.publish_lowcmd(action, kp=zeros, kd=zeros, tau=zeros)
 
     def disconnect(self):
         # Signal threads to stop and unblock any waits. A ControlledRobot has already stopped its
@@ -388,8 +387,11 @@ class UnitreeG1(Robot):
         self._shutdown_event.set()
 
         # Put robot in passive mode
-        if not self.config.is_simulation:
-            self._send_zero_torque()
+        if not self.config.is_simulation and self.is_connected:
+            try:
+                self.stop()
+            except Exception:
+                logger.exception("Failed to send zero-torque command on disconnect")
 
         # Wait for subscribe thread to finish
         if self.subscribe_thread is not None:

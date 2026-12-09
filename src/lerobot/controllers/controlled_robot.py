@@ -67,6 +67,10 @@ class LowLevelControl(Protocol):
         """Set the PD gains the robot holds its joints with, from connect on."""
         ...
 
+    def stop(self) -> None:
+        """Stop actuation after a controller failure, without disconnecting the transport."""
+        ...
+
     def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
         """Move to `default_positions`, the robot's default pose when None, holding `control_lock`."""
         ...
@@ -105,7 +109,7 @@ class ControlledRobot(Robot):
         self.supports_position_hold = controller.supports_position_hold
         # The last value of each command key; the thread reads a snapshot every tick.
         self.command: dict[str, Any] = {}
-        self._command_lock = threading.Lock()
+        self._controller_error: Exception | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -153,22 +157,42 @@ class ControlledRobot(Robot):
 
     def connect(self, calibrate: bool = True) -> None:
         """Connect the robot with the controller's gains, ease into its home pose, then start the thread."""
+        if self._thread is not None:
+            self._raise_if_failed()
+            raise RuntimeError("Controller is already running")
         if self.controller.kp is not None and self.controller.kd is not None:
             self.robot.set_gains(self.controller.kp, self.controller.kd)
         self.robot.connect(calibrate)
-        if self.controller.default_angles is not None:
-            self.reset()
+        with self.robot.control_lock:
+            if self.controller.default_angles is not None:
+                self.robot.reset(default_positions=self.controller.default_angles)
+            if self.controller.default_angles is not None or self._controller_error is not None:
+                self.controller.reset()
+            if self._controller_error is not None:
+                # Never replay a command from a failed session on reconnect.
+                self.command.clear()
+                self._controller_error = None
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name=f"{self.name}-controller", daemon=True)
         self._thread.start()
         logger.info(f"Controller thread started ({1.0 / self.controller.control_dt:.0f} Hz)")
 
+    def _raise_if_failed(self) -> None:
+        if self._controller_error is not None:
+            raise RuntimeError("Controller stopped; disconnect before restarting") from self._controller_error
+
     def _loop(self) -> None:
         try:
             self._run_ticks()
-        except Exception:
-            logger.exception("Controller thread crashed; the robot is no longer driven")
-            raise
+        except Exception as exc:
+            with self.robot.control_lock:
+                # This also covers failures outside the tick, e.g. in the loop's timing.
+                self._controller_error = exc
+                try:
+                    self.robot.stop()
+                except Exception:
+                    logger.exception("Failed to stop the robot after controller failure")
+            logger.exception("Controller thread stopped")
 
     def _run_ticks(self) -> None:
         control_dt = self.controller.control_dt
@@ -176,14 +200,17 @@ class ControlledRobot(Robot):
         ticks, since = 0, time.perf_counter()
         while not self._stop.is_set():
             start = time.perf_counter()
-            state = self.robot.read_state()
+            with self.robot.control_lock:
+                try:
+                    state = self.robot.read_state()
+                    if state is not None:
+                        targets = self.controller.run_step(self.command.copy(), state)
+                        self.robot.write_joint_targets(targets, kp=kp, kd=kd)
+                except Exception as exc:
+                    # Latch before releasing control: even an already queued arm write must see the fault.
+                    self._controller_error = exc
+                    raise
             if state is not None:
-                with self._command_lock:
-                    command = dict(self.command)
-                # One tick is one turn of control, so a reset sweep cannot interleave its own targets.
-                with self.robot.control_lock:
-                    targets = self.controller.run_step(command, state)
-                    self.robot.write_joint_targets(targets, kp=kp, kd=kd)
                 ticks += 1
                 if start - since >= _RATE_LOG_PERIOD_S:
                     logger.info(
@@ -193,9 +220,12 @@ class ControlledRobot(Robot):
             time.sleep(max(0.0, control_dt - (time.perf_counter() - start)))
 
     def get_observation(self) -> RobotObservation:
+        self._raise_if_failed()
         obs = self.robot.get_observation()
-        if obs:
-            obs.update(self.controller.observation_state())
+        with self.robot.control_lock:
+            self._raise_if_failed()
+            if obs:
+                obs.update(self.controller.observation_state())
         return obs
 
     def send_action(self, action: RobotAction) -> RobotAction:
@@ -204,14 +234,17 @@ class ControlledRobot(Robot):
         Every key is kept in the command; each controller reads the keys it understands. Without passthrough
         joints nothing is written, which would only repeat the thread's last targets.
         """
-        with self._command_lock:
+        with self.robot.control_lock:
+            self._raise_if_failed()
             for key, value in action.items():
                 if isinstance(key, str) and value is not None:
                     self.command[key] = value
-        passthrough = {key: value for key, value in action.items() if key in self.robot.passthrough_features}
-        if not passthrough:
-            return action
-        return {**action, **self.robot.send_action(passthrough)}
+            passthrough = {
+                key: value for key, value in action.items() if key in self.robot.passthrough_features
+            }
+            if not passthrough:
+                return action
+            return {**action, **self.robot.send_action(passthrough)}
 
     def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
         """Move to the controller's home pose (or `default_positions`), then clear the controller's state.
@@ -222,6 +255,7 @@ class ControlledRobot(Robot):
         if default_positions is None:
             default_positions = self.controller.default_angles
         with self.robot.control_lock:
+            self._raise_if_failed()
             self.robot.reset(control_dt=control_dt, default_positions=default_positions)
             self.controller.reset()
 

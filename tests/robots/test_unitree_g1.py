@@ -23,6 +23,7 @@ Pure helper/config tests live in ``test_unitree_g1_utils.py``.
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -810,6 +811,87 @@ class TestReset:
 # ---------------------------------------------------------------------------
 
 
+class TestControllerFailure:
+    def test_crash_stops_g1_before_pending_arm_command_can_publish(self, make_robot):
+        in_tick = threading.Event()
+        sender_started = threading.Event()
+        failure = ValueError("inference failed")
+
+        class CrashingController(LocomotionOnlyController):
+            def run_step(self, action, state):
+                in_tick.set()
+                assert sender_started.wait(timeout=2)
+                raise failure
+
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(controller=CrashingController()), mocks)
+        g1(robot)._lowstate = decoded_lowstate()
+        robot._thread = threading.Thread(target=robot._loop)
+        robot._thread.start()
+
+        def send_arm_command():
+            sender_started.set()
+            return robot.send_action({"kLeftElbow.q": 0.3})
+
+        assert in_tick.wait(timeout=2)
+        with ThreadPoolExecutor(1) as pool, pytest.raises(RuntimeError, match="Controller stopped") as err:
+            pool.submit(send_arm_command).result(timeout=2)
+        assert err.value.__cause__ is failure
+        robot._thread.join(timeout=2)
+        assert not robot._thread.is_alive()
+        for call in (robot.get_observation, robot.reset, lambda: robot.send_action({"remote.lx": 1.0})):
+            with pytest.raises(RuntimeError, match="Controller stopped") as err:
+                call()
+            assert err.value.__cause__ is failure
+        mocks["publisher_mock"].Write.assert_called_once()
+        for joint in robot.joint_index:
+            cmd = robot.msg.motor_cmd[joint.value]
+            assert (cmd.kp, cmd.kd, cmd.tau) == (0, 0, 0)
+        robot.disconnect()
+
+    @pytest.mark.parametrize("stage", ["read_state", "write_joint_targets"])
+    def test_stop_failure_does_not_mask_tick_failure(self, make_robot, stage):
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(controller=LocomotionOnlyController()), mocks)
+        inner = g1(robot)
+        inner._lowstate = decoded_lowstate()
+        failure = OSError(stage)
+        with (
+            patch.object(inner, stage, side_effect=failure),
+            patch.object(inner, "stop", side_effect=OSError("transport unavailable")) as stop,
+        ):
+            robot._loop()
+            stop.assert_called_once_with()
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.send_action({"kLeftElbow.q": 0.3})
+        assert err.value.__cause__ is failure
+        mocks["publisher_mock"].Write.assert_not_called()
+
+    def test_reconnect_after_crash_uses_fresh_state_and_no_old_command(self, make_robot):
+        recovered = threading.Event()
+
+        class ControllerStub(LocomotionOnlyController):
+            def run_step(self, action, state):
+                if action:
+                    raise ValueError("bad command")
+                if state.q[0] == 0.75:
+                    recovered.set()
+                return {}
+
+        factory, mocks = make_robot
+        robot = hardware_mode(factory(controller=ControllerStub()))
+        robot.connect()
+        robot.send_action({"remote.lx": 1.0})
+        robot._thread.join(timeout=2)
+        with pytest.raises(RuntimeError, match="Controller stopped"):
+            robot.connect()  # A second connect must not clear the fault on a live session.
+        robot.disconnect()
+        mocks["lowstate_msg"].motor_state[0].q = 0.75
+        robot.connect()
+        assert recovered.wait(timeout=2), "reconnected controller never ticked with the new state"
+        assert robot.get_observation()["kLeftHipPitch.q"] == 0.75
+
+
 class TestDisconnect:
     def test_zero_torque_is_the_last_word(self, make_robot):
         """Going passive is only meaningful as the final command on the wire.
@@ -832,7 +914,7 @@ class TestDisconnect:
 
         factory, mocks = make_robot
         robot = arm_for_publish(hardware_mode(factory(controller=SlowController())), mocks)
-        g1(robot)._send_zero_torque = lambda: published.append("zero_torque")
+        g1(robot).stop = lambda: published.append("zero_torque")
         g1(robot)._lowstate = decoded_lowstate()
         robot._thread = threading.Thread(target=robot._loop)
         robot._thread.start()
@@ -848,7 +930,7 @@ class TestDisconnect:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)  # the fixture builds simulated robots
         calls = []
-        robot._send_zero_torque = lambda: calls.append("zero_torque")
+        robot.stop = lambda: calls.append("zero_torque")
 
         robot.disconnect()
 
@@ -1112,15 +1194,9 @@ class TestEmbodimentDriver:
         assert len(G1LowState().motor_state) == NUM_MOTORS
 
     def test_sparse_zero_torque_command(self, make_robot):
-        from lerobot.robots.unitree_g1.unitree_g1 import G1LowState
-
         factory, mocks = make_robot
         robot = arm_for_publish(factory(embodiment="g1_23"), mocks)
-        robot._lowstate = G1LowState()
-        for joint in robot.joint_index:
-            robot._lowstate.motor_state[joint.value].q = 0.1
-        robot._send_zero_torque()
+        robot.stop()  # No readable lowstate is needed to disable the motors.
         for joint in robot.joint_index:
             command = robot.msg.motor_cmd[joint.value]
-            assert command.q == 0.1
             assert (command.kp, command.kd, command.tau) == (0.0, 0.0, 0.0)
