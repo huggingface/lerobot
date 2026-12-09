@@ -15,8 +15,64 @@
 import abc
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, get_args, get_type_hints
 
 import draccus
+from draccus.choice_types import ChoiceType
+
+if TYPE_CHECKING:
+    from lerobot.envs.configs import EnvConfig
+
+
+def _embeds_robot(config_class: type) -> bool:
+    return any(
+        isinstance(arg, type) and issubclass(arg, RobotConfig)
+        for hint in get_type_hints(config_class).values()
+        for arg in (hint, *get_args(hint))
+    )
+
+
+# A dataclass, so that draccus parses `SimulatedEnvConfig | None` as a choice or nothing.
+@dataclass
+class _SimulatedEnvChoices(ChoiceType):
+    """The `--robot.env.type` choices: every `EnvConfig` except those that embed a robot config.
+
+    Those (`gym_manipulator`) would make draccus expand robot and env choices into each other forever. This is a
+    separate `ChoiceType` because draccus doesn't treat an `EnvConfig` subclass as its own set of choices.
+    `EnvConfig` is imported when draccus parses, since the env configs import this module.
+    """
+
+    @classmethod
+    def get_known_choices(cls) -> dict[str, Any]:
+        from lerobot.envs.configs import EnvConfig
+
+        return {name: c for name, c in EnvConfig.get_known_choices().items() if not _embeds_robot(c)}
+
+    @classmethod
+    def get_choice_class(cls, name: str) -> Any:
+        return cls.get_known_choices()[name]
+
+    @classmethod
+    def get_choice_name(cls, subcls: type) -> str:
+        from lerobot.envs.configs import EnvConfig
+
+        return EnvConfig.get_choice_name(subcls)
+
+    @classmethod
+    def default_choice_name(cls) -> str | None:
+        return None
+
+    # An env config is one of these choices, so that draccus dumps it with its `type`.
+    @classmethod
+    def __subclasshook__(cls, subclass: type) -> bool:
+        return subclass in cls.get_known_choices().values()
+
+
+# Type checkers see an EnvConfig; draccus parses the filtered choices.
+if TYPE_CHECKING:
+    type SimulatedEnvConfig = EnvConfig
+else:
+    SimulatedEnvConfig = _SimulatedEnvChoices
 
 
 @dataclass(kw_only=True)
@@ -25,6 +81,9 @@ class RobotConfig(draccus.ChoiceRegistry, abc.ABC):
     id: str | None = None
     # Directory to store calibration file
     calibration_dir: Path | None = None
+    # Runs the robot in this sim env instead of on hardware, e.g. --robot.env.type=envhub. The env must declare
+    # this robot's type and speak its bus.
+    env: SimulatedEnvConfig | None = None
 
     def __post_init__(self):
         if hasattr(self, "cameras") and self.cameras:

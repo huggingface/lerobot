@@ -60,7 +60,6 @@ class G1Embodiment:
     joint_index: type[IntEnum]
     arm_index: type[IntEnum]
     unsupported_controllers: frozenset[str] = frozenset()
-    supports_simulation: bool = False
     supports_gravity_compensation: bool = False
 
     def default_gains(self) -> tuple[list[float], list[float]]:
@@ -75,7 +74,6 @@ _EMBODIMENTS = {
         name="g1_29",
         joint_index=G1_29_JointIndex,
         arm_index=G1_29_JointArmIndex,
-        supports_simulation=True,
         supports_gravity_compensation=True,
     ),
     "g1_23": G1Embodiment(

@@ -21,6 +21,7 @@ regression additionally uses real SDK messages and skips when the SDK is unavail
 Pure helper/config tests live in ``test_unitree_g1_utils.py``.
 """
 
+import sys
 import threading
 import time
 from contextlib import ExitStack
@@ -134,7 +135,7 @@ def _make_sdk_mocks():
 
 
 @pytest.fixture
-def make_robot():
+def make_robot(monkeypatch):
     """Factory for a UnitreeG1 with every hardware dependency mocked out.
 
     Controllers are injected directly rather than resolved by name, so no controller
@@ -153,13 +154,13 @@ def make_robot():
             )
         )
         stack.enter_context(patch(f"{module}.G1_29_ArmIK", MagicMock()))
-        stack.enter_context(patch(f"{module}._SDKChannelFactoryInitialize", MagicMock()))
-        stack.enter_context(
-            patch(f"{module}._SDKChannelPublisher", MagicMock(return_value=mocks["publisher_mock"]))
+        # The robot's transport, the ZMQ bridge to the robot (pyzmq is not installed in the test environment).
+        socket = SimpleNamespace(
+            ChannelFactoryInitialize=MagicMock(),
+            ChannelPublisher=MagicMock(return_value=mocks["publisher_mock"]),
+            ChannelSubscriber=MagicMock(return_value=mocks["subscriber_mock"]),
         )
-        stack.enter_context(
-            patch(f"{module}._SDKChannelSubscriber", MagicMock(return_value=mocks["subscriber_mock"]))
-        )
+        monkeypatch.setitem(sys.modules, "lerobot.robots.unitree_g1.unitree_sdk2_socket", socket)
         stack.enter_context(
             patch(f"{module}.unitree_hg_msg_dds__LowCmd_", MagicMock(return_value=mocks["lowcmd_default"]))
         )
@@ -173,7 +174,6 @@ def make_robot():
 
         def _factory(controller=None, cameras=None, **config_kwargs):
             cfg = UnitreeG1Config(
-                is_simulation=True,
                 gravity_compensation=False,
                 cameras=cameras or {},
                 **config_kwargs,
@@ -206,16 +206,6 @@ def arm_for_publish(robot, mocks, kp_value: float = 50.0, kd_value: float = 1.0)
 
 def published_targets(robot):
     return {motor.name: robot.msg.motor_cmd[motor.value].q for motor in G1_29_JointIndex}
-
-
-def hardware_mode(robot):
-    """Switch to the real-robot branch after construction.
-
-    Building with ``is_simulation=False`` would make ``__init__`` import the ZMQ bridge, and
-    pyzmq is not installed in the test environment, so the flag is flipped once the robot exists.
-    """
-    robot.config.is_simulation = False
-    return robot
 
 
 # ---------------------------------------------------------------------------
@@ -597,19 +587,31 @@ class TestSendAction:
 # ---------------------------------------------------------------------------
 
 
-def sim_ready(robot):
-    """Point the robot at a stub sim env so reset() takes its single-publish branch."""
-    robot.sim_env = MagicMock()
+@pytest.fixture
+def no_sleep(monkeypatch):
+    """Skip reset()'s wall-clock pacing."""
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+
+def homing_ready(robot):
+    """Give reset() a measured pose to home from, in one step of its 3 s sweep."""
+    from lerobot.robots.unitree_g1.unitree_g1 import G1LowState
+
+    robot._lowstate = G1LowState()
+    for state in robot._lowstate.motor_state:
+        state.q = 0.0
+    robot.config.control_dt = 3.0
     return robot
 
 
+@pytest.mark.usefixtures("no_sleep")
 class TestReset:
     def test_homes_to_controller_pose(self, make_robot):
         """The controller's home pose is what its policy expects, so it wins over the config."""
         factory, mocks = make_robot
         controller = TokenController()
         controller.default_angles = np.full(NUM_MOTORS, 0.25, np.float32)
-        robot = sim_ready(arm_for_publish(factory(controller=controller), mocks))
+        robot = homing_ready(arm_for_publish(factory(controller=controller), mocks))
 
         robot.reset()
 
@@ -617,7 +619,7 @@ class TestReset:
 
     def test_homes_to_config_without_ctrl(self, make_robot):
         factory, mocks = make_robot
-        robot = sim_ready(arm_for_publish(factory(default_positions=[0.7] * NUM_MOTORS), mocks))
+        robot = homing_ready(arm_for_publish(factory(default_positions=[0.7] * NUM_MOTORS), mocks))
 
         robot.reset()
 
@@ -627,7 +629,7 @@ class TestReset:
         factory, mocks = make_robot
         controller = TokenController()
         controller.default_angles = np.full(NUM_MOTORS, 0.25, np.float32)
-        robot = sim_ready(arm_for_publish(factory(controller=controller), mocks))
+        robot = homing_ready(arm_for_publish(factory(controller=controller), mocks))
 
         robot.reset(default_positions=np.full(NUM_MOTORS, -0.1, np.float32))
 
@@ -636,7 +638,7 @@ class TestReset:
     def test_clears_controller_state(self, make_robot):
         factory, mocks = make_robot
         controller = TokenController()
-        robot = sim_ready(arm_for_publish(factory(controller=controller), mocks))
+        robot = homing_ready(arm_for_publish(factory(controller=controller), mocks))
 
         robot.reset()
 
@@ -646,7 +648,7 @@ class TestReset:
         factory, mocks = make_robot
         controller = TokenController()
         controller.default_angles = np.full(NUM_MOTORS, 0.25, np.float32)
-        robot = sim_ready(arm_for_publish(factory(controller=controller, ease_in_s=2.0), mocks))
+        robot = homing_ready(arm_for_publish(factory(controller=controller, ease_in_s=2.0), mocks))
         shoulder = G1_29_JointArmIndex.kLeftShoulderPitch
         target = {f"{shoulder.name}.q": 1.25}
         clock = MagicMock(return_value=100.0)
@@ -665,7 +667,7 @@ class TestReset:
         factory, mocks = make_robot
         controller = TokenController()
         controller.default_angles = np.full(NUM_MOTORS, 0.25, np.float32)
-        robot = sim_ready(arm_for_publish(factory(controller=controller, ease_in_s=0.0), mocks))
+        robot = homing_ready(arm_for_publish(factory(controller=controller, ease_in_s=0.0), mocks))
         shoulder = G1_29_JointArmIndex.kLeftShoulderPitch
 
         robot.reset()
@@ -681,7 +683,7 @@ class TestReset:
         """
         factory, mocks = make_robot
         controller = TokenController()
-        robot = sim_ready(arm_for_publish(factory(controller=controller), mocks))
+        robot = homing_ready(arm_for_publish(factory(controller=controller), mocks))
 
         ticks: list[threading.Thread] = []
         blocked: list[bool] = []
@@ -720,7 +722,7 @@ class TestDisconnect:
         robot never actually goes limp.
         """
         factory, mocks = make_robot
-        robot = arm_for_publish(hardware_mode(factory()), mocks)
+        robot = arm_for_publish((factory()), mocks)
 
         published = []
         robot._send_zero_torque = lambda: published.append("zero_torque")
@@ -746,16 +748,6 @@ class TestDisconnect:
         assert "zero_torque" in published
         after_going_passive = published[published.index("zero_torque") :]
         assert "controller" not in after_going_passive, "controller published after zero torque"
-
-    def test_simulation_skips_zero_torque(self, make_robot):
-        factory, mocks = make_robot
-        robot = arm_for_publish(factory(), mocks)  # the fixture builds simulated robots
-        calls = []
-        robot._send_zero_torque = lambda: calls.append("zero_torque")
-
-        robot.disconnect()
-
-        assert calls == []
 
 
 # ---------------------------------------------------------------------------
@@ -839,62 +831,58 @@ class TestControllerInput:
         assert robot.controller_input["remote.lx"] == 0.25
         assert robot.controller_input["remote.ly"] == -0.5
 
+    def test_base_velocity_adds_to_the_sticks(self, make_robot):
+        """A keyboard or gamepad base: forward on ly, left on -lx, counter-clockwise on -rx (rad/s)."""
+        factory, _ = make_robot
+        robot = factory(controller=TokenController())
+
+        robot._update_controller_action(
+            {
+                "x.vel": 0.2,
+                "y.vel": 0.1,
+                "theta.vel": 90.0,
+                "remote.ly": 0.1,
+                "remote.lx": 0.0,
+                "remote.rx": 0.0,
+            }
+        )
+
+        assert robot.controller_input["remote.ly"] == pytest.approx(0.3)
+        assert robot.controller_input["remote.lx"] == pytest.approx(-0.1)
+        assert robot.controller_input["remote.rx"] == pytest.approx(-np.pi / 2)
+
 
 class TestEmbodimentDriver:
-    def test_g1_29_simulation_connect_uses_existing_backend(self, make_robot):
+    @pytest.mark.parametrize("embodiment", ["g1_29", "g1_23"])
+    def test_connect_holds_the_measured_pose(self, make_robot, embodiment):
         factory, _ = make_robot
-        robot = factory()
-        env = SimpleNamespace(step=MagicMock(), reset=MagicMock(), close=MagicMock())
-        wrapper = {"hub_env": [SimpleNamespace(envs=[env])]}
-        with patch("lerobot.envs.make_env", return_value=wrapper) as make_env:
-            try:
-                robot.connect()
-                assert robot.is_connected
-                assert robot.sim_env is env
-                make_env.assert_called_once_with(robot.config.sim_env)
-                assert robot.config.sim_env.trust_remote_code
-                assert robot.config.sim_env.end_effector == robot.config.end_effector
-                robot._ChannelFactoryInitialize.assert_called_once_with(0, "lo")
-                for joint in robot.joint_index:
-                    command = robot.msg.motor_cmd[joint.value]
-                    assert command.mode == 1
-                    assert command.q == pytest.approx(joint.value * 0.1)
-                    assert command.kp == robot.config.kp[joint.value]
-            finally:
-                robot.disconnect()
-        env.close.assert_called_once()
-        assert not robot.subscribe_thread.is_alive()
-
-    def test_g1_23_hardware_connect_uses_existing_backend(self, make_robot):
-        factory, _ = make_robot
-        robot = hardware_mode(factory(embodiment="g1_23"))
-        with patch("lerobot.envs.make_env") as make_env:
-            try:
-                robot.connect()
-                assert robot.is_connected
-                assert robot.sim_env is None
-                make_env.assert_not_called()
-                robot._ChannelFactoryInitialize.assert_called_once_with(0, config=robot.config)
-                for joint in robot.joint_index:
-                    command = robot.msg.motor_cmd[joint.value]
-                    assert command.mode == 1
-                    assert command.q == pytest.approx(joint.value * 0.1)
-                    assert command.kp == robot.config.kp[joint.value]
-            finally:
-                robot.disconnect()
-        assert not robot.subscribe_thread.is_alive()
-
-    def test_g1_23_simulation_is_rejected_before_transport(self, make_robot):
-        factory, _ = make_robot
-        robot = factory(embodiment="g1_23")
-        with (
-            patch("lerobot.envs.make_env") as make_env,
-            pytest.raises(NotImplementedError, match="Simulation is not implemented"),
-        ):
+        robot = factory(embodiment=embodiment)
+        try:
             robot.connect()
-        make_env.assert_not_called()
-        robot._ChannelFactoryInitialize.assert_not_called()
-        assert robot.subscribe_thread is None
+            assert robot.is_connected
+            robot._ChannelFactoryInitialize.assert_called_once_with(0, config=robot.config)
+            for joint in robot.joint_index:
+                command = robot.msg.motor_cmd[joint.value]
+                assert command.mode == 1
+                assert command.q == pytest.approx(joint.value * 0.1)
+                assert command.kp == robot.config.kp[joint.value]
+        finally:
+            robot.disconnect()
+        assert not robot.subscribe_thread.is_alive()
+
+    def test_reconnects(self, make_robot):
+        """A sim robot reconnects around each new episode: the state loop must run again."""
+        factory, mocks = make_robot
+        robot = factory()
+        robot.connect()
+        robot.disconnect()
+        assert not robot.is_connected
+        try:
+            robot.connect()
+            assert robot.is_connected
+            assert robot.subscribe_thread.is_alive()
+        finally:
+            robot.disconnect()
 
     @pytest.mark.parametrize("embodiment,count", [("g1_29", 29), ("g1_23", 23)])
     def test_selected_features_and_factory(self, make_robot, embodiment, count):
@@ -936,7 +924,7 @@ class TestEmbodimentDriver:
 
     def test_sparse_publication_clears_inactive_and_reserved_slots(self, make_robot):
         factory, mocks = make_robot
-        robot = hardware_mode(arm_for_publish(factory(embodiment="g1_23"), mocks))
+        robot = arm_for_publish(factory(embodiment="g1_23"), mocks)
         for command in robot.msg.motor_cmd:
             command.mode = 1
             command.dq = command.kp = command.kd = command.tau = 123.0
@@ -966,17 +954,17 @@ class TestEmbodimentDriver:
         for i, joint in enumerate(robot.arm_index):
             assert robot.msg.motor_cmd[joint.value].tau == torques[i]
 
+    @pytest.mark.usefixtures("no_sleep")
     def test_reset_selects_only_active_joints(self, make_robot):
         factory, mocks = make_robot
-        robot = sim_ready(arm_for_publish(factory(embodiment="g1_23"), mocks))
+        robot = homing_ready(arm_for_publish(factory(embodiment="g1_23"), mocks))
         pose = [0.0] * NUM_MOTORS
         for joint in robot.joint_index:
             pose[joint.value] = joint.value / 100
         robot.reset(default_positions=pose)
         for joint in robot.joint_index:
-            assert robot.msg.motor_cmd[joint.value].q == pose[joint.value]
+            assert robot.msg.motor_cmd[joint.value].q == pytest.approx(pose[joint.value])
         assert robot.msg.motor_cmd[20].q == 0
-        robot.sim_env.reset.assert_called_once()
 
     def test_legacy_lowstate_alias_keeps_transport_width(self):
         from lerobot.robots.unitree_g1.unitree_g1 import G1_29_LowState, G1LowState
