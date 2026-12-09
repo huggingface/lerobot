@@ -17,7 +17,14 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from .tiny_model import TILE, FakeAutoencoder, fake_observation, make_tiny_policy
+from .tiny_model import (
+    TILE,
+    FakeAutoencoder,
+    fake_observation,
+    fake_so101_observation,
+    make_tiny_policy,
+    make_tiny_so101_policy,
+)
 
 
 class BufferingEncode:
@@ -76,4 +83,27 @@ def test_precompute_discards_a_plan_for_a_different_instruction() -> None:
         assert policy.sessions()[0].precompute is not None
         actual = policy.select_action(observations[-1])
     finish.assert_not_called()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("n_views", [1, 2])
+def test_so101_precompute_matches_queued_outputs(n_views: int) -> None:
+    image_shape = (3, 32, 416)  # A small tile that the SO-101 canvas leaves unchanged.
+    policy = make_tiny_so101_policy(n_views=n_views, image_shape=image_shape, return_prediction=True)
+    observations = [
+        fake_so101_observation(tick, n_views=n_views, image_shape=image_shape) for tick in range(22)
+    ]
+    expected = [policy.select_action(obs) for obs in observations]
+
+    policy.reset()
+    policy.config.precompute_context = True
+    with (
+        patch.object(
+            policy.vae, "stream_encode", side_effect=lambda: BufferingEncode(policy.vae), create=True
+        ),
+        patch.object(policy.model, "finish_window_joint", wraps=policy.model.finish_window_joint) as finish,
+    ):
+        actual = [policy.select_action(obs) for obs in observations]
+
+    finish.assert_called_once()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
