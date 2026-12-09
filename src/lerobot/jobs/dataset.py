@@ -45,7 +45,8 @@ def ensure_dataset_available(
     dataset is left untouched). Raises RuntimeError if the dataset is neither on
     the Hub nor in the local cache.
     """
-    if api.repo_exists(repo_id, repo_type="dataset"):
+    info_path = f"{subfolder}/meta/info.json" if subfolder else "meta/info.json"
+    if api.file_exists(repo_id, info_path, repo_type="dataset"):
         return
 
     repo_root = Path(root) if root is not None else HF_LEROBOT_HOME / repo_id
@@ -59,6 +60,6 @@ def ensure_dataset_available(
             f"token. Record or download it first, or run `hf auth login`."
         )
 
-    print(f"[dataset] '{repo_id}' is local-only; pushing to a PRIVATE Hub repo...")
+    print(f"[dataset] '{repo_id}' is local-only; pushing to the Hub repo...")
     LeRobotDataset(repo_id, root=repo_root, subfolder=subfolder).push_to_hub(private=True, tags=tags)
-    print(f"[dataset] '{repo_id}' uploaded (private). The job will download it by repo_id.")
+    print(f"[dataset] '{repo_id}' uploaded. The job will download it by repo_id.")

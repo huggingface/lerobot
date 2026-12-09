@@ -25,7 +25,7 @@ pytestmark = pytest.mark.dataset
 
 def _api_with_dataset(exists: bool):
     api = MagicMock()
-    api.repo_exists.return_value = exists
+    api.file_exists.return_value = exists
     return api
 
 
@@ -37,10 +37,14 @@ def _make_local_cache(base_dir, subfolder: str | None = None) -> None:
 
 
 # Branch 1: dataset already on Hub → no push, no error (pod downloads by repo_id).
-def test_dataset_already_on_hub_is_noop():
+@pytest.mark.parametrize(
+    ("subfolder", "info_path"),
+    [(None, "meta/info.json"), ("datasets/dataset-a", "datasets/dataset-a/meta/info.json")],
+)
+def test_dataset_already_on_hub_is_noop(subfolder, info_path):
     api = _api_with_dataset(True)
-    assert ensure_dataset_available("user/ds", api=api) is None
-    api.repo_exists.assert_called_once_with("user/ds", repo_type="dataset")
+    assert ensure_dataset_available("user/ds", api=api, subfolder=subfolder) is None
+    api.file_exists.assert_called_once_with("user/ds", info_path, repo_type="dataset")
 
 
 # Branch 2: not on Hub but present locally → always push privately.
