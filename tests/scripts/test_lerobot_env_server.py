@@ -14,6 +14,7 @@
 
 """lerobot-env-server: configuration overrides, Docker launch, and the shipped server configurations."""
 
+import json
 import signal
 import socket
 import subprocess
@@ -28,6 +29,8 @@ import draccus
 import numpy as np
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from lerobot.env_server import EnvClient, EnvServerConfig
 from lerobot.envs.configs import EnvConfig
@@ -54,7 +57,7 @@ def test_overrides_merge_into_the_config_and_leave_the_file_alone(tmp_path):
     cfg = draccus.parse(EnvServerLaunchConfig, config_path=str(path), args=args)
     assert cfg.sim.task == "libero_goal"
     assert cfg.sim.kwargs == {"init_states": False, "camera_name": "agentview_image"}
-    # Left to the integration's conventions when the server starts.
+    # Left to the integration's sim_settings when the server starts.
     assert cfg.sim.fps is None and cfg.sim.control_mode is None
     assert path.read_text() == source
     with pytest.raises(SystemExit):
@@ -71,6 +74,8 @@ def test_a_config_needs_a_simulator_and_a_deployment():
 
 
 def test_docker_launch_selects_backend_from_overridden_config(tmp_path, monkeypatch):
+    # An unrelated host variable must not change the built-in image's user.
+    monkeypatch.setenv("SIM_USER", "unexpected-host-user")
     config = tmp_path / "sim.yaml"
     config.write_text("deployment: libero\nsim:\n  type: libero\n  task: libero_spatial\n")
     calls = []
@@ -90,6 +95,7 @@ def test_docker_launch_selects_backend_from_overridden_config(tmp_path, monkeypa
     command, options = calls[1]
     assert command[-4:] == ["up", "-d", "--wait", "sim"]
     assert options["env"]["SIM"] == "libero"
+    assert options["env"]["SIM_USER"] == "user_lerobot"
     mounted = yaml.safe_load(Path(options["env"]["SIM_CONFIG"]).read_text())
     assert mounted["sim"]["task"] == "libero_goal"
     # The container gets the server's config, not the launch options.
@@ -114,8 +120,8 @@ def test_docker_launch_serves_an_envhub_repository(tmp_path, monkeypatch):
     (snapshot / "env.py").write_text("")
     downloads = []
 
-    def download(repo, revision=None):
-        downloads.append((repo, revision))
+    def download(repo, repo_type=None, revision=None):
+        downloads.append((repo, repo_type, revision))
         return str(snapshot)
 
     monkeypatch.setattr(lerobot_env_server, "snapshot_download", download)
@@ -136,7 +142,7 @@ def test_docker_launch_serves_an_envhub_repository(tmp_path, monkeypatch):
     env = options["env"]
     assert (env["SIM"], env["SIM_TAG"]) == ("envhub", "user-my-env-v1")
     # Downloaded on the host, then copied as plain files into the build context.
-    assert downloads == [("User/My-Env", "v1")]
+    assert downloads == [("User/My-Env", "space", "v1")]
     assert (Path(env["ENVHUB_DIR"]) / "env.py").is_file() and Path(env["ENVHUB_DIR"]) != snapshot
     # The server loads the copy baked into the image.
     mounted = yaml.safe_load(Path(env["SIM_CONFIG"]).read_text())
@@ -169,13 +175,60 @@ def test_docker_launch_builds_a_local_envhub_directory(tmp_path, monkeypatch):
     assert env["SIM_TAG"] == f"local-{tmp_path.name.lower()}"
     hub_path = yaml.safe_load(Path(env["SIM_CONFIG"]).read_text())["sim"]["kwargs"]["hub_path"]
     assert hub_path == f"{lerobot_env_server.ENVHUB_IMAGE_DIR}:custom.py"
+    assert "ENVHUB_IMAGE" not in env
+
+
+@pytest.mark.parametrize(
+    "image_config,expected_user,expected_workdir",
+    [
+        (
+            {"User": "simulator:simulators", "WorkingDir": "/opt/my simulator"},
+            "simulator:simulators",
+            "/opt/my simulator",
+        ),
+        ({"User": "12345:23456", "WorkingDir": "/opt/sim"}, "12345:23456", "/opt/sim"),
+        ({"User": "", "WorkingDir": ""}, "0", "/"),
+        ({}, "0", "/"),
+    ],
+)
+def test_docker_launch_builds_the_repository_image_first(
+    tmp_path, monkeypatch, image_config, expected_user, expected_workdir
+):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return types.SimpleNamespace(stdout=json.dumps(image_config))
+
+    monkeypatch.setattr(lerobot_env_server.subprocess, "run", run)
+    monkeypatch.delenv("ENVHUB_IMAGE", raising=False)
+    (tmp_path / "env.py").write_text("")
+    (tmp_path / "envhub.Dockerfile").write_text("FROM python:3.12-slim\n")
+    argv = [
+        "lerobot-env-server",
+        f"--envhub={tmp_path}",
+        "--trust_remote_code=true",
+        "--docker=true",
+        "--build=true",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    lerobot_env_server.main()
+    build, inspect, compose = calls[-3][0], calls[-2][0], calls[-1]
+    image = f"lerobot-envhub-simulator:local-{tmp_path.name.lower()}"
+    assert build == ["docker", "build", "-f", str(tmp_path / "envhub.Dockerfile"), "-t", image, str(tmp_path)]
+    assert inspect == ["docker", "image", "inspect", "--format", "{{json .Config}}", image]
+    # The server's image builds on top of it.
+    assert compose[0][-5:] == ["up", "-d", "--wait", "--build", "sim"]
+    assert compose[1]["env"]["ENVHUB_IMAGE"] == image
+    assert compose[1]["env"]["SIM_USER"] == expected_user
+    assert compose[1]["env"]["ENVHUB_WORKDIR"] == expected_workdir
 
 
 def test_serving_an_envhub_repository_needs_explicit_consent(tmp_path):
     with pytest.raises(ValueError, match="pin the commit you read.*--trust_remote_code=true"):
         EnvServerLaunchConfig(envhub="user/repo")
     # A local folder needs the same consent, but has no commit to pin.
-    with pytest.raises(ValueError, match="packages.txt, then pass --trust_remote_code=true"):
+    with pytest.raises(ValueError, match="envhub.Dockerfile, then pass --trust_remote_code=true"):
         EnvServerLaunchConfig(envhub=str(tmp_path))
     assert EnvServerLaunchConfig(envhub="user/repo", trust_remote_code=True).sim.kwargs["trust_remote_code"]
     # Stopping the server runs nothing.
@@ -217,10 +270,13 @@ def test_build_and_stop_require_docker():
 
 
 @pytest.mark.parametrize("path", SERVER_CONFIGS, ids=str)
-def test_server_configs_take_their_conventions_from_the_simulator(path, monkeypatch):
+def test_server_configs_take_their_settings_from_the_simulator(path, monkeypatch):
     # The image starts the server from this file, so it must parse as the launch config.
     cfg = draccus.parse(EnvServerLaunchConfig, config_path=str(path), args=[])
-    sim = resolve_without_simulator(asdict(cfg.sim), monkeypatch)
+    # A server configured with every task (RoboLab's) resolves each suite as a session opens it; these
+    # integrations' settings don't depend on the suite.
+    suite = cfg.sim.task.split(",")[0] or "any_suite"
+    sim = resolve_without_simulator(cfg.sim, monkeypatch, suite)
     assert sim.semantics == f"{sim.type}-{sim.control_mode.replace('_', '-')}-v1"
     assert sim.action_names
 
@@ -229,9 +285,25 @@ def test_server_configs_take_their_conventions_from_the_simulator(path, monkeypa
 def test_server_configs_serve_what_their_env_options_describe(path, monkeypatch):
     # `--env.type=<sim> --env.task=<task> --env.server.endpoint=...` against the shipped image passes the client's check.
     sim = yaml.safe_load(path.read_text())["sim"]
-    served = asdict(resolve_without_simulator(sim, monkeypatch))
+    # The server describes its first suite to a client that names none.
+    suite = sim["task"].split(",")[0] or "any_suite"
+    served = asdict(resolve_without_simulator(SimSettings(**sim), monkeypatch, suite))
     expected = EnvConfig.get_choice_class(sim["type"])(task=sim["task"]).sim_settings()
     check_served(served, expected, str(path))
+
+
+def test_server_requirement_ranges_hold_the_pinned_packages():
+    # In-tree images install the pins, a repository's own image the ranges: both list the same packages.
+    def read(name: str) -> dict[str, Requirement]:
+        lines = (ROOT / "docker/sim" / name).read_text().splitlines()
+        requirements = [Requirement(line) for line in lines if line.strip() and not line.startswith("#")]
+        return {canonicalize_name(requirement.name): requirement for requirement in requirements}
+
+    pins, ranges = read("requirements.txt"), read("requirements-ranges.txt")
+    assert pins.keys() == ranges.keys()
+    for name, pin in pins.items():
+        (version,) = (specifier.version for specifier in pin.specifier)
+        assert version in ranges[name].specifier, f"{name}=={version} is outside {ranges[name].specifier}"
 
 
 def test_client_may_ask_for_one_of_the_tasks_a_server_configures():

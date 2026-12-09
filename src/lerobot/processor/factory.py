@@ -14,13 +14,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
-from lerobot.configs.policies import PreTrainedConfig
+from lerobot.configs import PreTrainedConfig
 from lerobot.lerobot_types import PolicyAction, RobotAction, RobotObservation
 from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PREPROCESSOR_DEFAULT_NAME
 
@@ -36,6 +36,7 @@ from .converters import (
     transition_to_robot_action,
 )
 from .device_processor import DeviceProcessorStep
+from .hold_joints_processor import HoldUncommandedJointsProcessorStep
 from .normalize_processor import NormalizerProcessorStep, UnnormalizerProcessorStep
 from .pipeline import (
     IdentityProcessorStep,
@@ -46,16 +47,37 @@ from .pipeline import (
 from .relative_action_processor import AbsoluteActionsProcessorStep, RelativeActionsProcessorStep
 from .rename_processor import RenameObservationsProcessorStep
 
+if TYPE_CHECKING:
+    from lerobot.robots import Robot
+    from lerobot.teleoperators import Teleoperator
 
-def make_default_teleop_action_processor() -> RobotProcessorPipeline[
-    tuple[RobotAction, RobotObservation], RobotAction
-]:
+
+def make_default_teleop_action_processor(
+    teleop: "Teleoperator | None" = None,
+    robot: "Robot | None" = None,
+    action_processor: RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction] | None = None,
+) -> RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction]:
     teleop_action_processor = RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction](
         steps=[IdentityProcessorStep()],
         to_transition=robot_action_observation_to_transition,
         to_output=transition_to_robot_action,
     )
-    return teleop_action_processor
+    pipeline = action_processor if action_processor is not None else teleop_action_processor
+    from lerobot.teleoperators.composite import CompositeTeleoperator
+
+    if isinstance(teleop, CompositeTeleoperator):
+        if robot is None:
+            raise ValueError("A robot is required to configure composite action processors.")
+        steps = list(pipeline.steps)
+        if teleop.mapping is not None:
+            steps.insert(0, replace(teleop.mapping))
+        steps.append(
+            HoldUncommandedJointsProcessorStep(
+                tuple(key for key in robot.action_features if key.endswith(".pos"))
+            )
+        )
+        pipeline = replace(pipeline, steps=steps)
+    return pipeline
 
 
 def make_default_robot_action_processor() -> RobotProcessorPipeline[
@@ -78,8 +100,8 @@ def make_default_robot_observation_processor() -> RobotProcessorPipeline[RobotOb
     return robot_observation_processor
 
 
-def make_default_processors():
-    teleop_action_processor = make_default_teleop_action_processor()
+def make_default_processors(teleop: "Teleoperator | None" = None, robot: "Robot | None" = None):
+    teleop_action_processor = make_default_teleop_action_processor(teleop, robot)
     robot_action_processor = make_default_robot_action_processor()
     robot_observation_processor = make_default_robot_observation_processor()
     return (teleop_action_processor, robot_action_processor, robot_observation_processor)
@@ -210,6 +232,7 @@ def load_pretrained_policy_processors(
     postprocessor_overrides: dict[str, Any] | None = None,
     preprocessor_config_filename: str = f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json",
     postprocessor_config_filename: str = f"{POLICY_POSTPROCESSOR_DEFAULT_NAME}.json",
+    trust_remote_code: bool = False,
 ) -> tuple[
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
@@ -222,6 +245,7 @@ def load_pretrained_policy_processors(
         to_transition=batch_to_transition,
         to_output=transition_to_batch,
         revision=revision,
+        trust_remote_code=trust_remote_code,
     )
     postprocessor = PolicyProcessorPipeline.from_pretrained(
         pretrained_model_name_or_path=pretrained_path,
@@ -230,6 +254,7 @@ def load_pretrained_policy_processors(
         to_transition=policy_action_to_transition,
         to_output=transition_to_policy_action,
         revision=revision,
+        trust_remote_code=trust_remote_code,
     )
     _reconnect_relative_absolute_steps(preprocessor, postprocessor)
     return preprocessor, postprocessor

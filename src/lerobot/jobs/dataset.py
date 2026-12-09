@@ -21,6 +21,7 @@ local-only dataset is pushed to a PRIVATE repo first (never public).
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from lerobot.datasets import LeRobotDataset
@@ -30,24 +31,35 @@ if TYPE_CHECKING:
     from huggingface_hub import HfApi
 
 
-def ensure_dataset_available(repo_id: str, *, api: HfApi, tags: list[str] | None = None) -> None:
+def ensure_dataset_available(
+    repo_id: str,
+    *,
+    api: HfApi,
+    tags: list[str] | None = None,
+    root: str | Path | None = None,
+    subfolder: str | None = None,
+) -> None:
     """Ensure repo_id resolves on the Hub, pushing a local-only dataset privately first.
 
     `tags` are attached to the dataset only when we push it (an already-on-Hub
     dataset is left untouched). Raises RuntimeError if the dataset is neither on
     the Hub nor in the local cache.
     """
-    if api.repo_exists(repo_id, repo_type="dataset"):
+    info_path = f"{subfolder}/meta/info.json" if subfolder else "meta/info.json"
+    if api.file_exists(repo_id, info_path, repo_type="dataset"):
         return
 
-    local_present = (HF_LEROBOT_HOME / repo_id / "meta" / "info.json").is_file()
+    repo_root = Path(root) if root is not None else HF_LEROBOT_HOME / repo_id
+    dataset_root = repo_root / (subfolder or "")
+    local_present = (dataset_root / "meta" / "info.json").is_file()
     if not local_present:
+        location = dataset_root if root is not None or subfolder is not None else HF_LEROBOT_HOME
         raise RuntimeError(
-            f"Dataset '{repo_id}' is not in the local cache ({HF_LEROBOT_HOME}) and could not be "
+            f"Dataset '{repo_id}' is not in the local cache ({location}) and could not be "
             f"reached on the Hub — it may not exist, or be private and inaccessible with your "
             f"token. Record or download it first, or run `hf auth login`."
         )
 
-    print(f"[dataset] '{repo_id}' is local-only; pushing to a PRIVATE Hub repo...")
-    LeRobotDataset(repo_id).push_to_hub(private=True, tags=tags)
-    print(f"[dataset] '{repo_id}' uploaded (private). The job will download it by repo_id.")
+    print(f"[dataset] '{repo_id}' is local-only; pushing to the Hub repo...")
+    LeRobotDataset(repo_id, root=repo_root, subfolder=subfolder).push_to_hub(private=True, tags=tags)
+    print(f"[dataset] '{repo_id}' uploaded. The job will download it by repo_id.")

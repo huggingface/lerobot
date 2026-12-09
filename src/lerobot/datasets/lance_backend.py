@@ -41,9 +41,9 @@ from typing import TYPE_CHECKING, TypedDict
 import numpy as np
 import torch
 
-from lerobot.configs.video import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
-from lerobot.streaming.location import hf_dataset_uri
-from lerobot.utils.errors import HubRateLimitError, _translate_hub_rate_limit  # noqa: F401
+from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
+from lerobot.streaming import hf_dataset_uri
+from lerobot.utils.errors import HubRateLimitError  # noqa: F401
 from lerobot.utils.import_utils import _lancedb_available, require_package
 
 if TYPE_CHECKING or _lancedb_available:
@@ -68,6 +68,7 @@ from .lance_utils import (  # noqa: F401
     _merge_spans,
     _RangeReader,
     _SparseBlobSource,
+    _translate_lance_hub_rate_limit,
     _VideoDecoderLRU,
     build_video_byte_index,
     lance_mp_context,
@@ -320,7 +321,7 @@ class LanceDatasetReader(BaseDatasetReader):
         # scanning the videos table.
         self._video_row_ids: dict[tuple, int] = {}
         if self.meta.video_keys:
-            with _translate_hub_rate_limit(self.repo_id, self._db_uri):
+            with _translate_lance_hub_rate_limit(self.repo_id, self._db_uri):
                 db = _connect(
                     self._db_uri, self._storage_options, revision=self._hub_revision, token=self._token
                 )
@@ -366,7 +367,7 @@ class LanceDatasetReader(BaseDatasetReader):
     def _ensure_open(self) -> None:
         if self._frames_perm is not None:
             return
-        with _translate_hub_rate_limit(self.repo_id, self._db_uri):
+        with _translate_lance_hub_rate_limit(self.repo_id, self._db_uri):
             db = _connect(self._db_uri, self._storage_options, revision=self._hub_revision, token=self._token)
             table = db.open_table(FRAMES_TABLE)
             n_rows = table.count_rows()
@@ -430,7 +431,7 @@ class LanceDatasetReader(BaseDatasetReader):
 
     def get_items(self, indices: list[int]) -> list[dict]:
         """Batched fetch: one deduplicated frames-table read and one blob fetch per batch."""
-        with _translate_hub_rate_limit(self.repo_id, self._db_uri):
+        with _translate_lance_hub_rate_limit(self.repo_id, self._db_uri):
             self._ensure_open()
             plans = self._plan_batch(indices)
             rows, row_pos = self._batch_rows(plans)

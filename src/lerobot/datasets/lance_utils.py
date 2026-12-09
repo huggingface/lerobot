@@ -35,13 +35,14 @@ import re
 import shutil
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import av
 import huggingface_hub
 
-from lerobot.streaming.location import StorageLocation, hf_dataset_uri
+from lerobot.streaming import StorageLocation, hf_dataset_uri
 from lerobot.utils.constants import HF_LEROBOT_HOME
 from lerobot.utils.errors import _is_hub_rate_limit, _translate_hub_rate_limit
 from lerobot.utils.import_utils import _lancedb_available, require_package
@@ -308,6 +309,11 @@ def _connect(
     return lancedb.connect(db_uri, **({"storage_options": options} if options else {}))
 
 
+def _translate_lance_hub_rate_limit(repo_id: str | None, db_uri: str) -> AbstractContextManager[None]:
+    """Use the repository or bucket named by the root when no repo ID is provided."""
+    return _translate_hub_rate_limit(repo_id or StorageLocation.parse(db_uri).repo_id, db_uri)
+
+
 def _materialize_meta(db, local_root: Path) -> None:
     """Write ``meta/`` from the meta table to a local cache, once."""
     meta_dir = local_root / "meta"
@@ -402,7 +408,7 @@ def resolve_lance_root(
         if force_cache_sync:
             shutil.rmtree(local_root / "meta", ignore_errors=True)
         if not (local_root / "meta").exists():
-            with _translate_hub_rate_limit(repo_id, db_uri):
+            with _translate_lance_hub_rate_limit(repo_id, db_uri):
                 _materialize_meta(_connect(db_uri, storage_options, revision, token), local_root)
         return db_uri, local_root
     if root is not None:

@@ -18,6 +18,8 @@ from typing import Final
 
 from huggingface_hub.constants import HF_HOME
 
+TRAIN_CONFIG_NAME = "train_config.json"
+
 OBS_STR = "observation"
 OBS_PREFIX = OBS_STR + "."
 OBS_ENV_STATE = OBS_STR + ".environment_state"
@@ -58,6 +60,7 @@ QUERY_TEXT = "query_text"
 # processors do not need to import the optional datasets/pyarrow stack.
 LANGUAGE_PERSISTENT: Final = "language_persistent"
 LANGUAGE_EVENTS: Final = "language_events"
+LANGUAGE_COLUMNS: Final = (LANGUAGE_PERSISTENT, LANGUAGE_EVENTS)
 MESSAGES_RENDERED = "messages_rendered"
 
 ROBOTS = "robots"

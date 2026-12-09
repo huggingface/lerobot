@@ -38,8 +38,7 @@ from lerobot.datasets import (
     aggregate_pipeline_dataset_features,
     create_initial_features,
 )
-from lerobot.envs.factory import make_env_pre_post_processors
-from lerobot.envs.utils import validate_checkpoint
+from lerobot.envs import make_env_pre_post_processors, validate_checkpoint
 from lerobot.inference import (
     FeatureSpec,
     InferenceEngine,
@@ -52,10 +51,10 @@ from lerobot.inference import (
 from lerobot.policies import (
     PreTrainedPolicy,
     get_policy_class,
+    has_peft_adapter_config,
     make_pre_post_processors,
     validate_trained_rtc_horizon,
 )
-from lerobot.policies.factory import has_peft_adapter_config
 from lerobot.processor import (
     PolicyProcessorPipeline,
     RenderRuntimeMessagesStep,
@@ -64,12 +63,12 @@ from lerobot.processor import (
     RobotProcessorPipeline,
     bind_relative_anchor,
     make_default_processors,
+    make_default_teleop_action_processor,
     rename_stats,
 )
 from lerobot.remote_inference import RemoteClient, RemoteInferenceEngine
-from lerobot.robots import Robot, make_robot_from_config
+from lerobot.robots import Robot, check_control_rate, make_robot_from_config
 from lerobot.robots.sim_robot import SimRobot
-from lerobot.robots.utils import check_control_rate
 from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
 from lerobot.utils.constants import OBS_STATE
 from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features
@@ -337,6 +336,7 @@ def _prepare_rollout_devices(
     *,
     require_hold: bool = False,
     validate_simulator: Callable[[SimRobot], None] | None = None,
+    processors: ProcessorContext | None = None,
 ) -> tuple[ThreadSafeRobot, Teleoperator | None]:
     """Construct rollout devices without opening their hardware resources.
 
@@ -366,7 +366,17 @@ def _prepare_rollout_devices(
                 )
         if require_hold:
             wrapper.configure_hold()
-        teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
+        teleop = (
+            make_teleoperator_from_config(
+                cfg.teleop, arm_action_prefix=getattr(robot, "arm_action_prefix", "")
+            )
+            if cfg.teleop is not None
+            else None
+        )
+        if processors is not None:
+            processors.teleop_action_processor = make_default_teleop_action_processor(
+                teleop, robot, processors.teleop_action_processor
+            )
     except BaseException:
         _disconnect_setup_hardware(robot, None)
         raise
@@ -554,7 +564,7 @@ def build_rollout_context(
     processors = _resolve_robot_processors(
         teleop_action_processor, robot_action_processor, robot_observation_processor
     )
-    robot_wrapper, teleop = _prepare_rollout_devices(cfg)
+    robot_wrapper, teleop = _prepare_rollout_devices(cfg, processors=processors)
     robot = robot_wrapper.inner
     dataset: LeRobotDataset | None = None
     hardware: HardwareContext | None = None
@@ -808,7 +818,7 @@ def build_remote_rollout_context(
                     raise ValueError("Remote observation declaration differs from simulator declaration")
 
         wrapper, teleop = _prepare_rollout_devices(
-            cfg, require_hold=True, validate_simulator=validate_simulator
+            cfg, require_hold=True, validate_simulator=validate_simulator, processors=processors
         )
         hardware = _connect_rollout_hardware(wrapper, teleop)
         robot = wrapper.inner

@@ -16,8 +16,6 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from lerobot.streaming.location import StorageLocation
-
 
 class HubRateLimitError(OSError):
     """A dataset read from the Hugging Face Hub was rate-limited (HTTP 429)."""
@@ -76,9 +74,8 @@ def _translate_hub_rate_limit(repo_id: str | None, uri: str) -> Iterator[None]:
     except HubRateLimitError:
         raise
     except Exception as error:
-        location = StorageLocation.parse(uri)
-        if location.is_hf and _is_hub_rate_limit(error):
-            raise HubRateLimitError(repo_id or location.repo_id, uri) from error
+        if uri.startswith("hf://") and _is_hub_rate_limit(error):
+            raise HubRateLimitError(repo_id, uri) from error
         raise
 
 

@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -244,21 +245,105 @@ def test_forward_returns_per_sample_losses_under_reduction_none(monkeypatch):
     assert per_sample_loss.shape == (2,)
 
 
-def test_rabc_sample_weighter_uses_the_full_action_horizon(tmp_path):
-    pd = pytest.importorskip("pandas")
+def test_forward_masks_padded_video_frames_with_the_camera_padding(monkeypatch):
+    """Frames past the end of the episode (camera `*_is_pad` from delta-timestamp loading) reach the core
+    as `image_is_pad`, which drops them from the video loss."""
+    samples = []
+
+    class CapturingCore(FakeFastWAMCore):
+        def training_loss(self, sample, reduction="mean"):
+            samples.append(sample)
+            return super().training_loss(sample, reduction=reduction)
+
+    monkeypatch.setattr(FastWAMPolicy, "_build_core_model", lambda self, config: CapturingCore())
+    cfg = FastWAMConfig(
+        action_dim=3,
+        proprio_dim=2,
+        action_horizon=4,
+        n_action_steps=2,
+        num_video_frames=5,
+        action_video_freq_ratio=1,
+        image_size=(16, 32),
+        input_features={
+            "observation.images.image": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 16, 16)),
+            "observation.images.wrist": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 16, 16)),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(2,)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(3,))},
+        base_model_id=None,
+    )
+    policy = FastWAMPolicy(cfg)
+    is_pad = torch.tensor([[False] * 5, [False, False, False, True, True]])
+    batch = {
+        "observation.images.image": torch.zeros(2, 5, 3, 16, 16),
+        "observation.images.wrist": torch.zeros(2, 5, 3, 16, 16),
+        "observation.images.image_is_pad": is_pad,
+        "observation.images.wrist_is_pad": is_pad,
+        OBS_STATE: torch.zeros(2, 2),
+        ACTION: torch.zeros(2, 4, 3),
+        "context": torch.zeros(2, 5, 4096),
+        "context_mask": torch.ones(2, 5, dtype=torch.bool),
+    }
+    policy.forward(batch)
+    assert samples[-1]["video"].shape == (2, 3, 5, 16, 32)
+    assert torch.equal(samples[-1]["image_is_pad"], is_pad)
+    # A single-frame batch (no per-frame padding) and a precomputed mask are left as they are.
+    policy.forward({**batch, "observation.images.image_is_pad": torch.zeros(2, dtype=torch.bool)})
+    assert "image_is_pad" not in samples[-1]
+    own = torch.zeros(2, 5, dtype=torch.bool)
+    policy.forward({**batch, "image_is_pad": own})
+    assert samples[-1]["image_is_pad"] is own
+
+    # The core drops padded frames from the video loss. With 2 frames per latent step, the steps are
+    # [frame 0, frames 1-2, frames 3-4]; the second sample's last step is padding and is left out.
+    core = SimpleNamespace(vae=SimpleNamespace(temporal_downsample_factor=2))
+    loss_tokens = torch.tensor([[1.0, 2.0, 3.0], [1.0, 2.0, 30.0]])
+    pred = loss_tokens.sqrt()[:, None, :, None, None]
+    target = torch.zeros_like(pred)
+    pad = torch.tensor([[False] * 5, [False, False, False, True, True]])
+    per_sample = FastWAM._compute_video_loss_per_sample(core, pred, target, pad, True)
+    torch.testing.assert_close(per_sample, torch.tensor([2.0, 1.5]))
+
+
+@pytest.mark.dataset
+def test_rabc_sample_weighter_uses_the_full_action_horizon(monkeypatch):
+    hf_datasets = pytest.importorskip("datasets")
     from types import SimpleNamespace
 
+    from lerobot.rewards.sarm import rabc
+    from lerobot.rewards.scoring import SignalDescriptor
     from lerobot.utils.sample_weighting import SampleWeightingConfig, make_sample_weighter
 
-    progress = tmp_path / "sarm_progress.parquet"
-    pd.DataFrame({"index": range(40), "episode_index": [0] * 40, "progress_sparse": [0.0] * 40}).to_parquet(
-        progress
+    scores = hf_datasets.Dataset.from_dict(
+        {
+            "index": list(range(40)),
+            "episode_index": [0] * 40,
+            "frame_index": list(range(40)),
+            "progress": [0.0] * 40,
+        }
     )
+    monkeypatch.setattr(rabc, "load_scores", lambda dataset, name, columns: scores.select_columns(columns))
+    monkeypatch.setattr(
+        rabc,
+        "load_signal_descriptors",
+        lambda dataset, name: {
+            "progress": SignalDescriptor(description="Task progress.", greater_is_better=True)
+        },
+    )
+
     cfg = FastWAMConfig(action_horizon=16, n_action_steps=4, base_model_id=None)
     weighter = make_sample_weighter(
-        SampleWeightingConfig(type="rabc", progress_path=str(progress)),
+        SampleWeightingConfig(type="rabc", score_name="sarm", signal_name="progress"),
         SimpleNamespace(config=cfg),
         torch.device("cpu"),
+        dataset=SimpleNamespace(
+            meta=SimpleNamespace(
+                total_frames=40,
+                total_episodes=1,
+                episodes=[{"dataset_from_index": 0, "dataset_to_index": 40}],
+            ),
+            episodes=None,
+        ),
     )
     assert weighter.chunk_size == 16
 
@@ -356,6 +441,60 @@ def test_policy_forward_and_predict_action_adapt_lerobot_batches(monkeypatch):
         }
     )
     assert len(policy.model.encode_prompt_calls) == 2
+
+
+def test_predicted_video_splits_the_clip_back_into_cameras(monkeypatch):
+    class VideoCore(FakeFastWAMCore):
+        def infer_video(self, **kwargs):
+            assert kwargs["num_video_frames"] == 5
+            assert kwargs["prompt"] is None and kwargs["context"] is not None
+            clip = torch.zeros(5, 16, 32, 3, dtype=torch.uint8)
+            for t in range(5):
+                clip[t, :, :16] = t
+                clip[t, :, 16:] = 10 + t
+            return clip
+
+    monkeypatch.setattr(FastWAMPolicy, "_build_core_model", lambda self, config: VideoCore())
+    cfg = FastWAMConfig(
+        action_dim=3,
+        proprio_dim=None,
+        action_horizon=8,
+        n_action_steps=4,
+        num_video_frames=5,
+        action_video_freq_ratio=1,
+        image_size=(16, 32),
+        return_predicted_video=True,
+        input_features={
+            # Unequal declared widths: the input stacking still resizes each camera to 16 wide.
+            "observation.images.wrist": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 16, 24)),
+            "observation.images.top": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 16, 8)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(3,))},
+        base_model_id=None,
+    )
+    policy = FastWAMPolicy(cfg)
+    # Rollout's --use_torch_compile wraps predict_action_chunk, so select_action must go through it.
+    chunk_calls = []
+    predict_action_chunk = policy.predict_action_chunk
+    policy.predict_action_chunk = lambda *args, **kwargs: chunk_calls.append(1) or predict_action_chunk(
+        *args, **kwargs
+    )
+    batch = {
+        "observation.images.top": torch.zeros(1, 3, 16, 16),
+        "observation.images.wrist": torch.zeros(1, 3, 16, 16),
+        "task": "task",
+    }
+
+    outputs = [policy.select_action(batch) for _ in range(4)]
+
+    assert chunk_calls == [1]
+    assert [isinstance(output, dict) for output in outputs] == [True, False, True, False]
+    for output, t in ((outputs[0], 1), (outputs[2], 2)):
+        frames = output["prediction"]["observation"]
+        assert set(frames) == {"observation.images.top", "observation.images.wrist"}
+        assert frames["observation.images.top"].shape == (1, 3, 16, 16)
+        assert frames["observation.images.top"].unique().tolist() == [t]
+        assert frames["observation.images.wrist"].unique().tolist() == [10 + t]
 
 
 def test_cached_inference_paths_support_fullgraph_compile():
