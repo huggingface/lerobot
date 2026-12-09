@@ -365,3 +365,25 @@ class TestDepthUnitMetadata:
         resumed[0]
         stats = resumed.meta.stats[DEPTH_KEY]
         np.testing.assert_allclose(float(np.asarray(stats["mean"]).reshape(-1)[0]), 3000.0, rtol=0.05)
+
+    def test_finalized_stats_conversion_is_read_only_and_applied_once(self, tmp_path, features_factory):
+        """Repeated reads keep the converted in-memory stats and never rewrite ``stats.json``."""
+        dataset = self._record(tmp_path / "ds", features_factory, np.float32, 2.0, use_videos=False)
+        dataset.save_episode()
+        dataset.finalize()
+        stats_path = dataset.root / "meta/stats.json"
+        stored = stats_path.read_bytes()
+        raw = {name: value.copy() for name, value in dataset.meta.stats[DEPTH_KEY].items()}
+        for index in (0, 1, 0):
+            dataset[index]
+            for name, value in raw.items():
+                factor = 1 if name == "count" else 1000
+                np.testing.assert_allclose(dataset.meta.stats[DEPTH_KEY][name], value * factor)
+            assert stats_path.read_bytes() == stored
+
+        reloaded = LeRobotDataset(repo_id=DUMMY_REPO_ID, root=dataset.root)
+        reloaded[0]
+        for name in raw:
+            np.testing.assert_allclose(
+                reloaded.meta.stats[DEPTH_KEY][name], dataset.meta.stats[DEPTH_KEY][name]
+            )
