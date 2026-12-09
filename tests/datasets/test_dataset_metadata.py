@@ -101,6 +101,8 @@ def test_create_produces_valid_info_on_disk(tmp_path):
     with open(root / INFO_PATH) as f:
         info_on_disk = json.load(f)
 
+    assert meta.repo_type == "dataset"
+    assert meta.url_root == "hf://datasets/test/meta"
     assert meta.fps == DEFAULT_FPS
     assert meta.robot_type == DUMMY_ROBOT_TYPE
     assert "state" in meta.features
@@ -194,6 +196,21 @@ def test_create_raises_on_existing_directory(tmp_path):
         LeRobotDatasetMetadata.create(
             repo_id="test/exists", fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=root, use_videos=False
         )
+
+
+@pytest.mark.parametrize(
+    "subfolder",
+    ["", "/dataset-a", "dataset-a/", "datasets//dataset-a", "../dataset-a", "datasets\\dataset-a"],
+)
+def test_invalid_subfolder_is_rejected(tmp_path, subfolder):
+    """An invalid subfolder raises before anything is read or created."""
+    with pytest.raises(ValueError, match="relative POSIX path"):
+        LeRobotDatasetMetadata("test/meta", root=tmp_path, subfolder=subfolder)
+    with pytest.raises(ValueError, match="relative POSIX path"):
+        LeRobotDatasetMetadata.create(
+            repo_id="test/meta", fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=tmp_path, subfolder=subfolder
+        )
+    assert not any(tmp_path.iterdir())
 
 
 def test_init_loads_existing_metadata(tmp_path, lerobot_dataset_metadata_factory, info_factory):
