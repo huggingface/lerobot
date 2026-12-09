@@ -265,6 +265,10 @@ class FastWAMPolicy(PreTrainedPolicy):
         sample = dict(batch)
         if "video" not in sample:
             sample["video"] = _stack_video_from_images(batch, self.config)
+            if "image_is_pad" not in sample:
+                image_is_pad = _image_is_pad_from_cameras(batch)
+                if image_is_pad is not None:
+                    sample["image_is_pad"] = image_is_pad
         if "context" not in sample or "context_mask" not in sample:
             prompt = _prompt_from_batch(batch=batch, config=self.config)
             if prompt is None:
@@ -596,6 +600,17 @@ def _stack_video_from_images(batch: dict[str, Tensor], config: FastWAMConfig) ->
     else:
         raise ValueError(f"Expected image batch [B,C,H,W] or temporal [B,T,C,H,W], got {tuple(image.shape)}.")
     return image
+
+
+def _image_is_pad_from_cameras(batch: dict[str, Tensor]) -> Tensor | None:
+    """Per-frame padding of the stacked video `[B, T]`: a frame is padding when its cameras are (past the
+    end of the episode, from delta-timestamp loading). None when the batch has no camera `*_is_pad` keys
+    or they are not per-frame (a single-frame batch)."""
+    pad_keys = sorted(k for k in batch if k.startswith("observation.images.") and k.endswith("_is_pad"))
+    pads = [batch[key] for key in pad_keys]
+    if not pads or any(pad.ndim != 2 for pad in pads):
+        return None
+    return torch.stack([pad.bool() for pad in pads]).any(dim=0)
 
 
 def _input_image_from_batch(batch: dict[str, Tensor], config: FastWAMConfig) -> Tensor:

@@ -107,10 +107,6 @@ def make_teleoperator_from_config(
         from .bi_so_leader import BiSOLeader
 
         return BiSOLeader(config)
-    elif config.type == "reachy2_teleoperator":
-        from .reachy2_teleoperator import Reachy2Teleoperator
-
-        return Reachy2Teleoperator(config)
     elif config.type == "openarm_leader":
         from .openarm_leader import OpenArmLeader
 

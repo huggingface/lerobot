@@ -10,7 +10,7 @@ Before suggesting any command, an agent MUST ask the user at least these questio
 
 1. **What's your goal?** (e.g. "teach my SO-101 to fold a cloth", "train a policy on an existing HF dataset", "contribute a PR", "understand the codebase")
 2. **What hardware do you have?**
-   - Robot: none / SO-100 / SO-101 / Koch / LeKiwi / Reachy / other
+   - Robot: none / SO-100 / SO-101 / Koch / LeKiwi / other
    - Teleop: leader arm / phone / keyboard / gamepad / none
    - Cameras: how many, resolution, fixed or moving?
 3. **What machine will you train on?**
