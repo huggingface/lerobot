@@ -177,8 +177,8 @@ class RABCWeights(SampleWeighter):
 
         # Mean weight of the scored frames, where frames without a valid delta get `fallback_weight`.
         weights = self._compute_weights(deltas.astype(np.float32))
-        self.mean_weight = max(float(weights.mean()), self.epsilon) if weights.size > 0 else 1.0
-        logging.info(f"Mean weight: {self.mean_weight:.4f}")
+        self.dataset_mean_weight = max(float(weights.mean()), self.epsilon) if weights.size > 0 else 1.0
+        logging.info(f"Dataset mean weight: {self.dataset_mean_weight:.4f}")
 
     def compute_batch_weights(self, batch: dict) -> tuple[torch.Tensor, dict]:
         """
@@ -235,7 +235,9 @@ class RABCWeights(SampleWeighter):
         }
 
         # Normalize by the dataset mean, a constant, so the weights do not depend on the batch
-        weights_tensor = torch.tensor(weights / self.mean_weight, device=self.device, dtype=torch.float32)
+        weights_tensor = torch.tensor(
+            weights / self.dataset_mean_weight, device=self.device, dtype=torch.float32
+        )
 
         return weights_tensor, batch_stats
 
@@ -322,6 +324,6 @@ class RABCWeights(SampleWeighter):
             "signal_name": self.signal_name,
             "delta_mean": self.delta_mean,
             "delta_std": self.delta_std,
-            "mean_weight": self.mean_weight,
+            "dataset_mean_weight": self.dataset_mean_weight,
             "kappa": self.kappa,
         }
