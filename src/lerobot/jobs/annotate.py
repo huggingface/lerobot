@@ -50,7 +50,7 @@ LEROBOT_GIT_URL = "https://github.com/huggingface/lerobot.git"
 # (torch, transformers, ...) pins intact.
 _RUNTIME_REQUIREMENTS = (
     "'datasets>=4.7.0,<6.0.0' 'pyarrow>=21.0.0,<30.0.0' 'av>=15.0.0,<16.0.0' 'draccus==0.10.0' "
-    "'pandas>=2.0.0,<3.0.0' jsonlines gymnasium torchcodec mergedeep pyyaml-include toml typing-inspect "
+    "'pandas>=2.2.3,<3.2.0' jsonlines gymnasium torchcodec mergedeep pyyaml-include toml typing-inspect "
     "openai"
 )
 

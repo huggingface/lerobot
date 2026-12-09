@@ -29,6 +29,9 @@ env:
   PYTHON_VERSION: "3.12"
   DOCKER_IMAGE_NAME_CPU: huggingface/lerobot-cpu:latest
   DOCKER_IMAGE_NAME_GPU: huggingface/lerobot-gpu:latest
+  # Also published on the Hub, one repository for both variants.
+  HUB_IMAGE_CPU: cr.hf.co/lerobot/lerobot-images:latest-cpu
+  HUB_IMAGE_GPU: cr.hf.co/lerobot/lerobot-images:latest-gpu
 
 # Ensures that only the latest commit is built, canceling older runs.
 concurrency:
@@ -42,6 +45,7 @@ jobs:
   build-docker-cpu:
     permissions:
       contents: read
+      id-token: write
     name: Build CPU Docker
     runs-on:
       group: aws-general-8-plus
@@ -67,18 +71,34 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
           password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      # Trusted publisher: the job exchanges its GitHub OIDC token for a short-lived token scoped to the repository.
+      - name: Login to the Hub container registry
+        env:
+          HF_OIDC_RESOURCE: containers/lerobot/lerobot-images
+        run: uvx --from huggingface_hub==1.33.0 hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
       - name: Build and push Docker image CPU
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./docker/Dockerfile.user
           push: true
-          tags: ${{ env.DOCKER_IMAGE_NAME_CPU }}
+          tags: ${{ env.DOCKER_IMAGE_NAME_CPU }},${{ env.HUB_IMAGE_CPU }}
+          # Built from scratch every night, so system packages stay up to date. The image carries its build cache
+          # (inline), which the GPU test jobs build from.
+          cache-to: type=inline
+      - name: Logout from the Hub container registry
+        if: always()
+        run: docker logout cr.hf.co
 
   # This job builds a GPU image for testing & distribution
   build-docker-gpu:
     permissions:
       contents: read
+      id-token: write
     name: Build GPU Docker
     runs-on:
       group: aws-general-8-plus
@@ -104,13 +124,28 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
           password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      # Trusted publisher: the job exchanges its GitHub OIDC token for a short-lived token scoped to the repository.
+      - name: Login to the Hub container registry
+        env:
+          HF_OIDC_RESOURCE: containers/lerobot/lerobot-images
+        run: uvx --from huggingface_hub==1.33.0 hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
       - name: Build and push Docker image GPU
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./docker/Dockerfile.internal
           push: true
-          tags: ${{ env.DOCKER_IMAGE_NAME_GPU }}
+          tags: ${{ env.DOCKER_IMAGE_NAME_GPU }},${{ env.HUB_IMAGE_GPU }}
+          # Built from scratch every night, so system packages stay up to date. The image carries its build cache
+          # (inline), which the GPU test jobs build from.
+          cache-to: type=inline
+      - name: Logout from the Hub container registry
+        if: always()
+        run: docker logout cr.hf.co
 
   # This job runs the E2E tests + pytest with all extras in the CPU image
   cpu-tests:
