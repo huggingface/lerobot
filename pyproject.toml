@@ -61,8 +61,8 @@ dependencies = [
     # Core ML
     "torch>=2.7,<2.16.0",
     "torchvision>=0.22.0,<0.30.0",
-    "numpy>=2.0.0,<2.3.0", # NOTE: Explicitly listing numpy helps the resolver converge faster. Upper bound imposed by opencv-python-headless.
-    "opencv-python-headless>=4.9.0,<4.14.0",
+    "numpy>=2.0.0,<2.6.0", # NOTE: Explicitly listing numpy helps the resolver converge faster.
+    "opencv-python-headless>=4.10.0.84,<4.15.0",
     "Pillow>=10.0.0,<14.0.0",
     "einops>=0.8.0,<0.9.0",
 
@@ -71,7 +71,7 @@ dependencies = [
     "huggingface-hub>=1.31.0,<3.0.0",
     "filelock>=4.2.1,<5.0.0",
     "fsspec>=2023.5.0,<2027.0.0",
-    "requests>=2.32.0,<3.0.0",
+    "requests>=2.32.5,<3.0.0",
 
     # Environments
     # NOTE: gymnasium is used in lerobot.envs, lerobot.sim and lerobot.env_server (lerobot-train,
@@ -89,7 +89,7 @@ dependencies = [
     "tqdm>=4.66.0,<5.0.0",
 
     # Build tools (required by opencv-python-headless on some platforms)
-    "cmake>=3.29.0.1,<4.2.0",
+    "cmake>=3.29.0.1,<4.6.0",
     "setuptools>=71.0.0,<85.0.0",
 ]
 
@@ -107,7 +107,7 @@ lancedb-convert = [
 ]
 dataset = [
     "datasets>=4.8.0,<6.0.0",
-    "pandas>=2.0.0,<3.0.0", # NOTE: Transitive dependency of datasets
+    "pandas>=2.2.3,<3.2.0", # NOTE: Transitive dependency of datasets
     "pyarrow>=21.0.0,<30.0.0", # NOTE: Transitive dependency of datasets
     "lerobot[av-dep]",
 
@@ -137,8 +137,8 @@ hardware = [
     "lerobot[deepdiff-dep]",
 ]
 viz = [
-    "rerun-sdk>=0.38.1,<0.45.0",
-    "foxglove-sdk>=0.25.1,<0.26.0",
+    "rerun-sdk>=0.38.1,<0.46.0",
+    "foxglove-sdk>=0.25.1,<0.33.0",
 ]
 # ── User-facing composite extras (map to CLI scripts) ─────
 # lerobot-record, lerobot-replay, lerobot-calibrate, lerobot-teleoperate, etc.
@@ -151,7 +151,7 @@ dataset_viz = ["lerobot[dataset]", "lerobot[viz]"]
 
 # Common
 av-dep = ["av>=15.0.0,<16.0.0"]
-pygame-dep = ["pygame>=2.5.1,<2.7.0"]
+pygame-dep = ["pygame-ce>=2.5.8,<2.6.0"]
 # NOTE: 0.9.16 links against liburdfdom_sensor.so.4, which is unavailable on Ubuntu 24.04
 # (noble ships urdfdom 3.x). Cap below 0.9.16 until system urdfdom 4.x is broadly available.
 #
@@ -174,7 +174,7 @@ qwen-vl-utils-dep = ["qwen-vl-utils>=0.0.11,<0.1.0"]
 matplotlib-dep = ["matplotlib>=3.10.3,<4.0.0", "contourpy>=1.3.0,<2.0.0"] # NOTE: Explicitly listing contourpy helps the resolver converge faster.
 pyserial-dep = ["pyserial>=3.5,<4.0"]
 rustypot-dep = ["rustypot>=1.13.1,<2.0.0"]
-deepdiff-dep = ["deepdiff>=7.0.1,<9.0.0"]
+deepdiff-dep = ["deepdiff>=7.0.1,<10.0.0"]
 pynput-dep = ["pynput>=1.7.8,<1.9.0"]
 pyzmq-dep = ["pyzmq>=26.2.1,<28.0.0"]
 motorbridge-dep = ["motorbridge>=0.6,<0.7"]
@@ -204,12 +204,6 @@ unitree_g1 = [
     "meshcat>=0.3.0,<0.4.0",
     "lerobot[matplotlib-dep]",
     "lerobot[pygame-dep]",
-]
-# reachy2-sdk caps grpcio<=1.73.1 and protobuf<=6.32.0; quarantined here so downstream users aren't held back. reachy2-sdk is unlikely to release new versions.
-reachy2 = [
-    "reachy2_sdk>=1.0.15,<1.1.0",
-    "grpcio<=1.73.1",
-    "protobuf<=6.32.0",
 ]
 # Seeed Studio reBot B601 follower (motorbridge / CAN) + StarArm102 / reBot Arm 102
 # leader (motorbridge-smart-servo / FashionStar UART servos).
@@ -247,7 +241,7 @@ groot = [
     "lerobot[timm-dep]",
     "decord>=0.6.0,<1.0.0; (platform_machine == 'AMD64' or platform_machine == 'x86_64')",
 ]
-sarm = ["lerobot[transformers-dep]", "pydantic>=2.0.0,<3.0.0", "faker>=33.0.0,<35.0.0", "lerobot[matplotlib-dep]", "lerobot[qwen-vl-utils-dep]"]
+sarm = ["lerobot[transformers-dep]", "pydantic>=2.0.0,<3.0.0", "faker>=33.0.0,<41.0.0", "lerobot[matplotlib-dep]", "lerobot[qwen-vl-utils-dep]"]
 robometer = ["lerobot[transformers-dep]", "lerobot[qwen-vl-utils-dep]", "lerobot[peft-dep]"]
 topreward = ["lerobot[transformers-dep]"]
 xvla = ["lerobot[transformers-dep]"]
@@ -273,7 +267,7 @@ fineart_vla_kernels = [
     # kernels>=0.15 breaks `import transformers.activations` with the pinned transformers.
     "kernels>=0.14.1,<0.15.0",
 ]
-hilserl = ["lerobot[transformers-dep]", "lerobot[dataset]", "gym-hil>=0.1.14,<0.2.0", "lerobot[grpcio-dep]", "lerobot[placo-dep]"]
+hilserl = ["lerobot[transformers-dep]", "lerobot[dataset]", "gym-hil>=0.1.14,<0.2.0", "lerobot[pygame-dep]", "lerobot[grpcio-dep]", "lerobot[placo-dep]"]
 vla_jepa = ["lerobot[transformers-dep]", "lerobot[diffusers-dep]", "lerobot[qwen-vl-utils-dep]"]
 lingbot_va = ["lerobot[transformers-dep]", "lerobot[diffusers-dep]", "lerobot[accelerate-dep]"]
 lingbot_vla_v2 = ["lerobot[transformers-dep]", "lerobot[scipy-dep]"]
@@ -303,7 +297,7 @@ peft = ["lerobot[transformers-dep]", "lerobot[peft-dep]"]
 annotations = [
     "lerobot[dataset]",
     "lerobot[transformers-dep]",
-    "openai>=1.40,<2.0",
+    "openai>=1.40,<4.0",
     # ``vllm`` is intentionally NOT a hard dep: it pins torch, and uv's single unified lock would
     # then cap ``torch`` for every extra. The HF Jobs image (``vllm/vllm-openai``) provides vLLM;
     # install it locally only if you run your own ``vllm serve``.
@@ -311,14 +305,14 @@ annotations = [
 
 # Development
 dev = ["pre-commit>=3.7.0,<5.0.0", "debugpy>=1.8.1,<1.9.0", "lerobot[grpcio-dep]", "grpcio-tools>=1.73.1,<2.0.0", "mypy>=2.0.0,<3.0.0", "ruff>=0.14.1", "lerobot[notebook]"]
-notebook = ["jupyter>=1.0.0,<2.0.0", "ipykernel>=6.0.0,<7.0.0"]
+notebook = ["jupyter>=1.0.0,<2.0.0", "ipykernel>=6.0.0,<8.0.0"]
 test = ["pytest>=8.1.0,<10.0.0", "pytest-timeout>=2.4.0,<3.0.0", "pytest-cov>=5.0.0,<8.0.0", "mock-serial>=0.0.1,<0.1.0 ; sys_platform != 'win32'"]
-video_benchmark = ["scikit-image>=0.23.2,<0.26.0", "pandas>=2.2.2,<2.4.0"]
+video_benchmark = ["scikit-image>=0.23.2,<0.27.0", "pandas>=2.2.3,<3.2.0"]
 
 # Simulation
 # NOTE: Explicitly listing scipy helps flatten the dependency tree.
 aloha = ["lerobot[dataset]", "gym-aloha>=0.1.5,<0.2.0", "lerobot[scipy-dep]"]
-pusht = ["lerobot[dataset]", "gym-pusht>=0.1.8,<0.2.0"]
+pusht = ["lerobot[dataset]", "gym-pusht>=0.1.8,<0.2.0", "lerobot[pygame-dep]"]
 libero = ["lerobot[dataset]", "lerobot[transformers-dep]", "hf-libero>=0.1.5,<0.2.0; sys_platform == 'linux'", "lerobot[scipy-dep]"]
 metaworld = ["lerobot[dataset]", "metaworld==3.0.0", "lerobot[scipy-dep]"]
 # NOTE: vlabench is NOT exposed as a `lerobot` extra. Its only distribution
@@ -357,7 +351,6 @@ all = [
     "lerobot[hopejr]",
     "lerobot[lekiwi]",
     "lerobot[openarms]",
-    "lerobot[reachy2]",
     "lerobot[rebot]",
     "lerobot[yam]",
     "lerobot[kinematics]",
@@ -428,6 +421,11 @@ lerobot-policy-server="lerobot.scripts.lerobot_policy_server:main"
 lerobot-score="lerobot.scripts.lerobot_score:main"
 
 # ---------------- Tool Configurations ----------------
+
+[tool.uv]
+# pygame-ce supplies the pygame module. Older gym-hil/gym-pusht releases still request
+# the pygame distribution; installing both overwrites their shared module files.
+exclude-dependencies = ["pygame"]
 
 # torch and torchvision come from PyPI; docs/source/installation.mdx covers other CUDA builds.
 [[tool.uv.index]]

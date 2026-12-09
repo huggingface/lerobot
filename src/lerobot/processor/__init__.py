@@ -55,6 +55,7 @@ from .factory import (
     make_default_teleop_action_processor,
     make_policy_processor_pipelines,
 )
+from .gamepad_base_processor import GamepadToBaseActionProcessorStep
 from .gym_action_processor import (
     Numpy2TorchActionProcessorStep,
     Torch2NumpyActionProcessorStep,
@@ -75,7 +76,12 @@ from .joint_affine_processor import JointAffineProcessorStep
 from .joint_reorder_processor import JointReorderProcessorStep
 from .keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from .newline_task_processor import NewLineTaskProcessorStep
-from .normalize_processor import NormalizerProcessorStep, UnnormalizerProcessorStep, hotswap_stats
+from .normalize_processor import (
+    NormalizerProcessorStep,
+    UnnormalizerProcessorStep,
+    _NormalizationMixin,
+    hotswap_stats,
+)
 from .observation_processor import VanillaObservationProcessorStep
 from .pipeline import (
     ActionProcessorStep,
@@ -106,12 +112,13 @@ from .relative_action_processor import (
     to_absolute_actions,
     to_relative_actions,
 )
-from .rename_processor import RenameObservationsProcessorStep, rename_keys, rename_stats
+from .rename_processor import RenameObservationsProcessorStep, rename_batch_keys, rename_keys, rename_stats
 from .render_messages_processor import RenderRuntimeMessagesStep, RenderTrainingMessagesStep
 from .tokenizer_processor import ActionTokenizerProcessorStep, TokenizerProcessorStep
 
 __all__ = [
     "BaseInputMappingStep",
+    "GamepadToBaseActionProcessorStep",
     "HoldUncommandedJointsProcessorStep",
     "KeyboardToBaseActionProcessorStep",
     "ActionProcessorStep",
@@ -160,6 +167,7 @@ __all__ = [
     "MapDeltaActionToRobotActionStep",
     "MapTensorToDeltaActionDictStep",
     "NewLineTaskProcessorStep",
+    "_NormalizationMixin",
     "NormalizerProcessorStep",
     "Numpy2TorchActionProcessorStep",
     "ObservationProcessorStep",
@@ -172,6 +180,7 @@ __all__ = [
     "RobotAction",
     "RobotActionProcessorStep",
     "RobotObservation",
+    "rename_batch_keys",
     "rename_keys",
     "rename_stats",
     "RenameObservationsProcessorStep",
