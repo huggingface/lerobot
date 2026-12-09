@@ -15,7 +15,7 @@
 # limitations under the License.
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from lerobot.utils.import_utils import _hidapi_available, _pygame_available, require_package
 from lerobot.utils.keyboard_input import pynput_can_capture
@@ -24,8 +24,10 @@ from ..utils import TeleopEvents
 
 if TYPE_CHECKING or _pygame_available:
     import pygame
+    from pygame._sdl2 import controller as sdl_controller
 else:
     pygame = None  # type: ignore[assignment]
+    sdl_controller = None  # type: ignore[assignment]
 
 if TYPE_CHECKING or _hidapi_available:
     import hid
@@ -50,6 +52,13 @@ class InputController:
         self.z_step_size = z_step_size
         self.running = True
         self.episode_end_status = None  # None, "success", or "failure"
+        self.intervention_flag = False
+        self.open_gripper_command = False
+        self.close_gripper_command = False
+
+    def _clear_commands(self) -> None:
+        """Discard button commands when input stops or a device is reconnected."""
+        self.episode_end_status = None
         self.intervention_flag = False
         self.open_gripper_command = False
         self.close_gripper_command = False
@@ -219,108 +228,122 @@ class KeyboardController(InputController):
 
 
 class GamepadController(InputController):
-    """Generate motion deltas from gamepad input."""
+    """Generate motion deltas using SDL's controller mappings."""
 
-    def __init__(self, x_step_size=1.0, y_step_size=1.0, z_step_size=1.0, deadzone=0.1):
-        require_package("pygame", extra="gamepad")
+    def __init__(
+        self,
+        x_step_size: float = 1.0,
+        y_step_size: float = 1.0,
+        z_step_size: float = 1.0,
+        deadzone: float = 0.1,
+        right_stick_axis: Literal["x", "y"] = "y",
+    ) -> None:
+        require_package("pygame-ce", extra="gamepad", import_name="pygame")
         super().__init__(x_step_size, y_step_size, z_step_size)
         self.deadzone = deadzone
-        self.joystick = None
-        self.intervention_flag = False
+        self.right_stick_axis = right_stick_axis
+        self.controller: sdl_controller.Controller | None = None
+        self._instance_id: int | None = None
+        self.running = False
 
-    def start(self):
-        """Initialize pygame and the gamepad."""
+    def start(self) -> None:
+        """Open the first device with an SDL controller mapping."""
+        self._invalidate()
         pygame.init()
-        pygame.joystick.init()
-
-        if pygame.joystick.get_count() == 0:
-            logging.error("No gamepad detected. Please connect a gamepad and try again.")
-            self.running = False
+        sdl_controller.init()
+        index = next((i for i in range(sdl_controller.get_count()) if sdl_controller.is_controller(i)), None)
+        if index is None:
+            logging.error(
+                "No SDL-mapped gamepad detected. Connect a supported controller or supply an SDL "
+                "mapping through SDL_GAMECONTROLLERCONFIG before starting."
+            )
             return
 
-        self.joystick = pygame.joystick.Joystick(0)
-        self.joystick.init()
-        logging.info(f"Initialized gamepad: {self.joystick.get_name()}")
+        self.controller = sdl_controller.Controller(index)
+        self._instance_id = self.controller.as_joystick().get_instance_id()
+        self.running = True
+        logging.info("Initialized gamepad: %s", self.controller.name)
 
         print("Gamepad controls:")
         print("  Left analog stick: Move in X-Y plane")
-        print("  Right analog stick (vertical): Move in Z axis")
-        print("  B/Circle button: Exit")
+        print(f"  Right analog stick ({self.right_stick_axis} axis): Third motion channel")
+        print("  Ctrl+C: Exit")
         print("  Y/Triangle button: End episode with SUCCESS")
         print("  A/Cross button: End episode with FAILURE")
         print("  X/Square button: Rerecord episode")
+        print("  Right shoulder: Hold for intervention")
+        print("  Left / right trigger: Close / open gripper")
 
-    def stop(self):
+    def stop(self) -> None:
         """Clean up pygame resources."""
-        if pygame.joystick.get_init():
-            if self.joystick:
-                self.joystick.quit()
-            pygame.joystick.quit()
-        pygame.quit()
-
-    def update(self):
-        """Process pygame events to get fresh gamepad readings."""
-        for event in pygame.event.get():
-            if event.type == pygame.JOYBUTTONDOWN:
-                if event.button == 3:
-                    self.episode_end_status = TeleopEvents.SUCCESS
-                # A button (1) for failure
-                elif event.button == 1:
-                    self.episode_end_status = TeleopEvents.FAILURE
-                # X button (0) for rerecord
-                elif event.button == 0:
-                    self.episode_end_status = TeleopEvents.RERECORD_EPISODE
-
-                # RB button (6) for closing gripper
-                elif event.button == 6:
-                    self.close_gripper_command = True
-
-                # LT button (7) for opening gripper
-                elif event.button == 7:
-                    self.open_gripper_command = True
-
-            # Reset episode status on button release
-            elif event.type == pygame.JOYBUTTONUP:
-                if event.button in [0, 2, 3]:
-                    self.episode_end_status = None
-
-                elif event.button == 6:
-                    self.close_gripper_command = False
-
-                elif event.button == 7:
-                    self.open_gripper_command = False
-
-            # Check for RB button (typically button 5) for intervention flag
-            if self.joystick.get_button(5):
-                self.intervention_flag = True
-            else:
-                self.intervention_flag = False
-
-    def get_deltas(self):
-        """Get the current movement deltas from gamepad state."""
+        self._invalidate()
+        controller, self.controller = self.controller, None
+        self._instance_id = None
         try:
-            # Read joystick axes
-            # Left stick X and Y (typically axes 0 and 1)
-            y_input = self.joystick.get_axis(0)  # Up/Down (often inverted)
-            x_input = self.joystick.get_axis(1)  # Left/Right
+            if controller is not None:
+                controller.quit()
+        finally:
+            sdl_controller.quit()
+            pygame.quit()
 
-            # Right stick Y (typically axis 3 or 4)
-            z_input = self.joystick.get_axis(3)  # Up/Down for Z
+    def _invalidate(self) -> None:
+        self.running = False
+        self._clear_commands()
 
-            # Apply deadzone to avoid drift
-            x_input = 0 if abs(x_input) < self.deadzone else x_input
-            y_input = 0 if abs(y_input) < self.deadzone else y_input
-            z_input = 0 if abs(z_input) < self.deadzone else z_input
+    def update(self) -> None:
+        """Latch episode button presses and poll held controls on the selected gamepad."""
+        if not self.running or self.controller is None:
+            return
+        try:
+            events = pygame.event.get()
+            if not self.controller.attached():
+                raise pygame.error("Gamepad disconnected")
+            episode_buttons = {
+                pygame.CONTROLLER_BUTTON_Y: TeleopEvents.SUCCESS,
+                pygame.CONTROLLER_BUTTON_A: TeleopEvents.FAILURE,
+                pygame.CONTROLLER_BUTTON_X: TeleopEvents.RERECORD_EPISODE,
+            }
+            for event in events:
+                if getattr(event, "instance_id", None) != self._instance_id:
+                    continue
+                if event.type == pygame.CONTROLLERDEVICEREMOVED:
+                    raise pygame.error("Gamepad disconnected")
+                if event.type == pygame.CONTROLLERBUTTONDOWN and event.button in episode_buttons:
+                    # Preserve a quick press/release until get_episode_end_status() consumes it.
+                    self.episode_end_status = episode_buttons[event.button]
+            self.intervention_flag = self.controller.get_button(pygame.CONTROLLER_BUTTON_RIGHTSHOULDER)
+            # SDL trigger axes span 0..32768. Pressed means beyond halfway.
+            self.close_gripper_command = self.controller.get_axis(pygame.CONTROLLER_AXIS_TRIGGERLEFT) > 16384
+            self.open_gripper_command = self.controller.get_axis(pygame.CONTROLLER_AXIS_TRIGGERRIGHT) > 16384
+        except pygame.error as exc:
+            self._invalidate()
+            logging.error("Gamepad input disabled until reconnect: %s", exc)
 
-            # Calculate deltas (note: may need to invert axes depending on controller)
-            delta_x = -x_input * self.x_step_size  # Forward/backward
-            delta_y = -y_input * self.y_step_size  # Left/right
-            delta_z = -z_input * self.z_step_size  # Up/down
+    def get_deltas(self) -> tuple[float, float, float]:
+        """Read normalized, deadzoned stick values; a lost device produces neutral input."""
+        if not self.running or self.controller is None:
+            return 0.0, 0.0, 0.0
+        try:
+            if not self.controller.attached():
+                raise pygame.error("Gamepad disconnected")
+            right_axis = (
+                pygame.CONTROLLER_AXIS_RIGHTX
+                if self.right_stick_axis == "x"
+                else pygame.CONTROLLER_AXIS_RIGHTY
+            )
+            axes = (pygame.CONTROLLER_AXIS_LEFTY, pygame.CONTROLLER_AXIS_LEFTX, right_axis)
+            values = [self.controller.get_axis(axis) for axis in axes]
+            # SDL uses signed 16-bit integers, with asymmetric negative/positive endpoints.
+            x, y, z = (value / (32768.0 if value < 0 else 32767.0) for value in values)
+            return (
+                -x * self.x_step_size if abs(x) >= self.deadzone else 0.0,
+                -y * self.y_step_size if abs(y) >= self.deadzone else 0.0,
+                -z * self.z_step_size if abs(z) >= self.deadzone else 0.0,
+            )
 
-            return delta_x, delta_y, delta_z
-
-        except pygame.error:
-            logging.error("Error reading gamepad. Is it still connected?")
+        except pygame.error as exc:
+            self._invalidate()
+            logging.error("Gamepad input disabled until reconnect: %s", exc)
             return 0.0, 0.0, 0.0
 
 
@@ -329,11 +352,12 @@ class GamepadControllerHID(InputController):
 
     def __init__(
         self,
-        x_step_size=1.0,
-        y_step_size=1.0,
-        z_step_size=1.0,
-        deadzone=0.1,
-    ):
+        x_step_size: float = 1.0,
+        y_step_size: float = 1.0,
+        z_step_size: float = 1.0,
+        deadzone: float = 0.1,
+        right_stick_axis: Literal["x", "y"] = "y",
+    ) -> None:
         """
         Initialize the HID gamepad controller.
 
@@ -345,8 +369,10 @@ class GamepadControllerHID(InputController):
         require_package("hidapi", extra="gamepad", import_name="hid")
         super().__init__(x_step_size, y_step_size, z_step_size)
         self.deadzone = deadzone
+        self.right_stick_axis = right_stick_axis
         self.device = None
         self.device_info = None
+        self.running = False
 
         # Movement values (normalized from -1.0 to 1.0)
         self.left_x = 0.0
@@ -354,8 +380,10 @@ class GamepadControllerHID(InputController):
         self.right_x = 0.0
         self.right_y = 0.0
 
-        # Button states
-        self.buttons = {}
+    def _invalidate(self) -> None:
+        self.running = False
+        self.left_x = self.left_y = self.right_x = self.right_y = 0.0
+        self._clear_commands()
 
     def find_device(self):
         """Look for the gamepad device by vendor and product ID."""
@@ -370,8 +398,9 @@ class GamepadControllerHID(InputController):
         )
         return None
 
-    def start(self):
+    def start(self) -> None:
         """Connect to the gamepad using HIDAPI."""
+        self._invalidate()
         self.device_info = self.find_device()
         if not self.device_info:
             self.running = False
@@ -385,11 +414,12 @@ class GamepadControllerHID(InputController):
 
             manufacturer = self.device.get_manufacturer_string()
             product = self.device.get_product_string()
+            self.running = True
             logging.info(f"Connected to {manufacturer} {product}")
 
             logging.info("Gamepad controls (HID mode):")
             logging.info("  Left analog stick: Move in X-Y plane")
-            logging.info("  Right analog stick: Move in Z axis (vertical)")
+            logging.info("  Right analog stick (%s axis): Third motion channel", self.right_stick_axis)
             logging.info("  Button 1/B/Circle: Exit")
             logging.info("  Button 2/A/Cross: End episode with SUCCESS")
             logging.info("  Button 3/X/Square: End episode with FAILURE")
@@ -399,28 +429,34 @@ class GamepadControllerHID(InputController):
             logging.error("You might need to run this with sudo/admin privileges on some systems")
             self.running = False
 
-    def stop(self):
+    def stop(self) -> None:
         """Close the HID device connection."""
-        if self.device:
-            self.device.close()
-            self.device = None
+        self._invalidate()
+        device, self.device = self.device, None
+        if device is not None:
+            device.close()
 
-    def update(self):
+    def update(self) -> None:
         """
         Read and process the latest gamepad data.
         Due to an issue with the HIDAPI, we need to read the read the device several times in order to get a stable reading
         """
         for _ in range(10):
             self._update()
+            if not self.running:
+                break
 
-    def _update(self):
+    def _update(self) -> None:
         """Read and process the latest gamepad data."""
         if not self.device or not self.running:
+            self._invalidate()
             return
 
         try:
             # Read data from the gamepad
             data = self.device.read(64)
+            if data and len(data) < 8:
+                raise OSError("Incomplete gamepad report")
             # Interpret gamepad data - this will vary by controller model
             # These offsets are for the Logitech RumblePad 2
             if data and len(data) >= 8:
@@ -461,13 +497,17 @@ class GamepadControllerHID(InputController):
                     self.episode_end_status = None
 
         except OSError as e:
-            logging.error(f"Error reading from gamepad: {e}")
+            self._invalidate()
+            logging.error("Gamepad input disabled until reconnect: %s", e)
 
-    def get_deltas(self):
+    def get_deltas(self) -> tuple[float, float, float]:
         """Get the current movement deltas from gamepad state."""
+        if not self.running:
+            return 0.0, 0.0, 0.0
         # Calculate deltas - invert as needed based on controller orientation
         delta_x = -self.left_x * self.x_step_size  # Forward/backward
         delta_y = -self.left_y * self.y_step_size  # Left/right
-        delta_z = -self.right_y * self.z_step_size  # Up/down
+        right_input = self.right_x if self.right_stick_axis == "x" else self.right_y
+        delta_z = -right_input * self.z_step_size
 
         return delta_x, delta_y, delta_z

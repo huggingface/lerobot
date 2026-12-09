@@ -66,6 +66,7 @@ jobs:
     name: policy image
     permissions:
       contents: read
+      id-token: write
     if: >-
       github.repository == 'huggingface/lerobot' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false)
@@ -73,6 +74,7 @@ jobs:
       group: aws-general-8-plus
     env:
       POLICY_IMAGE: lerobot-policy:${{ github.sha }}
+      BUILD_CACHE: cr.hf.co/lerobot/lerobot-benchmark-ci:policy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,6 +88,16 @@ jobs:
           password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.11.30"
+          enable-cache: false
+      # Private build cache on the Hub, logged in through its trusted publisher. Without it, the build runs uncached.
+      - name: Login to the Hub container registry
+        continue-on-error: true
+        env:
+          HF_OIDC_RESOURCE: containers/lerobot/lerobot-benchmark-ci
+        run: uvx --from huggingface_hub==1.33.0 hf auth token | docker login cr.hf.co -u oauth2 --password-stdin
       # Build in the daemon's (containerd) image store and compress with zstd: gzip-compressing the layers was most of
       # the time it took to get an image into Docker.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -98,7 +110,13 @@ jobs:
           context: .
           file: docker/Dockerfile.policy
           tags: ${{ env.POLICY_IMAGE }}
+          cache-from: type=registry,ref=${{ env.BUILD_CACHE }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=registry,ref={0},mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true', env.BUILD_CACHE) || '' }}
           outputs: type=docker,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
+      # The cache is only needed by the build.
+      - name: Logout from the Hub container registry
+        if: always()
+        run: docker logout cr.hf.co
       # The layers are already zstd-compressed, so the archive is not compressed again.
       - name: Save policy image
         run: docker save "$POLICY_IMAGE" -o "$RUNNER_TEMP/policy-image.tar"
@@ -114,6 +132,7 @@ jobs:
     needs: [matrix, policy]
     permissions:
       contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.benchmarks) }}
