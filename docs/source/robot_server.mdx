@@ -32,11 +32,11 @@ The examples use an SO-101 follower arm.
 
 ### 1. Install
 
-The server needs the `remote` extra and your robot's motor extra. The client needs only `remote`:
+The server needs the `remote` and `dataset` extras and your robot's motor extra. The client needs only `remote`:
 
 ```bash
 # On the robot's computer (SO-101):
-uv sync --locked --extra remote --extra feetech
+uv sync --locked --extra remote --extra dataset --extra feetech
 # On the agent's computer:
 uv sync --locked --extra remote
 ```
