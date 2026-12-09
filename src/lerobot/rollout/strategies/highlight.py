@@ -24,6 +24,7 @@ from threading import Event as ThreadingEvent, Lock
 
 from lerobot.datasets import LeRobotDataset, VideoEncodingManager
 from lerobot.processor import transition_to_robot_action
+from lerobot.robots import episode_ended
 from lerobot.utils.constants import ACTION, OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame
@@ -197,6 +198,22 @@ class HighlightStrategy(RolloutStrategy):
                                 if frame_consumed:
                                     timer.log_episode_summary(f"episode {dataset.num_episodes}")
                                 timer.restart()
+
+                    # A highlight never spans a reset of a sim robot's environment: when its
+                    # episode ends, the live highlight is saved and the buffered frames dropped.
+                    if episode_ended(robot.inner):
+                        if self._recording_live.is_set() and dataset.has_pending_frames():
+                            with self._pause_for_recording(ctx), self._episode_lock:
+                                dataset.save_episode()
+                            logger.info(
+                                "Episode saved at the sim episode's end (total: %d)", dataset.num_episodes
+                            )
+                            log_say(f"Episode {dataset.num_episodes} saved", play_sounds)
+                            timer.log_episode_summary(f"episode {dataset.num_episodes}")
+                        self._recording_live.clear()
+                        ring.clear()
+                        logger.info("Sim episode ended, starting a new one")
+                        self._start_episode(robot, timer)
 
                     engine.pump_query(obs_processed)
                     timer.wait()
