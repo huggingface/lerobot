@@ -663,50 +663,70 @@ class FusedEncoder:
         head = enc.head[2]
         return F.conv3d(y, self.head_w, self.head_b, head.stride, (0, head._pad[2], head._pad[0]))
 
+    def _encode_chunk(self, frames: Tensor, caches: Caches) -> Tensor:
+        """Patchify one causal segment into a channels-last input with its history."""
+        rows, _, length, height, width = frames.shape
+        buf = torch.empty(
+            (rows, 12, length + CACHE_T, height // 2, width // 2),
+            dtype=frames.dtype,
+            device=frames.device,
+            memory_format=CL3D,
+        )
+        first = caches.items[0]
+        if isinstance(first, Tensor):
+            buf[:, :, :CACHE_T].copy_(first)
+        else:
+            buf[:, :, :CACHE_T].zero_()
+        body = buf[:, :, CACHE_T:]
+        for q in (0, 1):
+            for r in (0, 1):
+                body[:, r * 2 + q :: 4].copy_(frames[:, :, :, q::2, r::2])
+        caches.index = 0
+        self._prepadded: dict[int, Tensor] = {}
+        return self._forward(buf, caches)
+
     @torch.no_grad()
     def encode(self, video: Tensor, chunk_frames: int = 4) -> Tensor:
         """Encode one video ``(B, 3, T, H, W)`` in ``[-1, 1]``. Returns bf16 latents."""
-        self._prepadded: dict[int, Tensor] = {}
         t_eff = 1 + 4 * ((video.shape[2] - 1) // 4)
-        cuts = {1, t_eff}
-        cut = 1 + chunk_frames
-        while cut < t_eff:
-            cuts.add(cut)
-            cut += chunk_frames
-        boundaries = sorted(cuts)
-        h2, w2 = video.shape[-2] // 2, video.shape[-1] // 2
-        rows = video.shape[0]
+        cuts = sorted({1, t_eff, *range(1 + chunk_frames, t_eff, chunk_frames)})
         caches = Caches(self.n_caches)
         chunks: list[Tensor] = []
-        prev = 0
         with torch.autocast("cuda", dtype=torch.float16):
-            for cut in boundaries:
-                buf = torch.empty(
-                    (rows, 12, cut - prev + CACHE_T, h2, w2),
-                    dtype=video.dtype,
-                    device=video.device,
-                    memory_format=CL3D,
-                )
-                first = caches.items[0]
-                if first is None:
-                    buf[:, :, :CACHE_T].zero_()
-                else:
-                    buf[:, :, :CACHE_T].copy_(first)  # ty: ignore[invalid-argument-type]
-                body = buf[:, :, CACHE_T:]
-                t_hi = min(cut, video.shape[2])
-                tlen = t_hi - prev
-                # Patchify, chunk copy and layout change in four strided copies.
-                for q in (0, 1):
-                    for r in (0, 1):
-                        dst = body[:, r * 2 + q :: 4]
-                        dst[:, :, :tlen] = video[:, :, prev:t_hi, q::2, r::2]
-                        if tlen < cut - prev:
-                            dst[:, :, tlen:] = video[:, :, t_hi - 1 : t_hi, q::2, r::2]
-                caches.index = 0
-                chunks.append(self._forward(buf, caches))
-                prev = cut
-        z = torch.cat(chunks, dim=2)
-        return z[:, :, : 1 + (video.shape[2] - 1) // 4].to(torch.bfloat16)
+            for start, end in zip([0, *cuts[:-1]], cuts, strict=True):
+                chunks.append(self._encode_chunk(video[:, :, start:end], caches))
+        return torch.cat(chunks, dim=2)[:, :, : 1 + (video.shape[2] - 1) // 4].to(torch.bfloat16)
+
+
+class StreamEncode:
+    """Encode the same causal segments as the fused VAE as frames arrive.
+
+    Adapted from runwayml/praxis-1-oss at bd0b693. Each window owns the
+    caches of the segments it encoded.
+    """
+
+    def __init__(self, encoder: FusedEncoder):
+        self._encoder = encoder
+        self._caches = Caches(encoder.n_caches)
+        self._pending: list[Tensor] = []
+        self._chunks: list[Tensor] = []
+
+    @torch.no_grad()
+    def add(self, frames: Tensor) -> None:
+        """Accept one or more ``[0, 255]`` frames from the same clip."""
+        with torch.autocast("cuda", dtype=torch.float16):
+            for frame in Autoencoder._to_unit(frames).split(1, dim=2):
+                self._pending.append(frame)
+                if len(self._pending) == (4 if self._chunks else 1):
+                    segment = torch.cat(self._pending, dim=2)
+                    self._chunks.append(self._encoder._encode_chunk(segment, self._caches))
+                    self._pending.clear()
+
+    def latent(self) -> Tensor:
+        """Return the policy latents at a causal segment boundary."""
+        if self._pending or not self._chunks:
+            raise RuntimeError("The streamed clip does not end at a causal segment boundary")
+        return to_policy_latent(torch.cat(self._chunks, dim=2).to(torch.bfloat16))
 
 
 # ---------------------------------------------------------------------------
@@ -781,11 +801,21 @@ class Autoencoder(nn.Module):
         """
         if not frames.is_cuda or not K.HAS_TRITON:
             return self.encode_eager(frames)
+        encoder = self._fused_encoder()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            z = encoder.encode(self._to_unit(frames))
+            return to_policy_latent(z)
+
+    def _fused_encoder(self) -> FusedEncoder:
         if self._fused is None:
             self._fused = FusedEncoder(self.encoder, self.conv1, self.scale, self.norm_block_c)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            z = self._fused.encode(self._to_unit(frames))
-            return to_policy_latent(z)
+        return self._fused
+
+    def stream_encode(self) -> StreamEncode | None:
+        """Create an independent streaming encode on devices with the fused VAE."""
+        if not self.latent_mean.is_cuda or not K.HAS_TRITON:
+            return None
+        return StreamEncode(self._fused_encoder())
 
     @torch.no_grad()
     def encode_eager(self, frames: Tensor) -> Tensor:

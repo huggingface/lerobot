@@ -15,7 +15,7 @@ actions.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -120,6 +120,17 @@ class SamplerSettings:
     def guided(self) -> bool:
         """True if text guidance is on (a scale is not 1.0)."""
         return check_guidance(self.cfg_scale, self.cfg_video_scale)
+
+
+@dataclass(frozen=True)
+class TrunkPlan:
+    """Encoder taps and video produced before the current proprioception arrives."""
+
+    taps: list[tuple[ChunkCausalTaps, ChunkCausalTaps | None]]
+    video: Tensor
+    n_chunks: int
+    seed: int
+    settings: SamplerSettings
 
 
 class PraxisModel(nn.Module):
@@ -260,22 +271,7 @@ class PraxisModel(nn.Module):
             probe("velocity.in.t_cur", torch.tensor(t_cur, dtype=torch.float64))
             t_trunk = torch.full((1, kk), t_cur, dtype=md, device=dev)
             out = backbone.forward_chunk_causal(text_in, anchor_m, clean, x_v.to(md), t_trunk, decode=decode)
-            taps = out.taps
-            a = run_expert_on_taps_k(
-                self.action_expert,
-                taps.taps,
-                taps.embeddings,
-                taps.rope_ids,
-                global_spans=taps.global_spans,
-                noised_span=taps.noised_span,
-                clean_span=taps.clean_span,
-                n_chunks=kk,
-                frames_per_chunk=taps.frames_per_chunk,
-                tokens_per_frame=taps.tokens_per_frame,
-                noised_actions=x_a[None],
-                action_t_per_chunk=torch.full((1, kk), t_cur, device=dev),
-                proprio_per_chunk=pro,
-            ).float()[0]
+            a = self._action_velocity(out.taps, x_a, pro, t_cur, kk)
             v = None if out.velocity is None else out.velocity.float()
             if v is not None:
                 probe("velocity.out.video", v)
@@ -316,3 +312,105 @@ class PraxisModel(nn.Module):
         probe("out.video_last", video)
         probe("out.action_last", actions)
         return video, actions[None]
+
+    def _action_velocity(
+        self,
+        taps: ChunkCausalTaps,
+        actions: Tensor,
+        proprio: Tensor,
+        time: float,
+        n_chunks: int,
+    ) -> Tensor:
+        return run_expert_on_taps_k(
+            self.action_expert,
+            taps.taps,
+            taps.embeddings,
+            taps.rope_ids,
+            global_spans=taps.global_spans,
+            noised_span=taps.noised_span,
+            clean_span=taps.clean_span,
+            n_chunks=n_chunks,
+            frames_per_chunk=taps.frames_per_chunk,
+            tokens_per_frame=taps.tokens_per_frame,
+            noised_actions=actions[None],
+            action_t_per_chunk=torch.full((1, n_chunks), time, device=self.device),
+            proprio_per_chunk=proprio,
+        ).float()[0]
+
+    @torch.no_grad()
+    def plan_window_joint(
+        self,
+        text: Tensor,
+        text_uncond: Tensor | None,
+        anchor: Tensor,
+        cleans: list[Tensor],
+        seed: int,
+        settings: SamplerSettings,
+    ) -> TrunkPlan:
+        """Run the video Euler steps that depend only on the completed camera window.
+
+        Adapted from the precompute in runwayml/praxis-1-oss at bd0b693. The
+        action expert evaluates the saved taps with current proprioception
+        in :meth:`finish_window_joint`.
+        """
+        n_chunks = len(cleans) + 1
+        chunking = self.config["chunking"]
+        if n_chunks > int(chunking["n_chunks"]):
+            raise ValueError(f"Invalid window depth {n_chunks - 1}")
+        if settings.guided and text_uncond is None:
+            raise ValueError("Text guidance needs the encoded blank caption")
+        latents = int(chunking["latents_per_chunk"])
+        device, dtype = self.device, self.dtype
+        channels, height, width = anchor.shape[1], anchor.shape[3], anchor.shape[4]
+        video = seeded_normal((1, channels, n_chunks * latents, height, width), seed, VIDEO_SALT).to(
+            device, non_blocking=True
+        )
+        anchor = anchor.to(device, dtype)
+        clean = torch.cat([z.to(device, dtype) for z in cleans], dim=2) if cleans else None
+        text = text.to(device, dtype)
+        uncond = text_uncond.to(device, dtype) if settings.guided and text_uncond is not None else None
+        backbone = cast(ChunkCausalBackbone, self.backbone)
+        steps = window_time_grid(settings.num_steps, settings.t_shift)
+        taps = []
+        for t_cur, t_next in zip(steps[:-1], steps[1:], strict=True):
+            timestep = torch.full((1, n_chunks), t_cur, dtype=dtype, device=device)
+            noised = video.to(dtype)
+            cond = backbone.forward_chunk_causal(text, anchor, clean, noised, timestep)
+            if cond.velocity is None:
+                raise RuntimeError("The conditional backbone pass did not return a video velocity")
+            velocity = cond.velocity.float()
+            uncond_taps = None
+            if uncond is not None:
+                other = backbone.forward_chunk_causal(
+                    uncond, anchor, clean, noised, timestep, decode=settings.cfg_video_scale != 1.0
+                )
+                if other.velocity is not None:
+                    velocity = guidance_combine(velocity, other.velocity.float(), settings.cfg_video_scale)
+                if settings.cfg_scale != 1.0:
+                    uncond_taps = other.taps
+            taps.append((cond.taps, uncond_taps))
+            video = video + (t_next - t_cur) * velocity
+        return TrunkPlan(taps, video[:, :, -latents:].contiguous(), n_chunks, seed, replace(settings))
+
+    @torch.no_grad()
+    def finish_window_joint(self, plan: TrunkPlan, proprio_all: Tensor) -> tuple[Tensor, Tensor]:
+        """Denoise the actions using the planned video passes and current proprioception."""
+        n_chunks = plan.n_chunks
+        proprio = proprio_all if proprio_all.ndim == 3 else proprio_all[None]
+        if proprio.shape[:2] != (1, n_chunks):
+            raise ValueError(f"proprio_all {tuple(proprio.shape)} for {n_chunks} chunks")
+        proprio = proprio.to(self.device, torch.float32)
+        latents = int(self.config["chunking"]["latents_per_chunk"])
+        action_dim = int(self.config["action_expert"]["action_patch_dim"])
+        actions = seeded_normal((n_chunks * latents, action_dim), plan.seed, ACTION_SALT).to(
+            self.device, non_blocking=True
+        )
+        settings = plan.settings
+        steps = window_time_grid(settings.num_steps, settings.t_shift)
+        for (cond, uncond), t_cur, t_next in zip(plan.taps, steps[:-1], steps[1:], strict=True):
+            velocity = self._action_velocity(cond, actions, proprio, t_cur, n_chunks)
+            if uncond is not None:
+                unguided = self._action_velocity(uncond, actions, proprio, t_cur, n_chunks)
+                velocity = guidance_combine(velocity, unguided, settings.cfg_scale)
+            actions = actions + (t_next - t_cur) * velocity
+        return plan.video, actions[-latents:].contiguous()[None]
