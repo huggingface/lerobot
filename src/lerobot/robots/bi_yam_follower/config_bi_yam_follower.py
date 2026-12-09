@@ -33,6 +33,8 @@ class BiYamFollowerConfig(RobotConfig):
             suffix, so calibrate with the same `id` used for control.
         calibration_dir (`pathlib.Path | None`, *optional*):
             Directory of the gripper calibration files.
+        env (`EnvConfig | None`, *optional*):
+            Sim env to run the robot in instead of the hardware (`--robot.env.type=...`).
         left_arm_config (`YamFollowerConfig`):
             Settings of the left arm.
         right_arm_config (`YamFollowerConfig`):
