@@ -24,6 +24,7 @@ from threading import Event, Lock
 
 from lerobot.datasets import DEFAULT_VIDEO_FILE_SIZE_IN_MB, LeRobotDataset
 from lerobot.processor import transition_to_robot_action
+from lerobot.robots import episode_ended
 from lerobot.utils.constants import ACTION, OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame
@@ -163,8 +164,11 @@ class SentryStrategy(RolloutStrategy):
                 # The duration is a conservative estimate so the actual
                 # video has crossed DEFAULT_VIDEO_FILE_SIZE_IN_MB by now,
                 # keeping push_to_hub efficient (uploads complete files).
+                # A sim robot's episode ending ends the recorded one too, so that no
+                # recorded episode spans a reset of the environment.
                 elapsed = time.perf_counter() - episode_start
-                if elapsed >= episode_duration_s:
+                sim_episode_ended = episode_ended(robot.inner)
+                if (elapsed >= episode_duration_s or sim_episode_ended) and dataset.has_pending_frames():
                     with self._pause_for_recording(ctx):
                         self._checked_save_episode(dataset)
                     logger.info(
@@ -181,6 +185,10 @@ class SentryStrategy(RolloutStrategy):
 
                     self._register_saved_episode(dataset, cfg)
 
+                    episode_start = time.perf_counter()
+                if sim_episode_ended:
+                    logger.info("Sim episode ended, starting a new one")
+                    self._start_episode(robot, timer)
                     episode_start = time.perf_counter()
 
                 # Service the text-query channel after the frame is recorded, so a
