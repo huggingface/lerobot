@@ -28,19 +28,20 @@ pytest.importorskip("deepdiff", reason="deepdiff is required (install lerobot[ha
 from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.processor import make_default_processors, make_default_teleop_action_processor
 from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
-from lerobot.robots import make_robot_from_config
+from lerobot.robots import Robot, make_robot_from_config
 from lerobot.robots.lekiwi import LeKiwiClient
 from lerobot.scripts.lerobot_calibrate import CalibrateConfig, calibrate
 from lerobot.scripts.lerobot_record import RecordConfig, record, record_loop
 from lerobot.scripts.lerobot_replay import DatasetReplayConfig, ReplayConfig, replay
 from lerobot.scripts.lerobot_teleoperate import TeleoperateConfig, teleoperate
+from lerobot.teleoperators import Teleoperator
 from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
 from lerobot.teleoperators.so_leader import SO100Leader
 from lerobot.utils.feature_utils import hw_to_dataset_features
 from tests.fixtures.constants import DUMMY_REPO_ID
 from tests.mocks.mock_robot import MockRobotConfig
-from tests.mocks.mock_teleop import MockTeleop, MockTeleopConfig
+from tests.mocks.mock_teleop import MockTeleopConfig
 
 pytestmark = [pytest.mark.dataset, pytest.mark.hardware]
 
@@ -405,45 +406,35 @@ def test_lekiwi_cli_registration_in_a_fresh_process(command, base_input):
     assert "--teleop.base.calibration_dir" in result.stdout
 
 
-@pytest.mark.parametrize("record_sent_action", [False, True])
-def test_record_loop_can_record_clamped_robot_actions(tmp_path, record_sent_action):
-    robot = make_robot_from_config(MockRobotConfig(calibration_dir=tmp_path))
-    robot.record_sent_action = record_sent_action
-    teleop = MockTeleop(MockTeleopConfig(random_values=False, static_values=[1.0, 2.0, 3.0]))
+@pytest.mark.parametrize("record_sent_action,expected", [(False, 90.0), (True, 30.0)])
+def test_record_loop_can_record_clamped_robot_actions(record_sent_action: bool, expected: float) -> None:
+    robot = Mock(spec=Robot, record_sent_action=record_sent_action)
+    robot.name = "mock_robot"
+    robot.get_observation.return_value = {}
+    teleop = Mock(spec=Teleoperator)
+    teleop.get_action.return_value = {"theta.vel": 90.0}
     events = {"exit_early": False}
-    names = list(robot.action_features)
     dataset = Mock(
         fps=30,
-        features={
-            "action": {"dtype": "float32", "shape": (3,), "names": names},
-            "observation.state": {"dtype": "float32", "shape": (3,), "names": names},
-        },
+        features={"action": {"dtype": "float32", "shape": (1,), "names": ["theta.vel"]}},
     )
 
-    def send_clamped(action):
-        events["exit_early"] = True  # End after this frame.
-        return dict.fromkeys(action, 0.25)
+    def send_clamped(action: dict[str, float]) -> dict[str, float]:
+        events["exit_early"] = True  # Record exactly one frame.
+        return {"theta.vel": min(action["theta.vel"], 30.0)}
 
-    robot.send_action = send_clamped
+    robot.send_action.side_effect = send_clamped
     teleop_processor, action_processor, observation_processor = make_default_processors()
-    robot.connect()
-    teleop.connect()
-    try:
-        record_loop(
-            robot=robot,
-            events=events,
-            fps=30,
-            teleop=teleop,
-            dataset=dataset,
-            teleop_action_processor=teleop_processor,
-            robot_action_processor=action_processor,
-            robot_observation_processor=observation_processor,
-            single_task="Test clamped actions",
-            control_time_s=1.0,
-        )
-    finally:
-        teleop.disconnect()
-        robot.disconnect()
+    record_loop(
+        robot=robot,
+        events=events,
+        fps=30,
+        teleop=teleop,
+        dataset=dataset,
+        teleop_action_processor=teleop_processor,
+        robot_action_processor=action_processor,
+        robot_observation_processor=observation_processor,
+        control_time_s=1.0,
+    )
     dataset.add_frame.assert_called_once()
-    recorded_action = dataset.add_frame.call_args.args[0]["action"].tolist()
-    assert recorded_action == ([0.25] * 3 if record_sent_action else [1.0, 2.0, 3.0])
+    assert dataset.add_frame.call_args.args[0]["action"].tolist() == [expected]
