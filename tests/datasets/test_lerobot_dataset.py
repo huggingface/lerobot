@@ -19,17 +19,21 @@ Tests focus on mode contracts (read-only, write-only, resume), guards,
 property delegation, and the full create-record-finalize-read lifecycle.
 """
 
+import logging
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from packaging.version import Version
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 import lerobot.datasets.dataset_metadata as dataset_metadata_module
 import lerobot.datasets.lerobot_dataset as lerobot_dataset_module
+import lerobot.datasets.utils as dataset_utils_module
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.dataset_reader import DatasetReader
 from lerobot.datasets.dataset_writer import DatasetWriter
@@ -214,6 +218,90 @@ def test_metadata_download_forwards_token(tmp_path, monkeypatch, token):
     assert not hasattr(meta, "_token")
     get_safe_version.assert_called_once_with(DUMMY_REPO_ID, "v3.0", token=token)
     assert snapshot_download.call_args.kwargs["token"] is token
+
+
+@pytest.mark.parametrize(
+    ("revision", "versions_side_effect", "expected_revision", "expected_error", "expect_warning"),
+    [
+        (None, [[]], "main", None, True),
+        ("v3.0", [[]], None, dataset_utils_module.MissingVersionTagError, False),
+        (None, [[Version("3.0")]], "v3.0", None, False),
+        (None, [ConnectionError("hub unavailable")], None, ConnectionError, False),
+    ],
+)
+def test_metadata_untagged_repo_revision_resolution(
+    tmp_path,
+    monkeypatch,
+    caplog,
+    revision,
+    versions_side_effect,
+    expected_revision,
+    expected_error,
+    expect_warning,
+):
+    snapshot_root = tmp_path / "snapshot"
+    snapshot_download = Mock(return_value=str(snapshot_root))
+    monkeypatch.setattr(dataset_utils_module, "get_repo_versions", Mock(side_effect=versions_side_effect))
+    monkeypatch.setattr(dataset_metadata_module, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(LeRobotDatasetMetadata, "_load_metadata", Mock(side_effect=[FileNotFoundError, None]))
+
+    with caplog.at_level(logging.WARNING, logger=dataset_metadata_module.__name__):
+        if expected_error is not None:
+            with pytest.raises(expected_error):
+                LeRobotDatasetMetadata(repo_id=DUMMY_REPO_ID, revision=revision)
+            snapshot_download.assert_not_called()
+            return
+        meta = LeRobotDatasetMetadata(repo_id=DUMMY_REPO_ID, revision=revision)
+
+    assert meta.revision == expected_revision
+    assert snapshot_download.call_args.kwargs["revision"] == expected_revision
+    assert (f"No version tags found for {DUMMY_REPO_ID}" in caplog.text) is expect_warning
+
+
+def test_dataset_and_resume_fall_back_on_untagged_repo(tmp_path, monkeypatch):
+    snapshot_root = tmp_path / "snapshot"
+    source = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=snapshot_root
+    )
+    source.add_frame(_make_frame())
+    source.save_episode()
+    source.finalize()
+
+    get_versions = Mock(return_value=[])
+    meta_download = Mock(return_value=str(snapshot_root))
+    data_download = Mock(return_value=str(snapshot_root))
+    monkeypatch.setattr(dataset_utils_module, "get_repo_versions", get_versions)
+    monkeypatch.setattr(dataset_metadata_module, "snapshot_download", meta_download)
+    monkeypatch.setattr(lerobot_dataset_module, "snapshot_download", data_download)
+
+    dataset = LeRobotDataset(repo_id=DUMMY_REPO_ID, force_cache_sync=True, download_videos=False)
+    assert dataset.revision == "main"
+    assert dataset.meta.revision == "main"
+    assert get_versions.call_count == 1
+    assert meta_download.call_args.kwargs["revision"] == "main"
+    assert data_download.call_args.kwargs["revision"] == "main"
+
+    meta_only_root = tmp_path / "meta_only"
+    shutil.copytree(snapshot_root / "meta", meta_only_root / "meta")
+    downloaded_revisions: list[str | None] = []
+
+    def _copy_data(*args, local_dir, revision, **kwargs):
+        downloaded_revisions.append(revision)
+        shutil.copytree(snapshot_root / "data", Path(local_dir) / "data", dirs_exist_ok=True)
+        return str(local_dir)
+
+    monkeypatch.setattr(lerobot_dataset_module, "snapshot_download", _copy_data)
+    local_meta_ds = LeRobotDataset(repo_id=DUMMY_REPO_ID, root=meta_only_root, download_videos=False)
+    assert local_meta_ds.revision == "main"
+    assert local_meta_ds.meta.revision == "main"
+    assert downloaded_revisions == ["main"]
+
+    resume_root = tmp_path / "resume_ds"
+    shutil.copytree(snapshot_root, resume_root)
+    monkeypatch.setattr(dataset_metadata_module, "snapshot_download", Mock(return_value=str(resume_root)))
+    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=resume_root, force_cache_sync=True)
+    assert resumed.revision == "main"
+    assert resumed.meta.revision == "main"
 
 
 @pytest.mark.parametrize("token", ["hf_test_token", True, False])
