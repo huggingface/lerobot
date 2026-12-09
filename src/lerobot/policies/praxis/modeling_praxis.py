@@ -48,6 +48,7 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 from lerobot.configs import PreTrainedConfig
+from lerobot.distributed.utils import is_distributed_initialized
 from lerobot.lerobot_types import PolicyOutput
 from lerobot.policies.pretrained import ActionSelectKwargs, PreTrainedPolicy
 from lerobot.utils.constants import (
@@ -808,7 +809,7 @@ class PraxisPolicy(PreTrainedPolicy):
         finetune = self._finetune_model()
         finetune.train(self.training)
         windows = self._training_windows(batch)
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        rank = torch.distributed.get_rank() if is_distributed_initialized() else 0
         device = self.model.device
         calls = int(self.train_counter.calls.item())
         losses: list[Tensor] = []

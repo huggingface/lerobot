@@ -28,6 +28,8 @@ import torch.distributed as dist
 
 from lerobot.configs.parallelism import ParallelismConfig
 
+from .utils import is_distributed_initialized
+
 
 @dataclass(frozen=True)
 class ParallelDims:
@@ -97,7 +99,7 @@ class ParallelDims:
         contiguous global ranks, so the dp coordinate is the integer quotient by cp_size —
         the same arithmetic accelerate's mesh-aware dataloader applies.
         """
-        global_rank = dist.get_rank() if dist.is_initialized() else 0
+        global_rank = dist.get_rank() if is_distributed_initialized() else 0
         return global_rank // self.cp_size
 
     def cp_mesh(self) -> None:

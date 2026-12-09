@@ -199,6 +199,16 @@ def test_forward_is_deterministic_per_call_and_changes_between_calls() -> None:
     assert torch.equal(loss_a.detach(), loss_b.detach()) and not torch.equal(loss_b.detach(), loss_c.detach())
 
 
+def test_forward_runs_on_a_torch_built_without_distributed(monkeypatch) -> None:
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: False)
+    monkeypatch.delattr(torch.distributed, "is_initialized")
+    monkeypatch.delattr(torch.distributed, "get_rank")
+    policy = make_tiny_policy(seed=4, activation_checkpointing=False)
+    policy.train()
+    loss, _ = policy.forward(training_batch(policy, seed=6))
+    assert torch.isfinite(loss)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="TF32 exists on CUDA only")
 def test_backward_runs_under_the_praxis_numerics_whatever_the_host_tf32() -> None:
     """`lerobot-train` turns TF32 on by default (`--tf32`). The backward, including the activation

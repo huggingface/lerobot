@@ -30,6 +30,8 @@ from torch import einsum, nn
 from torch.amp import autocast
 from torch.optim import Optimizer
 
+from lerobot.distributed.utils import is_distributed_initialized
+
 from .configuration_vqbet import VQBeTConfig
 
 # ruff: noqa: N806
@@ -616,7 +618,7 @@ class VectorQuantize(nn.Module):
         )
 
         if sync_codebook is None:
-            sync_codebook = distributed.is_initialized() and distributed.get_world_size() > 1
+            sync_codebook = is_distributed_initialized() and distributed.get_world_size() > 1
 
         codebook_kwargs = {
             "dim": codebook_dim,
