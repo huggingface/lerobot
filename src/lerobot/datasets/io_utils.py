@@ -238,13 +238,13 @@ def load_image_as_numpy(
     Returns:
         np.ndarray: The image as a numpy array.
     """
-    is_depth = str(fpath).endswith((".tiff", ".tif"))
+    img = PILImage.open(fpath)
+    # 16-bit PNG and float TIFF are depth. Any other TIFF keeps its native dtype too.
+    is_depth = img.mode in UINT16_PIL_MODES | {"F"} or str(fpath).endswith((".tiff", ".tif"))
     if is_depth:
-        # Preserve the native depth dtype (uint16 -> "I;16", float32 -> "F").
-        img = PILImage.open(fpath)
         img_array = np.array(img)
     else:
-        img = PILImage.open(fpath).convert("RGB")
+        img = img.convert("RGB")
         img_array = np.array(img, dtype=dtype)
         if np.issubdtype(dtype, np.floating):
             img_array /= 255.0
