@@ -183,9 +183,33 @@ def write_tasks(tasks: pandas.DataFrame, local_dir: Path) -> None:
 
 
 def load_tasks(local_dir: Path) -> pandas.DataFrame:
-    tasks = pd.read_parquet(local_dir / DEFAULT_TASKS_PATH)
+    path = local_dir / DEFAULT_TASKS_PATH
+    tasks = pd.read_parquet(path)
     tasks.index.name = "task"
+    validate_tasks(tasks, path)
     return tasks
+
+
+def validate_tasks(tasks: pandas.DataFrame, path: Path) -> None:
+    """Check that no task is listed twice and that each ``task_index`` equals its row position.
+
+    Frames store only ``task_index``. Some readers resolve it by row position (``task_name``), others by
+    the ``task_index`` column (``get_task_index``), so both must point to the same task.
+    """
+    if "task_index" not in tasks.columns:
+        raise ValueError(f"{path} has no 'task_index' column, got columns {list(tasks.columns)}")
+    if not tasks.index.is_unique:
+        duplicates = tasks.index[tasks.index.duplicated()].unique().tolist()
+        raise ValueError(f"{path} lists these tasks more than once: {duplicates[:5]}")
+    task_indices = tasks["task_index"].to_numpy()
+    mismatched_rows = np.flatnonzero(task_indices != np.arange(len(tasks)))
+    if len(mismatched_rows) > 0:
+        row = int(mismatched_rows[0])
+        value = tasks["task_index"].tolist()[row]
+        raise ValueError(
+            f"{path} must have task_index equal to the row position (0 to {len(tasks) - 1}), "
+            f"but row {row} has task_index {value!r}"
+        )
 
 
 def write_episodes(episodes: Dataset, local_dir: Path) -> None:
