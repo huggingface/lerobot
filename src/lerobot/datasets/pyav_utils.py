@@ -21,7 +21,8 @@ Checks degrade to a no-op when the target codec isn't available locally.
 
 import functools
 import logging
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, Protocol
 
 import av
 import numpy as np
@@ -69,13 +70,35 @@ def get_codec(vcodec: str) -> av.codec.Codec | None:
         return None
 
 
+class _NamedOptionValue(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+class _CodecOption(_NamedOptionValue, Protocol):
+    @property
+    def type(self) -> _NamedOptionValue: ...
+
+    @property
+    def min(self) -> float: ...
+
+    @property
+    def max(self) -> float: ...
+
+    @property
+    def choices(self) -> Sequence[_NamedOptionValue] | None: ...
+
+
 @functools.cache
-def _get_codec_options_by_name(vcodec: str) -> dict[str, av.option.Option]:
-    """Private-option name → PyAV ``Option`` for *vcodec* (empty if unavailable)."""
+def _get_codec_options_by_name(vcodec: str) -> dict[str, _CodecOption]:
+    """Return private encoder options keyed by name, or an empty dict if unavailable."""
     codec = get_codec(vcodec)
     if codec is None:
         return {}
-    return {opt.name: opt for opt in codec.descriptor.options}
+    descriptor = getattr(codec, "descriptor", None)
+    if descriptor is not None:
+        return {opt.name: opt for opt in descriptor.options}
+    return {opt.name: opt for opt in av.CodecContext.create(vcodec, "w").supported_options.private}
 
 
 @functools.cache
@@ -105,7 +128,7 @@ def detect_available_encoders_pyav(encoders: list[str] | str) -> list[str]:
     return available
 
 
-def _check_option_value(vcodec: str, label: str, value: Any, opt: av.option.Option) -> None:
+def _check_option_value(vcodec: str, label: str, value: Any, opt: _CodecOption) -> None:
     """Range-check numeric *value* and choice-check string *value* against *opt*."""
     type_name = opt.type.name
     if type_name in FFMPEG_NUMERIC_OPTION_TYPES:
