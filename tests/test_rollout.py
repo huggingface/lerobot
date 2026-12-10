@@ -697,7 +697,6 @@ def test_setup_defaults_to_starting_the_engine():
         policy=SimpleNamespace(inference=engine),
     )
     strategy = MinimalStrategy(BaseStrategyConfig())
-    ctx.processors = SimpleNamespace(held_joint_processor=None)
 
     strategy.setup(ctx)
 

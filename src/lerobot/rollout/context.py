@@ -56,7 +56,6 @@ from lerobot.policies import (
     validate_trained_rtc_horizon,
 )
 from lerobot.processor import (
-    HoldUncommandedJointsProcessorStep,
     PolicyProcessorPipeline,
     RenderRuntimeMessagesStep,
     RobotAction,
@@ -66,8 +65,6 @@ from lerobot.processor import (
     make_default_processors,
     make_default_teleop_action_processor,
     rename_stats,
-    robot_action_observation_to_transition,
-    transition_to_robot_action,
 )
 from lerobot.remote_inference import RemoteClient, RemoteInferenceEngine
 from lerobot.robots import Robot, check_control_rate, make_robot_from_config
@@ -247,9 +244,6 @@ class ProcessorContext:
     teleop_action_processor: RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction]
     robot_action_processor: RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction]
     robot_observation_processor: RobotProcessorPipeline[RobotObservation, RobotObservation]
-    held_joint_processor: RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction] | None = (
-        None
-    )
 
 
 @dataclass
@@ -284,12 +278,10 @@ class RolloutContext:
 def _load_pretrained_policy(policy_config: PreTrainedConfig) -> PreTrainedPolicy:
     """Load policy weights, keeping adapter and base-model revisions independent."""
     pretrained_path = policy_config.pretrained_path
-    policy_class = get_policy_class(policy_config.type)
     if pretrained_path is None:
-        if not policy_class.requires_pretrained_weights:
-            return policy_class(policy_config)
         raise ValueError("--policy.path is required for rollout")
     pretrained_revision = policy_config.pretrained_revision
+    policy_class = get_policy_class(policy_config.type)
 
     # A `use_peft=True` config can still point at a base model (see `has_peft_adapter_config`).
     if not (policy_config.use_peft and has_peft_adapter_config(pretrained_path, pretrained_revision)):
@@ -606,23 +598,6 @@ def build_rollout_context(
         hw_features = hw_to_dataset_features(observation_features_hw, "observation")
         # ``action_features_hw`` is already in checkpoint order, so it *is* the dispatch order.
         ordered_action_keys = list(action_features_hw)
-        if checkpoint_order:
-            if len(set(checkpoint_order)) != len(checkpoint_order) or not set(checkpoint_order).issubset(
-                action_features_hw
-            ):
-                raise ValueError("Policy action_feature_names must name distinct robot action channels")
-            ordered_action_keys = checkpoint_order
-        uncommanded = action_features_hw.keys() - set(ordered_action_keys)
-        if uncommanded:
-            if unsupported := {key for key in uncommanded if not key.endswith(".pos")}:
-                raise ValueError(
-                    f"Policy must command all non-position action channels: {sorted(unsupported)}"
-                )
-            processors.held_joint_processor = RobotProcessorPipeline(
-                steps=[HoldUncommandedJointsProcessorStep(tuple(sorted(uncommanded)))],
-                to_transition=robot_action_observation_to_transition,
-                to_output=transition_to_robot_action,
-            )
         _assert_state_matches_action_order(dataset_features, ordered_action_keys)
 
         # Validate visual features if no rename_map is active

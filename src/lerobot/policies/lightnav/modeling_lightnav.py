@@ -15,7 +15,7 @@
 """Inference-only LightNav policy backed by a remote lightnav-serve session.
 
 Network work runs off the control thread. select_action consumes the newest prediction,
-so rollout keeps its control cadence while navigation inference is pending.
+so callers keep their control cadence while navigation inference is pending.
 """
 
 import base64
@@ -115,7 +115,6 @@ def _parse_waypoints(actions: Any) -> np.ndarray:
 class LightNavPolicy(PreTrainedPolicy):
     """Follow time-indexed waypoints, returning zero velocities on arrival, expiry or failure."""
 
-    requires_pretrained_weights = False
     config_class = LightNavConfig
     name = "lightnav"
 
@@ -174,7 +173,7 @@ class LightNavPolicy(PreTrainedPolicy):
             or not isinstance(task[0], str)
             or not task[0].strip()
         ):
-            raise ValueError("LightNav requires a single navigation task; set --task or /subtask.")
+            raise ValueError('LightNav requires a single navigation task in batch["task"].')
         image = batch[self.config.camera_key]
         if not isinstance(image, Tensor) or image.ndim != 4 or image.shape[:2] != (1, 3):
             raise ValueError("LightNav requires a single BCHW RGB image with shape (1, 3, H, W).")
@@ -232,7 +231,7 @@ class LightNavPolicy(PreTrainedPolicy):
         self.reset()
 
     def close(self) -> None:
-        """Close the session and join its worker when rollout shuts down."""
+        """Close the session and join its worker. Call when finished using the policy."""
         self._closing.set()
         with self._lock:
             self._lock.notify()

@@ -101,8 +101,6 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
 
     config_class: ClassVar[type[PreTrainedConfig]]
     name: ClassVar[str]
-    # Server-backed policies may be constructed from configuration without local weights.
-    requires_pretrained_weights: ClassVar[bool] = True
 
     # declarative parallelism/acceleration surface
     # Module CLASS names forming the FSDP2 wrap units (and, once wired, the activation-
@@ -377,9 +375,6 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         Does things like clearing caches.
         """
         raise NotImplementedError
-
-    def close(self) -> None:
-        """Release inference resources, if any. Called after the engine stops using the policy."""
 
     def drop_queued_actions(self) -> None:
         """Discard actions precomputed by earlier ``select_action`` calls.

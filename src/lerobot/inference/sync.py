@@ -79,8 +79,7 @@ class SyncInferenceEngine(InferenceEngine):
         logger.info("SyncInferenceEngine started (inline mode — no background thread)")
 
     def stop(self) -> None:
-        """Release resources owned by the policy."""
-        self._policy.close()
+        """No background resources to stop."""
         logger.info("SyncInferenceEngine stopped")
 
     def reset(self) -> None:
