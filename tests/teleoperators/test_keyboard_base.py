@@ -15,6 +15,7 @@
 """Keyboard mapping, configuration, and pipeline persistence without hardware."""
 
 from dataclasses import dataclass, field
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import draccus
 import pytest
@@ -27,11 +28,42 @@ from lerobot.processor.keyboard_base_processor import (
     default_base_key_bindings,
     make_keyboard_base_processor,
 )
+from lerobot.teleoperators import TeleoperatorConfig
+from lerobot.teleoperators.keyboard import KeyboardBaseTeleop, KeyboardBaseTeleopConfig, KeyboardTeleop
+from lerobot.teleoperators.utils import make_teleoperator_from_config
+from lerobot.utils.errors import DeviceNotConnectedError
 
 
 @dataclass
 class _Config:
     mapping: KeyboardToBaseActionProcessorStep = field(default_factory=KeyboardToBaseActionProcessorStep)
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_keyboard_permission_checked_before_connecting(trusted, tmp_path):
+    module = "lerobot.teleoperators.keyboard.teleop_keyboard"
+    backend = MagicMock()
+    listener = backend.Listener.return_value
+    with (
+        patch(f"{module}.require_package"),
+        patch(f"{module}.keyboard", backend),
+        patch(f"{module}.PYNPUT_AVAILABLE", True),
+        patch(f"{module}.pynput_can_capture", return_value=True),
+        patch(f"{module}.pynput_listener_is_trusted", return_value=trusted),
+        patch.object(KeyboardTeleop, "is_connected", new_callable=PropertyMock, return_value=False),
+    ):
+        teleop = KeyboardTeleop(KeyboardBaseTeleopConfig(calibration_dir=tmp_path))
+        if trusted:
+            teleop.connect()
+            assert teleop.listener is listener
+            listener.stop.assert_not_called()
+        else:
+            with pytest.raises(DeviceNotConnectedError, match="macOS keyboard event tap did not start"):
+                teleop.connect()
+            assert teleop.listener is None
+            listener.stop.assert_called_once()
+            listener.join.assert_called_once_with(timeout=1.0)
+        listener.start.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -125,3 +157,44 @@ def test_pipeline_roundtrip_and_feature_mapping(tmp_path):
     assert set(output[PipelineFeatureType.ACTION]) == set(expected)
     assert output[PipelineFeatureType.OBSERVATION] == features[PipelineFeatureType.OBSERVATION]
     assert features[PipelineFeatureType.ACTION] == {}
+
+
+def test_config_and_factory_support_custom_bindings_and_speeds():
+    @dataclass
+    class TeleopConfig:
+        teleop: TeleoperatorConfig
+
+    config = draccus.parse(
+        TeleopConfig,
+        args=[
+            "--teleop.type=keyboard_base",
+            '--teleop.key_bindings={"forward":"i","backward":"k","left":"j","right":"l","rotate_left":"u","rotate_right":"o","speed_up":"+","speed_down":"-"}',
+            "--teleop.linear_speeds=[0.4,0.8]",
+            "--teleop.angular_speeds=[10,20]",
+        ],
+    )
+    with patch("lerobot.teleoperators.keyboard.teleop_keyboard.require_package"):
+        teleop = make_teleoperator_from_config(config.teleop)
+    assert isinstance(teleop, KeyboardBaseTeleop)
+    with patch.object(KeyboardTeleop, "is_connected", new_callable=PropertyMock, return_value=True):
+        teleop.event_queue.put(("i", True))
+        teleop.event_queue.put(("u", True))
+        assert teleop.get_action() == {"x.vel": 0.4, "y.vel": 0.0, "theta.vel": 10.0}
+        teleop.event_queue.put(("i", False))
+        assert teleop.get_action()["x.vel"] == 0.0
+    assert set(teleop.action_features) == {"x.vel", "y.vel", "theta.vel"}
+
+
+def test_reconnect_resets_speed_and_stale_keys():
+    with patch("lerobot.teleoperators.keyboard.teleop_keyboard.require_package"):
+        teleop = KeyboardBaseTeleop(KeyboardBaseTeleopConfig())
+    with patch.object(KeyboardTeleop, "is_connected", new_callable=PropertyMock, return_value=True):
+        teleop.event_queue.put(("w", True))
+        teleop.event_queue.put(("+", True))
+        assert teleop.get_action()["x.vel"] == 0.2
+        teleop.event_queue.put(("w", True))
+        with patch.object(KeyboardTeleop, "connect"):
+            teleop.connect()
+        assert teleop.get_action() == {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
+        teleop.event_queue.put(("w", True))
+        assert teleop.get_action()["x.vel"] == 0.1

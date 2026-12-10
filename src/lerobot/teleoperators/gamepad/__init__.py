@@ -14,7 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .configuration_gamepad import GamepadTeleopConfig
+from .configuration_gamepad import GamepadBaseTeleopConfig, GamepadTeleopConfig
 from .teleop_gamepad import GamepadTeleop
+from .teleop_gamepad_base import GamepadBaseTeleop
 
-__all__ = ["GamepadTeleop", "GamepadTeleopConfig"]
+__all__ = ["GamepadTeleop", "GamepadTeleopConfig", "GamepadBaseTeleop", "GamepadBaseTeleopConfig"]

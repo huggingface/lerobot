@@ -39,6 +39,10 @@ def make_teleoperator_from_config(config: TeleoperatorConfig) -> "Teleoperator":
         from .keyboard import KeyboardTeleop
 
         return KeyboardTeleop(config)
+    elif config.type == "keyboard_base":
+        from .keyboard import KeyboardBaseTeleop
+
+        return KeyboardBaseTeleop(config)
     elif config.type == "koch_leader":
         from .koch_leader import KochLeader
 
@@ -59,6 +63,10 @@ def make_teleoperator_from_config(config: TeleoperatorConfig) -> "Teleoperator":
         from tests.mocks.mock_teleop import MockTeleop
 
         return MockTeleop(config)
+    elif config.type == "gamepad_base":
+        from .gamepad import GamepadBaseTeleop
+
+        return GamepadBaseTeleop(config)
     elif config.type == "gamepad":
         from .gamepad.teleop_gamepad import GamepadTeleop
 

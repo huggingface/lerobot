@@ -144,6 +144,7 @@ _liger_kernel_available = is_package_available("liger-kernel", import_name="lige
 _kernels_available = is_package_available("kernels")
 
 # Hardware SDKs
+_protobuf_available = is_package_available("protobuf", import_name="google")
 _serial_available = is_package_available("pyserial", import_name="serial")
 _deepdiff_available = is_package_available("deepdiff")
 _rustypot_available = is_package_available("rustypot")

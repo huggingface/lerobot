@@ -187,6 +187,8 @@
     title: Unitree G1
   - local: asimov
     title: Asimov 1
+  - local: mobile_teleoperation
+    title: Asimov, MicroDuck & Sourccey teleoperation
   - local: earthrover_mini_plus
     title: Earth Rover Mini
   - local: omx

@@ -1,0 +1,319 @@
+# Keyboard and gamepad: Asimov, MicroDuck, Sourccey
+
+These integrations use the standard `lerobot-teleoperate`, `lerobot-record`, and
+`lerobot-replay` commands. The keyboard and gamepad implementations live in LeRobot.
+Sourccey requires **no Vulcan Python package or fork on the controller computer**.
+Its onboard host still runs the hardware; MicroDuck similarly retains `robotd`,
+and Asimov retains its onboard balancing policy.
+
+The adapters have automated protocol tests. They have not yet been validated on
+physical robots or inside Vulcan Forge. This guide is for supervised hardware testing.
+
+## Install
+
+From this checkout:
+
+```bash
+uv sync --locked --extra core_scripts --extra asimov --extra sourccey --extra gamepad
+```
+
+MicroDuck's adapter uses Python's standard library; it has no additional SDK dependency.
+Keyboard capture needs a local desktop: on macOS, grant Accessibility/Input Monitoring
+to the terminal or app running LeRobot; on Linux, use X11.
+If the loop runs but ignores keys and pynput prints “This process is not trusted”,
+stop it with Ctrl+C. In **System Settings → Privacy & Security**, grant
+**Accessibility** and **Input Monitoring** to the launching app (Codex, Terminal,
+or iTerm), then quit and reopen that app. LeRobot now refuses keyboard startup
+when the macOS keyboard event tap fails to start. The pynput Accessibility warning
+alone is not conclusive: the listen-only event tap may still work. In iTerm,
+**iTerm2 → Secure Keyboard Entry** must be off while using keyboard teleoperation;
+that setting prevents other processes from observing your keystrokes.
+
+## Input mappings
+
+`keyboard_base` uses W/S for forward/backward, A/D for strafing, Z/X for turning,
+and +/- to change speed. Releasing movement keys sends zero.
+
+`gamepad_base` uses the left stick for translation and right-stick horizontal for yaw.
+**Hold button 4 to move** (commonly the left bumper); releasing it sends zero base
+velocity. Axis defaults are forward=1, lateral=0, yaw=2. Hardware mappings vary;
+set `--teleop.forward_axis`, `--teleop.lateral_axis`, `--teleop.yaw_axis`, and
+`--teleop.enable_button` to match your controller. Axis directions can be changed
+with `--teleop.invert_forward`, `--teleop.invert_lateral`, and `--teleop.invert_yaw`.
+
+The default deadzone is 0.15, rescaled continuously outside that zone. Speeds are
+configured with `linear_speed`, `lateral_speed`, and `angular_speed`. This controller
+uses pygame; the older arm-oriented `gamepad` and its HID fallback are separate.
+On systems that suppress background joystick input, launch with
+`SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1`.
+
+Use Ctrl+C to end a session. Robot disconnect attempts a final zero base command;
+robot-side watchdogs remain necessary for a lost network or killed process.
+
+## Asimov 1
+
+Complete the [Asimov setup](./asimov): UDP state routing, supported Robot OS/SDK,
+and MOVE mode in Asimov Manager. Connecting does not arm or stand the robot.
+Commands use m/s and deg/s.
+
+```bash
+uv run --no-sync lerobot-teleoperate \
+  --robot.type=asimov --robot.host=192.168.22.32 \
+  --teleop.type=keyboard_base --fps=30
+```
+
+```bash
+uv run --no-sync lerobot-teleoperate \
+  --robot.type=asimov --robot.host=192.168.22.32 \
+  --teleop.type=gamepad_base --fps=30
+```
+
+## MicroDuck
+
+This adapter targets Pollen Robotics' **robotd JSON-RPC API v60 or newer**, with the
+15-joint MicroDuck model. It does not use the old prototype's UDP ports.
+It checks the API, joint order, and live telemetry before accepting commands.
+Positions are observed in radians; base commands use m/s and deg/s, with yaw
+converted to rad/s on the wire.
+
+Prepare the robot with its normal controls and enable its walking policy. LeRobot
+never sends `robot.init`, `robot.enable`, or `robot.relax`. Stop other active driving
+sources (including `padd`, `netpadd`, and autonomous driving, as applicable) before
+the test: robotd's continuous commands are last-writer-wins.
+
+An idle onboard gamepad still sends zero velocity. If telemetry reports
+`move.source="padd"` while LeRobot requests movement, temporarily pause the gamepad
+service **after preparing the duck**, leaving `robotd` running to maintain balance:
+
+```bash
+ssh -t microduck@192.168.1.42 'sudo systemctl stop padd'
+```
+
+The onboard gamepad cannot control the duck while `padd` is stopped. Stop LeRobot
+before restoring gamepad control:
+
+```bash
+ssh -t microduck@192.168.1.42 'sudo systemctl start padd'
+```
+
+If another source such as `autod` is reported, pause that source as well. The adapter
+warns when telemetry reports a competing source during a nonzero LeRobot command.
+
+On a laptop, forward the robot's Unix socket using the documented SSH approach:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes \
+  -L /tmp/robotd.sock:/run/robotd.sock microduck@192.168.1.42
+```
+
+Keep that terminal open. In another terminal:
+
+```bash
+uv run --no-sync lerobot-teleoperate \
+  --robot.type=microduck --robot.socket_path=/tmp/robotd.sock \
+  --teleop.type=keyboard_base --fps=30
+```
+
+```bash
+uv run --no-sync lerobot-teleoperate \
+  --robot.type=microduck --robot.socket_path=/tmp/robotd.sock \
+  --teleop.type=gamepad_base --fps=30
+```
+
+When running directly on the robot, use `--robot.socket_path=/run/robotd.sock`.
+The SSH user must have permission to access that socket. The Unix socket transport
+requires macOS/Linux (or an environment supporting Unix sockets).
+
+### Direct Wi-Fi connection without an SSH tunnel
+
+The optional `network_server.py` bridge exposes robotd over mutual TLS on port 8855.
+Both sides verify certificates. It permits one network controller at a time and
+forwards only `hello`, `robot.model`, `robot.subscribe`, and `robot.move`.
+The bridge sends zero velocity after a commanding client disconnects; robotd's own
+deadman remains responsible for network failures that cannot be detected immediately.
+It does not enable balancing or replace the duck's existing input clients.
+
+One-time setup requires SSH and sudo on the duck; normal teleoperation does not.
+The duck needs Python 3.10+ and no LeRobot installation. These commands assume its
+existing `microduck` user and `robot` group can access `/run/robotd.sock`.
+Replace the example IP with your duck's current address.
+
+Create certificates on your computer, outside the repository (requires OpenSSL):
+
+```bash
+uv run --no-sync examples/microduck/create_network_certificates.py \
+  --output "$HOME/.config/lerobot/duck-cdb4" --server-name duck-cdb4
+```
+
+The output directory must not already exist. Certificates expire after one year;
+renew by generating a new bundle and replacing the certificates on both sides.
+Keep `ca.key` and `client/` on your computer. Copy only the server files to the duck:
+
+```bash
+ssh microduck@192.168.1.42 'umask 077; mkdir -p ~/lerobot-network-setup'
+scp src/lerobot/robots/microduck/network_server.py \
+  examples/microduck/lerobot-microduck-network.service \
+  "$HOME/.config/lerobot/duck-cdb4/server/ca.crt" \
+  "$HOME/.config/lerobot/duck-cdb4/server/server.crt" \
+  "$HOME/.config/lerobot/duck-cdb4/server/server.key" \
+  microduck@192.168.1.42:lerobot-network-setup/
+```
+
+Then, in an SSH session on the duck:
+
+```bash
+sudo install -d -m 755 /opt/lerobot-microduck
+sudo install -d -o root -g robot -m 750 /etc/lerobot-microduck
+sudo install -m 644 ~/lerobot-network-setup/network_server.py /opt/lerobot-microduck/
+sudo install -o root -g robot -m 640 ~/lerobot-network-setup/ca.crt \
+  ~/lerobot-network-setup/server.crt ~/lerobot-network-setup/server.key /etc/lerobot-microduck/
+sudo install -m 644 ~/lerobot-network-setup/lerobot-microduck-network.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lerobot-microduck-network
+```
+
+From your computer, connect directly by IP. `tls_server_name` matches the certificate,
+so the IP can change without regenerating it:
+
+```bash
+uv run --no-sync lerobot-teleoperate \
+  --robot.type=microduck --robot.host=192.168.1.42 \
+  --robot.tls_server_name=duck-cdb4 \
+  --robot.tls_ca_file="$HOME/.config/lerobot/duck-cdb4/client/ca.crt" \
+  --robot.tls_cert_file="$HOME/.config/lerobot/duck-cdb4/client/client.crt" \
+  --robot.tls_key_file="$HOME/.config/lerobot/duck-cdb4/client/client.key" \
+  --teleop.type=keyboard_base --teleop.linear_speeds='[0.05,0.1,0.15]' \
+  --teleop.angular_speeds='[10,20,30]' --fps=30
+```
+
+Use `--teleop.type=gamepad_base` for a gamepad and omit the keyboard speed presets.
+Stop the optional service with `sudo systemctl disable --now lerobot-microduck-network`.
+
+The adapter records 15 joint positions, applied base twist, and fallen/limp flags.
+Its sent action is the locally clamped intent, not an acknowledgement of executed
+motion. The observation's applied twist reflects robotd's own limits. Camera/audio
+streams, head control, and skill buttons are outside this adapter.
+A stalled loop stops refreshing `robot.move`; robotd's configured deadman then applies.
+
+## Sourccey base driving
+
+Run the robot's existing `sourccey-host` with **presence-safe protocol version 1**
+(command `update_fields`, observation `protocol_version`). Legacy hosts are refused
+before sending any commands. Default ZeroMQ ports are 5555 for commands and 5556 for
+observations. Use one observation consumer; the host uses PUSH/PULL rather than broadcast.
+
+**Sourccey's base values are normalized motor commands, not m/s or deg/s.** Use the
+small angular presets below. The adapter independently caps all three axes at 0.2
+by default and scales combined commands to avoid saturating the mecanum wheel mix.
+
+```bash
+uv run --no-sync lerobot-teleoperate \
+  --robot.type=sourccey_client --robot.remote_ip=192.168.1.243 \
+  --teleop.type=keyboard_base \
+  --teleop.linear_speeds='[0.05,0.1,0.2]' \
+  --teleop.angular_speeds='[0.05,0.1,0.2]' --fps=30
+```
+
+```bash
+uv run --no-sync lerobot-teleoperate \
+  --robot.type=sourccey_client --robot.remote_ip=192.168.1.243 \
+  --teleop.type=gamepad_base \
+  --teleop.linear_speed=0.1 --teleop.lateral_speed=0.1 \
+  --teleop.angular_speed=0.1 --fps=30
+```
+
+Only base fields are sent in this mode. The arms and lift are left to the host.
+Freshness is checked from local receipt time because the Sourccey wire state has no
+source timestamp. Keep the host's command watchdog enabled. Observations include
+both arms, grippers, lift, and base state; camera bytes are currently not exposed.
+
+## Sourccey arms, grippers, and lift
+
+Set `--robot.whole_body=true` to expose all position targets. Arm feature names are
+`left_<joint>.pos` and `right_<joint>.pos`, with joints `shoulder_pan`, `shoulder_lift`,
+`elbow_flex`, `wrist_flex`, `wrist_roll`, and `gripper`. **`z.pos` controls the separate
+lift**, independently of either shoulder joint.
+
+Positions retain the onboard calibration units. The standard host defaults to
+normalized arm positions; hosts configured for degrees must use jogging speeds
+and bounds in degrees. Grippers use 0–100 and the lift uses -100–100. Each position
+command is limited to `max_relative_target` from the measured position (default 5).
+
+Both LeRobot input devices support optional joint jogging. Define the controllable
+position features once in your shell:
+
+```bash
+JOINTS='[left_shoulder_pan.pos,left_shoulder_lift.pos,left_elbow_flex.pos,left_wrist_flex.pos,left_wrist_roll.pos,left_gripper.pos,right_shoulder_pan.pos,right_shoulder_lift.pos,right_elbow_flex.pos,right_wrist_flex.pos,right_wrist_roll.pos,right_gripper.pos,z.pos]'
+```
+
+Append these flags to either Sourccey command above:
+
+```bash
+  --robot.whole_body=true \
+  --teleop.joint_jog.names="$JOINTS" \
+  --teleop.joint_jog.speed=5 \
+  --teleop.joint_jog.limits='{left_gripper.pos: [0,100], right_gripper.pos: [0,100], z.pos: [-100,100]}'
+```
+
+- Keyboard: `[` / `]` selects the previous/next joint; `i` / `k` increases/decreases
+  its target. Base keys remain active.
+- Gamepad: D-pad left/right selects the joint; right-stick vertical jogs it while
+  the enable button is held. Configure `jog_axis` (default 3) and `selection_hat`
+  (default 0) if necessary. Jog and base axes must be distinct.
+
+The selected joint is logged when it changes. Targets initialize from measured
+positions, retain their values when jogging is released, and reset on reconnect.
+Jogging is a low-speed joint test, not Cartesian end-effector IK or coordinated
+bimanual manipulation. Additional joint bounds can be set in `joint_jog.limits`.
+
+For recording, configure all 13 position names when `whole_body=true` so the
+teleoperator and robot action schemas match. A subset suffices for teleoperation.
+
+## Importing into Forge or another application
+
+Only LeRobot robot imports are needed on the controller side:
+
+```python
+from lerobot.robots.sourccey import SourcceyClient, SourcceyClientConfig
+
+robot = SourcceyClient(SourcceyClientConfig(
+    remote_ip="192.168.1.243", whole_body=True,
+))
+try:
+    robot.connect()
+    observation = robot.get_observation()
+    # Example partial command: hold the current left shoulder and stop the base.
+    robot.send_action({"left_shoulder_lift.pos": observation["left_shoulder_lift.pos"]})
+finally:
+    robot.disconnect()
+```
+
+Use the standard `connect`, `get_observation`, `send_action`, `stop`, and `disconnect`
+interface. Omitted position fields remain unchanged on the host; omitted base axes
+become zero. No untorque flags or automatic posture changes are emitted. A custom
+loop using joint jogging must pass the latest observation to
+`teleop.get_action(observation=observation)`; the LeRobot teleoperate/record commands do this automatically.
+
+Forge's full application compatibility, camera display, robot-side motor drivers,
+and server deployment are not replaced by this client. Its transport is compatible
+with the referenced protocol-v1 host, without importing Vulcan teleoperators,
+processors, scripts, or SDK.
+
+## Validation and protocol references
+
+```bash
+uv run --locked --extra test --extra asimov --extra sourccey pytest \
+  tests/robots/test_asimov.py tests/robots/test_asimov_sdk.py \
+  tests/robots/test_sourccey.py tests/robots/test_microduck.py \
+  tests/teleoperators/test_keyboard_base.py tests/teleoperators/test_gamepad_base.py -q
+```
+
+The new tests use local ZeroMQ/Unix-socket servers and mocked input devices. No test
+connects to a robot. Physical controller mappings, robot firmware, stopping behavior,
+network timing, and Forge integration still need hardware validation.
+
+Protocol references used for this implementation:
+
+- [Sourccey protocol and host, revision d4f10db](https://github.com/vulcan-forge/lerobot-robot-sourccey/tree/d4f10db4fdf2786f8c87ec5b3562a812f93b1a9f).
+- [MicroDuck robotd contracts, revision 93b26bb](https://github.com/pollen-robotics/microduck/blob/93b26bbf2acf73babb53cd6b47e800d2661f54f4/duck-ipc-proto/src/lib.rs).
+- [MicroDuck's SSH socket forwarding](https://github.com/pollen-robotics/microduck/blob/93b26bbf2acf73babb53cd6b47e800d2661f54f4/docs/robot/cheatsheet-dev.md).

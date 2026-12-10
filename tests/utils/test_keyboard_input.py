@@ -119,8 +119,14 @@ def test_pynput_can_capture(monkeypatch, system, env, pynput_available, expected
 
 # --- macOS trust probe ------------------------------------------------------
 class _FakeListener:
-    def __init__(self, is_trusted):
+    def __init__(self, is_trusted, *, ready=False, loop=None, alive=True):
         self.IS_TRUSTED = is_trusted
+        self._ready = ready
+        self._loop = loop
+        self._alive = alive
+
+    def is_alive(self):
+        return self._alive
 
 
 def test_pynput_listener_is_trusted(monkeypatch):
@@ -128,6 +134,32 @@ def test_pynput_listener_is_trusted(monkeypatch):
     assert pynput_listener_is_trusted(_FakeListener(False)) is True  # non-macOS: always assumed ok
     _set_platform(monkeypatch, "Darwin")
     assert pynput_listener_is_trusted(_FakeListener(False), timeout_s=0.05) is False
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+@pytest.mark.parametrize("tap_created", [True, False])
+def test_macos_uses_event_tap_status_not_accessibility_flag(monkeypatch, trusted, tap_created):
+    _set_platform(monkeypatch, "Darwin")
+    listener = _FakeListener(trusted, ready=True, loop=object() if tap_created else None)
+    assert pynput_listener_is_trusted(listener, timeout_s=0) is tap_created
+
+
+def test_macos_rejects_dead_listener_even_with_a_run_loop(monkeypatch):
+    _set_platform(monkeypatch, "Darwin")
+    listener = _FakeListener(True, ready=True, loop=object(), alive=False)
+    assert pynput_listener_is_trusted(listener, timeout_s=0) is False
+
+
+def test_macos_waits_for_listener_startup(monkeypatch):
+    _set_platform(monkeypatch, "Darwin")
+    listener = _FakeListener(False)
+
+    def start_listener(_):
+        listener._loop = object()
+        listener._ready = True
+
+    monkeypatch.setattr(ki.time, "sleep", start_listener)
+    assert pynput_listener_is_trusted(listener) is True
 
 
 # --- Control mapping --------------------------------------------------------

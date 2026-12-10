@@ -21,8 +21,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _pynput_available, require_package
-from lerobot.utils.keyboard_input import pynput_can_capture
+from lerobot.utils.keyboard_input import pynput_can_capture, pynput_listener_is_trusted
 
 from ..teleoperator import Teleoperator
 from ..utils import TeleopEvents
@@ -95,6 +96,16 @@ class KeyboardTeleop(Teleoperator):
                 on_release=self._on_release,
             )
             self.listener.start()
+            if not pynput_listener_is_trusted(self.listener):
+                self.listener.stop()
+                self.listener.join(timeout=1.0)
+                self.listener = None
+                raise DeviceNotConnectedError(
+                    "macOS keyboard event tap did not start. Check Input Monitoring and Accessibility "
+                    "for the app launching teleop (Codex, Terminal, or iTerm) in System Settings > "
+                    "Privacy & Security, then quit and reopen that app. In iTerm, also check that "
+                    "Secure Keyboard Entry is off during teleoperation."
+                )
         else:
             logging.warning(
                 "Keyboard teleoperation is unavailable in this environment. pynput can only "

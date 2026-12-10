@@ -1,0 +1,21 @@
+[Unit]
+Description=LeRobot authenticated MicroDuck network control
+After=network.target robotd.service
+Requires=robotd.service
+
+[Service]
+Type=simple
+User=microduck
+Group=robot
+ExecStart=/usr/bin/python3 /opt/lerobot-microduck/network_server.py --ca-file /etc/lerobot-microduck/ca.crt --cert-file /etc/lerobot-microduck/server.crt --key-file /etc/lerobot-microduck/server.key
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -192,6 +192,7 @@ robstride = ["lerobot[can-dep]"]
 
 # Robots
 asimov = ["menlo-sdk>=0.1.0,<0.2.0"]
+sourccey = ["lerobot[pyzmq-dep]", "protobuf>=6.31.1,<8.0.0"]
 openarms = ["lerobot[damiao]"]
 gamepad = ["lerobot[pygame-dep]", "hidapi>=0.14.0,<0.15.0"]
 hopejr = ["lerobot[feetech]", "lerobot[pygame-dep]"]
@@ -358,6 +359,7 @@ all = [
     "lerobot[hopejr]",
     "lerobot[lekiwi]",
     "lerobot[asimov]",
+    "lerobot[sourccey]",
     "lerobot[openarms]",
     "lerobot[reachy2]",
     "lerobot[rebot]",
@@ -548,7 +550,7 @@ exclude_dirs = [
 skips = ["B101", "B311", "B404", "B603", "B615"]
 
 [tool.typos]
-default.extend-words = { trak = "trak", nd = "nd", dout = "dout" }
+default.extend-words = { trak = "trak", nd = "nd", dout = "dout", padd = "padd" }
 default.extend-ignore-re = [
     "(?Rm)^.*(#|//)\\s*spellchecker:disable-line$",                      # spellchecker:disable-line
     "(?s)(#|//)\\s*spellchecker:off.*?\\n\\s*(#|//)\\s*spellchecker:on", # spellchecker:<on|off>

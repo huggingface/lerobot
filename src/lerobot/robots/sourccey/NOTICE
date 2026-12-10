@@ -1,0 +1,16 @@
+Sourccey wire schema
+Copyright 2025 Vulcan Robotics, Inc.
+
+src/lerobot/transport/sourccey.proto is reproduced from
+https://github.com/vulcan-forge/lerobot-robot-sourccey
+revision d4f10db4fdf2786f8c87ec5b3562a812f93b1a9f:
+src/lerobot_robot_sourccey/robots/protobuf/sourccey.proto
+
+The schema is licensed under Apache-2.0; see the accompanying LICENSE.
+The protobuf package was changed from sourccey to lerobot.sourccey to avoid
+descriptor collisions with the upstream module. Wire field numbers and types
+are unchanged. Generated type stubs are formatted with the repository's hooks.
+The sourccey_pb2.py and sourccey_pb2.pyi files are generated from that schema:
+uv run --extra dev python -m grpc_tools.protoc -Isrc --python_out=src --pyi_out=src src/lerobot/transport/sourccey.proto
+
+The native LeRobot client is a separate implementation; it imports no Vulcan package.

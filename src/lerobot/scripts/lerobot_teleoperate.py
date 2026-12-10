@@ -107,12 +107,14 @@ from lerobot.robots import (  # noqa: F401
     hope_jr,
     koch_follower,
     make_robot_from_config,
+    microduck,
     omx_follower,
     openarm_follower,
     reachy2,
     rebot_b601_follower,
     sim_robot,
     so_follower,
+    sourccey,
     unitree_g1 as unitree_g1_robot,
     yam_follower,
 )
@@ -309,10 +311,9 @@ def teleoperate(cfg: TeleoperateConfig):
         assert cfg.teleop is not None
         teleop = make_teleoperator_from_config(cfg.teleop)
 
-    teleop.connect()
-    robot.connect()
-
     try:
+        teleop.connect()
+        robot.connect()
         teleop_loop(
             teleop=teleop,
             robot=robot,
@@ -328,10 +329,16 @@ def teleoperate(cfg: TeleoperateConfig):
     except KeyboardInterrupt:
         pass
     finally:
-        if cfg.display_data:
-            shutdown_visualization(cfg.display_mode)
-        teleop.disconnect()
-        robot.disconnect()
+        try:
+            if robot.is_connected:
+                robot.disconnect()
+        finally:
+            try:
+                if teleop.is_connected:
+                    teleop.disconnect()
+            finally:
+                if cfg.display_data:
+                    shutdown_visualization(cfg.display_mode)
 
 
 def main():

@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+// Namespaced locally to coexist with the upstream protobuf module. Field numbers
+// and wire encoding are unchanged; see robots/sourccey/NOTICE for provenance.
+package lerobot.sourccey;
+
+// Simplified camera image message - just name and raw bytes
+message CameraImage {
+    string name = 1;           // Camera name/key (e.g., "wrist_left", "wrist_right", "front", "rear")
+    bytes image_data = 2;       // Raw image bytes (JPEG encoded)
+}
+
+// Motor joint information for a single arm
+message MotorJoint {
+    float shoulder_pan = 1;
+    float shoulder_lift = 2;
+    float elbow_flex = 3;
+    float wrist_flex = 4;
+    float wrist_roll = 5;
+    float gripper = 6;
+}
+
+// Base velocity information (mobile base + yaw)
+message BaseVelocity {
+    float x_vel = 1;
+    float y_vel = 2;
+    float theta_vel = 3;
+    reserved 4;
+}
+
+// Base position information (linear actuator)
+message BasePosition {
+    float z_pos = 1;          // Linear actuator position
+}
+
+// Complete sourccey robot state (2 arms + base + cameras)
+message SourcceyRobotState {
+    // Motor Joint State
+    MotorJoint left_arm_joints = 1;
+    MotorJoint right_arm_joints = 2;
+
+    // Base State
+    BasePosition base_position = 3;
+    BaseVelocity base_velocity = 4;
+
+    // Camera State - simplified to just name and bytes
+    repeated CameraImage cameras = 5;
+
+    // Wire protocol spoken by the host that produced this observation.
+    uint32 protocol_version = 6;
+}
+
+// Presence-safe Sourccey robot action patch.
+//
+// Only keys named in update_fields are applied by the host. This preserves the
+// distinction between an omitted control (leave unchanged) and an explicit
+// zero/false value. The nested messages retain their original field numbers for
+// wire compatibility, but protocol_version intentionally makes legacy peers
+// fail closed rather than interpreting absent fields as zero-valued commands.
+message SourcceyRobotAction {
+    // Motor Joint Action
+    MotorJoint left_arm_target_joints = 1;
+    MotorJoint right_arm_target_joints = 2;
+
+    // Base Action
+    BasePosition base_target_position = 3;
+    BaseVelocity base_target_velocity = 4;
+
+    // Host control actions (per-arm)
+    bool untorque_left = 5;
+    bool untorque_right = 6;
+
+    // Canonical action keys to apply, for example "left_shoulder_pan.pos" or
+    // "x.vel". Explicit zero and false values remain meaningful.
+    repeated string update_fields = 7;
+
+    // Must match the host's supported protocol version.
+    uint32 protocol_version = 8;
+}

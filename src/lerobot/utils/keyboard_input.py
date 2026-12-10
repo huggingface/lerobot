@@ -116,9 +116,8 @@ def pynput_can_capture() -> bool:
     conservative:
 
     * Linux: only a real X11 session (a display is present *and* it is not Wayland).
-    * macOS: ``True`` here — Accessibility / Input-Monitoring permission
-      (``IS_TRUSTED``) can only be confirmed at runtime *after* starting a
-      listener, so :func:`init_keyboard_listener` refines this with
+    * macOS: ``True`` here — event-tap startup can only be confirmed at runtime
+      *after* starting a listener, so :func:`init_keyboard_listener` refines this with
       :func:`pynput_listener_is_trusted`.
     * Windows: ``True`` (the low-level global hook needs no special permission).
 
@@ -131,26 +130,31 @@ def pynput_can_capture() -> bool:
     return True
 
 
-def pynput_listener_is_trusted(listener, timeout_s: float = 1.0) -> bool:
-    """Best-effort check that a freshly started ``pynput`` listener can capture.
+def pynput_listener_is_trusted(listener: Any, timeout_s: float = 1.0) -> bool:
+    """Check whether a freshly started ``pynput`` listener can capture.
 
-    On macOS, ``pynput`` sets ``listener.IS_TRUSTED`` on its *listener thread*
-    once the Quartz event tap is created; the class default is ``False``. We
-    therefore wait for the thread to either flip it ``True`` (trusted) or for a
-    short timeout to elapse (untrusted — it stays ``False`` forever). This biases
-    toward the common trusted case (returns as soon as the flag flips) and only
-    pays the full ``timeout_s`` on an already-broken untrusted machine.
+    On macOS, ``IS_TRUSTED`` only reflects ``AXIsProcessTrusted``; it does not
+    report whether the listen-only keyboard event tap succeeded. In pynput
+    1.7/1.8, ``_ready`` is set after attempting tap creation, and ``_loop`` is
+    populated only when the tap succeeded. Check both and thread liveness;
+    Accessibility trust alone must neither accept nor reject the listener.
 
-    On non-macOS backends the attribute is absent and capture is assumed to work.
+    These are backend internals because pynput exposes no public tap status.
+    Keep the bounded wait: ``listener.wait()`` has no timeout. A successful tap
+    does not guarantee key delivery when another app enables Secure Input.
+    Non-macOS backends keep their existing behavior.
     """
     if platform.system() != "Darwin":
         return True
     deadline = time.perf_counter() + timeout_s
-    while time.perf_counter() < deadline:
-        if getattr(listener, "IS_TRUSTED", False):
-            return True
+    while True:
+        if not listener.is_alive():
+            return False
+        if getattr(listener, "_ready", False):
+            return getattr(listener, "_loop", None) is not None
+        if time.perf_counter() >= deadline:
+            return False
         time.sleep(0.02)
-    return bool(getattr(listener, "IS_TRUSTED", False))
 
 
 def apply_recording_control(control: str, events: dict) -> None:
@@ -346,9 +350,9 @@ def create_key_listener(dispatch: Callable[[str], None], *, controls_help: str =
 
     Shared backend selection used by recording and the rollout strategies:
 
-    * the ``pynput`` global listener on X11 / trusted-macOS / Windows (on macOS the
-      listener's ``IS_TRUSTED`` flag is checked after start, and an untrusted listener is
-      stopped so the terminal backend is used instead);
+    * the ``pynput`` global listener on X11 / macOS / Windows (on macOS, check
+      that the keyboard event tap started, otherwise stop the listener and use
+      terminal input);
     * the stdlib :class:`TerminalKeyListener` on Wayland / headless sessions with a TTY;
     * ``None`` when no backend is usable (non-interactive / piped runs).
 
@@ -374,11 +378,10 @@ def create_key_listener(dispatch: Callable[[str], None], *, controls_help: str =
         if pynput_listener_is_trusted(listener):
             logger.info("Keyboard listener started%s.", suffix)
             return listener
-        # macOS without Accessibility / Input-Monitoring permission: the listener never
-        # fires. Stop it and fall through to the terminal backend.
+        # The macOS event tap failed to start. Stop it and use terminal input.
         logger.warning(
-            "pynput keyboard listener is not trusted (missing macOS Accessibility / "
-            "Input Monitoring permission); falling back to terminal keyboard input."
+            "pynput keyboard event tap did not start; check macOS Input Monitoring / "
+            "Accessibility permissions. Falling back to terminal keyboard input."
         )
         listener.stop()
 
