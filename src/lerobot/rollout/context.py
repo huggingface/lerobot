@@ -27,6 +27,7 @@ from collections import deque
 from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 
@@ -40,10 +41,13 @@ from lerobot.datasets import (
 )
 from lerobot.envs import make_env_pre_post_processors, validate_checkpoint
 from lerobot.inference import (
+    CompositeInferenceEngine,
     FeatureSpec,
     InferenceEngine,
+    PolicyObservationView,
     RemoteInferenceConfig,
     RTCInferenceConfig,
+    SyncInferenceEngine,
     create_inference_engine,
     supports_rtc_inference,
     validate_local_chunk_policy,
@@ -226,8 +230,8 @@ class HardwareContext:
 class PolicyContext:
     """Inference engine and optional local policy resources.
 
-    Remote inference leaves ``policy``, ``preprocessor`` and ``postprocessor``
-    as ``None``: those resources live on the server. Strategies use ``inference``
+    Remote and composite inference leave ``policy``, ``preprocessor`` and ``postprocessor``
+    as ``None``: those resources live on the server or in each child engine. Strategies use ``inference``
     for policy work and ``ProcessorContext`` for robot-side processing.
     """
 
@@ -254,6 +258,8 @@ class DatasetContext:
     dataset_features: dict = field(default_factory=dict)
     hw_features: dict = field(default_factory=dict)
     ordered_action_keys: list[str] = field(default_factory=list)
+    # Composite rollouts record the complete driver-reported command after robot-side processing.
+    record_applied_action: bool = False
 
 
 @dataclass
@@ -498,6 +504,10 @@ def build_rollout_context(
     fails fast without touching the robot. A missing policy configuration raises
     ``ValueError`` before any policy access.
     """
+    if cfg.composite is not None:
+        return build_composite_rollout_context(
+            cfg, shutdown_event, teleop_action_processor, robot_action_processor, robot_observation_processor
+        )
     if isinstance(cfg.inference, RemoteInferenceConfig):
         return build_remote_rollout_context(
             cfg, shutdown_event, teleop_action_processor, robot_action_processor, robot_observation_processor
@@ -705,6 +715,108 @@ def build_rollout_context(
                 dataset.finalize()
             except Exception:
                 logger.exception("Could not close dataset after rollout setup failed")
+        raise
+
+
+def build_composite_rollout_context(
+    cfg: RolloutConfig,
+    shutdown_event: Event,
+    teleop_action_processor: RobotProcessorPipeline | None = None,
+    robot_action_processor: RobotProcessorPipeline | None = None,
+    robot_observation_processor: RobotProcessorPipeline | None = None,
+) -> RolloutContext:
+    """Load independent policy resources, validate ownership, then connect once."""
+    config = cfg.composite
+    if config is None:
+        raise ValueError("Composite configuration is required")
+    if teleop_action_processor is not None:
+        raise ValueError("Composite action ownership does not use a teleoperator processor")
+    processors = _resolve_robot_processors(None, robot_action_processor, robot_observation_processor)
+    wrapper, teleop = _prepare_rollout_devices(cfg, require_hold=True, processors=processors)
+    robot = wrapper.inner
+    dataset: LeRobotDataset | None = None
+    try:
+        action_hw = robot.action_features
+        observation_hw = robot.observation_features
+        if any(value is not float for value in action_hw.values()):
+            raise ValueError("Composite policies require scalar float robot action channels")
+        features = _aggregate_rollout_features(
+            processors, action_hw, observation_hw, use_videos=cfg.dataset.video if cfg.dataset else True
+        )
+        owned = [name for child in config.policies for name in child.action_names]
+        if len(owned) != len(set(owned)) or set(owned) != set(action_hw):
+            raise ValueError("Composite action ownership must cover every robot action exactly once")
+        task = cfg.dataset.single_task if cfg.dataset else cfg.task
+        components = []
+        if cfg.tf32 is not None:
+            torch.backends.cuda.matmul.allow_tf32 = cfg.tf32
+            torch.backends.cudnn.allow_tf32 = cfg.tf32
+        for child in config.policies:
+            policy_config = PreTrainedConfig.from_pretrained(child.path, revision=child.revision)
+            policy_config.pretrained_path = Path(child.path)
+            policy_config.pretrained_revision = child.revision
+            device = child.device or cfg.device
+            policy_config.device = device
+            if hasattr(policy_config, "compile_model"):
+                policy_config.compile_model = False
+            if getattr(getattr(policy_config, "rtc_config", None), "enabled", False):
+                raise ValueError("Composite checkpoints must have RTC disabled")
+            view = PolicyObservationView(child, policy_config, features)
+            policy = _load_pretrained_policy(policy_config).to(device)
+            policy.eval()
+            preprocessor, postprocessor = make_pre_post_processors(
+                policy_cfg=policy_config,
+                pretrained_path=child.path,
+                pretrained_revision=child.revision,
+                # Each checkpoint owns its normalization statistics. Combined
+                # recording statistics are not compatible with either child.
+                preprocessor_overrides={
+                    "device_processor": {"device": device},
+                    "rename_observations_processor": {"rename_map": {}},
+                },
+            )
+            bind_relative_anchor(policy, preprocessor)
+            engine = SyncInferenceEngine(
+                policy,
+                preprocessor,
+                postprocessor,
+                features,
+                child.action_names,
+                task,
+                device,
+                robot.robot_type,
+            )
+            components.append((engine, view, child.action_names))
+        inference = CompositeInferenceEngine(
+            components,
+            list(action_hw),
+            task=task,
+            max_observation_age_s=config.max_observation_age_s,
+            observation_time=lambda: wrapper.observation_time,
+            shutdown_event=shutdown_event,
+        )
+        dataset = _build_rollout_dataset(cfg, robot, features)
+        hardware = _connect_rollout_hardware(wrapper, teleop)
+        return RolloutContext(
+            runtime=RuntimeContext(cfg, shutdown_event),
+            hardware=hardware,
+            policy=PolicyContext(None, None, None, inference),
+            processors=processors,
+            data=DatasetContext(
+                dataset,
+                features,
+                hw_to_dataset_features(observation_hw, "observation"),
+                list(action_hw),
+                record_applied_action=True,
+            ),
+        )
+    except BaseException:
+        _disconnect_setup_hardware(robot, teleop)
+        if dataset is not None:
+            try:
+                dataset.finalize()
+            except Exception:
+                logger.exception("Could not close composite dataset after setup failed")
         raise
 
 

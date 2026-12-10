@@ -527,8 +527,8 @@ def send_next_action(
     queue pull — inference runs off-thread, so its latency surfaces as starved
     ticks rather than as loop-body time.
 
-    Returns the step as a transition: the canonical action dict for a dispatched policy
-    action, plus the policy's prediction on the tick that pulled it from the engine.
+    Returns the step as a transition: the canonical action dict (or the driver-reported
+    command when ``record_applied_action`` is enabled), plus the policy's prediction.
     ``None`` while waiting or faulted. A supported hold command may still have been sent.
     """
     engine = ctx.policy.inference
@@ -562,6 +562,18 @@ def send_next_action(
     action_dict = {k: interp[i].item() for i, k in enumerate(ordered_keys)}
     with section("send"):
         processed = ctx.processors.robot_action_processor((action_dict, obs_raw))
-        if not commit_action(engine, interpolator, lambda: wrapper.send_action(processed), hold=hold):
+        record_applied = getattr(ctx.data, "record_applied_action", False)
+
+        def send() -> None:
+            nonlocal action_dict
+            applied = wrapper.send_action(processed)
+            if record_applied:
+                # Drivers may include auxiliary fields; the recorded vector follows
+                # the complete autonomous ownership order, after clipping/processing.
+                action_dict = {key: float(applied[key]) for key in ordered_keys}
+                if not all(math.isfinite(value) for value in action_dict.values()):
+                    raise ValueError("Robot returned a non-finite applied action")
+
+        if not commit_action(engine, interpolator, send, hold=hold):
             return None
     return create_transition(action=action_dict, prediction=predictions[-1] if predictions else None)

@@ -1,0 +1,91 @@
+# Compose autonomous policies
+
+A composite policy rollout applies the same composition pattern as `CompositeTeleoperator`: each child controls its own action channels, overlapping ownership is rejected, and the composite combines their outputs into one robot command. For teleoperation, the children can be a base input device and an arm leader. For autonomous execution, they can be a navigation policy owning `x.vel`, `y.vel`, and `theta.vel`, and a manipulation policy owning the arm joints.
+
+Each policy keeps its normal `select_action` method, observation inputs and processor pipelines. `CompositeInferenceEngine` composes those child inference pipelines at the existing rollout boundary, where they share one captured observation and produce one complete command per control tick. This is the autonomous counterpart to composing teleoperators; human teleoperation remains a separate mode.
+
+Policy outputs are ordered tensors, so each child declares an ordered `action_names` list that maps its output dimensions to robot channels. This serves the routing role that action-key prefixes serve in `CompositeTeleoperator`. This first version also requires complete ownership of the robot's action channels and a complete valid result from every child before dispatch. The composite is configured for deployment with existing checkpoints, rather than trained or saved as a new checkpoint. Do not pass `--teleop` with a composite rollout.
+
+## Configure a base and an arm
+
+Save this as `composite.yaml`, replacing the checkpoint paths, revisions, camera names and component orders with those of your models. The paths below are placeholders, not published navigation or manipulation models. This example uses LeKiwi channel names; it does not depend on LightNav.
+
+```yaml
+robot:
+  type: lekiwi_client
+  remote_ip: 192.168.1.10
+strategy:
+  type: base
+inference:
+  type: sync
+device: cpu
+fps: 10
+task: navigate to the table and pick up the cube
+composite:
+  max_observation_age_s: 0.5
+  policies:
+    - path: /path/to/navigation/pretrained_model
+      action_names: [x.vel, y.vel, theta.vel]
+      state_names: [x.vel, y.vel, theta.vel]
+      image_map:
+        observation.images.front: observation.images.front
+    - path: /path/to/manipulation/pretrained_model
+      action_names:
+        - arm_shoulder_pan.pos
+        - arm_shoulder_lift.pos
+        - arm_elbow_flex.pos
+        - arm_wrist_flex.pos
+        - arm_wrist_roll.pos
+        - arm_gripper.pos
+      state_names:
+        - arm_shoulder_pan.pos
+        - arm_shoulder_lift.pos
+        - arm_elbow_flex.pos
+        - arm_wrist_flex.pos
+        - arm_wrist_roll.pos
+        - arm_gripper.pos
+      image_map:
+        observation.images.wrist: observation.images.wrist
+```
+
+```bash
+lerobot-rollout --config_path=composite.yaml --task="navigate to the table and pick up the cube"
+```
+
+Each entry accepts an optional `revision` and `device`. Otherwise, children share the rollout device. The common rollout task is passed to both policies; use checkpoints trained to interpret that instruction appropriately. A vision-only child can omit `state_names`. Include every checkpoint image input in `image_map`, even identity mappings. Multiple children can read the same camera or state channel.
+
+`action_names` declares which robot channel each output dimension controls, **in checkpoint output order**. Every robot action channel must have exactly one owner. Overlap, unknown channels and unowned channels fail before connecting. If the checkpoint contains `action_feature_names`, it must match this list exactly. Names alone do not convert units: checkpoint outputs must already use the robot's action conventions (for LeKiwi, base linear velocities in m/s and angular velocity in deg/s).
+
+`state_names` selects and orders scalar channels from the robot-processed observation. It is independent of robot enumeration order and must match the child's training state layout. When state and action use the same channel set, their order must agree. `image_map` maps **checkpoint image key to robot dataset image key**. Image dimensions must match the checkpoint declaration; automatic camera resizing and missing-camera substitution are not provided here. Only `observation.state` and explicitly mapped image inputs are supported.
+
+Each child loads its own checkpoint preprocessor, postprocessor, normalization statistics, device and relative-action anchor. Statistics from the combined recording dataset never replace checkpoint statistics. The shared observation is copied into isolated child views, so an in-place processor cannot change another child's input or the recorded observation.
+
+## Cadence, resets and failures
+
+Both child calls run sequentially on the control thread, using the same captured observation. Each child's `select_action` is called once per tick at the configured `fps`; its ordinary action-chunk queue may return its next action without another neural-network forward pass. There are no independent child frequencies, parallel inference workers, or cached child results that can be merged with a newer sibling result. The combined processing time must fit your intended control period; rollout cadence logs report overruns.
+
+An episode/session reset resets every policy and both of its processor pipelines. A task change also resets all children before the next accepted command. A task change during inference invalidates the entire pending command. Pausing invalidates pending work; resuming resets before inference. A capture gap longer than `max_observation_age_s` (including a blocking recording save) clears child queues and history before the next computation. Continuous recording file rotation is not itself a physical episode reset.
+
+The age limit bounds the time from the robot wrapper's observation-read start to dispatch, including processing and both policy calls. It is checked again after robot action processing. A child exception, missing action, wrong output dimension, non-finite output or expired command rejects the entire command, latches a terminal failure, and applies the robot's existing hold before ending the run. There is no partial-command fallback or continuation of a healthy sibling. Reset/resume does not clear a terminal fault.
+
+A supported robot hold is required before connecting. A mobile robot must supply its command hold (normally zero base velocity and arm retention); a position-only robot can use its declared position-hold contract. **Inline inference cannot interrupt a hung model call.** The age gate rejects a late result when control returns; it is not an independent hardware watchdog. The timestamp also cannot detect a driver returning cached sensor data. Use the robot's watchdog and sensor-freshness provisions. Normal teardown and return-to-initial-position settings keep their existing rollout behavior.
+
+## Record the complete autonomous command
+
+Use the existing sentry or highlight strategy:
+
+```bash
+lerobot-rollout --config_path=composite.yaml \
+  --strategy.type=sentry \
+  --task="navigate to the table and pick up the cube" \
+  --dataset.repo_id=YOUR_USER/rollout_navigation_manipulation \
+  --dataset.fps=10
+```
+
+There is one action vector per recorded tick, ordered by the robot action schema. For composite rollouts it contains the complete command returned by `robot.send_action`, after merging, each child's postprocessor, the robot action processor and driver-reported clipping. Auxiliary driver fields are excluded. This records the driver-reported command, not measured motion or an acknowledgement from remote hardware. Drivers must return every owned action channel; robot action processors must preserve the action-channel schema. Observations retain the full shared robot schema, and task labels identify the instruction used for the dispatched command. Existing single-policy recording behavior is unchanged.
+
+## Initial scope
+
+Supported strategies are `base`, `sentry`, and `highlight`, with local synchronous inference and scalar float robot action channels. Interactive base/sentry sessions can start, stop, reset and change the shared task; composite language generation and planners are not implemented. Child prediction/video outputs are discarded; this composition returns actions only.
+
+Unsupported combinations are rejected during configuration: teleoperators, DAgger, episodic strategies, simulation adapters, RTC/remote inference, action interpolation, rollout `torch.compile`, global `rename_map`, and planners. Mixed rates, nested composites, overlapping action arbitration, unowned-joint holding, independent per-policy tasks, end-effector/action-space conversion, composite training/export, and the older `lerobot-record --policy` path are outside this initial implementation. Checkpoints must implement local `select_action` and reset correctly, with RTC disabled.
