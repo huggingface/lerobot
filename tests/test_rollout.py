@@ -1271,6 +1271,25 @@ def test_episodic_episode_ends_with_the_sim_episode():
     assert _recorded_actions(dataset) == [1.0, 2.0, 3.0]
 
 
+def _schedule_dagger_ticks(strategy, ctx, *, num_ticks: int, on_tick=None):
+    """Drive phase events from control ticks, independently of camera reads."""
+    robot = ctx.hardware.robot_wrapper
+    actual_tick = strategy._tick
+    tick = 0
+
+    def tick_wrapper(timer, *, new_cycle=False):
+        nonlocal tick
+        actual_tick(timer, new_cycle=new_cycle)
+        tick += 1
+        if on_tick is not None:
+            on_tick(tick)
+        if tick == num_ticks:
+            ctx.runtime.shutdown_event.set()
+
+    strategy._tick = tick_wrapper
+    robot.get_observation.side_effect = lambda: {"m.pos": float(tick)}
+
+
 def test_dagger_continuous_records_once_per_interpolation_cycle():
     from lerobot.rollout import DAggerStrategyConfig
     from lerobot.rollout.strategies import DAggerStrategy
@@ -1306,17 +1325,18 @@ def test_dagger_records_policy_actions_after_a_correction_of_any_length(correcti
     first_correcting = 8
     last_correcting = first_correcting + correction_ticks - 1
     schedule = {
-        6: "pause_resume",  # -> PAUSED
-        7: "correction",  # -> CORRECTING
-        last_correcting: "correction",  # -> PAUSED
-        last_correcting + 1: "pause_resume",  # -> AUTONOMOUS (interpolator reset)
+        7: "pause_resume",  # -> PAUSED
+        first_correcting: "correction",  # -> CORRECTING
+        last_correcting + 1: "correction",  # -> PAUSED
+        last_correcting + 2: "pause_resume",  # -> AUTONOMOUS (interpolator reset)
     }
 
     def on_tick(n):
         if (event := schedule.get(n)) is not None:
             strategy._events.request_transition(event)
 
-    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=last_correcting + 10, on_tick=on_tick)
+    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=last_correcting + 10)
+    _schedule_dagger_ticks(strategy, ctx, num_ticks=last_correcting + 10, on_tick=on_tick)
     ctx.hardware.teleop.get_action.return_value = {"m.pos": 0.0}
     strategy._engine = ctx.policy.inference
     strategy._interpolator = ActionInterpolator(multiplier=2)
@@ -1350,7 +1370,8 @@ def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
         elif n == 3:
             strategy._events.request_transition("correction")
 
-    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8, on_tick=on_tick)
+    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8)
+    _schedule_dagger_ticks(strategy, ctx, num_ticks=8, on_tick=on_tick)
     ctx.hardware.teleop.get_action.return_value = {"m.pos": 42.0}
     strategy._engine = ctx.policy.inference
     strategy._interpolator = ActionInterpolator(multiplier=2)
@@ -1363,6 +1384,54 @@ def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
     tags = [call.args[0]["intervention"].item() for call in dataset.add_frame.call_args_list]
     assert tags == [False, True, True, True]
     assert _recorded_actions(dataset) == [1.0, 42.0, 42.0, 42.0]
+
+
+@pytest.mark.parametrize("record_autonomous", [True, False])
+def test_dagger_hold_does_not_read_sensors_but_resume_uses_fresh_observation(record_autonomous):
+    from lerobot.rollout import DAggerStrategyConfig
+    from lerobot.rollout.strategies import DAggerPhase, DAggerStrategy
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=6)
+    strategy = DAggerStrategy(
+        DAggerStrategyConfig(record_autonomous=record_autonomous, num_episodes=1, smooth_handover=False)
+    )
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+    robot = ctx.hardware.robot_wrapper
+    robot.supports_hold = True
+    robot.hardware_failure = None
+    state = {"tick": 0}
+    observation_ticks = []
+
+    def on_tick(tick):
+        state["tick"] = tick
+        if tick in (3, 6):
+            strategy._events.request_transition("pause_resume")
+
+    def observe():
+        if strategy._events.phase is DAggerPhase.PAUSED:
+            raise TimeoutError("camera temporarily unavailable while paused")
+        observation_ticks.append(state["tick"])
+        return {"m.pos": float(state["tick"])}
+
+    _schedule_dagger_ticks(strategy, ctx, num_ticks=6, on_tick=on_tick)
+    robot.get_observation.side_effect = observe
+
+    if record_autonomous:
+        strategy._run_continuous(ctx)
+    else:
+        strategy._run_corrections_only(ctx)
+
+    assert observation_ticks == [1, 2, 6]
+    assert robot.hold.call_count == 4  # Entering pause, then three paused ticks.
+    assert [call.args[0]["m.pos"] for call in ctx.processors.robot_observation_processor.call_args_list] == [
+        1.0,
+        2.0,
+        6.0,
+    ]
+    assert dataset.add_frame.call_count == (3 if record_autonomous else 0)
 
 
 # ---------------------------------------------------------------------------
