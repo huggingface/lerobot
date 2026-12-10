@@ -19,21 +19,26 @@ Tests focus on mode contracts (read-only, write-only, resume), guards,
 property delegation, and the full create-record-finalize-read lifecycle.
 """
 
+import logging
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from packaging.version import Version
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 import lerobot.datasets.dataset_metadata as dataset_metadata_module
 import lerobot.datasets.lerobot_dataset as lerobot_dataset_module
+import lerobot.datasets.utils as dataset_utils_module
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.dataset_reader import DatasetReader
 from lerobot.datasets.dataset_writer import DatasetWriter
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.utils.constants import ACTION
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_REPO_ID
 
 pytestmark = pytest.mark.dataset
@@ -143,7 +148,9 @@ def test_len_matches_num_frames(tmp_path, lerobot_dataset_factory):
     assert len(dataset) == dataset.num_frames
 
 
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
 def test_metadata_without_root_uses_hub_cache_snapshot_download(
+    subfolder,
     tmp_path,
     info_factory,
     stats_factory,
@@ -162,7 +169,7 @@ def test_metadata_without_root_uses_hub_cache_snapshot_download(
     cache_root = tmp_path / "lerobot_cache"
     snapshot_root = cache_root / "hub" / "datasets--dummy--repo" / "snapshots" / "commit-main"
     _write_dataset_tree(
-        snapshot_root,
+        snapshot_root / (subfolder or ""),
         motor_features=SNAPSHOT_MAIN_FEATURES,
         info_factory=info_factory,
         stats_factory=stats_factory,
@@ -180,18 +187,31 @@ def test_metadata_without_root_uses_hub_cache_snapshot_download(
     snapshot_download = Mock(return_value=str(snapshot_root))
     monkeypatch.setattr(dataset_metadata_module, "snapshot_download", snapshot_download)
 
-    meta = LeRobotDatasetMetadata(repo_id=repo_id, revision="main", force_cache_sync=True)
+    meta = LeRobotDatasetMetadata(
+        repo_id=repo_id, revision="main", force_cache_sync=True, subfolder=subfolder
+    )
 
-    assert meta.root == snapshot_root
+    assert meta.subfolder == subfolder
+    assert meta.root == snapshot_root / (subfolder or "")
+    assert meta.url_root == f"hf://datasets/{repo_id}" + (f"/{subfolder}" if subfolder else "")
     assert snapshot_download.call_count == 1
     assert snapshot_download.call_args.args == (repo_id,)
     assert snapshot_download.call_args.kwargs == {
         "repo_type": "dataset",
         "revision": "main",
         "cache_dir": cache_root / "hub",
-        "allow_patterns": "meta/",
+        "allow_patterns": f"{subfolder}/meta/" if subfolder else "meta/",
         "ignore_patterns": None,
     }
+
+
+def test_lerobot_dataset_rejects_bucket_subfolder_before_remote_io(monkeypatch):
+    def unexpected_localize(*_args, **_kwargs):
+        pytest.fail("localize_remote_root must not run for bucket subfolder")
+
+    monkeypatch.setattr(lerobot_dataset_module, "localize_remote_root", unexpected_localize)
+    with pytest.raises(ValueError, match="StreamingLeRobotDataset"):
+        LeRobotDataset(DUMMY_REPO_ID, repo_type="bucket", subfolder="datasets/dataset-a")
 
 
 @pytest.mark.parametrize("token", ["hf_test_token", True, False])
@@ -216,6 +236,90 @@ def test_metadata_download_forwards_token(tmp_path, monkeypatch, token):
     assert snapshot_download.call_args.kwargs["token"] is token
 
 
+@pytest.mark.parametrize(
+    ("revision", "versions_side_effect", "expected_revision", "expected_error", "expect_warning"),
+    [
+        (None, [[]], "main", None, True),
+        ("v3.0", [[]], None, dataset_utils_module.MissingVersionTagError, False),
+        (None, [[Version("3.0")]], "v3.0", None, False),
+        (None, [ConnectionError("hub unavailable")], None, ConnectionError, False),
+    ],
+)
+def test_metadata_untagged_repo_revision_resolution(
+    tmp_path,
+    monkeypatch,
+    caplog,
+    revision,
+    versions_side_effect,
+    expected_revision,
+    expected_error,
+    expect_warning,
+):
+    snapshot_root = tmp_path / "snapshot"
+    snapshot_download = Mock(return_value=str(snapshot_root))
+    monkeypatch.setattr(dataset_utils_module, "get_repo_versions", Mock(side_effect=versions_side_effect))
+    monkeypatch.setattr(dataset_metadata_module, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(LeRobotDatasetMetadata, "_load_metadata", Mock(side_effect=[FileNotFoundError, None]))
+
+    with caplog.at_level(logging.WARNING, logger=dataset_metadata_module.__name__):
+        if expected_error is not None:
+            with pytest.raises(expected_error):
+                LeRobotDatasetMetadata(repo_id=DUMMY_REPO_ID, revision=revision)
+            snapshot_download.assert_not_called()
+            return
+        meta = LeRobotDatasetMetadata(repo_id=DUMMY_REPO_ID, revision=revision)
+
+    assert meta.revision == expected_revision
+    assert snapshot_download.call_args.kwargs["revision"] == expected_revision
+    assert (f"No version tags found for {DUMMY_REPO_ID}" in caplog.text) is expect_warning
+
+
+def test_dataset_and_resume_fall_back_on_untagged_repo(tmp_path, monkeypatch):
+    snapshot_root = tmp_path / "snapshot"
+    source = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=snapshot_root
+    )
+    source.add_frame(_make_frame())
+    source.save_episode()
+    source.finalize()
+
+    get_versions = Mock(return_value=[])
+    meta_download = Mock(return_value=str(snapshot_root))
+    data_download = Mock(return_value=str(snapshot_root))
+    monkeypatch.setattr(dataset_utils_module, "get_repo_versions", get_versions)
+    monkeypatch.setattr(dataset_metadata_module, "snapshot_download", meta_download)
+    monkeypatch.setattr(lerobot_dataset_module, "snapshot_download", data_download)
+
+    dataset = LeRobotDataset(repo_id=DUMMY_REPO_ID, force_cache_sync=True, download_videos=False)
+    assert dataset.revision == "main"
+    assert dataset.meta.revision == "main"
+    assert get_versions.call_count == 1
+    assert meta_download.call_args.kwargs["revision"] == "main"
+    assert data_download.call_args.kwargs["revision"] == "main"
+
+    meta_only_root = tmp_path / "meta_only"
+    shutil.copytree(snapshot_root / "meta", meta_only_root / "meta")
+    downloaded_revisions: list[str | None] = []
+
+    def _copy_data(*args, local_dir, revision, **kwargs):
+        downloaded_revisions.append(revision)
+        shutil.copytree(snapshot_root / "data", Path(local_dir) / "data", dirs_exist_ok=True)
+        return str(local_dir)
+
+    monkeypatch.setattr(lerobot_dataset_module, "snapshot_download", _copy_data)
+    local_meta_ds = LeRobotDataset(repo_id=DUMMY_REPO_ID, root=meta_only_root, download_videos=False)
+    assert local_meta_ds.revision == "main"
+    assert local_meta_ds.meta.revision == "main"
+    assert downloaded_revisions == ["main"]
+
+    resume_root = tmp_path / "resume_ds"
+    shutil.copytree(snapshot_root, resume_root)
+    monkeypatch.setattr(dataset_metadata_module, "snapshot_download", Mock(return_value=str(resume_root)))
+    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=resume_root, force_cache_sync=True)
+    assert resumed.revision == "main"
+    assert resumed.meta.revision == "main"
+
+
 @pytest.mark.parametrize("token", ["hf_test_token", True, False])
 def test_data_download_forwards_token(tmp_path, monkeypatch, token):
     snapshot_root = tmp_path / "snapshot"
@@ -227,13 +331,68 @@ def test_data_download_forwards_token(tmp_path, monkeypatch, token):
     dataset.revision = "main"
     dataset.episodes = None
     dataset._requested_root = None
-    dataset.meta = SimpleNamespace(root=None, features={}, full_features={})
+    dataset.meta = SimpleNamespace(root=None, subfolder=None, features={}, full_features={})
     dataset.reader = SimpleNamespace(root=None)
 
     dataset._download(token=token)
 
     assert dataset.root == snapshot_root
     assert snapshot_download.call_args.kwargs["token"] is token
+
+
+@pytest.mark.parametrize("episodes", [None, [0]])
+@pytest.mark.parametrize("download_videos", [True, False])
+def test_data_download_excludes_scores(tmp_path, monkeypatch, episodes, download_videos):
+    snapshot_root = tmp_path / "snapshot"
+    snapshot_download = Mock(return_value=str(snapshot_root))
+    monkeypatch.setattr(lerobot_dataset_module, "snapshot_download", snapshot_download)
+
+    dataset = LeRobotDataset.__new__(LeRobotDataset)
+    dataset.repo_id = DUMMY_REPO_ID
+    dataset.revision = "main"
+    dataset.episodes = episodes
+    dataset._requested_root = None
+    dataset.meta = SimpleNamespace(root=None, subfolder=None, features={}, full_features={})
+    dataset.reader = SimpleNamespace(
+        root=None,
+        get_episodes_file_paths=Mock(return_value=["data/chunk-000/file-000.parquet"]),
+    )
+
+    dataset._download(download_videos=download_videos)
+
+    patterns = snapshot_download.call_args.kwargs
+    if episodes is None:
+        assert patterns["allow_patterns"] is None
+    else:
+        assert "scores/" not in patterns["allow_patterns"]
+    assert "scores/" in patterns["ignore_patterns"]
+    assert ("videos/" in patterns["ignore_patterns"]) is not download_videos
+
+
+def test_push_to_hub_ignores_unpublished_score_parts(tmp_path, monkeypatch):
+    from huggingface_hub.utils import filter_repo_objects
+
+    hub_api = Mock()
+    monkeypatch.setattr(lerobot_dataset_module, "HfApi", Mock(return_value=hub_api))
+    monkeypatch.setattr(lerobot_dataset_module, "create_lerobot_dataset_card", Mock())
+
+    dataset = LeRobotDataset.__new__(LeRobotDataset)
+    dataset.repo_id = DUMMY_REPO_ID
+    dataset.root = tmp_path
+    dataset.meta = SimpleNamespace(
+        storage_format="lerobot", info={}, subfolder=None, require_full_features=Mock()
+    )
+
+    dataset.push_to_hub(tag_version=False)
+
+    ignore_patterns = hub_api.upload_folder.call_args.kwargs["ignore_patterns"]
+    paths = [
+        "scores/progress.parquet",
+        "scores/.progress.parquet.parts/manifest.json",
+        "scores/.progress.parquet.parts/episode-000000.parquet",
+        "scores/.progress.parquet.abc123.tmp",
+    ]
+    assert list(filter_repo_objects(paths, ignore_patterns=ignore_patterns)) == ["scores/progress.parquet"]
 
 
 def test_without_root_reads_different_revisions_from_distinct_snapshot_roots(
@@ -325,7 +484,9 @@ def test_without_root_reads_different_revisions_from_distinct_snapshot_roots(
         assert "local_dir" not in download_call.kwargs
 
 
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
 def test_metadata_without_root_ignores_legacy_local_dir_cache(
+    subfolder,
     tmp_path,
     info_factory,
     stats_factory,
@@ -346,7 +507,7 @@ def test_metadata_without_root_ignores_legacy_local_dir_cache(
     snapshot_root = cache_root / "hub" / "datasets--dummy--repo" / "snapshots" / "commit-main"
 
     _write_dataset_tree(
-        legacy_root,
+        legacy_root / (subfolder or ""),
         motor_features=SIMPLE_FEATURES,
         info_factory=info_factory,
         stats_factory=stats_factory,
@@ -361,7 +522,7 @@ def test_metadata_without_root_ignores_legacy_local_dir_cache(
     )
     (legacy_root / ".cache" / "huggingface" / "download").mkdir(parents=True, exist_ok=True)
     _write_dataset_tree(
-        snapshot_root,
+        snapshot_root / (subfolder or ""),
         motor_features=SNAPSHOT_MAIN_FEATURES,
         info_factory=info_factory,
         stats_factory=stats_factory,
@@ -379,14 +540,16 @@ def test_metadata_without_root_ignores_legacy_local_dir_cache(
     snapshot_download = Mock(return_value=str(snapshot_root))
     monkeypatch.setattr(dataset_metadata_module, "snapshot_download", snapshot_download)
 
-    meta = LeRobotDatasetMetadata(repo_id=repo_id, revision="main")
+    meta = LeRobotDatasetMetadata(repo_id=repo_id, revision="main", subfolder=subfolder)
 
-    assert meta.root == snapshot_root
+    assert meta.root == snapshot_root / (subfolder or "")
     assert "test" in meta.features
     assert snapshot_download.call_count == 1
 
 
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
 def test_download_without_root_uses_hub_cache(
+    subfolder,
     tmp_path,
     info_factory,
     stats_factory,
@@ -408,7 +571,7 @@ def test_download_without_root_uses_hub_cache(
     # Pre-populate snapshot directory so metadata loads succeed, but leave
     # data absent so that _download() is triggered.
     _write_dataset_tree(
-        snapshot_root,
+        snapshot_root / (subfolder or ""),
         motor_features=SIMPLE_FEATURES,
         info_factory=info_factory,
         stats_factory=stats_factory,
@@ -431,13 +594,46 @@ def test_download_without_root_uses_hub_cache(
     data_snapshot_download = Mock(return_value=str(snapshot_root))
     monkeypatch.setattr(lerobot_dataset_module, "snapshot_download", data_snapshot_download)
 
-    LeRobotDataset(repo_id=repo_id, revision="main", force_cache_sync=True)
+    dataset = LeRobotDataset(
+        repo_id=repo_id, revision="main", force_cache_sync=True, download_videos=False, subfolder=subfolder
+    )
 
     # _download() should have called snapshot_download with cache_dir
+    assert dataset.root == snapshot_root / (subfolder or "")
     assert data_snapshot_download.call_count == 1
     call_kwargs = data_snapshot_download.call_args.kwargs
     assert call_kwargs["cache_dir"] == cache_root / "hub"
     assert "local_dir" not in call_kwargs
+    prefix = f"{subfolder}/" if subfolder else ""
+    assert call_kwargs["allow_patterns"] == ([prefix] if subfolder else None)
+    assert call_kwargs["ignore_patterns"] == [f"{prefix}scores/", f"{prefix}videos/"]
+
+
+def test_push_to_hub_uploads_into_the_dataset_subfolder(tmp_path, monkeypatch, lerobot_dataset_factory):
+    subfolder = "datasets/dataset-a"
+    reference = lerobot_dataset_factory(root=tmp_path / subfolder, total_episodes=2, total_frames=40)
+    hub_api = Mock()
+    monkeypatch.setattr(lerobot_dataset_module, "HfApi", lambda: hub_api)
+
+    dataset = LeRobotDataset(DUMMY_REPO_ID, root=tmp_path, subfolder=subfolder)
+    dataset.push_to_hub()
+
+    assert dataset.root == tmp_path / subfolder
+    assert torch.equal(dataset[5][ACTION], reference[5][ACTION])
+    assert hub_api.upload_folder.call_args.kwargs["folder_path"] == tmp_path / subfolder
+    assert hub_api.upload_folder.call_args.kwargs["path_in_repo"] == subfolder
+    assert hub_api.upload_file.call_args.kwargs["path_in_repo"] == f"{subfolder}/README.md"
+    hub_api.create_tag.assert_called_once()
+
+    hub_api.reset_mock()
+    resumed = LeRobotDataset.resume(DUMMY_REPO_ID, root=tmp_path, subfolder=subfolder)
+    resumed.finalize()
+    resumed.push_to_hub()
+
+    assert resumed.root == tmp_path / subfolder
+    assert hub_api.upload_folder.call_args.kwargs["folder_path"] == tmp_path / subfolder
+    assert hub_api.upload_folder.call_args.kwargs["path_in_repo"] == subfolder
+    assert hub_api.upload_file.call_args.kwargs["path_in_repo"] == f"{subfolder}/README.md"
 
 
 # ── Write-only mode (via create()) ──────────────────────────────────
@@ -528,22 +724,28 @@ def test_resume_preserves_episode_count(tmp_path):
     assert resumed.meta.total_episodes == 1
 
 
-def test_resume_can_add_more_episodes(tmp_path):
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
+def test_resume_can_add_more_episodes(tmp_path, subfolder):
     """After resume(), new episodes can be added."""
     root = tmp_path / "resume_ds"
     dataset = LeRobotDataset.create(
-        repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=root
+        repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=root, subfolder=subfolder
     )
     for _ in range(3):
         dataset.add_frame(_make_frame())
     dataset.save_episode()
     dataset.finalize()
 
-    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root)
+    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root, subfolder=subfolder)
     for _ in range(2):
         resumed.add_frame(_make_frame())
     resumed.save_episode()
+    resumed.finalize()
 
+    assert dataset._requested_root == root
+    assert dataset.root == root / (subfolder or "")
+    assert resumed.root == root / (subfolder or "")
+    assert resumed.meta.subfolder == subfolder
     assert resumed.meta.total_episodes == 2
 
 

@@ -361,7 +361,14 @@ def test_features_projection_reads_only_the_selected_features(tmp_path, lerobot_
     assert torch.equal(item["action"], reference.hf_dataset[0]["action"])
     with patch("lerobot.datasets.lerobot_dataset.snapshot_download") as snapshot_download:
         dataset._download()
-    assert snapshot_download.call_args.kwargs["ignore_patterns"] == ["videos/phone/chunk-*/file-*.mp4"]
+        assert snapshot_download.call_args.kwargs["ignore_patterns"] == [
+            "scores/",
+            "videos/phone/chunk-*/file-*.mp4",
+        ]
+        # Download patterns are repository paths: a dataset in a subfolder prefixes the camera glob.
+        dataset.meta.subfolder = "sub"
+        dataset._download()
+        assert "sub/videos/phone/chunk-*/file-*.mp4" in snapshot_download.call_args.kwargs["ignore_patterns"]
     # Dropping cameras alone reads the same Parquet columns as a full load, so its Arrow cache key.
     with patch("lerobot.datasets.dataset_reader.load_nested_dataset", wraps=load_nested_dataset) as load:
         LeRobotDataset(DUMMY_REPO_ID, root=root, features=["state", "action", "laptop"]).hf_dataset  # noqa: B018

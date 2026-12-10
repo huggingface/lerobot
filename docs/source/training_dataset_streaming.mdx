@@ -198,16 +198,18 @@ lerobot-train \
 ```
 
 For a complete dataset stored in an HF Storage Bucket, use the bucket's identifier and repository
-type, or pass the bucket URI as `--dataset.root=hf://buckets/OWNER/BUCKET`. Metadata (`meta/`),
-Parquet and video files must all be present at the root of that bucket:
+type: `--dataset.repo_id=OWNER/BUCKET --dataset.repo_type=bucket`, or pass the bucket URI as
+`--dataset.root=hf://buckets/OWNER/BUCKET`. If the dataset lives under a subfolder of the bucket,
+also pass `--dataset.subfolder=SUBFOLDER`:
 
 ```bash
 lerobot-train \
   --dataset.repo_id=OWNER/BUCKET \
   --dataset.repo_type=bucket \
+  --dataset.subfolder=SUBFOLDER \
   --dataset.streaming=true \
-  --policy.type=act \
-  --output_dir=outputs/train/act_bucket_streaming
+  --policy.path=OWNER/POLICY \
+  --policy.push_to_hub=false
 ```
 
 Hub datasets use `repo_type=dataset` by default. For a complete local dataset, set `--dataset.root`

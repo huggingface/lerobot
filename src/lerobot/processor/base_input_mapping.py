@@ -1,6 +1,4 @@
-#!/usr/bin/env python
-
-# Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,22 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .config_reachy2_teleoperator import Reachy2TeleoperatorConfig
-from .reachy2_teleoperator import (
-    REACHY2_ANTENNAS_JOINTS,
-    REACHY2_L_ARM_JOINTS,
-    REACHY2_NECK_JOINTS,
-    REACHY2_R_ARM_JOINTS,
-    REACHY2_VEL,
-    Reachy2Teleoperator,
-)
+from dataclasses import dataclass
 
-__all__ = [
-    "REACHY2_ANTENNAS_JOINTS",
-    "REACHY2_L_ARM_JOINTS",
-    "REACHY2_NECK_JOINTS",
-    "REACHY2_R_ARM_JOINTS",
-    "REACHY2_VEL",
-    "Reachy2Teleoperator",
-    "Reachy2TeleoperatorConfig",
-]
+import draccus
+
+from .pipeline import RobotActionProcessorStep
+
+
+@dataclass
+class BaseInputMappingStep(RobotActionProcessorStep, draccus.ChoiceRegistry):
+    """Base mappings registered under their teleoperator names for CLI selection and defaults."""
+
+    @classmethod
+    def default_choice_name(cls) -> str | None:
+        return "keyboard"

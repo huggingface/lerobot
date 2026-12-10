@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 import torch
@@ -31,13 +31,17 @@ pytestmark = pytest.mark.dataset
 
 @pytest.mark.parametrize("token", ["hf_test_token", True, False])
 @pytest.mark.parametrize("from_local", [False, True])
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
 def test_streaming_dataset_forwards_token_to_metadata_and_remote_worker_io(
-    tmp_path, monkeypatch, token, from_local
+    tmp_path, monkeypatch, token, from_local, subfolder
 ):
     requested_root = tmp_path / "local" if from_local else None
+    in_repo = f"/{subfolder}" if subfolder else ""
     metadata = SimpleNamespace(
         repo_id=DUMMY_REPO_ID,
-        root=requested_root or tmp_path / "snapshots" / ("a" * 40),
+        repo_type="dataset",
+        root=(requested_root or tmp_path / "snapshots" / ("a" * 40)) / (subfolder or ""),
+        url_root=f"hf://datasets/{DUMMY_REPO_ID}{in_repo}",
         revision=streaming_dataset_module.CODEBASE_VERSION,
         _version=streaming_dataset_module.CODEBASE_VERSION,
         features={},
@@ -46,33 +50,46 @@ def test_streaming_dataset_forwards_token_to_metadata_and_remote_worker_io(
         depth_keys=[],
         image_keys=[],
         rescale_depth_stats=Mock(),
+        subfolder=subfolder,
     )
     metadata_cls = Mock(return_value=metadata)
     ensure_sidecar = Mock(return_value=None)
     monkeypatch.setattr(streaming_dataset_module, "LeRobotDatasetMetadata", metadata_cls)
     monkeypatch.setattr(streaming_dataset_module, "ensure_dataset_mp4_sidecar", ensure_sidecar)
 
-    dataset = StreamingLeRobotDataset(DUMMY_REPO_ID, root=requested_root, token=token)
+    dataset = StreamingLeRobotDataset(DUMMY_REPO_ID, root=requested_root, token=token, subfolder=subfolder)
 
     metadata_cls.assert_called_once_with(
         DUMMY_REPO_ID,
         requested_root,
-        streaming_dataset_module.CODEBASE_VERSION,
+        None,
         force_cache_sync=False,
         repo_type="dataset",
         token=token,
+        subfolder=subfolder,
     )
     assert ensure_sidecar.call_args.kwargs["token"] is (None if from_local else token)
     assert dataset._streaming_io_token is (None if from_local else token)
     assert dataset._data_root == (
-        str(requested_root) if from_local else f"hf://datasets/{DUMMY_REPO_ID}@{'a' * 40}"
+        f"{requested_root}{in_repo}" if from_local else f"hf://datasets/{DUMMY_REPO_ID}@{'a' * 40}{in_repo}"
     )
 
 
-def test_streaming_dataset_sidecar_lock_timeout(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("root_kind", "repo_type"), [("none", "bucket"), ("bucket_uri", "dataset"), ("local_cache", "bucket")]
+)
+def test_streaming_dataset_supports_bucket_subfolder(tmp_path, monkeypatch, root_kind, repo_type):
+    subfolder = "datasets/dataset-a"
+    bucket_uri = f"hf://buckets/{DUMMY_REPO_ID}"
+    expected_url = f"{bucket_uri}/{subfolder}"
+    local_cache = tmp_path / "cache"
+    root = bucket_uri if root_kind == "bucket_uri" else local_cache if root_kind == "local_cache" else None
+    expected_meta_root = local_cache if root_kind == "local_cache" else None
     metadata = SimpleNamespace(
         repo_id=DUMMY_REPO_ID,
-        root=tmp_path,
+        repo_type="bucket",
+        root=(local_cache if root_kind == "local_cache" else tmp_path / "hub") / subfolder,
+        url_root=expected_url,
         revision=streaming_dataset_module.CODEBASE_VERSION,
         _version=streaming_dataset_module.CODEBASE_VERSION,
         features={},
@@ -81,6 +98,41 @@ def test_streaming_dataset_sidecar_lock_timeout(tmp_path, monkeypatch):
         depth_keys=[],
         image_keys=[],
         rescale_depth_stats=Mock(),
+        subfolder=subfolder,
+    )
+    metadata_cls = Mock(return_value=metadata)
+    monkeypatch.setattr(streaming_dataset_module, "LeRobotDatasetMetadata", metadata_cls)
+    monkeypatch.setattr(streaming_dataset_module, "ensure_dataset_mp4_sidecar", Mock(return_value=None))
+
+    dataset = StreamingLeRobotDataset(DUMMY_REPO_ID, root=root, repo_type=repo_type, subfolder=subfolder)
+
+    metadata_cls.assert_called_once_with(
+        DUMMY_REPO_ID,
+        expected_meta_root,
+        ANY,
+        force_cache_sync=False,
+        repo_type="bucket",
+        token=None,
+        subfolder=subfolder,
+    )
+    assert dataset._data_root == expected_url
+
+
+def test_streaming_dataset_sidecar_lock_timeout(tmp_path, monkeypatch):
+    metadata = SimpleNamespace(
+        repo_id=DUMMY_REPO_ID,
+        repo_type="dataset",
+        root=tmp_path,
+        url_root=f"hf://datasets/{DUMMY_REPO_ID}",
+        revision=streaming_dataset_module.CODEBASE_VERSION,
+        _version=streaming_dataset_module.CODEBASE_VERSION,
+        features={},
+        total_episodes=0,
+        video_keys=[],
+        depth_keys=[],
+        image_keys=[],
+        rescale_depth_stats=Mock(),
+        subfolder=None,
     )
     ensure_sidecar = Mock(side_effect=TimeoutError("Timed out waiting 5s for MP4 sidecar lock"))
     monkeypatch.setattr(streaming_dataset_module, "LeRobotDatasetMetadata", Mock(return_value=metadata))

@@ -8,7 +8,6 @@
 
 """One parser for dataset roots: local paths, Hub dataset/bucket URIs and other fsspec URLs.
 
-Kept free of the ``datasets`` extra so the streaming primitives can use it;
 ``lerobot.datasets.storage`` builds its dataset-level helpers on top of it.
 """
 
@@ -125,15 +124,20 @@ class StorageLocation:
         sha = HfApi(token=token).dataset_info(resolved.repo_id, revision=resolved.revision).sha
         if sha is None:
             raise ValueError(f"Could not resolve a commit for {self.uri!r}")
-        suffix = f"/{resolved.path_in_repo}" if resolved.path_in_repo else ""
-        return StorageLocation.parse(f"{hf_dataset_uri(resolved.repo_id, sha)}{suffix}")
+        return StorageLocation.parse(hf_dataset_uri(resolved.repo_id, sha, resolved.path_in_repo))
 
 
-def hf_dataset_uri(repo_id: str, revision: str | None = None) -> str:
-    """``hf://datasets/OWNER/NAME[@revision]``."""
-    return f"{HF_DATASET_URI_PREFIX}{repo_id}" + (f"@{revision}" if revision else "")
+def hf_dataset_uri(repo_id: str, revision: str | None = None, path: str | None = None) -> str:
+    """``hf://datasets/OWNER/NAME[@revision][/path]``."""
+    clean_path = (path or "").strip("/")
+    return (
+        f"{HF_DATASET_URI_PREFIX}{repo_id}"
+        + (f"@{revision}" if revision else "")
+        + (f"/{clean_path}" if clean_path else "")
+    )
 
 
-def hf_bucket_uri(bucket_id: str, path: str = "") -> str:
+def hf_bucket_uri(bucket_id: str, path: str | None = None) -> str:
     """``hf://buckets/OWNER/BUCKET[/path]``."""
-    return f"{HF_BUCKET_URI_PREFIX}{bucket_id}" + (f"/{path.strip('/')}" if path.strip("/") else "")
+    clean_path = (path or "").strip("/")
+    return f"{HF_BUCKET_URI_PREFIX}{bucket_id}" + (f"/{clean_path}" if clean_path else "")
