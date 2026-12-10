@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Identity normalization: LightNav consumes RGB floats and outputs physical velocities."""
+"""Identity normalization: LightNav consumes RGB floats and outputs native waypoints."""
 
 from pathlib import Path
 from typing import Any
@@ -49,7 +49,7 @@ def make_lightnav_pre_post_processors_from_pretrained(
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
 ]:
-    # Config-only checkpoints have no learned processor statistics.
+    # Adapter configs have no learned normalization statistics; upstream prepares the model inputs.
     pre, post = make_lightnav_pre_post_processors(config)
     for step in pre.steps:
         if isinstance(step, RenameObservationsProcessorStep):

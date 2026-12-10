@@ -1,69 +1,62 @@
-# LightNav-0 navigation
+# LightNav-0 model adapter
 
-[LightNav-0](https://github.com/lightorigins/LightNav-0) predicts navigation waypoints from a camera and a language instruction. LeRobot exposes it as an inference-only **policy**. The model runs on a GPU host behind `lightnav-serve`; the local policy streams RGB frames and converts the predictions into `x.vel`, `y.vel`, and `theta.vel` commands.
+[LightNav-0](https://github.com/lightorigins/LightNav-0) predicts navigation waypoints from RGB observations and a language instruction. `LightNavPolicy` adapts its local Hugging Face model backend to the LeRobot policy interface. It calls upstream's `build_tracking_agent`, which loads the checkpoint, prepares images and prompts, maintains visual history, and decodes trajectory tokens.
 
-This integration provides the policy and its processors. Rollout integration, robot command dispatch, and handling joints outside the policy's three base channels are separate work.
+This integration contains the model adapter and identity-normalization processors. Remote inference, rollout, waypoint-to-velocity conversion, and robot command dispatch are separate work. The policy has no transport, background worker, or timed playback.
 
-## Install and start the model server
+## Runtime and checkpoint requirements
 
-Install the client dependencies in the LeRobot checkout:
+The adapter targets the upstream Python API at [revision `3015508`](https://github.com/lightorigins/LightNav-0/tree/3015508b70fb6e30bbd66701e94c9b916dcb8df8). It requires the `lightnav` runtime in the same process and a local checkpoint directory containing the model, tokenizer, `eval_config.json`, and the flat trajectory vocabulary or RVQ action decoder referenced by that configuration. Upstream resolves decoder assets and checkpoint preprocessing; the adapter does not replace them.
 
-```bash
-uv sync --locked --extra lightnav
-```
+**Dependency compatibility is not yet resolved.** At that revision, upstream requires Python `>=3.11,<3.12` and Transformers `5.8.0`, while this LeRobot checkout requires Python `>=3.12` and uses Transformers `5.22.x`. Consequently, this PR does not advertise an installable `lerobot[lightnav]` extra. Running the actual model requires a compatible upstream runtime; resolving and validating those dependencies remains outstanding. The CPU source-level contract test described below does not establish full-model compatibility.
 
-On the GPU host, follow the [LightNav-0 Quick Start](https://github.com/lightorigins/LightNav-0#-quick-start) to install its separate model environment and download its checkpoint. Start `lightnav-serve` with `--task vln` for language-guided navigation. The client below connects to port 8050.
+## Policy interface
 
-## Use the navigation policy
-
-Construct the policy directly from configuration; its weights live on the model server. Supply a batch containing one RGB image as a floating-point tensor of shape `(1, 3, H, W)` with values in `[0, 1]`, and one language instruction:
+Once a compatible runtime and checkpoint are available:
 
 ```python
 from lerobot.policies import LightNavConfig, get_policy_class, make_pre_post_processors
 
-config = LightNavConfig(server_url="ws://<gpu-host>:8050")
+config = LightNavConfig(
+    model_path="/path/to/lightnav/checkpoint",
+    device="cuda",
+    chunk_size=10,  # Must match the checkpoint's decoded trajectory horizon.
+)
 policy = get_policy_class("lightnav")(config)
 preprocess, postprocess = make_pre_post_processors(config)
 
-try:
-    # rgb_batches yields fresh (1, 3, H, W) RGB float tensors at the caller's cadence.
-    for image in rgb_batches:
-        batch = preprocess({
-            config.camera_key: image,
-            "task": ["Go to the chair ahead and stop."],
-        })
-        action = postprocess(policy.select_action(batch))
-        # action has shape (1, 3): x/y velocity in m/s, yaw velocity in deg/s.
-finally:
-    policy.close()
+# rgb_batches is supplied by the caller: (1, 3, H, W) RGB floats in [0, 1].
+# Sample at policy.observation_fps to preserve the checkpoint's history timestamps.
+for image in rgb_batches:
+    batch = preprocess({
+        config.camera_key: image,
+        "task": ["Go to the chair ahead and stop."],
+    })
+    waypoints = postprocess(policy.predict_action_chunk(batch))
+    # Shape: (1, chunk_size, 3). Pass to an appropriate navigation controller.
+
+policy.reset()  # Start a new episode with empty visual history and caches.
 ```
 
-The caller supplies `rgb_batches` and owns the control cadence. The first call starts the background worker and returns zero velocities while inference is pending. Keep the same policy instance for subsequent frames, and call `close()` when finished to release its WebSocket and join its worker.
+Each waypoint contains `[forward_m, lateral_m, yaw_rad]`, with lateral positive to the left and yaw positive counter-clockwise. Every row is a cumulative pose relative to the robot at the current image. These values are not joint targets or velocity commands. Identity normalization preserves the model's physical units, including radians.
 
-Call `policy.reset()` at episode boundaries. Changing the batch's task or resetting the policy clears the server's visual history and invalidates replies from the previous goal. Reaching the goal latches zero velocity until reset or a new task.
+`predict_action_chunk()` observes one frame and performs synchronous inference. `select_action()` also performs fresh inference and returns only the first waypoint, shaped `(1, 3)`; it does not queue the rest of the trajectory. Model and decoding errors propagate to the caller. A decoded zero trajectory remains zero; the adapter does not latch a goal-completion state.
 
-## Execution and stopping
+One instance owns one episode. Call it serially and call `reset()` at episode boundaries. Changing the instruction also resets upstream history. `drop_queued_actions()` preserves history because this adapter has no action queue. The caller must handle frame sampling at `observation_fps`; the adapter does not manufacture frames or compensate for missed capture times.
 
-The policy accepts the normal batch of RGB tensors and the standard `task` field. `select_action()` returns a `(1, 3)` tensor in physical units: x/y in m/s, yaw in deg/s. It queues the newest camera frame to a background worker; network calls never block the robot control loop. Only one request is in flight, and intermediate frames are replaced by the newest observation.
+The policy declares that current-observation-only inference is insufficient. The existing remote runner therefore rejects it until temporal observation handling is integrated. Training, RTC, and direct `lerobot-rollout` use are outside this adapter's scope.
 
-Each server reply contains cumulative `[forward_m, lateral_m, yaw_rad]` poses. The policy selects the segment corresponding to the elapsed time since its observation, converts it to body-frame velocity, and applies the speed caps. This is open-loop waypoint execution, without odometry feedback.
+## Saving adapter configuration
 
-The policy returns zero velocity while waiting for its first prediction, after arrival, when a trajectory expires, and after a connection failure or response timeout. A server error for one frame leaves the previous trajectory valid until its expiry. After a failed connection, close the policy before using it again to start a new session.
+`policy.save_pretrained(path)` saves the LeRobot adapter configuration, including the resolved `model_path`. `LightNavPolicy.from_pretrained(path)` reloads that configuration and constructs the referenced local upstream model. This does **not** copy or export the model weights, tokenizer, or action decoder. Keep the upstream checkpoint available; update `model_path` when moving the configuration to another machine.
 
-The policy manages its asynchronous network worker and timed waypoint playback internally. It does not expose an RTC action-chunk interface. Training is performed in the LightNav project, not through this inference client.
+## Validation
 
-## Policy options
+CPU tests cover local loader arguments, RGB conversion, waypoint units and shapes, history/reset behavior, model registration, processors, and configuration round-trips. An optional source-level test exercises the real upstream loader, history buffer, and flat trajectory decoder while replacing only model construction and token generation with a small test double:
 
-| Option               | Default                    | Meaning                                |
-| -------------------- | -------------------------- | -------------------------------------- |
-| `server_url`         | `ws://127.0.0.1:8050`      | Model server address                   |
-| `camera_key`         | `observation.images.front` | RGB input feature                      |
-| `waypoint_dt_s`      | `0.1`                      | Duration of one predicted waypoint row |
-| `max_linear_speed`   | `0.3`                      | Translation cap in m/s                 |
-| `max_angular_speed`  | `90.0`                     | Rotation cap in deg/s                  |
-| `holonomic`          | `true`                     | Set false to disable lateral velocity  |
-| `jpeg_quality`       | `90`                       | JPEG quality for streamed frames       |
-| `connect_timeout_s`  | `10.0`                     | Connection timeout                     |
-| `response_timeout_s` | `5.0`                      | Per-response timeout                   |
+```bash
+# LIGHTNAV_SOURCE points to a checkout of the upstream revision above.
+PYTHONPATH="$LIGHTNAV_SOURCE/src:$PWD/src" uv run --no-sync pytest tests/policies/lightnav -q
+```
 
-Tests exercise a fake WebSocket server and synthetic image batches. Camera orientation and the GPU model still need validation with a live server.
+Without the upstream source/runtime, that conformance test skips; the other adapter tests still run. Full checkpoint inference, GPU execution, and hardware behavior have not been validated.

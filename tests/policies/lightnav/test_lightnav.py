@@ -12,305 +12,280 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise the policy contract against a local lightnav-serve protocol double."""
+"""Model-adapter contract tests without model weights, a GPU, or a server."""
 
-import base64
-import json
-import math
-import threading
-import time
-from typing import Any
+from types import SimpleNamespace
+from unittest.mock import Mock
 
-import cv2
 import numpy as np
 import pytest
 import torch
 
-pytest.importorskip("websockets")
-from websockets.sync.server import serve  # noqa: E402
+from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.policies import LightNavConfig, PreTrainedPolicy, get_policy_class, make_pre_post_processors
+from lerobot.policies.lightnav import modeling_lightnav as modeling
+from lerobot.policies.lightnav.modeling_lightnav import LightNavPolicy
+from lerobot.teleoperators import TeleoperatorConfig
 
-from lerobot.policies import (  # noqa: E402
-    LightNavConfig,
-    PreTrainedPolicy,
-    get_policy_class,
-    make_pre_post_processors,
-)
-from lerobot.policies.lightnav.modeling_lightnav import (  # noqa: E402
-    LightNavPolicy,
-    limit_velocity,
-    waypoint_velocity,
-)
-from lerobot.teleoperators import TeleoperatorConfig  # noqa: E402
-
-INSTRUCTION = "Go to the chair on your right and stop."
 CAMERA = "observation.images.front"
+TASK = "Go to the chair."
 
 
-class FakeLightNavServer:
-    """Answer login/reset with ok and every prediction request with ``reply(request_data)``."""
+class FakeAgent:
+    def __init__(self):
+        self.H = 2
+        self.engine = SimpleNamespace(
+            bundle=SimpleNamespace(model=torch.nn.Linear(1, 1), video_fps=4, device="cpu")
+        )
+        self.waypoints = np.array([[0.2, -0.1, 0.3], [0.4, 0.6, 1.2]], dtype=np.float32)
+        self.calls = []
+        self.resets = []
+        self.reset()
 
-    def __init__(self, reply):
-        self.reply = reply
-        self.requests: list[dict] = []
-        self.drop = threading.Event()
-        self._server = serve(self._handle, "127.0.0.1", 0, max_size=None)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-        self.url = f"ws://127.0.0.1:{self._server.socket.getsockname()[1]}"
+    def reset(self, instruction=""):
+        self.instruction = instruction
+        self.frames = []
+        self.resets.append(instruction)
 
-    def _handle(self, websocket):
-        for message in websocket:
-            request = json.loads(message)
-            self.requests.append(request)
-            if self.drop.is_set():
-                websocket.close()
-                return
-            action, data = request["action"], request["data"]
-            reply = {"rc": 0, "seq": data["seq"], **self.reply(data)} if action == "next" else {"rc": 0}
-            websocket.send(json.dumps({"action": action, "data": reply}))
+    def observe(self, frame):
+        self.frames.append(frame.copy())
 
-    def actions(self) -> list[str]:
-        return [request["action"] for request in self.requests]
-
-    def close(self):
-        self._server.shutdown()
-        self._thread.join()
-
-
-def prediction(*waypoints, stop=False):
-    return {"actions": {"step": 1, "actions": [list(w) for w in waypoints]}, "stop": stop, "latency_ms": 5.0}
-
-
-def wait_until(predicate, timeout_s=5.0):
-    deadline = time.monotonic() + timeout_s
-    while not predicate():
-        if time.monotonic() > deadline:
-            raise AssertionError("condition not reached in time")
-        time.sleep(0.005)
-
-
-def red_frame():
-    frame = np.zeros((48, 64, 3), dtype=np.uint8)
-    frame[..., 0] = 255
-    return frame
-
-
-def test_first_segment_is_divided_by_the_row_duration():
-    velocity = waypoint_velocity(np.array([[0.2, 0.1, 0.1], [0.4, 0.2, 0.2]]), 0.05, 0.1)
-    assert velocity == pytest.approx((2.0, 1.0, 1.0))
-
-
-def test_later_segments_are_expressed_in_their_start_pose():
-    # Turn left by 90 degrees, then move along the original +y axis: that is straight ahead.
-    waypoints = np.array([[0.0, 0.0, math.pi / 2], [0.0, 0.3, math.pi / 2]])
-    assert waypoint_velocity(waypoints, 0.15, 0.1) == pytest.approx((3.0, 0.0, 0.0))
-
-
-def test_exhausted_chunk_returns_none_and_clock_skew_uses_the_first_row():
-    waypoints = np.array([[0.1, 0.0, 0.0]])
-    assert waypoint_velocity(waypoints, 0.1, 0.1) is None
-    assert waypoint_velocity(waypoints, -0.01, 0.1) == pytest.approx((1.0, 0.0, 0.0))
-
-
-def test_speed_limits_scale_the_command_uniformly():
-    assert limit_velocity(0.6, 0.0, 30.0, 0.3, 90.0) == pytest.approx((0.3, 0.0, 15.0))
-    assert limit_velocity(0.1, 0.1, 180.0, 0.3, 90.0) == pytest.approx((0.05, 0.05, 90.0))
-    assert limit_velocity(0.1, 0.0, -10.0, 0.3, 90.0) == (0.1, 0.0, -10.0)
+    def predict_waypoints(self, instruction, task_type="tracking"):
+        assert not torch.is_grad_enabled()
+        self.calls.append((instruction, task_type))
+        return self.waypoints, "<act_l0_1>", 10.0
 
 
 @pytest.fixture
-def server():
-    server = FakeLightNavServer(lambda data: prediction((0.2, 0.1, 0.1)))
-    yield server
-    server.close()
+def runtime(monkeypatch):
+    agent = FakeAgent()
+    build = Mock(return_value=agent)
+    monkeypatch.setattr(modeling, "build_tracking_agent", build, raising=False)
+    monkeypatch.setattr(modeling, "require_package", Mock())
+    return agent, build
 
 
 @pytest.fixture
-def policy(server):
-    policy = LightNavPolicy(LightNavConfig(server_url=server.url, waypoint_dt_s=1.0))
-    yield policy
-    policy.close()
+def config(tmp_path):
+    return LightNavConfig(model_path=str(tmp_path), chunk_size=2, device="cpu")
 
 
-def batch(task: str = INSTRUCTION, value: float = 0.5) -> dict[str, Any]:
-    return {CAMERA: torch.full((1, 3, 48, 64), value), "task": [task]}
+@pytest.fixture
+def policy(config, runtime):
+    return LightNavPolicy(config)
 
 
-def test_registered_as_policy_only() -> None:
-    assert get_policy_class("lightnav") is LightNavPolicy
-    assert issubclass(LightNavPolicy, PreTrainedPolicy)
+def batch(task=TASK, image=None):
+    if image is None:
+        image = torch.zeros(1, 3, 4, 5)
+        image[:, 0] = 1.0
+        image[:, 1] = 0.5
+    return {CAMERA: image, "task": [task]}
+
+
+def test_factory_loads_local_navigation_model(config, runtime):
+    agent, build = runtime
+    policy = get_policy_class("lightnav")(config)
+    assert isinstance(policy, PreTrainedPolicy)
     assert "lightnav" not in TeleoperatorConfig.get_known_choices()
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"server_url": "https://bad"},
-        {"waypoint_dt_s": 0},
-        {"max_linear_speed": float("nan")},
-        {"response_timeout_s": -1},
-        {"jpeg_quality": 101},
-        {"n_obs_steps": 2},
-    ],
-)
-def test_invalid_config(overrides: dict[str, Any]) -> None:
-    with pytest.raises(ValueError):
-        LightNavConfig(**overrides)
-
-
-def test_tensor_actions_and_wire_protocol(policy, server) -> None:
-    assert torch.equal(policy.select_action(batch()), torch.zeros(1, 3))
-    wait_until(lambda: policy.last_prediction is not None)
-    action = policy.select_action(batch())
-    assert action.shape == (1, 3)
-    assert action[0].tolist() == pytest.approx([0.2, 0.1, math.degrees(0.1)])
-    request = next(r for r in server.requests if r["action"] == "next")
-    assert request["data"]["instruction"] == INSTRUCTION
-    jpeg = cv2.imdecode(np.frombuffer(base64.b64decode(request["data"]["image"]), np.uint8), cv2.IMREAD_COLOR)
-    assert jpeg.shape == (48, 64, 3)
-    assert server.actions()[0] == "login"
-    assert "reset" in server.actions()
-
-
-def test_non_holonomic_policy(server) -> None:
-    policy = LightNavPolicy(LightNavConfig(server_url=server.url, holonomic=False, waypoint_dt_s=1))
-    try:
-        policy.select_action(batch())
-        wait_until(lambda: policy.last_prediction is not None)
-        assert policy.select_action(batch())[0, 1] == 0
-    finally:
-        policy.close()
-
-
-def test_newest_frame_and_nonblocking_action_selection(policy, server) -> None:
-    entered, release = threading.Event(), threading.Event()
-
-    def reply(data):
-        entered.set()
-        assert release.wait(5)
-        return prediction((0.1, 0, 0))
-
-    server.reply = reply
-    try:
-        policy.select_action(batch(value=0.1))
-        assert entered.wait(5)
-        policy.select_action(batch(value=0.2))
-        policy.select_action(batch(value=0.8))
-        assert server.actions().count("next") == 1
-    finally:
-        release.set()
-    wait_until(lambda: server.actions().count("next") == 2)
-    request = [r for r in server.requests if r["action"] == "next"][-1]
-    image = cv2.imdecode(
-        np.frombuffer(base64.b64decode(request["data"]["image"]), np.uint8), cv2.IMREAD_COLOR
+    build.assert_called_once_with(
+        model_path=config.model_path, backend="hf", task_key="vlnce", max_new_tokens=64, device="cpu"
     )
-    assert image.mean() == pytest.approx(204, abs=2)
+    assert policy.model is agent.engine.bundle.model
+    assert list(policy.parameters()) == list(policy.model.parameters())
+    assert not policy.model.training
+    assert policy.observation_fps == 4
 
 
-def test_arrival_latches_until_reset(policy, server) -> None:
-    server.reply = lambda data: prediction((0.2, 0, 0), stop=True)
-    policy.select_action(batch())
-    wait_until(lambda: policy.arrived)
-    assert not policy.select_action(batch()).any()
-    server.reply = lambda data: prediction((0.2, 0, 0))
+def test_predict_preserves_waypoints_and_rgb_channels(policy, runtime):
+    agent, _ = runtime
+    actions = policy.predict_action_chunk(batch())
+    torch.testing.assert_close(actions, torch.from_numpy(agent.waypoints).unsqueeze(0))
+    assert actions.shape == (1, 2, 3)
+    assert actions.dtype == torch.float32
+    assert agent.calls == [(TASK, "vlnce_traj")]
+    assert agent.frames[0].shape == (4, 5, 3)
+    assert agent.frames[0].dtype == np.uint8
+    np.testing.assert_array_equal(agent.frames[0][0, 0], [255, 128, 0])
+    actions.zero_()
+    assert agent.waypoints[0, 0] == pytest.approx(0.2)
+
+
+def test_first_waypoint_uses_fresh_inference_without_playback_queue(policy, runtime):
+    agent, _ = runtime
+    first = policy.select_action(batch())
+    agent.waypoints += 1
+    second = policy.select_action(batch())
+    torch.testing.assert_close(second, first + 1)
+    assert len(agent.frames) == len(agent.calls) == 2
+
+
+def test_history_lifetime_follows_task_and_episode(policy, runtime):
+    agent, _ = runtime
+    policy.predict_action_chunk(batch())
+    policy.predict_action_chunk(batch())
+    assert len(agent.frames) == 2
+    policy.drop_queued_actions()
+    assert len(agent.frames) == 2
+    policy.predict_action_chunk(batch("Turn left"))
+    assert agent.instruction == "Turn left"
+    assert len(agent.frames) == 1
     policy.reset()
-    assert not policy.arrived
-    policy.select_action(batch())
-    wait_until(lambda: policy.last_prediction is not None)
-    assert policy.select_action(batch())[0, 0] > 0
+    assert agent.frames == []
+    assert agent.instruction == ""
+    policy.predict_action_chunk(batch("Turn left"))
+    assert len(agent.frames) == 1
 
 
-def test_expired_prediction_stops(policy, server) -> None:
-    policy.config.waypoint_dt_s = 0.01
-    policy.select_action(batch())
-    wait_until(lambda: policy.last_prediction is not None)
-    time.sleep(0.02)
-    assert not policy.select_action(batch()).any()
-
-
-def test_disconnect_stops_without_reconnecting(policy, server) -> None:
-    policy.select_action(batch())
-    wait_until(lambda: policy.last_prediction is not None)
-    server.drop.set()
-    policy.select_action(batch())
-    wait_until(lambda: not policy.is_connected)
-    assert not policy.select_action(batch()).any()
-    assert server.actions().count("login") == 1
-
-
-def test_response_timeout_clears_motion(policy, server) -> None:
-    policy.config.response_timeout_s = 0.05
-    policy.select_action(batch())
-    wait_until(lambda: policy.last_prediction is not None)
-    release = threading.Event()
-    server.reply = lambda data: (release.wait(1), prediction((0.2, 0, 0)))[1]
-    try:
-        policy.select_action(batch())
-        wait_until(lambda: not policy.is_connected)
-        assert not policy.select_action(batch()).any()
-    finally:
-        release.set()
-
-
-def test_task_change_discards_inflight_reply(policy, server) -> None:
-    entered, release = threading.Event(), threading.Event()
-
-    def reply(data):
-        if data["instruction"] == INSTRUCTION:
-            entered.set()
-            assert release.wait(5)
-            return prediction((0.3, 0, 0), stop=True)
-        return prediction((0.1, 0, 0))
-
-    server.reply = reply
-    try:
-        policy.select_action(batch())
-        assert entered.wait(5)
-        assert not policy.select_action(batch("Turn left")).any()
-    finally:
-        release.set()
-    wait_until(lambda: policy.last_prediction is not None)
-    assert not policy.arrived
-    assert policy.instruction == "Turn left"
-    assert policy.select_action(batch("Turn left"))[0, 0].item() == pytest.approx(0.1)
-
-
-def test_close_joins_worker_and_can_restart(policy, server) -> None:
-    policy.select_action(batch())
-    wait_until(lambda: policy.last_prediction is not None)
-    worker = policy._worker
-    policy.close()
-    assert not worker.is_alive()
-    policy.select_action(batch())
-    wait_until(lambda: policy.last_prediction is not None)
-    assert server.actions().count("login") == 2
+def test_zero_waypoints_remain_zero_without_arrival_latch(policy, runtime):
+    agent, _ = runtime
+    agent.waypoints.fill(0)
+    assert not policy.predict_action_chunk(batch()).any()
+    agent.waypoints.fill(1)
+    assert policy.predict_action_chunk(batch()).all()
 
 
 @pytest.mark.parametrize(
     "image",
     [
-        torch.zeros(3, 48, 64),
-        torch.zeros(2, 3, 48, 64),
-        torch.zeros(1, 3, 48, 64, dtype=torch.uint8),
-        torch.full((1, 3, 48, 64), float("nan")),
-        torch.full((1, 3, 48, 64), 2.0),
+        torch.zeros(3, 4, 5),
+        torch.zeros(2, 3, 4, 5),
+        torch.zeros(1, 3, 0, 5),
+        torch.zeros(1, 3, 4, 5, dtype=torch.uint8),
+        torch.full((1, 3, 4, 5), float("nan")),
+        torch.full((1, 3, 4, 5), 2.0),
     ],
 )
-def test_rejects_bad_images(policy, image: torch.Tensor) -> None:
+def test_rejects_bad_images_before_observing(policy, runtime, image):
     with pytest.raises(ValueError):
-        policy.select_action({CAMERA: image, "task": [INSTRUCTION]})
+        policy.predict_action_chunk(batch(image=image))
+    assert not runtime[0].frames
 
 
-def test_requires_task(policy) -> None:
-    with pytest.raises(ValueError, match="navigation task"):
-        policy.select_action(batch(""))
+@pytest.mark.parametrize("task", [None, "", "  ", 3])
+def test_rejects_missing_instructions(policy, task):
+    with pytest.raises(ValueError, match="instruction"):
+        policy.predict_action_chunk(batch(task))
 
 
-def test_config_only_checkpoint_roundtrip(policy, tmp_path) -> None:
-    policy.save_pretrained(tmp_path)
-    restored = LightNavPolicy.from_pretrained(tmp_path)
-    assert restored.config.server_url == policy.config.server_url
-    assert restored.config.action_feature_names == ["x.vel", "y.vel", "theta.vel"]
-    pre, post = make_pre_post_processors(restored.config, pretrained_path=tmp_path)
-    assert pre(batch())[CAMERA].shape == (1, 3, 48, 64)
-    assert torch.equal(post(torch.zeros(1, 3)), torch.zeros(1, 3))
+@pytest.mark.parametrize(
+    "waypoints",
+    [np.zeros((1, 3)), np.zeros((2, 4)), np.full((2, 3), float("nan")), np.full((2, 3), float("inf"))],
+)
+def test_rejects_bad_model_outputs(policy, runtime, waypoints):
+    runtime[0].waypoints = waypoints
+    with pytest.raises(ValueError, match="invalid waypoints"):
+        policy.predict_action_chunk(batch())
+
+
+def test_model_errors_propagate(policy, runtime):
+    runtime[0].predict_waypoints = Mock(side_effect=RuntimeError("generation failed"))
+    with pytest.raises(RuntimeError, match="generation failed"):
+        policy.predict_action_chunk(batch())
+
+
+def test_horizon_mismatch_rejected(config, runtime):
+    runtime[0].H = 10
+    with pytest.raises(ValueError, match="checkpoint predicts 10"):
+        LightNavPolicy(config)
+
+
+def test_temporal_history_is_not_advertised_as_current_frame_inference(policy):
+    spec = policy.chunk_inference_spec()
+    assert not spec.current_observation_only
+    assert spec.retains_session_state
+    assert spec.prediction_steps == 2
+    with pytest.raises(ValueError, match="inference options"):
+        policy.predict_action_chunk(batch(), inference_delay=1)
+
+
+def test_model_device_and_processor_contract(policy, runtime):
+    policy.to(dtype=torch.float64)
+    pre, post = make_pre_post_processors(policy.config)
+    actions = post(policy.predict_action_chunk(pre(batch())))
+    assert next(policy.model.parameters()).dtype == torch.float64
+    assert runtime[0].engine.bundle.device == next(policy.model.parameters()).device
+    assert actions.shape == (1, 2, 3)
+    torch.testing.assert_close(actions, torch.from_numpy(runtime[0].waypoints).unsqueeze(0))
+
+
+def test_adapter_config_roundtrip_reloads_external_checkpoint(policy, runtime, tmp_path):
+    destination = tmp_path / "adapter"
+    policy.save_pretrained(destination)
+    assert {p.name for p in destination.iterdir()} == {"config.json"}
+    restored = LightNavPolicy.from_pretrained(destination)
+    assert restored.config.model_path == policy.config.model_path
+    assert runtime[1].call_count == 2
+    assert restored.config.action_feature_names == ["forward_m", "lateral_m", "yaw_rad"]
+    pre, post = make_pre_post_processors(restored.config, pretrained_path=destination)
+    assert post(restored.predict_action_chunk(pre(batch()))).shape == (1, 2, 3)
+
+
+def test_missing_runtime_explains_dependency_limitation(config, monkeypatch):
+    monkeypatch.setattr(modeling, "require_package", Mock(side_effect=ImportError("not installed")))
+    with pytest.raises(ImportError, match="upstream dependency pins"):
+        LightNavPolicy(config)
+
+
+def test_missing_model_path():
+    with pytest.raises(ValueError, match="model_path"):
+        LightNavPolicy(LightNavConfig())
+
+
+def test_nonexistent_model_path(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        LightNavPolicy(LightNavConfig(model_path=str(tmp_path / "missing")))
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"chunk_size": 0},
+        {"chunk_size": 1.5},
+        {"chunk_size": True},
+        {"max_new_tokens": 0},
+        {"n_obs_steps": 2},
+        {"input_features": {CAMERA: PolicyFeature(FeatureType.VISUAL, (1, 4, 5))}},
+    ],
+)
+def test_invalid_config(kwargs):
+    with pytest.raises(ValueError):
+        LightNavConfig(**kwargs)
+
+
+def test_real_upstream_loader_history_and_decoder_without_model_weights(tmp_path, monkeypatch):
+    # Optional source-level conformance check. Only replace GPU model construction;
+    # use the real loader, frame buffer, navigation prompt selection and decoder.
+    upstream = pytest.importorskip("lightnav.tracking")
+    centroids = np.zeros((2, 2, 3), dtype=np.float32)
+    centroids[1] = [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]
+    vocab = tmp_path / "traj_vocab"
+    vocab.mkdir()
+    np.save(vocab / "centroids_whole_chunk_K2_h2.npy", centroids)
+    (tmp_path / "eval_config.json").write_text(
+        '{"tasks":{"vlnce":{"traj_vocab_path":"traj_vocab","traj_vocab_K":2,"predict_horizon":2}}}'
+    )
+    bundle = SimpleNamespace(
+        model=torch.nn.Linear(1, 1), video_size=(4, 5), video_fps=4, num_history_frames=3
+    )
+    engine = SimpleNamespace(
+        bundle=bundle, reset_episode_state=Mock(), generate_from_frames=Mock(return_value=("<traj_1>", 1.0))
+    )
+    build_engine = Mock(return_value=(engine, bundle))
+    monkeypatch.setattr(upstream, "build_engine", build_engine)
+    monkeypatch.setattr(modeling, "build_tracking_agent", upstream.build_tracking_agent, raising=False)
+    monkeypatch.setattr(modeling, "require_package", Mock())
+    policy = LightNavPolicy(LightNavConfig(model_path=str(tmp_path), chunk_size=2))
+    for _ in range(4):
+        result = policy.predict_action_chunk(batch())
+    torch.testing.assert_close(result, torch.from_numpy(centroids[1]).unsqueeze(0))
+    frames, instruction = engine.generate_from_frames.call_args.args
+    assert frames.shape == (3, 3, 4, 5)
+    torch.testing.assert_close(frames[-1, :, 0, 0], torch.tensor([1.0, 128 / 255 * 2 - 1, -1.0]))
+    assert instruction == TASK
+    assert engine.generate_from_frames.call_args.kwargs["frame_ids"] == [1, 2, 3]
+    assert engine.generate_from_frames.call_args.kwargs["task_type"] == "vlnce_traj"
+    assert build_engine.call_args.kwargs["task_type"] == "vlnce"
+    policy.reset()
+    policy.predict_action_chunk(batch())
+    assert engine.generate_from_frames.call_args.kwargs["frame_ids"] == [0]
