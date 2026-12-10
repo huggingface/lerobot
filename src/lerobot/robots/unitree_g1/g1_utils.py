@@ -80,26 +80,6 @@ def get_gravity_orientation(quaternion: list[float] | np.ndarray) -> np.ndarray:
     return gravity_orientation
 
 
-def make_ort_session_options(
-    intra_op_num_threads: int | None = None, inter_op_num_threads: int | None = None
-):
-    """Build quiet ONNX Runtime SessionOptions, optionally capping the CPU thread pool.
-
-    These tiny MLP policies are latency-bound, not throughput-bound, so letting ORT grab
-    every core starves the real-time control loop / torch policy and causes stutter. Pass
-    1 intra + 1 inter thread for lowest-latency per-step inference.
-    """
-    import onnxruntime as ort
-
-    so = ort.SessionOptions()
-    so.log_severity_level = 3
-    if intra_op_num_threads is not None:
-        so.intra_op_num_threads = intra_op_num_threads
-    if inter_op_num_threads is not None:
-        so.inter_op_num_threads = inter_op_num_threads
-    return so
-
-
 class G1_29_JointArmIndex(IntEnum):
     # Left arm
     kLeftShoulderPitch = 15
@@ -199,3 +179,24 @@ class G1_29_JointIndex(IntEnum):
     kRightWristRoll = 26
     kRightWristPitch = 27
     kRightWristYaw = 28
+
+
+def _left_then_right(*joints: str) -> tuple[str, ...]:
+    return tuple(f"k{side}{joint}.q" for side in ("Left", "Right") for joint in joints)
+
+
+# Deploy order expected by the G1 checkpoints. Do not derive it from DDS indices:
+# changing a transport's ordering must not change the meaning of a trained model's weights.
+G1_LOCOMOTION_JOINTS = (
+    *_left_then_right("HipPitch", "HipRoll", "HipYaw", "Knee", "AnklePitch", "AnkleRoll"),
+    "kWaistYaw.q",
+    "kWaistRoll.q",
+    "kWaistPitch.q",
+)
+G1_POLICY_JOINTS = (
+    *G1_LOCOMOTION_JOINTS,
+    *_left_then_right(
+        "ShoulderPitch", "ShoulderRoll", "ShoulderYaw", "Elbow", "WristRoll", "WristPitch", "WristYaw"
+    ),
+)
+G1_OPTIONAL_WAIST_JOINTS = frozenset({"kWaistRoll.q", "kWaistPitch.q"})

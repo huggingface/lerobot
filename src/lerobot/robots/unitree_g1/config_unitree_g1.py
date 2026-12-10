@@ -65,17 +65,13 @@ class UnitreeG1Config(RobotConfig):
     # Compensates for gravity on the unitree's arms using the arm ik solver
     gravity_compensation: bool = False
 
-    # Controller class name, e.g. GrootLocomotionController / HolosomaLocomotionController /
-    # SonicWholeBodyController. None disables it.
-    controller: str | None = None
-
     embodiment: str = "g1_29"
 
     def __post_init__(self):
         super().__post_init__()
         spec = get_g1_embodiment(self.embodiment)
-        if self.controller in spec.unsupported_controllers:
-            raise ValueError(f"{self.controller} is not supported for {self.embodiment}")
+        if self.controller is not None and self.controller.type in spec.unsupported_controllers:
+            raise ValueError(f"{self.controller.type} is not supported for {self.embodiment}")
         if self.gravity_compensation and not spec.supports_gravity_compensation:
             raise ValueError(f"Gravity compensation is not implemented for {self.embodiment}")
         default_kp, default_kd = spec.default_gains()

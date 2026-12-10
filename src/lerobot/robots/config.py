@@ -18,6 +18,8 @@ from pathlib import Path
 
 import draccus
 
+from lerobot.controllers.configs import ControllerConfig
+
 
 @dataclass(kw_only=True)
 class RobotConfig(draccus.ChoiceRegistry, abc.ABC):
@@ -25,6 +27,9 @@ class RobotConfig(draccus.ChoiceRegistry, abc.ABC):
     id: str | None = None
     # Directory to store calibration file
     calibration_dir: Path | None = None
+    # The controller driving the robot's joints (`--robot.controller.type=...`), if any. The robot
+    # must expose `LowLevelControl` (see `lerobot.controllers`).
+    controller: ControllerConfig | None = None
 
     def __post_init__(self):
         if hasattr(self, "cameras") and self.cameras:
