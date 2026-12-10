@@ -216,6 +216,8 @@ class EvalConfig:
     # Cap each episode at this many steps (the env's own limit still applies when lower).
     # For quick end-to-end checks such as CI; success rates from capped episodes are not meaningful.
     max_episode_steps: int | None = None
+    # Measure select_action latency and peak CUDA allocation during simulated evaluation.
+    profile: bool = False
 
     def __post_init__(self) -> None:
         if self.recording_repo_id is not None and not self.recording:

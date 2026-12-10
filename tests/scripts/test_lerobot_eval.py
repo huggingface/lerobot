@@ -23,15 +23,19 @@ from torch import nn
 pytest.importorskip("datasets")
 
 from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.configs.default import EvalConfig
+from lerobot.configs.eval import EvalPipelineConfig
 from lerobot.datasets.io_utils import load_info
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.envs import make_env
 from lerobot.lerobot_types import TransitionKey
 from lerobot.policies import PreTrainedPolicy
+from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.flux3 import make_flux3_pre_post_processors
 from lerobot.processor import PolicyProcessorPipeline, ProcessorStep
 from lerobot.processor.factory import make_policy_processor_pipelines
-from lerobot.scripts.lerobot_eval import eval_policy_all, rollout
+from lerobot.scripts import lerobot_eval
+from lerobot.scripts.lerobot_eval import _InferenceTimer, eval_policy_all, rollout
 from lerobot.utils.constants import ACTION, OBS_STATE
 from tests.fixtures.toy_env import ToyEnvConfig
 from tests.policies.flux3.helpers import task_config
@@ -176,6 +180,91 @@ def test_rollout_reports_what_the_environment_measures():
     finally:
         env.close()
     assert result["metrics"]["tick"].tolist() == [[1.0, 2.0]]
+
+
+@pytest.mark.parametrize("device", ["cuda", "cuda:0"])
+@pytest.mark.parametrize("initialized", [False, True])
+def test_eval_profile_resets_only_an_initialized_cuda_allocator(monkeypatch, tmp_path, device, initialized):
+    class StopAtEnvironmentSetupError(Exception):
+        pass
+
+    def stop_at_environment_setup(*args, **kwargs):
+        raise StopAtEnvironmentSetupError
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: initialized)
+    reset_devices = []
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset_devices.append)
+    monkeypatch.setattr(lerobot_eval, "set_seed", lambda seed: None)
+    monkeypatch.setattr(lerobot_eval, "make_env", stop_at_environment_setup)
+    cfg = EvalPipelineConfig(
+        env=ToyEnvConfig(),
+        eval=EvalConfig(profile=True),
+        policy=ACTConfig(device=device),
+        output_dir=tmp_path,
+        tf32=None,
+    )
+
+    with pytest.raises(StopAtEnvironmentSetupError):
+        lerobot_eval.eval_main(cfg)
+
+    assert reset_devices == ([torch.device(device)] if initialized else [])
+
+
+@pytest.mark.parametrize(
+    ("device", "expected_sync"),
+    [
+        ("cpu", None),
+        ("cuda:1", ("cuda", (torch.device("cuda:1"),))),
+        ("mps", ("mps", ())),
+        ("xpu:1", ("xpu", (torch.device("xpu:1"),))),
+    ],
+)
+def test_inference_timer_synchronizes_the_policy_device(monkeypatch, device, expected_sync):
+    calls = []
+    for name, backend in (
+        ("cuda", torch.cuda),
+        ("mps", torch.mps),
+        ("xpu", torch.xpu),
+        ("accelerator", torch.accelerator),
+    ):
+
+        def synchronize(*args, name=name):
+            calls.append((name, args))
+
+        monkeypatch.setattr(backend, "synchronize", synchronize)
+
+    timer = _InferenceTimer(torch.device(device))
+    with timer.measure():
+        calls.append("select_action")
+
+    assert calls == (
+        ["select_action"] if expected_sync is None else [expected_sync, "select_action", expected_sync]
+    )
+
+
+def test_rollout_profiles_each_action_call_on_cpu():
+    timer = _InferenceTimer(torch.device("cpu"))
+    env = gym.vector.SyncVectorEnv([_TwoStepEnv])
+    preprocessor, postprocessor = make_policy_processor_pipelines([], [])
+    try:
+        rollout(
+            env,
+            _RecordingPolicy(),
+            env_preprocessor=PolicyProcessorPipeline(steps=[]),
+            env_postprocessor=PolicyProcessorPipeline(steps=[]),
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            seeds=[0],
+            inference_timer=timer,
+        )
+    finally:
+        env.close()
+    summary = timer.summary()
+    assert summary["device"] == "cpu"
+    assert summary["select_action_calls"] == 2
+    assert summary["mean_select_action_ms"] > 0
+    assert summary["peak_cuda_memory_bytes"] is None
 
 
 def _eval_all(env_cls) -> dict:
