@@ -245,6 +245,55 @@ lerobot-train \
 
 If you want to change `world_model_num_views` to a value other than 2, load the checkpoint with `strict=False` and reinitialize `model.video_predictor.predictor_embed` for the new `embed_dim`. All other predictor block weights (attention, MLP, norm, output projection) are camera-count-agnostic and can be reused from the pretrained checkpoint.
 
+## Export with torch.export
+
+`torch.export` cannot trace the stock Qwen3-VL vision tower, because it reads the image grid (`image_grid_thw`)
+into Python numbers. Export `VLAJEPAModel.predict_action`, which takes the Qwen3-VL processor tensors that
+`qwen_inputs` makes from a preprocessed batch, prepared as `predict_action_chunk` prepares it, and pass it grid
+data built once for the camera layout you deploy.
+
+```python
+import torch
+
+from lerobot.policies.common.qwen3_vision import Qwen3VisionGrid
+
+policy.eval()
+model = policy.model
+inputs = policy._prepare_model_inputs(batch, training=False)
+qwen_inputs = model.qwen_inputs(inputs["images"], inputs["instructions"])
+grid = Qwen3VisionGrid.build(model.qwen.model.model.visual, qwen_inputs["image_grid_thw"])
+keys = sorted(qwen_inputs)
+
+
+class Predict(torch.nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.qwen = model.qwen
+        self.action_model = model.action_model
+
+    def forward(self, state, noise, *tensors):
+        return model.predict_action(dict(zip(keys, tensors, strict=True)), state, noise=noise, vision_grid=grid)
+
+
+state = inputs.get("state")
+noise = torch.randn(len(inputs["images"]), policy.config.chunk_size, policy.config.action_dim)
+with torch.no_grad():
+    program = torch.export.export(Predict(model), (state, noise, *(qwen_inputs[key] for key in keys)), strict=False)
+```
+
+Call the program under `torch.no_grad()` too: it does not keep the `no_grad` of `predict_action`, so
+with autograd on it records the whole prediction for a backward pass.
+
+`Predict` holds only the Qwen3-VL model and the action head, the parts that predict actions, so the program
+leaves out the world model. The program refuses inputs whose image grid differs from the one `grid` was built
+for, and prompts without exactly `num_embodied_action_tokens_per_instruction` embodied action tokens. It keeps
+the batch size and prompt length it was exported with, and takes the starting `noise` as an input, so the caller
+draws it.
+
+The program's refusals are runtime asserts, and lowering can remove them: ExecuTorch's `to_executorch()` does,
+and a lowered program can then run a refused input with no error and wrong actions. So keep `grid.grid_thw`
+with a lowered program, and before each call check that `qwen_inputs["image_grid_thw"].tolist()` equals it.
+
 ---
 
 ## Citation
