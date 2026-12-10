@@ -212,7 +212,8 @@ class AbsoluteActionsProcessorStep(ProcessorStep):
         if anchor is None:
             raise RuntimeError(
                 "AbsoluteActionsProcessorStep needs the action_anchor a RelativeActionsProcessorStep writes; "
-                "postprocess the batch the preprocessor and the policy returned."
+                "postprocess the preprocessed batch with the policy output merged in, "
+                "post({**batch, **policy.predict_action_chunk(batch)})."
             )
         new_transition = transition.copy()
         action = new_transition.get(TransitionKey.ACTION)

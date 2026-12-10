@@ -25,7 +25,7 @@ from safetensors.torch import load_file, load_model
 from torch import Tensor
 from torch.nn import functional
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION
 from lerobot.utils.import_utils import _transformers_available, require_package
 
@@ -155,7 +155,7 @@ class NATVLAPolicy(PreTrainedPolicy):
         return cross_entropy + z_loss, {"cross_entropy": cross_entropy.item(), "z_loss": z_loss.item()}
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """The chunk's `chunk_size` actions, generated as whole NAT latents. With real-time chunking (the
         batch's RTC inputs), the chunk starts with the tokens of the previous chunk's actions that run during
         the inference delay, rounded up to whole latents."""

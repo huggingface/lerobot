@@ -49,7 +49,7 @@ else:
     sdpa_attention_forward = None
     PaliGemmaForConditionalGenerationWithPiGemma = None
 from lerobot.configs import PreTrainedConfig
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, NOISE, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
 
 from ..common.flow_matching import (
@@ -1425,7 +1425,7 @@ class PI05Policy(PreTrainedPolicy):
         return actions
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict a chunk of actions given environment observations.
 
         With MEM, the memorized cameras and/or state come as their ``memory_frames`` window

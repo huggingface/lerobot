@@ -39,7 +39,7 @@ from typing import Any, cast
 import torch
 from torch import Tensor, nn
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, NOISE, OBS_STATE, VIDEO_NOISE
 
 from ..checkpoint import SafetensorsCheckpoint
@@ -591,7 +591,7 @@ class Flux3Policy(PreTrainedPolicy):
         return out[ak][0].float() / cfg.action_scale
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Observation batch -> ``(B, chunk_size, action_dim)`` in the (normalized) action space of the dataset.
 
         ``noise`` is the starting action sample ``(B, action_dim, chunk_size)`` and ``video_noise`` the

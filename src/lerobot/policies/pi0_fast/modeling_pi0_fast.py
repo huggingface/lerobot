@@ -48,10 +48,9 @@ else:
     PiGemmaModel = None
     PaliGemmaForConditionalGenerationWithPiGemma = None
 
-from typing import Any
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import (
     ACTION,
     ACTION_TOKEN_MASK,
@@ -1213,7 +1212,7 @@ class PI0FastPolicy(PreTrainedPolicy):
         return actions_tensor
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict a chunk of actions given environment observations."""
         self.eval()
         # Prepare inputs

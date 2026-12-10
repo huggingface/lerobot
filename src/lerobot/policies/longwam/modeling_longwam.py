@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Self
 import torch
 from torch import Tensor, nn
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
 from lerobot.utils.import_utils import _diffusers_available, _transformers_available, require_package
 
@@ -206,7 +206,7 @@ class LongWAMPolicy(PreTrainedPolicy):
         )
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict from each camera's strided past window ``[B, T, 3, H, W]``, current frame last."""
         self.eval()
         cfg = self.config

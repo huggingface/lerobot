@@ -30,7 +30,7 @@ from transformers.cache_utils import Cache
 from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import (
     ACTION,
     NOISE,
@@ -2247,7 +2247,7 @@ class LingbotVLAV2Policy(PreTrainedPolicy):
         return True
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Run flow-matching denoising and return the canonical action chunk (B, chunk, max_action_dim).
 
         The output stays in the normalized canonical space; the policy postprocessor
