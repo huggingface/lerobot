@@ -71,6 +71,12 @@ class DM05Config(PreTrainedConfig):
     # Internal processor source. Normal training should rely on the checkpoint.
     processor_name_or_path: str | None = None
     image_keys: list[str] | None = None
+    robot_type: str | None = None
+    # OpenDM DM05-MEM uses past frames from one main camera, sampled at 1 FPS.
+    use_memory: bool = False
+    memory_image_key: str | None = None
+    memory_frames: int = 20  # Past frames; the current image stays in the normal camera prompt.
+    memory_stride: int = 25  # Dataset frames between history slots (25 for 25 FPS data).
     license: str | None = "gemma"
 
     n_bins: int = 256
@@ -178,6 +184,11 @@ class DM05Config(PreTrainedConfig):
             raise ValueError(f"DM05 uses exactly {DM05_STATE_BINS} state bins, got {self.n_bins}")
         if self.diffusion_steps <= 0:
             raise ValueError(f"diffusion_steps must be positive, got {self.diffusion_steps}")
+        if self.use_memory:
+            if not self.memory_image_key or not self.memory_image_key.startswith("observation.image"):
+                raise ValueError("DM05-MEM requires memory_image_key naming a LeRobot image feature.")
+            if self.memory_frames < 1 or self.memory_stride < 1:
+                raise ValueError("memory_frames and memory_stride must be positive.")
 
     def _validate_core_action_dim(self, core_action_dim: int | None) -> None:
         """Require the LeRobot adapter action dimension to match the core model."""
@@ -219,6 +230,8 @@ class DM05Config(PreTrainedConfig):
             )
         core_action_dim = self.core_config.get("action_dim") if isinstance(self.core_config, dict) else None
         self._validate_core_action_dim(core_action_dim)
+        if self.use_memory and self.memory_image_key not in self.input_features:
+            raise ValueError(f"DM05-MEM camera {self.memory_image_key!r} is absent from input_features.")
 
         if self.use_relative_actions:
             if state_shape[-1] != action_shape[-1]:
@@ -272,8 +285,16 @@ class DM05Config(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        return FrameSampler(Deltas(action=range(self.chunk_size)), drop_last=self.drop_n_last_frames)
+        deltas = Deltas(observation=self._memory_window(), action=range(self.chunk_size))
+        return FrameSampler(deltas, drop_last=self.drop_n_last_frames)
 
     @property
     def inference_deltas(self) -> Deltas:
-        return Deltas()
+        return Deltas(observation=self._memory_window())
+
+    def _memory_window(self) -> dict[str, range]:
+        """DM05-MEM reads ``memory_frames`` past frames of its main camera, ``memory_stride`` apart."""
+        if not self.use_memory:
+            return {}
+        assert self.memory_image_key is not None
+        return {self.memory_image_key: range(-self.memory_frames * self.memory_stride, 1, self.memory_stride)}
