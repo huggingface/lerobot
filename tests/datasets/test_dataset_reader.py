@@ -149,6 +149,23 @@ def test_get_item_values_are_correct(tmp_path, lerobot_dataset_factory):
     assert item_0["episode_index"].item() == 0
 
 
+def test_batched_video_reads_match_single_items(tmp_path, lerobot_dataset_factory):
+    """Decoding a whole batch grouped by video file returns exactly the per-item frames."""
+    built = lerobot_dataset_factory(root=tmp_path / "ds", total_episodes=4, total_frames=120, use_videos=True)
+    # Several frames per item, so each item owns a multi-frame slice of its file's decode.
+    delta = {key: [-2 / DEFAULT_FPS, 0.0] for key in built.meta.video_keys}
+    dataset = LeRobotDataset(DUMMY_REPO_ID, root=built.root, delta_timestamps=delta)
+
+    # Far-apart, unsorted, repeated and cross-episode indices in one batch.
+    indices = [97, 3, 55, 3, 119, 0, 61, 30]
+    batched = dataset.reader.get_items(indices)
+    for idx, item in zip(indices, batched, strict=True):
+        single = dataset.reader.get_item(idx)
+        assert item["index"].item() == idx
+        for key in built.meta.video_keys:
+            torch.testing.assert_close(item[key], single[key], rtol=0, atol=0)
+
+
 # ── Transforms ───────────────────────────────────────────────────────
 
 
