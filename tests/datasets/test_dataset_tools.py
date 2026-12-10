@@ -1745,7 +1745,7 @@ def test_convert_image_to_video_dataset_depth(tmp_path, empty_lerobot_dataset_fa
     )
 
     add_frames(source_dataset, num_frames=4)
-    source_dataset.save_episode()
+    source_dataset.save_episode(episode_metadata={"object_mass_kg": 0.25})
     source_dataset.finalize()
 
     # Source is an image dataset with the depth marker on the depth camera.
@@ -1782,6 +1782,7 @@ def test_convert_image_to_video_dataset_depth(tmp_path, empty_lerobot_dataset_fa
         )
 
     # Both cameras are now videos, and the depth marker survived the conversion.
+    assert video_dataset.meta.episodes[0]["custom/object_mass_kg"] == 0.25
     assert "observation.images.cam" in video_dataset.meta.video_keys
     assert "observation.images.depth" in video_dataset.meta.video_keys
     assert "observation.images.depth" in video_dataset.meta.depth_keys
