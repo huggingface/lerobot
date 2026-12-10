@@ -17,7 +17,8 @@
 """Tests for `lerobot.utils.rerun_visualization`, run against the installed `rerun-sdk`.
 
 Each test logs into a real recording saved to an `.rrd` file, and checks what Rerun stored in it.
-`rerun-sdk` has no upper bound, so these tests are what catch a release that breaks `log_rerun_data`.
+The `viz` extra allows `rerun-sdk` releases that are not out yet, so these tests are what catch a release
+that breaks `log_rerun_data`: the daily latest-deps job runs them against each new one.
 """
 
 import warnings
