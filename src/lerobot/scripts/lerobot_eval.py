@@ -52,6 +52,7 @@ You can learn about the CLI options for this script in the `EvalPipelineConfig` 
 import concurrent.futures as cf
 import json
 import logging
+import math
 import threading
 import time
 from collections import defaultdict
@@ -286,6 +287,8 @@ def rollout(
     max_steps = env.call("_max_episode_steps")[0]
     if max_episode_steps is not None:
         max_steps = min(max_steps, max_episode_steps)
+    if max_steps == math.inf:
+        raise ValueError("The env's episodes never end: set --eval.max_episode_steps to evaluate it")
     # Sim envs already return observations with LeRobot keys; other envs return their own format.
     prepare_observation = (
         prepare_canonical_observation

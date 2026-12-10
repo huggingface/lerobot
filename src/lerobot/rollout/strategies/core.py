@@ -82,6 +82,9 @@ class RolloutStrategy(abc.ABC):
 
     Every autonomous motor tick must use :func:`send_next_action`, including
     ticks spent holding or interpolating; see its dispatch contract below.
+
+    A sim robot ignores actions once its episode ends, until :meth:`_start_episode`
+    starts the next one. A strategy that keeps running is responsible for calling it.
     """
 
     def __init__(self, config: RolloutStrategyConfig) -> None:
@@ -182,10 +185,13 @@ class RolloutStrategy(abc.ABC):
             hw.robot_wrapper.hold()
             self._require_engine().acknowledge_hold()
 
-    def _start_episode(self, robot: ThreadSafeRobot, timer: CycleTimer) -> None:
+    def _start_episode(
+        self, robot: ThreadSafeRobot, timer: CycleTimer, resume_allowed: Callable[[], bool] | None = None
+    ) -> None:
         """Start a new episode with a fresh policy: no hidden state, no queued actions.
 
-        A sim robot also resets its environment. Call it from the control loop.
+        A sim robot also resets its environment. Call it from the control loop. Strategies with
+        operator-controlled phases supply their current permission to resume the policy.
         """
         engine = self._require_engine()
         start_episode(robot.inner)
@@ -193,7 +199,8 @@ class RolloutStrategy(abc.ABC):
         self._require_interpolator().reset()
         # As at start-up, the interpolator needs two inference ticks to refill; don't report them as slow.
         timer.restart()
-        engine.resume()
+        if resume_allowed is None or resume_allowed():
+            engine.resume()
 
     @contextlib.contextmanager
     def _pause_for_recording(

@@ -243,9 +243,10 @@ The config declares what the engine arranges on the strategy's behalf, so nothin
 | `dataset_mode`                  | `"none"` (default) rejects `--dataset.*` flags, `"optional"` records when they are given, `"required"` makes `--dataset.repo_id` mandatory |
 | `requires_teleop`               | Makes `--teleop.type` mandatory                                                                                                            |
 | `supports_interactive`          | Allows `--interactive=true`; `run()` must then honour the restartable contract documented on `RolloutStrategy`                             |
-| `supports_sim_robot`            | Allows `--robot.type=sim`; `run()` must then start a new episode whenever one ends (see `lerobot.robots.sim_robot`)                        |
 | `requires_streaming_encoding()` | Return `True` when frames are written from inside the control loop: `--dataset.streaming_encoding` is forced on                            |
 | `extra_dataset_features()`      | Strategy-owned dataset columns (DAgger's `intervention`, for instance); every recorded frame must carry them                               |
+
+A sim robot (`--robot.type=sim`) ignores actions once its episode ends, until `self._start_episode(...)` starts the next one. A strategy that should keep running calls it then, after ending its recorded episode, as the base, episodic and DAgger strategies do.
 
 Name the distribution `lerobot_strategy_<name>` and `lerobot-rollout` imports the package before parsing the CLI — only its `__init__.py` runs, so import the config there. A package with any other name is loaded, submodules included, with `--strategy.discover_packages_path=<package>`. The strategy's dataclass fields become `--strategy.*` flags:
 
