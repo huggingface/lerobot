@@ -23,9 +23,11 @@ from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, TypeVar, Unpack
 
+import torch
 from huggingface_hub import hf_hub_download, save_torch_state_dict
 from huggingface_hub.constants import SAFETENSORS_INDEX_FILE, SAFETENSORS_SINGLE_FILE
 from huggingface_hub.errors import EntryNotFoundError
+from packaging.version import Version
 from safetensors.torch import load_file, load_model as load_model_as_safetensor
 from torch import Tensor, nn
 
@@ -332,6 +334,12 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         checkpoint through its keys, shapes and tensors without creating a temporary file.
         """
         device = resolve_safetensors_device(map_location)
+        if device.partition(":")[0] == "mps" and Version(torch.__version__) < Version("2.14.0"):
+            # Older MPS-to-CPU casting copies can corrupt checkpoint values:
+            # https://github.com/pytorch/pytorch/issues/189563
+            # Limit the workaround to this copy loader; other loaders use the shared
+            # device resolver for final placement rather than a temporary read device.
+            device = "cpu"
         if len(checkpoint.files) == 1:
             missing_keys, unexpected_keys = load_model_as_safetensor(
                 model, str(checkpoint.files[0]), strict=strict, device=device
