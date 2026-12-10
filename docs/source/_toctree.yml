@@ -125,6 +125,8 @@
 - sections:
   - local: inference
     title: Policy Deployment (lerobot-rollout)
+  - local: composite_policies
+    title: Composite Autonomous Policies
   - local: remote_inference
     title: Remote Inference
   - local: rtc
