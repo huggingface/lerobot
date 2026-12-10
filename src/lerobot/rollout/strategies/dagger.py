@@ -88,6 +88,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # DAgger state machine
 # ---------------------------------------------------------------------------
+TELEOP_PAUSE_S = 3  # delay requested by @sattyamjjain
 
 
 class DAggerPhase(enum.Enum):
@@ -367,7 +368,6 @@ class DAggerStrategy(RolloutStrategy):
     # ------------------------------------------------------------------
     # run HIL episodically where it records everything
     # ------------------------------------------------------------------
-
     def _run_episodic(self, ctx: RolloutContext) -> None:
         """follow episodic with DAgger phases"""
 
@@ -384,7 +384,7 @@ class DAggerStrategy(RolloutStrategy):
         task_str = cfg.dataset.single_task if cfg.dataset else cfg.task
         timer = CycleTimer(cfg.fps, interpolator.multiplier)
         play_sounds = cfg.play_sounds
-        record_stride = max(1, cfg.interpolation_multiplier)
+        correction_stride = interpolator.multiplier
         episode_time_s = dataset_cfg.episode_time_s
 
         fps = cfg.fps
@@ -418,15 +418,14 @@ class DAggerStrategy(RolloutStrategy):
                     timer.restart()
 
                     episode_interventions = 0
-                    # correction_tick = 0
 
                     # reset this each time
                     rerecord_occurred_during_main_loop = False
 
                     # per episode last_action and ticks (strides stay the same, instantiated earlier)
-                    # NOTE: used for pause phase, can use for rewinding phase
                     last_action: RobotAction | None = None
-                    record_tick = 0
+
+                    correction_tick = 0
 
                     # breaking condition per episode loop (besides previous stop_recording and shutdown events only)
                     episode_deadline = time.perf_counter() + episode_time_s
@@ -443,7 +442,6 @@ class DAggerStrategy(RolloutStrategy):
                         # loop_start = time.perf_counter()
                         self._tick(timer, new_cycle=interpolator.needs_new_action())
 
-                        # keyboard event handler for "_DAGGER_TRANSITIONS"
                         transition = events.consume_transition()
 
                         if transition is not None:
@@ -455,24 +453,24 @@ class DAggerStrategy(RolloutStrategy):
                                 last_action = None
                             if new_phase == DAggerPhase.CORRECTING:
                                 episode_interventions += 1
+                                correction_tick = 0  # each intervention opens with a recorded frame
 
-                        #
                         obs = robot.get_observation()
 
                         # phase handling:
                         phase = events.phase
 
                         if phase == DAggerPhase.CORRECTING:
-                            # arrow key functionality should be listened for here BUT NOT BE ALLOWED (confusing)
+                            # arrow key (ep control) functionality should be listened for here BUT NOT BE ALLOWED
                             if events.exit_early.is_set():
                                 logger.info(
                                     "Cannot break during CORRECTING phase, transition to PAUSED phase"
-                                )  # TODO: make cli more specific
+                                )
                                 events.exit_early.clear()
                             if events.rerecord_episode.is_set():
                                 logger.info(
                                     "Cannot re-record during CORRECTING phase, transition to PAUSED phase"
-                                )  # TODO: make cli more specific
+                                )
                                 events.rerecord_episode.clear()
 
                             obs_processed = ctx.processors.robot_observation_processor(obs)
@@ -484,25 +482,26 @@ class DAggerStrategy(RolloutStrategy):
                                 (processed_teleop, obs)
                             )
                             robot.send_action(robot_action_to_send)
-
                             last_action = robot_action_to_send
 
                             # create data frame and add to episode
                             self._log_telemetry(
                                 obs_processed, robot_action_to_transition(processed_teleop), ctx.runtime
                             )
-                            if record_tick % record_stride == 0:
+                            if correction_tick % correction_stride == 0:
+                                # print(f"CORR RECORDED correction_tick={correction_tick}")  # DEBUG
                                 obs_frame = build_dataset_frame(features, obs_processed, prefix=OBS_STR)
                                 action_frame = build_dataset_frame(features, processed_teleop, prefix=ACTION)
-                                frame = {
-                                    **obs_frame,
-                                    **action_frame,
-                                    "task": task_str,
-                                    "intervention": np.array([True], dtype=bool),
-                                }
-                                dataset.add_frame(frame)
+                                dataset.add_frame(
+                                    {
+                                        **obs_frame,
+                                        **action_frame,
+                                        "task": task_str,
+                                        "intervention": np.array([True], dtype=bool),
+                                    }
+                                )
 
-                            record_tick += 1
+                            correction_tick += 1
 
                         elif phase == DAggerPhase.PAUSED:
                             # arrow key functioning enabled during this phase
@@ -523,15 +522,10 @@ class DAggerStrategy(RolloutStrategy):
                                     robot.hold()
                                 else:
                                     robot.send_action(last_action)
-                            # else:
-                            #     logger.info("Invalid last_action, breaking out of the loop.")
-                            #     break
 
                         else:  # defaults to AUTONOMOUS ... TODO: should be explicit???
-                            # stop the teleop at the same place TODO: return to home?
-                            # this is done to prevent the teleoperator just dropping onto the table and breaking hardware
                             if teleop_supports_feedback(teleop):
-                                teleop.enable_torque()
+                                teleop.enable_torque()  # this is done to prevent the teleoperator just dropping onto the table and breaking hardware
 
                             # arrow key functioning enabled during this phase
                             # break out of recording loop via right arrow key
@@ -546,43 +540,45 @@ class DAggerStrategy(RolloutStrategy):
                                 events.rerecord_episode.clear()
                                 break
 
-                            # NOTE: this uses a different function for getting obs_processed specifically because of RTC i think
                             obs_processed = self._process_observation_and_notify(ctx.processors, obs)
 
-                            #
                             if self._handle_warmup(cfg.use_torch_compile, timer):
                                 logger.info("Running warmup")
                                 continue
 
-                            # obs sent to inference engine and then robot all-in-one
-                            #   (calls "ctx.hardware.robot_wrapper.send_action(processed))
-                            # action_dict = send_next_action(obs_processed, obs, ctx, interpolator)
+                            # AUTONOMOUS branch: gate on the interpolator, not a counter
                             step = send_next_action(obs_processed, obs, ctx, interpolator, timer)
                             if step is not None:
                                 action_dict = transition_to_robot_action(step)
                                 self._log_telemetry(obs_processed, step, ctx.runtime)
                                 last_action = ctx.processors.robot_action_processor((action_dict, obs))
-
-                                if record_tick % record_stride == 0:
+                                # print(f"AUTO emitted={interpolator.emitted_policy_action} pan={action_dict['shoulder_pan.pos']:.3f}")  # DEBUG
+                                if interpolator.emitted_policy_action:
                                     obs_frame = build_dataset_frame(features, obs_processed, prefix=OBS_STR)
                                     action_frame = build_dataset_frame(features, action_dict, prefix=ACTION)
-                                    frame = {
-                                        **obs_frame,
-                                        **action_frame,
-                                        "task": engine.dispatched_task,
-                                        "intervention": np.array([False], dtype=bool),
-                                    }
-                                    dataset.add_frame(frame)
-                                record_tick += 1
+                                    dataset.add_frame(
+                                        {
+                                            **obs_frame,
+                                            **action_frame,
+                                            "task": engine.dispatched_task,
+                                            "intervention": np.array([False], dtype=bool),
+                                        }
+                                    )
 
                             engine.pump_query(obs_processed)
 
                         timer.wait()
 
                     # end of recording loop
+
+                    # if loop stops, prevent leader from going limp and falling onto operating surface
+                    if teleop_supports_feedback(teleop):
+                        teleop.enable_torque()
+
                     logger.info(
                         f"End of recording loop for episode {recorded_episodes + 1}"
                     )  # TODO: define standard convention for episode counting
+
                     logger.info(f"Interventions: {episode_interventions}")
                     timer.log_episode_summary(f"episode {recorded_episodes}")
 
@@ -596,9 +592,10 @@ class DAggerStrategy(RolloutStrategy):
 
                         # add warning for user sattyamjjain in issues/4626 thread
                         logger.warning(
-                            "\n\n\nMoving teleoperation (leader) arm, REMOVE HANDS FROM DEVICE, CHECK THAT SPACE IS CLEAR.\n\nWaiting 10 seconds...\n\n"
+                            "\n\n\nMoving teleoperation (leader) arm, REMOVE HANDS FROM DEVICE, CHECK THAT SPACE IS CLEAR.\n\nWaiting %s seconds...\n\n",
+                            TELEOP_PAUSE_S,
                         )
-                        time.sleep(10)
+                        time.sleep(TELEOP_PAUSE_S)
 
                         teleop_smooth_move_to(teleop, home_pos, duration_s=5)
                         teleop.disable_torque()
@@ -648,8 +645,6 @@ class DAggerStrategy(RolloutStrategy):
                 # NOTE: this variable set here but still checks for CLI arg --dataset.push_to_hub=T/F in teardown()
                 self._needs_push.set()
 
-    # copied mostly from episodic.py, meant to allow teleop usage for resetting the environment between episodes
-    # arguably should be named something like "_teleop_reset_loop()"?
     def _reset_loop(
         self,
         ctx: RolloutContext,
@@ -663,6 +658,8 @@ class DAggerStrategy(RolloutStrategy):
         display_compressed: bool,
         timer: CycleTimer | None = None,
     ) -> bool:
+        "borrowed from episodic.py, meant to allow teleop usage for resetting the environment between episodes"
+
         logger.info(f"Starting reset loop, running for {control_time_s} seconds...")
 
         processors = ctx.processors
@@ -1140,9 +1137,10 @@ class DAggerStrategy(RolloutStrategy):
 
                 # add warning for user sattyamjjain in issues/4626 thread
                 logger.warning(
-                    "\n\n\nMoving teleoperation (leader) arm, REMOVE HANDS FROM DEVICE, CHECK THAT SPACE IS CLEAR.\n\nWaiting 10 seconds...\n\n"
+                    "\n\n\nMoving teleoperation (leader) arm, REMOVE HANDS FROM DEVICE, CHECK THAT SPACE IS CLEAR.\n\nWaiting %s seconds...\n\n",
+                    TELEOP_PAUSE_S,
                 )
-                time.sleep(10)
+                time.sleep(TELEOP_PAUSE_S)
 
                 teleop_smooth_move_to(teleop, prev_action)
 
@@ -1164,6 +1162,11 @@ class DAggerStrategy(RolloutStrategy):
 
             # unlock the teleop for human control
             if teleop_supports_feedback(teleop):
+                logger.warning(
+                    "\n\n\nTELEOP (leader) TORQUE RELEASES IN %s SECONDS, HOLD THE ARM NOW.\n\n",
+                    TELEOP_PAUSE_S,
+                )
+                time.sleep(TELEOP_PAUSE_S)
                 teleop.disable_torque()
 
         elif old_phase == DAggerPhase.CORRECTING and new_phase == DAggerPhase.PAUSED:
