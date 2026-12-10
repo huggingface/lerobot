@@ -173,3 +173,25 @@ def test_steps_are_shown_at_most_viewer_fps_and_resets_always(monkeypatch):
         np.testing.assert_array_equal(image.image, env.latest.obs["observation.image"][0])
     finally:
         env.close()
+
+
+def test_an_envhub_scene_is_the_repository_envs_own_or_empty():
+    import gymnasium as gym
+
+    from lerobot.sim.integrations import envhub
+
+    class SceneEnv(gym.Env):
+        action_space = gym.spaces.Box(-1, 1, (1,))
+        observation_space = gym.spaces.Box(-1, 1, (1,))
+
+        def scene_meshes(self):
+            return {"box": trimesh.creation.box()}
+
+        def scene_poses(self):
+            return {"box": np.array([0.0, 0.0, 0.1, 1.0, 0.0, 0.0, 0.0])}
+
+    wrapped = gym.wrappers.OrderEnforcing(SceneEnv())
+    assert set(envhub.scene_meshes(wrapped)) == {"box"}
+    assert envhub.scene_poses(wrapped)["box"][2] == 0.1
+    assert envhub.scene_meshes(gym.Env()) == {}
+    assert envhub.scene_poses(gym.Env()) == {}
