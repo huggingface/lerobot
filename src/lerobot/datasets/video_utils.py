@@ -917,9 +917,7 @@ class _CameraEncoderThread(threading.Thread):
             # Get stats and put on result queue
             if frame_count >= 2:
                 stats = stats_tracker.get_statistics()
-                # RunningQuantileStats counts individual pixels, but aggregate_feature_stats
-                # weights episodes by count. Use frame count to match the file-based path
-                # (compute_episode_stats) which stores len(frame_paths). See #5370.
+                # Episode aggregation weights by frames, not pixels.
                 stats["count"] = np.array([frame_count])
                 self.result_queue.put(("ok", stats))
             else:
