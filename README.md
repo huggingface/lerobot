@@ -118,7 +118,7 @@ For detailed policy setup guides, see the [Policy Documentation](https://hugging
 
 ### Third-Party Policies
 
-Beyond the natively supported policies, the community maintains plugins for other policies, such as DiTFlow and SeGo-WAM.
+Beyond the natively supported policies, the community maintains plugins for other policies, such as ACTSmooth, OpenVLA-OFT, TurboVLA, DiTFlow and SeGo-WAM.
 
 Plugins are auto-discovered by package name: LeRobot imports any installed package prefixed with `lerobot_policy_`. Install one and use the `type` it registers straight from the CLI:
 
