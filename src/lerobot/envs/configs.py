@@ -181,6 +181,8 @@ _REFERENCE_INSTRUCTIONS = {
     "AlohaInsertion-v0": "Insert the peg into the socket.",
     # lerobot/pusht
     "PushT-v0": "Push the T-shaped block onto the T-shaped target.",
+    # clickpclick/modo-pusht-expert-lerobot-pixels and clickpclick/modo-pusht-expert-lerobot
+    "ModoPushT-v0": "Push the T-shaped block into the target zone.",
 }
 
 
@@ -235,6 +237,62 @@ class PushtEnvConfig(EnvConfig):
     def sim_settings(self) -> dict[str, Any]:
         instruction = self.instruction or (_REFERENCE_INSTRUCTIONS.get(self.task) if self.task else None)
         return _gym_settings(self, "position", ("agent.x", "agent.y"), ("agent.x", "agent.y"), instruction)
+
+
+@EnvConfig.register_subclass("modo")
+@dataclass
+class ModoEnvConfig(EnvConfig):
+    """Modo Push-T, a MuJoCo Push-T task from the `modo-sim` package (https://github.com/CLICKPCLICK/modo-sim).
+
+    Its observations, 50 Hz control rate and position actions match the Modo LeRobot datasets.
+    """
+
+    task: str | None = "ModoPushT-v0"
+    fps: int = 50
+    episode_length: int = 300
+    # pixels, pixels_agent_pos, environment_state_agent_pos or pixels_environment_state_agent_pos.
+    obs_type: str = "pixels_agent_pos"
+    # position: the pusher's target in [-1, 1] (the datasets' `action`); delta: a move (`action_delta`).
+    action_mode: str = "position"
+    render_mode: str = "rgb_array"
+    observation_width: int = 128
+    observation_height: int = 128
+    # Share of the target the block must cover for success.
+    success_coverage: float = 0.95
+    # Language prompt for language-conditioned policies; None uses the task's reference dataset's.
+    instruction: str | None = None
+
+    def __post_init__(self):
+        obs_types = (
+            "pixels",
+            "pixels_agent_pos",
+            "environment_state_agent_pos",
+            "pixels_environment_state_agent_pos",
+        )
+        if self.obs_type not in obs_types:
+            raise ValueError(f"Unsupported obs_type {self.obs_type!r}; expected one of {obs_types}")
+        if self.action_mode not in ("position", "delta"):
+            raise ValueError(f"Unsupported action_mode {self.action_mode!r}; expected 'position' or 'delta'")
+
+    @property
+    def gym_kwargs(self) -> dict:
+        return {
+            "obs_type": self.obs_type,
+            "action_mode": self.action_mode,
+            "render_mode": self.render_mode,
+            "observation_width": self.observation_width,
+            "observation_height": self.observation_height,
+            "success_coverage": self.success_coverage,
+            "max_episode_steps": self.episode_length,
+        }
+
+    def sim_settings(self) -> dict[str, Any]:
+        instruction = self.instruction or (_REFERENCE_INSTRUCTIONS.get(self.task) if self.task else None)
+        return {
+            "type": "modo",
+            "task": self.task,
+            "kwargs": {"gym_kwargs": self.gym_kwargs, "instruction": instruction},
+        }
 
 
 @dataclass

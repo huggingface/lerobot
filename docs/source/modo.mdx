@@ -1,0 +1,75 @@
+# Modo Push-T
+
+<Tip>
+  The commands below run the simulator locally. To keep its dependencies away
+  from your policy's, serve it instead with `lerobot-env-server
+  --config_path=docker/sim/configs/modo.yaml --docker=true` and add
+  `--env.server.endpoint=tcp/127.0.0.1:7448` to the command (see [Simulation: local or served](./simulation)).
+</Tip>
+
+Modo (`modo-sim`) is an open-source MuJoCo Push-T simulator with a Gymnasium API: a round pusher moves a T-shaped block on a table with Coulomb friction until the block covers a fixed target. It runs on a CPU, is deterministic for a given seed, and ships solved expert demonstrations as LeRobot datasets, so a policy can be trained and evaluated on the same simulator.
+
+- GitHub: [CLICKPCLICK/modo-sim](https://github.com/CLICKPCLICK/modo-sim) (Apache-2.0)
+- Datasets: [clickpclick/modo-pusht](https://huggingface.co/datasets/clickpclick/modo-pusht) (raw episodes); in LeRobot format, `clickpclick/modo-pusht-expert-lerobot-pixels` (image and pusher position) and `clickpclick/modo-pusht-expert-lerobot` (with the full simulator state as well)
+
+![Modo Push-T rollout](https://raw.githubusercontent.com/CLICKPCLICK/modo-sim/main/demo_rollout.gif)
+
+## Available tasks
+
+| Task           | Episode length    | Success                                     |
+| -------------- | ----------------- | ------------------------------------------- |
+| `ModoPushT-v0` | 300 steps (6 s)   | the block covers at least 95% of the target |
+
+Unlike gym-pusht's 2-D Push-T, the block slides with table friction in MuJoCo, the control rate is 50 Hz rather than 10 Hz, and the pusher's target position is normalised to [-1, 1] rather than given in pixels.
+
+## Installation
+
+`modo-sim` is installed from GitHub, next to LeRobot:
+
+```bash
+pip install "lerobot[dataset]" "modo-sim @ git+https://github.com/CLICKPCLICK/modo-sim"
+```
+
+Rendering uses MuJoCo's offscreen renderer; on a headless machine set `MUJOCO_GL=egl` (or `osmesa`).
+
+## Evaluation
+
+```bash
+MUJOCO_GL=egl lerobot-eval \
+  --policy.path=<your checkpoint> \
+  --env.type=modo \
+  --eval.n_episodes=50 --eval.batch_size=10 \
+  --output_dir=outputs/eval_modo
+```
+
+`info["metrics"]` reports the target `coverage` and `iou` of each episode at its last step, in `eval_info.json`, next to the success rate.
+
+### Policy inputs and outputs
+
+| Key                             | Shape         | Content                                                                         |
+| ------------------------------- | ------------- | ------------------------------------------------------------------------------- |
+| `observation.image`             | (128, 128, 3) | overhead camera, `uint8`                                                        |
+| `observation.state`             | (2,)          | pusher x, y in metres                                                           |
+| `observation.environment_state` | (11,)         | pusher x, y, vx, vy; block x, y, cos yaw, sin yaw, vx, vy, yaw rate (optional) |
+| `action`                        | (2,)          | pusher target in [-1, 1]; the workspace spans ±0.315 m                          |
+
+`--env.obs_type` selects the observations: `pixels_agent_pos` (default), `pixels`, `environment_state_agent_pos` or `pixels_environment_state_agent_pos`. `--env.action_mode=delta` switches to moves of up to 0.02 m per step (the datasets' `action_delta`). `--env.success_coverage` changes the success threshold (0.95 by default).
+
+## Training
+
+The LeRobot datasets have the env's keys, units, action convention and fps, so a policy trained on them is evaluated as is. From images and the pusher position, the env's default observations:
+
+```bash
+MUJOCO_GL=egl lerobot-train \
+  --dataset.repo_id=clickpclick/modo-pusht-expert-lerobot-pixels \
+  --policy.type=diffusion \
+  --env.type=modo \
+  --env_eval_freq=20000 --eval.n_episodes=50 --eval.batch_size=10 \
+  --output_dir=outputs/train/diffusion_modo
+```
+
+Both datasets hold the same 1,000 episodes of a privileged scripted expert (95.8% of them solved), at 50 fps: 128x128 video, the pusher position, position and delta (`action_delta`) actions, reward, coverage and success. `clickpclick/modo-pusht-expert-lerobot` adds the full 11-D state as `observation.environment_state`. A policy reads every observation of its dataset, so evaluate a policy trained on it with `--env.obs_type=pixels_environment_state_agent_pos`.
+
+## Reference results
+
+Modo's own Diffusion Policy re-implementation (position actions, 100k steps on one T4 GPU) solves 92% of 100 unseen seeds, with 0.95 mean final coverage; see the [Modo README](https://github.com/CLICKPCLICK/modo-sim#diffusion-policy). A LeRobot checkpoint with its `lerobot-eval` result will be added here.

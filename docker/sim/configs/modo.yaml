@@ -1,0 +1,15 @@
+# Settings left out (fps, control mode, component names, robot type) come from the integration's sim_settings().
+deployment: modo
+sim:
+  type: modo
+  task: ModoPushT-v0
+  kwargs:
+    gym_kwargs:
+      obs_type: pixels_agent_pos
+      action_mode: position
+      render_mode: rgb_array
+      observation_width: 128
+      observation_height: 128
+      success_coverage: 0.95
+      max_episode_steps: 300
+    instruction: Push the T-shaped block into the target zone.

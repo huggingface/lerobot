@@ -145,6 +145,8 @@
     title: LIBERO-plus
   - local: metaworld
     title: Meta-World
+  - local: modo
+    title: Modo Push-T
   - local: robotwin
     title: RoboTwin 2.0
   - local: robocasa
