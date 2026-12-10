@@ -46,7 +46,7 @@ import pyarrow.parquet as pq
 from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.errors import RevisionNotFoundError
 
-from lerobot.__version__ import __version__
+from lerobot import __version__
 from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE
 from lerobot.utils.io_utils import load_json, write_json
 
@@ -455,6 +455,11 @@ def _get_scores_path(dataset: LeRobotDataset, name: str, *, download: bool, toke
     searched = str(path)
     if download:
         root = Path(dataset.root)
+        subfolder = dataset.meta.subfolder
+        if subfolder:
+            # The local copy of the repository, which holds the dataset in its subfolder.
+            root = root.parents[subfolder.count("/")]
+        path_in_repo = path.relative_to(root).as_posix()
         in_snapshot = root.parent.name == "snapshots" and root.is_relative_to(HF_LEROBOT_HUB_CACHE)
         location = {"cache_dir": HF_LEROBOT_HUB_CACHE} if in_snapshot else {"local_dir": root}
         revision = root.name if in_snapshot else dataset.revision
@@ -463,12 +468,12 @@ def _get_scores_path(dataset: LeRobotDataset, name: str, *, download: bool, toke
                 dataset.repo_id,
                 repo_type="dataset",
                 revision=revision,
-                allow_patterns=[f"{SCORES_DIR}/{path.name}"],
+                allow_patterns=[path_in_repo],
                 token=token,
                 **location,
             )
         )
-        path = downloaded_root / SCORES_DIR / path.name
+        path = downloaded_root / path_in_repo
         searched += f" or hf://datasets/{dataset.repo_id} at revision {revision}"
     if not path.is_file():
         raise FileNotFoundError(
@@ -534,6 +539,55 @@ def load_scores(
             filters=filters,
         )
     return scores.select_columns(requested)
+
+
+def load_episode_scores(
+    dataset: LeRobotDataset,
+    name: str,
+    episode_index: int,
+    columns: Sequence[str] | None = None,
+    *,
+    download: bool = True,
+    token: str | bool | None = None,
+) -> dict[str, np.ndarray]:
+    """Load one episode of a score, with one value per frame, for plotting.
+
+    Args:
+        dataset: Dataset the score belongs to.
+        name: Score name.
+        episode_index: Global episode to read, within the dataset view.
+        columns: Score columns to load. Defaults to every column except ``index``,
+            ``episode_index`` and ``frame_index``.
+        download: Download the named Parquet file if absent locally. Set to ``False`` for
+            local-only reads.
+        token: Optional authentication token for the download.
+
+    Returns:
+        Each column's values as a float array of the episode's length, indexed by frame
+        index. NaN marks frames without a value.
+
+    Raises:
+        FileNotFoundError: If the score is neither local nor, with ``download``, on the Hub.
+        ValueError: If the score has no such column.
+    """
+    path = _get_scores_path(dataset, name, download=download, token=token)
+    available = [column for column in _read_schema(path).names if column not in RESERVED_COLUMNS]
+    columns = available if columns is None else list(columns)
+    unknown = [column for column in columns if column not in available]
+    if unknown:
+        raise ValueError(f"Score {name!r} has no column {unknown}; it has {available}")
+
+    rows = load_scores(
+        dataset, name, ["frame_index", *columns], episodes=[episode_index], download=download, token=token
+    )
+    rows = rows.with_format("numpy")[:]
+    episode = dataset.meta.episodes[episode_index]
+    num_frames = int(episode["dataset_to_index"]) - int(episode["dataset_from_index"])
+    values = {}
+    for column in columns:
+        values[column] = np.full(num_frames, np.nan)
+        values[column][rows["frame_index"]] = rows[column]
+    return values
 
 
 def load_scores_info(
@@ -687,6 +741,8 @@ def push_scores_to_hub(
         raise FileNotFoundError(f"Score {name!r} does not exist")
 
     path_in_repo = f"{SCORES_DIR}/{local_path.name}"
+    if dataset.meta.subfolder:
+        path_in_repo = f"{dataset.meta.subfolder}/{path_in_repo}"
     hub_api = HfApi()
     if not overwrite and hub_api.file_exists(
         dataset.repo_id, path_in_repo, repo_type="dataset", revision=branch

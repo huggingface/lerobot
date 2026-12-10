@@ -162,36 +162,23 @@ class RABCWeights(SampleWeighter):
         self._compute_global_stats()
 
     def _compute_global_stats(self) -> None:
-        """Compute global mean and std of progress deltas for weight calculation."""
-        all_deltas = []
+        """Compute the global mean and std of progress deltas, and the mean weight they give."""
+        deltas = np.array([self._compute_delta(global_idx) for global_idx in self.episode_lookup])
+        valid_deltas = deltas[~np.isnan(deltas)]
 
-        for global_idx, progress in self.progress_lookup.items():
-            episode_idx = self.episode_lookup.get(global_idx)
-            if episode_idx is None:
-                continue
-
-            bounds = self.episode_boundaries.get(episode_idx)
-            if bounds is None:
-                continue
-
-            future_idx = global_idx + self.chunk_size
-            if future_idx >= bounds["end"]:
-                # Near end of episode: use last frame's progress
-                future_idx = bounds["end"] - 1
-
-            future_progress = self.progress_lookup.get(future_idx)
-            if future_progress is not None:
-                delta = future_progress - progress
-                all_deltas.append(delta)
-
-        if all_deltas:
-            self.delta_mean = max(float(np.mean(all_deltas)), 0.0)
-            self.delta_std = max(float(np.std(all_deltas)), self.epsilon)
+        if valid_deltas.size > 0:
+            self.delta_mean = max(float(np.mean(valid_deltas)), 0.0)
+            self.delta_std = max(float(np.std(valid_deltas)), self.epsilon)
             logging.info(f"Progress delta stats: mean={self.delta_mean:.4f}, std={self.delta_std:.4f}")
         else:
             self.delta_mean = 0.0
             self.delta_std = self.epsilon
             logging.warning("No valid progress deltas found, using default stats")
+
+        # Mean weight of the scored frames, where frames without a valid delta get `fallback_weight`.
+        weights = self._compute_weights(deltas.astype(np.float32))
+        self.dataset_mean_weight = max(float(weights.mean()), self.epsilon) if weights.size > 0 else 1.0
+        logging.info(f"Dataset mean weight: {self.dataset_mean_weight:.4f}")
 
     def compute_batch_weights(self, batch: dict) -> tuple[torch.Tensor, dict]:
         """
@@ -208,7 +195,8 @@ class RABCWeights(SampleWeighter):
 
         Returns:
             Tuple of:
-            - Weights tensor (batch_size,) normalized to sum to batch_size.
+            - Weights tensor (batch_size,): the weights of Eq. 8-9 divided by their mean over the
+              scored frames. Frames without a valid delta use ``fallback_weight``.
             - Stats dict with weighting statistics for logging.
         """
         indices = batch.get("index")
@@ -216,7 +204,7 @@ class RABCWeights(SampleWeighter):
             logging.warning("RA-BC: Batch missing 'index' key, using uniform weights")
             batch_size = self._get_batch_size(batch)
             stats = {"mean_weight": 1.0, "num_zero_weight": 0, "num_full_weight": batch_size}
-            return torch.ones(batch_size, device=self.device), stats
+            return torch.ones(batch_size, device=self.device, dtype=torch.float32), stats
 
         # Convert to list of ints
         if isinstance(indices, torch.Tensor):
@@ -246,12 +234,10 @@ class RABCWeights(SampleWeighter):
             "num_full_weight": num_full_weight,
         }
 
-        weights_tensor = torch.tensor(weights, device=self.device, dtype=torch.float32)
-
-        # Normalize to sum to batch_size
-        batch_size = len(weights_tensor)
-        weight_sum = weights_tensor.sum() + self.epsilon
-        weights_tensor = weights_tensor * batch_size / weight_sum
+        # Normalize by the dataset mean, a constant, so the weights do not depend on the batch
+        weights_tensor = torch.tensor(
+            weights / self.dataset_mean_weight, device=self.device, dtype=torch.float32
+        )
 
         return weights_tensor, batch_stats
 
@@ -317,11 +303,15 @@ class RABCWeights(SampleWeighter):
 
     def _get_batch_size(self, batch: dict) -> int:
         """Determine batch size from batch."""
-        for key in ["action", "index"]:
-            if key in batch:
-                val = batch[key]
-                if isinstance(val, (torch.Tensor, np.ndarray)):
-                    return int(val.shape[0])
+        # Observation-only batches can still contribute multiple per-sample losses.
+        for value in (
+            batch.get("action"),
+            batch.get("index"),
+            batch.get("observation.state"),
+            *batch.values(),
+        ):
+            if isinstance(value, (torch.Tensor, np.ndarray)) and value.ndim:
+                return int(value.shape[0])
         return 1
 
     def get_stats(self) -> dict:
@@ -334,5 +324,6 @@ class RABCWeights(SampleWeighter):
             "signal_name": self.signal_name,
             "delta_mean": self.delta_mean,
             "delta_std": self.delta_std,
+            "dataset_mean_weight": self.dataset_mean_weight,
             "kappa": self.kappa,
         }

@@ -20,7 +20,7 @@ from typing import Any
 import draccus
 
 from lerobot.lerobot_types import RobotAction
-from lerobot.processor.base_input_mapping import BaseInputMappingStep
+from lerobot.processor import BaseInputMappingStep
 from lerobot.utils.decorators import check_if_already_connected
 
 from .config import TeleoperatorConfig

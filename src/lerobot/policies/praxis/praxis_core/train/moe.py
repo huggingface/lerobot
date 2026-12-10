@@ -32,7 +32,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
-from lerobot.policies.praxis.praxis_core.layers import MoEFeedForward
+from ..layers import MoEFeedForward
 
 __all__ = [
     "RoutingStats",

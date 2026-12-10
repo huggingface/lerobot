@@ -36,6 +36,7 @@ from lerobot.datasets.scores import (
     ScoreWriter,
     add_scores,
     list_scores,
+    load_episode_scores,
     load_scores,
     load_scores_info,
     merge_scores,
@@ -63,6 +64,7 @@ class FakeDataset(LeRobotDataset):
         *,
         episodes: list[int] | None = None,
         storage_format: str = "lerobot",
+        subfolder: str | None = None,
     ) -> None:
         root.mkdir(parents=True, exist_ok=True)
         bounds = []
@@ -85,6 +87,7 @@ class FakeDataset(LeRobotDataset):
             total_episodes=len(bounds),
             total_frames=start,
             storage_format=storage_format,
+            subfolder=subfolder,
         )
 
 
@@ -134,6 +137,26 @@ def test_scores_write_load_and_list_by_name(tmp_path):
     assert list_scores(dataset) == ["experiment", "other"]
 
 
+def test_load_episode_scores_returns_one_value_per_frame(tmp_path):
+    dataset = FakeDataset(tmp_path / "dataset", [3, 4])
+
+    def function(episode_index: int):
+        frames = np.asarray([0, 2], dtype=np.int64)
+        return frames, {COLUMN: np.asarray([0.25, 0.75]), "success": np.asarray([0.0, 1.0])}
+
+    add_scores(dataset, "experiment", function, info=INFO)
+
+    every = load_episode_scores(dataset, "experiment", 1)
+    one = load_episode_scores(dataset, "experiment", 1, ["success"])
+
+    assert list(every) == [COLUMN, "success"]
+    np.testing.assert_array_equal(every[COLUMN], [0.25, np.nan, 0.75, np.nan])
+    assert list(one) == ["success"]
+    np.testing.assert_array_equal(one["success"], [0.0, np.nan, 1.0, np.nan])
+    with pytest.raises(ValueError, match="no column"):
+        load_episode_scores(dataset, "experiment", 1, ["missing"])
+
+
 def test_scores_load_selected_columns(tmp_path):
     dataset = FakeDataset(tmp_path / "dataset", [2])
     add_scores(dataset, "test", dense(dataset), info=INFO)
@@ -170,11 +193,12 @@ def test_scores_accept_sparse_frames_and_string_columns(tmp_path):
     assert list(table["text"]) == ["a", "c"]
 
 
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
 @pytest.mark.parametrize("tag_exists", [True, False])
-def test_scores_upload_uses_owned_hub_location(monkeypatch, tmp_path, tag_exists):
+def test_scores_upload_uses_owned_hub_location(monkeypatch, tmp_path, tag_exists, subfolder):
     import lerobot.datasets.scores as scores
 
-    dataset = FakeDataset(tmp_path / "dataset", [1])
+    dataset = FakeDataset(tmp_path / "dataset" / (subfolder or ""), [1], subfolder=subfolder)
     add_scores(dataset, "test", dense(dataset), info=INFO)
     api = Mock(spec=scores.HfApi)
     api.file_exists.return_value = False
@@ -190,7 +214,7 @@ def test_scores_upload_uses_owned_hub_location(monkeypatch, tmp_path, tag_exists
     api.upload_file.assert_called_once()
     captured = api.upload_file.call_args.kwargs
     assert captured["path_or_fileobj"] == dataset.root / "scores" / "test.parquet"
-    assert captured["path_in_repo"] == "scores/test.parquet"
+    assert captured["path_in_repo"] == (f"{subfolder}/" if subfolder else "") + "scores/test.parquet"
     assert captured["repo_id"] == dataset.repo_id
     assert captured["repo_type"] == "dataset"
     assert captured["revision"] is None
@@ -807,24 +831,26 @@ def test_scores_survive_real_dataset_append_and_parquet_repacking(tmp_path):
     assert list(merged["index"]) == list(range(7))
 
 
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
 @pytest.mark.parametrize("snapshot", [False, True])
 @pytest.mark.parametrize("info_first", [False, True])
 def test_load_scores_downloads_only_named_file_at_dataset_revision(
-    tmp_path, monkeypatch, snapshot, info_first
+    tmp_path, monkeypatch, snapshot, info_first, subfolder
 ):
     import lerobot.datasets.scores as scores
 
     original = FakeDataset(tmp_path / "original", [2])
     add_scores(original, "test", dense(original), info=INFO)
     cache = tmp_path / "cache"
-    root = cache / "datasets--test--dataset/snapshots/commit-id" if snapshot else tmp_path / "local"
-    dataset = FakeDataset(root, [2])
+    repo_root = cache / "datasets--test--dataset/snapshots/commit-id" if snapshot else tmp_path / "local"
+    root = repo_root / (subfolder or "")
+    dataset = FakeDataset(root, [2], subfolder=subfolder)
 
     def download(*args, **kwargs):
         target = root / "scores/test.parquet"
         target.parent.mkdir(parents=True)
         shutil.copyfile(original.root / "scores/test.parquet", target)
-        return str(root)
+        return str(repo_root)
 
     download_snapshot = Mock(side_effect=download)
     monkeypatch.setattr(scores, "HF_LEROBOT_HUB_CACHE", cache)
@@ -840,9 +866,9 @@ def test_load_scores_downloads_only_named_file_at_dataset_revision(
         dataset.repo_id,
         repo_type="dataset",
         revision="commit-id" if snapshot else dataset.revision,
-        allow_patterns=["scores/test.parquet"],
+        allow_patterns=[(f"{subfolder}/" if subfolder else "") + "scores/test.parquet"],
         token=False,
-        **({"cache_dir": cache} if snapshot else {"local_dir": root}),
+        **({"cache_dir": cache} if snapshot else {"local_dir": repo_root}),
     )
 
     assert len(load_scores(dataset, "test", download=False)) == 2
