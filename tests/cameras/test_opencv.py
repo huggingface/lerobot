@@ -20,7 +20,7 @@
 # ```
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import cv2
 import numpy as np
@@ -318,6 +318,44 @@ def test_read_latest_too_old():
 
         with pytest.raises(TimeoutError):
             _ = camera.read_latest(max_age_ms=0)  # immediately too old
+
+
+def test_read_latest_with_timestamp():
+    config = OpenCVCameraConfig(index_or_path=DEFAULT_PNG_FILE_PATH)
+    camera = OpenCVCamera(config)
+
+    frame = np.zeros((160, 120, 3), dtype=np.uint8)
+    camera.thread = MagicMock(is_alive=lambda: True)
+    camera.latest_frame = frame
+    camera.latest_timestamp = 12345.0
+
+    with patch.object(OpenCVCamera, "is_connected", new_callable=PropertyMock, return_value=True):
+        # Use a huge max_age_ms so the fixed (non-monotonic) timestamp isn't flagged as stale.
+        got_frame, got_ts = camera.read_latest_with_timestamp(max_age_ms=10**12)
+
+    assert got_frame is frame
+    assert got_ts == 12345.0
+
+
+def test_read_latest_with_timestamp_before_connect():
+    config = OpenCVCameraConfig(index_or_path=DEFAULT_PNG_FILE_PATH)
+    camera = OpenCVCamera(config)
+
+    with pytest.raises(DeviceNotConnectedError):
+        _ = camera.read_latest_with_timestamp()
+
+
+def test_read_latest_with_timestamp_too_old():
+    config = OpenCVCameraConfig(index_or_path=DEFAULT_PNG_FILE_PATH)
+    camera = OpenCVCamera(config)
+
+    camera.thread = MagicMock(is_alive=lambda: True)
+    camera.latest_frame = np.zeros((160, 120, 3), dtype=np.uint8)
+    camera.latest_timestamp = 0.0  # extremely old
+
+    with patch.object(OpenCVCamera, "is_connected", new_callable=PropertyMock, return_value=True):
+        with pytest.raises(TimeoutError):
+            _ = camera.read_latest_with_timestamp(max_age_ms=0)  # immediately too old
 
 
 def test_fourcc_configuration():
