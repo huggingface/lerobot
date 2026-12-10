@@ -20,6 +20,7 @@ import math
 import threading
 import time
 from typing import Any
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -318,7 +319,7 @@ def test_config_only_checkpoint_roundtrip(policy, tmp_path) -> None:
 
 @pytest.mark.dataset
 @pytest.mark.hardware
-def test_rollout_combines_policy_base_and_live_human_arm(policy, server, monkeypatch) -> None:
+def test_rollout_drives_only_policy_base_and_holds_arm(policy, server, monkeypatch) -> None:
     pytest.importorskip("datasets")
     pytest.importorskip("deepdiff")
     from lerobot.lerobot_types import TransitionKey
@@ -352,12 +353,13 @@ def test_rollout_combines_policy_base_and_live_human_arm(policy, server, monkeyp
         teleop=MockTeleopConfig(n_motors=1, random_values=False, static_values=[3.0]),
         policy=policy.config,
         task=INSTRUCTION,
-        teleop_action_keys=["arm_motor_1.pos"],
-        teleop_action_prefix="arm_",
         return_to_initial_position=False,
     )
     ctx = rollout_context.build_rollout_context(cfg, threading.Event())
     engine = ctx.policy.inference
+    ctx.hardware.teleop.get_action = Mock(
+        side_effect=AssertionError("Policy rollout must not read human commands")
+    )
     entered, release = threading.Event(), threading.Event()
 
     def reply(data):
@@ -374,21 +376,25 @@ def test_rollout_combines_policy_base_and_live_human_arm(policy, server, monkeyp
         interp = ActionInterpolator(multiplier=1)
         obs = robot.get_observation()
         first = send_next_action(obs, obs, ctx, interp)
-        assert first[TransitionKey.ACTION]["arm_motor_1.pos"] == 3.0
+        assert first[TransitionKey.ACTION]["arm_motor_1.pos"] == 2.0
         assert robot.sent["x.vel"] == 0
         assert entered.wait(5)
-        ctx.hardware.teleop.devices[0][0].config.static_values = [7.0]
+        obs["arm_motor_1.pos"] = 1.0  # Simulate arm sag; the held target must stay latched.
         second = send_next_action(obs, obs, ctx, interp)
-        assert second[TransitionKey.ACTION]["arm_motor_1.pos"] == 7.0
+        assert second[TransitionKey.ACTION]["arm_motor_1.pos"] == 2.0
         assert server.actions().count("next") == 1
         release.set()
         wait_until(lambda: ctx.policy.policy.last_prediction is not None)
         third = send_next_action(obs, obs, ctx, interp)
         assert third[TransitionKey.ACTION]["x.vel"] == pytest.approx(0.2)
-        assert robot.sent["arm_motor_1.pos"] == 7.0
+        assert robot.sent["arm_motor_1.pos"] == 2.0
         engine.set_task("Turn left")
         fourth = send_next_action(obs, obs, ctx, interp)
         assert fourth[TransitionKey.ACTION]["x.vel"] == 0
+        ctx.hardware.teleop.get_action.assert_not_called()
+        ctx.processors.held_joint_processor.reset()
+        fifth = send_next_action(obs, obs, ctx, interp)
+        assert fifth[TransitionKey.ACTION]["arm_motor_1.pos"] == 1.0
         worker = ctx.policy.policy._worker
     finally:
         release.set()
@@ -399,7 +405,7 @@ def test_rollout_combines_policy_base_and_live_human_arm(policy, server, monkeyp
 
 
 @pytest.mark.dataset
-def test_rollout_cli_registers_lightnav_and_human_channels() -> None:
+def test_rollout_cli_registers_lightnav_policy() -> None:
     pytest.importorskip("datasets")
     import subprocess
     import sys
@@ -411,7 +417,6 @@ def test_rollout_cli_registers_lightnav_and_human_channels() -> None:
             "lerobot.scripts.lerobot_rollout",
             "--robot.type=lekiwi_client",
             "--policy.type=lightnav",
-            "--teleop.type=so101_leader",
             "--help",
         ],
         capture_output=True,
@@ -421,7 +426,8 @@ def test_rollout_cli_registers_lightnav_and_human_channels() -> None:
     for flag in (
         "--policy.server_url",
         "--policy.camera_key",
-        "--teleop_action_keys",
-        "--teleop_action_prefix",
     ):
         assert flag in result.stdout
+
+    assert "--teleop_action_keys" not in result.stdout
+    assert "--teleop_action_prefix" not in result.stdout

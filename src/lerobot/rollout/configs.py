@@ -286,11 +286,6 @@ class RolloutConfig:
     # Hardware
     robot: RobotConfig | None = None
     teleop: TeleoperatorConfig | None = None
-    # Read these human-controlled channels on every autonomous motor tick.
-    # Empty preserves the existing reset/correction-only teleoperator behavior.
-    teleop_action_keys: list[str] = field(default_factory=list)
-    # Prefix human device keys into the robot namespace (e.g. "arm_" on LeKiwi).
-    teleop_action_prefix: str = ""
 
     # Policy (loaded from --policy.path via __post_init__)
     policy: PreTrainedConfig | None = None
@@ -377,16 +372,6 @@ class RolloutConfig:
             )
         if strategy.requires_teleop and self.teleop is None:
             raise ValueError(f"{strategy.type} strategy requires --teleop.type to be set")
-        if self.teleop_action_keys and self.teleop is None:
-            raise ValueError("--teleop_action_keys requires --teleop.type")
-        if self.teleop_action_prefix and not self.teleop_action_keys:
-            raise ValueError("--teleop_action_prefix requires --teleop_action_keys")
-        if self.teleop_action_keys and strategy.requires_teleop:
-            raise ValueError("Human action composition cannot be combined with a takeover strategy")
-        if len(set(self.teleop_action_keys)) != len(self.teleop_action_keys):
-            raise ValueError("--teleop_action_keys must not contain duplicates")
-        if self.teleop_action_keys and isinstance(self.inference, RemoteInferenceConfig):
-            raise ValueError("--teleop_action_keys currently requires local policy execution")
         if strategy.dataset_mode == "required" and self.dataset is None:
             raise ValueError(f"{strategy.type} strategy requires --dataset.repo_id to be set")
         if strategy.dataset_mode == "none" and self.dataset is not None:

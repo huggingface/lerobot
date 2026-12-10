@@ -15,7 +15,7 @@
 """Inference-only LightNav policy backed by a remote lightnav-serve session.
 
 Network work runs off the control thread. select_action consumes the newest prediction,
-so rollout can keep sampling a human arm even while navigation inference is pending.
+so rollout keeps its control cadence while navigation inference is pending.
 """
 
 import base64

@@ -56,6 +56,7 @@ from lerobot.policies import (
     validate_trained_rtc_horizon,
 )
 from lerobot.processor import (
+    HoldUncommandedJointsProcessorStep,
     PolicyProcessorPipeline,
     RenderRuntimeMessagesStep,
     RobotAction,
@@ -65,17 +66,17 @@ from lerobot.processor import (
     make_default_processors,
     make_default_teleop_action_processor,
     rename_stats,
+    robot_action_observation_to_transition,
+    transition_to_robot_action,
 )
 from lerobot.remote_inference import RemoteClient, RemoteInferenceEngine
 from lerobot.robots import Robot, check_control_rate, make_robot_from_config
 from lerobot.robots.sim_robot import SimRobot
 from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
-from lerobot.teleoperators.composite import CompositeTeleoperator
 from lerobot.utils.constants import OBS_STATE
 from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features
 from lerobot.utils.import_utils import _peft_available, require_package
 
-from .action_composition import ActionComposition
 from .configs import RolloutConfig
 from .planner import PlannerConfig, VlmPlanner, training_vocabulary
 from .robot_wrapper import ThreadSafeRobot
@@ -246,7 +247,9 @@ class ProcessorContext:
     teleop_action_processor: RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction]
     robot_action_processor: RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction]
     robot_observation_processor: RobotProcessorPipeline[RobotObservation, RobotObservation]
-    action_composition: ActionComposition | None = None
+    held_joint_processor: RobotProcessorPipeline[tuple[RobotAction, RobotObservation], RobotAction] | None = (
+        None
+    )
 
 
 @dataclass
@@ -378,8 +381,6 @@ def _prepare_rollout_devices(
             if cfg.teleop is not None
             else None
         )
-        if teleop is not None and cfg.teleop_action_prefix:
-            teleop = CompositeTeleoperator([(teleop, cfg.teleop_action_prefix)])
         if processors is not None:
             processors.teleop_action_processor = make_default_teleop_action_processor(
                 teleop, robot, processors.teleop_action_processor
@@ -611,13 +612,16 @@ def build_rollout_context(
             ):
                 raise ValueError("Policy action_feature_names must name distinct robot action channels")
             ordered_action_keys = checkpoint_order
-        if cfg.teleop_action_keys or set(ordered_action_keys) != set(action_features_hw):
-            processors.action_composition = ActionComposition(
-                action_features_hw,
-                ordered_action_keys,
-                teleop,
-                processors.teleop_action_processor,
-                cfg.teleop_action_keys,
+        uncommanded = action_features_hw.keys() - set(ordered_action_keys)
+        if uncommanded:
+            if unsupported := {key for key in uncommanded if not key.endswith(".pos")}:
+                raise ValueError(
+                    f"Policy must command all non-position action channels: {sorted(unsupported)}"
+                )
+            processors.held_joint_processor = RobotProcessorPipeline(
+                steps=[HoldUncommandedJointsProcessorStep(tuple(sorted(uncommanded)))],
+                to_transition=robot_action_observation_to_transition,
+                to_output=transition_to_robot_action,
             )
         _assert_state_matches_action_order(dataset_features, ordered_action_keys)
 

@@ -2,7 +2,7 @@
 
 [LightNav-0](https://github.com/lightorigins/LightNav-0) predicts navigation waypoints from a camera and a language instruction. LeRobot exposes it as an inference-only **policy** through `lerobot-rollout`. The model runs on a GPU host behind `lightnav-serve`; the local policy streams RGB frames and converts the predictions into `x.vel`, `y.vel`, and `theta.vel` commands.
 
-Rollout can combine those base commands with a human-controlled arm. Without a leader, uncommanded position joints hold their first measured position until the next episode. No observation-aware teleoperator API is needed.
+LightNav controls navigation autonomously. Uncommanded position joints hold their first measured position until the next episode. Human demonstrations use the existing composite teleoperator and `lerobot-record` in a separate session.
 
 ## Install and start the model server
 
@@ -40,25 +40,11 @@ Match the camera names and dimensions to the robot host, and check its image ori
 
 Use rollout's existing `/start`, `/subtask <instruction>`, `/reset`, and `/stop` commands. A new task or episode clears the server's visual history and invalidates replies from the previous goal. Reaching the goal latches zero base velocity until reset or a new task. `/reset` has the normal rollout behavior, including returning position joints to their startup pose; it cannot return a mobile base to its original location. `--return_to_initial_position=false` disables the return movement at shutdown only.
 
-Interactive mode controls the whole rollout, including the human arm. The arm is sampled while the rollout is running. To run immediately without the interactive session, omit `--interactive=true` and optionally set `--duration=30`.
+To run immediately without the interactive session, omit `--interactive=true` and optionally set `--duration=30`.
 
-## Combine navigation with a leader arm
+## Record autonomous rollouts
 
-Add a regular leader teleoperator and explicitly assign its arm channels to human control:
-
-```bash
---teleop.type=so101_leader \
---teleop.port=<leader-port> \
---teleop.id=<leader-id> \
---teleop_action_prefix=arm_ \
---teleop_action_keys='[arm_shoulder_pan.pos,arm_shoulder_lift.pos,arm_elbow_flex.pos,arm_wrist_flex.pos,arm_wrist_roll.pos,arm_gripper.pos]'
-```
-
-`teleop_action_prefix` maps the leader's joint names into LeKiwi's `arm_` namespace using the existing composite teleoperator. Adjust or omit it for other robots. Rollout reads the leader on every motor tick, combines only the selected human channels with the policy output, then applies the robot action processor. Unselected teleoperator channels cannot replace the navigation commands. Unknown channels and unowned velocity channels are rejected before connecting the robot.
-
-This composition is generic rollout functionality. With an empty `teleop_action_keys` list, a teleoperator retains its normal reset-phase behavior. Simultaneous composition cannot be combined with a takeover strategy such as DAgger, or with LeRobot's separate `--inference.type=remote` backend.
-
-To record the combined actions, use a recording rollout strategy, for example replacing `--strategy.type=base` with:
+To record policy execution, replace `--strategy.type=base` with a recording rollout strategy, for example:
 
 ```bash
 --strategy.type=sentry \
@@ -66,15 +52,15 @@ To record the combined actions, use a recording rollout strategy, for example re
 --dataset.fps=30
 ```
 
-The dataset includes the base policy commands, human arm commands, held joints, observations, and current task. Episodic rollout also resets the navigation history at each new episode.
+The dataset includes the policy's base commands, held joint positions, observations, and current task. Episodic rollout resets the navigation history at each new episode. A teleoperator may be used in the existing separate reset or correction phases; human actions are never combined with LightNav commands in an autonomous tick.
 
 ## Execution and stopping
 
-The policy accepts the normal batch of RGB tensors and the standard `task` field. `select_action()` returns a `(1, 3)` tensor in physical units: x/y in m/s, yaw in deg/s. It queues the newest camera frame to a background worker; network calls never block the arm control loop. Only one request is in flight, and intermediate frames are replaced by the newest observation.
+The policy accepts the normal batch of RGB tensors and the standard `task` field. `select_action()` returns a `(1, 3)` tensor in physical units: x/y in m/s, yaw in deg/s. It queues the newest camera frame to a background worker; network calls never block the robot control loop. Only one request is in flight, and intermediate frames are replaced by the newest observation.
 
 Each server reply contains cumulative `[forward_m, lateral_m, yaw_rad]` poses. The policy selects the segment corresponding to the elapsed time since its observation, converts it to body-frame velocity, and applies the speed caps. This is open-loop waypoint execution, without odometry feedback.
 
-The base emits zero velocity while waiting for its first prediction, after arrival, when a trajectory expires, and after a connection failure or response timeout. A server error for one frame leaves the previous trajectory valid until its expiry. Human arm control continues while navigation is waiting or has failed. A failed connection requires restarting rollout. On shutdown, the policy closes its WebSocket and joins the worker.
+The base emits zero velocity while waiting for its first prediction, after arrival, when a trajectory expires, and after a connection failure or response timeout. A server error for one frame leaves the previous trajectory valid until its expiry. A failed connection requires restarting rollout. On shutdown, the policy closes its WebSocket and joins the worker.
 
 Use `--inference.type=sync`: the policy manages its asynchronous network worker and timed waypoint playback internally. It does not expose an RTC action-chunk interface. Training is performed in the LightNav project, not through this inference client.
 
