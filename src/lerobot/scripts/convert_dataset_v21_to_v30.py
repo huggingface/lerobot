@@ -46,6 +46,7 @@ meta/, data/, videos/. When omitted, defaults to $HF_LEROBOT_HOME/{repo_id}.
 """
 
 import argparse
+import json
 import logging
 import shutil
 from pathlib import Path
@@ -210,9 +211,11 @@ def concat_data_files(paths_to_cat, new_root, chunk_idx, file_idx, image_keys):
     concatenated_df.to_parquet(path, index=False, schema=schema)
 
 
-def convert_data(root: Path, new_root: Path, data_file_size_in_mb: int) -> list[dict[str, Any]]:
+def convert_data(
+    root: Path, new_root: Path, data_file_size_in_mb: int, start: int = 0, end: int | None = None
+) -> list[dict[str, Any]]:
     data_dir = root / "data"
-    ep_paths = sorted(data_dir.glob("*/*.parquet"))
+    ep_paths = sorted(data_dir.glob("*/*.parquet"))[start:end]
 
     image_keys = get_image_keys(root)
 
@@ -243,7 +246,7 @@ def convert_data(root: Path, new_root: Path, data_file_size_in_mb: int) -> list[
 
         # Now create metadata with correct chunk/file indices
         ep_metadata = {
-            "episode_index": ep_idx,
+            "episode_index": start + ep_idx,
             "data/chunk_index": chunk_idx,
             "data/file_index": file_idx,
             "dataset_from_index": num_frames,
@@ -275,7 +278,9 @@ def get_image_keys(root):
     return image_keys
 
 
-def convert_videos(root: Path, new_root: Path, video_file_size_in_mb: int):
+def convert_videos(
+    root: Path, new_root: Path, video_file_size_in_mb: int, start: int = 0, end: int | None = None
+):
     logging.info(f"Converting videos from {root} to {new_root}")
 
     video_keys = get_video_keys(root)
@@ -286,7 +291,9 @@ def convert_videos(root: Path, new_root: Path, video_file_size_in_mb: int):
 
     eps_metadata_per_cam = []
     for camera in video_keys:
-        eps_metadata = convert_videos_of_camera(root, new_root, camera, video_file_size_in_mb)
+        eps_metadata = convert_videos_of_camera(
+            root, new_root, camera, video_file_size_in_mb, start=start, end=end
+        )
         eps_metadata_per_cam.append(eps_metadata)
 
     num_eps_per_cam = [len(eps_cam_map) for eps_cam_map in eps_metadata_per_cam]
@@ -299,7 +306,7 @@ def convert_videos(root: Path, new_root: Path, video_file_size_in_mb: int):
     for ep_idx in tqdm.tqdm(range(num_episodes), desc="convert videos"):
         # Sanity check
         ep_ids = [eps_metadata_per_cam[cam_idx][ep_idx]["episode_index"] for cam_idx in range(num_cameras)]
-        ep_ids += [ep_idx]
+        ep_ids += [start + ep_idx]
         if len(set(ep_ids)) != 1:
             raise ValueError(f"All episode indices need to match ({ep_ids}).")
 
@@ -312,13 +319,18 @@ def convert_videos(root: Path, new_root: Path, video_file_size_in_mb: int):
 
 
 def convert_videos_of_camera(
-    root: Path, new_root: Path, video_key: str, video_file_size_in_mb: int
+    root: Path,
+    new_root: Path,
+    video_key: str,
+    video_file_size_in_mb: int,
+    start: int = 0,
+    end: int | None = None,
 ) -> list[dict[str, Any]]:
     # Access old paths to mp4
     videos_dir = root / "videos"
-    ep_paths = sorted(videos_dir.glob(f"*/{video_key}/*.mp4"))
+    ep_paths = sorted(videos_dir.glob(f"*/{video_key}/*.mp4"))[start:end]
 
-    ep_idx = 0
+    ep_idx = start
     chunk_idx = 0
     file_idx = 0
     size_in_mb = 0.0
@@ -341,7 +353,7 @@ def convert_videos_of_camera(
 
             # Update episodes metadata for the file we just saved
             for i, _ in enumerate(paths_to_cat):
-                past_ep_idx = ep_idx - len(paths_to_cat) + i
+                past_ep_idx = ep_idx - start - len(paths_to_cat) + i
                 episodes_metadata[past_ep_idx][f"videos/{video_key}/chunk_index"] = chunk_idx
                 episodes_metadata[past_ep_idx][f"videos/{video_key}/file_index"] = file_idx
 
@@ -377,7 +389,7 @@ def convert_videos_of_camera(
 
         # Update episodes metadata for the final file
         for i, _ in enumerate(paths_to_cat):
-            past_ep_idx = ep_idx - len(paths_to_cat) + i
+            past_ep_idx = ep_idx - start - len(paths_to_cat) + i
             episodes_metadata[past_ep_idx][f"videos/{video_key}/chunk_index"] = chunk_idx
             episodes_metadata[past_ep_idx][f"videos/{video_key}/file_index"] = file_idx
 
@@ -418,11 +430,25 @@ def generate_episode_metadata_dict(
         yield ep_dict
 
 
-def convert_episodes_metadata(root, new_root, episodes_metadata, episodes_video_metadata=None):
+def convert_episodes_metadata(
+    root, new_root, episodes_metadata, episodes_video_metadata=None, start=0, end=None
+):
     logging.info(f"Converting episodes metadata from {root} to {new_root}")
 
     episodes_legacy_metadata = legacy_load_episodes(root)
     episodes_stats = legacy_load_episodes_stats(root)
+    if start or end is not None:
+        end = len(episodes_legacy_metadata) if end is None else end
+        episodes_legacy_metadata = {
+            episode_index: item
+            for episode_index, item in episodes_legacy_metadata.items()
+            if start <= episode_index < end
+        }
+        episodes_stats = {
+            episode_index: item
+            for episode_index, item in episodes_stats.items()
+            if start <= episode_index < end
+        }
 
     num_eps_set = {len(episodes_legacy_metadata), len(episodes_metadata)}
     if episodes_video_metadata is not None:
@@ -541,6 +567,229 @@ def convert_dataset(
         LeRobotDataset(repo_id).push_to_hub()
 
 
+SHARD_MANIFEST = "shard_manifest.json"
+
+
+def _shard_dir(root: Path, shard_id: int) -> Path:
+    return root.parent / f"{root.name}_v30_shard{shard_id:03d}"
+
+
+def convert_dataset_shard(
+    root: Path,
+    shard_id: int,
+    num_shards: int,
+    data_file_size_in_mb: int,
+    video_file_size_in_mb: int,
+) -> Path:
+    """Convert one contiguous episode range into a per-shard v3.0 directory.
+
+    Each worker writes its own directory plus a manifest so that the pooling
+    step can renumber the files globally without touching the workers again.
+    """
+    ep_paths = sorted((root / "data").glob("*/*.parquet"))
+    num_episodes = len(ep_paths)
+    chunk_size = (num_episodes + num_shards - 1) // num_shards
+    start = shard_id * chunk_size
+    end = min(num_episodes, start + chunk_size)
+    if start >= num_episodes:
+        raise ValueError(f"Shard {shard_id} of {num_shards} has no episodes (dataset has {num_episodes}).")
+
+    shard_dir = _shard_dir(root, shard_id)
+    if shard_dir.is_dir():
+        shutil.rmtree(shard_dir)
+
+    logging.info(f"Converting episodes [{start}, {end}) into {shard_dir}")
+    episodes_metadata = convert_data(root, shard_dir, data_file_size_in_mb, start=start, end=end)
+    episodes_videos_metadata = convert_videos(root, shard_dir, video_file_size_in_mb, start=start, end=end)
+    convert_episodes_metadata(
+        root, shard_dir, episodes_metadata, episodes_videos_metadata, start=start, end=end
+    )
+
+    video_keys = get_video_keys(root)
+    manifest = {
+        "shard_id": shard_id,
+        "num_shards": num_shards,
+        "episode_start": start,
+        "episode_end": end,
+        "data_files": [
+            str(p.relative_to(shard_dir)) for p in sorted((shard_dir / "data").glob("*/*.parquet"))
+        ],
+        "video_files": {
+            video_key: [
+                str(p.relative_to(shard_dir))
+                for p in sorted((shard_dir / "videos" / video_key).glob("*/*.mp4"))
+            ]
+            for video_key in sorted(video_keys)
+        },
+        "episodes_metadata": episodes_metadata,
+        "episodes_video_metadata": episodes_videos_metadata,
+    }
+    (shard_dir / SHARD_MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return shard_dir
+
+
+def pool_shards(
+    root: Path,
+    new_root: Path,
+    num_shards: int,
+    data_file_size_in_mb: int,
+    video_file_size_in_mb: int,
+) -> None:
+    """Merge the per-shard directories into the final v3.0 layout."""
+    manifests = []
+    for shard_id in range(num_shards):
+        shard_dir = _shard_dir(root, shard_id)
+        manifest_path = shard_dir / SHARD_MANIFEST
+        if not manifest_path.exists():
+            raise FileNotFoundError(f"Missing shard manifest: {manifest_path}")
+        manifests.append((shard_dir, json.loads(manifest_path.read_text(encoding="utf-8"))))
+
+    if new_root.is_dir():
+        shutil.rmtree(new_root)
+
+    # ---- data files ----
+    global_chunk, global_file = 0, 0
+    frames_offset = 0
+    data_mapping: dict[int, tuple[dict[tuple[int, int], tuple[int, int]], int]] = {}
+    for shard_dir, manifest in manifests:
+        local_to_global: dict[tuple[int, int], tuple[int, int]] = {}
+        # Episode row indices already span every data file within this shard.
+        shard_frame_offset = frames_offset
+        for rel in manifest["data_files"]:
+            local_path = shard_dir / rel
+            local_key = (int(local_path.parent.name.split("-")[1]), int(local_path.stem.split("-")[1]))
+            local_to_global[local_key] = (global_chunk, global_file)
+            target = new_root / DEFAULT_DATA_PATH.format(chunk_index=global_chunk, file_index=global_file)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(local_path, target)
+            frames_offset += get_parquet_num_frames(local_path)
+            global_chunk, global_file = update_chunk_file_indices(
+                global_chunk, global_file, DEFAULT_CHUNK_SIZE
+            )
+        data_mapping[manifest["shard_id"]] = (local_to_global, shard_frame_offset)
+
+    # ---- video files ----
+    video_keys = sorted(get_video_keys(root))
+    video_mapping: dict[tuple[int, str], dict[tuple[int, int], tuple[int, int]]] = {}
+    for video_key in video_keys:
+        cam_chunk, cam_file = 0, 0
+        for shard_dir, manifest in manifests:
+            local_to_global = {}
+            for rel in manifest["video_files"].get(video_key, []):
+                local_path = shard_dir / rel
+                local_key = (
+                    int(local_path.parent.name.split("-")[1]),
+                    int(local_path.stem.split("-")[1]),
+                )
+                local_to_global[local_key] = (cam_chunk, cam_file)
+                target = new_root / DEFAULT_VIDEO_PATH.format(
+                    video_key=video_key, chunk_index=cam_chunk, file_index=cam_file
+                )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(local_path, target)
+                cam_chunk, cam_file = update_chunk_file_indices(cam_chunk, cam_file, DEFAULT_CHUNK_SIZE)
+            video_mapping[(manifest["shard_id"], video_key)] = local_to_global
+
+    # ---- episodes metadata ----
+    all_episodes_metadata: list[dict[str, Any]] = []
+    all_video_metadata: list[dict[str, Any]] = []
+    for _, manifest in manifests:
+        shard_id = manifest["shard_id"]
+        local_to_global, shard_frame_offset = data_mapping[shard_id]
+        for entry in manifest["episodes_metadata"]:
+            local_key = (entry["data/chunk_index"], entry["data/file_index"])
+            new_chunk, new_file = local_to_global[local_key]
+            all_episodes_metadata.append(
+                {
+                    **entry,
+                    "data/chunk_index": new_chunk,
+                    "data/file_index": new_file,
+                    "dataset_from_index": entry["dataset_from_index"] + shard_frame_offset,
+                    "dataset_to_index": entry["dataset_to_index"] + shard_frame_offset,
+                }
+            )
+        if manifest.get("episodes_video_metadata"):
+            for entry in manifest["episodes_video_metadata"]:
+                new_entry = dict(entry)
+                for video_key in video_keys:
+                    local_key = (
+                        entry[f"videos/{video_key}/chunk_index"],
+                        entry[f"videos/{video_key}/file_index"],
+                    )
+                    local_to_global = video_mapping[(shard_id, video_key)]
+                    new_chunk, new_file = local_to_global[local_key]
+                    new_entry[f"videos/{video_key}/chunk_index"] = new_chunk
+                    new_entry[f"videos/{video_key}/file_index"] = new_file
+                    # Copied MP4 files retain their own timelines.
+                all_video_metadata.append(new_entry)
+
+    all_episodes_metadata.sort(key=lambda entry: entry["episode_index"])
+    if all_video_metadata:
+        all_video_metadata.sort(key=lambda entry: entry["episode_index"])
+
+    convert_episodes_metadata(root, new_root, all_episodes_metadata, all_video_metadata or None)
+    convert_tasks(root, new_root)
+    convert_info(root, new_root, data_file_size_in_mb, video_file_size_in_mb)
+
+
+def convert_dataset_sharded(
+    repo_id: str,
+    num_shards: int = 2,
+    branch: str | None = None,
+    data_file_size_in_mb: int | None = None,
+    video_file_size_in_mb: int | None = None,
+    root: str | Path | None = None,
+    push_to_hub: bool = True,
+    force_conversion: bool = False,
+):
+    """Run the v2.1 -> v3.0 conversion in sharded mode: workers first, then pooling."""
+    if data_file_size_in_mb is None:
+        data_file_size_in_mb = DEFAULT_DATA_FILE_SIZE_IN_MB
+    if video_file_size_in_mb is None:
+        video_file_size_in_mb = DEFAULT_VIDEO_FILE_SIZE_IN_MB
+
+    root = HF_LEROBOT_HOME / repo_id if root is None else Path(root)
+    use_local_dataset = False
+    if root.exists():
+        validate_local_dataset_version(root)
+        use_local_dataset = True
+        logger.info(f"Using local dataset at {root}")
+
+    if not use_local_dataset:
+        snapshot_download(repo_id, repo_type="dataset", revision=V21, local_dir=root)
+
+    for shard_id in range(num_shards):
+        convert_dataset_shard(root, shard_id, num_shards, data_file_size_in_mb, video_file_size_in_mb)
+
+    new_root = root.parent / f"{root.name}_v30"
+    pool_shards(root, new_root, num_shards, data_file_size_in_mb, video_file_size_in_mb)
+
+    old_root = root.parent / f"{root.name}_old"
+    if old_root.is_dir() and root.is_dir():
+        shutil.rmtree(str(root))
+        shutil.move(str(old_root), str(root))
+
+    shutil.move(str(root), str(old_root))
+    shutil.move(str(new_root), str(root))
+
+    if push_to_hub:
+        hub_api = HfApi()
+        try:
+            hub_api.delete_tag(repo_id, tag=CODEBASE_VERSION, repo_type="dataset")
+        except (HTTPError, RevisionNotFoundError) as e:
+            logger.warning(f"tag={CODEBASE_VERSION} probably doesn't exist. Skipping exception ({e})")
+            pass
+        hub_api.delete_files(
+            delete_patterns=["data/chunk*/episode_*", "meta/*.jsonl", "videos/chunk*"],
+            repo_id=repo_id,
+            revision=branch,
+            repo_type="dataset",
+        )
+        hub_api.create_tag(repo_id, tag=CODEBASE_VERSION, revision=branch, repo_type="dataset")
+
+        LeRobotDataset(repo_id).push_to_hub()
+
+
 if __name__ == "__main__":
     init_logging()
     parser = argparse.ArgumentParser()
@@ -586,6 +835,18 @@ if __name__ == "__main__":
         action="store_true",
         help="Force conversion even if the dataset already has a v3.0 version.",
     )
+    parser.add_argument(
+        "--num-shards",
+        type=int,
+        default=1,
+        help="Number of episode shards. When > 1, the conversion runs one worker per shard and then "
+        "pools the shards into the final v3.0 layout.",
+    )
 
     args = parser.parse_args()
-    convert_dataset(**vars(args))
+    if args.num_shards > 1:
+        convert_dataset_sharded(**vars(args))
+    else:
+        kwargs = vars(args)
+        kwargs.pop("num_shards")
+        convert_dataset(**kwargs)
