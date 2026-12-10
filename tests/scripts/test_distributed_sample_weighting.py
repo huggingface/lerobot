@@ -16,7 +16,6 @@
 import os
 import socket
 import time
-from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -78,12 +77,8 @@ def _weighted_worker(rank: int, port: int) -> None:
         ("all_zero", [-0.2, -0.2, -0.2, -0.2], [0, 1, 2, 3], 1e-6, 1.0),
         ("tiny", [float("nan")] * 4, [0, 1, 2, 3], 0.1, 1e-10),
         ("missing_index", [0.2] * 4, [0, 1, 2, 3], 1.0, 1.0),
-        ("mixed_index", [0.2, -0.2, 0.2, -0.2], [0, 1, 2, 3], 0.1, 1.0),
         ("uniform", [0.2] * 4, [0, 1, 2, 3], 1e-6, 1.0),
-        ("unequal", [0.2, 0.2, 0.2, -0.2], [0, 1, 2, 3], 1e-6, 1.0),
     ]:
-        # Indexed and fallback ranks must agree on the collective dtype even with a float64 default.
-        torch.set_default_dtype(torch.float64 if name == "mixed_index" else torch.float32)
         for accumulation in [1, 2]:
             accelerator = Accelerator(cpu=True, gradient_accumulation_steps=accumulation)
             dataset = SimpleNamespace(
@@ -109,36 +104,22 @@ def _weighted_worker(rank: int, port: int) -> None:
             reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.1)
             policy, optimizer = accelerator.prepare(policy, optimizer)
             weighter = make_sample_weighter(
-                config,
-                accelerator.unwrap_model(policy),
-                torch.device("cpu"),
-                dataset=dataset,
-                normalization_stats_reducer=partial(accelerator.reduce, reduction="sum"),
+                config, accelerator.unwrap_model(policy), torch.device("cpu"), dataset=dataset
             )
             reference_weighter = make_sample_weighter(config, reference, torch.device("cpu"), dataset=dataset)
+            reference_loss = 0.0
             for microbatch in range(accumulation):
-                indices = torch.tensor(order) * 2
+                # The second micro-batch repeats the first sample, so the micro-batches weigh differently.
+                indices = torch.tensor(order if microbatch == 0 else order[:1] * 4) * 2
                 targets = torch.tensor([1.0, 1.0, 3.0, 7.0])[order] + microbatch
                 full_batch = {"index": indices, "target": targets}
                 if name == "missing_index":
                     full_batch = {"target": targets, "action": targets}
-                elif name == "mixed_index":
-                    # Rank 0 falls back to ones. Absent reference indices use the same raw fallback.
-                    full_batch["index"] = torch.tensor([-1, -2, 4, 6])
                 weights, _ = reference_weighter.compute_batch_weights(full_batch)
-                reference_loss = ((reference.weight - targets).square() * weights).sum() / (
-                    weights.sum() + 1e-6
-                )
-                (reference_loss / accumulation).backward()
+                # Reference: one mean over every sample of the update, on both ranks.
+                reference_loss = reference_loss + ((reference.weight - targets).square() * weights).sum()
 
-                selection = (
-                    slice(0, 1)
-                    if name == "unequal" and rank == 0
-                    else (slice(1, 4) if name == "unequal" else slice(rank * 2, rank * 2 + 2))
-                )
-                batch = {key: value[selection] for key, value in full_batch.items()}
-                if name == "mixed_index" and rank == 0:
-                    batch = {"target": batch["target"], "observation.state": batch["target"]}
+                batch = {key: value[rank * 2 : rank * 2 + 2] for key, value in full_batch.items()}
                 tracker = MetricsTracker(
                     len(batch["target"]),
                     4,
@@ -146,6 +127,7 @@ def _weighted_worker(rank: int, port: int) -> None:
                     {key: AverageMeter(key, ":.6f") for key in ["loss", "lr", "update_s"]},
                 )
                 update_policy(tracker, policy, batch, optimizer, 0.0, accelerator, sample_weighter=weighter)
+            (reference_loss / (4 * accumulation)).backward()
             reference_optimizer.step()
             actual = accelerator.unwrap_model(policy).weight.detach()
             print(

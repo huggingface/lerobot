@@ -17,7 +17,7 @@
 import re
 import subprocess
 import sys
-from unittest.mock import MagicMock, PropertyMock, patch
+from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
 import draccus
 import pytest
@@ -28,12 +28,13 @@ pytest.importorskip("deepdiff", reason="deepdiff is required (install lerobot[ha
 from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.processor import make_default_processors, make_default_teleop_action_processor
 from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
-from lerobot.robots import make_robot_from_config
+from lerobot.robots import Robot, make_robot_from_config
 from lerobot.robots.lekiwi import LeKiwiClient
 from lerobot.scripts.lerobot_calibrate import CalibrateConfig, calibrate
 from lerobot.scripts.lerobot_record import RecordConfig, record, record_loop
 from lerobot.scripts.lerobot_replay import DatasetReplayConfig, ReplayConfig, replay
 from lerobot.scripts.lerobot_teleoperate import TeleoperateConfig, teleoperate
+from lerobot.teleoperators import Teleoperator
 from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
 from lerobot.teleoperators.so_leader import SO100Leader
@@ -403,3 +404,37 @@ def test_lekiwi_cli_registration_in_a_fresh_process(command, base_input):
     mapping_option = "layout" if base_input == "keyboard" else "linear_speed"
     assert f"--teleop.mapping.{mapping_option}" in result.stdout
     assert "--teleop.base.calibration_dir" in result.stdout
+
+
+@pytest.mark.parametrize("record_sent_action,expected", [(False, 90.0), (True, 30.0)])
+def test_record_loop_can_record_clamped_robot_actions(record_sent_action: bool, expected: float) -> None:
+    robot = Mock(spec=Robot, record_sent_action=record_sent_action)
+    robot.name = "mock_robot"
+    robot.get_observation.return_value = {}
+    teleop = Mock(spec=Teleoperator)
+    teleop.get_action.return_value = {"theta.vel": 90.0}
+    events = {"exit_early": False}
+    dataset = Mock(
+        fps=30,
+        features={"action": {"dtype": "float32", "shape": (1,), "names": ["theta.vel"]}},
+    )
+
+    def send_clamped(action: dict[str, float]) -> dict[str, float]:
+        events["exit_early"] = True  # Record exactly one frame.
+        return {"theta.vel": min(action["theta.vel"], 30.0)}
+
+    robot.send_action.side_effect = send_clamped
+    teleop_processor, action_processor, observation_processor = make_default_processors()
+    record_loop(
+        robot=robot,
+        events=events,
+        fps=30,
+        teleop=teleop,
+        dataset=dataset,
+        teleop_action_processor=teleop_processor,
+        robot_action_processor=action_processor,
+        robot_observation_processor=observation_processor,
+        control_time_s=1.0,
+    )
+    dataset.add_frame.assert_called_once()
+    assert dataset.add_frame.call_args.args[0]["action"].tolist() == [expected]

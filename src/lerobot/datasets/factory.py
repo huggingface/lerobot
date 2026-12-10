@@ -16,13 +16,11 @@
 import logging
 import math
 from pprint import pformat
-from typing import Literal, cast
+from typing import TYPE_CHECKING
 
 import torch
 
-from lerobot.configs import PreTrainedConfig
-from lerobot.configs.rewards import RewardModelConfig
-from lerobot.configs.train import TrainPipelineConfig
+from lerobot.configs import PreTrainedConfig, RewardModelConfig
 from lerobot.transforms import ImageTransforms
 from lerobot.utils.constants import ACTION, IMAGENET_STATS, OBS_IMAGE, OBS_PREFIX, OBS_STATE, REWARD
 
@@ -32,6 +30,9 @@ from .multi_dataset import MultiLeRobotDataset
 from .storage import DEFAULT_STORAGE_FORMAT, is_bucket_root, load_dataset_metadata
 from .streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
 from .utils import resolve_episode_indices
+
+if TYPE_CHECKING:
+    from lerobot.configs.train import TrainPipelineConfig
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +106,7 @@ def resolve_delta_timestamps(
     return delta_timestamps
 
 
-def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotDataset:
+def make_dataset(cfg: "TrainPipelineConfig") -> LeRobotDataset | StreamingLeRobotDataset:
     """Handles the logic of setting up delta timestamps and image transforms before creating a dataset.
 
     Args:
@@ -126,12 +127,10 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
     )
 
     if isinstance(cfg.dataset.repo_id, str):
-        root, repo_type_name = cfg.dataset.root, cfg.dataset.repo_type
+        root = cfg.dataset.root
+        repo_type = cfg.dataset.repo_type
         if cfg.dataset.streaming and is_bucket_root(cfg.dataset.repo_id, root):
-            # Streaming reads default-format buckets directly, so a bucket URI root selects
-            # bucket mode instead of the object-store localization used by other formats.
-            root, repo_type_name = None, "bucket"
-        repo_type = cast(Literal["dataset", "bucket"], repo_type_name)
+            root, repo_type = None, "bucket"
         # Storage-aware loader: same as LeRobotDatasetMetadata(...), plus support
         # for datasets whose root is an object-store URI (e.g. ``hf://``).
         ds_meta = load_dataset_metadata(
@@ -140,6 +139,7 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
             revision=cfg.dataset.revision,
             repo_type=repo_type,
             storage_options=cfg.dataset.storage_options,
+            subfolder=cfg.dataset.subfolder,
         )
         delta_timestamps = resolve_delta_timestamps(cfg.trainable_config, ds_meta, cfg.rename_map)
         episodes = resolve_episode_indices(
@@ -160,7 +160,7 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
                 )
             dataset = LeRobotDataset(
                 cfg.dataset.repo_id,
-                root=cfg.dataset.root,
+                root=root,
                 episodes=episodes,
                 delta_timestamps=delta_timestamps,
                 image_transforms=image_transforms,
@@ -172,6 +172,7 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
                 repo_type=repo_type,
                 video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
                 storage_options=cfg.dataset.storage_options,
+                subfolder=cfg.dataset.subfolder,
             )
         else:
             dataset = StreamingLeRobotDataset(
@@ -199,6 +200,7 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
                 sidecar_lock_timeout_s=cfg.dataset.streaming_sidecar_lock_timeout_s,
                 repeat=True,
                 repo_type=repo_type,
+                subfolder=cfg.dataset.subfolder,
             )
     else:
         raise NotImplementedError("The MultiLeRobotDataset isn't supported for now.")
@@ -226,7 +228,7 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
 
 
 def make_train_eval_datasets(
-    cfg: TrainPipelineConfig,
+    cfg: "TrainPipelineConfig",
 ) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
     """Create train and optional eval datasets by splitting episodes based on eval_split.
 
@@ -288,6 +290,7 @@ def make_train_eval_datasets(
         repo_type=cfg.dataset.repo_type,
         video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
         storage_options=cfg.dataset.storage_options,
+        subfolder=cfg.dataset.subfolder,
     )
 
     eval_dataset = LeRobotDataset(
@@ -304,6 +307,7 @@ def make_train_eval_datasets(
         repo_type=cfg.dataset.repo_type,
         video_decoder_cache_size=cfg.dataset.video_decoder_cache_size,
         storage_options=cfg.dataset.storage_options,
+        subfolder=cfg.dataset.subfolder,
     )
 
     if cfg.dataset.use_imagenet_stats:
