@@ -13,10 +13,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import platform
+
 import numpy as np
 import pytest
 
 from lerobot.utils.rotation import Rotation
+
+# scipy's compiled ``Rotation`` can be built with fused multiply-adds (FMA), which round ``a * b + c`` once
+# instead of twice: its macOS arm64 wheels are. NumPy rounds every operation, so the batched methods have the
+# bits of scipy's x86_64 wheels (the CI's) and differ from an FMA build of scipy in the last bits.
+SCIPY_BITS_EXACT = platform.machine().lower() in ("x86_64", "amd64")
+
+
+def assert_scipy_bits(actual: np.ndarray, expected: np.ndarray) -> None:
+    if SCIPY_BITS_EXACT:
+        np.testing.assert_array_equal(actual, expected)
+    else:
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=4 * np.finfo(np.float64).eps)
 
 
 def test_zero_quaternion_rejected():
@@ -64,16 +78,14 @@ def test_batched_conversions_have_scipy_bits():
     rpy = rng.uniform(-np.pi, np.pi, size=(256, 3))
     rpy[:4, 1] = [np.pi / 2, -np.pi / 2, 0.0, 1e-9]  # gimbal lock and a tiny angle
     reference = scipy_rotation.from_euler("xyz", rpy)
-    np.testing.assert_array_equal(Rotation.euler_xyz_to_quat_xyzw(rpy), reference.as_quat(canonical=False))
+    assert_scipy_bits(Rotation.euler_xyz_to_quat_xyzw(rpy), reference.as_quat(canonical=False))
     matrices = Rotation.euler_xyz_to_matrix(rpy)
-    np.testing.assert_array_equal(matrices, reference.as_matrix())
-    np.testing.assert_array_equal(
+    assert_scipy_bits(matrices, reference.as_matrix())
+    assert_scipy_bits(
         Rotation.matrix_to_quat_xyzw(matrices),
         scipy_rotation.from_matrix(matrices).as_quat(canonical=False),
     )
     quats = rng.normal(size=(256, 4))
-    np.testing.assert_array_equal(
-        Rotation.quat_xyzw_to_matrix(quats), scipy_rotation.from_quat(quats).as_matrix()
-    )
+    assert_scipy_bits(Rotation.quat_xyzw_to_matrix(quats), scipy_rotation.from_quat(quats).as_matrix())
     back = Rotation.matrix_to_euler_xyz(matrices[4:])
     np.testing.assert_allclose(Rotation.euler_xyz_to_matrix(back), matrices[4:], atol=1e-12)
