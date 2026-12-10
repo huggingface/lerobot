@@ -16,6 +16,7 @@
 
 import importlib
 import sys
+from collections import Counter
 from types import SimpleNamespace
 
 import numpy as np
@@ -427,3 +428,82 @@ def test_log_rerun_blueprint_grows_with_a_late_prediction(mock_rerun):
     assert len(blueprints) == 2
     assert {v.origin for v in _views_by_kind(blueprints[-1], "TextDocumentView")} == {"prediction.subtask"}
     assert _views_by_kind(blueprints[-1], "TimeSeriesView")[0].contents == ["observation.temp"]
+
+
+# ---------------------------------------------------------------------------
+# Real rerun-sdk
+# ---------------------------------------------------------------------------
+
+
+def test_log_rerun_data_with_the_real_sdk(tmp_path):
+    """Logs a control loop with the installed `rerun-sdk`, not a mock, and checks the `.rrd` it wrote.
+
+    `rerun-sdk` has no upper bound, so this is what catches a release that breaks `log_rerun_data`.
+    """
+    import rerun as rr
+    import torch
+    from rerun.chunk import RrdReader
+
+    import lerobot.utils.rerun_visualization as rv
+
+    # Clear the module state (cached blueprint, image sizes) left by earlier tests.
+    importlib.reload(rv)
+
+    rrd = tmp_path / "control_loop.rrd"
+    recording = rr.RecordingStream("lerobot_test_real_rerun")
+    recording.save(rrd)
+    # Raise on SDK errors, which would otherwise only be logged.
+    strict = rr.strict_mode()
+    rr.set_strict_mode(True)
+    rng = np.random.default_rng(0)
+    try:
+        with recording:
+            for step in range(3):
+                rv.log_rerun_data(
+                    observation={
+                        "temperature": 20.0 + step,
+                        "state": rng.random(6, dtype=np.float32),
+                        "front": rng.integers(0, 255, (48, 64, 3), dtype=np.uint8),
+                        "wrist": rng.integers(0, 255, (3, 48, 64), dtype=np.uint8),
+                        "depth": rng.integers(0, 2000, (48, 64, 1), dtype=np.uint16),
+                    },
+                    action={"gripper": 0.5, "joints": rng.random(6, dtype=np.float32)},
+                    compress_images=step % 2 == 1,
+                    prediction={
+                        "observation": {OBS_STATE: torch.rand(1, 6)},
+                        "language": {"subtask": ["pick up the cube"]},
+                        # No detections on the last step, which logs a `Clear`.
+                        "boxes": {
+                            "observation.images.front": [
+                                {
+                                    "detections": [{"bbox": [0.1, 0.1, 0.5, 0.5], "label": "cube"}]
+                                    if step < 2
+                                    else []
+                                }
+                            ]
+                        },
+                    },
+                )
+    finally:
+        rr.set_strict_mode(strict)
+        recording.disconnect()  # Flushes and closes the file.
+
+    reader = RrdReader(rrd)
+    rows: Counter[str] = Counter()
+    for chunk in reader.stream():
+        rows[chunk.entity_path] += chunk.num_rows
+
+    expected = {
+        "/observation.temperature",
+        "/observation.state",
+        "/observation.front",
+        "/observation.wrist",
+        "/observation.depth",
+        "/observation.front/prediction",
+        "/action.gripper",
+        "/action.joints",
+        "/prediction.state",
+        "/prediction.subtask",
+    }
+    assert not [entity for entity in sorted(expected) if rows[entity] == 0], dict(rows)
+    assert reader.blueprints(), "log_rerun_data did not send a blueprint"
