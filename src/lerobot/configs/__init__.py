@@ -22,7 +22,9 @@ from .default import DatasetConfig, EvalConfig, JobConfig, PeftConfig, TrackioCo
 from .parallelism import ParallelismConfig, world_size_from_env
 from .policies import PreTrainedConfig
 from .rewards import RewardModelConfig
+from .sampling import EpisodeSampler, FrameSampler, Sample, SampleKey, TrainingSampler
 from .types import (
+    Deltas,
     FeatureType,
     NormalizationMode,
     PipelineFeatureType,
@@ -60,6 +62,7 @@ from .video import (
 
 __all__ = [
     # Types
+    "Deltas",
     "FeatureType",
     "NormalizationMode",
     "PipelineFeatureType",
@@ -102,4 +105,9 @@ __all__ = [
     "VIDEO_ENCODER_INFO_KEYS",
     # Modules
     "parser",
+    "EpisodeSampler",
+    "FrameSampler",
+    "Sample",
+    "SampleKey",
+    "TrainingSampler",
 ]
