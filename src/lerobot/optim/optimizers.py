@@ -30,6 +30,8 @@ from lerobot.utils.constants import (
 from lerobot.utils.io_utils import deserialize_json_into_object, write_json
 from lerobot.utils.utils import flatten_dict, unflatten_dict
 
+from .praxis_adamw import AdamW
+
 # Type alias for parameters accepted by optimizer build() methods.
 # This matches PyTorch's optimizer signature while also supporting:
 # - dict[str, Parameter]: Named parameters for differential LR by name (e.g., XVLA)
@@ -240,9 +242,8 @@ class PraxisAdamWConfig(OptimizerConfig):
 
     The defaults are the praxis fine-tuning recipe. A plain AdamW step rounds the new bfloat16
     value to the nearest representable one, which at a learning rate of 3e-6 drops almost every
-    update; this optimizer rounds at random with the expected value kept. The optimizer itself
-    (``lerobot.policies.praxis.praxis_core.train.optim.AdamW``) also handles the FSDP2 shards.
-    `seed` fixes the rounding noise.
+    update; this optimizer rounds at random with the expected value kept. It also handles the
+    FSDP2 shards. `seed` fixes the rounding noise.
 
     Attributes:
         lr: The peak learning rate.
@@ -261,9 +262,6 @@ class PraxisAdamWConfig(OptimizerConfig):
     seed: int = 0
 
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
-        # The stochastic rounding is Praxis code; it stays in the policy package.
-        from lerobot.policies.praxis.praxis_core.train.optim import AdamW
-
         kwargs = asdict(self)
         kwargs.pop("grad_clip_norm")
         return AdamW(params, **kwargs)
