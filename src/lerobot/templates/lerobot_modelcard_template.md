@@ -64,6 +64,8 @@ FineART-VLA is a single end-to-end policy from Scale AI and Hugging Face that ex
 
 > [!IMPORTANT]
 > This checkpoint is a derivative work of G0.5 and is licensed under the [G0.5 Community License Agreement](https://huggingface.co/OpenGalaxea/G05/blob/main/licenses/LICENSE-G0.5) (non-commercial use only), not Apache-2.0. Redistributions must include the `LICENSE` and `NOTICE` files of the G0.5 checkpoint it was derived from. It is not endorsed by Galaxea.
+{% elif model_name == "egocraft" %}
+EgoCraft is a vision-language-action model that pairs a Qwen3.5-VL backbone with a layerwise flow-matching action expert. It predicts end-effector action chunks on a 52-d head-frame canvas and denoises the DINOv3 tokens of a future head-camera frame as a goal-image target. The saved processor packs state and actions onto the canvas and holds its quantile statistics.
 {% elif model_name == "nat_vla" %}
 NAT VLA is a vision-language-action model built on LFM2-VL that writes robot actions as NAT action tokens.
 
@@ -125,6 +127,7 @@ This policy has been trained and pushed to the Hub using [LeRobot](https://githu
   "dm05": "dm05",
   "fineart_vla": "fineart_vla",
   "g05": "g05",
+  "egocraft": "ego_craft",
   "nat_vla": "nat_vla",
   "cosmos3_nano": "cosmos3",
   "cosmos3_edge": "cosmos3"

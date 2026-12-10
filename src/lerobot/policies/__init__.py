@@ -23,6 +23,7 @@ from .cosmos3.configuration_cosmos3 import (
 from .cosmos3.processor_cosmos3 import make_cosmos3_libero_pre_post_processors
 from .diffusion.configuration_diffusion import DiffusionConfig as DiffusionConfig
 from .dm05.configuration_dm05 import DM05Config as DM05Config
+from .ego_craft.configuration_ego_craft import EgoCraftConfig as EgoCraftConfig
 from .eo1.configuration_eo1 import EO1Config as EO1Config
 from .evo1.configuration_evo1 import Evo1Config as Evo1Config
 from .factory import (
@@ -95,6 +96,7 @@ __all__ = [
     "Cosmos3NanoConfig",
     "DiffusionConfig",
     "DM05Config",
+    "EgoCraftConfig",
     "EO1Config",
     "FastWAMConfig",
     "FineARTVLAConfig",
