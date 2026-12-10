@@ -49,7 +49,7 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import (
     ACTION,
     OBS_LANGUAGE_ATTENTION_MASK,
@@ -1024,7 +1024,7 @@ class PraxisPolicy(PreTrainedPolicy):
         return windows
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Return the action chunk ``(B, rows, command_dim)`` of the current observations, on the CPU.
 
         The commands are the praxis wire pose and the gripper of each arm (the command processor step

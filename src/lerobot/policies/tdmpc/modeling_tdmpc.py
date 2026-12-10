@@ -26,7 +26,6 @@ The comments in this code may sometimes refer to these references:
 from collections.abc import Callable
 from copy import deepcopy
 from functools import partial
-from typing import Any
 
 import einops
 import numpy as np
@@ -35,7 +34,7 @@ import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGE, OBS_PREFIX, OBS_STATE, OBS_STR, REWARD
 
 from ..chunk import ChunkPolicySpec
@@ -105,7 +104,7 @@ class TDMPCPolicy(PreTrainedPolicy):
         return ChunkPolicySpec(prediction_steps=steps, execution_steps=steps)
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Plan from the current observation and return the actions to execute, ``[B, T, A]``.
 
         With MPC, consecutive calls warm start from the previous plan until ``reset()``.

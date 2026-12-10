@@ -22,7 +22,7 @@ import torch
 from torch import Tensor, nn
 
 from lerobot.configs import FeatureType
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import NOISE, OBS_STATE
 from lerobot.utils.feature_spec import FeatureSpec
 from lerobot.utils.import_utils import (
@@ -287,7 +287,7 @@ class LaWAMPolicy(PreTrainedPolicy):
         return loss, logs
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict a normalized action chunk for each observation in the batch.
 
         `noise` is the starting sample of the flow, shaped `(batch_size, chunk_size, flow_action_dim)`.

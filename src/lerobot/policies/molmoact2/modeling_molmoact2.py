@@ -44,7 +44,7 @@ from safetensors.torch import load_file as load_safetensors_file
 from torch import Tensor
 from torch.distributions import Beta
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, NOISE
 from lerobot.utils.import_utils import (
     _peft_available,
@@ -1979,7 +1979,7 @@ class MolmoAct2Policy(PreTrainedPolicy):
         return loss, metrics
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Generate an action chunk via continuous flow matching or discrete AR decoding.
 
         The batch's ``noise`` is the optional starting sample of continuous flow matching,

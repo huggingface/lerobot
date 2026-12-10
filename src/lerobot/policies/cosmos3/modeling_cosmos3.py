@@ -31,7 +31,7 @@ import torch.nn as nn
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.import_utils import _diffusers_available, _transformers_available, require_package
@@ -261,7 +261,7 @@ class Cosmos3Policy(PreTrainedPolicy):
         return loss, {name: value.item() for name, value in losses.items()}
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """
         Sample the action chunk `[batch, chunk_size, original_action_dim]` with the sampling settings of the
         config.

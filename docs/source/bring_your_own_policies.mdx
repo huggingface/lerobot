@@ -124,6 +124,7 @@ import torch
 import torch.nn as nn
 from typing import Any
 
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.policies import PreTrainedPolicy
 from lerobot.utils.constants import ACTION
 from .configuration_my_policy import MyPolicyConfig
@@ -142,9 +143,9 @@ class MyPolicy(PreTrainedPolicy):
         """Return parameters to pass to the optimizer (e.g. with per-group lr/wd)."""
         return {"params": self.parameters()}
 
-    def predict_action_chunk(self, batch: dict[str, torch.Tensor], **kwargs) -> torch.Tensor:
-        """Return the next actions (B, chunk_size, action_dim) for a batch in the training layout."""
-        ...
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
+        """Return what the policy adds to the batch: the next actions (B, chunk_size, action_dim)."""
+        return {ACTION: ...}
 
     def forward(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict | None]:
         """Compute the training loss.
@@ -166,7 +167,7 @@ The methods called by the train and inference loops:
 
 | Method                                                            | Used by                | What it does                                                                                                                                                                                                                                                                                 |
 | ----------------------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `predict_action_chunk(batch, **kwargs) -> Tensor`                 | every inference runner | Return the next actions `(B, chunk_size, action_dim)` for a batch in the training layout. The only inference entry point (see [Inference](#inference)).                                                                                                                                      |
+| `predict_action_chunk(batch) -> PolicyOutput`                     | every inference runner | Return the keys the policy adds to a batch in the training layout: the next actions `(B, chunk_size, action_dim)` under `"action"`. The only inference entry point (see [Inference](#inference)).                                                                                            |
 | `forward(batch, reduction="mean") -> tuple[Tensor, dict \| None]` | `lerobot-train`        | Return `(loss, output_dict)`. Accept `reduction="none"` if you want to support per-sample weighting.                                                                                                                                                                                         |
 | `get_optim_params() -> dict`                                      | the optimizer          | Return `self.parameters()` for simple policies; return a named parameter dict for multi-optimizer policies (see `get_optim_params` in [`modeling_act.py`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/policies/act/modeling_act.py) for a per-group learning-rate example). |
 | `reset() -> None` _(optional)_                                    | every inference runner | Clear state the policy keeps between `predict_action_chunk` calls, at the start of each episode. The default does nothing.                                                                                                                                                                   |
@@ -314,6 +315,7 @@ part out with the action it belongs to. The viewers show the first environment.
 
 ```python
 from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION
 
 
@@ -332,7 +334,7 @@ class MyConfig(PreTrainedConfig):
 
 
 class MyPolicy(PreTrainedPolicy):
-    def predict_action_chunk(self, batch) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         chunk, extras = self.model.sample(batch)  # chunk: [B, chunk_size, action_dim]
         if not self.config.return_prediction:
             return {ACTION: chunk}

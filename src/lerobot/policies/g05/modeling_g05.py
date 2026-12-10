@@ -72,7 +72,7 @@ else:
     Qwen3_5GatedDeltaNet = nn.Module  # subclassed at module scope
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.lerobot_types import BboxAnswer, Detection, PolicyOutput, PolicyPrediction
+from lerobot.lerobot_types import BatchType, BboxAnswer, Detection, PolicyOutput, PolicyPrediction
 from lerobot.optim import OptimizerParams
 from lerobot.utils.constants import ACTION, OBS_IMAGES, PREDICTION_BOXES, PREDICTION_PREFIX
 from lerobot.utils.device_utils import resolve_safetensors_device
@@ -1949,7 +1949,7 @@ class G05Policy(PreTrainedPolicy):
         return prediction
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """The action chunk, with what its same-pass chain of thought predicts in System 2.
 
         G0.5 emits reasoning and actions from one inference stream: `_generate_text`

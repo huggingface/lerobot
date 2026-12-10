@@ -31,14 +31,12 @@ to LeRobot's chunk interface:
 NOTE: The streaming path is written for single-environment eval (``--eval.batch_size=1``).
 """
 
-from typing import Any
-
 import torch
 import torch.nn.functional as F  # noqa: N812
 from einops import rearrange
 from torch import Tensor
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, NOISE, OBS_PREFIX, PREDICTION_PREFIX, STEPS_SUFFIX, VIDEO_NOISE
 from lerobot.utils.import_utils import require_package
 
@@ -408,7 +406,7 @@ class LingBotVAPolicy(PreTrainedPolicy):
         )
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Run one autoregressive chunk and return actions ``[B, T, n_used]`` (normalized).
 
         The cameras hold the frame after every ``frame_stride``-th action of the last chunk,

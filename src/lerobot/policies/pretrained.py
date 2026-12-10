@@ -30,7 +30,7 @@ from safetensors.torch import load_file, load_model as load_model_as_safetensor
 from torch import Tensor, nn
 
 from lerobot.configs import FeatureType, PreTrainedConfig
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.optim import OptimizerParams
 from lerobot.utils.constants import (
     RTC_EXECUTION_HORIZON,
@@ -469,7 +469,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         raise NotImplementedError
 
     @abc.abstractmethod
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict the next actions: the one inference entry point, batch in and batch out.
 
         ``batch`` is the preprocessor's output, in the training layout: every observation
@@ -480,7 +480,9 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         chunk's continuation (see :func:`rtc_inputs`). :meth:`chunk_inference_spec` sets the
         chunk length ``H``.
 
-        Returns a `PolicyOutput`, the batch of what the policy produced:
+        Returns a `PolicyOutput`: only the keys the policy adds to ``batch``, never a modified
+        copy of it, so ``{**batch, **output}`` is the batch after the policy (what
+        `lerobot.processor.PolicyProcessorStep` hands to the postprocessor):
 
         - ``"action"``: the chunk ``[B, H, A]`` in model coordinates. The postprocessor turns
           it into the command to execute (see `lerobot.processor.PolicyProcessorStep`).

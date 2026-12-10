@@ -23,7 +23,7 @@ import torch
 from torch import Tensor
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, NOISE, OBS_IMAGES, OBS_STATE
 
 from ..pretrained import PreTrainedPolicy, T, rtc_inputs
@@ -476,7 +476,7 @@ class Evo1Policy(PreTrainedPolicy):
         }
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict a chunk of actions.
 
         `noise` is the optional starting sample of the flow, shape
