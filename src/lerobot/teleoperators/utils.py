@@ -63,10 +63,6 @@ def make_teleoperator_from_config(
         from .keyboard import KeyboardTeleop
 
         return KeyboardTeleop(config)
-    elif config.type == "lightnav":
-        from .lightnav import LightNavTeleop
-
-        return LightNavTeleop(config)
     elif config.type == "koch_leader":
         from .koch_leader import KochLeader
 

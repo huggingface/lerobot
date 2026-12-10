@@ -11,8 +11,3 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-from .config_lightnav import LightNavTeleopConfig
-from .teleop_lightnav import LightNavPrediction, LightNavTeleop
-
-__all__ = ["LightNavPrediction", "LightNavTeleop", "LightNavTeleopConfig"]

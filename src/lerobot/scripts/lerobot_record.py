@@ -150,7 +150,6 @@ from lerobot.teleoperators import (  # noqa: F401
     homunculus,
     keyboard,
     koch_leader,
-    lightnav,
     make_teleoperator_from_config,
     omx_leader,
     openarm_leader,
@@ -294,7 +293,7 @@ def record_loop(
         with timer.section("teleop"):
             # Get action from teleop
             if isinstance(teleop, Teleoperator):
-                act = teleop.get_action_with_observation(obs)
+                act = teleop.get_action()
                 if robot.name == "unitree_g1":
                     teleop.send_feedback(obs)
 

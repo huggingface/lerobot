@@ -28,6 +28,7 @@ import logging
 import sys
 import warnings
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import IO, TYPE_CHECKING
 
 from lerobot.inference import (
@@ -36,12 +37,7 @@ from lerobot.inference import (
     RemoteInferenceConfig,
     RTCInferenceConfig,
 )
-from lerobot.utils.stdin_input import (
-    InteractiveCommand as InteractiveCommand,
-    StdinCommandListener,
-    parse_command as parse_command,
-    strip_command_quotes as _strip_quotes,
-)
+from lerobot.utils.stdin_input import StdinCommandListener
 from lerobot.utils.utils import log_say
 
 from .controller import AskResult, RolloutController, RolloutEvent
@@ -74,6 +70,14 @@ def _mute_system_output() -> Iterator[None]:
         logging.disable(previous_disable)
 
 
+@dataclass(frozen=True)
+class InteractiveCommand:
+    """A parsed ``/name args`` line from the interactive prompt."""
+
+    name: str
+    args: str = ""
+
+
 def _format_task(task: str) -> str:
     """Render a task string for the operator, naming the empty case explicitly."""
     return repr(task) if task else "(none — set one with /subtask <text>)"
@@ -85,6 +89,29 @@ def _format_latency(answer: QueryAnswer) -> str:
 
 def _format_detail(answer: QueryAnswer) -> str:
     return f"\n  {answer.detail}" if answer.detail else ""
+
+
+def _strip_quotes(text: str) -> str:
+    """Drop one layer of matching surrounding quotes from a command argument."""
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return text[1:-1]
+    return text
+
+
+def parse_command(line: str) -> InteractiveCommand | None:
+    """Parse an input line into an :class:`InteractiveCommand`.
+
+    Commands are ``/name`` optionally followed by free-text arguments.  Returns ``None`` for lines
+    that are not commands (no leading ``/`` or a bare ``/``).
+    """
+    line = line.strip()
+    if not line.startswith("/"):
+        return None
+    head, *rest = line.split(maxsplit=1)
+    name = head[1:].lower()
+    if not name:
+        return None
+    return InteractiveCommand(name=name, args=rest[0].strip() if rest else "")
 
 
 class InteractiveSession:

@@ -12,13 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Drive a mobile base with LightNav-0, a vision-language navigation model.
+"""Inference-only LightNav policy backed by a remote lightnav-serve session.
 
-The model runs on a GPU host behind LightNav's WebSocket server, ``lightnav-serve``
-(https://github.com/lightorigins/LightNav-0). This teleoperator is its robot-side client: it streams
-one camera from the robot's observation and follows the predicted waypoints. It emits the planar base
-actions of the mobile control pipeline, so ``--teleop.base.type=lightnav`` composes with a leader arm or holds
-the arm still, like any other base input device.
+Network work runs off the control thread. select_action consumes the newest prediction,
+so rollout can keep sampling a human arm even while navigation inference is pending.
 """
 
 import base64
@@ -28,24 +25,25 @@ import math
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
+import torch
+from torch import Tensor
 
-from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.optim import OptimizerParams
 from lerobot.utils.import_utils import _websockets_available, require_package
 
-from ..teleoperator import Teleoperator
-from .config_lightnav import LightNavTeleopConfig
+from ..pretrained import PreTrainedPolicy
+from .configuration_lightnav import LightNavConfig
 
 if TYPE_CHECKING or _websockets_available:
     from websockets.sync.client import ClientConnection, connect
 
 logger = logging.getLogger(__name__)
 
-BASE_ACTION_KEYS = ("x.vel", "y.vel", "theta.vel")
 # lightnav-serve accepts frames up to 64 MiB; a native-resolution JPEG is far below that.
 _MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 
@@ -114,23 +112,19 @@ def _parse_waypoints(actions: Any) -> np.ndarray:
     return waypoints
 
 
-class LightNavTeleop(Teleoperator):
-    """Follow LightNav-0 waypoints predicted from the robot's own camera.
+class LightNavPolicy(PreTrainedPolicy):
+    """Follow time-indexed waypoints, returning zero velocities on arrival, expiry or failure."""
 
-    A background thread keeps one request in flight: it sends the newest frame delivered through
-    ``get_action(observation=...)`` and waits for its waypoints, so ``get_action`` never blocks on the network. The
-    chunk is replayed open loop from the time its frame was observed and replaced by every new
-    prediction. The base stops when the chunk runs out, when the model reports arrival (until
-    ``reset_episode``), and when the connection fails.
-    """
-
-    config_class = LightNavTeleopConfig
+    requires_pretrained_weights = False
+    config_class = LightNavConfig
     name = "lightnav"
 
-    def __init__(self, config: LightNavTeleopConfig):
+    def __init__(self, config: LightNavConfig, **kwargs: Any) -> None:
         super().__init__(config)
+        require_package("websockets", extra="lightnav")
+        config.validate_features()
         self.config = config
-        self._instruction = config.instruction
+        self._instruction = ""
         self._ws: ClientConnection | None = None
         self._worker: threading.Thread | None = None
         self._closing = threading.Event()
@@ -141,26 +135,12 @@ class LightNavTeleop(Teleoperator):
         self._reset_requested = False
         self._prediction: LightNavPrediction | None = None
         self._arrived = False
-        self._paused = False
+        self._started = False
         self._seq = 0
-        # The last camera object seen, to recognise a camera that repeats its latest picture.
-        self._last_image: Any = None
-
-    @property
-    def action_features(self) -> dict[str, type]:
-        return dict.fromkeys(BASE_ACTION_KEYS, float)
-
-    @property
-    def feedback_features(self) -> dict[str, type]:
-        return {}
 
     @property
     def is_connected(self) -> bool:
-        return self._worker is not None and self._worker.is_alive()
-
-    @property
-    def is_calibrated(self) -> bool:
-        return True
+        return self._worker is not None and self._worker.is_alive() and self._ws is not None
 
     @property
     def arrived(self) -> bool:
@@ -174,153 +154,137 @@ class LightNavTeleop(Teleoperator):
             return self._instruction
 
     @property
-    def paused(self) -> bool:
-        with self._lock:
-            return self._paused
-
-    def pause(self) -> None:
-        """Stop navigation and discard queued frames and replies already in flight."""
-        with self._lock:
-            self._paused = True
-            self._episode += 1
-            self._frame = None
-            self._prediction = None
-            self._last_image = None
-
-    @property
     def last_prediction(self) -> LightNavPrediction | None:
         with self._lock:
             return self._prediction
 
-    @check_if_already_connected
-    def connect(self, calibrate: bool = True) -> None:
+    def _start(self) -> None:
         require_package("websockets", extra="lightnav")
-
-        # Entered by hand because the connection outlives this call; disconnect() or the worker closes it.
-        self._ws = connect(
-            self.config.server_url, open_timeout=self.config.connect_timeout_s, max_size=_MAX_MESSAGE_SIZE
-        ).__enter__()
-        try:
-            self._checked("login", {"clientId": f"lerobot-{self.id or self.name}"})
-            self._checked("reset", {})
-        except Exception:
-            self._ws.close()
-            self._ws = None
-            raise
-        with self._lock:
-            # Discards a late reply from a previous connection's worker.
-            self._episode += 1
-            self._frame = None
-            self._reset_requested = False
-            self._prediction = None
-            self._arrived = False
-        self._last_image = None
+        self._started = True
         self._closing.clear()
-        self._worker = threading.Thread(target=self._run, name="lightnav-client", daemon=True)
+        self._worker = threading.Thread(target=self._run, name="lightnav-policy", daemon=True)
         self._worker.start()
-        logger.info("Connected to LightNav at %s: %r", self.config.server_url, self._instruction)
 
-    def calibrate(self) -> None:
-        pass
-
-    def configure(self) -> None:
-        pass
-
-    def _queue_frame(self, observation: RobotObservation) -> None:
-        """Queue the newest camera frame; an older frame that was not sent yet is dropped.
-
-        A camera slower than the control loop often returns the same cached array until its next
-        picture. That array is queued once: the server appends every frame it receives to the model's
-        history, so repeats would compress the time the history spans.
-        """
-        key = self.config.camera_key
-        if key not in observation:
-            raise KeyError(
-                f"LightNav camera {key!r} is not in the robot observation. "
-                f"Set --teleop.base.camera_key to one of {sorted(observation)}."
-            )
-        if observation[key] is None or observation[key] is self._last_image:
-            return
-        self._last_image = observation[key]
-        image = np.asarray(observation[key])
-        if image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8:
-            raise ValueError(
-                f"LightNav needs an HxWx3 uint8 RGB image under {key!r}, got {image.dtype} {image.shape}."
-            )
+    def select_action(self, batch: dict[str, Any], **kwargs: Any) -> Tensor:
+        """Queue one BCHW RGB frame and return a (1, 3) physical velocity tensor."""
+        task = batch.get("task")
+        if (
+            not isinstance(task, (list, tuple))
+            or len(task) != 1
+            or not isinstance(task[0], str)
+            or not task[0].strip()
+        ):
+            raise ValueError("LightNav requires a single navigation task; set --task or /subtask.")
+        image = batch[self.config.camera_key]
+        if not isinstance(image, Tensor) or image.ndim != 4 or image.shape[:2] != (1, 3):
+            raise ValueError("LightNav requires a single BCHW RGB image with shape (1, 3, H, W).")
+        if (
+            not image.is_floating_point()
+            or not torch.isfinite(image).all()
+            or image.min() < 0
+            or image.max() > 1
+        ):
+            raise ValueError("LightNav expects finite RGB floats in [0, 1].")
+        if task[0] != self.instruction:
+            self.reset()
+            with self._lock:
+                self._instruction = task[0]
+        if not self._started:
+            self._start()
+        frame = image[0].detach().to(device="cpu").permute(1, 2, 0).mul(255).round().to(torch.uint8).numpy()
         with self._lock:
-            self._frame = (time.monotonic(), image.copy())
+            self._frame = (time.monotonic(), frame)
             self._lock.notify()
-
-    def get_action(self, observation: RobotObservation | None = None) -> RobotAction:
-        stopped = dict.fromkeys(BASE_ACTION_KEYS, 0.0)
-        # Keep emitting a stop after a server failure, including when composed with a leader arm.
-        if not self.is_connected or self.paused:
-            return stopped
-        if observation is not None:
-            self._queue_frame(observation)
-        with self._lock:
             prediction = None if self._arrived else self._prediction
-        if prediction is None:
-            return stopped
-        velocity = waypoint_velocity(
-            prediction.waypoints, time.monotonic() - prediction.frame_time, self.config.waypoint_dt_s
-        )
+        velocity = None
+        if prediction is not None and self.is_connected:
+            velocity = waypoint_velocity(
+                prediction.waypoints, time.monotonic() - prediction.frame_time, self.config.waypoint_dt_s
+            )
         if velocity is None:
-            return stopped
-        x_vel, y_vel, theta_vel = velocity
-        x_vel, y_vel, theta_vel = limit_velocity(
-            x_vel,
-            y_vel if self.config.holonomic else 0.0,
-            math.degrees(theta_vel),
-            self.config.max_linear_speed,
-            self.config.max_angular_speed,
+            return torch.zeros((1, 3), device=self.config.device)
+        x, y, theta = velocity
+        return torch.tensor(
+            [
+                limit_velocity(
+                    x,
+                    y if self.config.holonomic else 0.0,
+                    math.degrees(theta),
+                    self.config.max_linear_speed,
+                    self.config.max_angular_speed,
+                )
+            ],
+            dtype=torch.float32,
+            device=self.config.device,
         )
-        return dict(zip(BASE_ACTION_KEYS, (x_vel, y_vel, theta_vel), strict=True))
 
-    def get_action_with_observation(self, observation: RobotObservation) -> RobotAction:
-        return self.get_action(observation=observation)
-
-    def reset_episode(self, instruction: str | None = None, *, paused: bool = False) -> None:
-        """Clear history and pending predictions, optionally changing the goal or staying paused."""
-        if instruction is not None and not instruction.strip():
-            raise ValueError("LightNav needs a non-empty navigation instruction.")
+    def reset(self) -> None:
+        """Discard stale replies and clear the server's visual history between tasks/episodes."""
         with self._lock:
-            if instruction is not None:
-                self._instruction = instruction
             self._episode += 1
             self._reset_requested = True
-            self._paused = paused
-            self._last_image = None
             self._frame = None
             self._prediction = None
             self._arrived = False
             self._lock.notify()
 
-    def send_feedback(self, feedback: dict[str, Any]) -> None:
-        pass
+    def drop_queued_actions(self) -> None:
+        self.reset()
 
-    @check_if_not_connected
-    def disconnect(self) -> None:
+    def close(self) -> None:
+        """Close the session and join its worker when rollout shuts down."""
         self._closing.set()
         with self._lock:
             self._lock.notify()
-        # Closing the socket also interrupts a pending reply; the worker may have closed it already.
         ws = self._ws
         if ws is not None:
             ws.close()
-        worker, self._worker = self._worker, None
+        worker = self._worker
         if worker is not None:
-            worker.join(timeout=self.config.response_timeout_s)
+            worker.join(timeout=self.config.connect_timeout_s + self.config.response_timeout_s + 1)
+            if worker.is_alive():
+                raise TimeoutError("LightNav worker did not stop; refusing to reuse its session.")
+        self._worker = None
+        self._started = False
+        self.reset()
+
+    def get_optim_params(self) -> OptimizerParams:
+        raise NotImplementedError("LightNav is inference-only.")
+
+    def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict | None]:
+        raise NotImplementedError("Train LightNav on the model server, not through this client.")
+
+    def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:
+        raise NotImplementedError("LightNav replays timed waypoints internally; use --inference.type=sync.")
+
+    def _save_pretrained(self, save_directory: Path) -> None:
+        self.config._save_pretrained(save_directory)
+
+    @classmethod
+    def from_pretrained(
+        cls, pretrained_name_or_path: str | Path, *, config: LightNavConfig | None = None, **kwargs: Any
+    ) -> "LightNavPolicy":
+        if config is None:
+            config = LightNavConfig.from_pretrained(pretrained_name_or_path, **kwargs)
+        return cls(config)
 
     def _has_work(self) -> bool:
         return (
-            self._closing.is_set()
-            or self._reset_requested
-            or (self._frame is not None and not self._arrived and not self._paused)
+            self._closing.is_set() or self._reset_requested or (self._frame is not None and not self._arrived)
         )
 
     def _run(self) -> None:
         try:
+            self._ws = connect(
+                self.config.server_url,
+                open_timeout=self.config.connect_timeout_s,
+                max_size=_MAX_MESSAGE_SIZE,
+                close_timeout=1,
+            ).__enter__()
+            if self._closing.is_set():
+                return
+            self._checked("login", {"clientId": "lerobot-lightnav"})
+            self._checked("reset", {})
             while not self._closing.is_set():
                 with self._lock:
                     if not self._lock.wait_for(self._has_work, timeout=0.1) or self._closing.is_set():
@@ -377,7 +341,7 @@ class LightNavTeleop(Teleoperator):
             self._prediction = prediction
             if prediction.stop and not self._arrived:
                 self._arrived = True
-                logger.info("LightNav reached the goal, the base stays stopped until reset_episode().")
+                logger.info("LightNav reached the goal, the base stays stopped until reset().")
 
     def _checked(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         data = self._exchange(action, payload)

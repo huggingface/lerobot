@@ -129,7 +129,6 @@ from lerobot.teleoperators import (  # noqa: F401
     homunculus,
     keyboard,
     koch_leader,
-    lightnav,
     make_teleoperator_from_config,
     omx_leader,
     openarm_leader,
@@ -138,7 +137,6 @@ from lerobot.teleoperators import (  # noqa: F401
     so_leader,
     unitree_g1,
 )
-from lerobot.teleoperators.lightnav.interactive import LightNavInteractiveSession
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.utils import init_logging, move_cursor_up
@@ -156,8 +154,6 @@ class TeleoperateConfig:
     # Limit the maximum frames per second.
     fps: int = 60
     teleop_time_s: float | None = None
-    # Live /subtask, /start, /reset and /stop commands for a LightNav teleoperator.
-    interactive: bool = False
     # Display all cameras on screen
     display_data: bool = False
     # Visualization backend used when display_data is True: "rerun" or "foxglove".
@@ -182,7 +178,6 @@ def teleop_loop(
     display_mode: str = "rerun",
     duration: float | None = None,
     display_compressed_images: bool = False,
-    interactive_session: LightNavInteractiveSession | None = None,
 ):
     """
     This function continuously reads actions from a teleoperation device, processes them through optional
@@ -199,7 +194,6 @@ def teleop_loop(
         display_compressed_images: If True, compresses images before sending them to the backend for display.
         duration: The maximum duration of the teleoperation loop in seconds. If None, the loop runs indefinitely.
         teleop_action_processor: An optional pipeline to process raw actions from the teleoperator.
-        interactive_session: Optional live LightNav commands, applied before each control tick.
         robot_action_processor: An optional pipeline to process actions before they are sent to the robot.
         robot_observation_processor: An optional pipeline to process raw observations from the robot.
     """
@@ -215,9 +209,6 @@ def teleop_loop(
             timer.tick()
             loop_start = time.perf_counter()  # for the live readout below
 
-            if interactive_session is not None:
-                interactive_session.process_commands()
-
             with timer.section("observe"):
                 obs = robot.get_observation()
 
@@ -226,7 +217,7 @@ def teleop_loop(
 
             with timer.section("teleop"):
                 # Get teleop action
-                raw_action = teleop.get_action_with_observation(obs)
+                raw_action = teleop.get_action()
 
                 # Process teleop action through pipeline
                 teleop_action = teleop_action_processor((raw_action, obs))
@@ -255,22 +246,17 @@ def teleop_loop(
                         compress_images=display_compressed_images,
                     )
 
-                    if interactive_session is None:
-                        print("\n" + "-" * (display_len + 10))
-                        print(f"{'NAME':<{display_len}} | {'NORM':>7}")
-                        # Display the final robot action that was sent
-                        for motor, value in robot_action_to_send.items():
-                            print(f"{motor:<{display_len}} | {value:>7.2f}")
-                        move_cursor_up(len(robot_action_to_send) + 3)
+                    print("\n" + "-" * (display_len + 10))
+                    print(f"{'NAME':<{display_len}} | {'NORM':>7}")
+                    # Display the final robot action that was sent
+                    for motor, value in robot_action_to_send.items():
+                        print(f"{motor:<{display_len}} | {value:>7.2f}")
+                    move_cursor_up(len(robot_action_to_send) + 3)
 
             timer.wait()
             loop_s = time.perf_counter() - loop_start
-            if interactive_session is None:
-                print(f"Teleop loop time: {loop_s * 1e3:.2f}ms ({1 / loop_s:.0f} Hz)")
-                move_cursor_up(1)
-            elif interactive_session.stopping:
-                # The paused navigation device has emitted a final zero base action this tick.
-                return
+            print(f"Teleop loop time: {loop_s * 1e3:.2f}ms ({1 / loop_s:.0f} Hz)")
+            move_cursor_up(1)
 
             if duration is not None and time.perf_counter() - start >= duration:
                 return
@@ -302,12 +288,10 @@ def teleoperate(cfg: TeleoperateConfig):
         teleop, robot
     )
 
-    session = LightNavInteractiveSession(teleop) if cfg.interactive else None
+    teleop.connect()
+    robot.connect()
+
     try:
-        teleop.connect()
-        robot.connect()
-        if session is not None:
-            session.start()
         teleop_loop(
             teleop=teleop,
             robot=robot,
@@ -319,21 +303,14 @@ def teleoperate(cfg: TeleoperateConfig):
             robot_action_processor=robot_action_processor,
             robot_observation_processor=robot_observation_processor,
             display_compressed_images=display_compressed_images,
-            interactive_session=session,
         )
     except KeyboardInterrupt:
         pass
     finally:
         if cfg.display_data:
             shutdown_visualization(cfg.display_mode)
-        if session is not None:
-            session.close()
-        try:
-            if teleop.is_connected:
-                teleop.disconnect()
-        finally:
-            if robot.is_connected:
-                robot.disconnect()
+        teleop.disconnect()
+        robot.disconnect()
 
 
 def main():

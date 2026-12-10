@@ -19,7 +19,7 @@ from typing import Any
 
 import draccus
 
-from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.lerobot_types import RobotAction
 from lerobot.processor import BaseInputMappingStep
 from lerobot.utils.decorators import check_if_already_connected
 
@@ -149,12 +149,6 @@ class CompositeTeleoperator(Teleoperator):
         action: RobotAction = {}
         for device, prefix in self.devices:
             self._merge(action, device.get_action(), prefix)
-        return action
-
-    def get_action_with_observation(self, observation: RobotObservation) -> RobotAction:
-        action: RobotAction = {}
-        for device, prefix in self.devices:
-            self._merge(action, device.get_action_with_observation(observation), prefix)
         return action
 
     def send_feedback(self, feedback: dict[str, Any]) -> None:

@@ -40,6 +40,7 @@ from lerobot.utils.visualization_utils import log_visualization_data
 from ..status import RolloutStatusReporter
 
 if TYPE_CHECKING:
+    from ..action_composition import ActionComposition
     from ..configs import RolloutConfig, RolloutStrategyConfig
     from ..context import (
         DatasetContext,
@@ -87,6 +88,7 @@ class RolloutStrategy(abc.ABC):
     def __init__(self, config: RolloutStrategyConfig) -> None:
         self.config = config
         self._engine: InferenceEngine | None = None
+        self._action_composition: ActionComposition | None = None
         self._status: RolloutStatusReporter | None = None
         self._interpolator: ActionInterpolator | None = None
         self._warmup_flushed: bool = False
@@ -102,6 +104,7 @@ class RolloutStrategy(abc.ABC):
         """
         self._interpolator = ActionInterpolator(multiplier=ctx.runtime.cfg.interpolation_multiplier)
         self._engine = ctx.policy.inference
+        self._action_composition = getattr(ctx.processors, "action_composition", None)
         cfg = ctx.runtime.cfg
         interval = 0.0 if cfg.interactive else cfg.status_interval_s
         self._engine.latency.configure(interval)
@@ -167,6 +170,8 @@ class RolloutStrategy(abc.ABC):
         against a live loop.  A caller that resets control state while a loop runs — or a
         strategy that hoists its timer onto the instance — must also call ``timer.restart()``.
         """
+        if self._action_composition is not None:
+            self._action_composition.reset()
         if self._engine is not None:
             self._engine.reset()
         if self._interpolator is not None:
@@ -189,6 +194,8 @@ class RolloutStrategy(abc.ABC):
         """
         engine = self._require_engine()
         start_episode(robot.inner)
+        if self._action_composition is not None:
+            self._action_composition.reset()
         engine.reset()
         self._require_interpolator().reset()
         # As at start-up, the interpolator needs two inference ticks to refill; don't report them as slow.
@@ -560,6 +567,9 @@ def send_next_action(
     if len(interp) != len(ordered_keys):
         raise ValueError(f"Interpolated tensor length ({len(interp)}) != action keys ({len(ordered_keys)})")
     action_dict = {k: interp[i].item() for i, k in enumerate(ordered_keys)}
+    if composition := getattr(ctx.processors, "action_composition", None):
+        with section("teleop"):
+            action_dict = composition(action_dict, obs_raw)
     with section("send"):
         processed = ctx.processors.robot_action_processor((action_dict, obs_raw))
         if not commit_action(engine, interpolator, lambda: wrapper.send_action(processed), hold=hold):

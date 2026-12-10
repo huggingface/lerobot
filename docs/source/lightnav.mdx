@@ -1,180 +1,95 @@
 # LightNav-0 navigation
 
-[LightNav-0](https://github.com/lightorigins/LightNav-0) is a vision-language navigation model built on Qwen3-VL-4B. From a robot's egocentric RGB history and an instruction such as _"Go to the chair on your right and stop."_, it predicts a short trajectory of waypoints in the robot's frame. One model covers instruction following, open-vocabulary object navigation, and visual tracking.
+[LightNav-0](https://github.com/lightorigins/LightNav-0) predicts navigation waypoints from a camera and a language instruction. LeRobot exposes it as an inference-only **policy** through `lerobot-rollout`. The model runs on a GPU host behind `lightnav-serve`; the local policy streams RGB frames and converts the predictions into `x.vel`, `y.vel`, and `theta.vel` commands.
 
-LeRobot drives a mobile robot's base with it through `--teleop.type=composite --teleop.base.type=lightnav`. The model runs on a GPU host behind LightNav's own server, `lightnav-serve`. LeRobot is the robot-side client: it streams one camera from the robot's observation and turns the predicted waypoints into base velocities. A leader arm can still drive the arm at the same time, and without one the arm holds its position.
+Rollout can combine those base commands with a human-controlled arm. Without a leader, uncommanded position joints hold their first measured position until the next episode. No observation-aware teleoperator API is needed.
 
-**In this guide you'll learn:**
+## Install and start the model server
 
-- How to start a LightNav server
-- How to drive LeKiwi's base with it, alone or alongside a leader arm, and record datasets
-- How waypoints become velocity commands, and what stops the base
-
-## Install
-
-In the LeRobot checkout, install the robot-side client and CLI dependencies:
+Install the client and robot dependencies in the LeRobot checkout:
 
 ```bash
 uv sync --locked --extra lightnav --extra lekiwi --extra core_scripts
 ```
 
-## Start the server
+On the GPU host, follow the [LightNav-0 Quick Start](https://github.com/lightorigins/LightNav-0#-quick-start) to install its separate model environment and download its checkpoint. Start `lightnav-serve` with `--task vln` for language-guided navigation. The client below connects to port 8050.
 
-The server needs a CUDA GPU and its own Python 3.11 environment: LightNav pins vLLM and Transformers versions that LeRobot does not use. On the GPU host, follow the [LightNav-0 Quick Start](https://github.com/lightorigins/LightNav-0#-quick-start):
+## Run the navigation policy
 
-```bash
-git clone https://github.com/lightorigins/LightNav-0.git && cd LightNav-0
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install -e ".[vllm]"
-hf download LightOriginsHQ/LightNav-0 --local-dir checkpoints/LightNav-0
-
-PORT=8050 lightnav-serve --task vln --model_path checkpoints/LightNav-0 --backend vllm_local
-```
-
-Use `--task vln` for navigation instructions; `--task tracking` selects the follow-a-target prompt instead. The server warms up before it opens its port, so the first start takes a while. The GPU host can be the robot's onboard computer or any machine the robot can reach.
-
-## Drive a mobile base
-
-Pass the server address, the instruction, and the observation key of a forward-facing RGB camera:
+Start the robot host with a forward-facing RGB camera, then run:
 
 ```bash
-lerobot-teleoperate \
+lerobot-rollout \
     --robot.type=lekiwi_client \
     --robot.remote_ip=<lekiwi-ip> \
-    --teleop.type=composite \
-    --teleop.base.type=lightnav \
-    --teleop.base.server_url=ws://<gpu-host>:8050 \
-    --teleop.base.camera_key=front \
-    --teleop.base.instruction="Go to the chair on your right and stop." \
-    --teleop.base.max_linear_speed=0.05 \
-    --teleop.base.max_angular_speed=10 \
+    --robot.cameras='{front: {type: opencv, index_or_path: /dev/video0, width: 640, height: 480, fps: 30}}' \
+    --policy.type=lightnav \
+    --policy.server_url=ws://<gpu-host>:8050 \
+    --policy.camera_key=observation.images.front \
+    --policy.max_linear_speed=0.05 \
+    --policy.max_angular_speed=10 \
+    --task="Go to the chair ahead and stop." \
+    --inference.type=sync \
+    --strategy.type=base \
+    --interactive=true \
+    --return_to_initial_position=false \
     --fps=30
 ```
 
-Add `--teleop.arm.type=so101_leader --teleop.arm.port=<port> --teleop.arm.id=<leader-id>` to drive LeKiwi's arm from a leader arm while LightNav drives the base. The same flags work with `lerobot-record`, which records the navigation commands as `x.vel`, `y.vel`, and `theta.vel` actions next to the camera frames. Supply the usual `--dataset.repo_id` and `--dataset.single_task` options. For the first navigation test use one episode (`--dataset.num_episodes=1`); see the episode limitation below.
+Match the camera names and dimensions to the robot host, and check its image orientation before starting. Policy image keys use the usual `observation.images.` prefix. No local `--policy.path` is required: LightNav's weights live on the model server.
 
-`lerobot-rollout` also registers LightNav and forwards observations during episodic reset teleoperation and DAgger corrections. It still requires a policy and its strategy options: LightNav does not replace the rollout policy or run alongside policy actions. Use `--strategy.smooth_handover=false` with the navigation composite. The basic `lerobot-teleoperate` command is the initial hardware test.
+Use rollout's existing `/start`, `/subtask <instruction>`, `/reset`, and `/stop` commands. A new task or episode clears the server's visual history and invalidates replies from the previous goal. Reaching the goal latches zero base velocity until reset or a new task. `/reset` has the normal rollout behavior, including returning position joints to their startup pose; it cannot return a mobile base to its original location. `--return_to_initial_position=false` disables the return movement at shutdown only.
 
-LightNav emits the standard planar base actions: `x.vel` and `y.vel` in m/s (+y is left) and `theta.vel` in deg/s (+ is counter-clockwise). Any robot whose base takes these actions can use it. Other conventions need a robot action processor.
+Interactive mode controls the whole rollout, including the human arm. The arm is sampled while the rollout is running. To run immediately without the interactive session, omit `--interactive=true` and optionally set `--duration=30`.
 
-Instructions work best with one action verb, an optional direction, and an unambiguous object, for example _"Turn left and walk to the red lamppost"_ or _"Walk to the vase on the dining table ahead."_ See LightNav's [prompt guide](https://github.com/lightorigins/LightNav-0#%EF%B8%8F-prompt-guide).
+## Combine navigation with a leader arm
 
-## Change goals live
-
-Add `--interactive=true` to `lerobot-teleoperate` to use the same terminal command syntax as interactive rollout:
+Add a regular leader teleoperator and explicitly assign its arm channels to human control:
 
 ```bash
-lerobot-teleoperate \
-    --interactive=true \
-    --robot.type=lekiwi_client \
-    --robot.remote_ip=<lekiwi-ip> \
-    --teleop.type=composite \
-    --teleop.base.type=lightnav \
-    --teleop.base.server_url=ws://<gpu-host>:8050 \
-    --teleop.base.camera_key=front \
-    --teleop.base.instruction="Go to the chair ahead and stop." \
-    --teleop.base.max_linear_speed=0.05 \
-    --teleop.base.max_angular_speed=10 \
-    --fps=30 \
-    --display_data=true
+--teleop.type=so101_leader \
+--teleop.port=<leader-port> \
+--teleop.id=<leader-id> \
+--teleop_action_prefix=arm_ \
+--teleop_action_keys='[arm_shoulder_pan.pos,arm_shoulder_lift.pos,arm_elbow_flex.pos,arm_wrist_flex.pos,arm_wrist_roll.pos,arm_gripper.pos]'
 ```
 
-Include the matching `--robot.cameras` option described below. An initial instruction is still required. The base starts paused, so you can inspect the camera image before typing `/start`. Omit `--teleop_time_s` to keep the session open until you stop it; if supplied, that duration includes paused time.
+`teleop_action_prefix` maps the leader's joint names into LeKiwi's `arm_` namespace using the existing composite teleoperator. Adjust or omit it for other robots. Rollout reads the leader on every motor tick, combines only the selected human channels with the policy output, then applies the robot action processor. Unselected teleoperator channels cannot replace the navigation commands. Unknown channels and unowned velocity channels are rejected before connecting the robot.
 
-| Command                                | Behavior                                                                                                                               |
-| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `/subtask Go to the doorway and stop.` | Change the goal and clear the previous visual history and pending prediction. Replan immediately if navigating; stay paused otherwise. |
-| `/subtask`                             | Show the current goal.                                                                                                                 |
-| `/start`                               | Start the current goal with fresh history, or restart after arrival.                                                                   |
-| `/reset`                               | Stop the base and clear history while keeping the connection open. This does not move the robot back to its starting pose.             |
-| `/stop`                                | Send a zero base command and exit.                                                                                                     |
-| `/help`                                | Show the commands.                                                                                                                     |
+This composition is generic rollout functionality. With an empty `teleop_action_keys` list, a teleoperator retains its normal reset-phase behavior. Simultaneous composition cannot be combined with a takeover strategy such as DAgger, or with LeRobot's separate `--inference.type=remote` backend.
 
-An optional leader arm remains active while navigation is paused. Ctrl-D or a closed input pipe stops the session; Ctrl-C also exits. Commands are applied on the control thread, and replies from a previous goal or from before a pause are discarded. The per-frame terminal readout is hidden while typing; the image viewer remains available.
-
-This mode is currently supported by `lerobot-teleoperate` with a LightNav base. It reuses LeRobot's stdin listener and command parser, and does not add policy queries such as `/vqa` or `/autosteer`. A disconnected server still requires restarting the CLI.
-
-## Prepare LeKiwi for the first test
-
-Start the LeKiwi host service on the robot and confirm that ports 5555/5556 are reachable. The host must publish a real forward-facing RGB camera named `front`; a host started with `--robot.cameras='{}'` is suitable for manual base control but cannot run LightNav. Configure the host's actual camera path and rotation, and mirror its camera names and image dimensions in the client's `--robot.cameras` option. For example, for a single 640×480 front camera:
+To record the combined actions, use a recording rollout strategy, for example replacing `--strategy.type=base` with:
 
 ```bash
-# Add this option to both the host and client commands, adjusting the device and rotation.
---robot.cameras='{front: {type: opencv, index_or_path: /dev/video0, width: 640, height: 480, fps: 30, fourcc: MJPG, rotation: 180}}'
+--strategy.type=sentry \
+--dataset.repo_id=<user>/rollout_lightnav \
+--dataset.fps=30
 ```
 
-The default LeKiwi camera configuration expects both `front` and `wrist`. Check the image orientation and RGB colors in the viewer before navigation. LightNav raises an error for a missing camera key or an invalid image shape/type; this does not verify that the image is live or correctly oriented.
+The dataset includes the base policy commands, human arm commands, held joints, observations, and current task. Episodic rollout also resets the navigation history at each new episode.
 
-1. Test manual base control with the keyboard first. Keyboard and LightNav are alternative composite base devices; the keyboard is not an emergency override while LightNav is active.
-2. Start `lightnav-serve` on the GPU host and wait for it to listen on port 8050. Use a short instruction with a visible nearby target and a clear test area.
-3. Run the command above with the matching camera configuration, `--interactive=true`, and `--display_data=true`. Check that the front image is upright while the base is paused, then type `/start`. Its initial speed caps are 0.05 m/s and 10 deg/s. Keep the hardware stop available.
-4. Check that the arm holds its starting position, the model receives frames, and the base follows the intended direction. Interrupt the client to stop; the LeKiwi host's command watchdog also stops the base if commands cease.
-5. Test model-server disconnect: the client must emit zero base velocities after disconnect detection or the response timeout, while an attached leader remains responsive. The default response timeout is 5 seconds; an existing chunk may continue until it expires or the timeout is detected.
+## Execution and stopping
 
-The repository tests use a local fake WebSocket server and simulated robot observations. They do not validate the GPU model, camera orientation, network latency, or physical motion on your LeKiwi.
+The policy accepts the normal batch of RGB tensors and the standard `task` field. `select_action()` returns a `(1, 3)` tensor in physical units: x/y in m/s, yaw in deg/s. It queues the newest camera frame to a background worker; network calls never block the arm control loop. Only one request is in flight, and intermediate frames are replaced by the newest observation.
 
-## How the base is driven
+Each server reply contains cumulative `[forward_m, lateral_m, yaw_rad]` poses. The policy selects the segment corresponding to the elapsed time since its observation, converts it to body-frame velocity, and applies the speed caps. This is open-loop waypoint execution, without odometry feedback.
 
-A background thread keeps one request in flight. It sends the newest camera frame to the server and waits for the reply, so the control loop never blocks on the network. Frames that arrive while a request is pending replace each other; only the newest one is sent. A camera slower than the control loop usually returns the same array until its next picture, and that picture is sent once, so the model's history is not padded with repeats. The server keeps the frame history, so the model sees as many frames as the round trip allows.
+The base emits zero velocity while waiting for its first prediction, after arrival, when a trajectory expires, and after a connection failure or response timeout. A server error for one frame leaves the previous trajectory valid until its expiry. Human arm control continues while navigation is waiting or has failed. A failed connection requires restarting rollout. On shutdown, the policy closes its WebSocket and joins the worker.
 
-Each reply holds a chunk of cumulative `[forward_m, lateral_m, yaw_rad]` poses relative to the robot when its frame was captured. LeRobot replays the chunk from that moment, one row every `waypoint_dt_s` seconds, and replaces it with every new prediction. A command faster than `max_linear_speed` or `max_angular_speed` is slowed down as a whole, so the robot keeps the planned path and only follows it more slowly.
+Use `--inference.type=sync`: the policy manages its asynchronous network worker and timed waypoint playback internally. It does not expose an RTC action-chunk interface. Training is performed in the LightNav project, not through this inference client.
 
-The base stops when:
+## Policy options
 
-- the model predicts the stop action: the goal is reached, and the base stays stopped until the episode is reset;
-- the current chunk runs out before a new prediction arrives;
-- the connection to the server fails or a reply takes longer than `response_timeout_s`. LeRobot logs the error and stops the base, and the arm keeps responding.
+| Option               | Default                    | Meaning                                |
+| -------------------- | -------------------------- | -------------------------------------- |
+| `server_url`         | `ws://127.0.0.1:8050`      | Model server address                   |
+| `camera_key`         | `observation.images.front` | RGB input feature                      |
+| `waypoint_dt_s`      | `0.1`                      | Duration of one predicted waypoint row |
+| `max_linear_speed`   | `0.3`                      | Translation cap in m/s                 |
+| `max_angular_speed`  | `90.0`                     | Rotation cap in deg/s                  |
+| `holonomic`          | `true`                     | Set false to disable lateral velocity  |
+| `jpeg_quality`       | `90`                       | JPEG quality for streamed frames       |
+| `connect_timeout_s`  | `10.0`                     | Connection timeout                     |
+| `response_timeout_s` | `5.0`                      | Per-response timeout                   |
 
-A server error on one frame (`rc` 400 or 500) is logged, and the current chunk keeps running.
-
-## Python API
-
-`reset_episode()` clears the server's frame history and resumes after an arrival, optionally with a new instruction:
-
-```python
-from lerobot.robots.lekiwi import LeKiwiClient, LeKiwiClientConfig
-from lerobot.teleoperators.lightnav import LightNavTeleop, LightNavTeleopConfig
-from lerobot.processor import make_default_teleop_action_processor
-from lerobot.teleoperators.composite import CompositeTeleoperator
-
-robot = LeKiwiClient(LeKiwiClientConfig(remote_ip="<lekiwi-ip>"))
-lightnav = LightNavTeleop(
-    LightNavTeleopConfig(server_url="ws://<gpu-host>:8050", instruction="Go to the front-left TV")
-)
-teleop = CompositeTeleoperator([(lightnav, "")])
-action_processor = make_default_teleop_action_processor(teleop, robot)  # holds uncommanded joints
-
-robot.connect()
-teleop.connect()
-while not lightnav.arrived:
-    observation = robot.get_observation()
-    raw_action = teleop.get_action_with_observation(observation)
-    robot.send_action(action_processor((raw_action, observation)))
-
-lightnav.reset_episode("Walk to the leftmost curtain")
-```
-
-The CLI calls `get_action_with_observation` with the raw robot observation. The composite forwards it to every child without renaming camera keys; legacy devices delegate to their existing `get_action()`. This observation adapter is included here because the merged mobile composition change did not provide camera delivery.
-
-A real loop also paces itself at the robot's control rate, as `lerobot-teleoperate` does.
-
-## Parameters
-
-| Parameter            | Default               | Meaning                                                              |
-| -------------------- | --------------------- | -------------------------------------------------------------------- |
-| `server_url`         | `ws://127.0.0.1:8050` | `lightnav-serve` address (`ws://` or `wss://`)                       |
-| `instruction`        | required              | Navigation instruction sent with every frame                         |
-| `camera_key`         | `front`               | Observation key of the HxWx3 `uint8` RGB camera, at any resolution   |
-| `waypoint_dt_s`      | `0.1`                 | Duration of one predicted waypoint row, as in LightNav's controllers |
-| `max_linear_speed`   | `0.3`                 | Linear speed cap in m/s                                              |
-| `max_angular_speed`  | `90.0`                | Angular speed cap in deg/s                                           |
-| `holonomic`          | `true`                | Command lateral motion; set to `false` for a base that cannot strafe |
-| `jpeg_quality`       | `90`                  | Quality of the JPEG frames sent to the server                        |
-| `connect_timeout_s`  | `10.0`                | Time allowed to open the connection                                  |
-| `response_timeout_s` | `5.0`                 | Time allowed for each reply before the base is stopped               |
-
-## Limitations
-
-- **Episodes.** Teleoperators are not told when a recording episode ends. The server history is cleared on connect and by `reset_episode()`, so with `lerobot-record` the model keeps the frames of earlier episodes, and it keeps driving during reset phases unless it has arrived.
-- **No odometry.** Between two predictions the chunk is replayed open loop. LightNav's own [ROS 2 stack](https://github.com/lightorigins/LightNav-0/tree/main/robot_deploy) tracks it with an MPC on odometry instead.
-- **Connection loss.** A failed connection is not reopened. Restart the command, or call `connect()` again from Python; the new session starts with an empty history.
+Tests exercise a fake WebSocket server and simulated robot observations. Physical robot motion, camera orientation, and the GPU model still need hardware validation.
