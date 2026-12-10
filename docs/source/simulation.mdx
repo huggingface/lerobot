@@ -146,6 +146,25 @@ The server only accepts connections from its own machine by default, since the c
 
 Server requests are never retried. After an ambiguous timeout, the client fails; close it and open a new session.
 
+## View a simulator in the browser
+
+`--env.viewer_port` (`--robot.env.viewer_port` for a sim robot) shows the first environment of each batch in a browser viewer built on [viser](https://viser.studio). It needs `lerobot[viz]` and shows every simulator's camera images; for LIBERO, LIBERO-plus, RoboCasa, Meta-World and VLABench, it also shows the 3D scene.
+
+```bash
+lerobot-eval --env.type=libero --env.viewer_port=8080 --policy.path=<policy> ...
+```
+
+Open `http://localhost:8080`. The viewer is neither encrypted nor authenticated, so by default it only accepts connections from its own machine; from another machine, forward the port (`ssh -L 8080:localhost:8080 <host>`). On a trusted network, or in a Docker container that publishes the port, `--env.viewer_host=0.0.0.0` accepts connections on every interface.
+
+The viewer runs in the process that runs the simulator and closes with its environment: each task of an evaluation opens a new one on the same port, and the browser tab reconnects. If the port is taken, as with `--env.max_parallel_tasks`, it uses the next free one and logs its URL. A served environment is shown by its server (`lerobot-env-server ... --viewer_port=8080 --viewer_host=...`); the client's viewer options are ignored.
+
+An integration shows its scene by defining, next to `canonical_observation`:
+
+- `scene_meshes(env)`, called after each reset: each visible body's `trimesh.Trimesh`, keyed by body name, in the body's frame, or in the world frame for a body that never moves. Only meshes that changed are sent.
+- `scene_poses(env)`: the world pose `(x, y, z, qw, qx, qy, qz)` of each moving body, shown after each reset and up to 30 times per second while stepping.
+
+A MuJoCo simulator calls `mujoco_meshes(model, data)` and `mujoco_poses(model, data)` from `lerobot.sim.integrations.scene_utils`. Colors come from geoms and materials; textures are not shown.
+
 ## Add a simulator
 
 To share an environment of your own, publish it on the Hub as an [EnvHub](./envhub) environment: an `env.py` in a Space is the whole integration, with a page presenting the environment or an interactive demo using the Space SDK of your choice, and it gets everything on this page. Benchmarks that LeRobot maintains and tests in its CI, with a pinned checkpoint and a Docker stage, are added to LeRobot itself: see [Adding a benchmark](./adding_benchmarks).

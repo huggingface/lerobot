@@ -115,6 +115,8 @@ def make_env(
             "sim_settings() instead, as described in https://huggingface.co/docs/lerobot/adding_benchmarks"
         )
     if isinstance(cfg, HubEnvConfig) and cfg.use_native_batch:
+        if cfg.viewer_port is not None:
+            logger.warning("viewer_port is ignored with use_native_batch, which returns the repo's own envs")
         return _make_native_batch(cfg, n_envs, use_async_envs)
     groups = [task.strip() for task in cfg.task.split(",")] if cfg.task else []
     # Describe the env from the first requested suite, so no other suite's simulator is built before it runs.
@@ -185,6 +187,10 @@ def _env_factory(
 
         if cfg.max_parallel_tasks != 1:
             raise ValueError("A served environment runs one task at a time")
+        if cfg.viewer_port is not None:
+            logger.warning(
+                "viewer_port is ignored for a served env; start the env server with --viewer_port to view it"
+            )
         connect = partial(
             EnvClient,
             server.endpoint,
@@ -226,7 +232,17 @@ def _env_factory(
     sim = SimSettings(**settings)
     parallel = use_async_envs and n_envs > 1
     # Reuse the env built to read the descriptor for its own task instead of building it twice.
-    first = [LocalVectorEnv(sim, n_envs, task_group, task_id, parallel)]
+    first = [
+        LocalVectorEnv(
+            sim,
+            n_envs,
+            task_group,
+            task_id,
+            parallel,
+            viewer_port=cfg.viewer_port,
+            viewer_host=cfg.viewer_host,
+        )
+    ]
     descriptor = first[0].descriptor
 
     def make_local(group: str, task_id: int) -> LocalVectorEnv | RemoteVectorEnv:
@@ -236,7 +252,16 @@ def _env_factory(
                 return env
             env.close()
         # With the descriptor given, the other tasks build their sims on first use.
-        return LocalVectorEnv(sim, n_envs, group, task_id, parallel, descriptor)
+        return LocalVectorEnv(
+            sim,
+            n_envs,
+            group,
+            task_id,
+            parallel,
+            descriptor,
+            viewer_port=cfg.viewer_port,
+            viewer_host=cfg.viewer_host,
+        )
 
     return descriptor, make_local
 

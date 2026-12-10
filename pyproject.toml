@@ -139,6 +139,7 @@ hardware = [
 viz = [
     "rerun-sdk>=0.38.1,<0.46.0",
     "foxglove-sdk>=0.25.1,<0.33.0",
+    "viser>=1.1.1,<2.0.0",
 ]
 # ── User-facing composite extras (map to CLI scripts) ─────
 # lerobot-record, lerobot-replay, lerobot-calibrate, lerobot-teleoperate, etc.

@@ -22,7 +22,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import gymnasium as gym
 import numpy as np
@@ -32,7 +32,10 @@ from libero.libero.envs import OffScreenRenderEnv
 
 from .utils import RobotObservation, canonical_observation as _canonical_observation, parse_camera_names
 
-__all__ = ["canonical_observation", "env_fns", "sim_settings"]
+if TYPE_CHECKING:
+    import trimesh
+
+__all__ = ["canonical_observation", "env_fns", "scene_meshes", "scene_poses", "sim_settings"]
 
 logger = logging.getLogger(__name__)
 
@@ -473,6 +476,25 @@ def _make_env_fns(
     for episode_index in range(n_envs):
         fns.append(partial(_make_env, episode_index, **gym_kwargs))
     return fns
+
+
+def scene_meshes(env: LiberoEnv) -> dict[str, trimesh.Trimesh]:
+    """Return the body meshes for the sim viewer, as `scene_utils.mujoco_meshes` does."""
+    from .scene_utils import mujoco_meshes
+
+    assert env._env is not None
+    sim = env._env.sim
+    # robosuite: visual geoms are group 1, collision geoms group 0.
+    return mujoco_meshes(sim.model._model, sim.data._data, groups=(1,))
+
+
+def scene_poses(env: LiberoEnv) -> dict[str, np.ndarray]:
+    """Return the moving bodies' world poses for the sim viewer, as `scene_utils.mujoco_poses` does."""
+    from .scene_utils import mujoco_poses
+
+    assert env._env is not None
+    sim = env._env.sim
+    return mujoco_poses(sim.model._model, sim.data._data, groups=(1,))
 
 
 # ---- Main API ----------------------------------------------------------------

@@ -30,7 +30,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import gymnasium as gym
@@ -40,7 +40,10 @@ from scipy.spatial.transform import Rotation
 
 from .utils import RobotObservation, canonical_observation
 
-__all__ = ["canonical_observation", "env_fns", "sim_settings"]
+if TYPE_CHECKING:
+    import trimesh
+
+__all__ = ["canonical_observation", "env_fns", "scene_meshes", "scene_poses", "sim_settings"]
 
 
 logger = logging.getLogger(__name__)
@@ -521,6 +524,25 @@ class VLABenchEnv(gym.Env):
         if self._env is not None:
             self._env.close()
             self._env = None
+
+
+def scene_meshes(env: VLABenchEnv) -> dict[str, trimesh.Trimesh]:
+    """Return the body meshes for the sim viewer, as `scene_utils.mujoco_meshes` does."""
+    from .scene_utils import mujoco_meshes
+
+    assert env._env is not None
+    physics = env._env.physics
+    return mujoco_meshes(physics.model.ptr, physics.data.ptr)
+
+
+def scene_poses(env: VLABenchEnv) -> dict[str, np.ndarray]:
+    """Return the moving bodies' world poses for the sim viewer, as `scene_utils.mujoco_poses` does."""
+    from .scene_utils import mujoco_poses
+
+    if env._env is None:  # dropped after a physics error until the next reset
+        return {}
+    physics = env._env.physics
+    return mujoco_poses(physics.model.ptr, physics.data.ptr)
 
 
 # ---- Main API ----------------------------------------------------------------

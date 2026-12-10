@@ -145,6 +145,18 @@ def test_a_batched_simulator_that_autoresets_is_rejected():
         LocalVectorEnv(SimSettings(**config), num_envs=2)
 
 
+def test_without_a_viewer_port_no_env_is_viewed_and_viser_is_never_imported(monkeypatch):
+    # Importing viser now raises ImportError, as in an install without lerobot[viz].
+    monkeypatch.setitem(sys.modules, "viser", None)
+    env = make_env(ToyEnvConfig(), n_envs=2)["reach"][0]
+    try:
+        env.reset(seed=[1, 2])
+        env.step(np.zeros((2, 2), np.float32))
+        assert [type(built) for built in env._envs] == [ToyEnv, ToyEnv]
+    finally:
+        env.close()
+
+
 @pytest.mark.parametrize("where", ["local", "served"])
 def test_misuse_is_rejected_locally_and_served(where, request):
     server = EnvClientConfig(request.getfixturevalue("sim_server")[1]) if where == "served" else None

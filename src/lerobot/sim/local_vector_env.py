@@ -18,11 +18,13 @@ import contextlib
 import importlib
 import logging
 import multiprocessing
+import time
 import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from multiprocessing.connection import Connection
+from types import ModuleType
 from typing import Any
 
 import gymnasium as gym
@@ -36,6 +38,7 @@ from lerobot.utils.feature_spec import FeatureSpec, validate_array
 from .config import SimConfig, SimSettings
 from .integrations import simulator_required
 from .types import EnvDescriptor, StepResult
+from .viewer import SimViewer
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +49,8 @@ _DEFAULT_MAX_EPISODE_STEPS = 500
 # Gymnasium 0.29, which some simulators pin (RoboMME's ManiSkill), has no AutoresetMode; there a vector env always
 # autoresets, so none from vector_env_fns is accepted.
 _NO_AUTORESET = getattr(getattr(gym.vector, "AutoresetMode", None), "DISABLED", "disabled")
+# Most viewer updates per second while stepping, as viser's performance tips advise. A reset is always shown.
+_VIEWER_FPS = 30
 
 
 @dataclass(frozen=True)
@@ -92,8 +97,59 @@ def _row(batch: Mapping[str, Any], index: int) -> dict[str, Any]:
     }
 
 
-def _build_env(sim_type: str, make: Callable[[], Any]) -> Any:
-    """Build one env, or one vector env, with `make`; reject a vector env that autoresets."""
+class _ViewedEnv:
+    """An env, or a vector env, shown in a `SimViewer`.
+
+    The viewer shows env 0's camera images, and its scene if the integration defines `scene_meshes` and
+    `scene_poses`. Other attributes are the env's own, so the code running envs reads them unchanged.
+    """
+
+    def __init__(self, env: Any, viewer: SimViewer, integration: ModuleType) -> None:
+        self.env = env
+        self.viewer = viewer
+        self._canonical_observation = integration.canonical_observation
+        self._scene_meshes = getattr(integration, "scene_meshes", None)
+        self._scene_poses = getattr(integration, "scene_poses", None)
+        self._batched = isinstance(env, gym.vector.VectorEnv)
+        self._shown_at = 0.0
+
+    def __getattr__(self, name: str) -> Any:
+        # Called only for attributes not set in __init__.
+        return getattr(self.__dict__["env"], name)
+
+    def reset(self, **kwargs: Any) -> tuple[Any, Any]:
+        obs, info = self.env.reset(**kwargs)
+        if self._scene_meshes is not None:
+            self.viewer.set_meshes(self._scene_meshes(self.env))
+        self._show(obs)
+        return obs, info
+
+    def step(self, action: np.ndarray) -> tuple[Any, ...]:
+        result = self.env.step(action)
+        if time.monotonic() - self._shown_at >= 1 / _VIEWER_FPS:
+            self._show(result[0])
+        return result
+
+    def close(self) -> None:
+        try:
+            self.env.close()
+        finally:
+            self.viewer.close()
+
+    def _show(self, obs: Any) -> None:
+        self._shown_at = time.monotonic()
+        if self._scene_poses is not None:
+            self.viewer.set_poses(self._scene_poses(self.env))
+        self.viewer.set_images(self._canonical_observation(_row(obs, 0) if self._batched else obs))
+
+
+def _build_env(
+    sim_type: str, make: Callable[[], Any], viewer_port: int | None = None, viewer_host: str = "127.0.0.1"
+) -> Any:
+    """Build one env, or one vector env, with `make`; reject a vector env that autoresets.
+
+    With `viewer_port`, show it in a `SimViewer` on `viewer_host:viewer_port`.
+    """
     with simulator_required(sim_type):
         env = make()
     if isinstance(env, gym.vector.VectorEnv):
@@ -104,7 +160,15 @@ def _build_env(sim_type: str, make: Callable[[], Any]) -> Any:
                 f"A vector env from vector_env_fns must not autoreset; set metadata['autoreset_mode'] to "
                 f"AutoresetMode.DISABLED (got {mode})"
             )
-    return env
+    if viewer_port is None:
+        return env
+    integration = importlib.import_module(f"lerobot.sim.integrations.{sim_type}")
+    try:
+        viewer = SimViewer(viewer_port, viewer_host)
+    except BaseException:
+        env.close()
+        raise
+    return _ViewedEnv(env, viewer, integration)
 
 
 def _env_worker(pipe: Connection, make: CloudpickleWrapper) -> None:
@@ -306,6 +370,8 @@ class LocalVectorEnv(gym.vector.VectorEnv):
         task_id: int | None = None,
         use_async_envs: bool = False,
         descriptor: EnvDescriptor | None = None,
+        viewer_port: int | None = None,
+        viewer_host: str = "127.0.0.1",
     ) -> None:
         """Select the task; build its simulators now only if nothing else describes them.
 
@@ -324,6 +390,10 @@ class LocalVectorEnv(gym.vector.VectorEnv):
             descriptor (`EnvDescriptor`, *optional*):
                 The descriptor of the suite this one must match, e.g. the run's first suite, since one policy runs
                 them all. A suite that declares no features is described with its shapes until it is built.
+            viewer_port (`int`, *optional*):
+                Show env 0 in a `SimViewer` on this port, served from the process that runs it.
+            viewer_host (`str`, *optional*, defaults to `"127.0.0.1"`):
+                Interface the viewer listens on: `127.0.0.1` for local only, `0.0.0.0` for all interfaces.
         """
         sim_type, task, options = settings.type, settings.task, settings.kwargs
         with simulator_required(sim_type):
@@ -352,7 +422,11 @@ class LocalVectorEnv(gym.vector.VectorEnv):
         if self.task_id not in task_factories:
             raise ValueError(f"Unknown task: {self.task_group}/{self.task_id}")
         fns = [task_factories[self.task_id]] if self._batched else task_factories[self.task_id]
-        self._env_fns: list[Callable[[], Any]] = [partial(_build_env, sim_type, fn) for fn in fns]
+        # Only env 0 is shown: one viewer per batch.
+        self._env_fns: list[Callable[[], Any]] = [
+            partial(_build_env, sim_type, fn, viewer_port if i == 0 else None, viewer_host)
+            for i, fn in enumerate(fns)
+        ]
         self._envs: list[Any] = []
         self._last: list[_LastStep] = []
         self._elapsed_steps: np.ndarray = np.zeros(num_envs, dtype=np.int64)
