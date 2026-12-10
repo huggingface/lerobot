@@ -121,6 +121,10 @@ from .video_utils import (
     reencode_video,
 )
 
+# NOTE: _discover_plugin_readers (datasets.storage) is private and intentionally NOT re-exported here; only
+# lerobot.utils.import_utils.register_third_party_plugins uses it, to run the dataset plugin scan for CLIs.
+# Import from the submodule: ``from lerobot.datasets.storage import _discover_plugin_readers``
+
 __all__ = [
     "BaseDatasetReader",
     "CODEBASE_VERSION",
