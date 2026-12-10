@@ -78,6 +78,7 @@ from .utils import (
     DEPTH_FILE_PATTERN,
     IMAGE_FILE_PATTERN,
     VIDEO_DIR,
+    depth_frame_suffix,
     update_chunk_file_indices,
 )
 from .video_utils import (
@@ -1376,7 +1377,7 @@ def _save_episode_images_for_video(
     def save_single_image(i_item_tuple):
         i, item = i_item_tuple
         name = (
-            frame_pattern.format(frame_index=i, suffix=".tiff")
+            frame_pattern.format(frame_index=i, suffix=depth_frame_suffix(video=True))
             if is_depth
             else frame_pattern.format(frame_index=i)
         )
@@ -1423,7 +1424,7 @@ def _save_batch_episodes_images(
         i, item = i_item_tuple
         frame_index = base_frame_idx + i
         name = (
-            frame_pattern.format(frame_index=frame_index, suffix=".tiff")
+            frame_pattern.format(frame_index=frame_index, suffix=depth_frame_suffix(video=True))
             if is_depth
             else frame_pattern.format(frame_index=frame_index)
         )
@@ -1562,7 +1563,7 @@ def _estimate_frame_size_via_calibration(
         frame_pattern = DEPTH_FILE_PATTERN if is_depth else IMAGE_FILE_PATTERN
         for i, idx in enumerate(sample_indices):
             name = (
-                frame_pattern.format(frame_index=i, suffix=".tiff")
+                frame_pattern.format(frame_index=i, suffix=depth_frame_suffix(video=True))
                 if is_depth
                 else frame_pattern.format(frame_index=i)
             )

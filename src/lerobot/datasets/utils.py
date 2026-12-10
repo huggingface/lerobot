@@ -28,6 +28,7 @@ import packaging.version
 import torch
 from huggingface_hub import DatasetCard, DatasetCardData, HfApi
 
+from lerobot.configs.video import DEPTH_MILLIMETER_UNIT
 from lerobot.utils.utils import flatten_dict, unflatten_dict
 
 if TYPE_CHECKING:
@@ -170,7 +171,6 @@ def task_name(tasks: "pd.DataFrame", task_index: int | torch.Tensor) -> str:
     return str(tasks.iloc[int(task_index)].name)
 
 
-# ``suffix`` is ``.png`` for uint16 millimetre images and ``.tiff`` for float32 images and video temps.
 DEPTH_FILE_PATTERN = "frame-{frame_index:06d}{suffix}"
 DEFAULT_TASKS_PATH = "meta/tasks.parquet"
 DEFAULT_EPISODES_PATH = EPISODES_DIR + "/" + CHUNK_FILE_PATTERN + ".parquet"
@@ -178,6 +178,14 @@ DEFAULT_DATA_PATH = DATA_DIR + "/" + CHUNK_FILE_PATTERN + ".parquet"
 DEFAULT_VIDEO_PATH = VIDEO_DIR + "/{video_key}/" + CHUNK_FILE_PATTERN + ".mp4"
 DEFAULT_IMAGE_PATH = "images/{image_key}/episode-{episode_index:06d}/" + IMAGE_FILE_PATTERN
 DEFAULT_DEPTH_PATH = "images/{image_key}/episode-{episode_index:06d}/" + DEPTH_FILE_PATTERN
+
+
+def depth_frame_suffix(depth_unit: str | None = None, *, video: bool = False) -> str:
+    """``.png`` for millimetre images. ``.tiff`` for metre images and frames staged for video."""
+    if video or depth_unit != DEPTH_MILLIMETER_UNIT:
+        return ".tiff"
+    return ".png"
+
 
 LEGACY_EPISODES_PATH = "meta/episodes.jsonl"
 LEGACY_EPISODES_STATS_PATH = "meta/episodes_stats.jsonl"

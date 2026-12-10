@@ -32,7 +32,6 @@ import pyarrow.parquet as pq
 import torch
 
 from lerobot.configs import (
-    DEPTH_MILLIMETER_UNIT,
     DepthEncoderConfig,
     RGBEncoderConfig,
     VideoEncoderConfig,
@@ -59,6 +58,7 @@ from .utils import (
     DEFAULT_DEPTH_PATH,
     DEFAULT_EPISODES_PATH,
     DEFAULT_IMAGE_PATH,
+    depth_frame_suffix,
     update_chunk_file_indices,
 )
 from .video_utils import (
@@ -89,7 +89,7 @@ def _encode_video_worker(
         image_key=video_key,
         episode_index=episode_index,
         frame_index=0,
-        suffix=".tiff",
+        suffix=depth_frame_suffix(video=True),
     )
     img_dir = (root / fpath).parent
     encode_video_frames(
@@ -168,15 +168,15 @@ class DatasetWriter:
             ep_buffer[key] = current_ep_idx if key == "episode_index" else []
         return ep_buffer
 
-    def _get_image_file_path(
-        self, episode_index: int, image_key: str, frame_index: int, suffix: str | None = None
-    ) -> Path:
+    def _get_image_file_path(self, episode_index: int, image_key: str, frame_index: int) -> Path:
         if image_key in self._meta.depth_keys:
+            feature = self._meta.features[image_key]
+            unit = (feature.get("info") or {}).get("depth_unit")
             fpath = DEFAULT_DEPTH_PATH.format(
                 image_key=image_key,
                 episode_index=episode_index,
                 frame_index=frame_index,
-                suffix=".tiff" if suffix is None else suffix,
+                suffix=depth_frame_suffix(unit, video=feature["dtype"] == "video"),
             )
         else:
             fpath = DEFAULT_IMAGE_PATH.format(
@@ -282,20 +282,10 @@ class DatasetWriter:
                 self._streaming_encoder.feed_frame(key, frame[key])
                 self.episode_buffer[key].append(None)
             elif self._meta.features[key]["dtype"] in ["image", "video"]:
-                # The recorded unit is fixed for the dataset: millimetres are uint16 PNG, metres are float32 TIFF.
-                # Video temps stay TIFF because the encoder globs them.
-                suffix = None
-                if key in self._meta.depth_keys:
-                    if self._meta.features[key]["dtype"] == "image":
-                        unit = (self._meta.features[key].get("info") or {}).get("depth_unit")
-                        suffix = ".png" if unit == DEPTH_MILLIMETER_UNIT else ".tiff"
-                    else:
-                        suffix = ".tiff"
                 img_path = self._get_image_file_path(
                     episode_index=self.episode_buffer["episode_index"],
                     image_key=key,
                     frame_index=frame_index,
-                    suffix=suffix,
                 )
                 if frame_index == 0:
                     img_path.parent.mkdir(parents=True, exist_ok=True)

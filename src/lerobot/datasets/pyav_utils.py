@@ -94,10 +94,8 @@ def _get_codec_options_by_name(vcodec: str) -> dict[str, _CodecOption] | None:
     """Private-option name → PyAV option object for *vcodec*.
 
     Returns an empty dict when the codec is unavailable, and ``None`` when this PyAV
-    release can't list codec options. The introspection API moved across releases:
-    ``Codec.descriptor.options`` up to PyAV 17.0, nothing in 17.1 and 18.0, and
-    ``CodecContext.supported_options.private`` from 18.1 on. Option objects expose the
-    same ``name`` / ``type.name`` / ``min`` / ``max`` / ``choices`` attributes in both cases.
+    release can't list codec options. All PyAV ``Option`` objects expose the same
+    ``name`` / ``type.name`` / ``min`` / ``max`` / ``choices`` attributes.
     """
     codec = get_codec(vcodec)
     if codec is None:

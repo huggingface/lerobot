@@ -58,8 +58,7 @@ VIDEO_ENCODER_INFO_KEYS: frozenset[str] = frozenset(
 )
 
 # Legacy depth quantization parameters: used for pixel formats with fewer than 16 bits (e.g. the
-# HEVC Main 12 setup of :func:`legacy_depth_encoder`), and to decode depth videos recorded before
-# 16-bit storage became the default.
+# HEVC Main 12 setup of :func:`legacy_depth_encoder`).
 DEPTH_QUANT_BITS: int = 12
 DEPTH_QMAX: int = (1 << DEPTH_QUANT_BITS) - 1  # 4095
 
@@ -259,8 +258,7 @@ class VideoEncoderConfig:
             set_if("global_quality", self.crf)
             set_if("preset", self.preset)
         elif self.vcodec == "ffv1":
-            # Lossless intra-only codec: no crf/preset. Slices enable multithreaded encoding and
-            # decoding at no size cost.
+            # Lossless intra-only codec: no crf/preset.
             if "slices" not in self.extra_options:
                 set_if("slices", FFV1_DEFAULT_SLICES)
             set_if("threads", encoder_threads)
@@ -377,12 +375,7 @@ def depth_encoder_defaults() -> DepthEncoderConfig:
 
 
 def legacy_depth_encoder() -> DepthEncoderConfig:
-    """Return the depth encoder used before 16-bit storage became the default.
-
-    Depth is quantized to 12-bit logarithmic codes over ``[0.01, 10]`` m, then encoded with
-    lossless HEVC Main 12. Lossy (clipping and quantization), but the smallest option on clean,
-    simulated depth.
-    """
+    """Return the pre-16-bit depth encoder: lossless HEVC Main 12, log-quantized over 0.01–10 m."""
     return DepthEncoderConfig(
         vcodec="hevc",
         pix_fmt=DEFAULT_DEPTH_PIX_FMT,

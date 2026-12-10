@@ -186,7 +186,7 @@ lerobot-record \
 > [!TIP]
 > `depth_min`, `depth_max`, and `shift` are always interpreted in **metres**, regardless of the input depth's unit. Inputs are auto-detected: integer arrays (e.g. `uint16` millimetres straight from a RealSense) are treated as millimetres, floating arrays as metres.
 
-Depth features are flagged with `"is_depth_map": true` in `meta/info.json`, along with their quantizer settings (`video.depth_min`, `video.depth_max`, `video.shift`, `video.use_log`; `null` for 16-bit storage). On load, each video file is decoded according to its own pixel format: 16-bit codes are millimetres, lower bit depths are dequantized with the recorded settings.
+Depth features are flagged with `"is_depth_map": true` in `meta/info.json`, along with their quantizer settings (`video.depth_min`, `video.depth_max`, `video.shift`, `video.use_log`; `null` for 16-bit storage). On load, depth is always decoded back to physical units.
 
 Depth recorded as **images** (`dtype: image`) is stored in Parquet as 16-bit PNG for `uint16` depth (lossless, about half the size of raw TIFF) and as TIFF for `float32` depth.
 

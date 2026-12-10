@@ -389,21 +389,22 @@ require_hevc = pytest.mark.skipif(not _has_encoder("libx265"), reason="HEVC enco
 
 
 class TestDepthEncoderConfigDefaults:
-    def test_quantization_params_ignored_for_16_bit(self, caplog):
+    @pytest.mark.parametrize(
+        ("kwargs", "expected", "warns"),
+        [
+            ({"depth_max": 5.0, "use_log": False}, (None, None, None, None), True),
+            (
+                {"pix_fmt": "gray12le", "depth_max": 5.0},
+                (DEFAULT_DEPTH_MIN, 5.0, 3.5, True),
+                False,
+            ),
+        ],
+    )
+    def test_quantizer_fields_follow_bit_depth(self, caplog, kwargs, expected, warns):
         with caplog.at_level("WARNING"):
-            cfg = DepthEncoderConfig(depth_max=5.0, use_log=False)
-        assert cfg.depth_max is None and cfg.use_log is None
-        assert "ignored" in caplog.text
-
-    def test_lower_bit_depth_fills_legacy_parameters(self):
-        cfg = DepthEncoderConfig(pix_fmt="gray12le", depth_max=5.0)
-        assert cfg.is_quantized
-        assert (cfg.depth_min, cfg.depth_max, cfg.shift, cfg.use_log) == (
-            DEFAULT_DEPTH_MIN,
-            5.0,
-            3.5,
-            True,
-        )
+            cfg = DepthEncoderConfig(**kwargs)
+        assert (cfg.depth_min, cfg.depth_max, cfg.shift, cfg.use_log) == expected
+        assert ("ignored" in caplog.text) is warns
 
 
 class TestDepthToUint16Mm:

@@ -51,6 +51,7 @@ from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .depth_utils import MM_PER_METRE, dequantize_depth, encode_depth_frame, warn_if_quantized
 from .pyav_utils import get_pix_fmt_bits, get_pix_fmt_channels
+from .utils import depth_frame_suffix
 
 if TYPE_CHECKING:
     from .dataset_metadata import LeRobotDatasetMetadata
@@ -222,8 +223,7 @@ def decode_depth_video_frames(
     """Decode depth frames at *timestamps* and return physical depth in ``output_unit``.
 
     The conversion follows each file's own pixel format (see :func:`dequantize_depth_frames`),
-    so datasets mixing 16-bit and quantized files decode correctly. A low-bit-depth file in a
-    dataset recorded with 16-bit depth was most likely appended by an older LeRobot version.
+    so datasets mixing 16-bit and quantized files decode correctly.
 
     Returns:
         ``float32`` tensor of shape ``(len(timestamps), 1, H, W)``.
@@ -567,9 +567,7 @@ def encode_video_frames(
     """Encode a directory of image frames into an MP4 video.
 
     When ``video_encoder`` is a :class:`~lerobot.configs.video.DepthEncoderConfig`,
-    frames are read from ``.tiff`` files and quantized to 12-bit depth codes using the
-    encoder's ``depth_min`` / ``depth_max`` / ``shift`` / ``use_log``; otherwise ``.png``
-    RGB frames are encoded directly.
+    frames are read from ``.tiff`` files and quantized if needed. Otherwise ``.png`` RGB frames are encoded.
 
     Args:
         imgs_dir: Directory containing the frames to encode, named ``frame-000000``
@@ -602,7 +600,7 @@ def encode_video_frames(
 
     # Get input frames
     depth_encoder = video_encoder if isinstance(video_encoder, DepthEncoderConfig) else None
-    suffix = ".tiff" if depth_encoder is not None else ".png"
+    suffix = depth_frame_suffix(video=True) if depth_encoder is not None else ".png"
     template = "frame-" + ("[0-9]" * 6) + suffix
     input_list = sorted(
         glob.glob(str(imgs_dir / template)), key=lambda x: int(x.split("-")[-1].split(".")[0])

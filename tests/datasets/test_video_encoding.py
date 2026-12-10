@@ -732,37 +732,34 @@ class TestFromVideoInfo:
 
 
 class TestEncodeDepthVideoFrames:
-    """Depth mirror of :class:`TestEncodeVideoFrames`.
+    """Depth mirror of :class:`TestEncodeVideoFrames`."""
 
-    Exercises ``encode_video_frames`` end-to-end through the default
-    :class:`DepthEncoderConfig` (FFV1 / ``gray16le``) on synthetic uint16 depth
-    TIFFs, and through :func:`legacy_depth_encoder` (HEVC Main 12 / ``gray12le``).
-    """
-
-    def test_produces_readable_file(self, tmp_path):
-        video_path = _encode_video(tmp_path / "out.mp4", depth=True)
-
-        assert video_path.exists()
-        info = get_video_info(video_path, video_encoder=DepthEncoderConfig())
-        assert info["video.height"] == 64
-        assert info["video.width"] == 96
-        assert info["video.codec"] == "ffv1"
-        assert info["video.pix_fmt"] == "gray16le"
-        assert info["video.channels"] == 1
-        assert info["is_depth_map"] is True
-        # 16-bit storage is not quantized: no quantization parameters are recorded.
-        assert info["video.depth_max"] is None
-
-    @require_hevc
-    def test_legacy_encoder_produces_readable_file(self, tmp_path):
-        cfg = legacy_depth_encoder()
+    @pytest.mark.parametrize(
+        ("cfg", "codec", "pix_fmt", "depth_max", "use_log"),
+        [
+            (DepthEncoderConfig(), "ffv1", "gray16le", None, None),
+            pytest.param(
+                legacy_depth_encoder(),
+                "hevc",
+                "gray12le",
+                10.0,
+                True,
+                marks=require_hevc,
+            ),
+        ],
+    )
+    def test_produces_readable_file(self, tmp_path, cfg, codec, pix_fmt, depth_max, use_log):
         video_path = _encode_video(tmp_path / "out.mp4", cfg=cfg, depth=True)
 
         info = get_video_info(video_path, video_encoder=cfg)
-        assert info["video.codec"] == "hevc"
-        assert info["video.pix_fmt"] == "gray12le"
-        assert info["video.depth_max"] == 10.0
-        assert info["video.use_log"] is True
+        assert info["video.height"] == 64
+        assert info["video.width"] == 96
+        assert info["video.codec"] == codec
+        assert info["video.pix_fmt"] == pix_fmt
+        assert info["video.channels"] == 1
+        assert info["is_depth_map"] is True
+        assert info["video.depth_max"] == depth_max
+        assert info["video.use_log"] is use_log
 
     @require_hevc
     def test_frame_count_and_duration_match_input(self, tmp_path):
