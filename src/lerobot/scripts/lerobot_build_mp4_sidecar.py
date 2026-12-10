@@ -91,7 +91,9 @@ def main() -> None:
     spec = make_sidecar_spec(meta, args.data_root)
     if total != int(meta.total_episodes):
         selected_paths = {
-            str(meta.get_video_file_path(ep_idx, key)) for ep_idx in range(total) for key in meta.video_keys
+            meta.get_video_file_path(ep_idx, key).as_posix()
+            for ep_idx in range(total)
+            for key in meta.video_keys
         }
         spec = SidecarSpec(
             repo_id=spec.repo_id,

@@ -156,6 +156,21 @@ def test_reader_retries_transient_remote_file_not_found(tmp_path: Path, monkeypa
     filesystem.invalidate_cache.assert_called_once()
 
 
+@pytest.mark.parametrize("relative_path", ["data/file.parquet", Path("data/file.parquet")])
+def test_reader_opens_remote_files_with_forward_slashes(tmp_path: Path, monkeypatch, relative_path) -> None:
+    # Streaming passes the metadata's Path; on Windows str() of it has backslashes, which the Hub rejects.
+    path = tmp_path / "episode.parquet"
+    pq.write_table(_table([0, 0]), path)
+    filesystem = Mock()
+    filesystem.open.side_effect = lambda *_args, **_kwargs: path.open("rb")
+    monkeypatch.setattr(fsspec.core, "url_to_fs", Mock(return_value=(filesystem, "datasets/owner/data")))
+    reader = EpisodeParquetReader("hf://datasets/owner/data", columns=("episode_index", "frame_index"))
+
+    reader.read_episode(relative_path, episode_index=0, expected_rows=2)
+
+    filesystem.open.assert_called_once_with("datasets/owner/data/data/file.parquet", "rb")
+
+
 @pytest.mark.parametrize(
     "groups,expected_groups",
     [
