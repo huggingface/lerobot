@@ -28,7 +28,15 @@ from huggingface_hub import snapshot_download
 
 from .utils import canonical_observation
 
-__all__ = ["canonical_observation", "env_fns", "make_envs", "sim_settings", "vector_env_fns"]
+__all__ = [
+    "canonical_observation",
+    "env_fns",
+    "make_envs",
+    "scene_meshes",
+    "scene_poses",
+    "sim_settings",
+    "vector_env_fns",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -331,3 +339,15 @@ def sim_settings(
     # Called for each env built, so once per task.
     logger.debug("EnvHub %s declares %s for %r in %s", repo_id, sorted(declared), task, source)
     return {**_DEFAULTS, **declared}
+
+
+def scene_meshes(env: gym.Env) -> dict[str, Any]:
+    """Return the body meshes for the sim viewer: the repository env's own `scene_meshes()`, or none."""
+    meshes = getattr(env.unwrapped, "scene_meshes", None)
+    return meshes() if meshes is not None else {}
+
+
+def scene_poses(env: gym.Env) -> dict[str, Any]:
+    """Return the moving bodies' world poses for the sim viewer: the repository env's own `scene_poses()`, or none."""
+    poses = getattr(env.unwrapped, "scene_poses", None)
+    return poses() if poses is not None else {}
