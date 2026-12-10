@@ -1,0 +1,109 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from .tiny_model import (
+    TILE,
+    FakeAutoencoder,
+    fake_observation,
+    fake_so101_observation,
+    make_tiny_policy,
+    make_tiny_so101_policy,
+)
+
+
+class BufferingEncode:
+    """CPU stand-in for the fused streaming encode."""
+
+    def __init__(self, vae: FakeAutoencoder):
+        self.vae = vae
+        self.frames: list[torch.Tensor] = []
+
+    def add(self, frames: torch.Tensor) -> None:
+        self.frames.append(frames)
+
+    def latent(self) -> torch.Tensor:
+        return self.vae.encode(torch.cat(self.frames, dim=2))
+
+
+@pytest.mark.parametrize("context_chunks,action_guidance", [(1, 1.0), (2, 3.0)])
+def test_precompute_matches_queued_actions(context_chunks, action_guidance) -> None:
+    image_shape = (3, *TILE)
+    policy = make_tiny_policy(
+        image_shape=image_shape, max_context_chunks=context_chunks, cfg_scale=action_guidance
+    )
+    observations = [fake_observation(tick, image_shape=image_shape) for tick in range(70)]
+    expected = [policy.select_action(obs) for obs in observations]
+
+    policy.reset()
+    policy.config.precompute_context = True
+    with (
+        patch.object(
+            policy.vae, "stream_encode", side_effect=lambda: BufferingEncode(policy.vae), create=True
+        ),
+        patch.object(policy.model, "finish_window_joint", wraps=policy.model.finish_window_joint) as finish,
+    ):
+        actual = [policy.select_action(obs) for obs in observations]
+    assert finish.call_count == 3
+    torch.testing.assert_close(torch.stack(actual), torch.stack(expected), rtol=0, atol=0)
+
+
+def test_precompute_discards_a_plan_for_a_different_instruction() -> None:
+    image_shape = (3, *TILE)
+    policy = make_tiny_policy(image_shape=image_shape)
+    observations = [fake_observation(tick, image_shape=image_shape) for tick in range(22)]
+    observations[-1]["task"] = ["Move the red cube to the left."]
+    expected = [policy.select_action(obs) for obs in observations][-1]
+
+    policy.reset()
+    policy.config.precompute_context = True
+    with (
+        patch.object(
+            policy.vae, "stream_encode", side_effect=lambda: BufferingEncode(policy.vae), create=True
+        ),
+        patch.object(policy.model, "finish_window_joint", wraps=policy.model.finish_window_joint) as finish,
+    ):
+        for obs in observations[:-1]:
+            policy.select_action(obs)
+        assert policy.sessions()[0].precompute is not None
+        actual = policy.select_action(observations[-1])
+    finish.assert_not_called()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("n_views", [1, 2])
+def test_so101_precompute_matches_queued_outputs(n_views: int) -> None:
+    image_shape = (3, 32, 416)  # A small tile that the SO-101 canvas leaves unchanged.
+    policy = make_tiny_so101_policy(n_views=n_views, image_shape=image_shape, return_prediction=True)
+    observations = [
+        fake_so101_observation(tick, n_views=n_views, image_shape=image_shape) for tick in range(22)
+    ]
+    expected = [policy.select_action(obs) for obs in observations]
+
+    policy.reset()
+    policy.config.precompute_context = True
+    with (
+        patch.object(
+            policy.vae, "stream_encode", side_effect=lambda: BufferingEncode(policy.vae), create=True
+        ),
+        patch.object(policy.model, "finish_window_joint", wraps=policy.model.finish_window_joint) as finish,
+    ):
+        actual = [policy.select_action(obs) for obs in observations]
+
+    finish.assert_called_once()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

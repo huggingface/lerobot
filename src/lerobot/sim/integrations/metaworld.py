@@ -19,7 +19,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import gymnasium as gym
 import metaworld
@@ -29,7 +29,10 @@ from gymnasium import spaces
 
 from .utils import RobotObservation, canonical_observation
 
-__all__ = ["canonical_observation", "env_fns", "sim_settings"]
+if TYPE_CHECKING:
+    import trimesh
+
+__all__ = ["canonical_observation", "env_fns", "scene_meshes", "scene_poses", "sim_settings"]
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +281,20 @@ class MetaworldEnv(gym.Env):
     def close(self):
         if self._env is not None:
             self._env.close()
+
+
+def scene_meshes(env: "MetaworldEnv") -> dict[str, "trimesh.Trimesh"]:
+    """Return the body meshes for the sim viewer, as `scene_utils.mujoco_meshes` does."""
+    from .scene_utils import mujoco_meshes
+
+    return mujoco_meshes(env._env.model, env._env.data)
+
+
+def scene_poses(env: "MetaworldEnv") -> dict[str, np.ndarray]:
+    """Return the moving bodies' world poses for the sim viewer, as `scene_utils.mujoco_poses` does."""
+    from .scene_utils import mujoco_poses
+
+    return mujoco_poses(env._env.model, env._env.data)
 
 
 # ---- Main API ----------------------------------------------------------------

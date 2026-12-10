@@ -20,9 +20,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F  # noqa: N812
 
-from lerobot.configs import PipelineFeatureType, PolicyFeature
-from lerobot.configs.types import NormalizationMode
-from lerobot.policies.vla_jepa.configuration_vla_jepa import VLAJEPAConfig
+from lerobot.configs import NormalizationMode, PipelineFeatureType, PolicyFeature
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
     EnvTransition,
@@ -38,6 +36,8 @@ from lerobot.processor import (
     make_policy_processor_pipelines,
 )
 from lerobot.utils.constants import ACTION
+
+from .configuration_vla_jepa import VLAJEPAConfig
 
 
 @ProcessorStepRegistry.register(name="vla_jepa_image_prep")
@@ -60,7 +60,7 @@ class ImagePrepProcessorStep(ObservationProcessorStep):
     def observation(self, observation: dict) -> dict:
         new_observation = dict(observation)
         for key in observation:
-            if "image" not in key:
+            if "image" not in key or key.endswith("_is_pad"):
                 continue
             image = observation[key].float()
             if self.expand_channels and image.shape[-3] == 1:
@@ -88,7 +88,7 @@ class ImagePrepProcessorStep(ObservationProcessorStep):
 
     def transform_features(self, features):
         for key in features[PipelineFeatureType.OBSERVATION]:
-            if "image" not in key:
+            if "image" not in key or key.endswith("_is_pad"):
                 continue
             feat = features[PipelineFeatureType.OBSERVATION][key]
             # Match `to_pixel_values`: only a single channel is expanded to 3.

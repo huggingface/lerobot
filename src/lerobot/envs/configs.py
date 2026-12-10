@@ -25,7 +25,7 @@ from lerobot.configs import FeatureType, PolicyFeature
 from lerobot.env_server import DEFAULT_MAX_PAYLOAD_BYTES
 from lerobot.processor import IsaaclabArenaProcessorStep, PolicyProcessorPipeline
 from lerobot.robots import RobotConfig
-from lerobot.teleoperators.config import TeleoperatorConfig
+from lerobot.teleoperators import TeleoperatorConfig
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
 
@@ -65,6 +65,11 @@ class EnvConfig(draccus.ChoiceRegistry, abc.ABC):
     disable_env_checker: bool = True
     # Env server that runs this env, and how to reach it. When unset, the env runs locally.
     server: EnvClientConfig | None = None
+    # Show env 0 of each batch in a browser viewer on this port (needs lerobot[viz]). Ignored for a served env:
+    # pass --viewer_port to lerobot-env-server instead.
+    viewer_port: int | None = None
+    # Interface the viewer listens on: 127.0.0.1 for local only, 0.0.0.0 for all interfaces.
+    viewer_host: str = "127.0.0.1"
 
     @property
     def type(self) -> str:

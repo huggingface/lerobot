@@ -26,25 +26,22 @@ from typing import Any, cast
 
 import numpy as np
 
-from lerobot.sim import EnvDescriptor, LocalVectorEnv, SimConfig, SimSettings
-from lerobot.sim.local_vector_env import describe_suite
-from lerobot.transport.protocol import (
+from lerobot.sim import EnvDescriptor, LocalVectorEnv, SimConfig, SimSettings, describe_suite
+from lerobot.transport import (
+    BoundedSubscriber,
     Envelope,
     ErrorCode,
     MessageType,
-    ProtocolError,
-    RGBImage,
-    decode_message,
-    encode_message,
-    validate_segment,
-)
-from lerobot.transport.zenoh import (
-    BoundedSubscriber,
     PendingQuery,
     PresenceEvent,
     PresenceToken,
+    ProtocolError,
+    RGBImage,
     ZenohConfig,
     ZenohTransport,
+    decode_message,
+    encode_message,
+    validate_segment,
 )
 from lerobot.utils.feature_spec import validate_array
 
@@ -114,6 +111,10 @@ class EnvServerConfig:
             How long the server may take to reply to one request.
         initial_presence_timeout_s (`float`, *optional*, defaults to `10`):
             How long a new session waits for its client to announce itself before it is closed.
+        viewer_port (`int`, *optional*):
+            Show env 0 of each session in a browser viewer on this port (needs `lerobot[viz]`).
+        viewer_host (`str`, *optional*, defaults to `"127.0.0.1"`):
+            Interface the viewer listens on: `127.0.0.1` for local only, `0.0.0.0` for all interfaces.
     """
 
     sim: SimSettings = field(default_factory=SimSettings)
@@ -123,6 +124,8 @@ class EnvServerConfig:
     max_sessions: int = 1
     request_timeout_s: float = 120
     initial_presence_timeout_s: float = 10
+    viewer_port: int | None = None
+    viewer_host: str = "127.0.0.1"
 
     def __post_init__(self):
         """Reject a missing simulator or deployment, bad resource limits and bad endpoints."""
@@ -259,7 +262,9 @@ class EnvServer:
             # Open the transport first, so a port already in use fails before the slow simulator build.
             self.transport.open()
             # Described from its declared features, nothing is built until a session opens a suite.
-            self._startup_env = LocalVectorEnv(self.config.sim)
+            self._startup_env = LocalVectorEnv(
+                self.config.sim, viewer_port=self.config.viewer_port, viewer_host=self.config.viewer_host
+            )
             if not self._startup_env.config.features:
                 # Info, not a warning, until the built-in simulators declare their features.
                 logger.info(
@@ -456,7 +461,14 @@ class EnvServer:
             env.close()
         # Built against the description clients were given, so a simulator that differs is refused.
         return LocalVectorEnv(
-            self.config.sim, num_envs, task_group, task_id, use_async_envs, self._describe(task_group)
+            self.config.sim,
+            num_envs,
+            task_group,
+            task_id,
+            use_async_envs,
+            self._describe(task_group),
+            viewer_port=self.config.viewer_port,
+            viewer_host=self.config.viewer_host,
         )
 
     def _reap_sessions(self) -> None:

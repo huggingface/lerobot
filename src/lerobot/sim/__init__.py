@@ -20,13 +20,20 @@ when used.
 """
 
 from .config import SimConfig, SimSettings
-from .local_vector_env import LocalVectorEnv
+from .local_vector_env import LocalVectorEnv, describe_suite
 from .types import EnvDescriptor, StepResult
+from .viewer import SimViewer
+
+# NOTE: The simulator integrations (lerobot.sim.integrations.<type>) are intentionally NOT re-exported here,
+# so each simulator package is imported only when used.
+# Import from the subpackage: ``from lerobot.sim.integrations import envhub``
 
 __all__ = [
     "EnvDescriptor",
     "LocalVectorEnv",
     "SimConfig",
     "SimSettings",
+    "SimViewer",
     "StepResult",
+    "describe_suite",
 ]

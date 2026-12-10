@@ -20,7 +20,7 @@ from pathlib import Path
 import draccus
 
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.motors.motors_bus import MotorCalibration, MotorsBusBase
+from lerobot.motors import MotorCalibration, MotorsBusBase
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, ROBOTS
 
 from .config import RobotConfig
@@ -51,6 +51,10 @@ class Robot(abc.ABC):
     # Before the first command, a finite measured pose establishes the targets.
     # Mixed velocity/torque robots require their own stop implementation.
     supports_position_hold: bool = False
+    # Record driver-clamped commands returned by send_action(), rather than requested actions.
+    # Opt in only when the dataset and returned commands use all action_features keys in the same units.
+    # These are sent commands, not measured motion.
+    record_sent_action: bool = False
 
     def hold(self) -> None:
         """Retain a safe controller command when command hold is explicitly supported."""
