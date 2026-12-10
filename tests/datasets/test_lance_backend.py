@@ -154,6 +154,9 @@ def test_tabular_parity(dataset_roots):
     indices = [3, 3, 17, 55]
     for idx, item in zip(indices, lance_ds.__getitems__(indices), strict=True):
         assert_items_equal(item, lance_ds[idx])
+    task_rows = [55, 3, 17, 3]
+    assert lance_ds.reader.get_task_indices(task_rows) == [int(upstream[i]["task_index"]) for i in task_rows]
+    assert lance_ds.reader.get_task_indices([]) == []
 
     # negative indexing mirrors upstream; out-of-range raises
     assert_items_equal(lance_ds[-1], upstream[-1])
