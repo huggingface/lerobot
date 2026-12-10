@@ -34,7 +34,7 @@ from torch import Tensor, nn
 from torchvision.models._utils import IntermediateLayerGetter
 from torchvision.ops.misc import FrozenBatchNorm2d
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
 
 from ..chunk import ChunkPolicySpec
@@ -108,7 +108,7 @@ class ACTPolicy(PreTrainedPolicy):
         return replace(spec, prediction_steps=1, execution_steps=1)
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict a chunk of actions given environment observations.
 
         With temporal ensembling, the predicted chunk joins the ensemble of the previous calls'

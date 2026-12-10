@@ -41,6 +41,8 @@ PolicyAction: TypeAlias = torch.Tensor  # noqa: UP040
 RobotAction = dict[str, Any]
 EnvAction: TypeAlias = np.ndarray  # noqa: UP040
 RobotObservation = dict[str, Any]
+# A batch: feature keys to values, in the layout policies and processors share (``[B, ...]``
+# tensors, ``task`` strings, ...). Both sides of ``predict_action_chunk`` are batches.
 BatchType = dict[str, Any]
 
 
@@ -66,9 +68,10 @@ class BboxAnswer(TypedDict):
 # ``prediction.action``: the chunk as the policy returned it, in model coordinates.
 PolicyPrediction: TypeAlias = dict[str, Any]  # noqa: UP040
 
-# What ``predict_action_chunk`` returns: a batch with ``action``, the chunk ``[B, H, A]`` in model
-# coordinates that the postprocessor turns into the command, and the policy's ``prediction.*`` keys.
-PolicyOutput: TypeAlias = dict[str, Any]  # noqa: UP040
+# What ``predict_action_chunk`` returns: the keys the policy adds to its input batch, ``action``
+# (the chunk ``[B, H, A]`` in model coordinates that the postprocessor turns into the command) and
+# the policy's ``prediction.*`` keys. ``{**batch, **output}`` is the batch after the policy.
+PolicyOutput: TypeAlias = BatchType  # noqa: UP040
 
 
 class EnvTransition(TypedDict):

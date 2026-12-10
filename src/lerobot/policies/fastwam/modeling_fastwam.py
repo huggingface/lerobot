@@ -22,7 +22,7 @@ import torch
 from torch import Tensor
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import NOISE, OBS_PREFIX, OBS_STATE, PREDICTION_PREFIX, STEPS_SUFFIX
 from lerobot.utils.import_utils import require_package
 
@@ -301,7 +301,7 @@ class FastWAMPolicy(PreTrainedPolicy):
         return loss, dict(metrics or {})
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict a chunk of actions from the current FastWAM observation.
 
         Args:
