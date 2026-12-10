@@ -1,8 +1,10 @@
-# Run autonomous policies together
+# Compose autonomous policies
 
-A composite rollout lets separate policies control disjoint parts of one robot. For example, a navigation policy owns `x.vel`, `y.vel`, and `theta.vel`, while a manipulation policy owns the arm joints. Both participate in every autonomous control tick; the robot receives one complete command.
+A composite policy rollout applies the same composition pattern as `CompositeTeleoperator`: each child controls its own action channels, overlapping ownership is rejected, and the composite combines their outputs into one robot command. For teleoperation, the children can be a base input device and an arm leader. For autonomous execution, they can be a navigation policy owning `x.vel`, `y.vel`, and `theta.vel`, and a manipulation policy owning the arm joints.
 
-This is a deployment configuration for existing checkpoints, using their normal `select_action` methods and processor pipelines. It does not create a trainable composite checkpoint. Human teleoperation remains a separate mode: do not pass `--teleop` with a composite rollout.
+Each policy keeps its normal `select_action` method, observation inputs and processor pipelines. `CompositeInferenceEngine` composes those child inference pipelines at the existing rollout boundary, where they share one captured observation and produce one complete command per control tick. This is the autonomous counterpart to composing teleoperators; human teleoperation remains a separate mode.
+
+Policy outputs are ordered tensors, so each child declares an ordered `action_names` list that maps its output dimensions to robot channels. This serves the routing role that action-key prefixes serve in `CompositeTeleoperator`. This first version also requires complete ownership of the robot's action channels and a complete valid result from every child before dispatch. The composite is configured for deployment with existing checkpoints, rather than trained or saved as a new checkpoint. Do not pass `--teleop` with a composite rollout.
 
 ## Configure a base and an arm
 
