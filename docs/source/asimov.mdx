@@ -1,0 +1,226 @@
+# Asimov 1
+
+<div class="flex flex-col md:flex-row gap-6 items-start">
+  <div class="flex-1 min-w-0">
+    <p>
+      Teleoperate Asimov 1 with a keyboard or gamepad, record onboard video and
+      robot state, and replay locomotion actions through LeRobot. The robot's
+      onboard controller handles balancing and walking.
+    </p>
+    <!-- prettier-ignore -->
+    <p>
+      Follow <a href="https://docs.menlo.ai/asimov/1/program/sdk">Menlo's SDK guide</a>
+      for robot setup, Manager configuration and saved connection profiles. This
+      integration uses <code>menlo-sdk</code> 0.1.x and requires Robot OS 0.2.3
+      or newer on the SDK-supported 0.2 line. Calibration is managed by the
+      robot; there is no LeRobot calibration step.
+    </p>
+  </div>
+  <img
+    src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/asimov/asimov-walking.gif"
+    alt="Asimov 1 walking toward the camera"
+    width="240"
+    class="shrink-0 self-center md:self-start"
+    style="width: 240px; max-width: 100%; height: auto;"
+  />
+</div>
+
+## Connect to LeRobot
+
+From your [LeRobot source installation](./installation#from-source), install the Asimov and CLI dependencies:
+
+```bash
+uv sync --locked --extra asimov --extra core_scripts
+```
+
+The connection details that matter for LeRobot are:
+
+- `--robot.host` is the **robot's** hostname or IP address.
+- Asimov Manager's `udp-state-host` is the **computer running LeRobot's** IP address. Enable UDP control and keep both machines reachable on the same network.
+- LeRobot automatically selects the computer's local IPv4 address used to reach the robot and logs it when connecting. Set Manager's `udp-state-host` to that address; LeRobot does not change Manager settings. Override the receiver address with `--robot.state_host=<computer-IP>` if your network requires a different interface. Recheck Manager's destination after switching networks or changing IP addresses.
+- For onboard video, `--robot.sdk_robot` selects a saved Menlo profile pointing to that same robot. Connecting fails if the profile's UDP host does not resolve to `--robot.host`, so video cannot come from another robot. Credentials stay in the SDK profile or environment.
+
+The examples below use `asimov.local` and the saved profile `my_asimov`; replace these with your own. The default ports are 8850 for commands, 8851 for received state and 3000 for the robot's version endpoint. Override them with `robot.command_port`, `robot.state_port` and `robot.version_port` if needed; run one UDP client per local state port.
+
+**Prepare the robot in Balance/Walk mode (`MOVE` in the SDK) through Asimov Manager before sending actions.** Connecting from LeRobot only reads state; it does not stand or arm the robot. Follow Menlo's operating procedure and keep Manager's E-Stop accessible.
+
+### Save the onboard-video profile
+
+For onboard video, obtain an **SDK credential** from Asimov Manager's **Developer** page, following [Menlo's credential instructions](https://docs.menlo.ai/asimov/1/operate/drive/python-sdk#get-an-sdk-credential). This is separate from the Hugging Face token used to upload datasets.
+
+```bash
+uv run --locked menlo setup --robot my_asimov --mode hybrid
+uv run --locked menlo status --robot my_asimov
+```
+
+In the setup wizard, use `asimov.local` as the robot address, the Manager URL shown on the Developer page (typically `http://asimov.local`), and paste the SDK credential when prompted. The wizard checks the connection and saves the profile; `menlo status` reads the robot's status without moving it.
+
+The SDK stores the credential in `~/.menlo/robots.toml`; keep that file out of Git and datasets. LeRobot takes the **profile name**, `--robot.sdk_robot=my_asimov`, not the credential itself. Revoke credentials in Manager’s Developer page; to replace one, issue a new credential and rerun setup for the same profile. State-only UDP operation needs no SDK credential or saved profile.
+
+## Teleoperate
+
+### Keyboard
+
+```bash
+uv run --locked lerobot-teleoperate \
+  --robot.type=asimov \
+  --robot.host=asimov.local \
+  --robot.max_lateral_velocity=0.3 \
+  --teleop.type=composite \
+  --teleop.base.type=keyboard \
+  --teleop.mapping.type=keyboard \
+  --teleop.mapping.linear_speeds='[0.3]' \
+  --teleop.mapping.angular_speeds='[30]' \
+  --fps=30
+```
+
+For AZERTY, add `--teleop.mapping.layout=azerty`. See [shared mobile teleoperation](./integrate_mobile_robot#teleoperate-and-record) for layouts, key bindings and speed presets.
+
+### Gamepad
+
+Add `--extra gamepad` to the installation command above, then run:
+
+```bash
+uv run --locked lerobot-teleoperate \
+  --robot.type=asimov \
+  --robot.host=asimov.local \
+  --robot.max_lateral_velocity=0.3 \
+  --teleop.type=composite \
+  --teleop.base.type=gamepad \
+  --teleop.base.use_gripper=false \
+  --teleop.mapping.type=gamepad \
+  --teleop.mapping.linear_speed=0.3 \
+  --teleop.mapping.angular_speed=30 \
+  --fps=30
+```
+
+For controller mappings, reconnect behavior and the optional macOS detection workaround, see the [shared gamepad instructions](./lekiwi#from-the-command-line).
+
+Asimov limits commands to **0.3 m/s forward, 0.2 m/s sideways and 30 deg/s turning** by default. The examples explicitly raise the sideways limit to 0.3 m/s to match the linear mapping speed and avoid clipping recorded actions. Change these with `robot.max_linear_velocity`, `robot.max_lateral_velocity` and `robot.max_angular_velocity`. To request faster movement, increase both the input mapping speed and the corresponding robot limit, within the firmware caps: 0.4 m/s forward/sideways and 0.8 rad/s (about 45.84 deg/s) turning. The walking controller determines the actual response; commanded velocities are not measured motion.
+
+## Record with onboard video
+
+Save a Menlo connection profile using the SDK guide above before enabling the onboard camera. The following command records joint/IMU state, velocity actions and front-camera RGB video, with a live preview:
+
+```bash
+uv run --locked lerobot-record \
+  --robot.type=asimov \
+  --robot.host=asimov.local \
+  --robot.max_lateral_velocity=0.3 \
+  --robot.sdk_robot=my_asimov \
+  --robot.cameras='{front: {type: asimov, width: 640, height: 480, fps: 30}}' \
+  --teleop.type=composite \
+  --teleop.base.type=keyboard \
+  --teleop.mapping.type=keyboard \
+  --teleop.mapping.linear_speeds='[0.3]' \
+  --teleop.mapping.angular_speeds='[30]' \
+  --display_data=true \
+  --dataset.repo_id="${HF_USER}/asimov-walking" \
+  --dataset.no_stamp=true \
+  --dataset.single_task="Walk forward and turn left" \
+  --dataset.fps=30 \
+  --dataset.num_episodes=5 \
+  --dataset.episode_time_s=20 \
+  --dataset.reset_time_s=10 \
+  --dataset.video=true \
+  --dataset.rgb_encoder.vcodec=h264
+```
+
+Set `HF_USER` to your Hub username and follow the [shared recording guide](./il_robots#record-a-dataset) for authentication, episode controls and upload options. Choose a fresh dataset name for each recording session. To record with a gamepad, substitute the `teleop` arguments from the gamepad command above.
+
+The onboard camera shares the SDK connection: UDP carries control/state and LiveKit carries video. Frames are resized to the configured dimensions; camera `fps` does not change the robot's stream rate. `dataset.video=true` alone does not enable a camera. Check that the resulting dataset contains `observation.images.front` and MP4 files under `videos/`.
+
+For state-only recording, omit `robot.sdk_robot` and `robot.cameras`; no Manager profile is needed. Other camera backends are described in the [camera guide](./cameras#use-cameras).
+
+[Example dataset recorded on Asimov](https://huggingface.co/datasets/cetiennec/asimov-gamepad-test_20261207_143159): one episode with 900 frames at 30 Hz and 640×480 onboard video.
+
+## Replay
+
+```bash
+uv run --locked lerobot-replay \
+  --robot.type=asimov \
+  --robot.host=asimov.local \
+  --robot.max_lateral_velocity=0.3 \
+  --dataset.repo_id="${HF_USER}/asimov-walking" \
+  --dataset.episode=0
+```
+
+Replay sends walking commands to the physical robot. Prepare MOVE mode and clear the walking area first. Asimov does not report base odometry, so replaying the same velocities does not guarantee the same path.
+
+## Recorded features and limits
+
+| Feature                    | Units and meaning                                                  |
+| -------------------------- | ------------------------------------------------------------------ |
+| `x.vel`, `y.vel` (actions) | Forward and left body-frame velocity, m/s                          |
+| `theta.vel` (action)       | Counter-clockwise yaw rate, **deg/s**                              |
+| `<joint>.pos`              | 25 measured motor positions, radians, using Menlo's firmware names |
+| `imu.gravity.x/y/z`        | Projected gravity in the body frame (unit vector)                  |
+| `imu.gyro.x/y/z`           | Angular velocity, rad/s                                            |
+| `imu.quat.w/x/y/z`         | Orientation quaternion, scalar first                               |
+| `mode`, `faulted`          | Firmware mode and fault indicator                                  |
+| `observation.images.front` | RGB video when the front camera is configured                      |
+
+`lerobot-record` saves the commands returned after SDK clamping, not measured motion. Asimov clamps commands to its limits (by default 0.3 m/s forward, 0.2 m/s sideways and 30 deg/s turning); for example, requesting 0.3 m/s sideways with the default limit records 0.2 m/s. LeRobot logs a warning the first time a command is clamped. Start a new dataset when updating from a version that recorded requested velocities, to avoid mixing action meanings on resume. In velocity mode, joint positions are observations only. For direct upper-body targets, use [joint control](#joint-control-arms-waist-neck) below. Joint velocities, base odometry and audio recording are not provided.
+
+Commands expire unless refreshed (`robot.command_timeout_s`, default 0.25 seconds). A stalled control or camera loop therefore stops renewing motion. Disconnecting ends the command while leaving MOVE balancing active; use Menlo's shutdown procedure to put the robot away.
+
+## Troubleshooting
+
+| Symptom                              | Check                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Telemetry is stale                   | Check the computer's IP in `udp-state-host`, UDP delivery and competing clients on port 8851. Observations wait up to `robot.state_read_timeout_s` (1 s) for telemetry newer than `robot.max_state_age_s` (0.5 s); action checks reject stale state immediately. Fix delivery rather than increasing the allowed age. |
+| Onboard camera has no recent frame   | Check the saved profile points to the same robot and its video stream is available. The camera waits up to `read_timeout_s` (2 s) after a stall, then fails; it never records stale or blank frames.                                                                                                                  |
+| Robot does not move despite commands | Close the online controller or disconnect its driving session; another active controller may compete with LeRobot commands. Keep Asimov Manager's E-Stop accessible.                                                                                                                                                  |
+| Robot barely moves or turns          | Check both mapping speeds and robot limits. Compare `theta.vel` (deg/s) with `imu.gyro.z` (rad/s); low requested speeds may produce little response from the walking controller.                                                                                                                                      |
+| Motion is refused                    | Check Balance/Walk (`MOVE`) mode, reported faults and fresh telemetry in Asimov Manager. In velocity mode, LeRobot does not change modes automatically.                                                                                                                                                               |
+
+## Joint control (arms, waist, neck)
+
+With `--robot.control_mode=joints`, actions are absolute joint targets in radians instead of base velocities. The action features are `<joint>.pos` for each name in `--robot.controlled_joints` (default: the right arm, `R_Shoulder_Pitch`, `R_Shoulder_Roll`, `R_Shoulder_Yaw`, `R_Elbow`, `R_Wrist_Yaw`). Only upper-body joints can be controlled; the legs are held.
+
+> [!WARNING]
+> Joint control puts **every** joint under position control and switches the onboard walking policy off: the robot no longer balances itself. Take control with the robot supported (gantry rope taut), and lower the support only in a stance known to stand. Keep Asimov Manager's E-Stop within reach.
+
+- **Taking control.** Connecting still only observes. The first action requires STAND or MOVE without faults, then glides every joint over `take_over_s` (default 2 s) into the measured pose, with the legs in `leg_stance` if set. `leg_stance` is `[hip_pitch, knee, ankle_pitch]` for the left leg in radians, mirrored on the right, with each ankle's roll kept. For example, `[-0.5,0.55,-0.21]` with `--robot.joint_gains=menlo_amp` stood on its own on a real Asimov 1, while Menlo's STAND pose tipped over in simulation.
+- **Targets.** Each target moves at most `max_joint_step` rad (default 0.1) per action from the previous one, and stays within the optional `joint_limits`, for example `--robot.joint_limits='{R_Elbow: [-1.5, 0.2]}'`. Joints omitted from an action keep their target. `send_action()` returns the targets actually sent, and `lerobot-record` stores those.
+- **Gains.** `joint_gains=edge` (default) uses Asimov Edge's gain table; `menlo_amp` uses Menlo's hardware-tuned table from asimov-1-amp for every joint.
+- **Keepalive and watchdog.** Asimov Edge damps a trajectory two seconds after its last setpoint. A background thread re-sends the targets whenever no action has arrived for `keepalive_s` (default 0.2 s), for example during resets, pauses, or a slow policy step. Every 50 ms it also checks the IMU tilt: beyond `max_tilt_deg` (default 16°), or `max_extra_tilt_deg` (default 9°) more than at take-over, it hands the robot back and later actions raise an error.
+- **Handing back.** `stop()`, `disconnect()`, and the tilt watchdog glide the controlled joints back to their take-over pose over `release_s` (default 4 s). They then call `stand()` followed by `balance()`, so the walking policy holds the robot, and check that it still reports MOVE 2.5 s later. A bare `balance()` after joint control is dropped by Asimov Edge two seconds later. If the robot reports DAMP or a fault, the operator or the firmware has taken over: joint control ends and the robot is never re-armed from LeRobot.
+
+LeRobot can run on the robot's onboard computer or on any computer on the same network as the robot; the commands are the same. To move the right elbow from Python:
+
+```python
+import time
+
+from lerobot.robots.asimov import Asimov, AsimovConfig
+
+robot = Asimov(AsimovConfig(host="192.168.22.32", control_mode="joints"))
+robot.connect()
+try:
+    elbow = robot.get_observation()["R_Elbow.pos"]
+    for i in range(150):  # 3 s at 50 Hz
+        robot.send_action({"R_Elbow.pos": elbow - 0.3 * min(1.0, i / 50)})
+        time.sleep(0.02)
+finally:
+    robot.disconnect()  # Glides back, then stand() -> balance()
+```
+
+## Command lifetime and cleanup
+
+In velocity mode, `send_action()` calls the SDK with `wait=False`, a zero readiness timeout, and a short `duration=command_timeout_s` (default 0.25 seconds). It returns the velocity the SDK actually sent after clamping, in LeRobot units. Asimov opts into `Robot.record_sent_action` so `lerobot-record` saves these clamped velocities. This requires the dataset action space to match the robot's three velocity features; custom processors that change the recorded action representation are not supported with this option. Missing action axes become zero; unknown keys and non-finite commands are rejected. An SDK `Sent` result is not a firmware acknowledgement.
+
+Each successful action refreshes the bounded hold. If the recording, policy, or camera loop stalls, the SDK sends zero when that hold expires; its background loop runs at 10 Hz, so expiry is not a hard real-time deadline. Use a control frequency comfortably faster than the hold duration. If the Python process or network fails outright, the firmware/Edge UDP watchdog is the remaining fallback (the SDK documents a two-second velocity timeout).
+
+In velocity mode, `stop()` ends this adapter's command while keeping MOVE balancing active. `disconnect()` lets the SDK send its final zero and closes cameras, including after a lost link or partial connection failure. Neither operation calls STAND or DAMP: DAMP removes actuator support, and STAND does not balance. Follow Menlo's supported shutdown procedure to put the robot away.
+
+## Validation
+
+```bash
+uv run --locked --extra test pytest \
+  tests/robots/test_asimov.py \
+  tests/teleoperators/test_keyboard_base.py -q
+```
+
+These tests use mocked hardware and run without the optional SDK. Physical walking, firmware timing, camera streams, and recorded-policy performance still require validation on an Asimov 1.
+
+With `--extra asimov`, also run `tests/robots/test_asimov_sdk.py` to exercise the real SDK's command clamping, timed expiry, and close behavior, and the joint-control take-over, keepalive, and handover, over an in-memory transport.
