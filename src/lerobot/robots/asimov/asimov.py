@@ -76,6 +76,7 @@ class Asimov(Robot):
 
     config_class = AsimovConfig
     name = "asimov"
+    record_sent_action: bool = True
 
     def __init__(self, config: AsimovConfig) -> None:
         require_package("menlo-sdk", extra="asimov", import_name="menlo")
@@ -283,10 +284,9 @@ class Asimov(Robot):
         if not self._warned_clamping and any(
             abs(sent_values[key] - values[key]) > 1e-6 for key in BASE_ACTIONS
         ):
-            # lerobot-record stores the requested velocity, not this clamped one.
             logger.warning(
-                "Asimov clamped %s to %s. Recorded actions keep the requested values; keep teleop "
-                "speeds within max_linear_velocity, max_lateral_velocity and max_angular_velocity.",
+                "Asimov clamped %s to %s. Keep teleop speeds within "
+                "max_linear_velocity, max_lateral_velocity and max_angular_velocity.",
                 values,
                 sent_values,
             )

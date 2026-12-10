@@ -302,7 +302,7 @@ def test_actions_convert_units_and_return_sdk_command(setup_robot, caplog):
     with caplog.at_level("WARNING"):
         sent = robot.send_action(action)
         robot.send_action(action)
-    # Datasets store the requested action, so clamping is reported once.
+    # Report clamping once without flooding the control loop's logs.
     assert [record.message.startswith("Asimov clamped") for record in caplog.records] == [True]
     assert sent == pytest.approx({"x.vel": 0.3, "y.vel": -0.2, "theta.vel": 40.0})
     env.client.set_velocity.assert_any_call(
@@ -516,11 +516,7 @@ def test_invalid_config(kwargs):
 @pytest.mark.hardware
 @pytest.mark.parametrize("input_type", ["keyboard", "gamepad"])
 def test_record_onboard_video_and_actions(
-    setup_robot: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    input_type: str,
-    caplog: pytest.LogCaptureFixture,
+    setup_robot: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, input_type: str
 ) -> None:
     pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
     pytest.importorskip("deepdiff")
@@ -567,7 +563,6 @@ def test_record_onboard_video_and_actions(
         args=[
             "--robot.type=asimov",
             "--robot.host=192.0.2.10",
-            "--robot.max_lateral_velocity=0.3",
             f"--robot.calibration_dir={tmp_path}",
             "--robot.sdk_robot=test_robot",
             "--robot.cameras={front: {type: asimov, width: 32, height: 24, fps: 30}}",
@@ -592,8 +587,8 @@ def test_record_onboard_video_and_actions(
     assert dataset.num_frames > 0
     assert dataset.features["action"]["names"] == list(BASE_ACTIONS)
     for action in dataset.hf_dataset["action"]:
-        np.testing.assert_allclose(action, [0.0, 0.3, 30.0])
-    assert not any("Asimov clamped" in record.message for record in caplog.records)
+        # Both inputs request 0.3 m/s sideways; the SDK limit is 0.2 m/s.
+        np.testing.assert_allclose(action, [0.0, 0.2, 30.0])
     assert dataset.features["observation.images.front"]["dtype"] == "video"
     videos = list(dataset.root.glob("videos/**/*.mp4"))
     assert len(videos) == 1

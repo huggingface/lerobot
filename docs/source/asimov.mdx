@@ -160,7 +160,7 @@ Replay sends walking commands to the physical robot. Prepare MOVE mode and clear
 | `mode`, `faulted`          | Firmware mode and fault indicator                                  |
 | `observation.images.front` | RGB video when the front camera is configured                      |
 
-Recorded actions are the requested velocities. Asimov clamps commands to its limits (by default 0.3 m/s forward, 0.2 m/s sideways and 30 deg/s turning); sideways input uses the linear mapping speed, so keep teleop speeds within these limits. LeRobot logs a warning the first time a command is clamped. Joint positions are observations only; this adapter does not provide direct arm-joint control, joint velocities, base odometry or audio recording.
+`lerobot-record` saves the commands returned after SDK clamping, not measured motion. Asimov clamps commands to its limits (by default 0.3 m/s forward, 0.2 m/s sideways and 30 deg/s turning); for example, requesting 0.3 m/s sideways with the default limit records 0.2 m/s. LeRobot logs a warning the first time a command is clamped. Start a new dataset when updating from a version that recorded requested velocities, to avoid mixing action meanings on resume. Joint positions are observations only; this adapter does not provide direct arm-joint control, joint velocities, base odometry or audio recording.
 
 Commands expire unless refreshed (`robot.command_timeout_s`, default 0.25 seconds). A stalled control or camera loop therefore stops renewing motion. Disconnecting ends the command while leaving MOVE balancing active; use Menlo's shutdown procedure to put the robot away.
 
