@@ -253,8 +253,9 @@ def register_third_party_plugins() -> None:
 
     This function uses `importlib.metadata` to find packages installed in the environment
     (including editable installs) starting with 'lerobot_robot_', 'lerobot_camera_',
-    'lerobot_teleoperator_', 'lerobot_policy_', 'lerobot_env_' or 'lerobot_strategy_' and
-    imports them.
+    'lerobot_teleoperator_', 'lerobot_policy_', 'lerobot_env_', 'lerobot_strategy_' or
+    'lerobot_dataset_' and imports them. Dataset packages use the same claim-aware
+    discovery as library dataset loading, so CLI startup cannot choose a different reader.
     """
     prefixes = (
         "lerobot_robot_",
@@ -266,6 +267,7 @@ def register_third_party_plugins() -> None:
     )
     imported: list[str] = []
     failed: list[str] = []
+    dataset_plugins = False
 
     def attempt_import(module_name: str):
         try:
@@ -280,7 +282,18 @@ def register_third_party_plugins() -> None:
         dist_name = dist.metadata.get("Name")
         if not dist_name:
             continue
+        if dist_name.startswith("lerobot_dataset_"):
+            dataset_plugins = True
         if dist_name.startswith(prefixes):
             attempt_import(dist_name)
+
+    if dataset_plugins:
+        try:
+            from lerobot.datasets.storage import _discover_plugin_readers  # noqa: PLC0415
+
+            _discover_plugin_readers()
+        except Exception:
+            logging.exception("Could not discover third-party dataset plugins")
+            failed.append("lerobot_dataset_*")
 
     logging.debug("Third-party plugin import summary: imported=%s failed=%s", imported, failed)
