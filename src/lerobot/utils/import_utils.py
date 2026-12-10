@@ -142,6 +142,7 @@ _diffusers_available = is_package_available("diffusers")
 _natten_available = is_package_available("natten")
 _liger_kernel_available = is_package_available("liger-kernel", import_name="liger_kernel")
 _kernels_available = is_package_available("kernels")
+_duort_available = is_package_available("duort")
 
 # Hardware SDKs
 _serial_available = is_package_available("pyserial", import_name="serial")

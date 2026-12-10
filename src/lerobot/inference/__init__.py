@@ -36,8 +36,10 @@ from .contracts import (
     QueryKind,
 )
 from .dispatch import commit_action, dispatch_permitted, dispatch_tick, next_interpolated_action
+from .duort import DuoRTInferenceEngine
 from .execution import ChunkRequest, ChunkRuntime, HoldState, estimate_delay, trained_overlap_valid
 from .factory import (
+    DuoRTInferenceConfig,
     InferenceEngineConfig,
     RemoteInferenceConfig,
     RTCInferenceConfig,
@@ -59,6 +61,8 @@ __all__ = [
     "ChunkPrediction",
     "ChunkRequest",
     "ChunkRuntime",
+    "DuoRTInferenceConfig",
+    "DuoRTInferenceEngine",
     "ExecutionMode",
     "FeatureSpec",
     "HoldState",
