@@ -66,6 +66,7 @@ from lerobot.datasets import (
     LeRobotDataset,
     MultiLeRobotDataset,
     StreamingLeRobotDataset,
+    check_dataset_features_contract,
     compute_sampler_state,
     make_train_eval_datasets,
 )
@@ -621,6 +622,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             defer_weight_load=defer_weight_load,
             pretrained_path=resume_pretrained_dir,
         )
+    check_dataset_features_contract(active_cfg, dataset.meta, cfg.rename_map)
 
     peft_model = None
     if cfg.peft is not None:

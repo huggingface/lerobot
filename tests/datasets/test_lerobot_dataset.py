@@ -331,7 +331,7 @@ def test_data_download_forwards_token(tmp_path, monkeypatch, token):
     dataset.revision = "main"
     dataset.episodes = None
     dataset._requested_root = None
-    dataset.meta = SimpleNamespace(root=None, subfolder=None)
+    dataset.meta = SimpleNamespace(root=None, subfolder=None, features={}, full_features={})
     dataset.reader = SimpleNamespace(root=None)
 
     dataset._download(token=token)
@@ -352,7 +352,7 @@ def test_data_download_excludes_scores(tmp_path, monkeypatch, episodes, download
     dataset.revision = "main"
     dataset.episodes = episodes
     dataset._requested_root = None
-    dataset.meta = SimpleNamespace(root=None, subfolder=None)
+    dataset.meta = SimpleNamespace(root=None, subfolder=None, features={}, full_features={})
     dataset.reader = SimpleNamespace(
         root=None,
         get_episodes_file_paths=Mock(return_value=["data/chunk-000/file-000.parquet"]),
@@ -379,7 +379,9 @@ def test_push_to_hub_ignores_unpublished_score_parts(tmp_path, monkeypatch):
     dataset = LeRobotDataset.__new__(LeRobotDataset)
     dataset.repo_id = DUMMY_REPO_ID
     dataset.root = tmp_path
-    dataset.meta = SimpleNamespace(storage_format="lerobot", info={}, subfolder=None)
+    dataset.meta = SimpleNamespace(
+        storage_format="lerobot", info={}, subfolder=None, require_full_features=Mock()
+    )
 
     dataset.push_to_hub(tag_version=False)
 

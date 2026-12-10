@@ -18,7 +18,7 @@ from .episode_parquet import EpisodeParquetReader
 from .episode_pool import ExactCoveragePool
 from .location import LocationKind, StorageLocation, hf_bucket_uri, hf_dataset_uri
 from .manifest import EpisodeVideoManifest, video_file_groups
-from .sidecar import SidecarSpec, ensure_mp4_sidecar, sidecar_cache_path
+from .sidecar import SidecarSpec, ensure_mp4_sidecar, sidecar_cache_path, sidecar_file_prefix
 
 __all__ = [
     "EpisodeByteCache",
@@ -32,5 +32,6 @@ __all__ = [
     "hf_bucket_uri",
     "hf_dataset_uri",
     "sidecar_cache_path",
+    "sidecar_file_prefix",
     "video_file_groups",
 ]

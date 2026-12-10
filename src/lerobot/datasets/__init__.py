@@ -42,7 +42,12 @@ from .dataset_tools import (
     remove_feature,
     split_dataset,
 )
-from .factory import make_dataset, make_train_eval_datasets, resolve_delta_timestamps
+from .factory import (
+    check_dataset_features_contract,
+    make_dataset,
+    make_train_eval_datasets,
+    resolve_delta_timestamps,
+)
 from .image_writer import safe_stop_image_writer
 from .io_utils import (
     cast_stats_to_numpy,
@@ -160,6 +165,7 @@ __all__ = [
     "aggregate_stats",
     "build_mp4_sidecar",
     "cast_stats_to_numpy",
+    "check_dataset_features_contract",
     "check_video_encoder_parameters_pyav",
     "column_for_style",
     "compute_sampler_state",
