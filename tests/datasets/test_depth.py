@@ -322,3 +322,68 @@ class TestDepthUnitMetadata:
         reference_depth = read_dataset[int(stream_item["index"])][DEPTH_KEY]
         assert torch.allclose(stream_depth, reference_depth)
         assert torch.allclose(stream_depth, torch.full_like(stream_depth, expected), rtol=0.05)
+
+    @pytest.mark.parametrize(
+        ("depth_dtype", "value", "expected"),
+        [(np.float32, 2.0, 2000.0), (np.uint16, 2000, 2000.0)],
+    )
+    def test_finalized_instance_rescales_stats_when_reading(
+        self, tmp_path, features_factory, depth_dtype, value, expected
+    ):
+        """A writer instance converts stats when it first transitions to read mode."""
+        dataset = self._record(tmp_path / "ds", features_factory, depth_dtype, value, use_videos=False)
+        dataset.save_episode()
+        dataset.finalize()
+
+        depth = dataset[0][DEPTH_KEY]
+        stats = dataset.meta.stats[DEPTH_KEY]
+        np.testing.assert_allclose(float(depth.mean()), expected, rtol=0.05)
+        np.testing.assert_allclose(float(np.asarray(stats["mean"]).reshape(-1)[0]), expected, rtol=0.05)
+
+    def test_resumed_instance_rescales_stats_when_reading(self, tmp_path, features_factory):
+        """Appending and finalizing keeps stats aligned when the same instance is read."""
+        dataset = self._record(tmp_path / "ds", features_factory, np.float32, 2.0, use_videos=False)
+        dataset.save_episode()
+        dataset.finalize()
+
+        resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=tmp_path / "ds")
+        for _ in range(self.NUM_FRAMES):
+            frame = {"task": "test"}
+            for key, ft in resumed.meta.features.items():
+                if key in DEFAULT_FEATURES:
+                    continue
+                if key in resumed.meta.depth_keys:
+                    frame[key] = np.full(ft["shape"], 4.0, dtype=np.float32)
+                elif key in resumed.meta.camera_keys:
+                    frame[key] = np.zeros(ft["shape"], dtype=np.uint8)
+                else:
+                    frame[key] = np.zeros(ft["shape"], dtype=np.float32)
+            resumed.add_frame(frame)
+        resumed.save_episode()
+        resumed.finalize()
+
+        resumed[0]
+        stats = resumed.meta.stats[DEPTH_KEY]
+        np.testing.assert_allclose(float(np.asarray(stats["mean"]).reshape(-1)[0]), 3000.0, rtol=0.05)
+
+    def test_finalized_stats_conversion_is_read_only_and_applied_once(self, tmp_path, features_factory):
+        """Repeated reads keep the converted in-memory stats and never rewrite ``stats.json``."""
+        dataset = self._record(tmp_path / "ds", features_factory, np.float32, 2.0, use_videos=False)
+        dataset.save_episode()
+        dataset.finalize()
+        stats_path = dataset.root / "meta/stats.json"
+        stored = stats_path.read_bytes()
+        raw = {name: value.copy() for name, value in dataset.meta.stats[DEPTH_KEY].items()}
+        for index in (0, 1, 0):
+            dataset[index]
+            for name, value in raw.items():
+                factor = 1 if name == "count" else 1000
+                np.testing.assert_allclose(dataset.meta.stats[DEPTH_KEY][name], value * factor)
+            assert stats_path.read_bytes() == stored
+
+        reloaded = LeRobotDataset(repo_id=DUMMY_REPO_ID, root=dataset.root)
+        reloaded[0]
+        for name in raw:
+            np.testing.assert_allclose(
+                reloaded.meta.stats[DEPTH_KEY][name], dataset.meta.stats[DEPTH_KEY][name]
+            )
