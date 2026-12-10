@@ -89,7 +89,7 @@ class TestCameraEncoderThread:
         assert "std" in data
         assert "min" in data
         assert "max" in data
-        assert "count" in data
+        np.testing.assert_array_equal(data["count"], [num_frames])
 
         # Verify the MP4 file is valid
         assert video_path.exists()
