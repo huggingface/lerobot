@@ -294,11 +294,12 @@ class LingBotVAPolicy(PreTrainedPolicy):
         action_loss = (action_loss.sum(dim=1) / (amask_f.sum(dim=1) + 1e-6)).mean()
         return latent_loss, action_loss
 
-    def training_loss_from_streams(self, latents, actions, actions_mask, text_emb):
+    def training_loss_from_streams(self, latents, actions, actions_mask, text_emb, actions_loss_mask=None):
         """Core dual-stream training loss given prepared latents / actions / text embeddings.
 
         ``latents``: ``[B, in_channels, F, h, w]`` (normalized video latents).
         ``actions`` / ``actions_mask``: ``[B, action_dim, F, action_per_frame, 1]``.
+        ``actions_loss_mask``: optional, same shape, weights the action loss (defaults to ``actions_mask``).
         ``text_emb``: ``[B, seq_len, text_dim]``. Returns ``(loss, {latent_loss, action_loss})``.
         """
         if self.config.attn_mode != "flex":
@@ -315,7 +316,7 @@ class LingBotVAPolicy(PreTrainedPolicy):
         )
         latent_dict["text_emb"] = text_emb
         action_dict["text_emb"] = text_emb
-        action_dict["actions_mask"] = actions_mask
+        action_dict["actions_mask"] = actions_mask if actions_loss_mask is None else actions_loss_mask
         input_dict = {
             "latent_dict": latent_dict,
             "action_dict": action_dict,
@@ -335,16 +336,18 @@ class LingBotVAPolicy(PreTrainedPolicy):
         dual-stream loss. Requires the policy to be built with ``attn_mode='flex'``.
         """
         self._ensure_frozen_modules()
-        latents, actions, actions_mask, text_emb = self._build_training_streams(batch)
-        return self.training_loss_from_streams(latents, actions, actions_mask, text_emb)
+        latents, actions, actions_mask, text_emb, actions_loss_mask = self._build_training_streams(batch)
+        return self.training_loss_from_streams(latents, actions, actions_mask, text_emb, actions_loss_mask)
 
     @torch.no_grad()
     def _build_training_streams(self, batch):
-        """Build (latents, actions, actions_mask, text_emb) from a LeRobot training batch.
+        """Build (latents, actions, actions_mask, text_emb, actions_loss_mask) from a LeRobot training batch.
 
         Camera frames per ``obs_cam_keys`` are expected as a temporal clip ``[B, C, T, H, W]`` (or
         ``[B, T, C, H, W]``); they are VAE-encoded into ``F = T / temporal_downsample`` latent frames.
-        Actions ``[B, F*action_per_frame, n_used]`` are scattered into the model's ``action_dim`` space.
+        Actions ``[B, F*action_per_frame, n_used]`` (from the first video frame on) are shifted by one
+        latent frame, so that latent frame ``k`` holds the actions leading into it, and scattered into
+        the model's ``action_dim`` space. ``actions_loss_mask`` also leaves out ``action_is_pad`` steps.
         """
         cfg = self.config
         device = cfg.device
@@ -358,11 +361,23 @@ class LingBotVAPolicy(PreTrainedPolicy):
         latents = self._encode_training_latents(batch)
 
         # actions -> [B, action_dim, F, action_per_frame, 1]
-        act = batch[ACTION].to(device)  # [B, F*apf, n_used]
+        act = batch[ACTION].to(device)  # [B, F*apf, n_used], starting at the first video frame
         b = act.shape[0]
         used = cfg.used_action_channel_ids
         apf, fc = cfg.action_per_frame, cfg.frame_chunk_size
-        act = act[:, : fc * apf].reshape(b, fc, apf, len(used)).permute(0, 3, 1, 2)  # [B, n_used, F, apf]
+        is_pad = batch.get(f"{ACTION}_is_pad")
+        valid = (
+            ~torch.as_tensor(is_pad, dtype=torch.bool, device=device)
+            if is_pad is not None
+            else torch.ones(act.shape[:2], dtype=torch.bool, device=device)
+        )
+        # Latent frame 0 is the conditioning frame alone; latent frame k >= 1 is paired with the actions
+        # that lead into it, 4(k - 1) .. 4k - 1. As upstream (`_action_post_process` in
+        # wan_va/dataset/lerobot_latent_dataset.py), slot 0 is padding, and inference drops it on the
+        # first chunk (see `_predict_chunk`), so the first executed action is action 0.
+        act = torch.cat([act.new_zeros(b, apf, act.shape[-1]), act[:, : (fc - 1) * apf]], dim=1)
+        valid = torch.cat([valid.new_ones(b, apf), valid[:, : (fc - 1) * apf]], dim=1)
+        act = act.reshape(b, fc, apf, len(used)).permute(0, 3, 1, 2)  # [B, n_used, F, apf]
         full = act.new_zeros(b, cfg.action_dim, fc, apf)
         idx = torch.as_tensor(used, device=device)
         full[:, idx] = act
@@ -370,7 +385,9 @@ class LingBotVAPolicy(PreTrainedPolicy):
         mask = torch.zeros(cfg.action_dim, device=device, dtype=self.dtype)
         mask[idx] = 1.0
         actions_mask = mask.view(1, -1, 1, 1, 1).expand_as(actions)
-        return latents, actions, actions_mask, text_emb
+        # Padded steps past the end of the episode stay out of the loss (but are still noised and seen).
+        actions_loss_mask = actions_mask * valid.view(b, 1, fc, apf, 1).to(self.dtype)
+        return latents, actions, actions_mask, text_emb, actions_loss_mask
 
     @torch.no_grad()
     def _encode_training_latents(self, batch) -> Tensor:
