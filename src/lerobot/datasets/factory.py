@@ -13,6 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import logging
 import math
 from pprint import pformat
@@ -309,6 +310,11 @@ def make_train_eval_datasets(
         storage_options=cfg.dataset.storage_options,
         subfolder=cfg.dataset.subfolder,
     )
+
+    if cfg.dataset.use_train_split_stats:
+        train_dataset.meta.stats = train_dataset.meta.get_stats_for_episodes(train_episodes)
+        train_dataset.meta.rescale_depth_stats(cfg.dataset.depth_output_unit)
+        eval_dataset.meta.stats = copy.deepcopy(train_dataset.meta.stats)
 
     if cfg.dataset.use_imagenet_stats:
         for ds in (train_dataset, eval_dataset):
