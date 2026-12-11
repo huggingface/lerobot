@@ -63,8 +63,10 @@ from .image_writer import write_image
 from .io_utils import (
     get_parquet_file_size_in_mb,
     load_episodes,
+    to_parquet_one_row_group_per_episode,
     write_info,
     write_stats,
+    write_table_one_row_group_per_episode,
     write_tasks,
 )
 from .lerobot_dataset import LeRobotDataset
@@ -1111,9 +1113,7 @@ def _write_parquet(df: pd.DataFrame, path: Path, meta: LeRobotDatasetMetadata) -
         ep_dataset = embed_images(ep_dataset)
 
     table = ep_dataset.with_format("arrow")[:]
-    writer = pq.ParquetWriter(path, schema=table.schema, compression="snappy", use_dictionary=True)
-    writer.write_table(table)
-    writer.close()
+    write_table_one_row_group_per_episode(table, path)
 
 
 def _save_data_chunk(
@@ -1626,7 +1626,7 @@ def _copy_data_without_images(
         # Write to destination without pandas index
         dst_path = dst_meta.root / f"data/chunk-{chunk_idx:03d}/file-{file_idx:03d}.parquet"
         dst_path.parent.mkdir(parents=True, exist_ok=True)
-        df.to_parquet(dst_path, index=False)
+        to_parquet_one_row_group_per_episode(df, dst_path)
 
 
 # Video conversion constants
@@ -1755,7 +1755,7 @@ def modify_tasks(
 
         # Update task_index column
         df["task_index"] = df["episode_index"].map(ep_to_new_task_idx)
-        df.to_parquet(parquet_path, index=False)
+        to_parquet_one_row_group_per_episode(df, parquet_path)
 
     # Update episodes metadata - modify tasks column
     logger.info("Updating episodes metadata...")
