@@ -796,16 +796,18 @@ class VLAFlowMatching(nn.Module):
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             images, img_masks, lang_tokens, lang_masks, state=state
         )
-        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
-        # Compute image and language key value cache
-        _, past_key_values = self.vlm_with_expert.forward(
-            attention_mask=prefix_att_2d_masks,
-            position_ids=prefix_position_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, None],
-            use_cache=self.config.use_cache,
-        )
+        past_key_values = None
+        if self.config.use_cache:
+            prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+            prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+            # Compute image and language key value cache
+            _, past_key_values = self.vlm_with_expert.forward(
+                attention_mask=prefix_att_2d_masks,
+                position_ids=prefix_position_ids,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs, None],
+                use_cache=True,
+            )
         num_steps = self.config.num_steps
 
         return euler_integrate(
@@ -814,6 +816,8 @@ class VLAFlowMatching(nn.Module):
                 prefix_pad_masks=prefix_pad_masks,
                 past_key_values=past_key_values,
                 timestep=current_timestep,
+                prefix_embs=prefix_embs,
+                prefix_att_masks=prefix_att_masks,
             ),
             noise,
             num_steps,
@@ -830,9 +834,32 @@ class VLAFlowMatching(nn.Module):
         past_key_values,
         x_t,
         timestep,
+        prefix_embs=None,
+        prefix_att_masks=None,
     ):
-        """Apply one denoising step of the noise `x_t` at a given timestep."""
+        """Apply one denoising step of the noise `x_t` at a given timestep.
+
+        Without a prefix KV cache (`use_cache=False`), the prefix is recomputed together with the suffix,
+        as in training; this needs `prefix_embs` and `prefix_att_masks`.
+        """
         suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(x_t, timestep)
+
+        if past_key_values is None:
+            if prefix_embs is None or prefix_att_masks is None:
+                raise ValueError(
+                    "denoise_step without a KV cache needs `prefix_embs` and `prefix_att_masks`."
+                )
+            pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
+            att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+            (_, suffix_out), _ = self.vlm_with_expert.forward(
+                attention_mask=make_att_2d_masks(pad_masks, att_masks),
+                position_ids=torch.cumsum(pad_masks, dim=1) - 1,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs, suffix_embs],
+                use_cache=False,
+            )
+            suffix_out = suffix_out[:, -self.config.chunk_size :].to(dtype=torch.float32)
+            return self.action_out_proj(suffix_out)
 
         suffix_len = suffix_pad_masks.shape[1]
         batch_size = prefix_pad_masks.shape[0]
