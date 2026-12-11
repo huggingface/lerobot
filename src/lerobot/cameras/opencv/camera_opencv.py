@@ -46,6 +46,21 @@ from .configuration_opencv import ColorMode, OpenCVCameraConfig
 # treat the same cameras as new devices. Thus we select a higher bound to search indices.
 MAX_OPENCV_INDEX = 60
 
+# The background read loop stops only after both limits are exceeded: at least this many
+# consecutive failed reads, spread over at least this many seconds. A burst of instant
+# failures (e.g. a short USB glitch) therefore no longer stops the reader within a few ms,
+# while a camera whose reads fail slowly is not given up on any earlier than before.
+MAX_CONSECUTIVE_READ_FAILURES = 11
+READ_FAILURE_GRACE_PERIOD_S = 2.0
+# Wait between failed reads, so the grace period is not spent in a busy loop.
+READ_FAILURE_RETRY_DELAY_S = 0.05
+# With `auto_reconnect`, how often to try reopening a camera that stopped delivering frames,
+# and how long a reopened camera may take to deliver its first frame.
+RECONNECT_INTERVAL_S = 1.0
+REOPEN_FIRST_FRAME_TIMEOUT_S = 1.0
+# How long disconnect() waits for the read thread, before and again after releasing the capture.
+READ_THREAD_JOIN_TIMEOUT_S = 2.0
+
 logger = logging.getLogger(__name__)
 
 
@@ -108,6 +123,12 @@ class OpenCVCamera(Camera):
         self.warmup_s = config.warmup_s
 
         self.videocapture: cv2.VideoCapture | None = None
+        # Guards `videocapture` and `_session_open` while the read thread reopens the camera
+        # (auto_reconnect) against cleanup. Held only for assignments, never around OpenCV calls.
+        self._capture_lock: Lock = Lock()
+        # True from connect() to disconnect(). With auto_reconnect, `is_connected` follows this
+        # session rather than the capture, which may be lost and reopened in between.
+        self._session_open: bool = False
 
         self.thread: Thread | None = None
         self.stop_event: Event | None = None
@@ -137,8 +158,15 @@ class OpenCVCamera(Camera):
 
     @property
     def is_connected(self) -> bool:
-        """Checks if the camera is currently connected and opened."""
-        return isinstance(self.videocapture, cv2.VideoCapture) and self.videocapture.isOpened()
+        """Checks if the camera is currently connected and opened.
+
+        With `auto_reconnect`, this is True from `connect()` to `disconnect()`, including while
+        a lost camera is being reopened.
+        """
+        if self.config.auto_reconnect and self._session_open:
+            return True
+        videocapture = self.videocapture
+        return isinstance(videocapture, cv2.VideoCapture) and videocapture.isOpened()
 
     @check_if_already_connected
     def connect(self, warmup: bool = True) -> None:
@@ -174,6 +202,8 @@ class OpenCVCamera(Camera):
                 f"Failed to open {self}. Run `lerobot-find-cameras opencv` to find available cameras."
             )
 
+        with self._capture_lock:
+            self._session_open = True
         try:
             self._configure_capture_settings()
             self._start_read_thread()
@@ -246,34 +276,36 @@ class OpenCVCamera(Camera):
             # Set FOURCC last to make sure the requested pixel format is actually enforced.
             self._validate_fourcc()
 
-    def _validate_fps(self) -> None:
-        """Validates and sets the camera's frames per second (FPS)."""
+    def _validate_fps(self, capture: cv2.VideoCapture | None = None) -> None:
+        """Validates and sets the camera's frames per second (FPS) on `capture` (default: `videocapture`)."""
 
-        if self.videocapture is None:
+        capture = self.videocapture if capture is None else capture
+        if capture is None:
             raise DeviceNotConnectedError(f"{self} videocapture is not initialized")
 
         if self.fps is None:
             raise ValueError(f"{self} FPS is not set")
 
-        success = self.videocapture.set(cv2.CAP_PROP_FPS, float(self.fps))
-        actual_fps = self.videocapture.get(cv2.CAP_PROP_FPS)
+        success = capture.set(cv2.CAP_PROP_FPS, float(self.fps))
+        actual_fps = capture.get(cv2.CAP_PROP_FPS)
         # Use math.isclose for robust float comparison
         if not success or not math.isclose(self.fps, actual_fps, rel_tol=1e-3):
             raise RuntimeError(f"{self} failed to set fps={self.fps} ({actual_fps=}).")
 
-    def _validate_fourcc(self) -> None:
-        """Validates and sets the camera's FOURCC code."""
+    def _validate_fourcc(self, capture: cv2.VideoCapture | None = None) -> None:
+        """Validates and sets the camera's FOURCC code on `capture` (default: `videocapture`)."""
 
         fourcc = self.config.fourcc
         if fourcc is None:
             raise ValueError(f"{self} has no fourcc configured to validate.")
         fourcc_code = cv2.VideoWriter.fourcc(*fourcc)
 
-        if self.videocapture is None:
+        capture = self.videocapture if capture is None else capture
+        if capture is None:
             raise DeviceNotConnectedError(f"{self} videocapture is not initialized")
 
-        success = self.videocapture.set(cv2.CAP_PROP_FOURCC, fourcc_code)
-        actual_fourcc_code = self.videocapture.get(cv2.CAP_PROP_FOURCC)
+        success = capture.set(cv2.CAP_PROP_FOURCC, fourcc_code)
+        actual_fourcc_code = capture.get(cv2.CAP_PROP_FOURCC)
 
         # Convert actual FOURCC code back to string for comparison
         actual_fourcc_code_int = int(actual_fourcc_code)
@@ -285,25 +317,26 @@ class OpenCVCamera(Camera):
                 f"Continuing with default format."
             )
 
-    def _validate_width_and_height(self) -> None:
-        """Validates and sets the camera's frame capture width and height."""
+    def _validate_width_and_height(self, capture: cv2.VideoCapture | None = None) -> None:
+        """Validates and sets the frame capture width and height on `capture` (default: `videocapture`)."""
 
-        if self.videocapture is None:
+        capture = self.videocapture if capture is None else capture
+        if capture is None:
             raise DeviceNotConnectedError(f"{self} videocapture is not initialized")
 
         if self.capture_width is None or self.capture_height is None:
             raise ValueError(f"{self} capture_width or capture_height is not set")
 
-        width_success = self.videocapture.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.capture_width))
-        height_success = self.videocapture.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.capture_height))
+        width_success = capture.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.capture_width))
+        height_success = capture.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.capture_height))
 
-        actual_width = int(round(self.videocapture.get(cv2.CAP_PROP_FRAME_WIDTH)))
+        actual_width = int(round(capture.get(cv2.CAP_PROP_FRAME_WIDTH)))
         if not width_success or self.capture_width != actual_width:
             raise RuntimeError(
                 f"{self} failed to set capture_width={self.capture_width} ({actual_width=}, {width_success=})."
             )
 
-        actual_height = int(round(self.videocapture.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        actual_height = int(round(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)))
         if not height_success or self.capture_height != actual_height:
             raise RuntimeError(
                 f"{self} failed to set capture_height={self.capture_height} ({actual_height=}, {height_success=})."
@@ -465,13 +498,17 @@ class OpenCVCamera(Camera):
         2. Stores result in latest_frame and updates timestamp (thread-safe)
         3. Sets new_frame_event to notify listeners
 
-        Stops on DeviceNotConnectedError, logs other errors and continues.
+        Stops on DeviceNotConnectedError. Other errors are retried after a short delay.
+        Once reads have failed more than MAX_CONSECUTIVE_READ_FAILURES times in a row and
+        for at least READ_FAILURE_GRACE_PERIOD_S seconds, the loop raises, or, with
+        `auto_reconnect`, reopens the camera and carries on.
         """
         stop_event = self.stop_event
         if stop_event is None:
             raise RuntimeError(f"{self}: stop_event is not initialized before starting read loop.")
 
         failure_count = 0
+        first_failure_time: float | None = None
         while not stop_event.is_set():
             try:
                 raw_frame = self._read_from_hardware()
@@ -479,19 +516,181 @@ class OpenCVCamera(Camera):
                 capture_time = time.perf_counter()
 
                 with self.frame_lock:
+                    # A read that outlived disconnect() must not publish into the cleared buffer
+                    # or into the next session.
+                    if stop_event.is_set():
+                        break
                     self.latest_frame = processed_frame
                     self.latest_timestamp = capture_time
-                self.new_frame_event.set()
+                    self.new_frame_event.set()
+                if failure_count > 0:
+                    logger.info(f"{self} reads resumed after {failure_count} consecutive failures.")
                 failure_count = 0
+                first_failure_time = None
 
             except DeviceNotConnectedError:
                 break
             except Exception as e:
-                if failure_count <= 10:
-                    failure_count += 1
-                    logger.warning(f"Error reading frame in background thread for {self}: {e}")
+                now = time.perf_counter()
+                if first_failure_time is None:
+                    first_failure_time = now
+                failure_count += 1
+                failing_for_s = now - first_failure_time
+                if (
+                    failure_count > MAX_CONSECUTIVE_READ_FAILURES
+                    and failing_for_s >= READ_FAILURE_GRACE_PERIOD_S
+                ):
+                    if not self.config.auto_reconnect:
+                        raise RuntimeError(
+                            f"{self} exceeded maximum consecutive read failures "
+                            f"({failure_count} failures over {failing_for_s:.2f}s)."
+                        ) from e
+                    logger.warning(
+                        f"{self} stopped delivering frames ({failure_count} failures over "
+                        f"{failing_for_s:.2f}s), trying to reopen it every {RECONNECT_INTERVAL_S}s. "
+                        f"Last error: {e}"
+                    )
+                    if not self._begin_reconnect(stop_event) or not self._reconnect_until_stopped(stop_event):
+                        break
+                    failure_count = 0
+                    first_failure_time = None
+                    continue
+                if failure_count == 1:
+                    logger.warning(f"Error reading frame in background thread for {self}, retrying: {e}")
                 else:
-                    raise RuntimeError(f"{self} exceeded maximum consecutive read failures.") from e
+                    logger.debug(f"Read failure {failure_count} for {self}: {e}")
+                # Interruptible wait, so disconnect() is not delayed by the retry delay.
+                stop_event.wait(READ_FAILURE_RETRY_DELAY_S)
+
+    def _begin_reconnect(self, stop_event: Event) -> bool:
+        """
+        Releases the failed capture before reopening, since some backends refuse a second
+        open of a device that is still held. `is_connected` stays True meanwhile, as it follows
+        the session (see `_session_open`).
+
+        Returns:
+            `bool`: False if a disconnect was requested, in which case cleanup owns the capture.
+        """
+        with self._capture_lock:
+            if stop_event.is_set():
+                return False
+            failed_capture = self.videocapture
+            self.videocapture = None
+        if failed_capture is not None:
+            try:
+                failed_capture.release()
+            except Exception as e:
+                logger.debug(f"{self} failed to release the lost capture: {e}")
+        return True
+
+    def _reconnect_until_stopped(self, stop_event: Event) -> bool:
+        """Retries `_reopen_capture` every `RECONNECT_INTERVAL_S` until it succeeds or `stop_event` is set.
+
+        Returns:
+            `bool`: True once the camera is reopened, False if a disconnect was requested.
+        """
+        attempts = 0
+        while not stop_event.is_set():
+            attempts += 1
+            try:
+                if self._reopen_capture(stop_event):
+                    logger.info(f"{self} reopened after {attempts} attempt(s).")
+                    return True
+                logger.debug(f"{self} reopen attempt {attempts}: device not available yet.")
+            except Exception as e:
+                logger.debug(f"{self} reopen attempt {attempts} failed: {e}")
+            stop_event.wait(RECONNECT_INTERVAL_S)
+        return False
+
+    def _reopen_capture(self, stop_event: Event) -> bool:
+        """
+        Opens the camera again from the read thread and publishes it as `videocapture`.
+
+        The new capture gets the configured settings, then must deliver a frame that passes
+        the read loop's checks (same size as before, three channels); only then is it
+        published, so a dataset never receives frames of another shape. The camera's own
+        attributes (width, height, fps) are not touched until then. No lock is held during
+        OpenCV calls.
+
+        Returns:
+            `bool`: True if the camera was reopened, False if it could not be opened (yet) or a
+            disconnect was requested meanwhile.
+
+        Raises:
+            RuntimeError: If the reopened camera rejects the settings or delivers no usable frame.
+        """
+        index_or_path = (
+            str(self.index_or_path) if isinstance(self.index_or_path, Path) else self.index_or_path
+        )
+        candidate = cv2.VideoCapture(index_or_path, self.backend)
+        published = False
+        previous_fps: float | None = None
+        try:
+            if stop_event.is_set() or not candidate.isOpened():
+                return False
+            actual_fps = self._configure_reopened_capture(candidate, stop_event)
+            if actual_fps is None:
+                return False
+
+            with self._capture_lock:
+                if stop_event.is_set():
+                    return False
+                self.videocapture = candidate
+                published = True
+                previous_fps = self.fps
+                if self.config.fps is None and actual_fps > 0:
+                    self.fps = actual_fps
+        finally:
+            if not published:
+                candidate.release()
+
+        if previous_fps is not None and not math.isclose(previous_fps, self.fps or 0.0, rel_tol=1e-3):
+            logger.warning(f"{self} reopened at {self.fps} fps instead of {previous_fps} fps.")
+        return True
+
+    def _configure_reopened_capture(self, capture: cv2.VideoCapture, stop_event: Event) -> float | None:
+        """
+        Applies the configured settings to `capture` and waits for a frame the read loop would accept.
+
+        Returns:
+            `float | None`: The capture's fps, or None if a disconnect was requested meanwhile.
+
+        Raises:
+            RuntimeError: If the settings are rejected or no usable frame arrives in time.
+        """
+        set_fourcc_after_size_and_fps = platform.system() == "Windows"
+        if self.config.fourcc is not None and not set_fourcc_after_size_and_fps:
+            self._validate_fourcc(capture)
+        if self.config.width is not None and self.config.height is not None:
+            self._validate_width_and_height(capture)
+        if self.config.fps is not None:
+            self._validate_fps(capture)
+        if self.config.fourcc is not None and set_fourcc_after_size_and_fps:
+            self._validate_fourcc(capture)
+
+        # Some cameras fail or send odd frames right after opening, so give them some time.
+        deadline = time.perf_counter() + REOPEN_FIRST_FRAME_TIMEOUT_S
+        while True:
+            if stop_event.is_set():
+                return None
+            try:
+                ret, frame = capture.read()
+                if not ret or frame is None:
+                    raise RuntimeError(f"{self} read failed (status={ret}).")
+                # Same checks as the read loop: size, channels, color mode.
+                self._postprocess_image(frame)
+                break
+            except Exception as e:
+                if time.perf_counter() >= deadline:
+                    raise RuntimeError(f"{self} reopened but delivered no usable frame: {e}") from e
+            stop_event.wait(READ_FAILURE_RETRY_DELAY_S)
+
+        if stop_event.is_set():
+            return None
+        actual_fps = float(capture.get(cv2.CAP_PROP_FPS))
+        if self.config.fps is not None and not math.isclose(actual_fps, self.config.fps, rel_tol=1e-3):
+            raise RuntimeError(f"{self} reopened at {actual_fps} fps instead of {self.config.fps} fps.")
+        return actual_fps
 
     def _start_read_thread(self) -> None:
         """Starts or restarts the background read thread if it's not running."""
@@ -509,7 +708,7 @@ class OpenCVCamera(Camera):
             self.stop_event.set()
 
         if self.thread is not None and self.thread.is_alive():
-            self.thread.join(timeout=2.0)
+            self.thread.join(timeout=READ_THREAD_JOIN_TIMEOUT_S)
             if self.thread.is_alive():
                 logger.warning(f"{self} read thread did not terminate within timeout.")
 
@@ -524,12 +723,16 @@ class OpenCVCamera(Camera):
     def _cleanup_resources(self) -> None:
         """Stop background reads and release the capture, including after partial setup."""
         read_thread = self.thread
-        videocapture = self.videocapture
 
         try:
             self._stop_read_thread()
         finally:
-            self.videocapture = None
+            # stop_event is set by now, so the read thread can no longer publish a reopened
+            # capture (auto_reconnect); take whichever capture is current and release it.
+            with self._capture_lock:
+                videocapture = self.videocapture
+                self.videocapture = None
+                self._session_open = False
             try:
                 if videocapture is not None:
                     videocapture.release()
@@ -537,7 +740,7 @@ class OpenCVCamera(Camera):
                 # Releasing the device may unblock a hardware read that outlived
                 # the first bounded join in _stop_read_thread().
                 if read_thread is not None and read_thread.is_alive():
-                    read_thread.join(timeout=2.0)
+                    read_thread.join(timeout=READ_THREAD_JOIN_TIMEOUT_S)
                     if read_thread.is_alive():  # pragma: no cover
                         logger.warning(f"{self} read thread remained alive after releasing the capture.")
 
