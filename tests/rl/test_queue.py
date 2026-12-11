@@ -223,6 +223,26 @@ def test_get_last_item_macos_no_timeout(monkeypatch, block):
     assert get_last_item_from_queue(queue, block=block, timeout=None) == 2
 
 
+@pytest.mark.parametrize("block", [True, False])
+def test_get_last_item_macos_stops_while_items_keep_arriving(monkeypatch, block):
+    """A producer that never pauses must not keep the macOS drain running."""
+    monkeypatch.setattr("lerobot.rl.queue.platform.system", lambda: "Darwin")
+    monkeypatch.setattr("lerobot.rl.queue.MACOS_DRAIN_MAX_S", 0.1, raising=False)
+
+    class _SlowQueue(_PipeLikeQueue):
+        def get(self, timeout=None):
+            time.sleep(0.01)
+            return super().get(timeout)
+
+    queue = _SlowQueue(range(100))
+
+    result = get_last_item_from_queue(queue, block=block)
+
+    # It read past the first item, then gave up well before the last one.
+    assert 0 < result < 99
+    assert not queue.empty()
+
+
 def test_get_last_item_macos_large_items_with_torch_queue(monkeypatch):
     """Large items take a while to pass through the queue's pipe; the macOS drain must still reach the last one."""
     monkeypatch.setattr("lerobot.rl.queue.platform.system", lambda: "Darwin")
