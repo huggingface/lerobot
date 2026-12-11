@@ -352,7 +352,11 @@ class ConditionalFlowMatchingHead(nn.Module):
         state_mask: torch.Tensor,  # [B, D]
         actions_mask: torch.Tensor,  # [B, T, K]
         attention_mask: torch.Tensor | None = None,
+        actions_loss_mask: torch.Tensor | None = None,  # [B, T, K], defaults to actions_mask
     ) -> torch.Tensor:
+        """Flow-matching loss. ``actions_mask`` marks the valid action tokens and channels of the model
+        input; ``actions_loss_mask`` (if given) additionally excludes entries from the loss, e.g. steps
+        padded past the episode end."""
         model_dtype = self._compute_dtype()
         h_t = self._cast_if_needed(h_t, model_dtype)
         h_t1_star = self._cast_if_needed(h_t1_star, model_dtype)
@@ -525,7 +529,11 @@ class ConditionalFlowMatchingHead(nn.Module):
         pred_velocity_all = self.action_decoder(dit_output, embodiment_id)
         pred_velocity = pred_velocity_all[:, -actions.shape[1] :, :]
         loss_elem = functional.mse_loss(pred_velocity, velocity_target, reduction="none")
-        valid = actions_mask_f
+        valid = (
+            actions_mask_f
+            if actions_loss_mask is None
+            else actions_loss_mask.to(device=device, dtype=model_dtype)
+        )
         robot_valid = (embodiment_id.to(device=device, dtype=torch.long) != 0).to(dtype=model_dtype)
         valid = valid * robot_valid.view(-1, 1, 1)
         denom = valid.sum().clamp_min(1.0)
