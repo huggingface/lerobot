@@ -1892,3 +1892,411 @@ def test_dagger_correction_holds_joints_where_the_policy_left_them():
         DAggerPhase.PAUSED, DAggerPhase.CORRECTING, None, ActionInterpolator(multiplier=1), base, ctx, None
     )
     assert pipeline(({}, {"m.pos": 5.0})) == {"m.pos": 5.0}
+
+
+# ---------------------------------------------------------------------------
+# DAgger episodic recording (DAggerStrategy._run_episodic)
+#
+# Counting note: `_run_episodic` always calls `dataset.save_episode()` once more
+# in its `finally`, so N saved episodes means N + 1 `save_episode` calls.
+# ---------------------------------------------------------------------------
+
+
+def _scripted(schedule):
+    """Build an `on_tick(n, events)` hook from {tick: action}.
+
+    "pause_resume" / "correction" request a state-machine transition; any other
+    value names an Event on DAggerEvents (exit_early, rerecord_episode,
+    stop_recording) and is set.
+    """
+
+    def on_tick(n, events):
+        action = schedule.get(n)
+        if action in ("pause_resume", "correction"):
+            events.request_transition(action)
+        elif action is not None:
+            getattr(events, action).set()
+
+    return on_tick
+
+
+def _setup_dagger_episodic(
+    *,
+    multiplier=1,
+    num_ticks=8,
+    num_episodes=1,
+    episode_time_s=10.0,
+    reset_time_s=0.0,
+    on_tick=None,
+    **config_kwargs,
+):
+    """Return (strategy, ctx, dataset) ready for `strategy._run_episodic(ctx)`.
+
+    `on_tick(n, events)` runs inside `robot.get_observation`, with the strategy's
+    own DAggerEvents. The teleop is non-actuated (no feedback features) so the
+    end-of-episode leader homing, which sleeps for seconds, is skipped.
+    """
+    from lerobot.rollout import DAggerStrategyConfig
+    from lerobot.rollout.strategies import DAggerStrategy
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    holder = {}
+
+    def hook(n):
+        if on_tick is not None:
+            on_tick(n, holder["strategy"]._events)
+
+    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=multiplier, num_ticks=num_ticks, on_tick=hook)
+    ctx.runtime.cfg.dataset = SimpleNamespace(
+        single_task="task",
+        episode_time_s=episode_time_s,
+        reset_time_s=reset_time_s,
+        num_episodes=num_episodes,
+        push_to_hub=False,
+        tags=None,
+        private=False,
+    )
+    ctx.hardware.teleop.feedback_features = {}
+    ctx.hardware.teleop.get_action.return_value = {"m.pos": 42.0}
+
+    config_kwargs.setdefault("smooth_handover", False)
+    strategy = DAggerStrategy(
+        DAggerStrategyConfig(record_autonomous=True, num_episodes=num_episodes, **config_kwargs)
+    )
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=multiplier)
+    # Homing the follower needs real hardware state; its call is asserted instead.
+    strategy.return_to_initial_position = MagicMock()
+    holder["strategy"] = strategy
+    return strategy, ctx, dataset
+
+
+def _intervention_tags(dataset) -> list[bool]:
+    return [call.args[0]["intervention"].item() for call in dataset.add_frame.call_args_list]
+
+
+# -- Recording ---------------------------------------------------------------
+
+
+def test_dagger_episodic_records_once_per_interpolation_cycle():
+    strategy, ctx, dataset = _setup_dagger_episodic(multiplier=2, num_ticks=8)
+
+    strategy._run_episodic(ctx)
+
+    assert _recorded_actions(dataset) == [1.0, 2.0, 3.0, 4.0]
+    assert _intervention_tags(dataset) == [False] * 4
+    # One saved episode plus the best-effort save in `finally`.
+    assert dataset.save_episode.call_count == 2
+    ctx.policy.inference.resume.assert_called_once()
+    ctx.policy.inference.pause.assert_called_once()
+    # The follower is homed unconditionally after the episode.
+    strategy.return_to_initial_position.assert_called_once_with(hw=ctx.hardware, duration_s=3)
+    # A non-actuated teleop is neither torqued nor homed, and is not observed again.
+    ctx.hardware.teleop.enable_torque.assert_not_called()
+    assert ctx.hardware.robot_wrapper.get_observation.call_count == 8
+
+
+def test_dagger_episodic_records_once_per_cycle_at_default_multiplier():
+    strategy, ctx, dataset = _setup_dagger_episodic(multiplier=1, num_ticks=4)
+
+    strategy._run_episodic(ctx)
+
+    assert _recorded_actions(dataset) == [1.0, 2.0, 3.0, 4.0]
+
+
+def test_dagger_episodic_correction_frames_keep_the_cycle_cadence_and_are_tagged():
+    # Transitions are consumed at the top of the tick after they are requested:
+    # AUTONOMOUS for ticks 1-2, PAUSED on tick 3, CORRECTING from tick 4.
+    strategy, ctx, dataset = _setup_dagger_episodic(
+        multiplier=2, num_ticks=8, on_tick=_scripted({2: "pause_resume", 3: "correction"})
+    )
+    ctx.policy.inference.dispatched_task = "policy-task"
+
+    strategy._run_episodic(ctx)
+
+    assert _intervention_tags(dataset) == [False, True, True, True]
+    assert _recorded_actions(dataset) == [1.0, 42.0, 42.0, 42.0]
+    # Policy frames carry the task the engine dispatched; corrections carry the dataset task.
+    tasks = [call.args[0]["task"] for call in dataset.add_frame.call_args_list]
+    assert tasks == ["policy-task", "task", "task", "task"]
+
+
+@pytest.mark.parametrize("correction_ticks", [1, 2, 3])
+def test_dagger_episodic_records_policy_actions_after_a_correction_of_any_length(correction_ticks):
+    # Same parity hazard as the continuous loop: returning to AUTONOMOUS resets the
+    # interpolator, so an odd-length correction must not shift the record phase.
+    first_correcting = 8
+    last_correcting = first_correcting + correction_ticks - 1
+    schedule = {
+        6: "pause_resume",
+        7: "correction",
+        last_correcting: "correction",
+        last_correcting + 1: "pause_resume",
+    }
+    strategy, ctx, dataset = _setup_dagger_episodic(
+        multiplier=2, num_ticks=last_correcting + 10, on_tick=_scripted(schedule)
+    )
+
+    strategy._run_episodic(ctx)
+
+    autonomous = [
+        call.args[0]["action"][0]
+        for call in dataset.add_frame.call_args_list
+        if not call.args[0]["intervention"].item()
+    ]
+    assert autonomous, "expected autonomous frames before and after the correction"
+    assert all(float(a).is_integer() for a in autonomous), autonomous
+
+
+def test_dagger_episodic_paused_phase_records_nothing_and_holds():
+    # PAUSED on ticks 2-4: no frames, the robot is held instead.
+    strategy, ctx, dataset = _setup_dagger_episodic(
+        multiplier=1, num_ticks=4, on_tick=_scripted({1: "pause_resume"})
+    )
+
+    strategy._run_episodic(ctx)
+
+    assert _recorded_actions(dataset) == [1.0]
+    assert ctx.hardware.robot_wrapper.hold.call_count == 3
+
+
+# -- Episode boundaries ------------------------------------------------------
+
+
+def test_dagger_episodic_runs_the_requested_number_of_episodes():
+    # Episodes end on their own deadline; the shutdown event is never reached.
+    strategy, ctx, dataset = _setup_dagger_episodic(num_ticks=100_000, num_episodes=2, episode_time_s=0.05)
+
+    strategy._run_episodic(ctx)
+
+    assert dataset.save_episode.call_count == 3  # 2 episodes + final
+    assert ctx.policy.inference.reset.call_count == 2
+    assert ctx.policy.inference.resume.call_count == 2
+    assert strategy.return_to_initial_position.call_count == 2
+    dataset.clear_episode_buffer.assert_not_called()
+    assert ctx.hardware.robot_wrapper.get_observation.call_count < 100_000
+
+
+def test_dagger_episodic_next_episode_starts_autonomous_after_a_paused_one():
+    from lerobot.rollout.strategies.dagger import DAggerPhase
+
+    # Episode 1 ends while PAUSED. Episode 2 must start from a clean AUTONOMOUS state.
+    strategy, ctx, dataset = _setup_dagger_episodic(
+        num_ticks=100_000,
+        num_episodes=2,
+        episode_time_s=0.05,
+        on_tick=_scripted({1: "pause_resume"}),
+    )
+
+    strategy._run_episodic(ctx)
+
+    assert dataset.add_frame.call_count > 1, "episode 2 recorded nothing"
+    assert _intervention_tags(dataset)[-1] is False
+    assert strategy._events.phase == DAggerPhase.AUTONOMOUS
+
+
+def test_dagger_episodic_exit_early_in_autonomous_ends_the_episode_and_saves_it():
+    strategy, ctx, dataset = _setup_dagger_episodic(num_ticks=50, on_tick=_scripted({3: "exit_early"}))
+
+    strategy._run_episodic(ctx)
+
+    # The break lands before tick 3 records anything.
+    assert _recorded_actions(dataset) == [1.0, 2.0]
+    assert ctx.hardware.robot_wrapper.get_observation.call_count == 3
+    assert dataset.save_episode.call_count == 2
+    assert not strategy._events.exit_early.is_set()
+
+
+def test_dagger_episodic_exit_early_in_paused_ends_the_episode():
+    strategy, ctx, dataset = _setup_dagger_episodic(
+        num_ticks=50, on_tick=_scripted({1: "pause_resume", 3: "exit_early"})
+    )
+
+    strategy._run_episodic(ctx)
+
+    assert _recorded_actions(dataset) == [1.0]
+    assert ctx.hardware.robot_wrapper.get_observation.call_count == 3
+    assert ctx.hardware.robot_wrapper.hold.call_count == 1  # tick 2 only; tick 3 breaks first
+
+
+@pytest.mark.parametrize("flag", ["exit_early", "rerecord_episode"])
+def test_dagger_episodic_arrow_keys_are_ignored_while_correcting(flag):
+    seen = []
+    schedule = _scripted({1: "pause_resume", 2: "correction", 4: flag})
+
+    def on_tick(n, events):
+        schedule(n, events)
+        if n == 5:
+            seen.append(getattr(events, flag).is_set())
+
+    strategy, ctx, dataset = _setup_dagger_episodic(num_ticks=8, on_tick=on_tick)
+
+    strategy._run_episodic(ctx)
+
+    assert seen == [False], "the flag set during CORRECTING must be consumed"
+    # The loop ran all 8 ticks, so nothing broke it, and nothing was discarded.
+    assert ctx.hardware.robot_wrapper.get_observation.call_count == 8
+    dataset.clear_episode_buffer.assert_not_called()
+    assert _intervention_tags(dataset) == [False] + [True] * 6
+
+
+def test_dagger_episodic_stop_recording_ends_the_session_after_the_current_episode():
+    strategy, ctx, dataset = _setup_dagger_episodic(
+        num_ticks=50, num_episodes=5, on_tick=_scripted({3: "stop_recording"})
+    )
+
+    strategy._run_episodic(ctx)
+
+    assert ctx.policy.inference.reset.call_count == 1, "a second episode was started"
+    assert dataset.add_frame.call_count == 3
+    assert dataset.save_episode.call_count == 2  # current episode + final
+
+
+# -- Re-recording ------------------------------------------------------------
+# These read `self.config.reset_to_initial_position` in the rerecord branch. If
+# DAggerStrategyConfig has no such field they fail with AttributeError, which is a
+# bug in dagger.py rather than in the tests.
+
+
+def test_dagger_episodic_rerecord_in_autonomous_discards_the_episode_and_repeats_it():
+    strategy, ctx, dataset = _setup_dagger_episodic(num_ticks=10, on_tick=_scripted({3: "rerecord_episode"}))
+
+    strategy._run_episodic(ctx)
+
+    dataset.clear_episode_buffer.assert_called_once()
+    assert ctx.policy.inference.reset.call_count == 2  # the episode was started twice
+    # Only the repeated episode is saved (plus the final save).
+    assert dataset.save_episode.call_count == 2
+
+
+# -- Reset phase -------------------------------------------------------------
+
+
+def test_dagger_episodic_reset_phase_drives_the_robot_with_the_teleop_without_recording():
+    from unittest.mock import call
+
+    strategy, ctx, dataset = _setup_dagger_episodic(num_ticks=100_000, episode_time_s=0.03, reset_time_s=0.05)
+    ctx.hardware.teleop.get_action.return_value = {"m.pos": 7.0}
+
+    strategy._run_episodic(ctx)
+
+    assert call({"m.pos": 7.0}) in ctx.hardware.robot_wrapper.send_action.call_args_list
+    assert 7.0 not in _recorded_actions(dataset)
+
+
+def test_dagger_episodic_exit_early_during_reset_skips_the_remaining_reset_time():
+    # Tick 3 ends the episode; the first reset-loop observation (4th call) sets the flag again.
+    strategy, ctx, dataset = _setup_dagger_episodic(
+        num_ticks=50,
+        reset_time_s=60.0,
+        on_tick=_scripted({3: "exit_early", 4: "exit_early"}),
+    )
+
+    strategy._run_episodic(ctx)
+
+    assert ctx.hardware.robot_wrapper.get_observation.call_count == 4
+    dataset.clear_episode_buffer.assert_not_called()
+    assert dataset.save_episode.call_count == 2
+
+
+def test_dagger_episodic_rerecord_during_reset_discards_the_episode():
+    strategy, ctx, dataset = _setup_dagger_episodic(
+        num_ticks=12,
+        reset_time_s=60.0,
+        on_tick=_scripted({3: "exit_early", 4: "rerecord_episode"}),
+    )
+
+    strategy._run_episodic(ctx)
+
+    dataset.clear_episode_buffer.assert_called_once()
+    assert ctx.policy.inference.reset.call_count == 2
+    assert dataset.save_episode.call_count == 2
+
+
+# -- Actuated teleop ---------------------------------------------------------
+
+
+def test_dagger_episodic_homes_an_actuated_teleop_after_the_episode(monkeypatch):
+    import time as real_time
+
+    import lerobot.rollout.strategies.dagger as dagger_module
+
+    sleep = MagicMock()
+    smooth_move = MagicMock()
+    monkeypatch.setattr(
+        dagger_module, "time", SimpleNamespace(perf_counter=real_time.perf_counter, sleep=sleep)
+    )
+    monkeypatch.setattr(dagger_module, "teleop_smooth_move_to", smooth_move)
+
+    strategy, ctx, dataset = _setup_dagger_episodic(num_ticks=8)
+    teleop = ctx.hardware.teleop
+    teleop.feedback_features = {"m.pos": float}
+
+    strategy._run_episodic(ctx)
+
+    # Torque stays on while the policy drives, so the leader does not drop onto the table.
+    assert teleop.enable_torque.called
+    # The leader is warned about, then driven to the follower's last observed position.
+    sleep.assert_called_once_with(dagger_module.TELEOP_PAUSE_S)
+    smooth_move.assert_called_once_with(teleop, {"m.pos": 9.0}, duration_s=5)
+    teleop.disable_torque.assert_called_once()
+
+
+# -- Setup and teardown guarantees -------------------------------------------
+
+
+def test_dagger_episodic_requires_a_resolved_num_episodes():
+    strategy, ctx, _ = _setup_dagger_episodic(num_episodes=None)
+
+    with pytest.raises(RuntimeError, match="num_episodes not resolved"):
+        strategy._run_episodic(ctx)
+
+
+def test_dagger_episodic_warns_that_duration_is_ignored(caplog):
+    strategy, ctx, _ = _setup_dagger_episodic()
+    ctx.runtime.cfg.duration = 30.0
+    ctx.runtime.shutdown_event.set()
+
+    with caplog.at_level(logging.WARNING):
+        strategy._run_episodic(ctx)
+
+    assert any("--duration is ignored" in r.getMessage() for r in caplog.records)
+
+
+def test_dagger_episodic_does_nothing_but_clean_up_when_already_shut_down():
+    strategy, ctx, dataset = _setup_dagger_episodic()
+    ctx.runtime.shutdown_event.set()
+
+    strategy._run_episodic(ctx)
+
+    assert ctx.hardware.robot_wrapper.get_observation.call_count == 0
+    ctx.policy.inference.reset.assert_not_called()
+    ctx.policy.inference.pause.assert_called_once()
+    dataset.add_frame.assert_not_called()
+    assert strategy._needs_push.is_set()
+
+
+def test_dagger_episodic_final_save_failure_is_suppressed():
+    strategy, ctx, dataset = _setup_dagger_episodic()
+    ctx.runtime.shutdown_event.set()
+    dataset.save_episode.side_effect = RuntimeError("empty episode buffer")
+
+    strategy._run_episodic(ctx)  # must not raise
+
+    assert dataset.save_episode.called
+    assert strategy._needs_push.is_set()
+
+
+def test_dagger_episodic_pauses_engine_and_saves_even_when_the_loop_raises():
+    def on_tick(n, events):
+        if n == 3:
+            raise RuntimeError("camera died")
+
+    strategy, ctx, dataset = _setup_dagger_episodic(num_ticks=8, on_tick=on_tick)
+
+    with pytest.raises(RuntimeError, match="camera died"):
+        strategy._run_episodic(ctx)
+
+    ctx.policy.inference.pause.assert_called_once()
+    assert dataset.save_episode.called, "the in-progress episode must be saved on a crash"
+    assert strategy._needs_push.is_set()
