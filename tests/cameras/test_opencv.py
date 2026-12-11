@@ -19,7 +19,9 @@
 # pytest tests/cameras/test_opencv.py::test_connect
 # ```
 
+import time
 from pathlib import Path
+from threading import Event
 from unittest.mock import MagicMock, patch
 
 import cv2
@@ -27,7 +29,7 @@ import numpy as np
 import pytest
 
 from lerobot.cameras.configs import ColorMode, Cv2Rotation
-from lerobot.cameras.opencv import OpenCVCamera, OpenCVCameraConfig
+from lerobot.cameras.opencv import OpenCVCamera, OpenCVCameraConfig, camera_opencv as opencv_module
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 
 RealVideoCapture = cv2.VideoCapture
@@ -318,6 +320,501 @@ def test_read_latest_too_old():
 
         with pytest.raises(TimeoutError):
             _ = camera.read_latest(max_age_ms=0)  # immediately too old
+
+
+class FlakyHardwareRead:
+    """Wraps `_read_from_hardware`; fails instantly, like a dropped USB camera, for the next
+    `fail_next` calls, or for every call while `fail_forever` is set."""
+
+    def __init__(self, camera):
+        self._read = camera._read_from_hardware
+        self.fail_next = 0
+        self.fail_forever = False
+        self.failures = 0
+        self.first_failure_time = None
+
+    def __call__(self):
+        if self.fail_forever or self.fail_next > 0:
+            self.fail_next = max(0, self.fail_next - 1)
+            self.failures += 1
+            if self.first_failure_time is None:
+                self.first_failure_time = time.perf_counter()
+            raise RuntimeError("read failed (status=False).")
+        return self._read()
+
+
+def _wait_for(condition, timeout_s=5.0):
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        if condition():
+            return True
+        time.sleep(0.005)
+    return condition()
+
+
+def _wait_for_new_frame(camera, after_timestamp, timeout_s=5.0):
+    return _wait_for(
+        lambda: camera.latest_timestamp is not None and camera.latest_timestamp > after_timestamp, timeout_s
+    )
+
+
+@pytest.fixture
+def read_failure_limits(monkeypatch):
+    """Shrinks the read-failure grace period and retry delay so the tests run fast."""
+
+    def set_limits(grace_period_s, retry_delay_s):
+        monkeypatch.setattr(opencv_module, "READ_FAILURE_GRACE_PERIOD_S", grace_period_s)
+        monkeypatch.setattr(opencv_module, "READ_FAILURE_RETRY_DELAY_S", retry_delay_s)
+
+    return set_limits
+
+
+def test_read_loop_survives_failure_bursts(read_failure_limits):
+    read_failure_limits(grace_period_s=1.0, retry_delay_s=0.0)
+    config = OpenCVCameraConfig(index_or_path=DEFAULT_PNG_FILE_PATH, warmup_s=0)
+    burst_size = 3 * opencv_module.MAX_CONSECUTIVE_READ_FAILURES  # well past the old limit
+
+    with OpenCVCamera(config) as camera:
+        flaky = FlakyHardwareRead(camera)
+        camera._read_from_hardware = flaky
+        camera.async_read()
+
+        flaky.fail_next = burst_size
+        assert _wait_for(lambda: flaky.failures == burst_size)
+        assert _wait_for_new_frame(camera, camera.latest_timestamp)
+        assert camera.thread.is_alive()
+
+        # Past the grace period since the first burst: had the good frames not reset the
+        # failure count and start time, this second burst would stop the reader.
+        time.sleep(1.2)
+        flaky.fail_next = burst_size
+        assert _wait_for(lambda: flaky.failures == 2 * burst_size)
+        assert _wait_for_new_frame(camera, camera.latest_timestamp)
+        assert camera.thread.is_alive()
+
+
+# The read loop raises by design once it gives up; pytest reports that as a thread warning.
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_read_loop_stops_after_grace_period(read_failure_limits):
+    read_failure_limits(grace_period_s=0.2, retry_delay_s=0.001)
+    config = OpenCVCameraConfig(index_or_path=DEFAULT_PNG_FILE_PATH, warmup_s=0)
+
+    with OpenCVCamera(config) as camera:
+        flaky = FlakyHardwareRead(camera)
+        camera._read_from_hardware = flaky
+        camera.async_read()
+        thread = camera.thread
+
+        flaky.fail_forever = True
+        assert _wait_for(lambda: not thread.is_alive())
+        stopped_after_s = time.perf_counter() - flaky.first_failure_time
+
+        assert stopped_after_s >= 0.2
+        assert flaky.failures > opencv_module.MAX_CONSECUTIVE_READ_FAILURES
+        assert camera.is_connected  # unchanged: without auto_reconnect the camera still reports connected
+        with pytest.raises(RuntimeError, match="read thread is not running"):
+            camera.async_read()
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_read_loop_keeps_failure_count_limit_for_slow_failures(read_failure_limits):
+    # With no grace period left to wait for, only the consecutive-failure count applies,
+    # as before: the 12th consecutive failure stops the loop.
+    read_failure_limits(grace_period_s=0.0, retry_delay_s=0.0)
+    config = OpenCVCameraConfig(index_or_path=DEFAULT_PNG_FILE_PATH, warmup_s=0)
+
+    with OpenCVCamera(config) as camera:
+        flaky = FlakyHardwareRead(camera)
+        camera._read_from_hardware = flaky
+        camera.async_read()
+        thread = camera.thread
+
+        flaky.fail_forever = True
+        assert _wait_for(lambda: not thread.is_alive())
+
+        assert flaky.failures == opencv_module.MAX_CONSECUTIVE_READ_FAILURES + 1
+
+
+def test_disconnect_is_not_delayed_by_read_retry(read_failure_limits):
+    read_failure_limits(grace_period_s=60.0, retry_delay_s=30.0)
+    config = OpenCVCameraConfig(index_or_path=DEFAULT_PNG_FILE_PATH, warmup_s=0)
+    camera = OpenCVCamera(config)
+    camera.connect(warmup=False)
+
+    flaky = FlakyHardwareRead(camera)
+    camera._read_from_hardware = flaky
+    flaky.fail_forever = True
+    assert _wait_for(lambda: flaky.failures >= 1)
+    thread = camera.thread
+
+    start = time.perf_counter()
+    camera.disconnect()
+
+    assert time.perf_counter() - start < 1.0
+    assert not thread.is_alive()
+
+
+def test_read_that_outlives_disconnect_publishes_nothing(monkeypatch, read_failure_limits):
+    monkeypatch.setattr(opencv_module, "READ_THREAD_JOIN_TIMEOUT_S", 0.1)
+    config = OpenCVCameraConfig(index_or_path=DEFAULT_PNG_FILE_PATH, warmup_s=0)
+    camera = OpenCVCamera(config)
+    camera.connect(warmup=False)
+    frame = camera._read_from_hardware()
+
+    read_entered, release_read = Event(), Event()
+
+    def stuck_read():
+        read_entered.set()
+        release_read.wait(timeout=10)
+        return frame
+
+    camera._read_from_hardware = stuck_read
+    thread = camera.thread
+    try:
+        assert read_entered.wait(timeout=5)
+        camera.disconnect()  # gives up on the stuck read after the join timeouts
+        assert thread.is_alive()
+    finally:
+        release_read.set()
+    assert _wait_for(lambda: not thread.is_alive())
+
+    assert camera.latest_frame is None
+    assert camera.latest_timestamp is None
+    assert not camera.new_frame_event.is_set()
+
+
+class FakeUsbPort:
+    """Simulates unplugging and re-plugging a USB camera behind `cv2.VideoCapture`.
+
+    Like a real V4L2 device, a capture opened before an unplug never delivers frames again,
+    and opens fail while the camera is unplugged. Options model backend differences:
+    `closed_on_unplug` makes old captures report `isOpened() == False` after an unplug,
+    `exclusive` refuses an open while another capture of the device is still held, and
+    `frame_size` makes captures opened after a re-plug deliver frames of another size
+    while still reporting the original size.
+    """
+
+    def __init__(self):
+        self.plugged = True
+        self.generation = 0
+        self.captures = []
+        self.frame_size = None
+        self.closed_on_unplug = False
+        self.exclusive = False
+        self.open_gate = None  # an Event that new opens wait for, to hold a reopen mid-way
+        self.read_gate = None  # same, for the first read of a capture opened after the first one
+        self.gate_entered = Event()  # set when a call starts waiting at one of the gates
+        self.first_reads_fail = 0  # reads that fail on each capture opened after the first one
+        self.first_reads_grayscale = 0  # reads that deliver a single-channel frame, same captures
+        self.grayscale = False  # captures opened after a re-plug deliver single-channel frames
+
+    def unplug(self):
+        self.plugged = False
+        self.generation += 1
+
+    def replug(self, frame_size=None):
+        self.frame_size = frame_size
+        self.plugged = True
+
+    def held_captures(self):
+        return [c for c in self.captures if c.opened and c.release_count == 0]
+
+    def capture_class(self):
+        port = self
+
+        class FakeUsbCapture(MockLoopingVideoCapture):
+            def __init__(self, *args, **kwargs):
+                if port.open_gate is not None:
+                    port.gate_entered.set()
+                    port.open_gate.wait(timeout=10)
+                super().__init__(*args, **kwargs)
+                self.generation = port.generation
+                self.opened = port.plugged and not (port.exclusive and port.held_captures())
+                self.release_count = 0
+                self.frames_read = 0
+                self.reads_to_fail = port.first_reads_fail if port.captures else 0
+                self.grayscale_reads = port.first_reads_grayscale if port.captures else 0
+                self.calls = []  # backend calls other than release()
+                self.grayscale = port.grayscale
+                self.frame_size = port.frame_size
+                port.captures.append(self)
+
+            def isOpened(self):  # noqa: N802
+                self.calls.append("isOpened")
+                if not self.opened or self.release_count:
+                    return False
+                return not (port.closed_on_unplug and self.generation != port.generation)
+
+            def read(self):
+                if port.read_gate is not None and self is not port.captures[0] and not self.frames_read:
+                    port.gate_entered.set()
+                    port.read_gate.wait(timeout=10)
+                self.frames_read += 1
+                self.calls.append("read")
+                if self.reads_to_fail > 0:
+                    self.reads_to_fail -= 1
+                    return False, None
+                if not self.opened or self.release_count or not port.plugged:
+                    return False, None
+                if self.generation != port.generation:
+                    return False, None
+                ret, frame = super().read()
+                if ret and self.frame_size is not None:
+                    frame = cv2.resize(frame, self.frame_size)
+                if ret and (self.grayscale or self.grayscale_reads > 0):
+                    self.grayscale_reads = max(0, self.grayscale_reads - 1)
+                    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                return ret, frame
+
+            def get(self, prop):
+                self.calls.append("get")
+                return self._real_vc.get(prop)
+
+            def set(self, prop, value):
+                self.calls.append("set")
+                return self._real_vc.set(prop, value)
+
+            def release(self):
+                self.release_count += 1
+                self._real_vc.release()
+
+        return FakeUsbCapture
+
+
+@pytest.fixture
+def usb_port(monkeypatch, read_failure_limits):
+    read_failure_limits(grace_period_s=0.05, retry_delay_s=0.001)
+    monkeypatch.setattr(opencv_module, "RECONNECT_INTERVAL_S", 0.01)
+    monkeypatch.setattr(opencv_module, "REOPEN_FIRST_FRAME_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(opencv_module, "READ_THREAD_JOIN_TIMEOUT_S", 0.2)
+    port = FakeUsbPort()
+    port.cameras = []
+    monkeypatch.setattr(f"{OpenCVCamera.__module__}.cv2.VideoCapture", port.capture_class())
+    yield port
+    # Even when a test fails midway: unblock the fake backend and stop every camera, so no
+    # read thread outlives the test and its patches.
+    for gate in (port.open_gate, port.read_gate):
+        if gate is not None:
+            gate.set()
+    for camera in port.cameras:
+        thread = camera.thread
+        if camera.is_connected or thread is not None:
+            camera.disconnect()
+        if thread is not None:
+            thread.join(timeout=5)
+
+
+def _connect(port, **config_kwargs):
+    """Connects an auto_reconnect camera on the fake port; the fixture disconnects it at teardown."""
+    config = OpenCVCameraConfig(
+        index_or_path=DEFAULT_PNG_FILE_PATH, warmup_s=0, auto_reconnect=True, **config_kwargs
+    )
+    camera = OpenCVCamera(config)
+    camera.connect(warmup=False)
+    port.cameras.append(camera)
+    return camera
+
+
+def _assert_every_capture_released_once(port):
+    assert [c.release_count for c in port.captures] == [1] * len(port.captures)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["default", "closed_on_unplug", "exclusive"],
+)
+def test_auto_reconnect_reopens_camera_after_replug(usb_port, backend):
+    usb_port.closed_on_unplug = backend == "closed_on_unplug"
+    usb_port.exclusive = backend == "exclusive"
+    camera = _connect(usb_port)
+    first_frame = camera.async_read()
+    thread = camera.thread
+    width, height, fps = camera.width, camera.height, camera.fps
+
+    usb_port.unplug()
+    assert _wait_for(lambda: len(usb_port.captures) >= 3)  # reopen attempts while unplugged
+    assert camera.is_connected  # robots keep accepting actions during the outage
+    with pytest.raises(DeviceAlreadyConnectedError):
+        camera.connect()
+    assert (camera.width, camera.height, camera.fps) == (width, height, fps)
+    stalled_at = camera.latest_timestamp
+
+    usb_port.replug()
+    assert _wait_for_new_frame(camera, stalled_at)
+
+    assert camera.thread is thread and thread.is_alive()
+    assert camera.videocapture is usb_port.captures[-1]
+    assert camera.async_read(timeout_ms=1000).shape == first_frame.shape
+    assert (camera.width, camera.height, camera.fps) == (width, height, fps)
+
+    camera.disconnect()
+    assert not camera.is_connected
+    _assert_every_capture_released_once(usb_port)
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_without_auto_reconnect_the_reader_still_stops(usb_port):
+    config = OpenCVCameraConfig(index_or_path=DEFAULT_PNG_FILE_PATH, warmup_s=0)
+
+    with OpenCVCamera(config) as camera:
+        camera.async_read()
+        thread = camera.thread
+
+        usb_port.unplug()
+        assert _wait_for(lambda: not thread.is_alive())
+        usb_port.replug()
+
+        assert len(usb_port.captures) == 1
+        with pytest.raises(RuntimeError, match="read thread is not running"):
+            camera.async_read()
+
+
+def test_auto_reconnect_rejects_frames_of_another_size(usb_port):
+    camera = _connect(usb_port)
+    first_frame = camera.async_read()
+    expected_size = (camera.capture_width, camera.capture_height)
+
+    usb_port.unplug()
+    # The backend still reports the old size, but the frames it delivers are larger.
+    usb_port.replug(frame_size=(expected_size[0] * 2, expected_size[1] * 2))
+    assert _wait_for(lambda: len(usb_port.captures) >= 4)
+    stalled_at = camera.latest_timestamp
+
+    assert camera.videocapture is None  # nothing was published
+    assert camera.is_connected
+    assert (camera.capture_width, camera.capture_height) == expected_size
+
+    usb_port.replug()
+    assert _wait_for_new_frame(camera, stalled_at)
+    assert camera.async_read(timeout_ms=1000).shape == first_frame.shape
+
+    camera.disconnect()
+    _assert_every_capture_released_once(usb_port)
+
+
+def test_disconnect_during_reconnect_releases_every_capture(usb_port):
+    camera = _connect(usb_port)
+    thread = camera.thread
+
+    usb_port.unplug()
+    assert _wait_for(lambda: len(usb_port.captures) >= 3)
+
+    start = time.perf_counter()
+    camera.disconnect()
+
+    assert time.perf_counter() - start < 1.0
+    assert not thread.is_alive()
+    assert not camera.is_connected
+    _assert_every_capture_released_once(usb_port)
+
+
+@pytest.mark.parametrize("stuck_in", ["open", "first_frame_check"])
+def test_disconnect_does_not_wait_for_a_stuck_reopen(usb_port, stuck_in):
+    camera = _connect(usb_port)
+    thread = camera.thread
+
+    # Hold the reopen inside a backend call, as a stuck driver would.
+    gate = Event()
+    if stuck_in == "open":
+        usb_port.open_gate = gate
+    else:
+        usb_port.read_gate = gate
+    usb_port.unplug()
+    usb_port.replug()
+    assert usb_port.gate_entered.wait(timeout=5)
+
+    start = time.perf_counter()
+    camera.disconnect()
+    elapsed = time.perf_counter() - start
+
+    # Bounded by the join in _stop_read_thread plus the one after release.
+    assert elapsed < 4 * opencv_module.READ_THREAD_JOIN_TIMEOUT_S + 1.0
+    assert thread.is_alive()  # still stuck in the backend call
+    assert not camera.is_connected
+    assert camera.videocapture is None
+
+    # Once the stuck call returns, the read thread drops its capture instead of publishing
+    # it, without calling into the device again.
+    gate.set()
+    assert _wait_for(lambda: not thread.is_alive())
+    assert camera.videocapture is None
+    assert not camera.is_connected
+    # The cancelled attempt made no backend call after the stuck one returned.
+    if stuck_in == "open":
+        assert usb_port.captures[-1].calls == []
+    else:
+        assert usb_port.captures[-1].calls[-1] == "read"
+        assert usb_port.captures[-1].calls.count("read") == 1
+    _assert_every_capture_released_once(usb_port)
+
+
+def test_auto_reconnect_keeps_the_session_during_the_grace_period(usb_port, read_failure_limits):
+    # A backend that reports the capture closed as soon as the cable is pulled: is_connected
+    # must not drop before the read loop starts reopening, or connect() could race it.
+    read_failure_limits(grace_period_s=1.0, retry_delay_s=0.001)
+    usb_port.closed_on_unplug = True
+    camera = _connect(usb_port)
+    camera.async_read()
+
+    usb_port.unplug()
+    assert not usb_port.captures[0].isOpened()
+    assert camera.is_connected
+    with pytest.raises(DeviceAlreadyConnectedError):
+        camera.connect()
+
+    camera.disconnect()
+    assert not camera.is_connected
+    _assert_every_capture_released_once(usb_port)
+
+
+def test_auto_reconnect_waits_for_the_first_frame_of_a_reopened_camera(usb_port):
+    usb_port.first_reads_fail = 3  # every reopened capture fails its first reads
+    camera = _connect(usb_port)
+    camera.async_read()
+
+    usb_port.unplug()
+    assert _wait_for(lambda: len(usb_port.captures) >= 2)
+    stalled_at = camera.latest_timestamp
+    usb_port.replug()
+
+    assert _wait_for_new_frame(camera, stalled_at)
+    camera.disconnect()
+    _assert_every_capture_released_once(usb_port)
+
+
+def test_auto_reconnect_accepts_a_camera_whose_first_frames_are_unusable(usb_port):
+    usb_port.first_reads_grayscale = 2  # every reopened capture sends two odd frames first
+    camera = _connect(usb_port)
+    first_frame = camera.async_read()
+
+    usb_port.unplug()
+    assert _wait_for(lambda: len(usb_port.captures) >= 2)
+    stalled_at = camera.latest_timestamp
+    usb_port.replug()
+
+    assert _wait_for_new_frame(camera, stalled_at)
+    assert camera.async_read(timeout_ms=1000).shape == first_frame.shape
+
+
+def test_auto_reconnect_rejects_frames_the_read_loop_would_reject(usb_port):
+    camera = _connect(usb_port)
+    first_frame = camera.async_read()
+
+    usb_port.unplug()
+    usb_port.grayscale = True  # right size, wrong number of channels
+    usb_port.replug()
+    assert _wait_for(lambda: len(usb_port.captures) >= 4)
+    stalled_at = camera.latest_timestamp
+    assert camera.videocapture is None
+
+    usb_port.grayscale = False
+    usb_port.unplug()
+    usb_port.replug()
+    assert _wait_for_new_frame(camera, stalled_at)
+    assert camera.async_read(timeout_ms=1000).shape == first_frame.shape
+
+    camera.disconnect()
+    _assert_every_capture_released_once(usb_port)
 
 
 def test_fourcc_configuration():
