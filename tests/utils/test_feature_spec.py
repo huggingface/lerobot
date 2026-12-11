@@ -58,7 +58,7 @@ def test_component_names_must_be_an_ordered_sequence(names):
         FeatureSpec("state", (2,), "float32", names=names, semantics="state-v1")
 
 
-@pytest.mark.parametrize("names", [("x", "y"), ["x", "y"]])
+@pytest.mark.parametrize("names", [("y", "x"), ["y", "x"]])
 def test_component_names_accept_ordered_lists_and_tuples(names):
     feature = FeatureSpec("state", (2,), "float32", names=names, semantics="state-v1")
-    assert feature.names == ("x", "y")
+    assert feature.names == ("y", "x")
