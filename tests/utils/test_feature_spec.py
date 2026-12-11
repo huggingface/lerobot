@@ -50,3 +50,15 @@ def test_an_invalid_feature_is_named_in_its_error(invalid):
     valid = {"name": "observation.state", "shape": (2,), "dtype": "float32", "semantics": "state-v1"}
     with pytest.raises(ValueError, match="'observation.state'"):
         FeatureSpec(**{**valid, **invalid})
+
+
+@pytest.mark.parametrize("names", ["xy", b"xy", {"x": 1, "y": 2}, {"x", "y"}, None])
+def test_component_names_must_be_an_ordered_sequence(names):
+    with pytest.raises(ValueError, match="component names must be a list or tuple"):
+        FeatureSpec("state", (2,), "float32", names=names, semantics="state-v1")
+
+
+@pytest.mark.parametrize("names", [("y", "x"), ["y", "x"]])
+def test_component_names_accept_ordered_lists_and_tuples(names):
+    feature = FeatureSpec("state", (2,), "float32", names=names, semantics="state-v1")
+    assert feature.names == ("y", "x")
