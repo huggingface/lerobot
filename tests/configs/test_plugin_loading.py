@@ -67,6 +67,25 @@ def test_parse_plugin_args():
     }
 
 
+@pytest.mark.parametrize("separator", ["=", " "])
+@pytest.mark.parametrize(
+    "key, matches",
+    [
+        ("discover_packages_path", True),
+        ("env.discover_packages_path", True),
+        ("robot.discover_packages_path", True),
+        ("a.b.discover_packages_path", True),
+        ("not_discover_packages_path", False),
+        ("env.my_discover_packages_path", False),
+        ("discover_packages_path_extra", False),
+    ],
+)
+def test_parse_plugin_args_matches_suffix(key: str, matches: bool, separator: str) -> None:
+    cli_args = f"--{key}{separator}some.package".split()
+    plugin_args = parse_plugin_args("discover_packages_path", cli_args)
+    assert plugin_args == ({key: "some.package"} if matches else {})
+
+
 def test_load_plugin_success(plugin_dir: Path):
     # Import should work and register the plugin with the real EnvConfig
     load_plugin("test_plugin")
