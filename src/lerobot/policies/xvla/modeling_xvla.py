@@ -202,9 +202,11 @@ class XVLAModel(nn.Module):
         domain_id: torch.LongTensor,
         proprio: torch.Tensor,
         action: torch.Tensor,
+        action_is_pad: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """
-        Forward pass for the XVLA model.
+        Forward pass for the XVLA model. ``action_is_pad`` (``[B, T]``, optional) leaves steps past the
+        episode end out of the loss.
         """
         target_dtype = self.config.dtype
         image_input = image_input.to(dtype=target_dtype)
@@ -229,7 +231,9 @@ class XVLAModel(nn.Module):
             proprio=proprio_m,
             **enc,
         )
-        return self.action_space.compute_loss(pred_action, action)
+        valid = None if action_is_pad is None else ~action_is_pad.to(device=action.device, dtype=torch.bool)
+        with self.action_space.step_mask(valid):
+            return self.action_space.compute_loss(pred_action, action)
 
     @torch.no_grad()
     def generate_actions(
@@ -418,6 +422,19 @@ class XVLAPolicy(PreTrainedPolicy):
             actions = pad_vector(actions, self.model.dim_action, truncate=True)
         return actions
 
+    def _prepare_action_is_pad(self, batch: dict[str, Tensor]) -> Tensor | None:
+        """``action_is_pad`` aligned with ``_prepare_action_targets``: steps it pads are padding too."""
+        is_pad = batch.get(f"{ACTION}_is_pad")
+        if is_pad is None:
+            return None
+        is_pad = is_pad.bool()
+        if is_pad.ndim == 1:
+            is_pad = is_pad.unsqueeze(1)
+        if is_pad.shape[1] < self.config.chunk_size:
+            fill = is_pad.new_ones(is_pad.shape[0], self.config.chunk_size - is_pad.shape[1])
+            is_pad = torch.cat([is_pad, fill], dim=1)
+        return is_pad[:, : self.config.chunk_size]
+
     def _build_model_inputs(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
         input_ids = batch[OBS_LANGUAGE_TOKENS]
         batch_size = input_ids.shape[0]
@@ -435,7 +452,7 @@ class XVLAPolicy(PreTrainedPolicy):
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
         inputs = self._build_model_inputs(batch)
         targets = self._prepare_action_targets(batch)
-        losses = self.model(action=targets, **inputs)
+        losses = self.model(action=targets, action_is_pad=self._prepare_action_is_pad(batch), **inputs)
         total_loss = sum(losses.values())
 
         log_dict = {k: v.detach().item() for k, v in losses.items()}
