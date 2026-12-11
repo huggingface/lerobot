@@ -232,9 +232,9 @@ def make_train_eval_datasets(
 ) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
     """Create train and optional eval datasets by splitting episodes based on eval_split.
 
-    The last ceil(n_episodes * eval_split) episodes per task are held out for evaluation: they are the
-    final episodes in dataset order, not a random sample, so a dataset recorded in blocks (e.g. one object
-    position per block) is evaluated on its last block only.
+    The split holds out the last ceil(n * eval_split) of each task's n selected episodes, not a random
+    sample. It uses episode-index order by default, or the filtered ``dataset.episodes`` order when
+    provided. With the default order, evaluation can overrepresent later recording blocks.
     If eval_split == 0.0, returns (full_dataset, None).
     """
     full_dataset = make_dataset(cfg)
