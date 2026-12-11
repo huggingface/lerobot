@@ -28,7 +28,7 @@ import os
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch.distributed as dist
 from huggingface_hub import (
@@ -85,6 +85,7 @@ from lerobot.utils.random_utils import load_rng_state, save_rng_state
 
 if TYPE_CHECKING:
     from accelerate import Accelerator
+    from peft import PeftModel
 
     from lerobot.datasets import LeRobotDatasetMetadata
     from lerobot.policies import PreTrainedPolicy
@@ -218,7 +219,7 @@ def save_checkpoint(
     checkpoint_dir: Path,
     step: int,
     cfg: TrainPipelineConfig,
-    policy: "PreTrainedPolicy",
+    policy: "PreTrainedPolicy | PreTrainedRewardModel",
     optimizer: Optimizer,
     scheduler: LRScheduler | None = None,
     preprocessor: PolicyProcessorPipeline | None = None,
@@ -259,7 +260,7 @@ def save_checkpoint(
         checkpoint_dir (Path): The checkpoint step directory to write (e.g. `.../checkpoints/005000`).
         step (int): The training step at that checkpoint.
         cfg (TrainPipelineConfig): The training config used for this run.
-        policy (PreTrainedPolicy): The policy to save.
+        policy (PreTrainedPolicy | PreTrainedRewardModel): The trained model to save.
         optimizer (Optimizer): The optimizer to save the state from.
         scheduler (LRScheduler | None, optional): The scheduler to save the state from. Defaults to None.
         preprocessor (PolicyProcessorPipeline | None, optional): The preprocessor/pipeline to save.
@@ -308,7 +309,7 @@ def save_checkpoint(
 def save_pretrained_model(
     pretrained_dir: Path,
     cfg: TrainPipelineConfig,
-    policy: "PreTrainedPolicy",
+    policy: "PreTrainedPolicy | PreTrainedRewardModel",
     preprocessor: PolicyProcessorPipeline | None = None,
     postprocessor: PolicyProcessorPipeline | None = None,
     accelerator: "Accelerator | None" = None,
@@ -320,7 +321,7 @@ def save_pretrained_model(
     Args:
         pretrained_dir (Path): The directory to write.
         cfg (TrainPipelineConfig): The training config used for this run.
-        policy (PreTrainedPolicy): The unwrapped policy to save.
+        policy (PreTrainedPolicy | PreTrainedRewardModel): The unwrapped model to save.
         preprocessor (PolicyProcessorPipeline | None, optional): The preprocessor to save. Defaults to None.
         postprocessor (PolicyProcessorPipeline | None, optional): The postprocessor to save. Defaults to None.
         accelerator (Accelerator | None, optional): Required on sharded runs, where it owns the DCP
@@ -345,7 +346,7 @@ def save_pretrained_model(
         if cfg.checkpoint_format == CheckpointFormat.DCP or cfg.peft is not None:
             policy.config.save_pretrained(pretrained_dir)
         if cfg.checkpoint_format == CheckpointFormat.DCP and cfg.peft is not None:
-            policy.active_peft_config.save_pretrained(pretrained_dir)
+            cast("PeftModel", policy).active_peft_config.save_pretrained(pretrained_dir)
         cfg.save_pretrained(pretrained_dir)
         if preprocessor is not None:
             preprocessor.save_pretrained(pretrained_dir)
@@ -362,7 +363,7 @@ def save_training_state(
     accelerator: "Accelerator | None" = None,
     *,
     sharded: bool = False,
-    model: "PreTrainedPolicy | None" = None,
+    model: "PreTrainedPolicy | PreTrainedRewardModel | None" = None,
     ema: EMA | None = None,
 ) -> None:
     """Write training_state/. Collective under sharding: call on every rank.
@@ -380,8 +381,8 @@ def save_training_state(
             the DCP optimizer save channel. Defaults to None.
         sharded (bool): The model's sharding state, computed once in `save_checkpoint` and
             threaded here so the two sites cannot disagree. Defaults to False.
-        model (PreTrainedPolicy | None, optional): Required only for the sharded optimizer
-            channel: torch's optimizer DCP APIs are model-coupled (the state dict is keyed by
+        model (PreTrainedPolicy | PreTrainedRewardModel | None, optional): Required only for the
+            sharded optimizer channel: torch's optimizer DCP APIs are model-coupled (the state dict is keyed by
             model FQNs), so accelerate's `save_fsdp_optimizer` needs the sharded module
             alongside the optimizer. Defaults to None.
         ema (EMA | None, optional): The EMA whose averages are saved. Defaults to None.
@@ -394,6 +395,10 @@ def save_training_state(
     if optimizer is not None and sharded:
         if accelerator is None or model is None:
             raise ValueError("Saving a sharded optimizer state requires the accelerator and model.")
+        if isinstance(optimizer, dict):
+            raise ValueError(
+                "Sharded optimizer state supports a single optimizer, not one per parameter group."
+            )
         # Collective — all ranks write their DCP shards into optimizer_0/.
         save_sharded_optimizer(accelerator, optimizer, model, save_dir)
     if ema is not None and sharded:
@@ -537,7 +542,7 @@ def _guard_resume_changes(cfg: TrainPipelineConfig, metadata: dict[str, Any]) ->
 def resume_after_prepare(
     cfg: TrainPipelineConfig,
     accelerator: "Accelerator",
-    policy: "PreTrainedPolicy",
+    policy: "PreTrainedPolicy | PreTrainedRewardModel",
     optimizer: Optimizer | dict[str, Optimizer],
     scheduler: LRScheduler | None,
     ema: EMA | None = None,
@@ -559,7 +564,8 @@ def resume_after_prepare(
             the checkpoint and `cfg.checkpoint_format` selects the model-weight source.
         accelerator (Accelerator): The accelerator the policy was prepared with; it unwraps the
             model and owns the DCP load channels.
-        policy (PreTrainedPolicy): The prepared (possibly sharded) policy to load weights into.
+        policy (PreTrainedPolicy | PreTrainedRewardModel): The prepared (possibly sharded) model to load
+            weights into.
         optimizer (Optimizer | dict[str, Optimizer]): The prepared optimizer(s) to restore.
         scheduler (LRScheduler | None): The scheduler to restore, or None if the run has none.
         ema (EMA | None, optional): The EMA to restore. A checkpoint without EMA state restarts it
@@ -589,6 +595,10 @@ def resume_after_prepare(
         load_sharded_model(accelerator, unwrapped, pretrained_dir)
 
     if sharded:
+        if isinstance(optimizer, dict):
+            raise ValueError(
+                "Sharded optimizer state supports a single optimizer, not one per parameter group."
+            )
         # Requires the prepared optimizer: FSDP2's prepare rebinds param groups to DTensors but
         # never migrates optimizer.state — DCP reshards it here (works across topology changes).
         load_sharded_optimizer(accelerator, optimizer, unwrapped, training_state_dir)

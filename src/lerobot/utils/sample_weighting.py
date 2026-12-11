@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING
 import torch
 
 if TYPE_CHECKING:
-    from lerobot.datasets import LeRobotDataset
+    from lerobot.datasets import LeRobotDataset, StreamingLeRobotDataset
     from lerobot.policies import PreTrainedPolicy
 
 
@@ -104,7 +104,7 @@ def make_sample_weighter(
     config: SampleWeightingConfig | None,
     policy: PreTrainedPolicy,
     device: torch.device,
-    dataset: LeRobotDataset | None = None,
+    dataset: LeRobotDataset | StreamingLeRobotDataset | None = None,
 ) -> SampleWeighter | None:
     """
     Factory function to create a SampleWeighter from config.
@@ -134,7 +134,7 @@ def _make_rabc_weighter(
     config: SampleWeightingConfig,
     policy: PreTrainedPolicy,
     device: torch.device,
-    dataset: LeRobotDataset | None = None,
+    dataset: LeRobotDataset | StreamingLeRobotDataset | None = None,
 ) -> SampleWeighter:
     """Create RABC weighter with policy-specific initialization.
 

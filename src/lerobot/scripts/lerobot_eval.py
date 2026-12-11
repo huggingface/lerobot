@@ -62,7 +62,7 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from pprint import pformat
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, runtime_checkable
 
 import einops
 import gymnasium as gym
@@ -108,6 +108,13 @@ else:
 
 
 logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class _PredictsVideoLatents(Protocol):
+    """A world-model policy that keeps the video latents of its last prediction (Cosmos3, LingBot-VA)."""
+
+    last_predicted_latents: Tensor | None
 
 
 def _env_features_to_dataset_features(env_features: dict[str, PolicyFeature]) -> dict[str, dict[str, Any]]:
@@ -287,7 +294,8 @@ def rollout(
     if max_episode_steps is not None:
         max_steps = min(max_steps, max_episode_steps)
     # Sim envs already return observations with LeRobot keys; other envs return their own format.
-    prepare_observation = (
+    # The rollout adds the task strings to the tensor batch these return.
+    prepare_observation: Callable[[dict[str, np.ndarray]], dict[str, Any]] = (
         prepare_canonical_observation
         if env.metadata.get("canonical_observations", False)
         else preprocess_observation
@@ -433,7 +441,7 @@ def rollout(
         all_observations.append(deepcopy(observation))
 
     # Stack the sequence along the first dimension so that we have (batch, sequence, *) tensors.
-    ret = {
+    ret: dict[str, Any] = {
         ACTION: torch.stack(all_actions, dim=1),
         "reward": torch.stack(all_rewards, dim=1),
         "success": torch.stack(all_successes, dim=1),
@@ -452,8 +460,9 @@ def rollout(
             stacked_observations[key] = torch.stack([obs[key] for obs in all_observations], dim=1)
         ret[OBS_STR] = stacked_observations
 
-    if hasattr(policy, "use_original_modules"):
-        policy.use_original_modules()
+    use_original_modules = getattr(policy, "use_original_modules", None)
+    if use_original_modules is not None:
+        use_original_modules()
 
     return ret
 
@@ -554,11 +563,8 @@ def eval_policy(
     def collect_predicted_latents(policy: PreTrainedPolicy):
         if _peft_available and isinstance(policy, PeftModel):
             policy = policy.get_base_model()
-        latents = getattr(policy, "last_predicted_latents", None)
-        if latents is not None:
-            pred_latents.append(
-                latents.detach().to("cpu") if hasattr(latents, "detach") else torch.as_tensor(latents).cpu()
-            )
+        if isinstance(policy, _PredictsVideoLatents) and policy.last_predicted_latents is not None:
+            pred_latents.append(policy.last_predicted_latents.detach().to("cpu"))
             policy.last_predicted_latents = None
 
     if return_episode_data:
@@ -774,7 +780,7 @@ def _compile_episode_data(
     total_frames = 0
     for ep_ix in range(rollout_data[ACTION].shape[0]):
         # + 2 to include the first done frame and the last observation frame.
-        num_frames = done_indices[ep_ix].item() + 2
+        num_frames = int(done_indices[ep_ix].item()) + 2
         total_frames += num_frames
 
         # Here we do `num_frames - 1` as we don't want to include the last observation frame just yet.

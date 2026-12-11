@@ -30,7 +30,7 @@ Every function that touches sharded state is a collective and must run on ALL ra
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
@@ -42,6 +42,7 @@ from .utils import is_main_process
 
 if TYPE_CHECKING:
     from accelerate import Accelerator
+    from peft import PeftModel
 
 
 def is_sharded_module(module: nn.Module) -> bool:
@@ -83,7 +84,11 @@ def full_model_state_dict(module: nn.Module) -> dict[str, torch.Tensor]:
 
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
-    return get_model_state_dict(module, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
+    # A full state dict gathers every DTensor into a plain tensor.
+    return cast(
+        dict[str, torch.Tensor],
+        get_model_state_dict(module, options=StateDictOptions(full_state_dict=True, cpu_offload=True)),
+    )
 
 
 def save_peft_adapter(model: nn.Module, save_directory: Path) -> None:
@@ -95,9 +100,10 @@ def save_peft_adapter(model: nn.Module, save_directory: Path) -> None:
         model (nn.Module): The (possibly sharded) `PeftModel` to save.
         save_directory (Path): The directory the adapter files are written into.
     """
+    peft_model = cast("PeftModel", model)
     if not is_sharded_module(model):
         if is_main_process():
-            model.save_pretrained(save_directory)
+            peft_model.save_pretrained(save_directory)
         return
 
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
@@ -105,7 +111,7 @@ def save_peft_adapter(model: nn.Module, save_directory: Path) -> None:
     options = StateDictOptions(full_state_dict=True, cpu_offload=True, ignore_frozen_params=True)
     state_dict = get_model_state_dict(model, options=options)  # {} off the main rank
     if is_main_process():
-        model.save_pretrained(save_directory, state_dict=state_dict)
+        peft_model.save_pretrained(save_directory, state_dict=state_dict)
 
 
 def _fsdp_plugin(accelerator: "Accelerator") -> object:

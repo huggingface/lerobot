@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from accelerate import Accelerator
 
     from lerobot.policies import PreTrainedPolicy
+    from lerobot.rewards import PreTrainedRewardModel
 
 # Env vars through which `accelerate launch --config_file` (or a stray shell) would configure
 # accelerate behind the config system's back, making train_config.json lie about what ran.
@@ -106,7 +107,9 @@ def make_accelerator(cfg: TrainPipelineConfig) -> "Accelerator":
     )
 
 
-def set_fsdp_wrap_modules(accelerator: "Accelerator", policy: "PreTrainedPolicy") -> None:
+def set_fsdp_wrap_modules(
+    accelerator: "Accelerator", policy: "PreTrainedPolicy | PreTrainedRewardModel"
+) -> None:
     """Resolve the FSDP wrap-unit class names onto the plugin before `accelerator.prepare()`.
 
     Resolution order: user override (`--accelerator.fsdp.wrap_modules`, already on the plugin)
@@ -120,8 +123,8 @@ def set_fsdp_wrap_modules(accelerator: "Accelerator", policy: "PreTrainedPolicy"
     Args:
         accelerator (Accelerator): The accelerator whose FSDP plugin receives the wrap-unit
             class names.
-        policy (PreTrainedPolicy): The trainable whose class may declare `_fsdp_wrap_modules`.
-            Under PEFT the declaration is read from the policy the `PeftModel` wraps.
+        policy (PreTrainedPolicy | PreTrainedRewardModel): The trainable whose class may declare
+            `_fsdp_wrap_modules`. Under PEFT the declaration is read from the policy the `PeftModel` wraps.
 
     Raises:
         ValueError: If sharded class-based wrapping is configured but neither a user override

@@ -35,10 +35,11 @@ import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pprint import pformat
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from accelerate import Accelerator
+    from accelerate.data_loader import DataLoaderShard
 
 import torch
 from termcolor import colored
@@ -64,7 +65,6 @@ from lerobot.configs.train import CheckpointFormat, TrainPipelineConfig
 from lerobot.datasets import (
     EpisodeAwareSampler,
     LeRobotDataset,
-    MultiLeRobotDataset,
     StreamingLeRobotDataset,
     compute_sampler_state,
     make_train_eval_datasets,
@@ -81,7 +81,7 @@ from lerobot.jobs import submit_to_hf
 from lerobot.optim import EMA, make_optimizer_and_scheduler
 from lerobot.policies import PreTrainedPolicy, ProcessorConfigKwargs, make_policy, make_pre_post_processors
 from lerobot.processor import ImageAugmentationProcessorStep, rename_batch_keys, rename_stats
-from lerobot.rewards import make_reward_pre_post_processors
+from lerobot.rewards import PreTrainedRewardModel, make_reward_pre_post_processors
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.constants import PRETRAINED_MODEL_DIR, TRAINING_STATE_DIR
 from lerobot.utils.import_utils import (
@@ -122,7 +122,7 @@ def _make_eval_envs(env_cfg: EnvConfig, eval_cfg: EvalConfig) -> Iterator[dict[s
 
 def _make_image_augmentation(
     cfg: TrainPipelineConfig,
-    dataset: LeRobotDataset | MultiLeRobotDataset,
+    dataset: LeRobotDataset | StreamingLeRobotDataset,
     device: torch.device,
     process_index: int,
 ) -> ImageAugmentationProcessorStep | None:
@@ -170,7 +170,7 @@ def _preprocess_dataset_batch(
 
 def update_policy(
     train_metrics: MetricsTracker,
-    policy: PreTrainedPolicy,
+    policy: PreTrainedPolicy | PreTrainedRewardModel,
     batch: Any,
     optimizer: Optimizer,
     grad_clip_norm: float,
@@ -195,7 +195,7 @@ def update_policy(
     Args:
         train_metrics (MetricsTracker): A MetricsTracker instance to record training statistics.
             callers that do not want one simply omit its meter.
-        policy (PreTrainedPolicy): The policy model to be trained (as returned by `accelerator.prepare`).
+        policy (PreTrainedPolicy | PreTrainedRewardModel): The model to be trained (as returned by `accelerator.prepare`).
         batch (Any): A batch of training data.
         optimizer (Optimizer): The optimizer used to update the policy's parameters.
         grad_clip_norm (float): The maximum norm for gradient clipping (no clipping when <= 0).
@@ -397,6 +397,10 @@ def make_dataloaders(
                     f"sample {sampler_state['start_index']}"
                 )
     else:
+        if not isinstance(dataset, StreamingLeRobotDataset):
+            raise TypeError(
+                f"dataset.streaming=true requires a StreamingLeRobotDataset, got {type(dataset).__name__}."
+            )
         shuffle = True
         sampler = None
         # Each DataLoader worker owns a frame-balanced part of the rank's episodes, with its own
@@ -473,7 +477,7 @@ def make_dataloaders(
     # Build eval dataloader if a held-out split exists
     eval_dataloader = None
     if eval_dataset is not None:
-        eval_ds = eval_dataset
+        eval_ds: torch.utils.data.Dataset = eval_dataset
         valid_frames = None
         drop_n_first_frames = getattr(active_cfg, "drop_n_first_frames", 0)
         drop_n_last_frames = getattr(active_cfg, "drop_n_last_frames", 0)
@@ -595,6 +599,7 @@ def train(cfg: TrainPipelineConfig) -> None:
     )
     # validate() guarantees exactly one of `policy` / `reward_model` is set.
     active_cfg = cfg.trainable_config
+    policy: PreTrainedPolicy | PreTrainedRewardModel
     if isinstance(active_cfg, RewardModelConfig):
         if is_main_process():
             logging.info("Creating reward model")
@@ -633,7 +638,8 @@ def train(cfg: TrainPipelineConfig) -> None:
         else:
             logging.info("Using PEFT! Wrapping model.")
             peft_cli_overrides = dataclasses.asdict(cfg.peft)
-            policy = policy.wrap_with_peft(peft_cli_overrides=peft_cli_overrides)
+            # A reward model was rejected above; a loaded adapter is a PeftModel, not a PreTrainedPolicy.
+            policy = cast(PreTrainedPolicy, policy).wrap_with_peft(peft_cli_overrides=peft_cli_overrides)
         peft_model = policy
 
     accelerator.wait_for_everyone()
@@ -657,10 +663,13 @@ def train(cfg: TrainPipelineConfig) -> None:
     if cfg.is_reward_model_training:
         processor_kwargs["dataset_meta"] = dataset.meta
     if not cfg.is_reward_model_training and processor_pretrained_path is not None:
+        input_features, output_features = policy.config.input_features, policy.config.output_features
+        if input_features is None or output_features is None:
+            raise ValueError("make_policy() resolves the policy features; got None.")
         preprocessor_overrides = {
             "device_processor": {"device": device.type},
             "normalizer_processor": {
-                "features": {**policy.config.input_features, **policy.config.output_features},
+                "features": {**input_features, **output_features},
                 "norm_map": policy.config.normalization_mapping,
             },
             "rename_observations_processor": {"rename_map": cfg.rename_map},
@@ -745,10 +754,10 @@ def train(cfg: TrainPipelineConfig) -> None:
     ema = EMA(accelerator.unwrap_model(policy), cfg.ema) if cfg.ema is not None else None
     if cfg.resume:
         resume_after_prepare(cfg, accelerator, policy, optimizer, lr_scheduler, ema)
-        if not cfg.dataset.streaming:
+        if isinstance(train_sampler, EpisodeAwareSampler):  # map-style datasets, not streaming
             # The prepared dataloader calls `sampler.set_epoch(iteration)` at the start of every pass and
             # `iteration` is not checkpointed, so start it at the epoch the sampler was restored to.
-            dataloader.set_epoch(train_sampler.state_dict()["epoch"])
+            cast("DataLoaderShard", dataloader).set_epoch(train_sampler.state_dict()["epoch"])
 
     # --- auxiliaries (after the core assembly, per the construction-order contract) -------------
     sample_weighter = None
@@ -912,9 +921,8 @@ def train(cfg: TrainPipelineConfig) -> None:
                     loss, _ = policy(eval_batch)  # __call__, so FSDP2 forward hooks run
                     eval_loss_sum += loss.item()
                     n_eval_batches += 1
-            eval_loss = eval_loss_sum / max(n_eval_batches, 1)
-            eval_loss = torch.tensor(eval_loss, device=device)
-            eval_loss = accelerator.reduce(eval_loss, reduction="mean").item()
+            eval_loss_local = torch.tensor(eval_loss_sum / max(n_eval_batches, 1), device=device)
+            eval_loss = accelerator.reduce(eval_loss_local, reduction="mean").item()
             policy.train()
 
             if is_main_process():
