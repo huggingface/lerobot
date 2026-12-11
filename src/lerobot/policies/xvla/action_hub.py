@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F  # noqa: N812
 
 # =============================================================================
 # Registry
@@ -52,6 +54,28 @@ def build_action_space(name: str, **kwargs) -> BaseActionSpace:
 # =============================================================================
 # Base class
 # =============================================================================
+class StepMaskedLoss(nn.Module):
+    """Mean of an elementwise loss over ``[B, T, ...]`` inputs, restricted to the valid steps.
+
+    ``valid`` (``[B, T]`` bool) is set by ``BaseActionSpace.step_mask``; without it this is the plain
+    mean, as ``nn.MSELoss()`` / ``nn.BCEWithLogitsLoss()``.
+    """
+
+    def __init__(self, loss_fn: Callable[..., torch.Tensor]):
+        super().__init__()
+        self.loss_fn = loss_fn
+        self.valid: torch.Tensor | None = None
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        loss = self.loss_fn(pred, target, reduction="none")
+        if self.valid is None:
+            return loss.mean()
+        weight = self.valid.to(device=loss.device, dtype=loss.dtype)
+        weight = weight.reshape(*weight.shape, *([1] * (loss.ndim - weight.ndim)))
+        per_step = loss.numel() // (loss.shape[0] * loss.shape[1])
+        return (loss * weight).sum() / (weight.sum() * per_step).clamp_min(1)
+
+
 class BaseActionSpace(nn.Module):
     """
     Abstract base class for all action-space definitions.
@@ -80,6 +104,18 @@ class BaseActionSpace(nn.Module):
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> dict[str, torch.Tensor]:
         """Alias for compute_loss."""
         return self.compute_loss(pred, target)
+
+    @contextmanager
+    def step_mask(self, valid: torch.Tensor | None) -> Iterator[None]:
+        """Restrict this space's ``StepMaskedLoss`` terms to the ``valid`` (``[B, T]``) steps."""
+        losses = [module for module in self.modules() if isinstance(module, StepMaskedLoss)]
+        for module in losses:
+            module.valid = valid
+        try:
+            yield
+        finally:
+            for module in losses:
+                module.valid = None
 
     # ---------------------------------------------------------------------
     # Space-level hooks
@@ -127,8 +163,8 @@ class EE6DActionSpace(BaseActionSpace):
 
     def __init__(self):
         super().__init__()
-        self.mse = nn.MSELoss()
-        self.bce = nn.BCEWithLogitsLoss()
+        self.mse = StepMaskedLoss(F.mse_loss)
+        self.bce = StepMaskedLoss(F.binary_cross_entropy_with_logits)
 
     def compute_loss(self, pred, target):
         assert pred.shape == target.shape, "pred/target shapes must match"
@@ -183,8 +219,8 @@ class JointActionSpace(BaseActionSpace):
 
     def __init__(self):
         super().__init__()
-        self.mse = nn.MSELoss()
-        self.bce = nn.BCEWithLogitsLoss()
+        self.mse = StepMaskedLoss(F.mse_loss)
+        self.bce = StepMaskedLoss(F.binary_cross_entropy_with_logits)
 
     def compute_loss(self, pred, target):
         assert pred.shape == target.shape
@@ -233,7 +269,7 @@ class AGIBOTEE6DActionSpace(BaseActionSpace):
 
     def __init__(self):
         super().__init__()
-        self.mse = nn.MSELoss()
+        self.mse = StepMaskedLoss(F.mse_loss)
 
     def compute_loss(self, pred, target):
         assert pred.shape == target.shape
@@ -284,7 +320,7 @@ class FrankaJoint7ActionSpace(BaseActionSpace):
 
     def __init__(self):
         super().__init__()
-        self.mse = nn.MSELoss()
+        self.mse = StepMaskedLoss(F.mse_loss)
 
     def _pad_to_model_dim(self, x: torch.Tensor) -> torch.Tensor:
         """Pad 7 → 20 dims (zeros for the dummy channels)."""
@@ -363,7 +399,7 @@ class AutoActionSpace(BaseActionSpace):
         super().__init__()
         self.real_dim = real_dim
         self.dim_action = max_dim  # Model-facing dimension
-        self.mse = nn.MSELoss()
+        self.mse = StepMaskedLoss(F.mse_loss)
 
     def _pad_to_model_dim(self, x: torch.Tensor) -> torch.Tensor:
         """Pad real_dim → max_dim (zeros for the dummy channels)."""
@@ -460,8 +496,8 @@ class BimanualSO101ActionSpace(BaseActionSpace):
 
     def __init__(self):
         super().__init__()
-        self.mse = nn.MSELoss()
-        self.bce = nn.BCEWithLogitsLoss()
+        self.mse = StepMaskedLoss(F.mse_loss)
+        self.bce = StepMaskedLoss(F.binary_cross_entropy_with_logits)
 
     # ---------- helpers ----------
 
