@@ -28,8 +28,9 @@ from __future__ import annotations
 
 import inspect
 import logging
+from collections.abc import Callable
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 import torch.nn as nn
@@ -47,7 +48,9 @@ else:
 
 if TYPE_CHECKING:
     from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLVisionConfig
+    from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VisionTransformerPretrainedModel
 
+_varlen_attn: Callable[..., torch.Tensor | tuple[torch.Tensor, torch.Tensor]] | None
 try:
     from torch.nn.attention.varlen import varlen_attn as _varlen_attn
 except ImportError:  # torch<2.10
@@ -167,27 +170,34 @@ class WallXVisionAttention(Qwen2_5_VLVisionAttention):
         if cu_seqlens.dtype != torch.int32:
             cu_seqlens = cu_seqlens.to(dtype=torch.int32)
         max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+        if _varlen_attn is None:
+            # `_resolve_backend` only selects varlen when torch provides it.
+            raise RuntimeError("Wall-X packed varlen attention requires torch.nn.attention.varlen.")
         varlen_kwargs = {"scale": self.scaling}
         if _VARLEN_USES_WINDOW_SIZE:
             varlen_kwargs["window_size"] = (-1, -1)
         else:  # Stable PyTorch 2.10 API; pre-release variants used window_size.
             varlen_kwargs["is_causal"] = False
-        attn_output = _varlen_attn(
-            query_states,
-            key_states,
-            value_states,
-            cu_seqlens,
-            cu_seqlens,
-            max_seqlen,
-            max_seqlen,
-            **varlen_kwargs,
+        # varlen_attn returns a (output, lse) tuple only when return_aux is passed.
+        attn_output = cast(
+            torch.Tensor,
+            _varlen_attn(
+                query_states,
+                key_states,
+                value_states,
+                cu_seqlens,
+                cu_seqlens,
+                max_seqlen,
+                max_seqlen,
+                **varlen_kwargs,
+            ),
         )
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         return self.proj(attn_output)
 
 
 def configure_wall_x_vision_attention(
-    vision_model: nn.Module,
+    vision_model: Qwen2_5_VisionTransformerPretrainedModel,
     backend: VisionAttentionBackend,
 ) -> None:
     """Install Wall-X's scoped packed attention without changing checkpoint keys."""

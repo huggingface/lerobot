@@ -103,6 +103,9 @@ else:
     configure_wall_x_vision_attention = None
 
 
+if TYPE_CHECKING:
+    from transformers.cache_utils import Cache
+
 logger = logging.getLogger(__name__)
 
 
@@ -456,7 +459,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
         self.define_action_token_id()
 
         # Cache for rope deltas
-        self.rope_deltas = None
+        self.rope_deltas: torch.Tensor | None = None
 
         # Initialize action preprocessor
         self.action_preprocessor = ActionHead(config)
@@ -564,9 +567,9 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
 
     def get_rope_index(
         self,
-        input_ids: torch.LongTensor | None = None,
-        image_grid_thw: torch.LongTensor | None = None,
-        video_grid_thw: torch.LongTensor | None = None,
+        input_ids: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | None = None,
         second_per_grid_ts: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -601,7 +604,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
         image_token_id = self.config.image_token_id
         video_token_id = self.config.video_token_id
         vision_start_token_id = self.config.vision_start_token_id
-        mrope_position_deltas = []
+        mrope_position_deltas_list = []
 
         if input_ids is not None and (image_grid_thw is not None or video_grid_thw is not None):
             total_input_ids = input_ids
@@ -659,7 +662,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                             image_grid_thw[image_index][1],
                             image_grid_thw[image_index][2],
                         )
-                        second_per_grid_t: float = 0
+                        second_per_grid_t: float | torch.Tensor = 0
                         image_index += 1
                         remain_images -= 1
                         ed = ed_image
@@ -682,9 +685,9 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
 
                     # Calculate grid dimensions after spatial merging
                     llm_grid_t, llm_grid_h, llm_grid_w = (
-                        t.item(),
-                        h.item() // spatial_merge_size,
-                        w.item() // spatial_merge_size,
+                        int(t.item()),
+                        int(h.item()) // spatial_merge_size,
+                        int(w.item()) // spatial_merge_size,
                     )
                     text_len = ed - st
 
@@ -724,9 +727,11 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                 # Concatenate all position IDs for this sequence
                 llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
                 position_ids[..., i, attention_mask[i] == 1] = llm_positions.to(position_ids.device)
-                mrope_position_deltas.append(llm_positions.max() + 1 - len(total_input_ids[i]))
+                mrope_position_deltas_list.append(llm_positions.max() + 1 - len(total_input_ids[i]))
 
-            mrope_position_deltas = torch.tensor(mrope_position_deltas, device=input_ids.device).unsqueeze(1)
+            mrope_position_deltas = torch.tensor(
+                mrope_position_deltas_list, device=input_ids.device
+            ).unsqueeze(1)
             return position_ids, mrope_position_deltas
         else:
             # Handle case without vision tokens - use standard 1D position embeddings
@@ -754,28 +759,28 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
 
     def train_step_forward(
         self,
-        input_ids: torch.LongTensor = None,
+        input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        past_key_values: list[torch.FloatTensor] | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        moe_token_types: torch.LongTensor | None = None,  # MoE token type assignments
-        labels: torch.LongTensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: "Cache | None" = None,
+        inputs_embeds: torch.Tensor | None = None,
+        moe_token_types: torch.Tensor | None = None,  # MoE token type assignments
+        labels: torch.Tensor | None = None,
         use_cache: bool | None = None,
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
         pixel_values: torch.Tensor | None = None,
-        pixel_values_videos: torch.FloatTensor | None = None,
-        image_grid_thw: torch.LongTensor | None = None,
-        video_grid_thw: torch.LongTensor | None = None,
-        action_chunk: torch.FloatTensor | None = None,  # Action trajectory chunks
-        proprioception: torch.FloatTensor | None = None,  # Joint position/orientation data
-        rope_deltas: torch.LongTensor | None = None,
-        cache_position: torch.LongTensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | None = None,
+        action_chunk: torch.Tensor | None = None,  # Action trajectory chunks
+        proprioception: torch.Tensor | None = None,  # Joint position/orientation data
+        rope_deltas: torch.Tensor | None = None,
+        cache_position: torch.Tensor | None = None,
         second_per_grid_ts: torch.Tensor | None = None,
-        dof_mask: torch.FloatTensor | None = None,
-        agent_pos_mask: torch.FloatTensor | None = None,
+        dof_mask: torch.Tensor | None = None,
+        agent_pos_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> tuple | Qwen2_5_VLACausalLMOutputWithPast:
         """
@@ -789,7 +794,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
             input_ids (torch.LongTensor, optional): Input token IDs
             attention_mask (torch.Tensor, optional): Attention mask for input tokens
             position_ids (torch.LongTensor, optional): Position IDs for tokens
-            past_key_values (List[torch.FloatTensor], optional): Cached key-value pairs for generation
+            past_key_values (Cache, optional): Cached key-value pairs for generation
             inputs_embeds (torch.FloatTensor, optional): Pre-computed input embeddings
             moe_token_types (torch.LongTensor, optional): Token type assignments for MoE routing
             labels (torch.LongTensor, optional): Target labels for loss computation
@@ -814,6 +819,8 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
             Union[Tuple, Qwen2_5_VLACausalLMOutputWithPast]: Model outputs including losses, logits,
                 and auxiliary information, or tuple if return_dict=False
         """
+        if input_ids is None:
+            raise ValueError("train_step_forward requires input_ids.")
         batch_size, seq_length = input_ids.shape
 
         # Set output configuration from model config if not specified
@@ -854,7 +861,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                 )
                 position_ids = torch.arange(seq_length, device=self.device)
                 position_ids = position_ids.view(1, -1).expand(batch_size, -1)
-                if cache_position is not None:  # otherwise `deltas` is an int `0`
+                if isinstance(delta, torch.Tensor):  # otherwise `delta` is the int `0`
                     delta = delta.repeat_interleave(batch_size // delta.shape[0], dim=0)
                 position_ids = position_ids.add(delta)
                 position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
@@ -1067,30 +1074,30 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
         predict_mode: str,
         pred_horizon: int | None = None,
         action_dim: int | None = None,
-        input_ids: torch.LongTensor = None,
+        input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        past_key_values: list[torch.FloatTensor] | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        moe_token_types: torch.LongTensor | None = None,
-        labels: torch.LongTensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: "Cache | None" = None,
+        inputs_embeds: torch.Tensor | None = None,
+        moe_token_types: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
         use_cache: bool | None = None,
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
         pixel_values: torch.Tensor | None = None,
-        pixel_values_videos: torch.FloatTensor | None = None,
-        image_grid_thw: torch.LongTensor | None = None,
-        video_grid_thw: torch.LongTensor | None = None,
-        action_chunk: torch.FloatTensor | None = None,
-        proprioception: torch.FloatTensor | None = None,
-        rope_deltas: torch.LongTensor | None = None,
-        cache_position: torch.LongTensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        video_grid_thw: torch.Tensor | None = None,
+        action_chunk: torch.Tensor | None = None,
+        proprioception: torch.Tensor | None = None,
+        rope_deltas: torch.Tensor | None = None,
+        cache_position: torch.Tensor | None = None,
         second_per_grid_ts: torch.Tensor | None = None,
         num_inference_timesteps: int = 10,
-        dof_mask: torch.FloatTensor | None = None,
-        agent_pos_mask: torch.FloatTensor | None = None,
-        generation_prompt_ids: torch.LongTensor | None = None,
+        dof_mask: torch.Tensor | None = None,
+        agent_pos_mask: torch.Tensor | None = None,
+        generation_prompt_ids: torch.Tensor | None = None,
         re_generate: bool = False,
         *,
         noise: torch.Tensor | None = None,
@@ -1111,7 +1118,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
             input_ids (torch.LongTensor, optional): Input token IDs
             attention_mask (torch.Tensor, optional): Attention mask for input tokens
             position_ids (torch.LongTensor, optional): Position IDs for tokens
-            past_key_values (List[torch.FloatTensor], optional): Cached key-value pairs
+            past_key_values (Cache, optional): Cached key-value pairs
             inputs_embeds (torch.FloatTensor, optional): Pre-computed input embeddings
             moe_token_types (torch.LongTensor, optional): Token type assignments for MoE routing
             labels (torch.LongTensor, optional): Target labels for evaluation
@@ -1254,7 +1261,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                 )
                 position_ids = torch.arange(seq_length, device=inputs_embeds.device)
                 position_ids = position_ids.view(1, -1).expand(batch_size, -1)
-                if cache_position is not None:  # otherwise `deltas` is an int `0`
+                if isinstance(delta, torch.Tensor):  # otherwise `delta` is the int `0`
                     delta = delta.repeat_interleave(batch_size // delta.shape[0], dim=0)
                 position_ids = position_ids.add(delta)
                 position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
@@ -1271,6 +1278,8 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                 raise ValueError(
                     "WALL-X fast/text prediction requires generation_prompt_ids from its input processor."
                 )
+            if input_ids is None:
+                raise ValueError("WALL-X fast/text prediction requires input_ids.")
             generation_prompt_ids = generation_prompt_ids.to(device=input_ids.device, dtype=input_ids.dtype)
             prompt_length = generation_prompt_ids.numel()
             if input_ids.shape[1] < prompt_length:
@@ -1308,6 +1317,8 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
 
         # Handle text and fast prediction modes using autoregressive generation
         if predict_mode == "text" or predict_mode == "fast":
+            # Checked in the prompt split above, which runs for the same modes.
+            assert input_ids is not None
             # Initialize MoE token types for generation
             moe_token_types = torch.zeros_like(input_ids)
             batch = {
@@ -1468,7 +1479,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
 
         return output
 
-    def forward(self, mode: str | None = None, predict_mode: str | None = "text", **kwargs):
+    def forward(self, mode: str | None = None, predict_mode: str = "text", **kwargs):
         """
         Main forward pass dispatcher for different execution modes.
 
@@ -1647,7 +1658,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
 
     def _get_image_nums_and_video_nums(
         self,
-        input_ids: torch.LongTensor | None,
+        input_ids: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Get the number of images and videos for each sample to calculate tensor separation lengths.
@@ -1683,9 +1694,9 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
         self,
         expand_size: int = 1,
         is_encoder_decoder: bool = False,
-        input_ids: torch.LongTensor | None = None,
+        input_ids: torch.Tensor | None = None,
         **model_kwargs,
-    ) -> tuple[torch.LongTensor, dict[str, Any]]:
+    ) -> tuple[torch.Tensor | None, dict[str, Any]]:
         """
         Expand inputs for generation with support for multi-modal tensors.
 

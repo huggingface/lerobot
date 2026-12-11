@@ -65,7 +65,7 @@ def prepare_compiled_suffix_inputs(
     *,
     dtype: torch.dtype,
     initial_noise: torch.Tensor | None = None,
-) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build the call inputs needed by compiled DM05 suffix inference."""
     input_ids = model_inputs["input_ids"]
     pad_length = config.compile_suffix_pad_length
@@ -102,9 +102,9 @@ def prepare_compiled_suffix_inputs(
         initial_noise = torch.randn(batch_size, chunk_size, action_dim, device=device, dtype=dtype)
     else:
         initial_noise = initial_noise.to(device=device, dtype=dtype)
-    action_prefix_mask = torch.zeros(batch_size, chunk_size, device=device, dtype=torch.bool)
-    if action_prefill_len is not None:
-        action_prefix_mask = build_action_prefix_mask(action_prefill_len, horizon=chunk_size, device=device)
+    action_prefix_mask = build_action_prefix_mask(action_prefill_len, horizon=chunk_size, device=device)
+    if action_prefix_mask is None:
+        action_prefix_mask = torch.zeros(batch_size, chunk_size, device=device, dtype=torch.bool)
     if prefill_actions is None:
         call_inputs["prefill_actions"] = torch.zeros_like(initial_noise)
     else:

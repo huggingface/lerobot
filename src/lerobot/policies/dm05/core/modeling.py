@@ -26,7 +26,7 @@ import logging
 import math
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -497,11 +497,11 @@ def compute_dm05_prefix_cache(
     *,
     vlm_model: Any,
     language_model_config: Any,
-    input_ids: torch.LongTensor,
+    input_ids: torch.Tensor | None,
     attention_mask: torch.Tensor | None = None,
-    position_ids: torch.LongTensor | None = None,
+    position_ids: torch.Tensor | None = None,
     pixel_values: torch.Tensor | None = None,
-    token_type_ids: torch.LongTensor | None = None,
+    token_type_ids: torch.Tensor | None = None,
     cache_cls: type[Cache],
 ) -> tuple[Cache, int]:
     kv_cache = cache_cls(config=language_model_config)
@@ -716,15 +716,13 @@ class DM05ActionExpert(Gemma3TextModel):
         )
         self.rotary_emb = Gemma3RotaryEmbedding(rotary_config)
         hidden_size = text_model.config.hidden_size
-        self.input_time_modulators = nn.ModuleList(
-            nn.Linear(hidden_size, 3 * hidden_size) for _ in self.layers
-        )
-        self.mlp_time_modulators = nn.ModuleList(nn.Linear(hidden_size, 3 * hidden_size) for _ in self.layers)
+        input_time_modulators = [nn.Linear(hidden_size, 3 * hidden_size) for _ in self.layers]
+        mlp_time_modulators = [nn.Linear(hidden_size, 3 * hidden_size) for _ in self.layers]
+        self.input_time_modulators = nn.ModuleList(input_time_modulators)
+        self.mlp_time_modulators = nn.ModuleList(mlp_time_modulators)
         self.final_time_modulator = nn.Linear(hidden_size, 3 * hidden_size)
         std = float(getattr(self.config, "initializer_range", 0.02))
-        modulators = (
-            list(self.input_time_modulators) + list(self.mlp_time_modulators) + [self.final_time_modulator]
-        )
+        modulators = input_time_modulators + mlp_time_modulators + [self.final_time_modulator]
         for modulator in modulators:
             nn.init.normal_(modulator.weight, mean=0.0, std=std)
             if modulator.bias is not None:
@@ -790,7 +788,7 @@ class DM05ActionExpert(Gemma3TextModel):
         *,
         suffix_embeds: torch.Tensor,
         attention_mask: Any,
-        position_ids: torch.LongTensor,
+        position_ids: torch.Tensor,
         prefix_cache_keys: tuple[torch.Tensor, ...],
         prefix_cache_values: tuple[torch.Tensor, ...],
         adarms_cond: torch.Tensor,
@@ -861,7 +859,7 @@ class DM05ActionExpert(Gemma3TextModel):
         *,
         suffix_embeds: torch.Tensor | None = None,
         attention_mask: Any = None,
-        position_ids: torch.LongTensor | None = None,
+        position_ids: torch.Tensor | None = None,
         prefix_cache_keys: tuple[torch.Tensor, ...] | None = None,
         prefix_cache_values: tuple[torch.Tensor, ...] | None = None,
         adarms_cond: torch.Tensor | None = None,
@@ -894,7 +892,7 @@ class DM05ActionExpert(Gemma3TextModel):
         self,
         suffix_embeds: torch.Tensor,
         attention_mask: Any,
-        position_ids: torch.LongTensor,
+        position_ids: torch.Tensor,
         prefix_cache_keys: tuple[torch.Tensor, ...],
         prefix_cache_values: tuple[torch.Tensor, ...],
         adarms_cond: torch.Tensor,
@@ -942,7 +940,7 @@ class DM05ActionExpert(Gemma3TextModel):
         self,
         start_layer_idx: int,
         suffix_embeds: torch.Tensor,
-        position_ids: torch.LongTensor,
+        position_ids: torch.Tensor,
         attention_mask: Any,
         adarms_cond: torch.Tensor,
         *cache_tensors: torch.Tensor,
@@ -980,7 +978,7 @@ class DM05ActionExpert(Gemma3TextModel):
         var = torch.mean(torch.square(x.float()), dim=-1, keepdim=True)
         eps = getattr(norm, "eps", None)
         if eps is None:
-            eps = norm.variance_epsilon
+            eps = cast(float, norm.variance_epsilon)
         normed = x * torch.rsqrt(var + eps)
 
         modulation = modulator(adarms_cond.to(dtype=modulator.weight.dtype))
@@ -994,7 +992,7 @@ class DM05ActionExpert(Gemma3TextModel):
         self,
         layer_idx: int,
         suffix_embeds: torch.Tensor,
-        position_ids: torch.LongTensor,
+        position_ids: torch.Tensor,
         attention_mask: Any,
         adarms_cond: torch.Tensor,
         cache_keys: torch.Tensor,
@@ -1011,7 +1009,7 @@ class DM05ActionExpert(Gemma3TextModel):
             ae_layer.input_layernorm,
             suffix_embeds,
             adarms_cond,
-            self.input_time_modulators[layer_idx],
+            cast(nn.Linear, self.input_time_modulators[layer_idx]),
         )
         batch_size, seq_len, _ = prenorm.shape
         hidden_shape = (batch_size, seq_len, -1, ae_layer.self_attn.head_dim)
@@ -1042,7 +1040,7 @@ class DM05ActionExpert(Gemma3TextModel):
             ae_layer.pre_feedforward_layernorm,
             residual,
             adarms_cond,
-            self.mlp_time_modulators[layer_idx],
+            cast(nn.Linear, self.mlp_time_modulators[layer_idx]),
         )
         mlp_out = ae_layer.mlp(mlp_input)
         mlp_out = ae_layer.post_feedforward_layernorm(mlp_out)
@@ -1190,8 +1188,8 @@ class DM05CoreModelConfig(DM05CoreConfig):
 
 @dataclass
 class DM05OutputWithPast(Gemma3CausalLMOutputWithPast):
-    ar_loss: torch.FloatTensor | None = None
-    fm_loss: torch.FloatTensor | None = None
+    ar_loss: torch.Tensor | None = None
+    fm_loss: torch.Tensor | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1448,24 +1446,26 @@ class DM05ForCausalLM(DM05CorePreTrainedModel):
 
     def forward(
         self,
-        input_ids: torch.LongTensor = None,
+        input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
+        position_ids: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        labels: torch.LongTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None = None,
-        token_type_ids: torch.LongTensor | None = None,
-        cache_position: torch.LongTensor | None = None,
+        token_type_ids: torch.Tensor | None = None,
+        cache_position: torch.Tensor | None = None,
         # DM05-specific inputs.
-        actions: torch.FloatTensor | None = None,
-        action_dim_mask: torch.BoolTensor | None = None,
-        action_is_pad: torch.BoolTensor | None = None,
-        prefill_actions: torch.FloatTensor | None = None,
-        action_prefill_len: torch.LongTensor | None = None,
+        actions: torch.Tensor | None = None,
+        action_dim_mask: torch.Tensor | None = None,
+        action_is_pad: torch.Tensor | None = None,
+        prefill_actions: torch.Tensor | None = None,
+        action_prefill_len: torch.Tensor | None = None,
         **kwargs,
     ) -> Gemma3CausalLMOutputWithPast:
         """Training forward; LeRobot integration only uses flow-matching loss."""
+        if input_ids is None:
+            raise ValueError("forward requires input_ids.")
         validate_action_prefill_pair(prefill_actions, action_prefill_len)
         batch_size = input_ids.shape[0]
 
@@ -1556,6 +1556,8 @@ class DM05ForCausalLM(DM05CorePreTrainedModel):
             time_expanded = time_tokens[..., None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         if action_prefix_mask is not None:
+            # validate_action_prefill_pair: a prefix mask implies prefill_actions is set.
+            assert prefill_actions is not None
             x_t = torch.where(action_prefix_mask[..., None], prefill_actions, x_t)
         if expanded_action_dim_mask is not None:
             x_t = x_t * expanded_action_dim_mask
@@ -1636,21 +1638,21 @@ class DM05ForCausalLM(DM05CorePreTrainedModel):
     @torch.no_grad()
     def inference_action(
         self,
-        input_ids: torch.LongTensor = None,
+        input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
+        position_ids: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None = None,
-        token_type_ids: torch.LongTensor | None = None,
-        states: torch.FloatTensor | None = None,
-        image_masks: torch.BoolTensor | None = None,
+        token_type_ids: torch.Tensor | None = None,
+        states: torch.Tensor | None = None,
+        image_masks: torch.Tensor | None = None,
         diffusion_steps: int = 10,
         past_key_values: DynamicCache | None = None,
-        prefill_actions: torch.FloatTensor | None = None,
-        action_prefill_len: torch.LongTensor | None = None,
+        prefill_actions: torch.Tensor | None = None,
+        action_prefill_len: torch.Tensor | None = None,
         use_compiled_suffix: bool = False,
-        initial_noise: torch.FloatTensor | None = None,
-        action_prefix_mask: torch.BoolTensor | None = None,
-        action_dim_mask: torch.BoolTensor | None = None,
+        initial_noise: torch.Tensor | None = None,
+        action_prefix_mask: torch.Tensor | None = None,
+        action_dim_mask: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Infer actions with Euler sampling.
@@ -1764,16 +1766,16 @@ class DM05ForCausalLM(DM05CorePreTrainedModel):
     def _inference_action_compiled_suffix(
         self,
         *,
-        input_ids: torch.LongTensor | None,
+        input_ids: torch.Tensor | None,
         attention_mask: torch.Tensor | None,
         pixel_values: torch.Tensor | None,
-        token_type_ids: torch.LongTensor | None,
+        token_type_ids: torch.Tensor | None,
         diffusion_steps: int,
         past_key_values: DynamicCache | None,
-        prefill_actions: torch.FloatTensor | None,
-        initial_noise: torch.FloatTensor | None,
-        action_prefix_mask: torch.BoolTensor | None,
-        action_dim_mask: torch.BoolTensor | None,
+        prefill_actions: torch.Tensor | None,
+        initial_noise: torch.Tensor | None,
+        action_prefix_mask: torch.Tensor | None,
+        action_dim_mask: torch.Tensor | None,
         dtype: torch.dtype,
     ) -> torch.Tensor:
         if not self.model.action_expert.has_compiled_suffix_layers:
@@ -1864,7 +1866,7 @@ class DM05ForCausalLM(DM05CorePreTrainedModel):
         self,
         suffix_embeds: torch.Tensor,
         attention_mask: Any,
-        position_ids: torch.LongTensor,
+        position_ids: torch.Tensor,
         past_key_values: Cache,
         adarms_cond: torch.Tensor,
     ) -> torch.Tensor:
