@@ -20,7 +20,7 @@ import numpy as np
 import torch
 
 from lerobot.configs import PipelineFeatureType, PolicyFeature
-from lerobot.lerobot_types import EnvAction, EnvTransition, PolicyAction, TransitionKey
+from lerobot.lerobot_types import EnvAction, EnvTransition, PolicyAction, RobotAction, TransitionKey
 
 from .converters import to_tensor
 from .hil_processor import TELEOP_ACTION_KEY
@@ -44,7 +44,7 @@ class Torch2NumpyActionProcessorStep(ActionProcessorStep):
 
     squeeze_batch_dim: bool = True
 
-    def action(self, action: PolicyAction) -> EnvAction:
+    def action(self, action: PolicyAction | RobotAction | EnvAction) -> EnvAction:
         if not isinstance(action, torch.Tensor):
             raise TypeError(
                 f"Expected PolicyAction or None, got {type(action).__name__}. "

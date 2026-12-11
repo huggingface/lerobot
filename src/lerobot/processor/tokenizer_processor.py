@@ -31,7 +31,14 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
-from lerobot.lerobot_types import EnvTransition, RobotObservation, TransitionKey
+from lerobot.lerobot_types import (
+    EnvAction,
+    EnvTransition,
+    PolicyAction,
+    RobotAction,
+    RobotObservation,
+    TransitionKey,
+)
 from lerobot.utils.constants import (
     ACTION_CODE_TOKEN_MASK,
     ACTION_TOKEN_MASK,
@@ -451,7 +458,9 @@ class ActionTokenizerProcessorStep(ActionProcessorStep):
         """
         return self._paligemma_tokenizer.vocab_size - 1 - self.fast_skip_tokens - tokens
 
-    def _tokenize_action(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _tokenize_action(
+        self, action: PolicyAction | RobotAction | EnvAction
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Tokenizes the action tensor and creates a mask.
 
@@ -465,6 +474,10 @@ class ActionTokenizerProcessorStep(ActionProcessorStep):
         """
         if action is None:
             raise ValueError("Action cannot be None")
+        if not isinstance(action, torch.Tensor):
+            raise TypeError(
+                f"Action tokenization needs a PolicyAction (torch.Tensor), got {type(action).__name__}."
+            )
 
         # Get the device and dtype of the input action
         device = action.device if isinstance(action, torch.Tensor) else None
@@ -568,7 +581,7 @@ class ActionTokenizerProcessorStep(ActionProcessorStep):
 
         return tokens_batch, masks_batch, code_masks_batch
 
-    def action(self, action: torch.Tensor) -> torch.Tensor:
+    def action(self, action: PolicyAction | RobotAction | EnvAction) -> torch.Tensor:
         """
         This method is not used since we override __call__.
         Required by ActionProcessorStep ABC.

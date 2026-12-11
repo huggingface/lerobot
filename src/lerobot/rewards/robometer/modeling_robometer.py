@@ -448,7 +448,7 @@ class RobometerRewardModel(PreTrainedRewardModel):
             t_dim, h_dim, w_dim = (int(x) for x in video_grid_thw[batch_idx].tolist())
             tokens_per_frame = (h_dim * w_dim) // (merge_size**2)
 
-            cursor = start_positions[0].item()
+            cursor = int(start_positions[0].item())
             frame_embeddings: list[Tensor] = []
             for _ in range(t_dim):
                 if self.config.average_temporal_patches:
