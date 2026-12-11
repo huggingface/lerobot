@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 import torch.nn.functional as functional
@@ -75,7 +75,7 @@ else:
 from lerobot.configs import PreTrainedConfig
 from lerobot.lerobot_types import BboxAnswer, Detection, PolicyOutput, PolicyPrediction
 from lerobot.optim import OptimizerParams
-from lerobot.utils.constants import ACTION, PREDICTION
+from lerobot.utils.constants import ACTION
 from lerobot.utils.device_utils import resolve_safetensors_device
 
 from ..checkpoint import SafetensorsCheckpoint
@@ -169,7 +169,7 @@ class G05GatedDeltaNet(Qwen3_5GatedDeltaNet):
 
         query, key, value = torch.split(
             mixed_qkv.transpose(1, 2),
-            (self.key_dim, self.key_dim, self.value_dim),
+            [self.key_dim, self.key_dim, self.value_dim],
             dim=-1,
         )
         query = query.reshape(batch_size, sequence_length, self.num_k_heads, self.head_k_dim)
@@ -906,6 +906,8 @@ class G05NativeBackend(nn.Module):
         )
 
         temporal_frequency = tower.config.temporal_freq
+        temporal_pe: Tensor | None
+        temporal_mask: Tensor | None
         if num_frames > 1 and temporal_frequency > 0:
             timesteps = torch.arange(-(num_frames - 1), 1, device=frames.device)
             temporal_pe = _temporal_embedding(timesteps, hidden_states.shape[-1]).to(hidden_states.dtype)
@@ -930,6 +932,7 @@ class G05NativeBackend(nn.Module):
                 and (drop_layer - layer_index) % temporal_frequency == 0
             )
             if use_temporal:
+                assert temporal_pe is not None and temporal_mask is not None
                 hidden_states = self._vision_temporal_block(
                     block,
                     hidden_states,
@@ -1685,10 +1688,12 @@ class G05NativeBackend(nn.Module):
                 positions=positions[..., :prefix],
             )
         loss = sum(loss_dict.values())
+        if not isinstance(loss, Tensor):
+            raise ValueError("G0.5 training computed no loss term.")
         return loss, loss_dict
 
 
-def _native_backend(config: G05Config, checkpoint_dir: str | Path | None) -> nn.Module:
+def _native_backend(config: G05Config, checkpoint_dir: str | Path | None) -> G05NativeBackend:
     """Build the native backend for a policy config."""
     if not config.author_model_config:
         raise ValueError(
@@ -1806,11 +1811,11 @@ class G05Policy(PreTrainedPolicy):
     @classmethod
     def _load_checkpoint(
         cls,
-        model: G05Policy,
+        model: Self,
         checkpoint: SafetensorsCheckpoint,
         map_location: str,
         strict: bool,
-    ) -> G05Policy:
+    ) -> Self:
         """Load the weights from a safetensors file."""
         device = resolve_safetensors_device(map_location)
         state_dict = checkpoint.load_state_dict(device=device, backend="pread")
@@ -1978,7 +1983,7 @@ class G05Policy(PreTrainedPolicy):
         if not self._action_queue:
             output = self.predict_action_chunk(batch, **kwargs)
             chunk, prediction = (
-                (output, None) if isinstance(output, Tensor) else (output[ACTION], output.get(PREDICTION))
+                (output, None) if isinstance(output, Tensor) else (output["action"], output.get("prediction"))
             )
             if chunk.ndim != 3:
                 raise ValueError(f"G0.5 action chunk must be [B,T,D], got {tuple(chunk.shape)}.")

@@ -16,6 +16,7 @@
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import cast
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -237,7 +238,7 @@ class LastLayer(nn.Module):
         if vec.ndim == 2:
             vec = vec[:, None, :]
         s = self.adaLN_modulation[0](vec)
-        shift_w, scale_w = self.adaLN_modulation[1].weight.chunk(2)
+        shift_w, scale_w = cast(nn.Linear, self.adaLN_modulation[1]).weight.chunk(2)
 
         # x = (1 + scale) * self.norm_final(x) + shift
         # using in place ops and avoid materializing full (seq, 2*hidden) projection to reduce memory
@@ -395,6 +396,9 @@ class SingleStreamBlock(nn.Module):
 
 
 class JointSingleSeq(nn.Module):
+    # Set by the policy (`config.gradient_checkpointing`); read with a False default.
+    gradient_checkpointing: bool
+
     def __init__(self, params: JointSingleSeqParams = JointSingleSeqParams()):
         super().__init__()
         self.params = params
@@ -546,7 +550,7 @@ class JointSingleSeq(nn.Module):
         # Propagate the selected attention backend to every block (default: torch SDPA,
         # see _default_attn_mode; "flash" and "cudnn" are opt-in).
         for module in self.modules():
-            if hasattr(module, "attn_mode"):
+            if isinstance(module, (ModeBlock, SingleStreamBlock, JointSingleSeq)):
                 module.attn_mode = params.attn_mode
 
     def _run_block(self, block, *args, **kwargs):
@@ -579,33 +583,36 @@ class JointSingleSeq(nn.Module):
         assert vector.ndim == 2
         batch_size = ctx.shape[0]
 
-        x_by_mod: dict[str, list] = defaultdict(list)
-        ids_by_mod: dict[str, list] = defaultdict(list)
-        ts_by_mod: dict[str, list] = defaultdict(list)
+        x_parts: dict[str, list[Tensor]] = defaultdict(list)
+        ids_parts: dict[str, list[Tensor]] = defaultdict(list)
+        ts_parts: dict[str, list[Tensor]] = defaultdict(list)
         lens_by_mod: dict[str, list] = defaultdict(list)
         names_by_mod: dict[str, list] = defaultdict(list)
         for k, v in self.sequence.items():
             if k not in kwargs:
                 continue
             assert k + "_ids" in kwargs and k + "_timesteps" in kwargs
-            x_by_mod[v].append(kwargs[k])
-            ids_by_mod[v].append(kwargs[k + "_ids"])
-            ts_by_mod[v].append(kwargs[k + "_timesteps"])
+            x_parts[v].append(kwargs[k])
+            ids_parts[v].append(kwargs[k + "_ids"])
+            ts_parts[v].append(kwargs[k + "_timesteps"])
             lens_by_mod[v].append(kwargs[k].shape[1])
             names_by_mod[v].append(k)
 
-        active = list(x_by_mod.keys())
+        active = list(x_parts.keys())
         all_mods = sorted(self.in_channels.keys())
         inactive = [m for m in all_mods if m not in active]
         dummy_len = 2  # attention kernels need >=2
 
-        device = x_by_mod[active[0]][0].device
-        dtype = x_by_mod[active[0]][0].dtype
+        device = x_parts[active[0]][0].device
+        dtype = x_parts[active[0]][0].dtype
+        x_by_mod: dict[str, Tensor] = {}
+        ids_by_mod: dict[str, Tensor] = {}
+        ts_by_mod: dict[str, Tensor] = {}
         for k in all_mods:
             if k in active:
-                x_by_mod[k] = torch.cat(x_by_mod[k], 1)
-                ids_by_mod[k] = torch.cat(ids_by_mod[k], 1)
-                ts_by_mod[k] = torch.cat(ts_by_mod[k], 1)
+                x_by_mod[k] = torch.cat(x_parts[k], 1)
+                ids_by_mod[k] = torch.cat(ids_parts[k], 1)
+                ts_by_mod[k] = torch.cat(ts_parts[k], 1)
             else:
                 x_by_mod[k] = torch.zeros(
                     batch_size,
@@ -663,7 +670,10 @@ class JointSingleSeq(nn.Module):
         for d in range(self.depth):
             for m in all_mods:
                 content_by_mod[m] = self._run_block(
-                    self.content_mode_blocks[m][d], content_by_mod[m], pe_by_mod[m], early_content_mods[m]
+                    cast(nn.ModuleList, self.content_mode_blocks[m])[d],
+                    content_by_mod[m],
+                    pe_by_mod[m],
+                    early_content_mods[m],
                 )
             txt = self._run_block(self.txt_mode_blocks[d], txt, pe_ctx, early_txt_mod)
 
@@ -697,7 +707,10 @@ class JointSingleSeq(nn.Module):
             for d in range(self.depth_late_blocks):
                 for m in all_mods:
                     img_by_mod[m] = self._run_block(
-                        self.late_content_mode_blocks[m][d], img_by_mod[m], pe_by_mod[m], late_content_mods[m]
+                        cast(nn.ModuleList, self.late_content_mode_blocks[m])[d],
+                        img_by_mod[m],
+                        pe_by_mod[m],
+                        late_content_mods[m],
                     )
                 txt = self._run_block(self.late_txt_mode_blocks[d], txt, pe_ctx, late_txt_mod)
 

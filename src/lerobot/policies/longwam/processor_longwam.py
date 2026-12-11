@@ -13,10 +13,13 @@ from lerobot.lerobot_types import EnvTransition, RobotObservation, TransitionKey
 from lerobot.processor import (
     ActionProcessorStep,
     ComplementaryDataProcessorStep,
+    EnvAction,
     ObservationProcessorStep,
+    PolicyAction,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
+    RobotAction,
     TokenizerProcessorStep,
     UnnormalizerProcessorStep,
     load_pretrained_policy_processors,
@@ -164,7 +167,9 @@ class LongWAMActionClamp(ActionProcessorStep):
             return transition
         return super().__call__(transition)
 
-    def action(self, action: torch.Tensor) -> torch.Tensor:
+    def action(self, action: PolicyAction | RobotAction | EnvAction) -> PolicyAction:
+        if not isinstance(action, torch.Tensor):
+            raise TypeError(f"LongWAM action clamp expects a tensor action, got {type(action).__name__}.")
         return action.clamp(-5, 5)
 
     def transform_features(self, features: FeatureMap) -> FeatureMap:
@@ -176,7 +181,9 @@ class LongWAMActionClamp(ActionProcessorStep):
 class LongWAMActionToggle(ActionProcessorStep):
     dimensions: list[int]
 
-    def action(self, action: torch.Tensor) -> torch.Tensor:
+    def action(self, action: PolicyAction | RobotAction | EnvAction) -> PolicyAction:
+        if not isinstance(action, torch.Tensor):
+            raise TypeError(f"LongWAM action toggle expects a tensor action, got {type(action).__name__}.")
         result = action.clone()
         result[..., self.dimensions] = torch.sign(1 - 2 * result[..., self.dimensions])
         return result

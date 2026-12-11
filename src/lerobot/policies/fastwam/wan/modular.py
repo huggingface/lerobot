@@ -17,16 +17,18 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as functional
 from PIL import Image
 
+from .adapters import WanVideoVAE38
 from .components import (
     WAN22_DIFFUSERS_MODEL_ID,
     WAN_T5_TOKENIZER,
+    WanTextEncoder,
     build_wan_tokenizer,
     load_pretrained_wan_text_encoder,
     load_pretrained_wan_vae,
@@ -37,6 +39,7 @@ from .model import sinusoidal_embedding_1d
 from .video_dit import (
     FastWAMAttentionBlock,
     WanContinuousFlowMatchScheduler,
+    WanVideoDiT,
     fastwam_masked_attention,
     gradient_checkpoint_forward,
     modulate,
@@ -282,6 +285,8 @@ class MoTLayer(nn.Module):
     ``forward(mode=...)`` so each enters via ``__call__``.
     """
 
+    _experts: dict[str, nn.Module]
+
     def __init__(
         self,
         blocks: dict[str, nn.Module],
@@ -397,7 +402,7 @@ class MoTLayer(nn.Module):
 
         Returns (q, k, v, residual_x, gate_msa, shift_mlp, scale_mlp, gate_mlp, use_gc).
         """
-        block = self.blocks[name]
+        block = cast(FastWAMAttentionBlock, self.blocks[name])
         expert = self._experts[name]
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self._split_modulation(block, t_mod)
         attn_input = modulate(_apply_block_norm(block, "norm1", x), shift_msa, scale_msa)
@@ -709,7 +714,7 @@ class LiteKVFusion(nn.Module):
 class MoT(nn.Module):
     def __init__(
         self,
-        mixtures: dict[str, nn.Module],
+        mixtures: dict[str, WanVideoDiT | ActionDiT],
         mot_checkpoint_mixed_attn: bool = True,
         lite_kv_fusion: LiteKVFusion | None = None,
         retracted_1d_rope: bool = False,
@@ -728,7 +733,7 @@ class MoT(nn.Module):
                 "Using gradient checkpointing for mixture attention. This will save memory but use more computation."
             )
 
-        first_expert = self.mixtures[self.expert_order[0]]
+        first_expert = mixtures[self.expert_order[0]]
         self.num_layers = len(first_expert.blocks)
         self.num_heads = first_expert.num_heads
         self.attn_head_dim = first_expert.attn_head_dim
@@ -739,9 +744,9 @@ class MoT(nn.Module):
         if self.retracted_1d_rope and lite_kv_fusion is None:
             raise ValueError("`retracted_1d_rope` requires `lite_kv_fusion`.")
         if lite_kv_fusion is not None:
-            if "action" not in self.mixtures:
+            if "action" not in mixtures:
                 raise ValueError("Lite KV-Fusion requires an 'action' expert.")
-            action_expert = self.mixtures["action"]
+            action_expert = mixtures["action"]
             if len(action_expert.blocks) != lite_kv_fusion.num_action_layers:
                 raise ValueError(
                     f"LiteKVFusion was built for {lite_kv_fusion.num_action_layers} action layers, "
@@ -754,7 +759,7 @@ class MoT(nn.Module):
                 )
 
         for name in self.expert_order[1:]:
-            expert = self.mixtures[name]
+            expert = mixtures[name]
             if len(expert.blocks) != self.num_layers and lite_kv_fusion is None:
                 raise ValueError(
                     f"All experts must have same number of layers; got {self.num_layers} and {len(expert.blocks)}"
@@ -775,11 +780,11 @@ class MoT(nn.Module):
                 )
             if bool(getattr(expert, "fp32_attention", True)) != self.fp32_attention:
                 raise ValueError("All experts must use the same `fp32_attention` setting.")
-        self.num_action_layers = len(self.mixtures["action"].blocks)
+        self.num_action_layers = len(mixtures["action"].blocks)
 
         logger.info(f"Initialized MoT with experts: {self.expert_order}, num_layers={self.num_layers}")
         for name in self.expert_order:
-            expert = self.mixtures[name]
+            expert = mixtures[name]
             logger.info(
                 f"  Expert '{name}': num_params={sum(p.numel() for p in expert.parameters()) / 1e9:.2f} B"
             )
@@ -797,11 +802,11 @@ class MoT(nn.Module):
                     # arXiv 2608.02365): action block j lives in layer j for j < L_a, and
                     # deeper layers own only their video block.
                     blocks={
-                        name: self.mixtures[name].blocks[layer_idx]
+                        name: mixtures[name].blocks[layer_idx]
                         for name in self.expert_order
-                        if layer_idx < len(self.mixtures[name].blocks)
+                        if layer_idx < len(mixtures[name].blocks)
                     },
-                    experts={name: self.mixtures[name] for name in self.expert_order},
+                    experts={name: mixtures[name] for name in self.expert_order},
                     num_heads=self.num_heads,
                     attn_head_dim=self.attn_head_dim,
                     fp32_attention=self.fp32_attention,
@@ -811,7 +816,7 @@ class MoT(nn.Module):
             ]
         )
         for name in self.expert_order:
-            expert = self.mixtures[name]
+            expert = mixtures[name]
             kept_blocks = list(expert.blocks)
             del expert._modules["blocks"]
             # Keep an UNREGISTERED reference so the (unused) standalone `expert.forward` and any
@@ -1054,6 +1059,12 @@ class MoT(nn.Module):
 class FastWAM(torch.nn.Module):
     """MoT world model with video/action experts."""
 
+    video_expert: WanVideoDiT
+    action_expert: ActionDiT
+    dit: MoT
+    vae: WanVideoVAE38
+    text_encoder: WanTextEncoder | None
+
     def __init__(
         self,
         video_expert,
@@ -1115,7 +1126,9 @@ class FastWAM(torch.nn.Module):
         self.text_dim = int(text_dim)
         self.proprio_dim = None if proprio_dim is None else int(proprio_dim)
         if self.proprio_dim is not None:
-            self.proprio_encoder = nn.Linear(self.proprio_dim, self.text_dim).to(torch_dtype)
+            self.proprio_encoder: nn.Linear | None = nn.Linear(self.proprio_dim, self.text_dim).to(
+                torch_dtype
+            )
         else:
             self.proprio_encoder = None
 
@@ -1528,7 +1541,7 @@ class FastWAM(torch.nn.Module):
         valid_sum = valid.sum(dim=1).clamp(min=1.0)
         return (video_loss_token * valid).sum(dim=1) / valid_sum
 
-    def _sample_training_targets(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def _sample_training_targets(self, inputs: dict[str, Any]) -> dict[str, torch.Tensor]:
         input_latents = inputs["input_latents"]
         batch_size = input_latents.shape[0]
         action = inputs["action"]
@@ -1560,7 +1573,7 @@ class FastWAM(torch.nn.Module):
             "timestep_action": timestep_action,
         }
 
-    def _run_training_mot(self, inputs: dict[str, torch.Tensor], targets: dict[str, torch.Tensor]):
+    def _run_training_mot(self, inputs: dict[str, Any], targets: dict[str, torch.Tensor]):
         action_context = None if self.world_model_only_conditioning else inputs["context"]
         video_pre = self.video_expert.pre_dit(
             x=targets["latents"],
@@ -2293,44 +2306,6 @@ class FastWAM(torch.nn.Module):
             latents_video[:, :, 0:1] = first_frame_latents.clone()
 
         return self._decode_latents_to_uint8(latents_video, tiled=tiled)
-
-    @torch.no_grad()
-    def infer(
-        self,
-        prompt: str | None,
-        input_image: torch.Tensor,
-        num_frames: int,
-        action: torch.Tensor | None = None,
-        action_horizon: int | None = None,
-        proprio: torch.Tensor | None = None,
-        context: torch.Tensor | None = None,
-        context_mask: torch.Tensor | None = None,
-        negative_prompt: str | None = None,
-        text_cfg_scale: float = 5.0,
-        action_cfg_scale: float = 1.0,
-        num_inference_steps: int = 20,
-        sigma_shift: float | None = None,
-        seed: int | None = None,
-        rand_device: str = "cpu",
-        tiled: bool = False,
-    ):
-        return self.infer_joint(
-            prompt=prompt,
-            input_image=input_image,
-            num_video_frames=num_frames,
-            action_horizon=action_horizon,
-            action=action,
-            proprio=proprio,
-            context=context,
-            context_mask=context_mask,
-            negative_prompt=negative_prompt,
-            text_cfg_scale=text_cfg_scale,
-            num_inference_steps=num_inference_steps,
-            sigma_shift=sigma_shift,
-            seed=seed,
-            rand_device=rand_device,
-            tiled=tiled,
-        )
 
     def forward(self, *args, **kwargs):
         return self.training_loss(*args, **kwargs)

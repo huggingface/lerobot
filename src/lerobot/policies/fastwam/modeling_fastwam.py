@@ -17,14 +17,14 @@ from __future__ import annotations
 import logging
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import torch
 from torch import Tensor
 
 from lerobot.configs import PreTrainedConfig
 from lerobot.lerobot_types import PolicyOutput
-from lerobot.utils.constants import ACTION, OBS_STATE, PREDICTION
+from lerobot.utils.constants import OBS_STATE
 from lerobot.utils.import_utils import require_package
 
 from ..checkpoint import SafetensorsCheckpoint
@@ -169,8 +169,8 @@ class FastWAMPolicy(PreTrainedPolicy):
 
     @classmethod
     def _load_checkpoint(
-        cls, model: FastWAMPolicy, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
-    ) -> FastWAMPolicy:
+        cls, model: Self, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
+    ) -> Self:
         """Shape-aware load that supports cross-embodiment fine-tuning.
 
         `safetensors.load_model(strict=False)` ignores missing/unexpected keys but
@@ -242,7 +242,7 @@ class FastWAMPolicy(PreTrainedPolicy):
     def _encode_prompt_cached(self, prompt: Any) -> tuple[Tensor, Tensor]:
         """Encode `prompt` to `(context, context_mask)`, reusing the cache when the prompt is
         unchanged so UMT5 runs at most once per episode (per distinct task)."""
-        if self._cached_context is None or self._cached_prompt != prompt:
+        if self._cached_context is None or self._cached_context_mask is None or self._cached_prompt != prompt:
             context, context_mask = self.model.encode_prompt(prompt)
             self._cached_prompt = prompt
             self._cached_context = context
@@ -389,7 +389,7 @@ class FastWAMPolicy(PreTrainedPolicy):
             return action
         self._shown_frame = index
         frames = self._chunk_clip[:, index].permute(0, 3, 1, 2)
-        return {ACTION: action, PREDICTION: {"observation": self._split_cameras(frames)}}
+        return PolicyOutput(action=action, prediction={"observation": self._split_cameras(frames)})
 
     def _split_cameras(self, frames: Tensor) -> dict[str, Tensor]:
         """Inverse of the width-wise camera concat in `_stack_video_from_images` (equal widths)."""
@@ -413,6 +413,9 @@ class FastWAMPolicy(PreTrainedPolicy):
         if device is None:
             # PreTrainedConfig.__post_init__ always resolves a device; None here is a programming error.
             raise ValueError("`FastWAMConfig.device` is unset; cannot build the FastWAM core model.")
+        if dtype is None:
+            # FastWAMConfig.__post_init__ rejects a None dtype; None here is a programming error.
+            raise ValueError("`FastWAMConfig.dtype` is unset; cannot build the FastWAM core model.")
         video_dit_config = config.video_dit_config
         action_dit_config = config.action_dit_config
         if video_dit_config is None or action_dit_config is None:

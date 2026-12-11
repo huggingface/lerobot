@@ -101,8 +101,10 @@ class LongWAMPolicy(PreTrainedPolicy):
 
     def _observe(self, batch: dict[str, Tensor]) -> None:
         tokens, mask = batch[OBS_LANGUAGE_TOKENS], batch[OBS_LANGUAGE_ATTENTION_MASK]
-        if self._language_tokens is not None and (
-            not torch.equal(tokens, self._language_tokens) or not torch.equal(mask, self._language_mask)
+        if (
+            self._language_tokens is not None
+            and self._language_mask is not None
+            and (not torch.equal(tokens, self._language_tokens) or not torch.equal(mask, self._language_mask))
         ):
             self.reset()
         if self._language_tokens is None:

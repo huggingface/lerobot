@@ -63,7 +63,7 @@ class WanTextEncoder(torch.nn.Module):
         dtype: torch.dtype = torch.bfloat16,
         device: str | torch.device | None = None,
         *,
-        pretrained: torch.nn.Module,
+        pretrained: UMT5EncoderModel,
     ) -> None:
         super().__init__()
         # UMT5-XXL is a fixed pretrained encoder — never trained from scratch, so a real

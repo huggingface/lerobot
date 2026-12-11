@@ -10,6 +10,8 @@ import torch.nn as nn
 
 
 class PositionalEncoding(nn.Module):
+    pos_enc: torch.Tensor
+
     def __init__(self, model_dim: int, max_len: int = 5000):
         super().__init__()
         pe = torch.zeros(max_len, model_dim)
@@ -25,6 +27,11 @@ class PositionalEncoding(nn.Module):
 
 
 class Fixed3DPositionalEncoding(nn.Module):
+    pe_t: torch.Tensor
+    pe_h: torch.Tensor
+    pe_w: torch.Tensor
+    pos_embed: torch.Tensor
+
     def __init__(
         self,
         embed_dim: int,
@@ -83,6 +90,10 @@ class Fixed3DPositionalEncoding(nn.Module):
 
 
 class Fixed2DPositionalEncoding(nn.Module):
+    pe_h: torch.Tensor
+    pe_w: torch.Tensor
+    pos_embed: torch.Tensor
+
     def __init__(self, embed_dim: int, height: int, width: int, uniform_power: bool = False):
         super().__init__()
         self.embed_dim = embed_dim
