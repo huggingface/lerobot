@@ -175,6 +175,7 @@ if TYPE_CHECKING or _transformers_available:
 
     from .molmoact2_hf_model.configuration_molmoact2 import MolmoAct2Config as HFMolmoAct2Config
     from .molmoact2_hf_model.modeling_molmoact2 import (
+        ActionExpert,
         ActionExpertRMSNorm,
         MolmoAct2ForConditionalGeneration,
         MolmoAct2RMSNorm,
@@ -183,6 +184,7 @@ if TYPE_CHECKING or _transformers_available:
 else:
     SAFE_WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
     SAFE_WEIGHTS_NAME = "model.safetensors"
+    ActionExpert = None
     ActionExpertRMSNorm = None
     HFMolmoAct2Config = None
     MolmoAct2ForConditionalGeneration = None
@@ -769,7 +771,7 @@ class MolmoAct2Policy(PreTrainedPolicy):
     def _rtc_enabled(self) -> bool:
         return self.config.rtc_config is not None and self.config.rtc_config.enabled
 
-    def _action_expert(self) -> torch.nn.Module:
+    def _action_expert(self) -> ActionExpert:
         return self._backbone()._require_action_expert()
 
     def _enable_gradient_checkpointing(self) -> None:
@@ -1300,7 +1302,7 @@ class MolmoAct2Policy(PreTrainedPolicy):
         return layer_outputs[output_idx], layer_outputs[output_idx + 1]
 
     @staticmethod
-    def _action_time_conditioning(action_expert: torch.nn.Module, timesteps: Tensor) -> Tensor:
+    def _action_time_conditioning(action_expert: ActionExpert, timesteps: Tensor) -> Tensor:
         time_conditioning = getattr(action_expert, "_time_conditioning", None)
         if callable(time_conditioning):
             return time_conditioning(timesteps)
@@ -2028,7 +2030,7 @@ class MolmoAct2Policy(PreTrainedPolicy):
                     noise=noise,
                 )
             else:
-                generation_kwargs: dict[str, Tensor] = {}
+                generation_kwargs: dict[str, Tensor | None] = {}
                 # LeRobot checkpoints record their actual training action mode
                 # in the outer policy config, while their immutable HF base can
                 # still say ``both``.  Reuse the continuous training mask at

@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -31,10 +32,7 @@ from lerobot.utils.import_utils import _transformers_available, require_package
 
 from ..checkpoint import SafetensorsCheckpoint
 from ..chunk import ChunkPolicySpec
-from ..pretrained import (
-    PreTrainedPolicy,
-    T,
-)
+from ..pretrained import PreTrainedPolicy
 from ..utils import (
     log_model_loading_keys,
     populate_queues,
@@ -73,6 +71,8 @@ class VLAJEPAModel(nn.Module):
       - state: Tensor [B, 1, state_dim] (optional)
       - action_is_pad: Tensor [B, T] (optional)
     """
+
+    _action_token_ids_t: Tensor
 
     def __init__(self, config: VLAJEPAConfig) -> None:
         super().__init__()
@@ -348,6 +348,8 @@ class VLAJEPAModel(nn.Module):
         )
 
         if self.config.enable_world_model and videos is not None:
+            if action_tokens is None:
+                raise RuntimeError("The world model needs the action token hidden states.")
             wm_loss = self._world_model_loss(videos, action_tokens, reduction=reduction)
         else:
             zero_shape = (embodied_action_tokens.shape[0],) if reduction == "none" else ()
@@ -506,13 +508,13 @@ class VLAJEPAPolicy(PreTrainedPolicy):
             resized = []
             for v in views:
                 if tuple(v.shape[-2:]) != target_hw:
-                    b, t, c = v.shape[0], v.shape[1], v.shape[2]
+                    b, frames_per_view, c = v.shape[0], v.shape[1], v.shape[2]
                     v = F.interpolate(
-                        v.reshape(b * t, c, v.shape[3], v.shape[4]).float(),
+                        v.reshape(b * frames_per_view, c, v.shape[3], v.shape[4]).float(),
                         size=target_hw,
                         mode="bilinear",
                         align_corners=False,
-                    ).reshape(b, t, c, target_hw[0], target_hw[1])
+                    ).reshape(b, frames_per_view, c, target_hw[0], target_hw[1])
                 resized.append(v)
             inputs["videos"] = self.model.qwen.to_pixel_values(torch.stack(resized, dim=1))
 
@@ -546,7 +548,7 @@ class VLAJEPAPolicy(PreTrainedPolicy):
         logs["loss"] = total_loss.detach().mean().item()
         return total_loss, logs
 
-    def get_optim_params(self) -> dict:
+    def get_optim_params(self) -> Iterator[nn.Parameter]:
         return self.model.parameters()
 
     @torch.no_grad()
@@ -577,8 +579,8 @@ class VLAJEPAPolicy(PreTrainedPolicy):
 
     @classmethod
     def _load_checkpoint(
-        cls, model: T, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
-    ) -> T:
+        cls, model: Self, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
+    ) -> Self:
         reinit_prefixes = model.config.reinit_modules
         if not reinit_prefixes:
             return super()._load_checkpoint(model, checkpoint, map_location, strict)
