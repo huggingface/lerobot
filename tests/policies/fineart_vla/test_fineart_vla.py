@@ -19,6 +19,7 @@
 import json
 import shutil
 from dataclasses import asdict, dataclass
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import draccus
@@ -37,8 +38,13 @@ from lerobot.policies import (  # noqa: E402
     make_policy_config,
     make_pre_post_processors,
 )
+from lerobot.policies.common.flow_matching import (  # noqa: E402
+    FlowConvention,
+    make_flow_matching_inputs,
+)
 from lerobot.policies.fineart_vla.modeling_fineart_vla import (  # noqa: E402
     FineARTVLAPolicy,
+    FineARTVLAPytorch,
     _get_loc_tokenizer,
 )
 from lerobot.policies.fineart_vla.processor_fineart_vla import (  # noqa: E402
@@ -329,6 +335,120 @@ def test_forward_matches_pi05_when_language_losses_are_off():
         # A failure must not leave 13 GB of weights on the GPU for the tests that run after it.
         del pi05, fineart
         torch.cuda.empty_cache()
+
+
+@pytest.fixture
+def flow_model():
+    """Exercise the training paths with a trainable projection and no pretrained backbone."""
+    model = FineARTVLAPytorch.__new__(FineARTVLAPytorch)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(chunk_size=2, knowledge_insulation=False)
+    model.gradient_checkpointing_enabled = False
+    model.action_out_proj = torch.nn.Linear(3, 3)
+    with torch.no_grad():
+        model.action_out_proj.weight.copy_(torch.eye(3) * 0.25)
+        model.action_out_proj.bias.fill_(0.1)
+    backbone = MagicMock()
+    backbone.paligemma.model.language_model.layers[0].self_attn.q_proj.weight = torch.empty(())
+    backbone.forward.side_effect = lambda **kwargs: (kwargs["inputs_embeds"], None)
+    model.paligemma_with_expert = backbone
+    prefix = torch.zeros(2, 1, 3)
+    prefix_pad = torch.ones(2, 1, dtype=torch.bool)
+    model.embed_prefix = MagicMock(return_value=(prefix, prefix_pad, torch.zeros_like(prefix_pad)))
+
+    def embed_suffix(x_t, time):
+        pad = torch.ones(x_t.shape[:2], dtype=torch.bool)
+        att = torch.zeros_like(pad)
+        att[:, 0] = True
+        return x_t, pad, att, time[:, None]
+
+    model.embed_suffix = MagicMock(side_effect=embed_suffix)
+    model._prepare_attention_masks_4d = MagicMock(side_effect=lambda mask, **kwargs: mask[:, None])
+    return model
+
+
+def test_flow_forward_loss_and_gradients(flow_model):
+    actions = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3).requires_grad_()
+    noise = torch.ones_like(actions)
+    time = torch.tensor([0.25, 0.75])
+    x_t, target, _ = make_flow_matching_inputs(actions, noise, time, convention=FlowConvention.NOISE_AT_ONE)
+
+    loss = flow_model([], [], None, None, actions, noise, time)
+
+    embedded_x, embedded_time = flow_model.embed_suffix.call_args.args
+    torch.testing.assert_close(embedded_x, x_t)
+    assert embedded_time is time
+    expected = torch.nn.functional.mse_loss(target, flow_model.action_out_proj(x_t), reduction="none")
+    torch.testing.assert_close(loss, expected)
+    loss.mean().backward()
+    assert actions.grad is not None and actions.grad.isfinite().all() and actions.grad.abs().sum() > 0
+    grad = flow_model.action_out_proj.weight.grad
+    assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("num_repeats", [1, 3])
+def test_fused_flow_loss_preserves_draw_order_and_gradients(flow_model, num_repeats):
+    actions = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3).requires_grad_()
+    noise = torch.arange(num_repeats * 12, dtype=torch.float32).reshape(-1, 2, 3) / 7
+    time = torch.linspace(0.1, 0.9, num_repeats * 2)
+    flow_model.sample_noise = MagicMock(return_value=noise)
+    flow_model.sample_time = MagicMock(return_value=time)
+    policy = FineARTVLAPolicy.__new__(FineARTVLAPolicy)
+    torch.nn.Module.__init__(policy)
+    policy.model = flow_model
+    policy.config = SimpleNamespace(
+        chunk_size=2,
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(2,))},
+        use_manual_attention=False,
+        use_flex_attention=False,
+    )
+    policy._flow_block_diag = torch.block_diag(*[torch.ones(2, 2, dtype=torch.bool)] * num_repeats)
+    prefix, pad, att = flow_model.embed_prefix()
+    path = policy._combined_prefix_and_flow if num_repeats == 1 else policy._amortized_prefix_and_flow
+    kwargs = {} if num_repeats == 1 else {"num_repeats": num_repeats}
+
+    prefix_out, loss = path(actions, prefix, pad, att, 1, 0, None, reduction="none", **kwargs)
+
+    assert prefix_out is prefix
+    flow_model.sample_noise.assert_called_once_with((num_repeats * 2, 2, 3), actions.device)
+    flow_model.sample_time.assert_called_once_with(num_repeats * 2, actions.device)
+    x_t, target, _ = make_flow_matching_inputs(
+        actions.repeat(num_repeats, 1, 1), noise, time, convention=FlowConvention.NOISE_AT_ONE
+    )
+    embedded_x, embedded_time = flow_model.embed_suffix.call_args.args
+    torch.testing.assert_close(embedded_x, x_t)
+    assert embedded_time is time
+    # Select each sample's draws explicitly, independently of the production view/transpose.
+    expected_suffix = torch.stack([torch.cat(list(x_t[i::2]), dim=0) for i in range(2)])
+    actual_suffix = flow_model.paligemma_with_expert.forward.call_args.kwargs["inputs_embeds"][1]
+    torch.testing.assert_close(actual_suffix, expected_suffix)
+    per_draw = torch.nn.functional.mse_loss(target, flow_model.action_out_proj(x_t), reduction="none")
+    expected = torch.stack([per_draw[i::2, :, :2].mean() for i in range(2)])
+    torch.testing.assert_close(loss, expected)
+    _, masked_loss = path(
+        actions, prefix, pad, att, 1, 0, torch.tensor([True, False]), reduction="mean", **kwargs
+    )
+    torch.testing.assert_close(masked_loss, expected[0])
+    loss.mean().backward()
+    assert actions.grad is not None and actions.grad.isfinite().all() and actions.grad.abs().sum() > 0
+    grad = flow_model.action_out_proj.weight.grad
+    assert grad is not None and grad.isfinite().all() and grad[:2].abs().sum() > 0
+    assert torch.count_nonzero(grad[2]) == 0  # Padded action dimensions do not contribute to the loss.
+
+
+@pytest.mark.parametrize("input_name", ["prefix_mask", "states", "state_masks"])
+def test_flow_forward_routes_optional_inputs_to_pi05(flow_model, monkeypatch, input_name):
+    parent_forward = MagicMock(return_value=torch.tensor(0.5))
+    monkeypatch.setattr("lerobot.policies.pi05.modeling_pi05.PI05Pytorch.forward", parent_forward)
+    args = ([], [], None, None, torch.zeros(2, 2, 3), torch.ones(2, 2, 3), torch.ones(2))
+    optional = dict.fromkeys(("prefix_mask", "states", "state_masks"))
+    optional[input_name] = torch.ones(2, 2, dtype=torch.bool)
+
+    assert flow_model(*args, **optional) is parent_forward.return_value
+
+    parent_forward.assert_called_once_with(*args, **optional)
+    flow_model.embed_prefix.assert_not_called()
+    flow_model.embed_suffix.assert_not_called()
 
 
 class _TinyPolicy(torch.nn.Module):
