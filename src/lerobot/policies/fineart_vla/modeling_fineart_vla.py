@@ -48,6 +48,7 @@ from lerobot.utils.import_utils import (
 )
 
 from ..checkpoint import SafetensorsCheckpoint
+from ..common.checkpoint import building_on_meta
 from ..common.vla_utils import make_att_2d_masks
 from ..pi05.modeling_pi05 import (
     PI05Policy,
@@ -64,7 +65,7 @@ from .processor_fineart_vla import (  # noqa: F401
 if TYPE_CHECKING or _transformers_available:
     from transformers import AutoTokenizer
 
-    from ..pi_gemma import sdpa_attention_forward
+    from ..pi_gemma import finalize_pi_gemma_load, materialize_pi_gemma_buffers, sdpa_attention_forward
 else:
     AutoTokenizer = None
     sdpa_attention_forward = None
@@ -730,10 +731,28 @@ class FineARTVLAPolicy(PI05Policy):
     name = "fineart_vla"
     model_class = FineARTVLAPytorch
     use_native_pretrained_loader = True
+    _supports_meta_load = True
+
+    @classmethod
+    def _read_native_meta_checkpoint(cls, checkpoint: SafetensorsCheckpoint) -> dict[str, Tensor] | None:
+        # The existing loader owns the PI0.5/OpenPI conversion path.
+        if any(not name.startswith("model.") for name in checkpoint.keys()):  # noqa: SIM118
+            return None
+        return super()._read_native_meta_checkpoint(checkpoint)
+
+    def _materialize_meta_buffers(self) -> None:
+        materialize_pi_gemma_buffers(self)
+
+    def _finalize_meta_load(self) -> None:
+        finalize_pi_gemma_load(self)
 
     def __init__(self, config: FineARTVLAConfig, **kwargs: Any) -> None:
         # Patch before constructing Gemma/SigLIP layers; the operation is optional and idempotent.
         if config.use_liger_kernels:
+            if building_on_meta():
+                raise NotImplementedError(
+                    "Empty FineART-VLA construction requires unpatched Transformers kernels"
+                )
             _enable_hf_kernels()
         super().__init__(config, **kwargs)
 
