@@ -16,7 +16,7 @@
 
 import torch
 
-from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.configs import FeatureType, PolicyFeature
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.utils.constants import ACTION, OBS_STATE
@@ -53,6 +53,7 @@ def test_act_inference_can_be_captured_in_a_cuda_graph():
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = policy.predict_action_chunk(batch)
+        captured.zero_()
         graph.replay()
         torch.cuda.synchronize()
 
