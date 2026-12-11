@@ -2205,10 +2205,13 @@ class LingbotVLAV2Policy(PreTrainedPolicy):
 
         dims = (1, 2) if reduction == "none" else None
         joint_mask = batch.get("joint_mask")
-        if joint_mask is not None:
-            loss_vla = (losses * joint_mask).sum(dim=dims) / joint_mask.sum(dim=dims).clamp(min=1)
-        else:
-            loss_vla = losses[:, :, :action_dim].mean(dim=dims)
+        if joint_mask is None:
+            joint_mask = torch.zeros_like(losses)
+            joint_mask[..., :action_dim] = 1
+        if (action_is_pad := batch.get(f"{ACTION}_is_pad")) is not None:
+            # Steps past the episode end repeat the last action: keep them out of the loss.
+            joint_mask = joint_mask * ~action_is_pad.bool()[..., None]
+        loss_vla = (losses * joint_mask).sum(dim=dims) / joint_mask.sum(dim=dims).clamp(min=1)
 
         loss_dict: dict = {
             "l1_loss" if self.config.loss_type == "L1_fm" else "l2_loss": loss_vla.mean().item()

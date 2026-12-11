@@ -202,9 +202,10 @@ class XVLAModel(nn.Module):
         domain_id: torch.LongTensor,
         proprio: torch.Tensor,
         action: torch.Tensor,
+        action_is_pad: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """
-        Forward pass for the XVLA model.
+        Forward pass for the XVLA model. Steps flagged in ``action_is_pad`` (``[B, T]``) are left out of the loss.
         """
         target_dtype = self.config.dtype
         image_input = image_input.to(dtype=target_dtype)
@@ -229,6 +230,10 @@ class XVLAModel(nn.Module):
             proprio=proprio_m,
             **enc,
         )
+        if action_is_pad is not None:
+            # Every action-space loss is a mean over steps, so keeping only the valid ones masks them all.
+            valid = ~action_is_pad.to(device=action.device, dtype=torch.bool)
+            pred_action, action = pred_action[valid][None], action[valid][None]
         return self.action_space.compute_loss(pred_action, action)
 
     @torch.no_grad()
@@ -435,7 +440,7 @@ class XVLAPolicy(PreTrainedPolicy):
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
         inputs = self._build_model_inputs(batch)
         targets = self._prepare_action_targets(batch)
-        losses = self.model(action=targets, **inputs)
+        losses = self.model(action=targets, action_is_pad=batch.get(f"{ACTION}_is_pad"), **inputs)
         total_loss = sum(losses.values())
 
         log_dict = {k: v.detach().item() for k, v in losses.items()}
