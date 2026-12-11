@@ -60,6 +60,7 @@ from ..common.flow_matching import (
     sample_time_beta,
 )
 from ..common.vla_utils import (
+    can_compile_pi_model,
     clone_past_key_values,
     create_sinusoidal_pos_embedding,
     make_att_2d_masks,
@@ -677,7 +678,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.gradient_checkpointing_enabled = False
 
         # Compile model if requested
-        if config.compile_model:
+        if config.compile_model and can_compile_pi_model(config.device):
             self.sample_actions = torch.compile(self.sample_actions, mode=config.compile_mode)
             # Also compile the main forward pass used during training
             self.forward = torch.compile(self.forward, mode=config.compile_mode)  # type: ignore[method-assign]
