@@ -572,11 +572,12 @@ def test_training_inputs_are_the_encoded_chunk_with_pooled_padding(offline_compo
         torch.testing.assert_close(captured["action"], expected, rtol=0, atol=0)
         # 8 steps -> 2 tokens of 4 steps; a token is padding if any of its steps is.
         assert captured["action_is_pad"].tolist() == [[False, False], [False, True]]
-        # The video side is FastWAM's: frames in the model dtype mapped to [-1, 1], no `image_is_pad` derived.
+        # The video side is FastWAM's: frames in the model dtype mapped to [-1, 1], and `image_is_pad` built from
+        # the cameras' `*_is_pad` flags, so padded frames drop out of the video loss.
         frames = torch.cat([batch["observation.images.image"], batch["observation.images.image2"]], dim=-1)
         pixels = frames.permute(0, 2, 1, 3, 4).to(dtype) * 2.0 - 1.0
         torch.testing.assert_close(policy.model.vae.seen[-1], pixels, rtol=0, atol=0)
-        assert captured["image_is_pad"] is None
+        assert captured["image_is_pad"].tolist() == [[False] * 5, [False] * 4 + [True]]
 
 
 def test_training_loss_is_deterministic_and_supports_per_sample_reduction(offline_components):
