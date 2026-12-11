@@ -34,7 +34,7 @@ import logging
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import torch
 from torch import Tensor, nn
@@ -49,6 +49,7 @@ from .f3 import (
     VEC_DIM,
     JointSingleSeq,
     JointSingleSeqParams,
+    Qwen3VLEmbedder,
     action_dit_params,
     batched_prc_audio,
     batched_prc_vid,
@@ -84,7 +85,7 @@ class FrozenComponents:
     """
 
     video_vae: Any
-    text_encoder: nn.Module
+    text_encoder: Qwen3VLEmbedder
 
     def __post_init__(self) -> None:
         for module in self.modules():
@@ -192,7 +193,7 @@ class Flux3Policy(PreTrainedPolicy):
         """Frozen Video VAE (needs NATTEN). Tests replace this hook with a shape-compatible fake."""
         return load_video_vae(config.video_vae_id, device="cpu", compile_model=config.compile_model)
 
-    def _build_text_encoder(self, config: Flux3Config) -> nn.Module:
+    def _build_text_encoder(self, config: Flux3Config) -> Qwen3VLEmbedder:
         """Load the frozen Qwen3-VL text encoder."""
         return load_text_encoder(
             config.text_encoder_id,
@@ -258,8 +259,8 @@ class Flux3Policy(PreTrainedPolicy):
 
     @classmethod
     def _load_checkpoint(
-        cls, model: Flux3Policy, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
-    ) -> Flux3Policy:
+        cls, model: Self, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
+    ) -> Self:
         """Strict restore after stream filtering; ``strict=False`` permits fresh embodiment heads only."""
         expected = model.state_dict()
         head_prefixes = tuple(f"dit.{n}." for n in fresh_module_names(model.modality))
@@ -303,9 +304,10 @@ class Flux3Policy(PreTrainedPolicy):
             )
         fresh_missing = expected.keys() - state.keys()
         if fresh_missing:
+            # `JointSingleSeq.emb_in` holds one `nn.Linear` per content stream.
             emb, emb_cond = (
-                model.dit.emb_in[model.modality].weight,
-                model.dit.emb_in[f"{model.modality}_cond"].weight,
+                cast(nn.Linear, model.dit.emb_in[model.modality]).weight,
+                cast(nn.Linear, model.dit.emb_in[f"{model.modality}_cond"]).weight,
             )
             fresh = fresh_head_state_dict(
                 emb.shape[0], model.modality, emb.shape[1], model.config.head_init_seed, emb_cond.shape[1]
@@ -455,7 +457,7 @@ class Flux3Policy(PreTrainedPolicy):
         loss: Tensor | float = 0.0
         mse = torch.zeros(2, device=device)
         augment = self.training and cfg.augment
-        camera_hw = tuple(cams.shape[-2:])
+        camera_hw = (int(cams.shape[-2]), int(cams.shape[-1]))
         for idxs in groups.values():
             nb = len(idxs)
             videos = torch.stack(
@@ -503,6 +505,8 @@ class Flux3Policy(PreTrainedPolicy):
             w = nb / total
             loss = loss + losses["loss"] * w
             mse += torch.stack((losses["video_mse"], losses["action_mse"])).detach() * w
+        if not isinstance(loss, Tensor):
+            raise ValueError("flux3 training kept windows but computed no loss.")
         video_mse, action_mse = mse.tolist()
         return loss, {"video_mse": video_mse, "action_mse": action_mse, "n_valid_windows": total}
 

@@ -169,7 +169,9 @@ class EncoderStage(nn.Module):
 
     def forward(self, hidden: Tensor) -> Tensor:
         unit = self.residual
-        hidden = unit.shortcut(hidden) + unit.projection(functional.elu(unit.conv(functional.elu(hidden))))
+        hidden = unit["shortcut"](hidden) + unit["projection"](
+            functional.elu(unit["conv"](functional.elu(hidden)))
+        )
         return self.downsample(functional.elu(hidden))
 
 
@@ -186,6 +188,9 @@ class CausalConv1d(nn.Conv1d):
 class MultiScaleFSQ(nn.Module):
     """Residual FSQ at several time scales. Tokens are ordered by the first latent they cover, so a prefix
     of whole latents decodes on its own."""
+
+    levels: Tensor
+    basis: Tensor
 
     def __init__(self, latent_dim: int, levels: list[int], scales: list[int], latents: int) -> None:
         super().__init__()
@@ -236,11 +241,13 @@ class MultiScaleFSQ(nn.Module):
 
 
 class ActionDecoder(nn.Module):
+    condition_id: Tensor
+
     def __init__(self, config: dict[str, Any], latent_dim: int, values_per_latent: int, latents: int) -> None:
         super().__init__()
         dim, groups, conditions = config["dim"], config["group_norm_groups"], config["condition_embeddings"]
         self.embed = CausalConv1d(latent_dim, dim, 7)
-        blocks = [ResnetBlock(dim, groups) for _ in range(4)]
+        blocks: list[nn.Module] = [ResnetBlock(dim, groups) for _ in range(4)]
         blocks.insert(2, CausalSelfAttention(dim, groups, config["attention_context"], latents))
         self.temporal_blocks = nn.Sequential(*blocks)
         self.temporal_norm = PerTimeGroupNorm(groups, dim, eps=1e-6)
@@ -274,6 +281,8 @@ class ResnetBlock(nn.Module):
 
 class CausalSelfAttention(nn.Module):
     """Attention over the current and a window of earlier latents."""
+
+    allowed: Tensor
 
     def __init__(self, channels: int, groups: int, context: int, latents: int) -> None:
         super().__init__()

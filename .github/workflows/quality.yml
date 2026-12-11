@@ -56,8 +56,36 @@ jobs:
 
       - name: Run pre-commit hooks
         uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd  # v3.0.1
+        env:
+          # The mypy hook needs the project environment: it runs in the mypy job below.
+          SKIP: mypy
         with:
           extra_args: --all-files --show-diff-on-failure --color=always
+
+  # This job runs the mypy pre-commit hook in the locked project environment, so torch is typed as installed.
+  mypy:
+    permissions:
+      contents: read
+    name: Run Static Type Checks (mypy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup uv and Python
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990  # v8.3.2
+        with:
+          enable-cache: true
+          version: "0.11.30"
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --locked --extra dev --extra rustypot-dep --extra pyzmq-dep
+
+      - name: Run mypy
+        run: uv run --no-sync pre-commit run mypy --all-files --color=always
 
   # This job runs the examples in our docstrings and validates the doctest allowlist.
   # See docs/source/writing_docstrings.mdx for the standard these enforce.

@@ -459,7 +459,8 @@ def make_policy(
 
     if pretrained_path is not None:
         cfg.pretrained_path = parent_path
-        base_policy = policy.get_base_model() if hasattr(policy, "get_base_model") else policy
+        get_base_model = getattr(policy, "get_base_model", None)  # a PEFT-wrapped policy
+        base_policy = get_base_model() if get_base_model is not None else policy
         base_policy.config.pretrained_path = parent_path
 
     policy.to(cfg.device)

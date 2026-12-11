@@ -218,9 +218,7 @@ def relative_eef_to_absolute(action: np.ndarray, reference_state: np.ndarray) ->
     return out.astype(np.float32)
 
 
-def infer_n1_7_batch_size_and_device(
-    obs: dict[str, Any], action: torch.Tensor | None
-) -> tuple[int, torch.device]:
+def infer_n1_7_batch_size_and_device(obs: dict[str, Any], action: object) -> tuple[int, torch.device]:
     for value in list(obs.values()) + [action]:
         if isinstance(value, torch.Tensor):
             return value.shape[0], value.device

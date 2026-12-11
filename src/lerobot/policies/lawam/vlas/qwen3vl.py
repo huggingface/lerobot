@@ -20,7 +20,7 @@ import logging
 
 import torch
 import torch.nn as nn
-from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
+from transformers import AutoConfig, AutoProcessor, PreTrainedModel, Qwen3VLForConditionalGeneration
 
 from lerobot.utils.hub import split_hub_reference
 
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 def load_qwen3vl(
     model_id: str,
     dtype: torch.dtype = torch.bfloat16,
-) -> tuple[nn.Module, AutoProcessor]:
+) -> tuple[Qwen3VLForConditionalGeneration, AutoProcessor]:
     repo_id, revision = split_hub_reference(model_id)
     config = AutoConfig.from_pretrained(repo_id, revision=revision, code_revision=revision)
     if config.model_type != "qwen3_vl":
@@ -108,7 +108,7 @@ def unfreeze_last_n_llm_layers(vlm: nn.Module, num_layers: int) -> None:
 
 
 def freeze_qwen3vl(
-    vlm: nn.Module,
+    vlm: PreTrainedModel,
     *,
     freeze_vision_backbone: bool,
     freeze_llm_backbone: bool,

@@ -332,7 +332,9 @@ class WallXPromptProcessorStep(ComplementaryDataProcessorStep):
             prompts = []
             for index, task in enumerate(tasks):
                 frame_index = (
-                    frame_indices[index] if isinstance(frame_indices, list | torch.Tensor) else frame_indices
+                    int(frame_indices[index])
+                    if isinstance(frame_indices, list | torch.Tensor)
+                    else frame_indices
                 )
                 text, _ = get_wallx_normal_text(
                     {"instruction": task},

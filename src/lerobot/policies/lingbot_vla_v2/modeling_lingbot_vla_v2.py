@@ -27,7 +27,6 @@ from huggingface_hub import hf_hub_download
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from transformers import AutoConfig, PretrainedConfig, PreTrainedModel
-from transformers.cache_utils import Cache
 from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb
 
@@ -221,8 +220,8 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
 
     def get_image_features(
         self,
-        pixel_values: torch.FloatTensor,
-        image_grid_thw: torch.LongTensor,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
     ):
         precompute_grid_thw = self.config.precompute_grid_thw
         # Hoist the host-syncing grid preprocess when (a) the precompute flag wants it
@@ -270,7 +269,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         deepstack_image_embeds = [torch.stack(chunks, dim=0) for chunks in deepstack_chunks]
         return image_embeds, deepstack_image_embeds
 
-    def embed_image(self, image: torch.Tensor, image_grid_thw: torch.LongTensor):
+    def embed_image(self, image: torch.Tensor, image_grid_thw: torch.Tensor):
         return self.get_image_features(
             image,
             image_grid_thw=image_grid_thw,
@@ -323,7 +322,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         layer_idx: int,
-        past_key_values: list[torch.FloatTensor] | Cache | None = None,
+        past_key_values: dict[int, dict[str, torch.Tensor]] | None = None,
         use_cache: bool | None = None,
         fill_kv_cache: bool | None = None,
     ):
@@ -359,12 +358,12 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
     def forward(
         self,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        past_key_values: list[torch.FloatTensor] | Cache | None = None,
-        inputs_embeds: list[torch.FloatTensor] | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: dict[int, dict[str, torch.Tensor]] | None = None,
+        inputs_embeds: list[torch.Tensor | None] | None = None,
         use_cache: bool | None = None,
         fill_kv_cache: bool | None = None,
-        ada_cond: list[torch.FloatTensor] | None = None,
+        ada_cond: torch.Tensor | None = None,
         visual_pos_masks: torch.Tensor | None = None,
         deepstack_visual_embeds: list[torch.Tensor] | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -415,7 +414,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             )
             router_logits_list.extend(layer_router_logits)
 
-        outputs_embeds: list[torch.FloatTensor | None] = []
+        outputs_embeds: list[torch.Tensor | None] = []
         for i, hidden_states in enumerate(inputs_embeds):
             if hidden_states is None:
                 outputs_embeds.append(None)
@@ -987,7 +986,7 @@ class FlowMatchingV2(FlowMatchingV1):
         image_grid_thw=None,
         collect_metrics=True,
         align_targets=None,
-    ) -> Tensor:
+    ) -> tuple[Tensor, Tensor | int, Tensor, dict[str, Tensor], dict]:
         dtype = state.dtype
         device = state.device
         if noise is None:
@@ -1985,7 +1984,7 @@ class DistillationTeachers:
             video.periods.data, video.periods_t.data = (p.to(device) for p in periods)  # RoPE stays fp32
             self.video = video
 
-    def _load_depth(self, cls: type[nn.Module], key: str, dtype: torch.dtype) -> nn.Module:
+    def _load_depth[ModuleT: nn.Module](self, cls: type[ModuleT], key: str, dtype: torch.dtype) -> ModuleT:
         """On CUDA, store Linear/Conv2d weights in the dtype their autocast region already computes in
         (same targets, about half the teacher memory); norms and position embeddings stay fp32."""
         model = load_depth_teacher(cls, _teacher_file(self.params, key)).eval()

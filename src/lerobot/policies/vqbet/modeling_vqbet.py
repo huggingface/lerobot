@@ -19,7 +19,7 @@
 import warnings
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Unpack, cast
 
 import einops
 import numpy as np
@@ -30,7 +30,7 @@ from torch import Tensor, nn
 
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
-from ..pretrained import PreTrainedPolicy
+from ..pretrained import ActionSelectKwargs, PreTrainedPolicy
 from ..utils import get_device_from_parameters, get_output_shape, populate_queues
 from .configuration_vqbet import VQBeTConfig
 from .vqbet_utils import GPT, ResidualVQ
@@ -118,13 +118,13 @@ class VQBeTPolicy(PreTrainedPolicy):
         }
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor]) -> Tensor:
+    def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
         batch = {k: torch.stack(list(self._queues[k]), dim=1) for k in batch if k in self._queues}
         actions = self.vqbet(batch, rollout=True)[:, : self.config.action_chunk_size]
         return actions
 
     @torch.no_grad()
-    def select_action(self, batch: dict[str, Tensor]) -> Tensor:
+    def select_action(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
         """Select a single action given environment observations.
 
         This method wraps `select_actions` in order to return one action at a time for execution in the
@@ -203,6 +203,8 @@ class SpatialSoftmax(nn.Module):
     provide num_kp != None to control the number of keypoints. This is achieved by a first applying a learnable
     linear mapping (in_channels, H, W) -> (num_kp, H, W).
     """
+
+    pos_grid: Tensor
 
     def __init__(self, input_shape, num_kp=None):
         """
@@ -311,6 +313,8 @@ class VQBeTModel(nn.Module):
                                                       ONLY this chunk is used in rollout!
     """
 
+    select_target_actions_indices: Tensor
+
     def __init__(self, config: VQBeTConfig):
         super().__init__()
         self.config = config
@@ -360,11 +364,13 @@ class VQBeTModel(nn.Module):
         rgb_tokens = self.rgb_feature_projector(
             img_features
         )  # (batch, obs_step, number of different cameras, projection dims)
-        input_tokens = [rgb_tokens[:, :, i] for i in range(rgb_tokens.size(2))]
-        input_tokens.append(self.state_projector(batch[OBS_STATE]))  # (batch, obs_step, projection dims)
-        input_tokens.append(einops.repeat(self.action_token, "1 1 d -> b n d", b=batch_size, n=n_obs_steps))
+        input_token_list = [rgb_tokens[:, :, i] for i in range(rgb_tokens.size(2))]
+        input_token_list.append(self.state_projector(batch[OBS_STATE]))  # (batch, obs_step, projection dims)
+        input_token_list.append(
+            einops.repeat(self.action_token, "1 1 d -> b n d", b=batch_size, n=n_obs_steps)
+        )
         # Interleave tokens by stacking and rearranging.
-        input_tokens = torch.stack(input_tokens, dim=2)
+        input_tokens = torch.stack(input_token_list, dim=2)
         input_tokens = einops.rearrange(input_tokens, "b n t d -> b (n t) d")
 
         len_additional_action_token = self.config.n_action_pred_token - 1
@@ -517,7 +523,7 @@ class VQBeTHead(nn.Module):
             cbet_secondary_logits = self.map_to_cbet_preds_secondary_bin(
                 torch.cat(
                     (x, F.one_hot(sampled_primary_centers, num_classes=self.config.vqvae_n_embed)),
-                    axis=1,
+                    dim=1,
                 )
             )
             cbet_secondary_probs = torch.softmax(
@@ -528,7 +534,7 @@ class VQBeTHead(nn.Module):
                 "(NT) 1 -> NT",
                 NT=NT,
             )
-            sampled_centers = torch.stack((sampled_primary_centers, sampled_secondary_centers), axis=1)
+            sampled_centers = torch.stack((sampled_primary_centers, sampled_secondary_centers), dim=1)
             cbet_logits = torch.stack([cbet_primary_logits, cbet_secondary_logits], dim=1)
         # if self.config.sequentially_select is False, bin prediction head samples primary and secondary code at once.
         else:
@@ -682,7 +688,7 @@ class VQBeTRgbEncoder(nn.Module):
         )
         # Note: This assumes that the layer4 feature map is children()[-3]
         # TODO(alexander-soare): Use a safer alternative.
-        self.backbone = nn.Sequential(*(list(backbone_model.children())[:-2]))
+        self.backbone: nn.Module = nn.Sequential(*(list(backbone_model.children())[:-2]))
         if config.use_group_norm:
             if config.pretrained_backbone_weights:
                 raise ValueError(
@@ -691,7 +697,10 @@ class VQBeTRgbEncoder(nn.Module):
             self.backbone = _replace_submodules(
                 root_module=self.backbone,
                 predicate=lambda x: isinstance(x, nn.BatchNorm2d),
-                func=lambda x: nn.GroupNorm(num_groups=x.num_features // 16, num_channels=x.num_features),
+                func=lambda x: nn.GroupNorm(
+                    num_groups=cast(nn.BatchNorm2d, x).num_features // 16,
+                    num_channels=cast(nn.BatchNorm2d, x).num_features,
+                ),
             )
 
         # Set up pooling and final layers.
@@ -765,6 +774,8 @@ def _replace_submodules(
 
 
 class VqVae(nn.Module):
+    discretized: Tensor
+
     def __init__(
         self,
         config: VQBeTConfig,
@@ -904,7 +915,7 @@ class MLP(torch.nn.Sequential):
         in_channels: int,
         hidden_channels: list[int],
     ):
-        layers = []
+        layers: list[torch.nn.Module] = []
         in_dim = in_channels
         for hidden_dim in hidden_channels[:-1]:
             layers.append(torch.nn.Linear(in_dim, hidden_dim))

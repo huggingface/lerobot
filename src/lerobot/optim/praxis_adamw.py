@@ -28,12 +28,13 @@ and gives every element the same noise whatever the sharding.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 
 import numpy as np
 import torch
 from torch import Tensor
 from torch.distributed.tensor import DTensor
+from torch.optim.optimizer import ParamsT
 
 __all__ = ["SR_BLOCK", "AdamW", "derive_seed", "round_stochastic_"]
 
@@ -125,7 +126,7 @@ class AdamW(torch.optim.Optimizer):
 
     def __init__(
         self,
-        params: Iterable[Tensor],
+        params: ParamsT,
         lr: float = 5e-5,
         betas: tuple[float, float] = (0.9, 0.95),
         eps: float = 1e-8,
@@ -141,7 +142,7 @@ class AdamW(torch.optim.Optimizer):
         # moments would not fit (2 x 54 GB) and would not match the sharded parameters.
 
     @torch.no_grad()
-    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # ty: ignore[invalid-method-override]
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]  # ty: ignore[invalid-method-override]
         loss = None
         if closure is not None:
             with torch.enable_grad():

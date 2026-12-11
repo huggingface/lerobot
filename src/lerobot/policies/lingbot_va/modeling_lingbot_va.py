@@ -39,7 +39,7 @@ from einops import rearrange
 from torch import Tensor
 
 from lerobot.lerobot_types import PolicyOutput
-from lerobot.utils.constants import ACTION, PREDICTION
+from lerobot.utils.constants import ACTION
 from lerobot.utils.import_utils import require_package
 
 from ..pretrained import PreTrainedPolicy
@@ -472,7 +472,7 @@ class LingBotVAPolicy(PreTrainedPolicy):
             return action
         self._shown_frame = index
         frames = self._chunk_frames[:, index].permute(0, 3, 1, 2)  # [B, 3, H, W], like camera frames
-        return {ACTION: action, PREDICTION: {"observation": self._split_cameras(frames)}}
+        return PolicyOutput(action=action, prediction={"observation": self._split_cameras(frames)})
 
     def _split_cameras(self, frames: Tensor) -> dict[str, Tensor]:
         """Split decoded ``[B, 3, H, W]`` frames back into the cameras they tile (inverse of the layout)."""

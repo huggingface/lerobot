@@ -28,6 +28,7 @@ import torch.nn.functional as F  # noqa: N812
 import torch.utils.checkpoint
 from torch import Tensor
 
+from lerobot.optim import OptimizerParams
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
@@ -101,7 +102,7 @@ class EO1Policy(PreTrainedPolicy):
         self._action_queue = deque(maxlen=self.config.n_action_steps)
 
     @staticmethod
-    def _get_model_inputs(batch: dict[str, Tensor], excluded_keys: set[str]) -> dict[str, Tensor]:
+    def _get_model_inputs(batch: dict[str, Tensor], excluded_keys: set[str]) -> dict[str, Any]:
         return {key: value for key, value in batch.items() if key not in excluded_keys}
 
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
@@ -175,8 +176,8 @@ class EO1Policy(PreTrainedPolicy):
         inputs["inputs_embeds"] = self.model.embed_prefix(
             inputs["input_ids"],
             states=self.prepare_state(batch[OBS_STATE]),
-            state_token_id=batch["state_token_id"],
-            action_token_id=batch["action_token_id"],
+            state_token_id=int(batch["state_token_id"]),
+            action_token_id=int(batch["action_token_id"]),
         )
         prompt_length = inputs["input_ids"].shape[1]
         do_sample = self.config.text_temperature > 0
@@ -216,7 +217,7 @@ class EO1Policy(PreTrainedPolicy):
 
         return self._action_queue.popleft()
 
-    def get_optim_params(self) -> dict:
+    def get_optim_params(self) -> OptimizerParams:
         return self.parameters()
 
 
@@ -331,14 +332,14 @@ class EO1VisionFlowMatchingModel(nn.Module):
 
     def get_placeholder_mask(
         self,
-        input_ids: torch.LongTensor | None,
-        inputs_embeds: torch.FloatTensor,
-        state_features: torch.FloatTensor | None = None,
-        action_features: torch.FloatTensor | None = None,
+        input_ids: torch.Tensor | None,
+        inputs_embeds: torch.Tensor,
+        state_features: torch.Tensor | None = None,
+        action_features: torch.Tensor | None = None,
         *,
         state_token_id: int,
         action_token_id: int,
-    ) -> tuple[torch.BoolTensor, torch.BoolTensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return EO1 state/action placeholder masks, following Qwen's multimodal mask style."""
         if input_ids is None:
             special_state_mask = inputs_embeds == self.get_input_embeddings()(
@@ -377,22 +378,22 @@ class EO1VisionFlowMatchingModel(nn.Module):
 
     def embed_prefix(
         self,
-        input_ids: torch.LongTensor,
+        input_ids: torch.Tensor,
         states: torch.Tensor,
         *,
         state_token_id: int,
         action_token_id: int,
-    ) -> torch.FloatTensor:
+    ) -> torch.Tensor:
         """Embed the EO1 prefix tokens before native Qwen injects multimodal features."""
 
         # Get the input embeddings for the input IDs
-        def input_embed_func(input_ids: torch.LongTensor) -> torch.FloatTensor:
+        def input_embed_func(input_ids: torch.Tensor) -> torch.Tensor:
             return self.get_input_embeddings()(input_ids)
 
         inputs_embeds = self._apply_checkpoint(input_embed_func, input_ids)
 
         # Project the states to the hidden size
-        def state_proj_func(states: torch.Tensor) -> torch.FloatTensor:
+        def state_proj_func(states: torch.Tensor) -> torch.Tensor:
             with self.flow_head_autocast_context():
                 states = states.to(dtype=self.state_proj.weight.dtype)
                 return self.state_proj(states)
@@ -413,10 +414,10 @@ class EO1VisionFlowMatchingModel(nn.Module):
         self,
         timestep: torch.Tensor,
         noisy_actions: torch.Tensor,
-    ) -> torch.FloatTensor:
+    ) -> torch.Tensor:
         """Embed the suffix"""
 
-        def action_proj_func(noisy_actions: torch.Tensor) -> torch.FloatTensor:
+        def action_proj_func(noisy_actions: torch.Tensor) -> torch.Tensor:
             with self.flow_head_autocast_context():
                 noisy_actions = noisy_actions.to(dtype=self.action_in_proj.weight.dtype)
                 return self.action_in_proj(noisy_actions)
@@ -433,7 +434,7 @@ class EO1VisionFlowMatchingModel(nn.Module):
         time_embs = time_embs[:, None, :].expand_as(action_embs)
         action_time_embs = torch.cat([action_embs, time_embs], dim=2)
 
-        def mlp_func(action_time_embs: torch.Tensor) -> torch.FloatTensor:
+        def mlp_func(action_time_embs: torch.Tensor) -> torch.Tensor:
             with self.flow_head_autocast_context():
                 action_time_embs = action_time_embs.to(dtype=self.action_time_mlp_in.weight.dtype)
                 action_time_embs = self.action_time_mlp_in(action_time_embs)
@@ -445,21 +446,25 @@ class EO1VisionFlowMatchingModel(nn.Module):
 
     def forward(
         self,
-        input_ids: torch.LongTensor | None = None,
-        attention_mask: torch.LongTensor | None = None,
-        pixel_values: torch.FloatTensor | None = None,
-        image_grid_thw: torch.LongTensor | None = None,
-        mm_token_type_ids: torch.IntTensor | None = None,
-        states: torch.FloatTensor | None = None,
-        action: torch.FloatTensor | None = None,
-        action_is_pad: torch.BoolTensor | None = None,
-        text_labels: torch.LongTensor | None = None,
+        input_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        mm_token_type_ids: torch.Tensor | None = None,
+        states: torch.Tensor | None = None,
+        action: torch.Tensor | None = None,
+        action_is_pad: torch.Tensor | None = None,
+        text_labels: torch.Tensor | None = None,
         *,
         state_token_id: int,
         action_token_id: int,
         **kwargs,
     ) -> EO1Output:
         """Run EO-1 flow and sparse assistant-token supervision in one sequence."""
+        if input_ids is None:
+            raise ValueError("input_ids are required for the EO1 forward pass.")
+        if states is None:
+            raise ValueError("states are required for the EO1 forward pass.")
 
         # 1. Build the EO1 prefix with state placeholders resolved.
         inputs_embeds = self.embed_prefix(
@@ -520,13 +525,13 @@ class EO1VisionFlowMatchingModel(nn.Module):
 
         # 4. Run the Qwen backbone on the fused EO1 sequence.
         def vlm_forward_func(
-            input_ids: torch.LongTensor,
+            input_ids: torch.Tensor,
             attention_mask: torch.Tensor | None,
-            inputs_embeds: torch.FloatTensor,
+            inputs_embeds: torch.Tensor,
             pixel_values: torch.Tensor | None,
-            image_grid_thw: torch.LongTensor | None,
-            mm_token_type_ids: torch.IntTensor | None,
-        ) -> torch.FloatTensor:
+            image_grid_thw: torch.Tensor | None,
+            mm_token_type_ids: torch.Tensor | None,
+        ) -> torch.Tensor:
             outputs = self.vlm_backbone.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -563,7 +568,7 @@ class EO1VisionFlowMatchingModel(nn.Module):
         if action_rows.any():
             assert u_t is not None
 
-            def action_out_proj_func(action_hidden_states: torch.FloatTensor) -> torch.FloatTensor:
+            def action_out_proj_func(action_hidden_states: torch.Tensor) -> torch.Tensor:
                 with self.flow_head_autocast_context():
                     action_hidden_states = action_hidden_states.to(dtype=self.action_out_proj.dtype)
                     return self.action_out_proj(action_hidden_states)
@@ -579,17 +584,19 @@ class EO1VisionFlowMatchingModel(nn.Module):
                 losses = losses[~active_action_is_pad]
             flow_loss = losses.mean()
 
-        losses = [value for value in (flow_loss, text_loss) if value is not None]
-        return EO1Output(loss=sum(losses) if losses else None, flow_loss=flow_loss, text_loss=text_loss)
+        loss = flow_loss
+        if text_loss is not None:
+            loss = text_loss if loss is None else loss + text_loss
+        return EO1Output(loss=loss, flow_loss=flow_loss, text_loss=text_loss)
 
     @torch.no_grad()
     def sample_actions(
         self,
-        input_ids: torch.LongTensor | None = None,
+        input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None = None,
-        image_grid_thw: torch.LongTensor | None = None,
-        mm_token_type_ids: torch.IntTensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        mm_token_type_ids: torch.Tensor | None = None,
         states: torch.Tensor | None = None,
         *,
         state_token_id: int,

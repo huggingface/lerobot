@@ -24,9 +24,10 @@ The comments in this code may sometimes refer to these references:
 # ruff: noqa: N806
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from copy import deepcopy
 from functools import partial
+from typing import Any, Unpack
 
 import einops
 import numpy as np
@@ -37,7 +38,7 @@ from torch import Tensor
 
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGE, OBS_PREFIX, OBS_STATE, OBS_STR, REWARD
 
-from ..pretrained import PreTrainedPolicy
+from ..pretrained import ActionSelectKwargs, PreTrainedPolicy
 from ..utils import get_device_from_parameters, get_output_shape, populate_queues
 from .configuration_tdmpc import TDMPCConfig
 
@@ -84,7 +85,7 @@ class TDMPCPolicy(PreTrainedPolicy):
 
         self.reset()
 
-    def get_optim_params(self) -> dict:
+    def get_optim_params(self) -> Iterator[nn.Parameter]:
         return self.parameters()
 
     def reset(self):
@@ -105,7 +106,7 @@ class TDMPCPolicy(PreTrainedPolicy):
         self._prev_mean: torch.Tensor | None = None
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor]) -> Tensor:
+    def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
         """Predict a chunk of actions given environment observations."""
         batch = {key: torch.stack(list(self._queues[key]), dim=1) for key in batch if key in self._queues}
 
@@ -134,7 +135,7 @@ class TDMPCPolicy(PreTrainedPolicy):
         return actions
 
     @torch.no_grad()
-    def select_action(self, batch: dict[str, Tensor]) -> Tensor:
+    def select_action(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
         """Select a single action given environment observations."""
         # NOTE: for offline evaluation, we have action in the batch, so we need to pop it out
         if ACTION in batch:
@@ -234,7 +235,7 @@ class TDMPCPolicy(PreTrainedPolicy):
             # of Ω in eqn 4 of the TD-MPC paper. Instead it is the normalized version of it: s = Ω/ΣΩ. This
             # makes the equations: μ = Σ(s⋅Γ), σ = Σ(s⋅(Γ-μ)²).
             score = torch.exp(self.config.elite_weighting_temperature * (elite_value - max_value))
-            score /= score.sum(axis=0, keepdim=True)
+            score /= score.sum(dim=0, keepdim=True)
             # (horizon, batch, action_dim)
             _mean = torch.sum(einops.rearrange(score, "n b -> n b 1") * elite_actions, dim=1)
             _std = torch.sqrt(
@@ -270,7 +271,8 @@ class TDMPCPolicy(PreTrainedPolicy):
             (batch,) tensor of values.
         """
         # Initialize return and running discount factor.
-        G, running_discount = 0, 1.0
+        G: Tensor | float = 0
+        running_discount = 1.0
         # Iterate over the actions in the trajectory to simulate the trajectory using the latent dynamics
         # model. Keep track of return.
         for t in range(actions.shape[0]):
@@ -320,7 +322,7 @@ class TDMPCPolicy(PreTrainedPolicy):
             batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
             batch[OBS_IMAGE] = batch[next(iter(self.config.image_features))]
 
-        info = {}
+        info: dict[str, Any] = {}
 
         # (b, t) -> (t, b)
         for key in batch:
@@ -653,8 +655,8 @@ class TDMPCTOLD(nn.Module):
         """
         action = torch.tanh(self._pi(z))
         if std > 0:
-            std = torch.ones_like(action) * std
-            action += torch.randn_like(action) * std
+            noise_std = torch.ones_like(action) * std
+            action += torch.randn_like(action) * noise_std
         return action
 
     def V(self, z: Tensor) -> Tensor:  # noqa: N802
@@ -684,7 +686,7 @@ class TDMPCTOLD(nn.Module):
             return torch.stack([q(x).squeeze(-1) for q in self._Qs], dim=0)
         else:
             if len(self._Qs) > 2:  # noqa: SIM108
-                Qs = [self._Qs[i] for i in np.random.choice(len(self._Qs), size=2)]
+                Qs: Iterable[nn.Module] = [self._Qs[i] for i in np.random.choice(len(self._Qs), size=2)]
             else:
                 Qs = self._Qs
             return torch.stack([q(x).squeeze(-1) for q in Qs], dim=0).min(dim=0)[0]
@@ -723,7 +725,7 @@ class TDMPCObservationEncoder(nn.Module):
             self.image_enc_layers.extend(
                 nn.Sequential(
                     nn.Flatten(),
-                    nn.Linear(np.prod(out_shape), config.latent_dim),
+                    nn.Linear(int(np.prod(out_shape)), config.latent_dim),
                     nn.LayerNorm(config.latent_dim),
                     nn.Sigmoid(),
                 )

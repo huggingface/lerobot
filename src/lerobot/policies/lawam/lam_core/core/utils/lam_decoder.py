@@ -50,13 +50,14 @@ class AdaLNBlock(nn.Module):
             nn.Dropout(dropout),
         )
         # SiLU → Linear produces 6 modulation params: (shift/scale/gate) × (attn, ffn)
+        modulation_proj = nn.Linear(dim, 6 * dim, bias=True)
         self.adaLN_modulation = nn.Sequential(
             nn.SiLU(),
-            nn.Linear(dim, 6 * dim, bias=True),
+            modulation_proj,
         )
         # Zero-init: gates start at 0 → blocks are identity at init
-        nn.init.zeros_(self.adaLN_modulation[-1].weight)
-        nn.init.zeros_(self.adaLN_modulation[-1].bias)
+        nn.init.zeros_(modulation_proj.weight)
+        nn.init.zeros_(modulation_proj.bias)
 
     def forward(self, x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
         """
@@ -118,6 +119,8 @@ class LAMDecoderV2(nn.Module):
         self.pos_embed = Fixed2DPositionalEncoding(context_dim, self.grid_height, self.grid_width)
         self.last_ln = nn.LayerNorm(input_dim) if self.use_last_ln else nn.Identity()
 
+        self.project_input: nn.Identity | nn.Linear
+        self.project_output: nn.Identity | nn.Linear
         if input_dim == context_dim:
             self.project_input = nn.Identity()
             self.project_output = nn.Identity()
@@ -125,6 +128,7 @@ class LAMDecoderV2(nn.Module):
             self.project_input = nn.Linear(input_dim, context_dim)
             self.project_output = nn.Linear(context_dim, input_dim)
 
+        self.action_in_proj: nn.Linear | nn.Identity
         if code_dim is not None and code_dim != context_dim:
             self.action_in_proj = nn.Linear(code_dim, context_dim)
         else:

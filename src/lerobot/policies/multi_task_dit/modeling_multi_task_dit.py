@@ -92,7 +92,7 @@ class MultiTaskDiTPolicy(PreTrainedPolicy):
         horizon = config.horizon
 
         if config.is_diffusion:
-            self.objective = DiffusionObjective(
+            self.objective: DiffusionObjective | FlowMatchingObjective = DiffusionObjective(
                 config,
                 action_dim=action_dim,
                 horizon=horizon,
@@ -428,8 +428,8 @@ class SinusoidalPosEmb(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         device = x.device
         half_dim = self.dim // 2
-        emb = math.log(10000) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=device) * -emb)
+        scale = math.log(10000) / (half_dim - 1)
+        emb = torch.exp(torch.arange(half_dim, device=device) * -scale)
         emb = x[:, None] * emb[None, :]
         emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
         return emb
@@ -437,6 +437,10 @@ class SinusoidalPosEmb(nn.Module):
 
 class RotaryPositionalEmbedding(nn.Module):
     """Rotary Position Embedding (RoPE) for transformers."""
+
+    inv_freq: Tensor
+    _cos_cached: Tensor
+    _sin_cached: Tensor
 
     def __init__(self, head_dim: int, max_seq_len: int = 512, base: float = 10000.0):
         super().__init__()
@@ -610,7 +614,7 @@ class DiffusionTransformer(nn.Module):
         self.input_proj = nn.Linear(self.action_dim, self.hidden_size)
 
         if config.use_positional_encoding:
-            self.pos_embedding = nn.Parameter(
+            self.pos_embedding: nn.Parameter | None = nn.Parameter(
                 torch.empty(1, self.horizon, self.hidden_size).normal_(std=0.02)
             )
         else:

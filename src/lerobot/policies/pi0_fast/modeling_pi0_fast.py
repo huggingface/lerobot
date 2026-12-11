@@ -14,12 +14,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import builtins
 import logging
 from collections import deque
 from copy import copy
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Self, Unpack, cast
 
 import numpy as np
 import torch
@@ -35,7 +34,7 @@ else:
     idct = None
 
 if TYPE_CHECKING or _transformers_available:
-    from transformers import AutoProcessor, AutoTokenizer
+    from transformers import AutoProcessor, AutoTokenizer, DynamicCache
     from transformers.models.auto import CONFIG_MAPPING
 
     from ..pi_gemma import (
@@ -50,6 +49,7 @@ else:
     PaliGemmaForConditionalGenerationWithPiGemma = None
 
 from lerobot.configs import PreTrainedConfig
+from lerobot.optim import OptimizerParams
 from lerobot.utils.constants import (
     ACTION,
     ACTION_TOKEN_MASK,
@@ -59,13 +59,9 @@ from lerobot.utils.constants import (
 )
 
 from ..common.vla_utils import pad_vector, prepare_attention_masks_4d, resize_with_pad_torch
-from ..pretrained import PreTrainedPolicy, T
+from ..pretrained import ActionSelectKwargs, PreTrainedPolicy
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_pi0_fast import PI0FastConfig
-
-
-class ActionSelectKwargs(TypedDict, total=False):
-    temperature: float | None
 
 
 class GemmaConfig:  # see openpi `gemma.py: Config`
@@ -189,8 +185,8 @@ class PI0FastPaliGemma(nn.Module):
     def forward(
         self,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        past_key_values: list[torch.FloatTensor] | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: "DynamicCache | None" = None,
         inputs_embeds: list[torch.Tensor | None] | None = None,
         use_cache: bool | None = None,
         adarms_cond: list[torch.Tensor | None] | None = None,
@@ -243,7 +239,7 @@ class PI0FastPytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         # Compile model if requested
         if config.compile_model:
-            self.sample_actions_fast = torch.compile(self.sample_actions_fast, mode=config.compile_mode)
+            self.sample_actions_fast = torch.compile(self.sample_actions_fast, mode=config.compile_mode)  # type: ignore[method-assign]
             self.forward = torch.compile(self.forward, mode=config.compile_mode)  # type: ignore[method-assign]
 
     def _require_paligemma_tokenizer(self) -> "AutoTokenizer":
@@ -358,15 +354,15 @@ class PI0FastPytorch(nn.Module):  # see openpi `PI0Pytorch`
             pad_masks.append(fast_action_masks)
             att_mask_segments.append(("fast", num_fast_embs))
 
-        embs = torch.cat(embs, dim=1)
-        pad_masks = torch.cat(pad_masks, dim=1)
+        prefix_embs = torch.cat(embs, dim=1)
+        prefix_pad_masks = torch.cat(pad_masks, dim=1)
 
         # Create custom 2D attention mask:
         # - Images + Language: bidirectional among themselves
         # - FAST: attend to images + language, causal among themselves
-        att_masks = self._create_custom_attention_mask_fast(att_mask_segments, pad_masks, bsize)
+        att_masks = self._create_custom_attention_mask_fast(att_mask_segments, prefix_pad_masks, bsize)
 
-        return embs, pad_masks, att_masks, total_t_images, num_fast_embs
+        return prefix_embs, prefix_pad_masks, att_masks, total_t_images, num_fast_embs
 
     def _create_custom_attention_mask_fast(self, att_mask_segments, pad_masks, bsize):
         """Create custom 2D attention mask.
@@ -817,7 +813,7 @@ class PI0FastPolicy(PreTrainedPolicy):
 
     @classmethod
     def from_pretrained(
-        cls: builtins.type[T],
+        cls,
         pretrained_name_or_path: str | Path,
         *,
         config: PreTrainedConfig | None = None,
@@ -831,7 +827,7 @@ class PI0FastPolicy(PreTrainedPolicy):
         trust_remote_code: bool | None = None,
         strict: bool = True,
         **kwargs,
-    ) -> T:
+    ) -> Self:
         """Override the from_pretrained method to handle key remapping and display important disclaimer."""
         print(
             "The PI0Fast model is a direct port of the OpenPI implementation. \n"
@@ -964,7 +960,7 @@ class PI0FastPolicy(PreTrainedPolicy):
 
         return fixed_state_dict
 
-    def get_optim_params(self) -> dict:
+    def get_optim_params(self) -> OptimizerParams:
         return self.parameters()
 
     def reset(self):
@@ -1074,13 +1070,13 @@ class PI0FastPolicy(PreTrainedPolicy):
         return self._paligemma_tokenizer.vocab_size - 1 - self.config.fast_skip_tokens - tokens
 
     def decode_actions_with_fast(
-        self, token_ids: list[int], time_horizon: int, action_dim: int, relaxed_decoding: bool = True
+        self, token_ids: list[Tensor], time_horizon: int, action_dim: int, relaxed_decoding: bool = True
     ) -> np.ndarray:
         """
         Decodes action token IDs back to continuous action values using the FAST tokenizer.
 
         Args:
-            token_ids: List of token IDs to decode.
+            token_ids: One tensor of action token IDs per sample.
             time_horizon: The number of timesteps for actions.
             action_dim: The dimensionality of each action.
             relaxed_decoding: Whether to use relaxed decoding (allows partial sequences).
@@ -1218,7 +1214,7 @@ class PI0FastPolicy(PreTrainedPolicy):
         return actions_tensor
 
     @torch.no_grad()
-    def select_action(self, batch: dict[str, Tensor]) -> Tensor:
+    def select_action(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
         """Select a single action given environment observations."""
         assert not self._rtc_enabled(), (
             "RTC is not supported for select_action, use it with predict_action_chunk"

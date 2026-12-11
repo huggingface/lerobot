@@ -352,7 +352,13 @@ def euler_integrate(
         if precompute_times and time_grid is None
         else None
     )
+    if hard_prefix is not None and hard_prefix_mask is None:
+        raise ValueError("hard_prefix_mask is required when hard_prefix is provided")
+    clamp = (
+        (hard_prefix, hard_prefix_mask) if hard_prefix is not None and hard_prefix_mask is not None else None
+    )
     x_t = noise
+    dt: float | Tensor
     for step in range(num_steps):
         if time_grid is None:
             dt = uniform_dt
@@ -367,12 +373,11 @@ def euler_integrate(
             dt = time_grid[step + 1] - time_grid[step]
             time_tensor = time_grid[step].to(dtype=torch.float32, device=device).expand(bsize)
 
-        if hard_prefix is not None:
-            if hard_prefix_mask is None:
-                raise ValueError("hard_prefix_mask is required when hard_prefix is provided")
-            x_t = torch.where(hard_prefix_mask, hard_prefix, x_t)
+        if clamp is not None:
+            prefix, prefix_mask = clamp
+            x_t = torch.where(prefix_mask, prefix, x_t)
             time_tensor = time_tensor[:, None].expand(bsize, x_t.shape[1]).clone()
-            time_tensor[hard_prefix_mask[..., 0]] = clean_time
+            time_tensor[prefix_mask[..., 0]] = clean_time
 
         def denoise_step_partial_call(
             input_x_t: Tensor, current_timestep: Tensor = time_tensor, current_step: int = step
@@ -412,8 +417,9 @@ def euler_integrate(
             update = update * velocity_scale
         x_t = x_t + update
 
-        if hard_prefix is not None:
-            x_t = torch.where(hard_prefix_mask, hard_prefix, x_t)
+        if clamp is not None:
+            prefix, prefix_mask = clamp
+            x_t = torch.where(prefix_mask, prefix, x_t)
 
         if rtc_processor is not None and rtc_processor.is_debug_enabled():
             rtc_processor.track(time=rtc_time, x_t=x_t, v_t=v_t if noise_at_one else -v_t)

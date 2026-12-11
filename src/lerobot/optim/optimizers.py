@@ -44,6 +44,18 @@ OptimizerParams = (
 )
 
 
+def _single_optimizer_params(
+    params: OptimizerParams, optimizer_type: str
+) -> Iterable[torch.nn.Parameter] | Iterable[dict[str, Any]]:
+    """Return `params` for an optimizer that takes parameters or param groups, rejecting a dict."""
+    if isinstance(params, dict):
+        raise TypeError(
+            f"Optimizer type '{optimizer_type}' takes parameters or a list of param groups, "
+            f"got a dict with keys {list(params)[:3]}."
+        )
+    return params
+
+
 @dataclass
 class OptimizerConfig(draccus.ChoiceRegistry, abc.ABC):
     lr: float
@@ -101,7 +113,7 @@ class AdamConfig(OptimizerConfig):
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
         kwargs = asdict(self)
         kwargs.pop("grad_clip_norm")
-        return torch.optim.Adam(params, **kwargs)
+        return torch.optim.Adam(_single_optimizer_params(params, self.type), **kwargs)
 
 
 @OptimizerConfig.register_subclass("adamw")
@@ -117,7 +129,7 @@ class AdamWConfig(OptimizerConfig):
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
         kwargs = asdict(self)
         kwargs.pop("grad_clip_norm")
-        return torch.optim.AdamW(params, **kwargs)
+        return torch.optim.AdamW(_single_optimizer_params(params, self.type), **kwargs)
 
 
 @OptimizerConfig.register_subclass("sgd")
@@ -133,7 +145,7 @@ class SGDConfig(OptimizerConfig):
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
         kwargs = asdict(self)
         kwargs.pop("grad_clip_norm")
-        return torch.optim.SGD(params, **kwargs)
+        return torch.optim.SGD(_single_optimizer_params(params, self.type), **kwargs)
 
 
 @OptimizerConfig.register_subclass("xvla-adamw")
@@ -264,7 +276,7 @@ class PraxisAdamWConfig(OptimizerConfig):
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
         kwargs = asdict(self)
         kwargs.pop("grad_clip_norm")
-        return AdamW(params, **kwargs)
+        return AdamW(_single_optimizer_params(params, self.type), **kwargs)
 
 
 @OptimizerConfig.register_subclass("multi_adam")
@@ -306,7 +318,7 @@ class MultiAdamConfig(OptimizerConfig):
             AssertionError: If params is not a dict
         """
         assert isinstance(params, dict), "MultiAdamConfig requires a dict of parameter groups as inputs."
-        optimizers = {}
+        optimizers: dict[str, torch.optim.Optimizer] = {}
 
         for name, group_params in params.items():
             # Get group-specific hyperparameters or use defaults

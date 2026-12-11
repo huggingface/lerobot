@@ -24,7 +24,7 @@ import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 import torch
@@ -191,8 +191,8 @@ class Cosmos3Policy(PreTrainedPolicy):
 
     @classmethod
     def _load_checkpoint(
-        cls, model: "Cosmos3Policy", checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
-    ) -> "Cosmos3Policy":
+        cls, model: Self, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
+    ) -> Self:
         """
         Load the weights. Without `load_action_modules` the action modules keep their initialization (the
         native `keys_to_skip_loading`), then `load_action_modules` turns back to true so the checkpoints of
@@ -1325,6 +1325,8 @@ class Cosmos3VFMNetwork(nn.Module):
 class SinusoidalTimesteps(nn.Module):
     """Cos and sin features of timesteps `[N]` to `[N,D]` from the native frequency table built on the CPU."""
 
+    freq: Tensor
+
     def __init__(self, embedding_dim: int, max_period: int = 10000) -> None:
         super().__init__()
         half_dim = embedding_dim // 2
@@ -1808,6 +1810,8 @@ class MoTTextModelMixin:
 
             # add visual features to the hidden states of first several layers
             if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
+                if visual_pos_masks is None:
+                    raise ValueError("deepstack_visual_embeds requires visual_pos_masks")
                 hidden_states = self._deepstack_process(
                     hidden_states,
                     visual_pos_masks,
@@ -1840,7 +1844,7 @@ class MoTModelMixin:
 
     # Set in `__init__` of each backbone. Annotations only, a class attribute would hide the module.
     config: Qwen3VLMoTConfig | Nemotron3DenseVLMoTConfig
-    visual: nn.Module
+    visual: "PreTrainedModel"
     language_model: nn.Module
 
     def get_input_embeddings(self):
@@ -1951,9 +1955,9 @@ class MoTModelMixin:
                 flattened into sequence form and offset by `start_position`.
         """
         llm_grid_t, llm_grid_h, llm_grid_w = (
-            grid_thw[0].item() // temp_merge_size,
-            grid_thw[1].item() // spatial_merge_size,
-            grid_thw[2].item() // spatial_merge_size,
+            int(grid_thw[0].item()) // temp_merge_size,
+            int(grid_thw[1].item()) // spatial_merge_size,
+            int(grid_thw[2].item()) // spatial_merge_size,
         )
 
         image_seq_length = llm_grid_h * llm_grid_w * llm_grid_t
@@ -1971,10 +1975,10 @@ class MoTModelMixin:
 
     def get_rope_index(
         self,
-        input_ids: torch.LongTensor,
-        mm_token_type_ids: torch.IntTensor,
-        image_grid_thw: torch.LongTensor | None = None,
-        video_grid_thw: torch.LongTensor | None = None,
+        input_ids: Tensor,
+        mm_token_type_ids: Tensor,
+        image_grid_thw: Tensor | None = None,
+        video_grid_thw: Tensor | None = None,
         attention_mask: Tensor | None = None,
         **kwargs,
     ) -> tuple[Tensor, Tensor]:
@@ -2016,7 +2020,7 @@ class MoTModelMixin:
             raise ValueError("get_rope_index needs the built vision_config of the backbone config")
         spatial_merge_size = vision_config.spatial_merge_size
 
-        mrope_position_deltas = []
+        position_deltas = []
         position_ids = torch.zeros(
             3,
             input_ids.shape[0],
@@ -2071,8 +2075,8 @@ class MoTModelMixin:
                 )
             else:
                 position_ids[:, batch_idx] = llm_positions.to(position_ids.device)
-            mrope_position_deltas.append(llm_positions.max() + 1 - len(current_input_ids))
-        mrope_position_deltas = torch.tensor(mrope_position_deltas, device=input_ids.device).unsqueeze(1)
+            position_deltas.append(llm_positions.max() + 1 - len(current_input_ids))
+        mrope_position_deltas = torch.tensor(position_deltas, device=input_ids.device).unsqueeze(1)
         return position_ids, mrope_position_deltas
 
     def forward(
@@ -2200,7 +2204,9 @@ class MoTForConditionalGenerationMixin:
 
     # Set in `__init__` of each backbone. Annotations only, a class attribute would hide the module.
     config: Qwen3VLMoTConfig | Nemotron3DenseVLMoTConfig
-    model: nn.Module
+    if TYPE_CHECKING:
+        # `PreTrainedModel.__init_subclass__` evaluates class annotations, and both backbones are defined below.
+        model: "Qwen3VLMoTModel | Nemotron3DenseVLMoTModel"
     lm_head: nn.Linear
     # Provided by `PreTrainedModel`, the loss of `config.loss_type` (causal LM loss by default).
     loss_function: Callable[..., Tensor]
@@ -2543,7 +2549,7 @@ class Nemotron3DenseVLVisionAttention(Siglip2Attention):
 
         if is_flash_attention_requested(self.config):
             if max_seqlen is None:
-                max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max().item()
+                max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
             attn_output, _ = attention_interface(
                 self,
                 query_states,

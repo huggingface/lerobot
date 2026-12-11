@@ -94,17 +94,16 @@ repos:
       additional_dependencies: ["bandit[toml]"]
 
   ##### Static Analysis & Typing #####
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v2.3.1
+  # Runs mypy from the active project environment (`lerobot[dev]`) so torch, numpy and pyzmq are typed
+  # as installed. CI runs it in its own job on `uv sync --locked`: see .github/workflows/quality.yml.
+  - repo: local
     hooks:
       - id: mypy
-        # Ignore ambient PYTHONPATH so unrelated global packages cannot shadow the hook's stubs.
+        name: mypy
+        language: system
+        # Ignore ambient PYTHONPATH so unrelated global packages cannot shadow the environment's stubs.
         entry: python -I -m mypy
         args: [--config-file=pyproject.toml]
-        additional_dependencies:
-          - "numpy>=2.0.0,<2.3.0"
-          - "rustypot>=1.13.1,<2.0.0"
-          - "pyzmq>=26.2.1,<28.0.0"
         pass_filenames: false
         types_or: [python, pyi, toml]
         files: ^(src/lerobot/|scripts/|utils/|conftest\.py$|setup\.py$|pyproject\.toml$)

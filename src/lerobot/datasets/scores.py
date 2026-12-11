@@ -54,6 +54,7 @@ from .dataset_metadata import CODEBASE_VERSION
 from .lerobot_dataset import LeRobotDataset
 from .multi_dataset import MultiLeRobotDataset
 from .storage import DEFAULT_STORAGE_FORMAT
+from .streaming_dataset import StreamingLeRobotDataset
 from .utils import SCORES_DIR, resolve_episode_indices
 
 SCORES_FORMAT = "lerobot.scores"
@@ -76,7 +77,7 @@ def _canonical_json(value: Any, *, label: str) -> str:
         raise ValueError(f"{label} must be JSON-serializable with finite numeric values") from exc
 
 
-def _scores_path(dataset: LeRobotDataset, name: str) -> Path:
+def _scores_path(dataset: LeRobotDataset | StreamingLeRobotDataset, name: str) -> Path:
     if isinstance(dataset, MultiLeRobotDataset):
         raise TypeError(
             "Scores belong to a single dataset; use them with each dataset of a MultiLeRobotDataset"
@@ -105,7 +106,9 @@ def _validate_writable_storage(dataset: LeRobotDataset) -> None:
         )
 
 
-def _resolve_episode_indices(dataset: LeRobotDataset, episodes: Sequence[int] | None) -> set[int]:
+def _resolve_episode_indices(
+    dataset: LeRobotDataset | StreamingLeRobotDataset, episodes: Sequence[int] | None
+) -> set[int]:
     """Resolve global episode IDs within the current dataset view."""
     view = resolve_episode_indices(dataset.episodes, dataset.meta.total_episodes)
     visible = set(range(dataset.meta.total_episodes)) if view is None else set(view)
@@ -427,7 +430,9 @@ def _read_schema(path: Path) -> pa.Schema:
     return schema
 
 
-def _validate_rows_match_episodes(dataset: LeRobotDataset, name: str, keys: pa.Table) -> None:
+def _validate_rows_match_episodes(
+    dataset: LeRobotDataset | StreamingLeRobotDataset, name: str, keys: pa.Table
+) -> None:
     """Raise if a row no longer points at its frame, for example after episodes are deleted or reordered."""
     if keys.num_rows == 0:
         return
@@ -448,7 +453,9 @@ def _validate_rows_match_episodes(dataset: LeRobotDataset, name: str, keys: pa.T
         )
 
 
-def _get_scores_path(dataset: LeRobotDataset, name: str, *, download: bool, token: str | bool | None) -> Path:
+def _get_scores_path(
+    dataset: LeRobotDataset | StreamingLeRobotDataset, name: str, *, download: bool, token: str | bool | None
+) -> Path:
     path = _scores_path(dataset, name)
     if path.is_file():
         return path
@@ -485,7 +492,7 @@ def _get_scores_path(dataset: LeRobotDataset, name: str, *, download: bool, toke
 
 
 def load_scores(
-    dataset: LeRobotDataset,
+    dataset: LeRobotDataset | StreamingLeRobotDataset,
     name: str,
     columns: Sequence[str] | None = None,
     *,
@@ -542,7 +549,7 @@ def load_scores(
 
 
 def load_episode_scores(
-    dataset: LeRobotDataset,
+    dataset: LeRobotDataset | StreamingLeRobotDataset,
     name: str,
     episode_index: int,
     columns: Sequence[str] | None = None,
@@ -591,7 +598,7 @@ def load_episode_scores(
 
 
 def load_scores_info(
-    dataset: LeRobotDataset,
+    dataset: LeRobotDataset | StreamingLeRobotDataset,
     name: str,
     *,
     download: bool = True,
@@ -616,7 +623,7 @@ def load_scores_info(
     return json.loads(_read_schema(path).metadata[_INFO_KEY])
 
 
-def list_scores(dataset: LeRobotDataset) -> list[str]:
+def list_scores(dataset: LeRobotDataset | StreamingLeRobotDataset) -> list[str]:
     """List the names of the scores stored locally, without downloading files.
 
     Args:

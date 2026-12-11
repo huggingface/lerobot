@@ -24,16 +24,17 @@ from torch.optim.lr_scheduler import LRScheduler
 if TYPE_CHECKING:
     from lerobot.configs.train import TrainPipelineConfig
     from lerobot.policies import PreTrainedPolicy
+    from lerobot.rewards import PreTrainedRewardModel
 
 
 def make_optimizer_and_scheduler(
-    cfg: TrainPipelineConfig, policy: PreTrainedPolicy
+    cfg: TrainPipelineConfig, policy: PreTrainedPolicy | PreTrainedRewardModel
 ) -> tuple[Optimizer, LRScheduler | None]:
     """Generates the optimizer and scheduler based on configs.
 
     Args:
         cfg (TrainPipelineConfig): The training config that contains optimizer and scheduler configs
-        policy (PreTrainedPolicy): The policy config from which parameters and presets must be taken from.
+        policy (PreTrainedPolicy | PreTrainedRewardModel): The model whose parameters are optimized.
 
     Returns:
         tuple[Optimizer, LRScheduler | None]: The couple (Optimizer, Scheduler). Scheduler can be `None`.
@@ -42,5 +43,10 @@ def make_optimizer_and_scheduler(
     if cfg.optimizer is None:
         raise ValueError("Optimizer config is required but not provided in TrainPipelineConfig")
     optimizer = cfg.optimizer.build(params)
+    if isinstance(optimizer, dict):
+        raise ValueError(
+            f"Optimizer type '{cfg.optimizer.type}' builds one optimizer per parameter group; "
+            "training needs a single optimizer."
+        )
     lr_scheduler = cfg.scheduler.build(optimizer, cfg.steps) if cfg.scheduler is not None else None
     return optimizer, lr_scheduler

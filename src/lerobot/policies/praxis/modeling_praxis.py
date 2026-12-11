@@ -40,7 +40,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
-from typing import Any, ClassVar, TypeVar, Unpack
+from typing import Any, ClassVar, TypeVar, Unpack, cast
 
 import numpy as np
 import torch
@@ -51,13 +51,12 @@ from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import PolicyOutput, PolicyPrediction
 from lerobot.utils.constants import (
     ACTION,
     OBS_LANGUAGE_ATTENTION_MASK,
     OBS_LANGUAGE_TOKENS,
     OBS_STATE,
-    PREDICTION,
 )
 from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.import_utils import require_package
@@ -360,7 +359,11 @@ def _backward_under_praxis_numerics(grad: Tensor) -> Tensor:
     """
     guard = _praxis_numerics()
     guard.__enter__()
-    torch.autograd.Variable._execution_engine.queue_callback(lambda: guard.__exit__(None, None, None))
+
+    def exit_guard() -> None:
+        guard.__exit__(None, None, None)
+
+    torch.autograd.Variable._execution_engine.queue_callback(exit_guard)
     return grad
 
 
@@ -408,6 +411,8 @@ class _TrainCounter(torch.nn.Module):
     of the state dict) and with a PEFT adapter (`modules_to_save`), and a resumed run continues
     the sequence of draws instead of repeating it.
     """
+
+    calls: Tensor
 
     def __init__(self) -> None:
         super().__init__()
@@ -549,6 +554,8 @@ class _EnvState:
 
 class PraxisPolicy(PreTrainedPolicy):
     """Praxis-1 in LeRobot: observations in, one 15 Hz Cartesian command per call out."""
+
+    _finetune: FinetuneModel | None
 
     config_class = PraxisConfig
     name = "praxis"
@@ -1001,7 +1008,8 @@ class PraxisPolicy(PreTrainedPolicy):
 
     def _finetune_model(self) -> FinetuneModel:
         """The praxis objective over `self.model`, built on the first training call."""
-        if self._finetune is None:
+        finetune = self._finetune
+        if finetune is None:
             finetune = FinetuneModel(
                 self.model, self.config.objective_settings(), text_uncond=self._text.encode_uncond()
             )
@@ -1009,7 +1017,7 @@ class PraxisPolicy(PreTrainedPolicy):
                 for block in finetune.blocks():
                     block.forward = functools.partial(checkpoint, block.forward, use_reentrant=False)
             object.__setattr__(self, "_finetune", finetune)
-        return self._finetune
+        return finetune
 
     def _training_windows(self, batch: dict[str, Any]) -> list[TrainingWindow]:
         """Build one praxis training window per sample of the batch (the praxis data recipe)."""
@@ -1145,12 +1153,12 @@ class PraxisPolicy(PreTrainedPolicy):
                 f"the environments' canvases split differently: {[e.view_widths for e in self._envs]}"
             )
         starts = np.cumsum([0, *widths]).tolist()
-        prediction = {
+        prediction: PolicyPrediction = {
             "observation": {
                 key: canvas[..., starts[v] : starts[v + 1]] for v, key in enumerate(self._camera_keys)
             }
         }
-        return {ACTION: action, PREDICTION: prediction}
+        return PolicyOutput(action=action, prediction=prediction)
 
     # ------------------------------------------------------------------
     # Session mechanics
@@ -1307,7 +1315,10 @@ class PraxisPolicy(PreTrainedPolicy):
         for v in range(n_views):
             frames = [row[0][v] for row in env.history]
             # (T, 3, H, W) tiles from the preprocessor, or (T, H, W, 3) raw frames
-            stacks.append(torch.stack(frames) if isinstance(frames[0], Tensor) else np.stack(frames))
+            # One environment's frames all come from the same source, so they share one type.
+            stacks.append(
+                torch.stack(cast(list[Tensor], frames)) if isinstance(frames[0], Tensor) else np.stack(frames)
+            )
         poses = np.stack([row[1] for row in env.history]).astype(np.float32)
         obs: dict[str, Any] = {}
         if self._rig == "so101":

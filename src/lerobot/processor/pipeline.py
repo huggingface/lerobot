@@ -272,11 +272,9 @@ class ProcessorMigrationError(Exception):
         )
 
 
-def _require_component[T](component: T | None, name: str) -> T:
-    """Return a transition component, raising if a processor step dropped it (set it to `None`)."""
-    if component is None:
-        raise ValueError(f"A processor step dropped the {name} from the transition.")
-    return component
+def _dropped_component_error(name: str) -> ValueError:
+    """The error for a transition component that a processor step dropped (set to `None`)."""
+    return ValueError(f"A processor step dropped the {name} from the transition.")
 
 
 @dataclass
@@ -1835,7 +1833,10 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(observation=observation)
         transformed_transition = self._forward(transition)
-        return _require_component(transformed_transition[TransitionKey.OBSERVATION], "observation")
+        component = transformed_transition[TransitionKey.OBSERVATION]
+        if component is None:
+            raise _dropped_component_error("observation")
+        return component
 
     def process_action(
         self, action: PolicyAction | RobotAction | EnvAction
@@ -1850,7 +1851,10 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(action=action)
         transformed_transition = self._forward(transition)
-        return _require_component(transformed_transition[TransitionKey.ACTION], "action")
+        component = transformed_transition[TransitionKey.ACTION]
+        if component is None:
+            raise _dropped_component_error("action")
+        return component
 
     def process_reward(self, reward: float | torch.Tensor) -> float | torch.Tensor:
         """Processes only the reward part of a transition through the pipeline.
@@ -1863,7 +1867,10 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(reward=reward)
         transformed_transition = self._forward(transition)
-        return _require_component(transformed_transition[TransitionKey.REWARD], "reward")
+        component = transformed_transition[TransitionKey.REWARD]
+        if component is None:
+            raise _dropped_component_error("reward")
+        return component
 
     def process_done(self, done: bool | torch.Tensor) -> bool | torch.Tensor:
         """Processes only the done flag of a transition through the pipeline.
@@ -1876,7 +1883,10 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(done=done)
         transformed_transition = self._forward(transition)
-        return _require_component(transformed_transition[TransitionKey.DONE], "done flag")
+        component = transformed_transition[TransitionKey.DONE]
+        if component is None:
+            raise _dropped_component_error("done flag")
+        return component
 
     def process_truncated(self, truncated: bool | torch.Tensor) -> bool | torch.Tensor:
         """Processes only the truncated flag of a transition through the pipeline.
@@ -1889,7 +1899,10 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(truncated=truncated)
         transformed_transition = self._forward(transition)
-        return _require_component(transformed_transition[TransitionKey.TRUNCATED], "truncated flag")
+        component = transformed_transition[TransitionKey.TRUNCATED]
+        if component is None:
+            raise _dropped_component_error("truncated flag")
+        return component
 
     def process_info(self, info: dict[str, Any]) -> dict[str, Any]:
         """Processes only the info dictionary of a transition through the pipeline.
@@ -1902,7 +1915,10 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(info=info)
         transformed_transition = self._forward(transition)
-        return _require_component(transformed_transition[TransitionKey.INFO], "info dictionary")
+        component = transformed_transition[TransitionKey.INFO]
+        if component is None:
+            raise _dropped_component_error("info dictionary")
+        return component
 
     def process_complementary_data(self, complementary_data: dict[str, Any]) -> dict[str, Any]:
         """Processes only the complementary data part of a transition through the pipeline.
@@ -1915,9 +1931,10 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(complementary_data=complementary_data)
         transformed_transition = self._forward(transition)
-        return _require_component(
-            transformed_transition[TransitionKey.COMPLEMENTARY_DATA], "complementary data"
-        )
+        component = transformed_transition[TransitionKey.COMPLEMENTARY_DATA]
+        if component is None:
+            raise _dropped_component_error("complementary data")
+        return component
 
 
 # Type aliases for semantic clarity.

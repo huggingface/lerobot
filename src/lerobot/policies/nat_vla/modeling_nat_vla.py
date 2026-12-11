@@ -18,7 +18,7 @@ import json
 import threading
 from collections.abc import Callable
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Unpack
 
 import torch
 from safetensors.torch import load_file, load_model
@@ -28,7 +28,7 @@ from torch.nn import functional
 from lerobot.utils.constants import ACTION
 from lerobot.utils.import_utils import _transformers_available, require_package
 
-from ..pretrained import PreTrainedPolicy
+from ..pretrained import ActionSelectKwargs, PreTrainedPolicy
 from .configuration_nat_vla import NATVLAConfig, downloaded
 from .nat_tokenizer import NATTokenizer, StreamingDecoder
 from .processor_nat_vla import IMAGE_INPUTS, Vocabulary, vlm_config_of
@@ -176,6 +176,7 @@ class NATVLAPolicy(PreTrainedPolicy):
         steps: int | None = None,
         inference_delay: int | None = None,
         prev_chunk_left_over: Tensor | None = None,
+        **kwargs: Unpack[ActionSelectKwargs],
     ) -> Tensor:
         """Actions for the first `steps` steps (the whole chunk by default), rounded up to whole NAT latents. With
         real-time chunking, the chunk starts with the tokens of the previous chunk's actions that run during
@@ -193,10 +194,12 @@ class NATVLAPolicy(PreTrainedPolicy):
         stream.thread.join()
         if stream.error is not None:
             raise stream.error
+        if stream.decoder.tokens is None:
+            raise RuntimeError("Generation produced no action tokens.")
         return tokenizer.decode(stream.decoder.tokens, self.action_dim)[:, :steps]
 
     @torch.no_grad()
-    def select_action(self, batch: dict[str, Tensor]) -> Tensor:
+    def select_action(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
         """The next action of the streamed chunk; a new chunk starts every n_action_steps actions. With
         rtc_steps, the next chunk is generated while the current chunk's last rtc_steps actions run, starting
         with their tokens."""

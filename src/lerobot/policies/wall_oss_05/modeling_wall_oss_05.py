@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn.functional as functional
@@ -181,7 +182,7 @@ class WallOSS05JointAttention(nn.Module):
             mask = token_types == expert_index
             if not mask.any():
                 continue
-            projected = projection(hidden_states[mask, :width].to(projection.weight.dtype))
+            projected = projection(hidden_states[mask, :width].to(cast(nn.Linear, projection).weight.dtype))
             projected = projected.view(-1, self.num_heads + 2 * self.num_key_value_heads, self.head_dim)
             query[mask] = projected[:, : self.num_heads]
             key[mask] = projected[:, self.num_heads : self.num_heads + self.num_key_value_heads]
@@ -192,7 +193,7 @@ class WallOSS05JointAttention(nn.Module):
         value = value.transpose(1, 2)
         cosine, sine = position_embeddings
         query, key = apply_rotary_pos_emb(query, key, cosine, sine, unsqueeze_dim=1)
-        projection_dtype = self.qkv_proj_experts[0].weight.dtype
+        projection_dtype = cast(nn.Linear, self.qkv_proj_experts[0]).weight.dtype
         query = query.to(projection_dtype)
         key = key.to(projection_dtype)
         value = value.to(projection_dtype)
@@ -218,7 +219,7 @@ class WallOSS05JointAttention(nn.Module):
         ):
             mask = token_types == expert_index
             if mask.any():
-                output[mask, :width] = projection(attended[mask].to(projection.weight.dtype))
+                output[mask, :width] = projection(attended[mask].to(cast(nn.Linear, projection).weight.dtype))
         return output, present
 
 
@@ -682,7 +683,7 @@ class WallOSS05Model(nn.Module):
             active_action_chunk = action_chunk[action_rows]
             active_dof_mask = dof_mask[action_rows]
             active_sample_time = sample_time[action_rows]
-            action_embeddings, noisy_actions, _ = self.action_preprocessor.noisy_training_input(
+            action_embeddings, noisy_actions, _noise = self.action_preprocessor.noisy_training_input(
                 active_action_chunk,
                 active_sample_time,
                 active_dof_mask,
@@ -712,7 +713,7 @@ class WallOSS05Model(nn.Module):
             flow_loss = (loss * valid_mask).sum() / valid_mask.sum().clamp_min(1)
 
         losses = [value for value in (flow_loss, text_loss) if value is not None]
-        total_loss = sum(losses) if losses else None
+        total_loss = sum(losses[1:], start=losses[0]) if losses else None
         return WallOSS05Output(loss=total_loss, flow_loss=flow_loss, text_loss=text_loss)
 
     @torch.no_grad()
@@ -844,7 +845,7 @@ class WallOSS05Policy(PreTrainedPolicy):
     def reset(self) -> None:
         self._queues = {ACTION: deque(maxlen=self.config.n_action_steps)}
 
-    def get_optim_params(self) -> dict:
+    def get_optim_params(self) -> Iterator[nn.Parameter]:
         return self.parameters()
 
     def _sample_time(self, batch_size: int, device: torch.device) -> Tensor:

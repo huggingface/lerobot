@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Unpack
+from typing import TYPE_CHECKING, Any, Self, Unpack
 
 import torch
 from torch import Tensor
@@ -234,10 +234,12 @@ class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
         img_masks,
         tokens,
         masks,
+        states=None,
+        state_masks=None,
         noise=None,
         num_steps=None,
         lang_causal_marks=None,
-        **kwargs,
+        **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         """Sample actions, optionally marking trailing language positions causal.
 
@@ -248,7 +250,15 @@ class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
         self._lang_causal_marks = lang_causal_marks
         try:
             return super().sample_actions(
-                images, img_masks, tokens, masks, noise=noise, num_steps=num_steps, **kwargs
+                images,
+                img_masks,
+                tokens,
+                masks,
+                states=states,
+                state_masks=state_masks,
+                noise=noise,
+                num_steps=num_steps,
+                **kwargs,
             )
         finally:
             self._lang_causal_marks = None
@@ -725,6 +735,9 @@ class FineARTVLAPolicy(PI05Policy):
     It inherits unchanged PI0.5 policy behavior and replaces the core model with
     the joint flow/text implementation below.
     """
+
+    model: FineARTVLAPytorch
+    _flow_block_diag: Tensor
 
     config_class = FineARTVLAConfig
     name = "fineart_vla"
@@ -1236,7 +1249,12 @@ class FineARTVLAPolicy(PI05Policy):
             )
 
         fast_loss: Tensor | None = None
-        if fast_len > 0 and prefix_out is not None and action_code_mask is not None:
+        if (
+            fast_len > 0
+            and prefix_out is not None
+            and action_tokens is not None
+            and action_code_mask is not None
+        ):
             fast_hidden = prefix_out[:, -fast_len:, :]
             fast_loss = _fast_lin_ce(
                 fast_hidden,
@@ -1373,7 +1391,7 @@ class FineARTVLAPolicy(PI05Policy):
         current_pad = prefix_pad_masks
         current_att = prefix_att_masks
         generated: list[int] = []
-        new_emb = None
+        new_emb: Tensor | None = None
 
         # Cache the image-heavy prefix; disabling the cache retains the full-recompute parity path.
         cache = None
@@ -1393,6 +1411,7 @@ class FineARTVLAPolicy(PI05Policy):
                 att_2d_4d = self.model._prepare_attention_masks_4d(att_2d, dtype=backbone_dtype)
             else:
                 # Incremental decoding feeds only the last token while retaining prefix padding masks.
+                assert new_emb is not None
                 step_embs = new_emb
                 att_2d = current_pad[:, None, :]
                 att_2d_4d = self.model._prepare_attention_masks_4d(att_2d, dtype=backbone_dtype)
@@ -1472,8 +1491,8 @@ class FineARTVLAPolicy(PI05Policy):
 
     @classmethod
     def _load_checkpoint(
-        cls, model: FineARTVLAPolicy, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
-    ) -> FineARTVLAPolicy:
+        cls, model: Self, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
+    ) -> Self:
         """Load native FineART-VLA weights, converting PI0.5/OpenPI ones such as ``lerobot/pi05_base``."""
         native = all(key.startswith("model.") for key in checkpoint.keys())  # noqa: SIM118
         if native:
