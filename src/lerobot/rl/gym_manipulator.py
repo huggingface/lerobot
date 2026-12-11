@@ -419,6 +419,7 @@ def make_processors(
             urdf_path=cfg.processor.inverse_kinematics.urdf_path,
             target_frame_name=cfg.processor.inverse_kinematics.target_frame_name,
             joint_names=motor_names,
+            max_joint_step_deg=cfg.processor.inverse_kinematics.max_joint_step_deg,
         )
 
     env_pipeline_steps = [VanillaObservationProcessorStep()]
