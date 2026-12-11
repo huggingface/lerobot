@@ -23,7 +23,7 @@ import torch
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
-from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.feature_utils import dataset_to_policy_features
 
 from .core.adapter import flatten_feature_names
@@ -126,6 +126,13 @@ class DM05Config(PreTrainedConfig):
             raise ValueError(f"chunk_size must be positive, got {self.chunk_size}")
         if self.drop_n_last_frames < 0:
             raise ValueError(f"drop_n_last_frames must be non-negative, got {self.drop_n_last_frames}")
+        if self.empty_cameras != 0:
+            # The prompt renders exactly the configured cameras, so a dataset with fewer cameras needs no
+            # placeholders; nothing would provide `empty_camera_*` images and the preprocessor would fail.
+            raise ValueError(
+                f"DM05 does not support empty_cameras (got {self.empty_cameras}): it renders exactly the "
+                "configured cameras, so declare the cameras the dataset has instead."
+            )
         if self.vlm_gradient_checkpointing is None:
             self.vlm_gradient_checkpointing = True
         if self.ae_gradient_checkpointing is None:
@@ -184,12 +191,6 @@ class DM05Config(PreTrainedConfig):
             self.input_features = {}
         if self.output_features is None:
             self.output_features = {}
-
-        for i in range(self.empty_cameras):
-            self.input_features.setdefault(
-                f"{OBS_IMAGES}.empty_camera_{i}",
-                PolicyFeature(type=FeatureType.VISUAL, shape=(3, *self.image_resolution)),
-            )
 
         self.input_features.setdefault(
             OBS_STATE,

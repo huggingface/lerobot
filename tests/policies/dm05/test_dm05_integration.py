@@ -231,6 +231,9 @@ def test_dm05_config_defaults_and_validation(monkeypatch, tmp_path):
             DM05Config(diffusion_steps=invalid_steps)
     with pytest.raises(ValueError, match="exactly 256 state bins"):
         DM05Config(n_bins=128)
+    # Placeholder cameras would never be filled: the preprocessor requires every configured camera.
+    with pytest.raises(ValueError, match="does not support empty_cameras"):
+        DM05Config(empty_cameras=1)
 
     relative_config = _dm05_config(use_relative_actions=True)
     relative_config.input_features[OBS_STATE] = PolicyFeature(type=FeatureType.STATE, shape=(4,))
