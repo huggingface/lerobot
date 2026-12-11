@@ -30,14 +30,14 @@ import numpy as np
 import torch
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.policies.fastwam.processor_fastwam import (
+from lerobot.processor import NormalizerProcessorStep, PolicyProcessorPipeline, hotswap_stats
+from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PREPROCESSOR_DEFAULT_NAME
+
+from ..fastwam.processor_fastwam import (
     FastWAMActionToggleProcessorStep,
     make_fastwam_pre_post_processors,
     make_fastwam_pre_post_processors_from_pretrained,
 )
-from lerobot.processor import NormalizerProcessorStep, PolicyProcessorPipeline, hotswap_stats
-from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PREPROCESSOR_DEFAULT_NAME
-
 from .configuration_cae_fastwam import CAEFastWAMConfig
 
 

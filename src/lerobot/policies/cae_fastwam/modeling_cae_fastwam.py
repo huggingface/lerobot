@@ -29,10 +29,9 @@ import torch
 import torch.nn.functional as functional
 from torch import Tensor, nn
 
-from lerobot.policies.checkpoint import SafetensorsCheckpoint
-from lerobot.policies.fastwam.modeling_fastwam import FastWAMPolicy
-from lerobot.policies.fastwam.wan import FastWAM
-
+from ..checkpoint import SafetensorsCheckpoint
+from ..fastwam.modeling_fastwam import FastWAMPolicy
+from ..fastwam.wan import FastWAM
 from .configuration_cae_fastwam import CAEFastWAMConfig
 
 

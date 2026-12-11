@@ -22,7 +22,9 @@ from typing import Any
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig
-from lerobot.policies.fastwam.configuration_fastwam import (
+from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
+
+from ..fastwam.configuration_fastwam import (
     _FASTWAM_ACTION_BASE_COMPAT_KEYS,
     _FASTWAM_VIDEO_BASE_COMPAT_KEYS,
     FastWAMConfig,
@@ -30,7 +32,6 @@ from lerobot.policies.fastwam.configuration_fastwam import (
     default_action_dit_config,
     default_video_dit_config,
 )
-from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
 LIBERO_SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 # Converted LIBERO checkpoint. Like `lerobot/fastwam_base` for FastWAM, `--policy.type=cae_fastwam` initializes
