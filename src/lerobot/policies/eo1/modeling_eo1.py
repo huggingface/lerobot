@@ -501,12 +501,12 @@ class EO1VisionFlowMatchingModel(nn.Module):
         if attention_mask is not None:
             attention_mask = attention_mask.to(inputs_embeds.device)
 
+        # Without `action_is_pad`, no action step is padding.
         active_action_is_pad: Tensor | None = None
-        if action_rows.any() and not self.config.supervise_padding_actions:
-            if action_is_pad is None or attention_mask is None:
+        if action_rows.any() and not self.config.supervise_padding_actions and action_is_pad is not None:
+            if attention_mask is None:
                 raise ValueError(
-                    "`action_is_pad` and `attention_mask` are required to drop padded action tokens "
-                    "(`supervise_padding_actions=False`)."
+                    "`attention_mask` is required to drop padded action tokens (`supervise_padding_actions=False`)."
                 )
             active_action_is_pad = action_is_pad[action_rows].to(
                 device=inputs_embeds.device, dtype=torch.bool
@@ -573,9 +573,7 @@ class EO1VisionFlowMatchingModel(nn.Module):
             losses = F.mse_loss(u_t, v_t, reduction="none")
             if not self.config.supervise_padding_action_dims:
                 losses = losses[..., : _original_action_dim(self.config)]
-            if not self.config.supervise_padding_actions:
-                if active_action_is_pad is None:
-                    raise RuntimeError("`active_action_is_pad` is missing although action rows are present.")
+            if active_action_is_pad is not None:
                 losses = losses[~active_action_is_pad]
             flow_loss = losses.mean()
 
