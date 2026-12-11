@@ -491,6 +491,14 @@ class LaWAMPrepareBatchProcessorStep(ProcessorStep):
                 batch_size=batch_size,
                 device=primary_video.device,
             )
+            action_is_pad = comp.get("action_is_pad")
+            if action_is_pad is not None:
+                # Steps past the episode end are clamped copies of the last action: keep them as
+                # model input but out of the loss.
+                is_pad = torch.as_tensor(action_is_pad, dtype=torch.bool, device=primary_video.device)
+                loss_mask = prepared["actions_mask"].clone()
+                loss_mask[:, : is_pad.shape[1]] &= ~is_pad.unsqueeze(-1)
+                prepared["actions_loss_mask"] = loss_mask
 
         result = transition.copy()
         result[TransitionKey.OBSERVATION] = {}

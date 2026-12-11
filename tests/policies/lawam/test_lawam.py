@@ -61,7 +61,7 @@ from lerobot.policies.lawam.vlas.qwen3vl import (
     unfreeze_last_n_llm_layers,
 )
 from lerobot.policies.pretrained import PreTrainedPolicy
-from lerobot.processor import NormalizerProcessorStep, TransitionKey
+from lerobot.processor import NormalizerProcessorStep, TransitionKey, create_transition
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 
@@ -931,3 +931,79 @@ def test_select_action_uses_action_queue_before_refill() -> None:
     assert first.shape == (1, 7)
     assert second.shape == (1, 7)
     assert not torch.equal(first, second)
+
+
+def test_padded_actions_are_kept_out_of_the_flow_loss() -> None:
+    """Steps past the episode end (`action_is_pad`) stay model input but carry no loss weight."""
+    horizon, batch, width = 8, 1, 7
+    step = LaWAMPrepareBatchProcessorStep(
+        lam_image_feature="observation.images.cam",
+        image_hw=(16, 16),
+        action_horizon=horizon,
+        chunk_size=horizon,
+        action_dim=8,
+        state_dim=8,
+        use_state=False,
+        action_hz=10.0,
+        embodiment_id=25,
+    )
+    torch.manual_seed(0)
+    action = torch.randn(batch, horizon, width)
+    action[:, 3:] = action[:, 2:3]  # clamped copies of the last in-episode action
+    complementary = {
+        key: torch.zeros(1)
+        for key in (
+            "pixel_values",
+            "input_ids",
+            "attention_mask",
+            "act_placeholder_mask",
+            "flow_placeholder_mask",
+        )
+    }
+    complementary["action_is_pad"] = torch.tensor([[False] * 3 + [True] * 5])
+    transition = create_transition(
+        observation={"observation.images.cam": torch.rand(batch, 2, 3, 16, 16)},
+        action=action,
+        complementary_data=complementary,
+    )
+    prepared = step(transition)[TransitionKey.COMPLEMENTARY_DATA]
+
+    assert prepared["actions_mask"][0].any(-1).all()  # model input unchanged
+    assert prepared["actions_loss_mask"][0].any(-1).tolist() == [True] * 3 + [False] * 5
+
+    head = ConditionalFlowMatchingHead(
+        ConditionalFlowMatchingConfig(
+            action_dim=8,
+            hidden_dim=32,
+            num_layers=2,
+            attention_heads=2,
+            vlm_dim=16,
+            vision_dim=8,
+            num_vision_tokens=4,
+            use_state=False,
+            num_embodiments=32,
+        )
+    ).eval()
+    inputs = {
+        "h_t": torch.randn(batch, 4, 8),
+        "h_t1_star": torch.randn(batch, 4, 8),
+        "h_vlm": torch.randn(batch, 5, 16),
+        "state": torch.zeros(batch, 8),
+        "state_mask": torch.zeros(batch, 8, dtype=torch.bool),
+        "action_hz": torch.full((batch,), 10.0),
+        "embodiment_id": torch.full((batch,), 25, dtype=torch.long),
+        "attention_mask": torch.ones(batch, 5, dtype=torch.long),
+        "actions_mask": prepared["actions_mask"],
+        "actions_loss_mask": prepared["actions_loss_mask"],
+    }
+
+    # Zero noise makes the velocity target the actions themselves; capture the prediction.
+    head.sample_noise = lambda shape, device, dtype: torch.zeros(shape, device=device, dtype=dtype)
+    captured = {}
+    head.action_decoder.register_forward_hook(lambda module, args, output: captured.update(out=output))
+    loss = head(actions=prepared["actions"], **inputs)
+
+    pred = captured["out"][:, -horizon:, :]
+    weight = prepared["actions_loss_mask"].float()
+    expected = ((pred - prepared["actions"]) ** 2 * weight).sum() / weight.sum()
+    torch.testing.assert_close(loss, expected)

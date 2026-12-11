@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from typing import NotRequired
+
 import torch
 from typing_extensions import TypedDict
 
@@ -52,3 +54,4 @@ class LatentWorldPolicyTrainBatch(TypedDict):
     image_grid_thw: torch.Tensor | None
     actions: torch.Tensor
     actions_mask: torch.Tensor
+    actions_loss_mask: NotRequired[torch.Tensor]
