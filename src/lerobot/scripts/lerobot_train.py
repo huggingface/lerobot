@@ -360,8 +360,10 @@ def _distributed_eval_loss(
     loss_sum = torch.zeros((), dtype=acc_dtype, device=device)
     count = torch.zeros((), dtype=acc_dtype, device=device)
     rng_devices = [device.index or 0] if device.type in {"cuda", "mps"} else []
-    with torch.no_grad(), accelerator.autocast(), torch.random.fork_rng(
-        devices=rng_devices, device_type=device.type
+    with (
+        torch.no_grad(),
+        accelerator.autocast(),
+        torch.random.fork_rng(devices=rng_devices, device_type=device.type),
     ):
         for step, batch in zip(plan, loader, strict=True):
             batch = send_to_device(batch, device, non_blocking=device.type == "cuda")
