@@ -627,9 +627,13 @@ enable_error_code = [
 # check_untyped_defs = true        # 195: most valuable; decide first how Optional dataset metadata is accessed
 
 # One ruleset for all checked code. Excluded: lerobot.rl (not typed yet) and the vendored
-# molmoact2_hf_model (kept verbatim so upstream syncs stay clean).
+# molmoact2_hf_model and praxis_core (kept close to upstream so syncs stay clean).
 [[tool.mypy.overrides]]
-module = ["lerobot.rl.*", "lerobot.policies.molmoact2.molmoact2_hf_model.*"]
+module = [
+    "lerobot.rl.*",
+    "lerobot.policies.molmoact2.molmoact2_hf_model.*",
+    "lerobot.policies.praxis.praxis_core.*",
+]
 ignore_errors = true
 
 # ZeroMQ's public stubs re-export names from Python modules. Follow those modules
@@ -637,3 +641,11 @@ ignore_errors = true
 [[tool.mypy.overrides]]
 module = ["zmq", "zmq.*"]
 follow_imports = "silent"
+
+# torch ships inline types in .py files, which `follow_imports = "skip"` would turn into Any.
+# Follow them silently so Tensor, nn.Module and friends are checked without reporting torch's own errors.
+# Some torch releases lack `__all__` in packages such as torch.amp (2.11): accept their re-exports.
+[[tool.mypy.overrides]]
+module = ["torch", "torch.*"]
+follow_imports = "silent"
+implicit_reexport = true
