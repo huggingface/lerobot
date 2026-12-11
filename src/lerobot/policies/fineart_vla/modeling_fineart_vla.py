@@ -295,14 +295,24 @@ def _enable_hf_kernels() -> None:
     logger.info("FineART-VLA: HF kernels (Liger) enabled — rope, geglu fused.")
 
 
-def _reduce_action_loss(per_sample: Tensor, predict_actions_t: Tensor | None, reduction: str) -> Tensor:
-    """Mask non-action samples and apply the requested batch reduction."""
-    if predict_actions_t is None:
-        return per_sample if reduction == "none" else per_sample.mean()
-    mask = predict_actions_t.to(per_sample.dtype)
+def _reduce_flow_loss(
+    flow_per_dim: Tensor, action_is_pad: Tensor | None, predict_actions_t: Tensor | None, reduction: str
+) -> Tensor:
+    """Average a ``(B, ..., chunk, dim)`` flow loss over its valid entries, as PI0.5: over the batch for
+    "mean", per sample for "none". Steps flagged in ``action_is_pad`` ``(B, chunk)`` and samples not routed
+    to actions (``predict_actions_t``) are left out."""
+    valid = torch.ones_like(flow_per_dim)
+    if action_is_pad is not None:
+        step_valid = ~action_is_pad.bool().to(flow_per_dim.device)[..., None]  # (B, chunk, 1)
+        if flow_per_dim.ndim == 4:  # (B, k, chunk, dim): the k flow draws share the chunk's padding
+            step_valid = step_valid[:, None]
+        valid = valid * step_valid
+    if predict_actions_t is not None:
+        valid = valid * predict_actions_t.to(valid).view(-1, *[1] * (valid.ndim - 1))
     if reduction == "none":
-        return per_sample * mask
-    return (per_sample * mask).sum() / mask.sum().clamp(min=1.0)
+        dims = tuple(range(1, valid.ndim))
+        return (flow_per_dim * valid).sum(dim=dims) / valid.sum(dim=dims).clamp(min=1)
+    return (flow_per_dim * valid).sum() / valid.sum().clamp(min=1)
 
 
 # Materialized logits win at VLA token counts; larger dense targets use Liger.
@@ -973,6 +983,7 @@ class FineARTVLAPolicy(PI05Policy):
                 num_repeats,
                 suppress_prefix_grads=suppress_prefix_grads,
                 reduction=reduction,
+                action_is_pad=batch.get("action_is_pad"),
             )
         else:
             prefix_out, flow_loss = self._combined_prefix_and_flow(
@@ -985,6 +996,7 @@ class FineARTVLAPolicy(PI05Policy):
                 predict_actions_t,
                 suppress_prefix_grads=suppress_prefix_grads,
                 reduction=reduction,
+                action_is_pad=batch.get("action_is_pad"),
             )
 
         text_loss, fast_loss = self._prefix_ce_losses(
@@ -1009,6 +1021,7 @@ class FineARTVLAPolicy(PI05Policy):
         predict_actions_t: Tensor | None,
         suppress_prefix_grads: bool = False,
         reduction: str = "mean",
+        action_is_pad: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Run the single-repeat combined prefix and action path."""
 
@@ -1067,8 +1080,7 @@ class FineARTVLAPolicy(PI05Policy):
             raise ValueError("output_features must be configured before computing actions")
         original_action_dim = self.config.output_features[ACTION].shape[0]
         flow_per_dim = flow_per_dim[:, :, :original_action_dim]
-        per_sample_flow = flow_per_dim.mean(dim=(1, 2))
-        flow_loss = _reduce_action_loss(per_sample_flow, predict_actions_t, reduction)
+        flow_loss = _reduce_flow_loss(flow_per_dim, action_is_pad, predict_actions_t, reduction)
         return prefix_out, flow_loss
 
     def _ki_forward_kwargs(self, suppress_prefix_grads: bool = False, flex_masks=None) -> dict[str, Any]:
@@ -1097,6 +1109,7 @@ class FineARTVLAPolicy(PI05Policy):
         num_repeats: int,
         suppress_prefix_grads: bool = False,
         reduction: str = "mean",
+        action_is_pad: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Run K independent action draws against one shared VLM prefix."""
 
@@ -1201,8 +1214,7 @@ class FineARTVLAPolicy(PI05Policy):
         v_t = model.action_out_proj(suffix_out.to(dtype=torch.float32))
         v_t = v_t.view(batch_size, k, chunk, -1)  # (B, k, chunk, motor)
         flow_per_dim = functional.mse_loss(u_t, v_t, reduction="none")[..., :original_action_dim]
-        per_sample_flow = flow_per_dim.mean(dim=(1, 2, 3))
-        flow_loss = _reduce_action_loss(per_sample_flow, predict_actions_t, reduction)
+        flow_loss = _reduce_flow_loss(flow_per_dim, action_is_pad, predict_actions_t, reduction)
         return prefix_out, flow_loss
 
     def _prefix_ce_losses(

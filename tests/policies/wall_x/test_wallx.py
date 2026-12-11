@@ -572,3 +572,108 @@ def test_recipe_config_round_trip_and_optional_rendering(recipe_enabled):
 
         transition = create_transition(action=torch.ones(1), complementary_data={"task": "tidy"})
         assert training(transition) is transition
+
+
+def test_padded_actions_are_kept_out_of_the_flow_loss() -> None:
+    """Steps past the episode end (`action_is_pad`) carry no weight in the flow loss."""
+    from lerobot.policies.wall_x.modeling_wall_x import Qwen2_5_VLMoEForAction
+    from lerobot.policies.wall_x.qwen_model.configuration_qwen2_5_vl import Qwen2_5_VLConfig
+
+    hidden, action_id, propri_id = 16, 30, 31
+    expert = {"hidden_size": hidden, "intermediate_size": 32, "hidden_act": "silu"}
+    config = Qwen2_5_VLConfig(
+        text_config={
+            "vocab_size": 32,
+            "hidden_size": hidden,
+            "intermediate_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "max_position_embeddings": 64,
+            "layer_types": ["full_attention", "full_attention"],
+            "rope_parameters": {"rope_type": "default", "rope_theta": 1e6, "mrope_section": [1, 1, 0]},
+            "num_experts": 2,
+            "experts": [expert, expert],
+            "dim_inputs": (hidden, hidden),
+            "mlp_moe": True,
+            "dof_config": {"arm": 4},
+        },
+        vision_config={
+            "depth": 1,
+            "hidden_size": 16,
+            "out_hidden_size": hidden,
+            "num_heads": 2,
+            "intermediate_size": 32,
+            "fullatt_block_indexes": [0],
+        },
+    )
+    config._attn_implementation = "eager"
+    config.agent_pos_config = {"arm": 4}
+    tokenizer = SimpleNamespace(
+        convert_tokens_to_ids=lambda token: {"<|action|>": action_id, "<|propri|>": propri_id}[token]
+    )
+    torch.manual_seed(0)
+    model = Qwen2_5_VLMoEForAction(config, processor=SimpleNamespace(tokenizer=tokenizer)).train()
+
+    batch_size, steps = 2, 4
+    input_ids = torch.cat(
+        [torch.tensor([[1, 2, 3, 4]] * batch_size), torch.full((batch_size, steps), action_id)], dim=1
+    )
+    action = torch.nn.functional.pad(torch.randn(batch_size, steps, 3), (0, 1))
+    dof_mask = torch.nn.functional.pad(torch.ones(batch_size, steps, 3), (0, 1))
+    action_is_pad = torch.tensor([[False, False, True, True], [False, False, False, False]])
+
+    captured = {}
+    flow_loss_fn = model.action_preprocessor.flow_loss
+
+    def capture(*args, **kwargs):
+        captured["elementwise"] = flow_loss_fn(*args, **kwargs)
+        return captured["elementwise"]
+
+    model.action_preprocessor.flow_loss = capture
+    out = model(
+        mode="train",
+        input_ids=input_ids,
+        attention_mask=torch.ones_like(input_ids),
+        moe_token_types=input_ids == action_id,
+        action_chunk=action,
+        dof_mask=dof_mask,
+        action_is_pad=action_is_pad,
+    )
+
+    elementwise = captured["elementwise"].detach()  # [B * T, D], rows in (sample, step) order
+    valid = (~action_is_pad).reshape(-1, 1).float()
+    expected = (elementwise * valid).sum() / (valid.sum() * elementwise.shape[-1])
+    torch.testing.assert_close(out.flow_loss.detach(), expected)
+    assert not torch.allclose(out.flow_loss.detach(), elementwise.mean())
+
+
+def test_policy_forward_passes_action_is_pad_to_the_model() -> None:
+    """`WallXPolicy.forward` hands the batch's `action_is_pad` to the training forward."""
+    received = {}
+
+    class RecordingModel(torch.nn.Module):
+        def get_rope_index(self, *args, **kwargs):
+            return torch.zeros(3, 1, 2, dtype=torch.long), torch.zeros(1, 1, dtype=torch.long)
+
+        def forward(self, **kwargs):
+            received.update(kwargs)
+            loss = torch.tensor(1.0)
+            return SimpleNamespace(loss=loss, flow_loss=loss, cross_entropy_loss=None, channel_loss_dict=None)
+
+    policy = WallXPolicy.__new__(WallXPolicy)
+    torch.nn.Module.__init__(policy)
+    policy.model = RecordingModel()
+    action_is_pad = torch.tensor([[False, True]])
+    policy.forward(
+        {
+            "input_ids": torch.ones(1, 2, dtype=torch.long),
+            "attention_mask": torch.ones(1, 2, dtype=torch.long),
+            "pixel_values": torch.zeros(1),
+            "image_grid_thw": torch.ones(1, 3, dtype=torch.long),
+            "moe_token_types": torch.zeros(1, 2, dtype=torch.bool),
+            "action_is_pad": action_is_pad,
+        }
+    )
+    assert received["mode"] == "train"
+    assert received["action_is_pad"] is action_is_pad
