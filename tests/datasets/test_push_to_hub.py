@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from huggingface_hub import CommitInfo, DatasetCard
+from huggingface_hub.utils import filter_repo_objects
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
@@ -152,8 +153,12 @@ def test_push_to_hub_direct_upload_preserves_branch_and_tags(dataset, hub, branc
         api.create_branch.assert_called_once()
         assert api.create_branch.call_args.kwargs["branch"] == branch
     api.upload_folder.assert_called_once()
-    assert not api.upload_folder.call_args.kwargs.get("create_pr")
-    assert api.upload_folder.call_args.kwargs["revision"] == branch
+    folder_upload = api.upload_folder.call_args.kwargs
+    assert not folder_upload.get("create_pr")
+    assert folder_upload["revision"] == branch
+    assert list(filter_repo_objects(["README.md"], ignore_patterns=folder_upload["ignore_patterns"])) == [
+        "README.md"
+    ]
     card_upload = push_card if dataset.meta.subfolder is None else api.upload_file
     card_upload.assert_called_once()
     assert card_upload.call_args.kwargs["revision"] == branch
@@ -189,7 +194,10 @@ def test_push_to_hub_can_open_pr_for_only_the_card(dataset, hub, card_changed, c
         assert dataset.push_to_hub(branch="main", create_pr=True) is None
 
     api.upload_folder.assert_called_once()
-    assert api.upload_folder.call_args.kwargs["create_pr"] is True
+    folder_upload = api.upload_folder.call_args.kwargs
+    assert folder_upload["create_pr"] is True
+    files = ["README.md", "calibration/README.md", "data/chunk-000/file-000.parquet"]
+    assert list(filter_repo_objects(files, ignore_patterns=folder_upload["ignore_patterns"])) == files[1:]
     card_upload.assert_called_once()
     assert card_upload.call_args.kwargs["create_pr"] is True
     assert card_upload.call_args.kwargs["revision"] is None

@@ -742,6 +742,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
         ignore_patterns = ["images/", f"{SCORES_DIR}/.*"]
         if not push_videos:
             ignore_patterns.append("videos/")
+        if create_pr:
+            # Only the generated card should write README.md to a PR.
+            ignore_patterns.append("README.md")
 
         hub_api = HfApi()
         if not create_pr:
