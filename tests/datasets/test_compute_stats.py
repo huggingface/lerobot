@@ -621,6 +621,15 @@ def test_get_feature_stats_custom_quantile_list():
     np.testing.assert_allclose(stats["q95"], np.quantile(data, 0.95, axis=0), atol=0.05)
 
 
+@pytest.mark.parametrize("num_samples", [1, 501])
+def test_get_feature_stats_adjacent_percentile_keys(num_samples: int):
+    data = np.arange(num_samples, dtype=np.float32)
+
+    stats = get_feature_stats(data, axis=0, keepdims=True, quantile_list=[0.015, 0.28, 0.29])
+
+    assert {key for key in stats if key.startswith("q")} == {"q01", "q28", "q29"}
+
+
 def test_get_feature_stats_unsupported_axis_error():
     """Test error for unsupported axis configuration."""
     data = np.random.normal(0, 1, (10, 5))
