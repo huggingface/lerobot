@@ -78,8 +78,8 @@ class RobotKinematics:
 
         # Limit how far a joint may move per inverse_kinematics call
         if max_joint_step_deg is not None:
-            if max_joint_step_deg <= 0:
-                raise ValueError(f"max_joint_step_deg must be positive, got {max_joint_step_deg}")
+            if not np.isfinite(max_joint_step_deg) or max_joint_step_deg <= 0:
+                raise ValueError(f"max_joint_step_deg must be finite and positive, got {max_joint_step_deg}")
             self.robot.set_velocity_limits(np.deg2rad(max_joint_step_deg))
             self.solver.enable_velocity_limits(True)
         self.max_joint_step_deg = max_joint_step_deg
@@ -130,7 +130,7 @@ class RobotKinematics:
         Returns:
             Joint positions in degrees that achieve the desired end-effector pose
         """
-        if self.max_joint_step_deg is not None:
+        if self.max_joint_step_deg is not None and max_iters > 0:
             # Placo limits each solver step to velocity * dt. Splitting dt over the
             # iterations keeps the whole call within max_joint_step_deg.
             self.solver.dt = 1.0 / max_iters

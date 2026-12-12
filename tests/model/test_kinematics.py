@@ -85,7 +85,17 @@ def test_max_joint_step_reaches_target_over_calls(so101_urdf_path: str):
     assert pos_err_mm < 1.0, f"position error after 20 calls is {pos_err_mm:.2f} mm (>1 mm)"
 
 
-@pytest.mark.parametrize("max_joint_step_deg", [0.0, -1.0])
-def test_max_joint_step_must_be_positive(so101_urdf_path: str, max_joint_step_deg: float):
-    with pytest.raises(ValueError, match="max_joint_step_deg must be positive"):
+@pytest.mark.parametrize("max_joint_step_deg", [0.0, -1.0, float("nan"), float("inf")])
+def test_max_joint_step_must_be_finite_and_positive(so101_urdf_path: str, max_joint_step_deg: float):
+    """Non-finite or non-positive values are rejected."""
+    with pytest.raises(ValueError, match="max_joint_step_deg"):
         _so101(so101_urdf_path, max_joint_step_deg)
+
+
+def test_max_joint_step_with_zero_iters_returns_seed(so101_urdf_path: str):
+    """With the limit and max_iters=0, inverse_kinematics runs no solver step and returns the seed."""
+    limited = _so101(so101_urdf_path, MAX_JOINT_STEP_DEG)
+    target = limited.forward_kinematics(SO101_TARGET_DEG)
+
+    q = limited.inverse_kinematics(SO101_SEED_DEG, target, max_iters=0)
+    np.testing.assert_allclose(q, SO101_SEED_DEG, atol=1e-9)
