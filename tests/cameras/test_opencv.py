@@ -20,6 +20,8 @@
 # ```
 
 import time
+from collections.abc import Iterator
+from itertools import repeat
 from pathlib import Path
 from threading import Event
 from unittest.mock import MagicMock, patch
@@ -52,6 +54,9 @@ class MockLoopingVideoCapture:
         ret, frame = self._real_vc.read()
 
         if ret:
+            # Some OpenCV backends preserve the PNG alpha channel.
+            if frame.ndim == 3 and frame.shape[2] == 4:
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
             self._cached_frame = frame
             return ret, frame
 
@@ -391,6 +396,32 @@ def test_read_loop_survives_failure_bursts(read_failure_limits):
         assert _wait_for(lambda: flaky.failures == 2 * burst_size)
         assert _wait_for_new_frame(camera, camera.latest_timestamp)
         assert camera.thread.is_alive()
+
+
+def test_frame_contents_after_read_failures() -> None:
+    config = OpenCVCameraConfig(index_or_path=DEFAULT_PNG_FILE_PATH, warmup_s=0)
+    initial_frame = np.full((120, 160, 3), 10, dtype=np.uint8)
+    recovered_frame = np.full_like(initial_frame, 73)
+    start_failures = Event()
+
+    def capture_reads() -> Iterator[tuple[bool, np.ndarray | None]]:
+        yield True, initial_frame
+        # Let the test consume the initial frame before the mock sends failures.
+        start_failures.wait(timeout=5)
+        yield from repeat((False, None), 12)  # Exceeds the old read-loop failure limit.
+        yield from repeat((True, recovered_frame))
+
+    with (
+        patch.object(MockLoopingVideoCapture, "read", side_effect=capture_reads()),
+        OpenCVCamera(config) as camera,
+    ):
+        try:
+            np.testing.assert_array_equal(camera.async_read(timeout_ms=1000), initial_frame)
+        finally:
+            start_failures.set()
+
+        np.testing.assert_array_equal(camera.async_read(timeout_ms=3000), recovered_frame)
+        np.testing.assert_array_equal(camera.read_latest(), recovered_frame)
 
 
 # The read loop raises by design once it gives up; pytest reports that as a thread warning.
