@@ -420,7 +420,7 @@ def test_local_flat_follows_the_fsdp_and_hsdp_placements() -> None:
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import Replicate, Shard, distribute_tensor
 
-    from lerobot.policies.praxis.praxis_core.train.optim import _local_flat
+    from lerobot.optim.praxis_adamw import _local_flat
 
     if dist.is_initialized():
         pytest.skip("a process group is already initialized")

@@ -160,7 +160,7 @@ def test_recalibrating_one_arm_keeps_the_other_running(robot, monkeypatch):
     assert "Support the arm" in prompts[1] and "test_left" in prompts[1]
     assert not robot.left_arm.controller.active
     robot.left_arm.bus.disable_torque.assert_called_once()
-    robot.right_arm.controller.latest()  # still running, with torque on
+    assert robot.right_arm.controller.active
     robot.right_arm.bus.disable_torque.assert_not_called()
     robot.disconnect()
 

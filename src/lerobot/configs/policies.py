@@ -19,7 +19,7 @@ import tempfile
 from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import draccus
 import torch
@@ -27,13 +27,15 @@ from huggingface_hub import hf_hub_download
 from huggingface_hub.constants import CONFIG_NAME
 from huggingface_hub.errors import HfHubHTTPError
 
-from lerobot.configs.parser import parse_pretrained_config
-from lerobot.optim import LRSchedulerConfig, OptimizerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.device_utils import auto_select_torch_device, is_amp_available, is_torch_device_available
 from lerobot.utils.hub import HubMixin
 
+from .parser import parse_pretrained_config
 from .types import FeatureType, PolicyFeature
+
+if TYPE_CHECKING:
+    from lerobot.optim import LRSchedulerConfig, OptimizerConfig
 
 T = TypeVar("T", bound="PreTrainedConfig")
 logger = getLogger(__name__)
@@ -127,11 +129,11 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
         raise NotImplementedError
 
     @abc.abstractmethod
-    def get_optimizer_preset(self) -> OptimizerConfig:
+    def get_optimizer_preset(self) -> "OptimizerConfig":
         raise NotImplementedError
 
     @abc.abstractmethod
-    def get_scheduler_preset(self) -> LRSchedulerConfig | None:
+    def get_scheduler_preset(self) -> "LRSchedulerConfig | None":
         raise NotImplementedError
 
     @abc.abstractmethod
