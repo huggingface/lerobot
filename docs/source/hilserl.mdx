@@ -117,6 +117,7 @@ class InverseKinematicsConfig:
     target_frame_name: str | None = None    # End-effector frame name
     end_effector_bounds: dict[str, list[float]] | None = None    # EE workspace bounds
     end_effector_step_sizes: dict[str, float] | None = None    # EE step sizes per axis
+    max_joint_step_deg: float | None = None    # Max joint change per IK call (deg), None = no limit
 
 class RewardClassifierConfig:
     pretrained_path: str | None = None    # Path to pretrained reward classifier
@@ -441,6 +442,8 @@ class InverseKinematicsConfig:
     end_effector_bounds: dict[str, list[float]] | None = None
     # maximum step size for the end-effector in x,y,z direction
     end_effector_step_sizes: dict[str, float] | None = None
+    # maximum change of any joint per IK call, in degrees (None = no limit)
+    max_joint_step_deg: float | None = None
 
 class HILSerlProcessorConfig:
     ...

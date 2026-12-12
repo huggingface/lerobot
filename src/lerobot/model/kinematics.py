@@ -49,6 +49,7 @@ class RobotKinematics:
         urdf_path: str,
         target_frame_name: str = "gripper_frame_link",
         joint_names: list[str] | None = None,
+        max_joint_step_deg: float | None = None,
     ):
         """
         Initialize placo-based kinematics solver.
@@ -57,6 +58,8 @@ class RobotKinematics:
             urdf_path (str): Path to the robot URDF file
             target_frame_name (str): Name of the end-effector frame in the URDF
             joint_names (list[str] | None): List of joint names to use for the kinematics solver
+            max_joint_step_deg (float | None): Maximum joint change per inverse_kinematics call,
+                in degrees. None means no limit.
         """
         require_package("placo", extra="placo-dep")
         _raise_if_placo_unusable()
@@ -72,6 +75,14 @@ class RobotKinematics:
 
         # Initialize frame task for IK
         self.tip_frame = self.solver.add_frame_task(self.target_frame_name, np.eye(4))
+
+        # Limit how far a joint may move per inverse_kinematics call
+        if max_joint_step_deg is not None:
+            if max_joint_step_deg <= 0:
+                raise ValueError(f"max_joint_step_deg must be positive, got {max_joint_step_deg}")
+            self.robot.set_velocity_limits(np.deg2rad(max_joint_step_deg))
+            self.solver.enable_velocity_limits(True)
+        self.max_joint_step_deg = max_joint_step_deg
 
     def forward_kinematics(self, joint_pos_deg: np.ndarray) -> np.ndarray:
         """
@@ -107,6 +118,7 @@ class RobotKinematics:
     ) -> np.ndarray:
         """
         Compute inverse kinematics using placo solver.
+        If max_joint_step_deg was set in the constructor, no joint moves more than that per call.
 
         Args:
             current_joint_pos: Current joint positions in degrees (used as initial guess)
@@ -118,6 +130,10 @@ class RobotKinematics:
         Returns:
             Joint positions in degrees that achieve the desired end-effector pose
         """
+        if self.max_joint_step_deg is not None:
+            # Placo limits each solver step to velocity * dt. Splitting dt over the
+            # iterations keeps the whole call within max_joint_step_deg.
+            self.solver.dt = 1.0 / max_iters
 
         # Convert current joint positions to radians for initial guess
         current_joint_rad = np.deg2rad(current_joint_pos[: len(self.joint_names)])
