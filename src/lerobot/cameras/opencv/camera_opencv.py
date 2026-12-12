@@ -36,6 +36,7 @@ from lerobot.utils.decorators import check_if_already_connected, check_if_not_co
 from lerobot.utils.errors import DeviceNotConnectedError
 
 from ..camera import Camera
+from ..configs import Cv2Backends
 from ..utils import get_cv2_rotation
 from .configuration_opencv import ColorMode, OpenCVCameraConfig
 
@@ -310,12 +311,15 @@ class OpenCVCamera(Camera):
             )
 
     @staticmethod
-    def find_cameras() -> list[dict[str, Any]]:
+    def find_cameras(backend: Cv2Backends = Cv2Backends.ANY) -> list[dict[str, Any]]:
         """
         Detects available OpenCV cameras connected to the system.
 
         On Linux, it scans '/dev/video*' paths. On other systems (like macOS, Windows),
         it checks indices from 0 up to `MAX_OPENCV_INDEX`.
+
+        Args:
+            backend: OpenCV backend to use when probing devices.
 
         Returns:
             List[Dict[str, Any]]: A list of dictionaries,
@@ -332,7 +336,7 @@ class OpenCVCamera(Camera):
             targets_to_scan = [int(i) for i in range(MAX_OPENCV_INDEX)]
 
         for target in targets_to_scan:
-            camera = cv2.VideoCapture(target)
+            camera = cv2.VideoCapture(target, backend)
             try:
                 if camera.isOpened():
                     default_width = int(camera.get(cv2.CAP_PROP_FRAME_WIDTH))

@@ -36,7 +36,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from lerobot.cameras import Camera, ColorMode
+from lerobot.cameras import Camera, ColorMode, Cv2Backends
 from lerobot.cameras.opencv import OpenCVCamera, OpenCVCameraConfig
 from lerobot.cameras.realsense import RealSenseCamera, RealSenseCameraConfig
 from lerobot.utils.utils import init_logging
@@ -44,9 +44,9 @@ from lerobot.utils.utils import init_logging
 logger = logging.getLogger(__name__)
 
 
-def find_all_opencv_cameras() -> list[dict[str, Any]]:
+def find_all_opencv_cameras(backend: Cv2Backends = Cv2Backends.ANY) -> list[dict[str, Any]]:
     """
-    Finds all available OpenCV cameras plugged into the system.
+    Finds all available OpenCV cameras using the selected backend.
 
     Returns:
         A list of all available OpenCV cameras with their metadata.
@@ -54,7 +54,7 @@ def find_all_opencv_cameras() -> list[dict[str, Any]]:
     all_opencv_cameras_info: list[dict[str, Any]] = []
     logger.info("Searching for OpenCV cameras...")
     try:
-        opencv_cameras = OpenCVCamera.find_cameras()
+        opencv_cameras = OpenCVCamera.find_cameras(backend)
         for cam_info in opencv_cameras:
             all_opencv_cameras_info.append(cam_info)
         logger.info(f"Found {len(opencv_cameras)} OpenCV cameras.")
@@ -86,13 +86,16 @@ def find_all_realsense_cameras() -> list[dict[str, Any]]:
     return all_realsense_cameras_info
 
 
-def find_and_print_cameras(camera_type_filter: str | None = None) -> list[dict[str, Any]]:
+def find_and_print_cameras(
+    camera_type_filter: str | None = None, *, opencv_backend: Cv2Backends = Cv2Backends.ANY
+) -> list[dict[str, Any]]:
     """
     Finds available cameras based on an optional filter and prints their information.
 
     Args:
         camera_type_filter: Optional string to filter cameras ("realsense" or "opencv").
                             If None, lists all cameras.
+        opencv_backend: Backend used when probing OpenCV cameras.
 
     Returns:
         A list of all available cameras matching the filter, with their metadata.
@@ -103,7 +106,7 @@ def find_and_print_cameras(camera_type_filter: str | None = None) -> list[dict[s
         camera_type_filter = camera_type_filter.lower()
 
     if camera_type_filter is None or camera_type_filter == "opencv":
-        all_cameras_info.extend(find_all_opencv_cameras())
+        all_cameras_info.extend(find_all_opencv_cameras(opencv_backend))
     if camera_type_filter is None or camera_type_filter == "realsense":
         all_cameras_info.extend(find_all_realsense_cameras())
 
@@ -151,7 +154,9 @@ def save_image(
         logger.error(f"Failed to save image for camera {camera_identifier} (type {camera_type}): {e}")
 
 
-def create_camera_instance(cam_meta: dict[str, Any], *, warmup_s: int = 1) -> dict[str, Any] | None:
+def create_camera_instance(
+    cam_meta: dict[str, Any], *, warmup_s: int = 1, opencv_backend: Cv2Backends = Cv2Backends.ANY
+) -> dict[str, Any] | None:
     """Create and connect to a camera instance based on metadata."""
     cam_type = cam_meta.get("type")
     cam_id = cam_meta.get("id")
@@ -167,6 +172,7 @@ def create_camera_instance(cam_meta: dict[str, Any], *, warmup_s: int = 1) -> di
         if cam_type == "OpenCV":
             cv_config = OpenCVCameraConfig(
                 index_or_path=cam_id,
+                backend=opencv_backend,
                 color_mode=ColorMode.RGB,
                 warmup_s=warmup_s,
             )
@@ -232,6 +238,8 @@ def save_images_from_all_cameras(
     record_time_s: float = 2.0,
     camera_type: str | None = None,
     warmup_s: int = 1,
+    *,
+    opencv_backend: Cv2Backends = Cv2Backends.ANY,
 ):
     """
     Connects to detected cameras (optionally filtered by type) and saves images from each.
@@ -243,10 +251,13 @@ def save_images_from_all_cameras(
         camera_type: Optional string to filter cameras ("realsense" or "opencv").
                             If None, uses all detected cameras.
         warmup_s: Duration in seconds to warmup camera before recording images.
+        opencv_backend: Backend used for both OpenCV discovery and capture.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     logger.info(f"Saving images to {output_dir}")
-    all_camera_metadata = find_and_print_cameras(camera_type_filter=camera_type)
+    all_camera_metadata = find_and_print_cameras(
+        camera_type_filter=camera_type, opencv_backend=opencv_backend
+    )
 
     if not all_camera_metadata:
         logger.warning("No cameras detected matching the criteria. Cannot save images.")
@@ -258,7 +269,7 @@ def save_images_from_all_cameras(
 
     try:
         for cam_meta in all_camera_metadata:
-            cam_dict = create_camera_instance(cam_meta, warmup_s=warmup_s)
+            cam_dict = create_camera_instance(cam_meta, warmup_s=warmup_s, opencv_backend=opencv_backend)
             if cam_dict is None:
                 continue
             start_time = time.perf_counter()
@@ -304,7 +315,16 @@ def main():
         default=1,
         help="Time duration to warmup camera before attempting to capture frames. Default: 1 second.",
     )
+    parser.add_argument(
+        "--opencv-backend",
+        type=str.upper,
+        choices=[backend.name for backend in Cv2Backends],
+        help="OpenCV backend for device discovery and image capture. Default: ANY.",
+    )
     args = parser.parse_args()
+    if args.camera_type == "realsense" and args.opencv_backend is not None:
+        parser.error("--opencv-backend only applies to OpenCV cameras.")
+    args.opencv_backend = Cv2Backends[args.opencv_backend or "ANY"]
     save_images_from_all_cameras(**vars(args))
 
 
