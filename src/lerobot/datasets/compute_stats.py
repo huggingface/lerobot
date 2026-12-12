@@ -31,6 +31,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_QUANTILES = [0.01, 0.10, 0.50, 0.90, 0.99]
 
 
+def _quantile_key(quantile: float) -> str:
+    percent = quantile * 100
+    nearest = round(percent)
+    # Correct float multiplication at whole percentiles without rounding fractional percentiles.
+    percentile = nearest if quantile == nearest / 100 else int(percent)
+    return f"q{percentile:02d}"
+
+
 class RunningQuantileStats:
     """
     Maintains running statistics for batches of vectors, including mean,
@@ -53,7 +61,7 @@ class RunningQuantileStats:
         self._num_quantile_bins = num_quantile_bins
 
         self._quantile_list = quantile_list if quantile_list is not None else DEFAULT_QUANTILES
-        self._quantile_keys = [f"q{int(q * 100):02d}" for q in self._quantile_list]
+        self._quantile_keys = [_quantile_key(q) for q in self._quantile_list]
 
     def update(self, batch: np.ndarray) -> None:
         """Update the running statistics with a batch of vectors.
@@ -433,7 +441,7 @@ def _compute_basic_stats(
     """
     if quantile_list is None:
         quantile_list = DEFAULT_QUANTILES
-    quantile_list_keys = [f"q{int(q * 100):02d}" for q in quantile_list]
+    quantile_list_keys = [_quantile_key(q) for q in quantile_list]
 
     stats = {
         "min": np.min(array, axis=0),
