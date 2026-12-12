@@ -143,18 +143,22 @@ Every observation is numbered. A reply's `observation_id` says which observation
 With an `end_effector` in the configuration, `move_to` takes a pose instead of joint positions. The server solves the joints with inverse kinematics on the robot's URDF. Install the `kinematics` extra for it.
 
 - `x`, `y`, `z`: position of the tool center point (TCP), the point the arm moves, in metres in the URDF base frame.
-- `roll`, `pitch`, `yaw`: orientation of the end effector in degrees, as in a URDF `rpy`. On the SO-101 and YAM, `roll` 180 and `pitch` 0 point the gripper straight down.
+- `pitch`: how far the gripper points below horizontal, in degrees, from -90 to 90. At 90 it points straight down.
+- `yaw`: the heading it points toward, in degrees from `x` toward `y`. Pointing straight down, the line of the jaws instead.
+- `roll`: the turn of the jaws about the direction it points, in degrees. At 0 they close horizontally. Pointing straight down, `roll` is 0 and `yaw` turns the jaws.
+
+The angles mean the same on every arm: `approach_axis` and `closing_axis` in the configuration say which axes of the gripper frame point toward the fingertips and close the jaws.
 
 ```python
 with RobotClient() as robot:
-    robot.move_to({"x": 0.25, "y": 0.0, "z": 0.08, "roll": 180, "pitch": 0}, gripper=100)  # above the cube, open
+    robot.move_to({"x": 0.25, "y": 0.0, "z": 0.08, "pitch": 90, "yaw": 0}, gripper=100)  # above the cube, open
     robot.move_to({"z": 0.02})  # straight down
     result = robot.move_to({}, gripper=0)  # close: "contact" if it holds something
 ```
 
 The TCP moves in a straight line, at up to `max_linear_velocity`. The server plans every step before anything moves, and rejects the whole move if the target is outside `end_effector_bounds` or any step is out of reach. Each reply carries the end-effector pose, and a completed `move_to` also carries its distance from the goal (`error_m`).
 
-An arm with 6 joints or more, such as YAM or reBot, reaches the full pose. An arm with fewer, such as the SO-101, reaches the position only: its heading depends on where the TCP goes. `end_effector.full_pose` in the robot descriptor says which kind your arm is.
+The server puts the TCP on its point first, then turns the gripper to the angles the move sets. Angles a move leaves out keep their value where the arm can hold them. An arm with 6 joints, such as YAM or reBot, holds all three. An arm with 5, such as the SO-101, holds `pitch` and `roll`, or `yaw` pointing straight down; its heading follows where the TCP goes. Tilting from straight down without a `yaw`, the gripper tilts outward, away from the base. A move that sets an angle the arm cannot reach is rejected. The reason names the angle and, when one is found, angles the arm can hold at that point: `misses yaw by 30 degrees ... At this point it can hold yaw 0: ask for those, or move the TCP first`. The server plans a path to them before it names them.
 
 <details>
 <summary>End-effector configuration for the SO-101 and YAM</summary>
@@ -175,6 +179,8 @@ end_effector:
     ]
   gripper: gripper.pos
   tool_offset_m: [0.0, 0.0, 0.0] # TCP in target_frame_name
+  approach_axis: [0.0, 0.0, 1.0] # toward the fingertips, in target_frame_name
+  closing_axis: [1.0, 0.0, 0.0] # the jaws close along it
   end_effector_bounds: { min: [0.10, -0.25, 0.01], max: [0.40, 0.25, 0.30] } # measure on your setup
   max_linear_velocity: 0.05
 ```

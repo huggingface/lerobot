@@ -719,8 +719,7 @@ def arm_server(endpoint: str, tmp_path, with_end_effector: bool = True) -> Robot
 
 def test_move_to_runs_on_the_server_and_reports_where_it_landed(zenoh_endpoint, tmp_path):
     with running(arm_server(zenoh_endpoint, tmp_path)), RobotClient(zenoh_endpoint) as robot:
-        assert robot.descriptor["end_effector"]["dimensions"] == ["x", "y", "z", "roll", "pitch", "yaw"]
-        assert robot.descriptor["end_effector"]["full_pose"] is False  # five joints
+        assert robot.descriptor["end_effector"]["dimensions"] == ["x", "y", "z", "pitch", "yaw", "roll"]
         robot.move_joints(ARM_START, timeout_s=10)
         start = robot.observe(cameras=[])["end_effector"]
 

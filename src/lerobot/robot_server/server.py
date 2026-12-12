@@ -359,8 +359,6 @@ class RobotServer:
             return None
         return {
             "dimensions": list(DIMENSIONS),
-            # False with fewer than 6 joints: the arm reaches the position only.
-            "full_pose": self.planner is not None and self.planner.full_pose,
             "gripper": ee.gripper,
             "end_effector_bounds": ee.end_effector_bounds,
             "max_linear_velocity": ee.max_linear_velocity,

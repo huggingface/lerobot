@@ -175,9 +175,10 @@ class RobotClient:
 
         Args:
             targets (`dict[str, float]`):
-                Goal by dimension: TCP `x`, `y`, `z` in metres in the robot base frame, and `roll`, `pitch`, `yaw`
-                in degrees, as in a URDF `rpy`. Missing dimensions keep their current value. With fewer than 6
-                joints (`full_pose` false in the descriptor), the arm reaches the position only.
+                Goal by dimension: TCP `x`, `y`, `z` in metres in the robot base frame, and where the gripper
+                points, in degrees: `pitch` below horizontal (90 is straight down), `yaw` its heading, and `roll`
+                the turn of the jaws about it. Pointing straight down, `yaw` turns the jaws. Missing dimensions keep
+                their current value where the arm can hold them: a 5-joint arm's heading follows the TCP.
             gripper (`float`, *optional*):
                 Gripper target reached during the move, in its action units.
             timeout_s (`float`, *optional*, defaults to `10`):
