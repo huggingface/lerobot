@@ -23,6 +23,7 @@ import datasets
 import torch
 import torch.utils
 from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub.constants import DEFAULT_REVISION
 from huggingface_hub.errors import RevisionNotFoundError
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig, RGBEncoderConfig
@@ -684,60 +685,85 @@ class LeRobotDataset(torch.utils.data.Dataset):
         private: bool | None = None,
         allow_patterns: list[str] | str | None = None,
         upload_large_folder: bool = False,
+        create_pr: bool = False,
         **card_kwargs,
     ) -> None:
         """Upload the dataset to the Hugging Face Hub.
 
-        Creates the repository if it does not exist, uploads all dataset files
-        (optionally excluding videos), generates a dataset card, and tags the
-        revision with the current codebase version. A dataset loaded from a
-        repository subfolder is uploaded into that subfolder, with its card as
-        ``<subfolder>/README.md``.
+        By default, uploads directly to the repository and creates it if needed.
+        With `create_pr=True`, the repository must already exist. An upload with
+        changes to the selected files or dataset card creates a new pull request
+        and leaves version tags untouched. If nothing changes, no pull request
+        is created.
+        Datasets in subfolders keep their card at `<subfolder>/README.md`.
 
         Args:
-            branch: Optional branch to push to. Created from the current
-                revision if it does not exist.
-            tags: Optional list of tags for the dataset card.
-            license: License identifier for the dataset card.
-            tag_version: If ``True``, create a Git tag for the current codebase
-                version.
-            push_videos: If ``False``, skip uploading the ``videos/`` directory.
-            private: If ``True``, create a private repository. If ``None``
-                (default), defer to the org default on the Hub (only affects orgs).
-            allow_patterns: Glob pattern(s) restricting which files to upload.
-            upload_large_folder: Kept for backward compatibility and ignored.
-                ``upload_folder`` handles datasets of all sizes.
-            **card_kwargs: Additional keyword arguments forwarded to dataset card
-                creation.
+            branch (`str | None`, *optional*):
+                Target branch. A direct upload creates it from the current revision if it does not exist.
+                For a pull request, omit it or set it to `"main"`.
+            tags (`list | None`, *optional*):
+                Tags for the dataset card.
+            license (`str | None`, *optional*, defaults to `"apache-2.0"`):
+                License identifier for the dataset card.
+            tag_version (`bool`, *optional*, defaults to `True`):
+                Tag the current codebase version after a direct upload. Ignored for pull requests.
+            push_videos (`bool`, *optional*, defaults to `True`):
+                Include the `videos/` directory in the upload.
+            private (`bool | None`, *optional*):
+                Visibility of a new repository. `None` uses the Hub's default. Ignored for pull requests.
+            allow_patterns (`list[str] | str | None`, *optional*):
+                Glob patterns restricting which files to upload.
+            upload_large_folder (`bool`, *optional*, defaults to `False`):
+                Kept for backward compatibility and ignored. `upload_folder` handles datasets of all sizes.
+            create_pr (`bool`, *optional*, defaults to `False`):
+                Propose the upload in a pull request against the default branch. Logs the pull request URL.
+                Each changed call opens a new pull request, which the Hub can leave in draft.
+            card_kwargs (`Any`, *optional*):
+                Additional keyword arguments for the dataset card.
+
+        Raises:
+            NotImplementedError: If LeRobot does not manage the dataset's storage format.
+            ValueError: If a pull request targets a branch other than the default branch.
+
+        Note:
+            Files and the card are uploaded separately. If the card upload fails, inspect the logged
+            pull request before retrying. Retrying with `create_pr=True` can open another pull request.
         """
         if self.meta.storage_format != DEFAULT_STORAGE_FORMAT:
             raise NotImplementedError(
                 f"push_to_hub is not supported for storage_format={self.meta.storage_format!r}: "
                 "the data files are not managed by LeRobotDataset."
             )
+        if create_pr and branch not in (None, DEFAULT_REVISION):
+            raise ValueError("Dataset pull requests target the default branch. Omit branch or use 'main'.")
+
         subfolder = self.meta.subfolder
         # Hidden entries under scores/ are unpublished parts of an interrupted scoring run.
         ignore_patterns = ["images/", f"{SCORES_DIR}/.*"]
         if not push_videos:
             ignore_patterns.append("videos/")
+        if create_pr:
+            # Only the generated card should write README.md to a PR.
+            ignore_patterns.append("README.md")
 
         hub_api = HfApi()
-        hub_api.create_repo(
-            repo_id=self.repo_id,
-            private=private,
-            repo_type="dataset",
-            exist_ok=True,
-        )
-        if branch:
-            hub_api.create_branch(
+        if not create_pr:
+            hub_api.create_repo(
                 repo_id=self.repo_id,
-                branch=branch,
-                revision=self.revision,
+                private=private,
                 repo_type="dataset",
                 exist_ok=True,
             )
+            if branch:
+                hub_api.create_branch(
+                    repo_id=self.repo_id,
+                    branch=branch,
+                    revision=self.revision,
+                    repo_type="dataset",
+                    exist_ok=True,
+                )
 
-        hub_api.upload_folder(
+        commit_info = hub_api.upload_folder(
             repo_id=self.repo_id,
             folder_path=self.root,
             path_in_repo=subfolder,
@@ -745,23 +771,36 @@ class LeRobotDataset(torch.utils.data.Dataset):
             revision=branch,
             allow_patterns=allow_patterns,
             ignore_patterns=ignore_patterns,
+            create_pr=create_pr,
         )
+
+        card_revision = commit_info.pr_revision if create_pr else branch
+        if create_pr and commit_info.pr_url:
+            logger.info("Opened dataset pull request: %s", commit_info.pr_url)
+        # An unchanged folder does not create a PR. The card can open one if it changed.
+        card_create_pr = create_pr and card_revision is None
 
         card = create_lerobot_dataset_card(
             tags=tags, dataset_info=self.meta.info, license=license, repo_id=self.repo_id, **card_kwargs
         )
         if subfolder is None:
-            card.push_to_hub(repo_id=self.repo_id, repo_type="dataset", revision=branch)
+            card_commit_info = card.push_to_hub(
+                repo_id=self.repo_id, repo_type="dataset", revision=card_revision, create_pr=card_create_pr
+            )
         else:
-            hub_api.upload_file(
+            card_commit_info = hub_api.upload_file(
                 path_or_fileobj=str(card).encode(),
                 path_in_repo=f"{subfolder}/README.md",
                 repo_id=self.repo_id,
                 repo_type="dataset",
-                revision=branch,
+                revision=card_revision,
+                create_pr=card_create_pr,
             )
 
-        if tag_version:
+        if card_create_pr and card_commit_info.pr_url:
+            logger.info("Opened dataset pull request: %s", card_commit_info.pr_url)
+
+        if tag_version and not create_pr:
             with contextlib.suppress(RevisionNotFoundError):
                 hub_api.delete_tag(self.repo_id, tag=CODEBASE_VERSION, repo_type="dataset")
             hub_api.create_tag(self.repo_id, tag=CODEBASE_VERSION, revision=branch, repo_type="dataset")

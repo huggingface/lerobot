@@ -406,6 +406,21 @@ python -m lerobot.scripts.convert_dataset_v21_to_v30 --repo-id=<HF_USER/DATASET_
 - Aggregates mp4 files: `episode_000000.mp4`, `episode_000001.mp4`, … → **`file-000.mp4`**, …
 - Updates `meta/episodes/*` (chunked Parquet) with per‑episode lengths, tasks, and byte/frame offsets.
 
+## Propose changes in a Hub pull request
+
+To propose changes to an existing Hub dataset without pushing directly to `main`, finalize your local dataset before you upload it:
+
+```python
+dataset.finalize()
+dataset.push_to_hub(create_pr=True)
+```
+
+The upload opens a new pull request against the default branch for changes to the dataset files or card. If nothing changes, it does not open a pull request. Version tags stay unchanged.
+
+Enable INFO logging to see the pull request URL. If the Hub leaves the pull request in draft, open it for review at that URL.
+
+After merging, a repository maintainer must update any version tag that should point to the merged dataset.
+
 ## Common Issues
 
 ### Always call `finalize()` before pushing
