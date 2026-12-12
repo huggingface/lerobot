@@ -437,8 +437,14 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         expected = self.config.input_features or {}
         supplied = {feature.name: feature for feature in features}
         optional_images = self._optional_chunk_image_features()
-        if not expected.keys() - optional_images <= supplied.keys() <= expected.keys():
-            raise ValueError("Canonical feature names must match required policy input_features.")
+        required = expected.keys() - optional_images
+        if not required <= supplied.keys() <= expected.keys():
+            missing = sorted(required - supplied.keys())
+            unexpected = sorted(supplied.keys() - expected.keys())
+            raise ValueError(
+                "Canonical feature names must match required policy input_features. "
+                f"Missing required: {missing}. Unexpected: {unexpected}."
+            )
         if optional_images and not any(expected[name].type == FeatureType.VISUAL for name in supplied):
             raise ValueError("Chunk inference requires at least one camera.")
         for name, policy_feature in expected.items():

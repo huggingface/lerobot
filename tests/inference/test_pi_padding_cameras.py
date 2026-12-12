@@ -128,6 +128,23 @@ def test_padding_exception_does_not_relax_real_input_validation(config_type, pol
         policy.validate_chunk_input_features(tuple(supplied))
 
 
+def test_feature_name_error_reports_missing_required_and_unexpected_inputs() -> None:
+    policy = make_policy(PI0Config, PI0Policy)
+    typo = f"{OBS_IMAGES}.wrsit"
+    supplied = tuple(
+        replace(feature, name=typo) if feature.name == WRIST else feature for feature in features(policy)
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        policy.validate_chunk_input_features(supplied)
+
+    missing, _, unexpected = str(exc_info.value).partition("Unexpected")
+    assert WRIST in missing
+    assert "Missing required" in missing
+    assert typo in unexpected
+    assert f"{OBS_IMAGES}.empty_camera_0" not in missing
+
+
 def test_other_policies_still_require_a_padding_named_image():
     config = ACTConfig(
         input_features={
