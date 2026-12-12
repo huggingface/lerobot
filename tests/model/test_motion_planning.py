@@ -143,6 +143,20 @@ def test_a_five_joint_arm_holds_pitch_and_roll_while_its_heading_follows_the_tcp
         assert moved[angle] == pytest.approx(tilted[angle], abs=2)
 
 
+def test_a_five_joint_arm_holds_a_roll_when_its_tcp_is_off_the_roll_axis(urdf_path):
+    # As between the SO-101's jaws: turning the jaws moves the TCP, so the pan turns, and the heading with it.
+    planner = MotionPlanner(
+        arm_config(urdf_path, tool_offset_m=[0.02, 0.0, 0.0]), dict.fromkeys(ARM_ACTIONS, (-160.0, 160.0))
+    )
+
+    end = planner.pose(
+        planner.plan_cartesian_path(ARM_START, {"pitch": 60, "roll": 45}, ARM_MAX_VELOCITIES, ARM_FPS)[-1]
+    )
+
+    assert end["pitch"] == pytest.approx(60, abs=2)
+    assert end["roll"] == pytest.approx(45, abs=2)
+
+
 def test_pointing_straight_down_yaw_turns_the_jaws(planner):
     trajectory = planner.plan_cartesian_path(
         ARM_START, {"x": 0.18, "z": 0.08, "pitch": 90, "yaw": 30}, ARM_MAX_VELOCITIES, ARM_FPS

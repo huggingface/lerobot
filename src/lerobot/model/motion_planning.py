@@ -450,10 +450,14 @@ class MotionPlanner:
         pointing = np.array(
             [math.cos(pitch) * math.cos(heading), math.cos(pitch) * math.sin(heading), -math.sin(pitch)]
         )
-        # Turn the jaws: to the target's jaw line, or keep the roll. Near vertical, roll swings fast for a small
-        # tilt: keep the jaw line instead, carried along as the pointing turns.
+        # Turn the jaws. Roll is measured from the heading, which a 5-joint arm's TCP moves: a roll the move sets is
+        # built on the heading the gripper has now. Pointing straight down, a held yaw is the target's jaw line. A
+        # roll the move leaves out is kept the same way, except near vertical, where roll swings fast for a small
+        # tilt: there the jaw line is carried along as the pointing turns.
         jaws_held = "roll" in held or ("yaw" in held and vertical)
-        if jaws_held:
+        if "roll" in held:
+            gripper = pin.rpy.rpyToMatrix(float(pin.rpy.matrixToRpy(target)[0]), pitch, heading)
+        elif jaws_held:
             gripper = target
         elif abs(math.degrees(pitch)) < 90 - _KEPT_VERTICAL_DEG and not _is_vertical(kept):
             gripper = pin.rpy.rpyToMatrix(math.radians(kept["roll"]), pitch, heading)
