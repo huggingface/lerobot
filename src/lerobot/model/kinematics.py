@@ -69,6 +69,10 @@ class RobotKinematics:
 
         # Set joint names
         self.joint_names = list(self.robot.joint_names()) if joint_names is None else joint_names
+        # The solver moves only these joints: the others stay where they are.
+        for name in self.robot.joint_names():
+            if name not in self.joint_names:
+                self.solver.mask_dof(name)
 
         # Initialize frame task for IK
         self.tip_frame = self.solver.add_frame_task(self.target_frame_name, np.eye(4))
@@ -125,6 +129,8 @@ class RobotKinematics:
         # Set current joint positions as initial guess
         for i, joint_name in enumerate(self.joint_names):
             self.robot.set_joint(joint_name, current_joint_rad[i])
+        # The solver reads the frames of the last update: start from the joints just set.
+        self.robot.update_kinematics()
 
         # Update the target pose for the frame task
         self.tip_frame.T_world_frame = desired_ee_pose
