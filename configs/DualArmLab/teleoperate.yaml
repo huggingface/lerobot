@@ -1,0 +1,8 @@
+# 用途  仅供 so101.py 的无视觉遥操作与预检使用。设备、相机和录制仍读 so101.yaml。
+# 检查  python scripts/DualArmLab/so101.py check
+# 幻尔配套 LeRobot 的循环频率上限。实际频率看本机日志的 dt_ms。
+fps: 60
+# null 表示关闭逐帧限步。J1–J5 直接跟随，J6 检测接触后按电流减小闭合量。
+# 起始偏差可能引起快速运动。J6 仍是位置控制，舵机报警会停机。
+# 恢复限步时，换成 so101.yaml 中的六轴字典。不要省略本字段。
+max_relative_target: null

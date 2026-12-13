@@ -1,3 +1,8 @@
+# 用途  在本机记录主从位置、目标、限步、控制周期和退出原因。
+# 入口  内部模块，so101.py teleoperate 自动调用 MotionLog().session()。
+# 帮助  python scripts/DualArmLab/so101.py teleoperate --help
+# 示例  ls -lt ~/dualarmlab-logs/teleop/
+# 说明  每次按本机时间创建 JSONL，退出时另存中文摘要和运动明细。J1–J6 电流和负载均为驱动原值。
 """Local SO-101 motion logs. The writer has no access to the buses."""
 
 import json
@@ -13,8 +18,10 @@ from typing import TYPE_CHECKING, TextIO
 
 if TYPE_CHECKING or __package__:
     from .joints import joint_label
+    from .motion_report import report_paths, write_reports
 else:
     from joints import joint_label
+    from motion_report import report_paths, write_reports
 
 
 def _new_file() -> TextIO:
@@ -25,6 +32,9 @@ def _new_file() -> TextIO:
     while True:
         suffix = f"_{index}" if index else ""
         path = directory / f"teleop_{stamp}{suffix}.jsonl"
+        if any(sidecar.exists() for sidecar in report_paths(path)):
+            index += 1
+            continue
         try:
             return path.open("x", encoding="utf-8", buffering=1)
         except FileExistsError:
@@ -87,7 +97,11 @@ class MotionLog:
             worker.start()
             reason = "正常退出"
             try:
-                self.event("start", units="J1-J5 degrees, J6 percent, *_raw counts")
+                self.event(
+                    "start",
+                    units="J1-J5 degrees, J6 percent, *_raw counts",
+                    feedback="从臂 J1–J6，current_raw 电流原值，load_raw 负载原值，status 状态码",
+                )
                 yield self
             except BaseException as exc:
                 reason = f"{type(exc).__name__} {exc}".strip()
@@ -103,3 +117,11 @@ class MotionLog:
                 stream.close()
             except OSError as exc:
                 print(f"无法确认运动日志已完整保存。{exc}", file=sys.stderr)
+            else:
+                if self._error is None:
+                    try:
+                        summary, details = write_reports(Path(stream.name))
+                        print(f"遥操摘要  {summary}\n运动明细  {details}", flush=True)
+                    except Exception as exc:
+                        # 报表异常不能掩盖原始停机原因，JSONL 仍可用于复查。
+                        print(f"中文日志生成失败，原始日志保留在 {stream.name}。{exc}", file=sys.stderr)
