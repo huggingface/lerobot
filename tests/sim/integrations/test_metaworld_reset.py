@@ -51,6 +51,7 @@ def test_stick_task_thermos_starts_still(task, monkeypatch) -> None:
         np.testing.assert_array_equal(data.qvel[dofs], 0.0)
 
         thermos = int(model.joint(THERMOS_SLIDE_JOINTS[0]).bodyid[0])
+        np.testing.assert_array_equal(data.cvel[thermos], 0.0)
         start = data.xpos[thermos].copy()
         for _ in range(50):
             inner.step(np.zeros(4, dtype=np.float32))

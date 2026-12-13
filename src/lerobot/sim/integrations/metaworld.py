@@ -24,6 +24,7 @@ from typing import Any
 import gymnasium as gym
 import metaworld
 import metaworld.policies as policies
+import mujoco
 import numpy as np
 from gymnasium import spaces
 
@@ -248,6 +249,9 @@ class MetaworldEnv(gym.Env):
         model, data = self._env.model, self._env.data
         for joint in THERMOS_SLIDE_JOINTS:
             data.qvel[model.joint(joint).dofadr[0]] = 0.0
+        # Recompute what depends on the velocities (cvel, qacc). Positions are skipped: updating them would
+        # also move the goal marker in the first image.
+        mujoco.mj_forwardSkip(model, data, mujoco.mjtStage.mjSTAGE_POS, 0)
 
     def step(self, action: np.ndarray) -> tuple[RobotObservation, float, bool, bool, dict[str, Any]]:
         """Perform one environment step.
