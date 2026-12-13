@@ -1,3 +1,17 @@
+/*
+界面使用说明
+1. 在 web-twin 目录运行 python3 live.py，浏览器打开 http://127.0.0.1:8765/。
+   只用手动仿真和历史回放时，可直接双击 DualArmLab.html。
+2. 手动仿真：拖动 J1–J6 滑块。取消“从臂跟随主臂”可单独选臂；“初始姿态”复位双臂。
+   点“开始采集”，操作后点“停止采集”，再点“导出 CSV”。刷新前请导出，采集中不能换模式。
+3. 实机同步：已有 DualArmLab 遥操程序输出日志时，点“实机同步”查看两臂实测值。
+   等待表示还没有新数据；超时会保留最后姿态。页面只读，退出同步不会停止真实机械臂。
+4. 历史回放：点“历史回放”查看内置示例，或“导入 CSV”载入本页导出的文件。
+   点“播放”或拖动时间条，可调倍速。导入双臂 robot.csv 前先选择度数或旧版归一化。
+5. 黑色为主臂，白色为从臂。J1–J5 显示度数，J6 为开度百分比，0% 表示闭合。
+   左上角可切换自由、全局、从臂腕部和俯视视角。“复位视角”只改变镜头。
+*/
+
 const assert = require('node:assert/strict')
 const {readFile} = require('node:fs/promises')
 const {pathToFileURL} = require('node:url')
@@ -14,6 +28,10 @@ async function test() {
     const axis = i=>page.locator('#axes input').nth(i)
     const values = ()=>page.locator('#axes input').evaluateAll(nodes=>nodes.map(n=>+n.value))
     assert.equal(await page.innerText('#count'),'798 帧')
+    await page.click('#live')
+    assert.ok(await page.isVisible('#connect'))
+    await page.click('#manual')
+    assert.ok(await page.isHidden('#connect'))
     const closed=-11.409534834*Math.PI/180
     const checkTargets=(data,fraction)=>{
       assert.ok(Math.abs(data[18]-fraction*0.785398163397)<1e-8)

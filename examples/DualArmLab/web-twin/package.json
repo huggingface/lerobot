@@ -1,10 +1,11 @@
 {
   "name": "web-twin",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "",
   "main": "index.js",
   "scripts": {
     "test": "node test.cjs",
+    "test:live": "node test-live.cjs",
     "build": "python3 build.py"
   },
   "keywords": [],

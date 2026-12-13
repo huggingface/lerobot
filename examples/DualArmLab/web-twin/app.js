@@ -1,3 +1,17 @@
+/*
+界面使用说明
+1. 在 web-twin 目录运行 python3 live.py，浏览器打开 http://127.0.0.1:8765/。
+   只用手动仿真和历史回放时，可直接双击 DualArmLab.html。
+2. 手动仿真：拖动 J1–J6 滑块。取消“从臂跟随主臂”可单独选臂；“初始姿态”复位双臂。
+   点“开始采集”，操作后点“停止采集”，再点“导出 CSV”。刷新前请导出，采集中不能换模式。
+3. 实机同步：已有 DualArmLab 遥操程序输出日志时，点“实机同步”查看两臂实测值。
+   等待表示还没有新数据；超时会保留最后姿态。页面只读，退出同步不会停止真实机械臂。
+4. 历史回放：点“历史回放”查看内置示例，或“导入 CSV”载入本页导出的文件。
+   点“播放”或拖动时间条，可调倍速。导入双臂 robot.csv 前先选择度数或旧版归一化。
+5. 黑色为主臂，白色为从臂。J1–J5 显示度数，J6 为开度百分比，0% 表示闭合。
+   左上角可切换自由、全局、从臂腕部和俯视视角。“复位视角”只改变镜头。
+*/
+
 import load from '@mujoco/mujoco'
 async function unpack(x){return new Response(new Blob([Uint8Array.from(atob(x),c=>c.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()}
 const mj=await load({wasmBinary:new Uint8Array(await unpack(DB.wasm))})
@@ -126,21 +140,49 @@ function setPose(a){d.ctrl.set(a);d.qpos.set(a);d.qvel.fill(0);mj.mj_forward(m,d
 function syncFollower(){
  for(let i=0;i<6;i++)follow(i)
 }
-function mode(isManual){
- const leavingReplay=!manual&&isManual
- manual=isManual;playing=false
- $('manual').classList.toggle('active',manual);$('history').classList.toggle('active',!manual)
+let liveSession=null
+function mode(next){
+ if(recording)return
+ if(next==='live' && liveSession)return
+ const leavingReplay=!manual&&!liveSession
+ const saved=liveSession?.saved
+ liveSession?.close()
+ liveSession=null
+ playing=false
+ manual=next==='manual'
+ const live=next==='live'
+ document.body.classList.toggle('sync',live)
+ for(const id of ['manual','live','history']){
+  $(id).classList.toggle('active',id===next)
+  $(id).setAttribute('aria-pressed',String(id===next))
+ }
+ $('connect').hidden=true
+ $('waiting').hidden=true
+ $('error').textContent=''
+ $('status').style.color=''
+ r.domElement.style.visibility='visible'
+ document.querySelector('h2').textContent=live?'实机关节反馈':'关节控制'
  $('record').disabled=$('link').disabled=!manual
  $('arm').disabled=!manual||$('link').checked
+ if(live){
+  liveSession=liveView(leavingReplay)
+  return
+ }
+ $('status').textContent=manual?'● 手动仿真 · 本地':'● 历史回放 · 本地'
  $('msg').textContent=manual?'拖动滑块控制关节。仿真采集频率为 20 Hz，不连接真实机械臂。':'回放使用记录中的双臂反馈。切换至手动仿真可从当前姿态继续。'
  if(manual){
-  d.ctrl.set(d.qpos)
-  if(leavingReplay&&$('link').checked)syncFollower()
+  if(saved){
+   setPose(saved.pose)
+   d.ctrl.set(saved.targets)
+   d.qvel.set(saved.velocity)
+  }else if(leavingReplay)d.ctrl.set(d.qpos)
+  if((leavingReplay||saved?.fromReplay)&&$('link').checked)syncFollower()
   update()
  }else seek(index)
 }
 function seek(i){index=i;elapsed=frames[i][0];setPose(frames[i].slice(1))}
-$('manual').onclick=()=>mode(true);$('history').onclick=()=>mode(false)
+$('manual').onclick=()=>mode('manual');$('history').onclick=()=>mode('history')
+$('live').onclick=()=>mode('live')
 $('link').onchange=()=>{
  const linked=$('link').checked
  $('arm').disabled=linked
@@ -151,14 +193,14 @@ $('link').onchange=()=>{
  update()
 }
 $('arm').onchange=update
-$('home').onclick=()=>{mode(true);setPose([0,-62,45,48,0,0,0,-62,45,48,0,0].map((v,i)=>toRadians(v,i)))}
-$('play').onclick=()=>{if(manual)mode(false);if(index===frames.length-1)seek(0);playing=!playing;update()}
-$('time').oninput=e=>{const i=+e.target.value;mode(false);seek(i)}
+$('home').onclick=()=>{mode('manual');setPose([0,-62,45,48,0,0,0,-62,45,48,0,0].map((v,i)=>toRadians(v,i)))}
+$('play').onclick=()=>{if(manual)mode('history');if(index===frames.length-1)seek(0);playing=!playing;update()}
+$('time').oninput=e=>{const i=+e.target.value;mode('history');seek(i)}
 $('record').onclick=()=>{
  if(!recording&&rows.length&&!confirm('开始新采集将清空上次记录，是否继续？'))return
  recording=!recording
  if(recording){rows=[];steps=0;acc=0;sample()}
- for(const id of ['history','play','time','import','home','manual'])$(id).disabled=recording
+ for(const id of ['live','history','play','time','import','home','manual'])$(id).disabled=recording
  $('record').textContent=recording?'■　停止采集':'●　开始采集'
  $('record').classList.toggle('on',recording);update()
 }
@@ -188,13 +230,14 @@ $('file').onchange=async e=>{
   prev=t;return [t,...pose]
  })
  if(!arr.length)throw Error()
- frames=arr;index=0;$('title').textContent=f.name;$('error').textContent='';mode(false)
+ frames=arr;index=0;$('title').textContent=f.name;$('error').textContent='';mode('history')
  }catch{$('error').textContent='请使用本页导出的 CSV 或双臂会话 robot.csv。'}
  e.target.value=''
 }
 function loop(now){
  const dt=Math.max(0,Math.min(.15,(now-last)/1000));last=now
- if(manual){
+ if(liveSession)liveSession.paint()
+ else if(manual){
   acc+=dt
   while(acc>=.002){mj.mj_step(m,d);steps++;acc-=.002;if(recording&&steps%25===0)sample()}
   if(recording||d.qvel.some(v=>Math.abs(v)>1e-6)){draw();update()}
@@ -207,5 +250,72 @@ function loop(now){
  }
  requestAnimationFrame(loop)
 }
-$('status').textContent='●　MuJoCo 本地运行'
-$('load').remove();$('home').click();view();requestAnimationFrame(loop)
+function liveView(fromReplay){
+ const saved={pose:d.qpos.slice(),targets:d.ctrl.slice(),velocity:d.qvel.slice(),fromReplay}
+ for(const [slider,l,f] of sliders){
+  slider.disabled=true
+  l.value=f.value='—'
+ }
+ $('msg').textContent='只读镜像主从臂反馈，不发送控制指令。退出同步不会停止实机。'
+ const labels={waiting:'等待遥操作反馈',stale:'反馈超时',invalid:'反馈不完整',stopped:'遥操作已结束',offline:'服务断开，正在重连'}
+ let pending=null, last=0
+ function pause(state){
+  pending=null
+  $('status').textContent=labels[state]+(last?' · 保留最后姿态':'')
+  $('status').style.color='#a04a16'
+  r.domElement.style.visibility=last?'visible':'hidden'
+  $('waiting').hidden=!!last
+  $('waitTitle').textContent=labels[state]
+ }
+ pause('waiting')
+ if(!document.documentElement.hasAttribute('data-live')){
+  $('status').textContent=$('waitTitle').textContent='离线打开 · 需要本机服务'
+  $('msg').textContent='请在 web-twin 目录运行 python3 live.py，再打开本机统一页面。离开前请导出需要保留的数据。'
+  $('connect').hidden=false
+  return {saved,paint(){},close(){}}
+ }
+ const stream=new EventSource('/feedback')
+ stream.onerror=()=>pause('offline')
+ stream.onmessage=e=>{
+  const frame=JSON.parse(e.data)
+  if(frame.state!=='live')return pause(frame.state)
+  pending=frame
+ }
+ function paint(){
+  if(pending){
+   const {time,joints}=pending
+   pending=null
+   if(Date.now()-time*1000>500)pause('stale')
+   else{
+    last=time*1000
+    const outside=[]
+    const pose=joints.map((v,i)=>{
+     const grip=i%6===5
+     const q=grip?openingAngle(v,i):v*rad
+     if(grip?v<0||v>100:q<limits[i][0]||q>limits[i][1])
+      outside.push((i<6?'主臂':'从臂')+' J'+(i%6+1))
+     return q
+    })
+    // Kinematic display only. No servo simulation, integration or target writes.
+    d.qpos.set(pose)
+    mj.mj_forward(m,d)
+    draw()
+    sliders.forEach(([,l,f],i)=>{l.value=joints[i].toFixed(2);f.value=joints[i+6].toFixed(2)})
+    $('error').textContent=outside.length?'超出模型范围，按实测值显示：'+outside.join('、'):''
+    $('status').textContent='● 实机反馈 · 只读'
+    $('status').style.color=''
+    $('waiting').hidden=true
+    r.domElement.style.visibility='visible'
+   }
+  }else if(last&&Date.now()-last>500&&$('status').textContent.startsWith('●'))pause('stale')
+ }
+ return {saved,paint,close(){
+  stream.onmessage=stream.onerror=null
+  stream.close()
+ }}
+}
+$('load').remove()
+$('home').click()
+view()
+if(location.hash==='#live')mode('live')
+requestAnimationFrame(loop)
