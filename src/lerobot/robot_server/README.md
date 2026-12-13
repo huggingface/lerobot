@@ -118,12 +118,17 @@ sequenceDiagram
 1. Observe, and number the observation (`observation_id`, wall-clock `timestamp`).
 2. If the environment ended the episode, end the move or run with `episode_end`. Nothing is sent or recorded.
 3. Pick the target: the policy's action during a run, the next point during a move, otherwise the last target again.
-4. Send it. Record the frame, with the action `send_action` returned.
-5. Count the run's step, or check whether the robot has settled once the last point is sent.
+4. Check it (`_check_target`): every joint present, finite, within its limits, and within one control step of the previous target at `max_velocity`. A target that fails is never sent: the step raises, which is a fault. Every path that sets the target goes through this check.
+5. Send it. Keep the action `send_action` returned as `sent`, since a driver may clamp the target, and record the frame with it.
+6. Count the run's step, or check whether the robot has settled once the last point is sent.
 
 Any exception in the step is a fault (see [section 7](#7-faults-disconnects-and-shutdown)). Without a session the loop sends nothing, and the robot keeps whatever its driver last received.
 
 ## 5. Moves and policy runs
+
+`open` and `start_episode` are refused (`INCOMPATIBLE`) while a measured joint is outside its limits, naming the joint and its position: holding it would send a target outside the limits, or pull it back at full speed. Move it inside by hand. A move whose trajectory is longer than `timeout_s` is rejected before any point is built, and a `move_to` gripper target outside its limit is rejected before planning.
+
+Replies keep three things apart: `target`, what the server asked for; `sent`, what the driver reports it sent; and `state`, where the joints are. Recorded actions are `sent`.
 
 ### Joint moves
 
@@ -152,7 +157,7 @@ If the robot is still moving when `timeout_s` runs out, the outcome is `timed_ou
 
 ### Policy runs
 
-The policy runs on the control thread through `SyncInferenceEngine`, one action per step. Each run starts with `reset()` and `set_task(instruction or episode task)`, so nothing queued by an earlier run is sent. Each action is clipped to the joint's `[min, max]`, and to one step of `max_velocity` from the previous target. A run lasts `round(max_s × fps)` steps, then ends with `time_limit`, or earlier with `episode_end`. Moves and runs never overlap: a new one is rejected while one is active.
+The policy runs on the control thread through `SyncInferenceEngine`, one action per step. Each run starts with `reset()` and `set_task(instruction or episode task)`, so nothing queued by an earlier run is sent. A raw action that is not finite is a fault, never clipped. Each other action is clipped to the joint's `[min, max]`, and to one step of `max_velocity` from the previous target. A run lasts `round(max_s × fps)` steps, then ends with `time_limit`, or earlier with `episode_end`. Moves and runs never overlap: a new one is rejected while one is active.
 
 ### Stop
 
@@ -188,7 +193,7 @@ The `claim` is stored apart from the verdict. After the environment ends the epi
 
 | Event                                                                                             | What the server does                                                                                                                                                                                                                |
 | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A robot call raises during a step                                                                 | Latches `fault`, answers the active move with `fault`, saves the episode with no claim (`ended_by: fault`). Then it sends nothing and refuses `open`, moves and `observe` until it restarts; `end_episode` still returns the result |
+| A robot call, the policy or the target check raises during a step                                 | Latches `fault`, answers the active move with `fault`, saves the episode with no claim (`ended_by: fault`). Then it sends nothing and refuses `open`, moves and `observe` until it restarts; `end_episode` still returns the result |
 | The client's liveliness token disappears, presence events are dropped, or the token never appears | `_close_session`: cancels the move, saves the episode with no claim (a failure on a real robot), frees the robot. The robot keeps its last target                                                                                   |
 | The client calls `close`                                                                          | Same as above                                                                                                                                                                                                                       |
 | SIGINT or SIGTERM                                                                                 | Closes the session, disconnects the robot with its driver's semantics, finalizes the dataset, pushes it if configured and it has episodes, closes the transport                                                                     |
