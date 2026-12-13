@@ -19,6 +19,7 @@ import dataclasses
 import logging
 import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, TypeVar, Unpack
@@ -293,10 +294,17 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
                 f"Neither {SAFETENSORS_SINGLE_FILE} nor {SAFETENSORS_INDEX_FILE} found on the "
                 f"HuggingFace Hub in {model_id}"
             ) from e
-        return [
-            Path(hf_hub_download(repo_id=model_id, filename=name, **hub_kwargs))
-            for name in safetensors_shard_names(index)
-        ]
+        shard_names = safetensors_shard_names(index)
+
+        def download_shard(name: str) -> Path:
+            return Path(hf_hub_download(repo_id=model_id, filename=name, **hub_kwargs))
+
+        if len(shard_names) == 1:
+            return [download_shard(shard_names[0])]
+        # Match the Hub snapshot download's default concurrency while keeping the index's
+        # exact file list and the options of each hf_hub_download call.
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            return list(executor.map(download_shard, shard_names))
 
     @classmethod
     def _load_weight_files(cls, model: T, files: list[Path], map_location: str, strict: bool) -> T:
