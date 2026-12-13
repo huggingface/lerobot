@@ -164,7 +164,7 @@ The policy runs on the control thread through `SyncInferenceEngine`, one action 
 
 1. resets a simulated robot through `robots.utils.start_episode`, to the seed if given;
 2. observes, and sets the target to the measured state;
-3. returns the `scene` for a simulated robot: environment, task, task ID and seed.
+3. returns a new `episode_id`, and the `scene` for a simulated robot: environment, task, task ID and seed.
 
 While an episode is active and a dataset is configured, every step adds one frame: the observation, the action `send_action` returned, the task, and `success` set to false. Frame _k_ is written when frame _k + 1_ arrives. The last frame waits for `end_episode`, which writes the verdict on it and saves the episode. An episode with no frame is cleared instead. A reply's `frame_index` is the frame that holds its observation.
 
@@ -182,14 +182,16 @@ The server decides the verdict (`_verdict`):
 
 The `claim` is stored apart from the verdict. After the environment ends the episode, moves are rejected until `end_episode`.
 
+`end_episode` takes the `episode_id`. Every end (`_end_episode`) builds one result: the `episode_id`, the verdict, the claim, `ended_by` (`client`, `fault` or `session_closed`), `episode_index`, `frames` and `save_error`. The server keeps the last result with its session until the next `start_episode`. An `end_episode` for that episode returns it, so a client still gets the result after a fault ended the episode or after a lost reply, and the episode is saved once. Any other `episode_id` is `INCOMPATIBLE`. A save that raises sets `save_error`, leaves `episode_index` `None` and clears the episode buffer, so the next episode starts clean.
+
 ## 7. Faults, disconnects and shutdown
 
-| Event                                                                                             | What the server does                                                                                                                                                    |
-| ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A robot call raises during a step                                                                 | Latches `fault`, answers the active move with `fault`, saves the episode with no claim. Then it sends nothing and refuses `open`, moves and `observe` until it restarts |
-| The client's liveliness token disappears, presence events are dropped, or the token never appears | `_close_session`: cancels the move, saves the episode with no claim (a failure on a real robot), frees the robot. The robot keeps its last target                       |
-| The client calls `close`                                                                          | Same as above                                                                                                                                                           |
-| SIGINT or SIGTERM                                                                                 | Closes the session, disconnects the robot with its driver's semantics, finalizes the dataset, pushes it if configured and it has episodes, closes the transport         |
+| Event                                                                                             | What the server does                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A robot call raises during a step                                                                 | Latches `fault`, answers the active move with `fault`, saves the episode with no claim (`ended_by: fault`). Then it sends nothing and refuses `open`, moves and `observe` until it restarts; `end_episode` still returns the result |
+| The client's liveliness token disappears, presence events are dropped, or the token never appears | `_close_session`: cancels the move, saves the episode with no claim (a failure on a real robot), frees the robot. The robot keeps its last target                                                                                   |
+| The client calls `close`                                                                          | Same as above                                                                                                                                                                                                                       |
+| SIGINT or SIGTERM                                                                                 | Closes the session, disconnects the robot with its driver's semantics, finalizes the dataset, pushes it if configured and it has episodes, closes the transport                                                                     |
 
 The shutdown steps run in nested `finally` blocks, so a failure in one still runs the next.
 
@@ -197,7 +199,7 @@ The shutdown steps run in nested `finally` blocks, so a failure in one still run
 
 | Key                                                     | Use                                            |
 | ------------------------------------------------------- | ---------------------------------------------- |
-| `lerobot/robot/v2/{name}/describe`                      | Robot descriptor, from any client              |
+| `lerobot/robot/v3/{name}/describe`                      | Robot descriptor, from any client              |
 | `…/{name}/instances/{instance}/open`                    | Take the robot                                 |
 | `…/{name}/instances/{instance}/alive`                   | The server process is up                       |
 | `…/instances/{instance}/sessions/{session}/{operation}` | `observe`, moves, `stop`, episodes and `close` |
@@ -205,7 +207,7 @@ The shutdown steps run in nested `finally` blocks, so a failure in one still run
 
 - **Version in the key.** `PROTOCOL_VERSION` is part of every key, so a client and a server of different versions never see each other.
 - **Instance and session IDs.** The instance ID changes at every start, so a client from before a restart gets `STALE`. Every session operation checks the session ID.
-- **Request IDs.** The server keeps the last 128 replies by session and request ID, and resends a reply when a request repeats. A repeat of the active move's request takes over its pending query. `RobotClient` makes a new ID for every call and never retries, so today this protects only other clients that resend.
+- **Request IDs.** The server keeps the last 128 replies by session and request ID, and resends a reply when a request repeats. It also keeps a digest of each request's key and body, and refuses (`MALFORMED`) a request ID sent again with other arguments. A repeat of the active move's request takes over its pending query. `RobotClient` makes a new ID for every call and never retries, so today this protects only other clients that resend.
 - **Errors versus results.** A malformed or refused request is a `ProtocolError` (`STALE`, `BUSY`, `MALFORMED`, `INCOMPATIBLE`, `UNSUPPORTED`, `EXECUTION`), which the client raises. A move's `rejected`, `cancelled` and `fault` are results, returned as data.
 - **Timeouts.** The move queryable allows `max_move_s` plus 30 s for a reply, so it covers settling and saving the episode.
 - **Payloads.** Messages are capped at 32 MiB by default. Camera images travel uncompressed.

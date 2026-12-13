@@ -23,7 +23,8 @@ from lerobot.transport.protocol import validate_segment
 
 # Version of the robot server protocol, separate from the env server and envelope versions.
 # Version 2: seeded episodes, observation IDs, replayed replies, and moves that reply once settled.
-PROTOCOL_VERSION = 2
+# Version 3: episode IDs, an episode result kept after a fault or a lost reply, and request IDs bound to their request.
+PROTOCOL_VERSION = 3
 DEFAULT_ENDPOINT = "tcp/127.0.0.1:7450"
 # Largest message, in bytes: a few uncompressed camera frames.
 DEFAULT_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024

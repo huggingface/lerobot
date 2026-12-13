@@ -107,7 +107,7 @@ with RobotClient() as robot:
 | `run_policy(instruction=None, max_s=10)`       | Runs the server's policy. See [Run a policy](#run-a-policy).                                                 |
 | `stop()`                                       | Ends the current move or policy run, from any thread. The robot holds the last target.                       |
 | `start_episode(task, seed=None)`               | Starts an attempt at `task`. See [Record episodes](#record-episodes).                                        |
-| `end_episode(claim=None, timeout_s=60)`        | Ends the attempt and returns its verdict.                                                                    |
+| `end_episode(claim=None, timeout_s=60)`        | Ends the attempt and returns its result.                                                                     |
 | `close()`                                      | Releases the robot. The `with` block calls it.                                                               |
 
 `move_joints`, `move_to` and `run_policy` block until they end. Each reply has a `status`:
@@ -134,7 +134,7 @@ A completed move has one of these outcomes:
 
 Every observation is numbered. A reply's `observation_id` says which observation it reports, and its `frame_index` finds the same moment in the recorded episode.
 
-`RobotClient` never retries a request. A client of your own that retries must send the same request ID again: the server then returns its first reply instead of running the request twice, so a move runs at most once.
+`RobotClient` never retries a request. A client of your own that retries must send the same request ID again: the server then returns its first reply instead of running the request twice, so a move runs at most once. A request ID sent again with other arguments is refused.
 
 </details>
 
@@ -241,6 +241,8 @@ lerobot-robot-server --config_path=so101_server.yaml --dataset.repo_id=${HF_USER
 `start_episode(task)` starts an attempt and `end_episode()` saves it, failed attempts included. Reset a real scene by hand before `start_episode`. When the server stops, it pushes the dataset to the Hub, unless you add `--dataset.push_to_hub=false`.
 
 The server decides each episode's `verdict`. A simulated robot is judged by its environment (`source: "environment"`). A real robot has no checker yet, so its verdict is the client's `claim` (`source: "client"`): without a claim, the attempt failed.
+
+`start_episode` returns an `episode_id`, and `end_episode` ends that episode. The result also says what ended the episode (`ended_by`): the client, a robot fault, or a closed session. If a fault ended the episode, or the reply to `end_episode` was lost, calling `end_episode` again returns the same result and saves nothing more, until the next `start_episode`. If saving fails, `save_error` says why and `episode_index` is `None`.
 
 ## Use a simulated robot
 
