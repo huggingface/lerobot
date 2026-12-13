@@ -70,6 +70,10 @@ python -m robocasa.scripts.download_kitchen_assets \
 ```
 
 <Tip>
+`pygame-ce` still provides `import pygame`, so no code changes are needed. Avoid installing both `pygame` and `pygame-ce` in the same environment, as they write to the same module files. If you are updating an existing RoboCasa environment, uninstall `pygame` first before installing `pygame-ce`.
+</Tip>
+
+<Tip>
 RoboCasa requires MuJoCo. Set the rendering backend before training or evaluation:
 
 ```bash
