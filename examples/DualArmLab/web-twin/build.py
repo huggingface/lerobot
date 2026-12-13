@@ -1,3 +1,4 @@
+from math import radians
 import xml.etree.ElementTree as E, json, base64, gzip, os, subprocess
 from pathlib import Path
 from demo import make_demo
@@ -19,6 +20,9 @@ def body(parent,name,xyz,rpy,j=None):
   lim=j.find('limit')
   limits.append([float(lim.get(k)) for k in ['lower','upper']])
   key=prefix+j.get('name')
+  if key == 'Fgripper':
+   # Tip contact in the pinned follower STL. Simulation only, never a servo limit.
+   limits[-1][0] = radians(-11.409534834)
   E.SubElement(b,'joint',name=key,axis=j.find('axis').get('xyz'),range=' '.join(map(str,limits[-1])),armature='.028',damping='1')
   E.SubElement(act,'position',joint=key,kp='80',kv='4')
  it=link.find('inertial')

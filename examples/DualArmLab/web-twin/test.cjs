@@ -14,6 +14,26 @@ async function test() {
     const axis = i=>page.locator('#axes input').nth(i)
     const values = ()=>page.locator('#axes input').evaluateAll(nodes=>nodes.map(n=>+n.value))
     assert.equal(await page.innerText('#count'),'798 帧')
+    const closed=-11.409534834*Math.PI/180
+    const checkTargets=(data,fraction)=>{
+      assert.ok(Math.abs(data[18]-fraction*0.785398163397)<1e-8)
+      assert.ok(Math.abs(data[24]-(closed+fraction*(1.74533-closed)))<1e-8)
+    }
+    assert.equal((await values())[5],0)
+    await page.click('#record')
+    await axis(5).fill('100')
+    await page.waitForFunction(()=>document.querySelector('#axes label:last-of-type output:last-child').value==='100.0')
+    await page.click('#record')
+    const endpoints=page.waitForEvent('download')
+    await page.click('#export')
+    const lines=(await readFile(await (await endpoints).path(),'utf8')).trim().split('\n')
+    const first=lines[1].split(',').map(Number)
+    checkTargets(first,0)
+    assert.ok(Math.abs(first[12]-closed)<1e-8)
+    checkTargets(lines.at(-1).split(',').map(Number),1)
+    await page.click('#home')
+    assert.equal((await values())[5],0)
+    page.once('dialog',dialog=>dialog.accept())
     await page.click('#history')
     await page.locator('#time').fill('50')
     // Synthetic J4 is 8 degrees at t=2.5 s, rounded to the nearest encoder tick.
@@ -61,7 +81,7 @@ async function test() {
     await page.click('#export')
     const csv = await readFile(await (await download).path())
     const data = csv.toString().trim().split('\n')[1].split(',').map(Number)
-    assert.ok(Math.abs(data[18]/data[24]-0.785398163397/1.74533)<1e-8)
+    checkTargets(data,0.65)
     const upload = async (name,buffer)=>{
       await page.setInputFiles('#file',{name,mimeType:'text/csv',buffer})
       await page.waitForFunction(n=>document.querySelector('#title').textContent===n,name)

@@ -72,17 +72,23 @@ function tick(value,i,min=i%6===5?0:1,max=4095){
  if(i%6===5)return Math.max(0,Math.min(1,(value-min)/(max-min)))*100
  return (value-(min+max)/2)*360/4095
 }
+function openingAngle(percent,i){
+ const [closed,open]=limits[i]
+ return closed+(open-closed)*percent/100
+}
 function toRadians(value,i,legacy=false){
  const [lo,hi]=limits[i]
  if(i%6===5){
   if(value<0||value>100)throw Error('开度超出范围')
-  return value*hi/100
+  return openingAngle(value,i)
  }
  if(legacy)return value*(value<0?-lo:hi)/100
  return value*rad
 }
 function display(value,i){
- return i%6===5 ? 100*value/limits[i][1] : value/rad
+ if(i%6!==5)return value/rad
+ const [closed,open]=limits[i]
+ return 100*(value-closed)/(open-closed)
 }
 function follow(i){
  d.ctrl[i+6]=i===5 ? toRadians(display(d.ctrl[i],i),i+6) : d.ctrl[i]
@@ -145,7 +151,7 @@ $('link').onchange=()=>{
  update()
 }
 $('arm').onchange=update
-$('home').onclick=()=>{mode(true);setPose([0,-62,45,48,0,31,0,-62,45,48,0,31].map((v,i)=>toRadians(v,i)))}
+$('home').onclick=()=>{mode(true);setPose([0,-62,45,48,0,0,0,-62,45,48,0,0].map((v,i)=>toRadians(v,i)))}
 $('play').onclick=()=>{if(manual)mode(false);if(index===frames.length-1)seek(0);playing=!playing;update()}
 $('time').oninput=e=>{const i=+e.target.value;mode(false);seek(i)}
 $('record').onclick=()=>{
