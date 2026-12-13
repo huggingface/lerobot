@@ -327,7 +327,7 @@ def test_limits_must_be_a_range_with_a_positive_speed():
 def test_a_move_stays_under_the_max_velocities_and_holds_its_target(zenoh_endpoint):
     with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
         descriptor = client.descriptor
-        assert descriptor["protocol_version"] == 2
+        assert descriptor["protocol_version"] == 3
         assert descriptor["joints"] == ["a.pos", "b.pos"]
         assert descriptor["cameras"] == {"front": [4, 4, 3]}
         assert descriptor["limits"]["a.pos"] == {"min": -10, "max": 10, "max_velocity": 10, "tolerance": 2.0}
@@ -474,20 +474,26 @@ def test_a_robot_fault_stops_commands_and_is_reported(zenoh_endpoint):
 
 def test_without_a_dataset_episodes_record_nothing(zenoh_endpoint):
     with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
-        assert client.start_episode("reach") == {"episode_index": None, "recording": False, "scene": None}
+        started = client.start_episode("reach")
+        assert started == {
+            "episode_id": started["episode_id"],
+            "episode_index": None,
+            "recording": False,
+            "scene": None,
+        }
         with pytest.raises(ProtocolError) as error:
             client.start_episode("reach")
         assert error.value.code is ErrorCode.BUSY
         # A real robot has no checker: without a claim, the attempt failed.
         assert client.end_episode() == {
+            "episode_id": started["episode_id"],
             "episode_index": None,
             "frames": 0,
             "verdict": {"success": False, "progress": None, "source": "client"},
             "claim": None,
+            "ended_by": "client",
+            "save_error": None,
         }
-        with pytest.raises(ProtocolError) as error:
-            client.end_episode(claim=True)
-        assert error.value.code is ErrorCode.INCOMPATIBLE
 
 
 def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endpoint, tmp_path):
@@ -499,7 +505,13 @@ def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endp
     )
     with running(make_config(zenoh_endpoint, dataset=dataset)), RobotClient(zenoh_endpoint) as client:
         assert client.descriptor["records_episodes"]
-        assert client.start_episode("reach") == {"episode_index": 0, "recording": True, "scene": None}
+        started = client.start_episode("reach")
+        assert started == {
+            "episode_id": started["episode_id"],
+            "episode_index": 0,
+            "recording": True,
+            "scene": None,
+        }
         moved = client.move_joints({"a.pos": 1.0}, timeout_s=2)
         assert moved["frame_index"] is not None
         # Thinking pauses are recorded too.
@@ -582,10 +594,22 @@ def test_a_repeated_request_runs_once(zenoh_endpoint, monkeypatch):
         # A client that repeats a request sends it again under the same request ID.
         monkeypatch.setattr("lerobot.robot_server.client.uuid.uuid4", lambda: SimpleNamespace(hex="repeated"))
         first = client.move_joints({"a.pos": 1.0}, timeout_s=2)
-        again = client.move_joints({"a.pos": 5.0}, timeout_s=2)
-        assert again == first
+        assert client.move_joints({"a.pos": 1.0}, timeout_s=2) == first
         wait_for(lambda: len(server.robot.sent) > 3)
         assert server.robot.position["a.pos"] == 1.0  # the repeat never moved
+
+
+def test_a_request_id_reused_with_other_arguments_is_refused(zenoh_endpoint, monkeypatch):
+    with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
+        monkeypatch.setattr("lerobot.robot_server.client.uuid.uuid4", lambda: SimpleNamespace(hex="reused"))
+        first = client.move_joints({"a.pos": 1.0}, timeout_s=2)
+        with pytest.raises(ProtocolError) as error:
+            client.move_joints({"a.pos": 5.0}, timeout_s=2)
+        assert error.value.code is ErrorCode.MALFORMED and "other arguments" in str(error.value)
+        # The refusal replaces nothing: the first request still replays its own reply.
+        assert client.move_joints({"a.pos": 1.0}, timeout_s=2) == first
+        wait_for(lambda: len(server.robot.sent) > 3)
+        assert server.robot.position["a.pos"] == 1.0
 
 
 def drive(client: RobotClient) -> dict[str, dict]:
@@ -883,3 +907,97 @@ def test_a_policy_for_another_robot_is_rejected_before_the_robot_connects(zenoh_
     with pytest.raises(ValueError, match="observation.state has shape"):
         server.serve()
     assert not server.robot.is_connected
+
+
+def recording(root: Path) -> DatasetRecordConfig:
+    return DatasetRecordConfig(
+        repo_id="local/attempts", root=root, video=False, push_to_hub=False, no_stamp=True
+    )
+
+
+def test_an_episode_a_fault_ended_still_gives_its_result(zenoh_endpoint, tmp_path):
+    with (
+        running(make_config(zenoh_endpoint, dataset=recording(tmp_path / "attempts"))) as server,
+        RobotClient(zenoh_endpoint) as client,
+    ):
+        started = client.start_episode("reach")
+        client.move_joints({"a.pos": 1.0}, timeout_s=2)
+        server.robot.config.fail = True
+        assert client.move_joints({"a.pos": 2.0}, timeout_s=2)["status"] == MoveStatus.FAULT
+        # The server ended the episode when the robot failed; ending it again returns that result.
+        ended = client.end_episode(claim=True)
+        assert ended["episode_id"] == started["episode_id"]
+        assert ended["ended_by"] == "fault" and ended["claim"] is None
+        assert ended["episode_index"] == 0 and ended["save_error"] is None
+        assert client.end_episode(claim=True) == ended
+
+
+def test_ending_an_episode_twice_returns_the_same_result_and_saves_once(
+    zenoh_endpoint, tmp_path, monkeypatch
+):
+    from lerobot.datasets import LeRobotDataset
+
+    root = tmp_path / "attempts"
+    with running(make_config(zenoh_endpoint, dataset=recording(root))), RobotClient(zenoh_endpoint) as client:
+        client.start_episode("reach")
+        client.move_joints({"a.pos": 1.0}, timeout_s=2)
+        # The reply to end_episode is lost and the client sends the same request again.
+        with monkeypatch.context() as patch:
+            patch.setattr("lerobot.robot_server.client.uuid.uuid4", lambda: SimpleNamespace(hex="end"))
+            ended = client.end_episode(claim=True)
+            assert client.end_episode(claim=True) == ended
+        # A new request for the same episode gets the stored result too.
+        assert client.end_episode(claim=False) == ended
+    assert LeRobotDataset("local/attempts", root=root).num_episodes == 1
+
+
+def test_only_the_active_or_last_ended_episode_of_this_session_can_be_ended(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)):
+        with RobotClient(zenoh_endpoint) as client:
+            first = client.start_episode("reach")["episode_id"]
+            client.end_episode()
+            second = client.start_episode("reach")["episode_id"]
+            for episode_id in (first, "unknown"):
+                with pytest.raises(ProtocolError) as error:
+                    client.end_episode(episode_id=episode_id)
+                assert error.value.code is ErrorCode.INCOMPATIBLE
+            ended = client.end_episode()
+            assert ended["episode_id"] == second
+        # A new session cannot read the result of an episode the last session ended.
+        with RobotClient(zenoh_endpoint) as client:
+            with pytest.raises(ProtocolError) as error:
+                client.end_episode(episode_id=second)
+            assert error.value.code is ErrorCode.INCOMPATIBLE
+            assert client.start_episode("reach")["episode_id"] not in (first, second)
+
+
+def test_a_failed_save_is_reported_and_the_next_episode_saves(zenoh_endpoint, tmp_path, monkeypatch):
+    from lerobot.datasets import LeRobotDataset
+
+    root = tmp_path / "attempts"
+    with (
+        running(make_config(zenoh_endpoint, dataset=recording(root))) as server,
+        RobotClient(zenoh_endpoint) as client,
+    ):
+        save = server.dataset.save_episode
+
+        def full_disk() -> None:
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(server.dataset, "save_episode", full_disk)
+        client.start_episode("reach")
+        client.move_joints({"a.pos": 1.0}, timeout_s=2)
+        failed = client.end_episode(claim=True)
+        assert failed["episode_index"] is None and "No space left" in failed["save_error"]
+        assert failed["verdict"]["source"] == "client"
+        assert client.end_episode(claim=True) == failed
+
+        monkeypatch.setattr(server.dataset, "save_episode", save)
+        client.start_episode("reach")
+        client.move_joints({"b.pos": 1.0}, timeout_s=2)
+        saved = client.end_episode(claim=True)
+        assert saved["episode_index"] == 0 and saved["save_error"] is None
+
+    recorded = LeRobotDataset("local/attempts", root=root)
+    assert recorded.num_episodes == 1
+    assert recorded.num_frames == saved["frames"]

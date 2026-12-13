@@ -90,6 +90,8 @@ class RobotClient:
         self.instance_id = ""
         self.session_id = ""
         self.descriptor: dict[str, Any] = {}
+        # The last episode this client started, which end_episode ends by default.
+        self._episode_id: str | None = None
 
     def connect(self) -> dict[str, Any]:
         """Open a session and take the robot. No other client can take it until this one closes.
@@ -237,30 +239,41 @@ class RobotClient:
                 Seed of the sim scene. The same seed gives the same scene. Sim robots only.
 
         Returns:
-            `dict`: The `episode_index`, whether it is `recording`, and for a sim robot the `scene` it reset to
-            (environment, task and seed).
+            `dict`: The `episode_id`, which `end_episode` sends back, the `episode_index`, whether it is
+            `recording`, and for a sim robot the `scene` it reset to (environment, task and seed).
         """
-        return self._session_request("start_episode", {"task": task, "seed": seed})
+        started = self._session_request("start_episode", {"task": task, "seed": seed})
+        self._episode_id = started["episode_id"]
+        return started
 
-    def end_episode(self, claim: bool | None = None, timeout_s: float = 60) -> dict[str, Any]:
+    def end_episode(
+        self, claim: bool | None = None, episode_id: str | None = None, timeout_s: float = 60
+    ) -> dict[str, Any]:
         """End the attempt. A recording server saves it, failed attempts included.
 
         The server decides the `verdict` (`success`, `progress`, `source`). A sim robot is judged by its environment
         (`source="environment"`), whatever `claim` says. A real robot has no checker yet, so its verdict is the claim
         (`source="client"`).
 
+        The server may have ended the episode already, after a robot fault. Ending it again, or again after a lost
+        reply, returns the result the server kept, and saves nothing more.
+
         Args:
             claim (`bool`, *optional*):
                 Whether the client believes the attempt succeeded. Kept apart from the verdict.
+            episode_id (`str`, *optional*):
+                The episode to end. Defaults to the last one this client started.
             timeout_s (`float`, *optional*, defaults to `60`):
                 Time limit for the reply. A recording server replies once the episode is saved, which takes
                 longer for longer episodes.
 
         Returns:
-            `dict`: The `verdict`, the `claim`, and the `episode_index` and `frames` saved (`None` and 0 when
-            nothing was recorded).
+            `dict`: The `episode_id`, the `verdict`, the `claim`, what ended the episode (`ended_by`: `client`,
+            `fault` or `session_closed`), the `episode_index` and `frames` saved (`None` and 0 when nothing was
+            saved), and `save_error` when saving failed.
         """
-        return self._session_request("end_episode", {"claim": claim}, timeout=timeout_s)
+        body = {"episode_id": episode_id or self._episode_id, "claim": claim}
+        return self._session_request("end_episode", body, timeout=timeout_s)
 
     def close(self) -> None:
         """Release the robot and close the connection. Log a warning if the server does not answer."""

@@ -14,6 +14,8 @@
 
 """Robot server: one robot, served over Zenoh to one client at a time."""
 
+import hashlib
+import json
 import logging
 import math
 import time
@@ -237,8 +239,10 @@ class RobotServer:
         self._observation_id = 0
         self._observed_at = 0.0
         self._observation_frame: int | None = None
-        # Replies by (session, request ID), resent when a client repeats a request.
+        # Replies by (session, request ID), resent when a client repeats a request, and a digest of each request,
+        # so a request ID reused with other arguments is refused instead of answered with another request's reply.
         self._replies: OrderedDict[tuple[str, str], Envelope] = OrderedDict()
+        self._requests: OrderedDict[tuple[str, str], str] = OrderedDict()
         # The active move: its waiting query and the trajectory points not yet sent.
         self._move_query: PendingQuery | None = None
         self._move_request: Envelope | None = None
@@ -251,8 +255,12 @@ class RobotServer:
         # Steps the policy run has left and has run. None when no policy runs.
         self._run_steps_left: int | None = None
         self._run_steps = 0
-        # Task of the active episode. Its last frame waits for the verdict before it is added.
+        # Task and ID of the active episode. Its last frame waits for the verdict before it is added.
         self._task: str | None = None
+        self._episode_id: str | None = None
+        # The session and result of the last episode that ended, returned again if its client ends it again, until
+        # the next episode starts.
+        self._ended: tuple[str, dict[str, Any]] | None = None
         self._last_frame: dict[str, Any] | None = None
         self._frames = 0
 
@@ -506,10 +514,7 @@ class RobotServer:
             logger.exception("Robot failed; the server sends no further commands")
             self.fault = f"Robot failed: {exc}"
             self._end_move({"status": MoveStatus.FAULT, "reason": self.fault})
-            try:
-                self._end_episode(claim=None)
-            except Exception:
-                logger.exception("Could not save the episode the fault interrupted")
+            self._end_episode(claim=None, ended_by="fault")
 
     def _policy_target(self) -> dict[str, float]:
         """Return the policy's next action, clipped to the limits and to one step of speed from the target."""
@@ -586,10 +591,23 @@ class RobotServer:
             self._send(pending, reply)
 
     def _replay(self, pending: PendingQuery, message: Envelope) -> bool:
-        """Answer a repeated request without running it again."""
+        """Answer a repeated request without running it again, and refuse a request ID reused for another request."""
         if not message.request_id:
             return False
         key = (message.session_id, message.request_id)
+        digest = hashlib.sha256(
+            json.dumps([pending.key, message.body], sort_keys=True, default=repr).encode()
+        )
+        if self._requests.setdefault(key, digest.hexdigest()) != digest.hexdigest():
+            # Not cached under the key: the request that owns it keeps its own reply.
+            refused = message.error(
+                ErrorCode.MALFORMED, "This request ID was already used with other arguments"
+            )
+            if not pending.reply(encode_message(refused, self.limits)):
+                logger.warning("Refusal for %s was not sent: the query expired", pending.key)
+            return True
+        while len(self._requests) > _REMEMBERED_REPLIES:
+            self._requests.popitem(last=False)
         if key in self._replies:
             self._send(pending, self._replies[key])
             return True
@@ -643,7 +661,9 @@ class RobotServer:
         if operation == "start_episode":
             return message.reply(MessageType.ACK, self._start_episode(body.get("task"), body.get("seed")))
         if operation == "end_episode":
-            return message.reply(MessageType.ACK, self._finish_episode(body.get("claim")))
+            return message.reply(
+                MessageType.ACK, self._finish_episode(body.get("episode_id"), body.get("claim"))
+            )
         if operation == "close":
             self._close_session()
             return message.reply(MessageType.ACK, {})
@@ -894,10 +914,17 @@ class RobotServer:
         self._observe()
         self._target = self._state()
         self._task = task
+        self._episode_id = uuid.uuid4().hex
+        self._ended = None  # an older episode's result is no longer returned
         self._last_frame = None
         self._frames = 0
         index = self.dataset.num_episodes if self.dataset is not None else None
-        return {"episode_index": index, "recording": self.dataset is not None, "scene": scene}
+        return {
+            "episode_id": self._episode_id,
+            "episode_index": index,
+            "recording": self.dataset is not None,
+            "scene": scene,
+        }
 
     def _scene(self, seed: int | None) -> dict[str, Any] | None:
         """Return what a sim robot resets to: environment, task and seed. None for a real robot."""
@@ -914,34 +941,72 @@ class RobotServer:
             "seed": seed,
         }
 
-    def _finish_episode(self, claim: Any) -> dict[str, Any]:
+    def _finish_episode(self, episode_id: Any, claim: Any) -> dict[str, Any]:
+        """End the active episode `episode_id`, or return the result of this session's last ended episode."""
         if claim is not None and type(claim) is not bool:
             raise ProtocolError(ErrorCode.MALFORMED, "claim must be true, false or absent")
-        if self._task is None:
-            raise ProtocolError(ErrorCode.INCOMPATIBLE, "No episode is active")
-        if self._move_query is not None:
+        if not isinstance(episode_id, str) or not episode_id:
             raise ProtocolError(
-                ErrorCode.BUSY, "A move or policy run is executing: stop it or wait for its result"
+                ErrorCode.MALFORMED, "end_episode needs the episode_id that start_episode returned"
             )
-        return self._end_episode(claim)
+        if self._task is not None and episode_id == self._episode_id:
+            if self._move_query is not None:
+                raise ProtocolError(
+                    ErrorCode.BUSY, "A move or policy run is executing: stop it or wait for its result"
+                )
+            return self._end_episode(claim, ended_by="client")
+        # Ended already: by the client, whose reply was lost, or by the server, after a fault.
+        if (
+            self._ended is not None
+            and self._ended[0] == self._session_id
+            and self._ended[1]["episode_id"] == episode_id
+        ):
+            return self._ended[1]
+        raise ProtocolError(
+            ErrorCode.INCOMPATIBLE,
+            f"Episode {episode_id} is not active and is not the last one this session ended",
+        )
 
-    def _end_episode(self, claim: bool | None) -> dict[str, Any]:
-        """Save the active episode, with its verdict on the last frame. Failed attempts are kept too."""
+    def _end_episode(self, claim: bool | None, ended_by: str) -> dict[str, Any]:
+        """Save the active episode, with its verdict on the last frame. Failed attempts are kept too.
+
+        The result is kept for this session, whether or not the save works, so ending the episode again returns
+        it. A failed save is reported in `save_error`, and its frames are dropped so the next episode starts clean.
+
+        Args:
+            claim (`bool`, *optional*): The client's claim, kept apart from the verdict.
+            ended_by (`str`): What ended the episode: `client`, `fault` or `session_closed`.
+        """
         if self._task is None:
             return {}
-        verdict = self._verdict(claim)
-        ended = {"verdict": verdict, "claim": claim}
-        index = self.dataset.num_episodes if self.dataset is not None else None
-        last_frame, self._task, self._last_frame = self._last_frame, None, None
+        result: dict[str, Any] = {
+            "episode_id": self._episode_id,
+            "episode_index": None,
+            "frames": 0,
+            "verdict": self._verdict(claim),
+            "claim": claim,
+            "ended_by": ended_by,
+            "save_error": None,
+        }
+        self._ended = (self._session_id, result)
+        last_frame, self._task, self._episode_id, self._last_frame = self._last_frame, None, None, None
         if self.dataset is None:
-            return {"episode_index": None, "frames": 0, **ended}
+            return result
         if last_frame is None:
             self.dataset.clear_episode_buffer()
-            return {"episode_index": None, "frames": 0, **ended}
-        last_frame[SUCCESS] = np.array([verdict["success"]])
-        self.dataset.add_frame(last_frame)
-        self.dataset.save_episode()
-        return {"episode_index": index, "frames": self._frames + 1, **ended}
+            return result
+        index = self.dataset.num_episodes
+        try:
+            last_frame[SUCCESS] = np.array([result["verdict"]["success"]])
+            self.dataset.add_frame(last_frame)
+            self.dataset.save_episode()
+        except Exception as exc:
+            logger.exception("Could not save episode %s", result["episode_id"])
+            result["save_error"] = f"{type(exc).__name__}: {exc}"
+            self.dataset.clear_episode_buffer()
+            return result
+        result.update(episode_index=index, frames=self._frames + 1)
+        return result
 
     def _verdict(self, claim: bool | None) -> dict[str, Any]:
         """Return the verdict of the active episode.
@@ -987,7 +1052,7 @@ class RobotServer:
         """End the move and the episode, then free the robot. The robot keeps its last target."""
         try:
             self._end_move({"status": MoveStatus.CANCELLED, "reason": "The session closed"})
-            self._end_episode(claim=None)
+            self._end_episode(claim=None, ended_by="session_closed")
         finally:
             self._session_id = ""
             if self._presence is not None:
