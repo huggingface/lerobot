@@ -18,7 +18,22 @@ async function test() {
     await page.locator('#time').fill('50')
     // Synthetic J4 is 8 degrees at t=2.5 s, rounded to the nearest encoder tick.
     assert.ok(Math.abs((await values())[3]-8)<0.11)
+    // The synthetic follower lags by two frames. Check all targets before any slider input.
+    const targets = async index=>{
+      await page.selectOption('#arm',{index})
+      return values()
+    }
+    const failures=[]
     await page.click('#manual')
+    await page.uncheck('#link')
+    const resumedLeader=await targets(0)
+    const resumedFollower=await targets(1)
+    if(resumedLeader.some((v,i)=>Math.abs(v-resumedFollower[i])>0.11))
+      failures.push('Linked replay exit left different targets: '+JSON.stringify([resumedLeader,resumedFollower]))
+    await page.click('#history')
+    await page.click('#manual')
+    assert.notDeepEqual(await targets(1),await targets(0),'Unlinked replay exit should preserve distinct poses')
+    await page.check('#link')
     await axis(0).fill('25')
     await axis(5).fill('65')
     const leader = await values()
@@ -38,6 +53,10 @@ async function test() {
     await page.waitForFunction(()=>document.querySelector('#export').textContent.includes('帧') &&
       parseInt(document.querySelector('#export').textContent.split('·')[1])>=4)
     await page.click('#record')
+    const openings=await page.locator('#axes label').last().locator('output').allTextContents()
+    if(openings.length!==2 || openings.some(v=>Math.abs(Number(v)-65)>0.2))
+      failures.push('Expected 65% on both J6 readouts, got '+openings)
+    assert.deepEqual(failures,[])
     const download = page.waitForEvent('download')
     await page.click('#export')
     const csv = await readFile(await (await download).path())

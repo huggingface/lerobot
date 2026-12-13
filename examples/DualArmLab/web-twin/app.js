@@ -107,7 +107,7 @@ function update(){
   const j=i+offset
   s.min=(i===5?0:limits[j][0])/rad;s.max=i===5?100:limits[j][1]/rad;s.disabled=!manual
   s.value=display(manual?d.ctrl[j]:d.qpos[j],j)
-  l.value=display(d.qpos[i],i).toFixed(1);f.value=display(d.qpos[i+6],i).toFixed(1)
+  l.value=display(d.qpos[i],i).toFixed(1);f.value=display(d.qpos[i+6],i+6).toFixed(1)
  })
  $('time').max=frames.length-1;$('time').value=index
  $('clock').textContent=frames[index][0].toFixed(2)+' / '+frames.at(-1)[0].toFixed(2)+' s'
@@ -117,13 +117,21 @@ function update(){
  $('export').textContent='导出 CSV'+(rows.length?' · '+rows.length+' 帧':'')
 }
 function setPose(a){d.ctrl.set(a);d.qpos.set(a);d.qvel.fill(0);mj.mj_forward(m,d);draw();update()}
+function syncFollower(){
+ for(let i=0;i<6;i++)follow(i)
+}
 function mode(isManual){
+ const leavingReplay=!manual&&isManual
  manual=isManual;playing=false
  $('manual').classList.toggle('active',manual);$('history').classList.toggle('active',!manual)
  $('record').disabled=$('link').disabled=!manual
  $('arm').disabled=!manual||$('link').checked
  $('msg').textContent=manual?'拖动滑块控制关节。仿真采集频率为 20 Hz，不连接真实机械臂。':'回放使用记录中的双臂反馈。切换至手动仿真可从当前姿态继续。'
- if(manual){d.ctrl.set(d.qpos);update()}else seek(index)
+ if(manual){
+  d.ctrl.set(d.qpos)
+  if(leavingReplay&&$('link').checked)syncFollower()
+  update()
+ }else seek(index)
 }
 function seek(i){index=i;elapsed=frames[i][0];setPose(frames[i].slice(1))}
 $('manual').onclick=()=>mode(true);$('history').onclick=()=>mode(false)
@@ -132,7 +140,7 @@ $('link').onchange=()=>{
  $('arm').disabled=linked
  if(linked){
   $('arm').selectedIndex=0
-  for(let i=0;i<6;i++)follow(i)
+  syncFollower()
  }
  update()
 }
