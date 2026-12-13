@@ -204,10 +204,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     """选择检查、校准或遥操作。"""
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     cfg = load_config()
     paired = args.action in ("preflight", "teleoperate")
     try:

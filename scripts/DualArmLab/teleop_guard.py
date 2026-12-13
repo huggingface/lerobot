@@ -34,7 +34,8 @@ else:
 # 粗对齐只用于启动检查，不裁剪目标。
 START_DEGREES = 20.0
 START_GRIP_POINTS = 20.0
-# 主臂手柄和从臂夹爪均可能略过校准端点。容差仅用于 J6 读数，不扩大从臂指令范围。
+# 只放宽主臂 J6 闭合端读数。其余 J6 端点仍取 1% 行程与 12 刻度中的较小值。
+LEADER_GRIP_CLOSE_MARGIN_PERCENT = 2
 GRIP_FEEDBACK_MARGIN = 12
 # 幻尔配套 LeRobot 纯遥操上限，独立于视频和数据集的帧率。
 MAX_FPS = 60
@@ -142,14 +143,19 @@ def _position_feedback(
     # 先查原始值。LeRobot 对百分比会截断，先归一化会掩盖夹爪越界。
     for name, pos in raw.items():
         c = bus.calibration[name]
-        margin = 0
+        low, high = c.range_min, c.range_max
         if name == "gripper":
-            margin = min(GRIP_FEEDBACK_MARGIN, (c.range_max - c.range_min) // 100)
-        if not (
-            0 <= pos < bus.resolution(bus.motors[name].model)
-            and c.range_min - margin <= pos <= c.range_max + margin
-        ):
-            raise ValueError(f"{role} {joint_label(name)} 实际位置 {pos} 超出 {c.range_min}–{c.range_max}")
+            span = high - low
+            margin = min(GRIP_FEEDBACK_MARGIN, span // 100)
+            low -= margin if follower else span * LEADER_GRIP_CLOSE_MARGIN_PERCENT // 100
+            high += margin
+        low = max(0, low)
+        high = min(bus.resolution(bus.motors[name].model) - 1, high)
+        if not low <= pos <= high:
+            message = f"{role} {joint_label(name)} 实际位置 {pos} 超出 {low}–{high}"
+            if name == "gripper":
+                message += f"（含反馈容差，校准范围 {c.range_min}–{c.range_max}）"
+            raise ValueError(message)
     return raw
 
 
