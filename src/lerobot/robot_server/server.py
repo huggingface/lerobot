@@ -186,6 +186,10 @@ class RobotServerConfig:
         return ["policy"]
 
 
+def _too_long(duration_s: float) -> dict[str, Any]:
+    return _rejected(f"The move takes {duration_s:.2f} s at the speed limits, more than timeout_s")
+
+
 def _rejected(reason: str) -> dict[str, Any]:
     return {"status": MoveStatus.REJECTED, "reason": reason}
 
@@ -233,8 +237,10 @@ class RobotServer:
         self._token: PresenceToken | None = None
         self._presence_established = False
         self._opened_at = 0.0
-        # Target sent every step, and the latest observation: its number, capture time and episode frame.
+        # Target sent every step, the action the robot reports it sent (a driver may clamp the target), and the
+        # latest observation: its number, capture time and episode frame.
         self._target: dict[str, float] = {}
+        self._sent: dict[str, Any] = {}
         self._observation: RobotObservation = {}
         self._observation_id = 0
         self._observed_at = 0.0
@@ -496,11 +502,14 @@ class RobotServer:
                 return
             # Trajectory fully sent: wait for the robot to settle on its last point.
             settling = self._move_query is not None and not self._trajectory and not running
+            held = self._target
             if running:
                 self._target = self._policy_target()
             elif self._trajectory:
                 self._target = self._trajectory.pop(0)
+            self._check_target(self._target, held)
             sent = self.robot.send_action(dict(self._target))
+            self._sent = dict(sent)
             if self._task is not None and self.dataset is not None:
                 self._record(self.dataset, self._task, sent)
             if running:
@@ -511,8 +520,8 @@ class RobotServer:
                     # After recording, so the reply names the saved frame.
                     self._end_move({"status": MoveStatus.COMPLETED, **result})
         except Exception as exc:
-            logger.exception("Robot failed; the server sends no further commands")
-            self.fault = f"Robot failed: {exc}"
+            logger.exception("Control step failed; the server sends no further commands")
+            self.fault = f"Control step failed: {exc}"
             self._end_move({"status": MoveStatus.FAULT, "reason": self.fault})
             self._end_episode(claim=None, ended_by="fault")
 
@@ -526,12 +535,43 @@ class RobotServer:
         action = transition_to_policy_action(policy_output_to_transition(result))
         target = {}
         for joint, value in zip(self.joints, action.tolist(), strict=True):
+            if not math.isfinite(value):
+                raise ValueError(f"The policy action for {joint} is {value}")
             limit = self.config.limits[joint]
             step = limit.max_velocity / self.config.fps
             low = max(self._target[joint] - step, limit.min)
             high = min(self._target[joint] + step, limit.max)
             target[joint] = min(max(float(value), low), high)
         return target
+
+    def _check_target(self, target: dict[str, float], previous: dict[str, float]) -> None:
+        """Raise unless `target` has every joint, finite, within its limits and one control step from `previous`.
+
+        Every path that sets the target (hold, trajectory point, policy step) is checked here, just before the
+        target is sent.
+        """
+        for joint in self.joints:
+            limit, value = self.config.limits[joint], target.get(joint)
+            if not isinstance(value, int | float) or not math.isfinite(value):
+                raise ValueError(f"The target for {joint} is {value}")
+            if not limit.min - 1e-6 <= value <= limit.max + 1e-6:
+                raise ValueError(
+                    f"The target {joint} {value:g} is outside its limit [{limit.min:g}, {limit.max:g}]"
+                )
+            step = limit.max_velocity / self.config.fps
+            if abs(value - previous[joint]) > step * (1 + 1e-6) + 1e-9:
+                raise ValueError(
+                    f"The target {joint} {value:g} is {abs(value - previous[joint]):g} from the last one, more than "
+                    f"one control step at max_velocity ({step:g})"
+                )
+
+    def _outside_limits(self) -> str | None:
+        """Name the first joint whose measured position is outside its limits, or return None."""
+        for joint, value in self._state().items():
+            limit = self.config.limits[joint]
+            if not limit.min <= value <= limit.max:
+                return f"{joint} is at {value:g}, outside its limit [{limit.min:g}, {limit.max:g}]"
+        return None
 
     def _count_run_step(self) -> None:
         """Count a step of the policy run, and end the run when its time is up."""
@@ -676,6 +716,10 @@ class RobotServer:
         if self._session_id:
             raise ProtocolError(ErrorCode.BUSY, "Another client holds the robot")
         self._observe()
+        outside = self._outside_limits()
+        if outside is not None:
+            # Holding it would send a target outside the limits, or pull it inside at full speed.
+            raise ProtocolError(ErrorCode.INCOMPATIBLE, f"{outside}: move it inside its limits by hand")
         self._target = self._state()
         self._session_id = uuid.uuid4().hex
         self._session_prefix = session_prefix(self.config.name, self.instance_id, self._session_id)
@@ -695,6 +739,7 @@ class RobotServer:
         reply = {
             "state": self._state(),
             "target": dict(self._target),
+            "sent": dict(self._sent),
             "images": {camera: self._observation[camera] for camera in cameras},
             "moving": self._move_query is not None,
             **self._observation_ref(),
@@ -735,9 +780,11 @@ class RobotServer:
                 )
         start = self._target
         goal = {**start, **{joint: float(value) for joint, value in targets.items()}}
-        # Enough steps that no action exceeds its max_velocity.
+        # Enough steps that no action exceeds its max_velocity, counted before any is built.
         duration = max(abs(goal[j] - start[j]) / self.config.limits[j].max_velocity for j in self.joints)
         steps = max(1, math.ceil(duration * self.config.fps - 1e-9))
+        if steps / self.config.fps > timeout_s:
+            return _too_long(steps / self.config.fps)
         trajectory = [
             {j: start[j] + (goal[j] - start[j]) * step / steps for j in self.joints}
             for step in range(1, steps + 1)
@@ -767,6 +814,15 @@ class RobotServer:
             return _rejected(
                 "gripper must be a finite number, on a robot whose end_effector names its gripper"
             )
+        if gripper is not None and ee.gripper is not None:
+            limit = self.config.limits[ee.gripper]
+            if not limit.min <= gripper <= limit.max:
+                return _rejected(
+                    f"gripper target {gripper:g} is outside its limit [{limit.min:g}, {limit.max:g}]"
+                )
+            gripper_s = abs(gripper - self._target[ee.gripper]) / limit.max_velocity
+            if gripper_s > timeout_s:
+                return _too_long(gripper_s)
         max_velocities = {action: limit.max_velocity for action, limit in self.config.limits.items()}
         try:
             trajectory = self.planner.plan_cartesian_path(
@@ -816,9 +872,7 @@ class RobotServer:
     ) -> dict[str, Any] | None:
         """Start sending `trajectory`, one point per step, unless it is longer than `timeout_s`."""
         if len(trajectory) / self.config.fps > timeout_s:
-            return _rejected(
-                f"The move takes {len(trajectory) / self.config.fps:.2f} s at the speed limits, more than timeout_s"
-            )
+            return _too_long(len(trajectory) / self.config.fps)
         self._trajectory = trajectory
         self._move_goal = goal
         self._move_deadline = time.monotonic() + timeout_s
@@ -880,6 +934,7 @@ class RobotServer:
                 **result,
                 "state": self._state(),
                 "target": dict(self._target),
+                "sent": dict(self._sent),
                 **self._observation_ref(),
             }
             if self.planner is not None:
@@ -912,6 +967,11 @@ class RobotServer:
         # A sim robot resets; a real scene is reset by hand before this call.
         start_episode(self.robot, seed)
         self._observe()
+        outside = self._outside_limits()
+        if outside is not None:
+            raise ProtocolError(
+                ErrorCode.INCOMPATIBLE, f"{outside}: move it inside its limits, then start again"
+            )
         self._target = self._state()
         self._task = task
         self._episode_id = uuid.uuid4().hex

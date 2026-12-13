@@ -101,7 +101,7 @@ with RobotClient() as robot:
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `describe()`                                   | Returns the robot descriptor: robot type, control rate, joints, cameras, limits, and what the server can do. |
 | `connect()`                                    | Takes the robot. The `with` block calls it.                                                                  |
-| `observe(cameras=None)`                        | Returns the latest joint `state`, the `target` held and camera `images`. `cameras=[]` skips the images.      |
+| `observe(cameras=None)`                        | Returns the joint `state`, the `target` held, the action `sent` and `images`. `cameras=[]` skips the images. |
 | `move_joints(targets, timeout_s=10)`           | Moves the joints to `targets`, by action name. Joints left out keep their target.                            |
 | `move_to(targets, gripper=None, timeout_s=10)` | Moves the end effector in a straight line to a pose. See [Move the end effector](#move-the-end-effector).    |
 | `run_policy(instruction=None, max_s=10)`       | Runs the server's policy. See [Run a policy](#run-a-policy).                                                 |
@@ -261,6 +261,8 @@ Set `fps` to the simulation's own control rate: the server rejects any other rat
 - **Position targets only.** The server holds the robot by resending its last target, so the robot must accept position targets (`supports_position_hold`). SO, Koch, YAM and reBot followers do.
 - **One client at a time.** A second client is rejected while the first holds the robot.
 - **A lost client stops the robot.** If the client disappears, the server ends the move, saves the episode as failed on a real robot, and stops sending targets.
+- **Every target is checked before it is sent.** Each joint must be finite, within its limits and within one control step of the last target at `max_velocity`, for moves, policy runs and holding alike. A target that fails, or a policy action that is not finite, is a fault.
+- **A robot outside its limits is not held.** Connecting and `start_episode` are refused while a joint is outside its limits. Move it inside by hand.
 - **A fault stops everything.** If a robot call fails, the server rejects every request until it restarts.
 
 > [!WARNING]

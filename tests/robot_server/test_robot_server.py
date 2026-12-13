@@ -73,6 +73,10 @@ class FollowerStubConfig(RobotConfig):
     sag: dict[str, float] = field(default_factory=dict)
     # False: the motors do not match the calibration file.
     calibrated: bool = True
+    # Where each joint starts, like an arm left where it was switched off.
+    start: dict[str, float] = field(default_factory=dict)
+    # Range the driver clamps each action to, and reports as sent, like a driver with its own limits.
+    clamp: dict[str, tuple[float, float]] = field(default_factory=dict)
 
 
 class FollowerStub(Robot):
@@ -85,7 +89,7 @@ class FollowerStub(Robot):
         super().__init__(config)
         self.config = config
         self.supports_position_hold = config.position_hold
-        self.position = dict.fromkeys(config.joints, 0.0)
+        self.position = {**dict.fromkeys(config.joints, 0.0), **config.start}
         self.drift = 0.0
         self.sent: list[dict[str, float]] = []
         self._connected = False
@@ -121,6 +125,8 @@ class FollowerStub(Robot):
     def send_action(self, action: RobotAction) -> RobotAction:
         if self.config.fail:
             raise RuntimeError("bus timeout")
+        for joint, (low, high) in self.config.clamp.items():
+            action[joint] = min(max(action[joint], low), high)
         self.sent.append(dict(action))
         for joint, value in action.items():
             low, high = self.config.reach.get(joint, (-math.inf, math.inf))
@@ -1001,3 +1007,114 @@ def test_a_failed_save_is_reported_and_the_next_episode_saves(zenoh_endpoint, tm
     recorded = LeRobotDataset("local/attempts", root=root)
     assert recorded.num_episodes == 1
     assert recorded.num_frames == saved["frames"]
+
+
+def test_a_robot_outside_its_limits_is_not_opened_and_never_moved(zenoh_endpoint):
+    config = make_config(zenoh_endpoint, robot=FollowerStubConfig(start={"a.pos": 12.0}))
+    with running(config) as server:
+        client = RobotClient(zenoh_endpoint)
+        try:
+            with pytest.raises(ProtocolError) as error:
+                client.connect()
+        finally:
+            client.close()
+        sent = list(server.robot.sent)
+
+    assert error.value.code is ErrorCode.INCOMPATIBLE
+    assert "a.pos is at 12" in str(error.value) and "[-10, 10]" in str(error.value)
+    assert sent == []  # holding it would have pulled it back inside at full speed
+
+
+def test_an_episode_does_not_start_while_the_robot_is_outside_its_limits(zenoh_endpoint):
+    # The arm sags 11 below its target, so holding a.pos at 0 leaves it at -11.
+    config = make_config(zenoh_endpoint, robot=FollowerStubConfig(sag={"a.pos": 11.0}))
+    with running(config) as server, RobotClient(zenoh_endpoint) as client:
+        wait_for(lambda: server.robot.position["a.pos"] == -11.0)
+        with pytest.raises(ProtocolError) as error:
+            client.start_episode("reach")
+
+    assert error.value.code is ErrorCode.INCOMPATIBLE and "a.pos is at -11" in str(error.value)
+
+
+def test_move_to_rejects_a_gripper_outside_its_limit_before_planning(zenoh_endpoint, tmp_path):
+    with running(arm_server(zenoh_endpoint, tmp_path)), RobotClient(zenoh_endpoint) as robot:
+        robot.move_joints(ARM_START, timeout_s=10)
+        result = robot.move_to({}, gripper=500.0)
+
+    assert result["status"] == MoveStatus.REJECTED
+    assert result["reason"] == "gripper target 500 is outside its limit [-160, 160]"
+
+
+def test_a_move_longer_than_its_timeout_is_rejected_before_its_trajectory_is_built(zenoh_endpoint):
+    # At this speed the move needs 5e8 steps: building them first would take minutes and gigabytes.
+    limits = {**LIMITS, "a.pos": JointLimit(min=-10, max=10, max_velocity=1e-6)}
+    with (
+        running(make_config(zenoh_endpoint, limits=limits)),
+        RobotClient(zenoh_endpoint, timeout_s=2) as client,
+    ):
+        started = time.monotonic()
+        result = client.move_joints({"a.pos": 10.0}, timeout_s=2)
+
+    assert result["status"] == MoveStatus.REJECTED and "more than timeout_s" in result["reason"]
+    assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_a_policy_action_that_is_not_finite_is_never_sent(zenoh_endpoint, policy_path, value):
+    config = make_config(zenoh_endpoint, policy=policy_config(policy_path))
+    with running(config) as server, RobotClient(zenoh_endpoint) as client:
+        get_action = server.policy.get_action
+
+        def broken(frame):
+            action = get_action(frame).clone()  # an inference tensor cannot be changed in place
+            action[..., 0] = value
+            return action
+
+        server.policy.get_action = broken
+        result = client.run_policy("reach", max_s=0.5)
+        sent = list(server.robot.sent)
+
+    assert result["status"] == MoveStatus.FAULT and f"a.pos is {value}" in result["reason"]
+    assert all(math.isfinite(action["a.pos"]) for action in sent)
+
+
+def test_a_target_that_jumps_too_far_in_one_step_is_never_sent(zenoh_endpoint, tmp_path, monkeypatch):
+    joint = ARM_ACTIONS[0]
+    step = 90 / ARM_FPS  # max_velocity of the test arm, per control step
+    with running(arm_server(zenoh_endpoint, tmp_path)) as server, RobotClient(zenoh_endpoint) as robot:
+        robot.move_joints(ARM_START, timeout_s=10)
+
+        def jumps(start, *args, **kwargs):  # a planner bug: within the limits, but 10 steps at once
+            return [dict(start), {**start, joint: start[joint] + 10 * step}]
+
+        monkeypatch.setattr(server.planner, "plan_cartesian_path", jumps)
+        result = robot.move_to({"z": 0.1})
+        sent = list(server.robot.sent)
+
+    assert result["status"] == MoveStatus.FAULT and "one control step" in result["reason"]
+    for previous, action in zip(sent, sent[1:], strict=False):
+        assert abs(action[joint] - previous[joint]) <= step + 1e-9
+
+
+def test_a_driver_that_clamps_keeps_requested_sent_and_measured_apart(zenoh_endpoint, tmp_path):
+    from lerobot.datasets import LeRobotDataset
+
+    root = tmp_path / "attempts"
+    dataset = DatasetRecordConfig(
+        repo_id="local/attempts", root=root, video=False, push_to_hub=False, no_stamp=True
+    )
+    config = make_config(
+        zenoh_endpoint, robot=FollowerStubConfig(clamp={"a.pos": (-1.0, 1.0)}), dataset=dataset
+    )
+    with running(config), RobotClient(zenoh_endpoint) as client:
+        client.start_episode("reach")
+        moved = client.move_joints({"a.pos": 5.0}, timeout_s=2)
+        observed = client.observe(cameras=[])
+        client.end_episode()
+
+    for reply in (moved, observed):
+        assert reply["target"]["a.pos"] == 5.0  # what the server asked for
+        assert reply["sent"]["a.pos"] == 1.0  # what the driver sent
+        assert reply["state"]["a.pos"] == 1.0  # where the joint is
+    recorded = LeRobotDataset("local/attempts", root=root)
+    assert float(recorded[recorded.num_frames - 1]["action"][0]) == 1.0
