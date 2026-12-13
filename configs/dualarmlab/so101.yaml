@@ -1,0 +1,50 @@
+# DualArmLab 共用的 SO-101。采用本仓库 lerobot-record 的原生字段。
+# id 决定本机校准文件名，port 用控制板序列号区分主从臂。
+teleop:
+  type: so101_leader
+  id: orange_leader
+  port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5CE5121160-if00
+  use_degrees: true
+
+robot:
+  type: so101_follower
+  id: orange_follower
+  port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5CE5121251-if00
+  use_degrees: true
+  # 初次试用的单步目标变化上限。前五轴单位为度，夹爪单位为开度百分点。
+  # 本项目的 teleoperate 还会检查启动姿态及每一帧目标范围。
+  max_relative_target:
+    shoulder_pan: 2.0
+    shoulder_lift: 2.0
+    elbow_flex: 2.0
+    wrist_flex: 2.0
+    wrist_roll: 2.0
+    gripper: 3.0
+  cameras:
+    # 200 万主摄。两台都请求 30 FPS，实际读到的新帧率可能更低。
+    top:
+      type: opencv
+      index_or_path: /dev/v4l/by-id/usb-HD_Camera_Manufacturer_USB_2.0_Camera-video-index0
+      width: 640
+      height: 480
+      fps: 30
+      fourcc: YUYV
+      backend: V4L2
+    # 临时 30 万腕摄。更换后重新核对路径、视角和双路帧率。
+    # 同型号且缺少唯一序列号的相机可按固定插口使用 /dev/v4l/by-path/。
+    wrist:
+      type: opencv
+      index_or_path: /dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera-video-index0
+      width: 640
+      height: 480
+      fps: 30
+      fourcc: YUYV
+      backend: V4L2
+
+# 本地单轮试录。此处的 fps 同时控制录制时的动作循环与观测采样。
+dataset:
+  repo_id: local/pick_foam_cube_into_box_trial
+  single_task: "Pick up the orange foam cube, place it in the box, and withdraw the gripper."
+  fps: 15
+  num_episodes: 1
+  push_to_hub: false
