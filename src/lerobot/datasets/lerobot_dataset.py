@@ -365,9 +365,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
         # Load actual data
         if force_cache_sync or not reader.try_load():
-            self.meta.revision = self.meta._resolve_revision(token=token)
-            self.revision = self.meta.revision
-            self._download(download_videos, token=token)
+            snapshot_revision = self.meta._snapshot_revision
+            if snapshot_revision is None:
+                self.meta.revision = self.meta._resolve_revision(token=token)
+                self.revision = self.meta.revision
+            self._download(download_videos, token=token, snapshot_revision=snapshot_revision)
             reader.load_and_activate()
 
         # Detect write-mode params for backward compatibility
@@ -766,8 +768,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 hub_api.delete_tag(self.repo_id, tag=CODEBASE_VERSION, repo_type="dataset")
             hub_api.create_tag(self.repo_id, tag=CODEBASE_VERSION, revision=branch, repo_type="dataset")
 
-    def _download(self, download_videos: bool = True, *, token: str | bool | None = None) -> None:
-        """Downloads the dataset from the given 'repo_id' at the provided version."""
+    def _download(
+        self,
+        download_videos: bool = True,
+        *,
+        token: str | bool | None = None,
+        snapshot_revision: str | None = None,
+    ) -> None:
+        """Download dataset data, using the metadata snapshot commit when available."""
         subfolder = self.meta.subfolder
         prefix = f"{subfolder}/" if subfolder else ""
         # Scores are fetched by name when a consumer explicitly loads them.
@@ -788,7 +796,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 snapshot_download(
                     self.repo_id,
                     repo_type="dataset",
-                    revision=self.revision,
+                    revision=snapshot_revision or self.revision,
                     cache_dir=HF_LEROBOT_HUB_CACHE,
                     allow_patterns=files,
                     ignore_patterns=ignore_patterns,
