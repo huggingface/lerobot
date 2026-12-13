@@ -1,4 +1,9 @@
-"""SO-101 双臂只读预检和受限跟随。只适用于位置模式、角度制、无相机。"""
+# 用途  负责串口互斥、姿态预检、跟随和退出卸力。
+# 入口  内部模块，so101.py 调用 run_pair()，torque.py 调用保持和卸力接口。
+# 帮助  python scripts/DualArmLab/so101.py preflight --help
+# 示例  python scripts/DualArmLab/so101.py preflight --watch
+# 说明  preflight 只读。teleoperate 检查通过后原位上力，J6 根据接触反馈调整目标。
+"""SO-101 双臂只读预检和跟随。只适用于位置模式、角度制、无相机。"""
 
 import fcntl
 import math
@@ -18,22 +23,27 @@ from lerobot.robots.so_follower import SO101Follower
 from lerobot.teleoperators.so_leader import SO101Leader
 
 if TYPE_CHECKING or __package__:
+    from .gripper import GripperController
     from .joints import joint_label, joint_values
     from .motion_log import MotionLog
 else:
+    from gripper import GripperController
     from joints import joint_label, joint_values
     from motion_log import MotionLog
 
-START_DEGREES = 5.0
-START_GRIP_POINTS = 5.0
-# 本机从臂夹爪曾读到下限外 1 和上限外 11 个刻度。仅容忍反馈偏差，目标仍用原校准范围。
+# 粗对齐只用于启动检查，不裁剪目标。
+START_DEGREES = 20.0
+START_GRIP_POINTS = 20.0
+# 主臂手柄和从臂夹爪均可能略过校准端点。容差仅用于 J6 读数，不扩大从臂指令范围。
 GRIP_FEEDBACK_MARGIN = 12
-# 这套从臂的腕俯仰上端仅实测至约 +97°，初次试用留出余量。
-WRIST_FLEX_MAX_DEG = 90.0
-MAX_FPS = 15
+# 幻尔配套 LeRobot 纯遥操上限，独立于视频和数据集的帧率。
+MAX_FPS = 60
 MAX_SAMPLE_AGE_S = 0.2
-ALIGN_SECONDS = 3
 ALIGN_TIMEOUT_S = 45
+# 仅限遥操写入原位目标后出现混合力矩的瞬间。复读期间不重发目标或上力命令。
+TORQUE_RECHECKS = 2
+TORQUE_RECHECK_INTERVAL_S = 0.010
+TORQUE_RECHECK_TIMEOUT_S = 0.050
 
 
 class _PoseMismatchError(ValueError):
@@ -84,14 +94,48 @@ def _read(bus: SerialMotorsBus, key: str) -> dict[str, int]:
     return {name: int(value) for name, value in values.items()}
 
 
-def _positions(
-    bus: SerialMotorsBus, *, follower: bool, torque: int, trace: dict[str, object] | None = None
+def read_status(bus: SerialMotorsBus, role: str, trace: dict[str, object] | None = None) -> dict[str, int]:
+    """先记录整组状态，再检查故障。异常时不等后续采样。"""
+    values = _read(bus, "Status")
+    if trace is not None:
+        trace["status"] = values
+        trace["j6_status"] = values["gripper"]
+    for name, value in values.items():
+        if value != 0:
+            raise ValueError(f"{role} {joint_label(name)} 的 Status 为 {value}，预期 0")
+    return values
+
+
+def read_feedback(
+    bus: SerialMotorsBus, trace: dict[str, object] | None = None
+) -> tuple[dict[str, int], dict[str, int]]:
+    """每个寄存器组读一次。保留符号，后一次失败也保留已读到的那一组。"""
+
+    def sample(register: str, field: str, label: str) -> dict[str, int]:
+        try:
+            values = _read(bus, register)
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            raise RuntimeError(f"从臂六轴{label}读取失败，{exc}") from exc
+        if trace is not None:
+            trace[field] = values
+            trace[f"j6_{field}"] = values["gripper"]  # 兼容原有的 J6 分析脚本
+        return values
+
+    current = sample("Present_Current", "current_raw", "电流")
+    load = sample("Present_Load", "load_raw", "负载")
+    return current, load
+
+
+def _check_mode(bus: SerialMotorsBus, role: str) -> None:
+    for name, value in _read(bus, "Operating_Mode").items():
+        if value != 0:
+            raise ValueError(f"{role} {joint_label(name)} 的 Operating_Mode 为 {value}，预期 0")
+
+
+def _position_feedback(
+    bus: SerialMotorsBus, *, follower: bool, trace: dict[str, object] | None = None
 ) -> dict[str, int]:
     role = "从臂" if follower else "主臂"
-    for key, expected in (("Status", 0), ("Operating_Mode", 0), ("Torque_Enable", torque)):
-        for name, value in _read(bus, key).items():
-            if value != expected:
-                raise ValueError(f"{role} {joint_label(name)} 的 {key} 为 {value}，预期 {expected}")
     raw = _read(bus, "Present_Position")
     if trace is not None:
         trace["follower_raw" if follower else "leader_raw"] = raw
@@ -99,7 +143,7 @@ def _positions(
     for name, pos in raw.items():
         c = bus.calibration[name]
         margin = 0
-        if follower and name == "gripper":
+        if name == "gripper":
             margin = min(GRIP_FEEDBACK_MARGIN, (c.range_max - c.range_min) // 100)
         if not (
             0 <= pos < bus.resolution(bus.motors[name].model)
@@ -109,23 +153,48 @@ def _positions(
     return raw
 
 
+def _positions(
+    bus: SerialMotorsBus,
+    *,
+    follower: bool,
+    torque: int,
+    trace: dict[str, object] | None = None,
+    startup_log: MotionLog | None = None,
+) -> dict[str, int]:
+    role = "从臂" if follower else "主臂"
+    read_status(bus, role, trace if follower else None)
+    _check_mode(bus, role)
+    states = _read(bus, "Torque_Enable")
+    if startup_log is not None:
+        startup_log.event("startup_torque", stage="写入前", torque=states)
+    for name, value in states.items():
+        if value != torque:
+            raise ValueError(f"{role} {joint_label(name)} 的 Torque_Enable 为 {value}，预期 {torque}")
+    return _position_feedback(bus, follower=follower, trace=trace)
+
+
 def _units(bus: SerialMotorsBus, raw: dict[str, int]) -> dict[str, float]:
     values = bus._normalize({bus.motors[name].id: pos for name, pos in raw.items()})
     return {name: values[m.id] for name, m in bus.motors.items()}
 
 
+def _counts_per_unit(bus: SerialMotorsBus, name: str) -> float:
+    if name == "gripper":
+        cal = bus.calibration[name]
+        return (cal.range_max - cal.range_min) / 100
+    return (bus.resolution(bus.motors[name].model) - 1) / 360
+
+
 def _step_counts(bus: SerialMotorsBus, caps: float | dict[str, float] | None) -> dict[str, int]:
+    # null 时仅用这些容差检查启动稳定性和初始保持，不参与跟随。
+    if caps is None:
+        caps = {name: 3.0 if name == "gripper" else 2.0 for name in bus.motors}
     if not isinstance(caps, dict) or caps.keys() != bus.motors.keys():
-        raise ValueError("robot.max_relative_target 必须逐项指定六个关节的单步上限")
+        raise ValueError("max_relative_target 应为 null 或六轴单步上限字典")
     steps = {}
     for name, cap in caps.items():
-        cal = bus.calibration[name]
-        if name == "gripper":
-            scale = (cal.range_max - cal.range_min) / 100
-        else:
-            scale = (bus.resolution(bus.motors[name].model) - 1) / 360
-        max_cap = START_GRIP_POINTS if name == "gripper" else START_DEGREES
-        if not math.isfinite(cap) or not 0 < cap <= max_cap or math.floor(cap * scale) < 1:
+        scale = _counts_per_unit(bus, name)
+        if type(cap) not in (float, int) or not 0 < cap <= 5.0 or math.floor(cap * scale) < 1:
             raise ValueError(f"{joint_label(name)} 单步上限无效 {cap}")
         # 向下取整，防止取整后实际发出的增量超出设置。
         steps[name] = math.floor(cap * scale)
@@ -142,6 +211,7 @@ def _targets(
     display: bool = False,
     trace: dict[str, object] | None = None,
 ) -> dict[str, int]:
+    # LeRobot 将容差内的手柄读数映射到 0% 或 100%，原始刻度仍保留在 leader_raw。
     desired = _units(leader, source)
     actual = _units(follower, current)
     grip = follower.calibration["gripper"]
@@ -158,9 +228,7 @@ def _targets(
     errors = []
     mismatch = []
     if display:
-        print(
-            f"启动偏差上限  J1–J5 {START_DEGREES:g}°，J6 {START_GRIP_POINTS:g} 个百分点。J4 临时上限 +{WRIST_FLEX_MAX_DEG:g}°。"
-        )
+        print(f"启动偏差上限  J1–J5 {START_DEGREES:g}°，J6 {START_GRIP_POINTS:g} 个百分点。")
         print("轴      主臂     从臂     主减从    目标 / 从臂校准范围   J1–J5 (°)  J6 (%)")
     for name, target in targets.items():
         cal = follower.calibration[name]
@@ -177,11 +245,6 @@ def _targets(
             errors.append(f"{joint_label(name)} 跨越单圈边界或差值超过半圈")
         if not cal.range_min <= target <= cal.range_max:
             errors.append(f"{joint_label(name)} 目标 {target} 超出 {cal.range_min}–{cal.range_max}")
-        if name == "wrist_flex" and max(desired[name], actual[name]) > WRIST_FLEX_MAX_DEG:
-            errors.append(
-                f"{joint_label(name)} 超过临时上限 +{WRIST_FLEX_MAX_DEG:g}°"
-                f"（主臂 {desired[name]:+.2f}°，从臂 {actual[name]:+.2f}°）"
-            )
     if display:
         print("以上目标仅作换算，未发送给从臂。", flush=True)
     if errors:
@@ -192,15 +255,18 @@ def _targets(
 
 
 def _limit_step(
-    targets: dict[str, int], current: dict[str, int], previous: dict[str, int], steps: dict[str, int]
+    targets: dict[str, int],
+    current: dict[str, int],
+    previous: dict[str, int],
+    steps: dict[str, int],
 ) -> dict[str, int]:
-    # 同时约束目标相对实测位置和上一条指令的变化，避免舵机跟不上时指令持续累积。
+    # 仅当用户显式配置了六轴限步时调用。
     goals = {}
     for name, target in targets.items():
+        if abs(current[name] - previous[name]) > 2 * steps[name]:
+            raise ValueError(f"{joint_label(name)} 反馈与上一帧目标差距过大")
         low = max(previous[name], current[name]) - steps[name]
         high = min(previous[name], current[name]) + steps[name]
-        if low > high:
-            raise ValueError(f"{joint_label(name)} 反馈与上一帧目标差距过大")
         goals[name] = min(high, max(low, target))
     return goals
 
@@ -210,56 +276,54 @@ def _fresh(started: float) -> None:
         raise RuntimeError("本次读取耗时过长，已丢弃过期指令")
 
 
-def _preflight(leader: SerialMotorsBus, follower: SerialMotorsBus, *, display: bool) -> dict[str, int]:
+def _preflight(
+    leader: SerialMotorsBus, follower: SerialMotorsBus, *, display: bool, startup_log: MotionLog | None = None
+) -> tuple[dict[str, int], dict[str, int]]:
     started = time.monotonic()
     source = _positions(leader, follower=False, torque=0)
-    current = _positions(follower, follower=True, torque=0)
+    current = _positions(follower, follower=True, torque=0, startup_log=startup_log)
     _fresh(started)
-    _targets(leader, follower, source, current, startup=True, display=display)
+    targets = _targets(leader, follower, source, current, startup=True, display=display)
     _fresh(started)
-    return current
+    return current, targets
 
 
 def _wait_for_alignment(leader: SerialMotorsBus, follower: SerialMotorsBus, steps: dict[str, int]) -> None:
     print(
         f"自动跟随。请支撑好从臂，手离开从臂和夹口，只调整主臂。J1–J5 差 ≤{START_DEGREES:g}°，"
-        f"J6 差 ≤{START_GRIP_POINTS:g} 个百分点。对齐并保持 {ALIGN_SECONDS} 秒后自动启动，Ctrl+C 取消。",
+        f"J6 差 ≤{START_GRIP_POINTS:g} 个百分点。检查通过后原位上力并立即跟随，"
+        "起始偏差可能导致从臂快速运动。Ctrl+C 取消。",
         flush=True,
     )
     deadline = time.monotonic() + ALIGN_TIMEOUT_S
-    aligned_since: float | None = None
-    anchor: dict[str, int] = {}
+    previous: tuple[dict[str, int], dict[str, int]] | None = None
     last_sample = last_report = -math.inf
-    remaining = 0
     while time.monotonic() < deadline:
         try:
-            current = _preflight(leader, follower, display=False)
+            sample = _preflight(leader, follower, display=False)
         except _PoseMismatchError as exc:
             now = time.monotonic()
-            if aligned_since is not None or now - last_report >= 2:
+            if previous is not None or now - last_report >= 2:
                 print(exc, flush=True)
                 last_report = now
-            aligned_since = None
+            previous = None
         else:
             now = time.monotonic()
             if now >= deadline:
                 break
-            # 从臂仍在被移动或程序曾暂停时，重新倒计时。
+            # 只比较相邻两次有效采样，确认从臂和主臂换算目标均稳定后立即接管。
             if (
-                aligned_since is None
-                or now - last_sample > 0.5
-                or any(abs(current[n] - anchor[n]) > steps[n] for n in current)
+                previous is not None
+                and now - last_sample <= 0.5
+                and all(
+                    abs(cur[n] - prev[n]) <= steps[n]
+                    for cur, prev in zip(sample, previous, strict=True)
+                    for n in steps
+                )
             ):
-                anchor = current
-                aligned_since = now
-                remaining = 0
-            last_sample = now
-            seconds = math.ceil(ALIGN_SECONDS - (now - aligned_since))
-            if seconds <= 0:
                 return
-            if seconds != remaining:
-                print(f"已对齐，{seconds} 秒后自动启动力矩。Ctrl+C 取消。", flush=True)
-                remaining = seconds
+            previous = sample
+            last_sample = now
         time.sleep(0.1)
     raise RuntimeError("对齐等待超时，未发送目标，未启动力矩")
 
@@ -292,7 +356,7 @@ def _watch(leader: SerialMotorsBus, follower: SerialMotorsBus) -> None:
 
 
 def _write_goals(follower: SerialMotorsBus, goals: dict[str, int]) -> None:
-    # 最后一道检查覆盖初始保持目标和每次限步后的目标，不使用反馈容差。
+    # 初始保持和每帧最终目标都需要通过校准范围检查，不使用反馈容差。
     for name, target in goals.items():
         cal = follower.calibration[name]
         if not cal.range_min <= target <= cal.range_max:
@@ -337,9 +401,65 @@ def _interrupt(signum: int, frame: FrameType | None) -> None:
     raise KeyboardInterrupt
 
 
+def _hold_torque(
+    follower: SerialMotorsBus,
+    hold: dict[str, int],
+    steps: dict[str, int],
+    *,
+    teleop: bool,
+    log: MotionLog | None,
+) -> int:
+    """只在刚写入保持目标时容许短暂的混合读数。返回经再次核实的全 0 或全 1。"""
+    deadline: float | None = None
+    attempt = 0
+    while True:
+        if _read(follower, "Goal_Position") != hold:
+            raise RuntimeError("从臂初始保持目标回读不一致")
+        states = torque_state(follower)
+        torque = next(iter(states.values())) if len(set(states.values())) == 1 else None
+        if torque is None and deadline is None:
+            deadline = time.monotonic() + TORQUE_RECHECK_TIMEOUT_S
+        if log is not None:
+            stage = f"复读 {attempt}" if attempt else "写入后"
+            log.event("startup_torque", stage=stage, torque=states)
+        if torque is None:
+            if not teleop:
+                raise RuntimeError(f"写入保持目标后从臂仅部分关节上力，{joint_values(states)}")
+            # 混合时只放宽本次力矩一致性检查。故障、模式或姿态异常必须立即退出。
+            read_status(follower, "从臂")
+            _check_mode(follower, "从臂")
+            ready = _position_feedback(follower, follower=True)
+        else:
+            ready = _positions(follower, follower=True, torque=torque)
+        for name, pos in ready.items():
+            if abs(pos - hold[name]) > steps[name]:
+                raise RuntimeError(
+                    f"从臂在准备期间发生移动，{joint_label(name)} 目标 {hold[name]}，实测 {pos}"
+                )
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if torque is not None:
+            return torque
+        if attempt >= TORQUE_RECHECKS:
+            off = "、".join(joint_label(name) for name, value in states.items() if not value)
+            raise RuntimeError(f"从臂复读 {attempt} 次后仍仅部分关节上力，卸力前未上力的关节为 {off}")
+        if deadline is None or time.monotonic() + TORQUE_RECHECK_INTERVAL_S >= deadline:
+            break
+        attempt += 1
+        time.sleep(TORQUE_RECHECK_INTERVAL_S)
+        if time.monotonic() >= deadline:
+            break
+    raise RuntimeError(f"从臂启动力矩复核超时，末次读数 {joint_values(states)}")
+
+
 @contextmanager
 def _holding(
-    follower: SerialMotorsBus, current: dict[str, int], steps: dict[str, int]
+    follower: SerialMotorsBus,
+    current: dict[str, int],
+    steps: dict[str, int],
+    *,
+    teleop: bool = False,
+    log: MotionLog | None = None,
 ) -> Iterator[dict[str, int]]:
     # 写入目标本身就可能使舵机上力。首次写入、回读和跟随都必须在清理范围内。
     hold = current.copy()
@@ -347,27 +467,20 @@ def _holding(
     hold["gripper"] = min(grip.range_max, max(grip.range_min, current["gripper"]))
     if abs(current["gripper"] - hold["gripper"]) > steps["gripper"]:
         raise RuntimeError("J6 离校准范围超过单步上限，未启动力矩")
-    if _units(follower, current)["wrist_flex"] > WRIST_FLEX_MAX_DEG:
-        raise ValueError("从臂 J4 超过临时上限")
 
     with ExitStack() as cleanup:
         for sig in (signal.SIGHUP, signal.SIGTERM):
             cleanup.callback(signal.signal, sig, signal.signal(sig, _interrupt))
         try:
             _write_goals(follower, hold)
-            if _read(follower, "Goal_Position") != hold:
-                raise RuntimeError("从臂初始保持目标回读不一致")
-            enabled = set(torque_state(follower).values())
-            if len(enabled) != 1:
-                raise RuntimeError("写入保持目标后从臂仅部分关节上力")
-            torque = enabled.pop()
-            ready = _positions(follower, follower=True, torque=torque)
-            if any(abs(ready[n] - hold[n]) > steps[n] for n in hold):
-                raise RuntimeError("从臂在准备期间发生移动")
+            torque = _hold_torque(follower, hold, steps, teleop=teleop, log=log)
             if torque == 0:
                 follower.enable_torque()
-            if not all(torque_state(follower).values()):
-                raise RuntimeError("未能确认从臂全部关节已上力")
+            final = torque_state(follower)
+            if log is not None:
+                log.event("startup_torque", stage="最终核对", torque=final)
+            if not all(final.values()):
+                raise RuntimeError(f"未能确认从臂全部关节已上力，{joint_values(final)}")
             yield hold
         finally:
             release_torque(follower)
@@ -391,28 +504,58 @@ def hold_current(follower: SerialMotorsBus, caps: float | dict[str, float] | Non
 
 
 def _follow(
-    leader: SerialMotorsBus, follower: SerialMotorsBus, steps: dict[str, int], fps: int, log: MotionLog | None
+    leader: SerialMotorsBus,
+    follower: SerialMotorsBus,
+    steps: dict[str, int],
+    fps: int,
+    log: MotionLog | None,
+    *,
+    clip: bool,
 ) -> None:
-    current = _preflight(leader, follower, display=False)
-    with _holding(follower, current, steps) as previous:
+    current, _ = _preflight(leader, follower, display=False, startup_log=log)
+    grip = follower.calibration["gripper"]
+    controller = GripperController(grip.range_min, grip.range_max)
+    with _holding(follower, current, steps, teleop=True, log=log) as previous:
+        first = True
         if log is not None:
             log.event("following", hold_raw=previous)
-        print("从臂已上力，开始跟随。按 Ctrl+C 停止并卸力。", flush=True)
-        first = True
+        print("从臂已原位上力，开始跟随。Ctrl+C 停止并卸力。", flush=True)
         while True:
             start = time.monotonic()
-            trace: dict[str, object] = {"write_ok": False}
+            trace: dict[str, object] = {"write_ok": False, "phase": "following"}
             try:
                 source = _positions(leader, follower=False, torque=0, trace=trace)
                 current = _positions(follower, follower=True, torque=1, trace=trace)
-                if log is not None:
-                    trace["read_ms"] = round((time.monotonic() - start) * 1000, 3)
+                feedback_start = time.monotonic()
+                try:
+                    currents, loads = read_feedback(follower, trace)
+                finally:
+                    finished = time.monotonic()
+                    trace["feedback_read_ms"] = round((finished - feedback_start) * 1000, 3)
+                    trace["read_ms"] = round((finished - start) * 1000, 3)
                 targets = _targets(leader, follower, source, current, startup=first, trace=trace)
-                goals = _limit_step(targets, current, previous, steps)
+                # target_raw 保留原始意图。只替换 J6，仍经可选限步和最终校准范围检查。
+                adjusted = targets.copy()
+                adjusted["gripper"] = controller.command(
+                    request=targets["gripper"],
+                    previous=previous["gripper"],
+                    position=current["gripper"],
+                    current=currents["gripper"],
+                    load=loads["gripper"],
+                )
+                trace.update(
+                    j6_state=controller.state,
+                    j6_contact_raw=controller.contact_raw,
+                    j6_relief_raw=controller.relief_raw,
+                )
+                goals = _limit_step(adjusted, current, previous, steps) if clip else adjusted
                 trace["command_raw"] = goals
-                trace["limited"] = [joint_label(n) for n in goals if goals[n] != targets[n]]
+                if log is not None:
+                    trace["command"] = _units(follower, goals)
+                trace["limited"] = [joint_label(n) for n in goals if goals[n] != adjusted[n]]
                 write_start = time.monotonic() if log is not None else None
                 _fresh(start)
+                trace["write_attempted"] = True
                 _write_goals(follower, goals)
                 trace["write_ok"] = True
                 if write_start is not None:
@@ -436,7 +579,7 @@ def run_pair(
 ) -> None:
     """共用同一套预检逻辑。只读模式不配置电机，不切换力矩，也不打开摄像头。"""
     if not leader.config.use_degrees or not follower.config.use_degrees:
-        raise ValueError("受限遥操作需要两条臂都设置 use_degrees: true")
+        raise ValueError("遥操作需要两条臂都设置 use_degrees: true")
     if fps <= 0 or not math.isfinite(fps):
         raise ValueError("控制频率必须为正数")
     if watch and move:
@@ -450,14 +593,23 @@ def run_pair(
         # 本地文件与舵机的校准比对每次连接只需一次，位置、模式和力矩仍实时检查。
         _check_calibration(lead, "主臂")
         _check_calibration(follow, "从臂")
-        steps = _step_counts(follow, follower.config.max_relative_target)
+        caps = follower.config.max_relative_target
+        steps = _step_counts(follow, caps)
         if move:
+            rate = min(fps, MAX_FPS)
+            clip = caps is not None
+            mode = "按配置启用逐帧限步" if clip else "J1–J5 直接跟随，不限步"
+            print(f"纯遥操上限 {rate} Hz，{mode}。J6 接触后按电流减小闭合量，松开手柄释放。", flush=True)
             if log is not None:
                 log.event(
-                    "alignment", fps_cap=min(fps, MAX_FPS), step_raw=steps, j4_max_deg=WRIST_FLEX_MAX_DEG
+                    "alignment",
+                    fps_cap=rate,
+                    step_raw=steps if clip else None,
+                    tracking_tolerance_raw={name: 2 * step for name, step in steps.items()} if clip else None,
+                    stall_timeout_s=None,
                 )
             _wait_for_alignment(lead, follow, steps)
-            _follow(lead, follow, steps, min(fps, MAX_FPS), log)
+            _follow(lead, follow, steps, rate, log, clip=clip)
             return
         if watch:
             _watch(lead, follow)

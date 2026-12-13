@@ -1,3 +1,8 @@
+# 用途  绘制从臂示意图、J1–J6 状态和操作按钮，本模块不读写串口。
+# 入口  内部模块，由 torque.py 的面板调用。无须单独运行此文件。
+# 帮助  python scripts/DualArmLab/torque.py panel --help
+# 示例  python scripts/DualArmLab/torque.py panel
+# 说明  面板启动会读取从臂状态，锁定和卸力按钮会操作真机。
 """力矩窗口的显示层。用 Pillow 排版，避免无 Xft 的 Tk 将中文字形替换成点阵字。"""
 
 from functools import lru_cache

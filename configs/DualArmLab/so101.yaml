@@ -1,4 +1,9 @@
-# DualArmLab 共用的 SO-101。采用本仓库 lerobot-record 的原生字段。
+# 用途  DualArmLab 共用的 SO-101 配置，采用本仓库 lerobot-record 的原生字段。
+# 环境  在仓库根目录执行 conda activate dualarmlab
+# 入口  scripts/DualArmLab/so101.py 读取整份配置，torque.py 使用从臂配置。
+# 帮助  python scripts/DualArmLab/so101.py check --help
+# 示例  python scripts/DualArmLab/so101.py check
+# 说明  check 只查看路径和配置，不打开串口或相机。更换设备后核对 port 和 index_or_path。
 # id 决定本机校准文件名，port 用控制板序列号区分主从臂。
 teleop:
   type: so101_leader
@@ -11,8 +16,8 @@ robot:
   id: orange_follower
   port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5CE5121251-if00
   use_degrees: true
-  # 初次试用的单步目标变化上限。前五轴单位为度，夹爪单位为开度百分点。
-  # 本项目的 teleoperate 还会检查启动姿态及每一帧目标范围。
+  # 录制时的单步限制，力矩面板也用它检查锁定前的位移。前五轴用度，夹爪用开度百分点。
+  # so101.py 的纯遥操作另读同目录 teleoperate.yaml，不受这里的限步和 dataset.fps 影响。
   max_relative_target:
     shoulder_pan: 2.0
     shoulder_lift: 2.0
@@ -41,7 +46,7 @@ robot:
       fourcc: YUYV
       backend: V4L2
 
-# 本地单轮试录。此处的 fps 同时控制录制时的动作循环与观测采样。
+# 本地单轮试录。此处的 fps 同时控制录制时的动作循环与观测采样，不控制纯遥操作。
 dataset:
   repo_id: local/pick_foam_cube_into_box_trial
   single_task: "Pick up the orange foam cube, place it in the box, and withdraw the gripper."

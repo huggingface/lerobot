@@ -1,4 +1,17 @@
-"""从臂力矩面板。无参数打开窗口，status 查看，lock 保持到 Ctrl+C，unlock 卸力。"""
+# 用途  查看或切换从臂力矩，以下命令按需单独运行，不与遥操作同时占用串口。
+# 环境  在仓库根目录执行 conda activate dualarmlab
+# 配置  configs/DualArmLab/so101.yaml 中的 robot
+# 帮助  python scripts/DualArmLab/torque.py --help
+# 示例  python scripts/DualArmLab/torque.py lock --help
+#
+# 打开面板并读取状态（等同于 panel）
+# python scripts/DualArmLab/torque.py
+# 只读查询一次，不改变力矩
+# python scripts/DualArmLab/torque.py status
+# 真机操作，先可靠支撑从臂、手离开夹口。卸力后从臂可能下落。
+# python scripts/DualArmLab/torque.py lock     # 保持当前位置，Ctrl+C 请求卸力并退出
+# python scripts/DualArmLab/torque.py unlock   # 请求卸力并读回确认
+"""DualArmLab SO-101 从臂力矩工具。无参数时打开面板并读取状态。"""
 
 import argparse
 import time
@@ -20,7 +33,7 @@ else:
     from joints import JOINTS, joint_values
     from teleop_guard import hold_current, release_torque, reserve_port, torque_state
 
-CONFIG = Path(__file__).resolve().parents[2] / "configs" / "dualarmlab" / "so101.yaml"
+CONFIG = Path(__file__).resolve().parents[2] / "configs" / "DualArmLab" / "so101.yaml"
 
 
 def _config() -> SO101FollowerConfig:
@@ -236,10 +249,40 @@ def _panel(cfg: SO101FollowerConfig) -> None:
             root.destroy()
 
 
+def build_parser() -> argparse.ArgumentParser:
+    """构造力矩工具的命令说明，不打开窗口或串口。"""
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "在仓库根目录激活 dualarmlab 后，按需选择一条命令\n"
+            "  python scripts/DualArmLab/torque.py\n"
+            "  python scripts/DualArmLab/torque.py status\n"
+            "  python scripts/DualArmLab/torque.py lock --help\n\n"
+            "不要与遥操作同时占用从臂串口。"
+        ),
+    )
+    commands = parser.add_subparsers(dest="action")
+    parser.set_defaults(action="panel")
+    for name, description in (
+        ("panel", "打开面板，自动读取从臂力矩状态。"),
+        ("status", "只读查询 J1–J6 的力矩状态并退出。"),
+        ("lock", "真机上力保持当前位置，按 Ctrl+C 请求卸力并退出。"),
+        ("unlock", "请求从臂六轴卸力并读回确认。"),
+    ):
+        caution = "先可靠支撑从臂，手离开夹口。卸力后从臂可能下落。" if name != "status" else ""
+        commands.add_parser(
+            name,
+            help=description,
+            description=description + caution,
+            epilog=f"示例  python scripts/DualArmLab/torque.py {name}",
+        )
+    return parser
+
+
 def main() -> None:
     """操作团队配置里的白色从臂，不操作主臂或摄像头。"""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("panel", "status", "lock", "unlock"), default="panel")
+    parser = build_parser()
     args = parser.parse_args()
     try:
         cfg = _config()
