@@ -67,16 +67,27 @@ orbit.addEventListener('change',draw)
 const rad=Math.PI/180,names=['底座','肩部','肘部','腕俯仰','腕旋转','扳机 / 夹爪']
 let manual=true,playing=false,index=0,elapsed=0,recording=false,rows=[],last=performance.now(),acc=0,steps=0
 const limits=DB.limits
-function denorm(v,i){
+// LeRobot DEGREES and RANGE_0_100, using the synthetic encoder in demo.py.
+function tick(value,i,min=i%6===5?0:1,max=4095){
+ if(i%6===5)return Math.max(0,Math.min(1,(value-min)/(max-min)))*100
+ return (value-(min+max)/2)*360/4095
+}
+function toRadians(value,i,legacy=false){
  const [lo,hi]=limits[i]
- return i%6===5?v*hi/100:v*(v<0?-lo:hi)/100
+ if(i%6===5){
+  if(value<0||value>100)throw Error('开度超出范围')
+  return value*hi/100
+ }
+ if(legacy)return value*(value<0?-lo:hi)/100
+ return value*rad
 }
-function tick(v,i){
- const c=DB.cal[+(i>=6)][i%6]
- const u=(v-c.range_min)/(c.range_max-c.range_min)
- return denorm(i%6===5?u*100:u*200-100,i)
+function display(value,i){
+ return i%6===5 ? 100*value/limits[i][1] : value/rad
 }
-let frames=DB.frames.map(([t,...a])=>[t,...a.map(tick)])
+function follow(i){
+ d.ctrl[i+6]=i===5 ? toRadians(display(d.ctrl[i],i),i+6) : d.ctrl[i]
+}
+let frames=DB.frames.map(([t,...a])=>[t,...a.map((v,i)=>toRadians(tick(v,i),i))])
 const sliders=names.map((n,i)=>{
  let lab=document.createElement('label'),s=document.createElement('input')
  lab.innerHTML='J'+(i+1)+'　'+n+'<output></output><output></output>'
@@ -84,8 +95,8 @@ const sliders=names.map((n,i)=>{
  $('axes').append(lab,s)
  s.oninput=()=>{
   const j=i+6*$('arm').selectedIndex
-  d.ctrl[j]=+s.value*rad
-  if($('link').checked)d.ctrl[i+6]=d.ctrl[i]*(i===5?limits[11][1]/limits[5][1]:1)
+  d.ctrl[j]=toRadians(+s.value,j)
+  if($('link').checked)follow(i)
   update()
  }
  return [s,...lab.querySelectorAll('output')]
@@ -94,9 +105,9 @@ function update(){
  const offset=$('arm').selectedIndex*6
  sliders.forEach(([s,l,f],i)=>{
   const j=i+offset
-  s.min=(i===5?0:limits[j][0])/rad;s.max=limits[j][1]/rad;s.disabled=!manual
-  s.value=(manual?d.ctrl[j]:d.qpos[j])/rad
-  l.value=(d.qpos[i]/rad).toFixed(1);f.value=(d.qpos[i+6]/rad).toFixed(1)
+  s.min=(i===5?0:limits[j][0])/rad;s.max=i===5?100:limits[j][1]/rad;s.disabled=!manual
+  s.value=display(manual?d.ctrl[j]:d.qpos[j],j)
+  l.value=display(d.qpos[i],i).toFixed(1);f.value=display(d.qpos[i+6],i).toFixed(1)
  })
  $('time').max=frames.length-1;$('time').value=index
  $('clock').textContent=frames[index][0].toFixed(2)+' / '+frames.at(-1)[0].toFixed(2)+' s'
@@ -116,9 +127,17 @@ function mode(isManual){
 }
 function seek(i){index=i;elapsed=frames[i][0];setPose(frames[i].slice(1))}
 $('manual').onclick=()=>mode(true);$('history').onclick=()=>mode(false)
-$('link').onchange=()=>{$('arm').selectedIndex=0;$('arm').disabled=$('link').checked;if($('link').checked)sliders.forEach(([s])=>s.oninput());update()}
+$('link').onchange=()=>{
+ const linked=$('link').checked
+ $('arm').disabled=linked
+ if(linked){
+  $('arm').selectedIndex=0
+  for(let i=0;i<6;i++)follow(i)
+ }
+ update()
+}
 $('arm').onchange=update
-$('home').onclick=()=>{mode(true);setPose([0,-62,45,48,0,14,0,-62,45,48,0,31].map(v=>v*rad))}
+$('home').onclick=()=>{mode(true);setPose([0,-62,45,48,0,31,0,-62,45,48,0,31].map((v,i)=>toRadians(v,i)))}
 $('play').onclick=()=>{if(manual)mode(false);if(index===frames.length-1)seek(0);playing=!playing;update()}
 $('time').oninput=e=>{const i=+e.target.value;mode(false);seek(i)}
 $('record').onclick=()=>{
@@ -150,7 +169,7 @@ $('file').onchange=async e=>{
  const arr=lines.map(line=>{
   const a=line.split(','),vals=ids.map(i=>a[i]?.trim()?Number(a[i]):NaN)
   start??=vals[0];const t=(vals[0]-start)/(hist?1e9:1)
-  const pose=vals.slice(1).map((v,i)=>hist?denorm(v,i):v)
+  const pose=vals.slice(1).map((v,i)=>hist?toRadians(v,i,$('units').value==='legacy'):v)
   if(!Number.isFinite(t)||t<=prev||pose.some((v,i)=>!Number.isFinite(v)||v<limits[i][0]-.05||v>limits[i][1]+.05))throw Error()
   prev=t;return [t,...pose]
  })

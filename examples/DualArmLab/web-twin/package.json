@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node test.cjs yes",
+    "test": "node test.cjs",
     "build": "python3 build.py"
   },
   "keywords": [],

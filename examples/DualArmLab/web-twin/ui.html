@@ -7,11 +7,11 @@ input[type=range]{width:100%;accent-color:#08796a;margin:0;cursor:pointer}#axes 
 <main><article><div id=scene><div id=load>正在初始化 MuJoCo…</div>
 <nav><select id=view><option>自由视角</option><option>全局相机</option><option>从臂腕部</option><option>俯视</option></select><button id=reset>复位视角</button><button class=push id=home>初始姿态</button></nav>
 <div id=keys><i></i>黑色主臂<i></i>白色从臂</div></div>
-<div class=bottom><div class=row><strong id=title>示教回放</strong><small id=count></small><button class=push id=import>导入 CSV</button><input type=file id=file accept=".csv"></div>
+<div class=bottom><div class=row><strong id=title>合成示例</strong><small id=count></small><select class=push id=units aria-label="robot.csv 前五轴单位"><option value="deg">robot.csv 度数</option><option value="legacy">旧版归一化</option></select><button id=import>导入 CSV</button><input type=file id=file accept=".csv"></div>
 <div class=row><button id=play>▶ 播放</button><input type=range id=time min=0 max=1 value=0 style="flex:1"><div id=clock></div><select id=speed><option>0.5×</option><option selected>1×</option><option>2×</option></select></div></div></article>
 <aside><div class=row><h2>关节控制</h2><small class=push>SO-101</small></div>
 <div class=tab><button id=manual class=active>手动仿真</button><button id=history>历史回放</button></div>
-<div class=row><small>角度 / °</small><small class=push>主臂　　从臂</small></div>
+<div class=row><small>J1–J5 角度 / °　J6 开度 / %</small><small class=push>主臂　　从臂</small></div>
 <div id=axes></div>
 <div class=row><label><input type=checkbox id=link checked> 从臂跟随主臂</label><select id=arm class=push><option>主臂</option><option>从臂</option></select></div>
 <small id=msg>拖动滑块控制关节，滚轮缩放场景。当前为离线仿真，未连接实机。</small>

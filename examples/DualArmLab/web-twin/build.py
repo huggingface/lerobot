@@ -1,5 +1,6 @@
 import xml.etree.ElementTree as E, json, base64, gzip, os, subprocess
 from pathlib import Path
+from demo import make_demo
 base=Path(os.environ.get('SO_ARM100','SO-ARM100')) / 'Simulation/SO101'
 root=E.Element('mujoco')
 E.SubElement(root,'compiler',angle='radian',eulerseq='XYZ',balanceinertia='true')
@@ -39,9 +40,8 @@ def body(parent,name,xyz,rpy,j=None):
 for prefix,file,pos in [('L','so101_leader_new_calib','0 -.42 0'),('F','so101_new_calib_camera','0 0 0')]:
  ur=E.parse(base/(file+'.urdf'))
  body(world,'base_link',pos,'0 0 0')
-demo=json.loads(Path('demo.json').read_text())
-cal,frames=demo['cal'],demo['frames']
+frames=make_demo()
 wasm=pack(Path('node_modules/@mujoco/mujoco/mujoco.wasm').read_bytes())
-payload=json.dumps(dict(wasm=wasm,assets=assets,parts=parts,xml=E.tostring(root,encoding='unicode'),limits=limits,cal=cal,frames=frames))
+payload=json.dumps(dict(wasm=wasm,assets=assets,parts=parts,xml=E.tostring(root,encoding='unicode'),limits=limits,frames=frames))
 subprocess.run(['node_modules/.bin/esbuild','app.js','--format=esm','--bundle','--minify','--external:module','--external:node:*','--outfile=bundle.js'],check=True)
 Path('DualArmLab.html').write_text(Path('ui.html').read_text()+'<script type="module">const DB='+payload+';\n'+Path('bundle.js').read_text().replace('</script','<\\/script')+'</script>')
