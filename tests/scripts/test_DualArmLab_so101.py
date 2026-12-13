@@ -226,7 +226,7 @@ def test_leader_grip_endpoint_and_release(
     leader.calibration["gripper"].range_min, leader.calibration["gripper"].range_max = 547, 1966
     follower.calibration["gripper"].range_min, follower.calibration["gripper"].range_max = 1739, 3196
     follower.registers["Present_Position"]["gripper"] = 1894
-    samples = [555, 546, 535, 555, 1967, 1978, 1960]
+    samples = [555, 546, 535, 532, 526, 519, 555, 1967, 1978, 1960]
     remaining = iter(samples)
     leader.registers["Present_Position"]["gripper"] = next(remaining)
 
@@ -241,8 +241,9 @@ def test_leader_grip_endpoint_and_release(
     (raw,) = cli_dir.glob("*.jsonl")
     frames = [row for row in map(json.loads, raw.read_text().splitlines()) if row["event"] == "frame"]
     assert [r["leader_raw"]["J6"] for r in frames] == samples
-    assert [frames[i]["leader"]["J6"] for i in (1, 2, 4, 5)] == [0, 0, 100, 100]
-    assert [r["command_raw"]["J6"] for r in frames] == [1747, 1739, 1739, 1747, 3196, 3196, 3189]
+    assert all(r["leader"]["J6"] == 0 for r in frames[1:6])
+    assert all(r["leader"]["J6"] == 100 for r in frames[7:9])
+    assert [r["command_raw"]["J6"] for r in frames] == [1747] + [1739] * 5 + [1747, 3196, 3196, 3189]
     assert all(r["write_ok"] for r in frames)
     leader.sync_write.assert_not_called()
     follower.disable_torque.assert_called_once()
@@ -252,10 +253,14 @@ def test_leader_grip_endpoint_and_release(
     ("low", "high", "reading", "valid"),
     [
         (547, 1966, 546, True),
-        (547, 1966, 534, False),
+        (547, 1966, 519, True),
+        (547, 1966, 518, False),
+        (547, 1966, 1978, True),
         (547, 1966, 1979, False),
-        (1000, 1500, 995, True),
-        (1000, 1500, 994, False),
+        (1000, 1500, 990, True),
+        (1000, 1500, 989, False),
+        (1000, 1500, 1505, True),
+        (1000, 1500, 1506, False),
         (0, 4095, -1, False),
         (0, 4095, 4096, False),
     ],
