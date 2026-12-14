@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+from pathlib import Path
 
 import gymnasium as gym
 import numpy as np
@@ -29,10 +30,18 @@ from lerobot.envs import make_env
 from lerobot.lerobot_types import TransitionKey
 from lerobot.policies import PreTrainedPolicy
 from lerobot.policies.flux3 import make_flux3_pre_post_processors
-from lerobot.processor import PolicyProcessorPipeline, ProcessorStep
+from lerobot.processor import (
+    PolicyProcessorPipeline,
+    ProcessorStep,
+    policy_action_to_transition,
+    transition_to_policy_action,
+)
 from lerobot.processor.factory import make_policy_processor_pipelines
-from lerobot.scripts.lerobot_eval import eval_policy_all, rollout
+from lerobot.scripts.lerobot_eval import eval_policy, eval_policy_all, rollout
 from lerobot.utils.constants import ACTION, OBS_STATE
+from tests.fixtures.dummy_checkpoint_policy import (
+    make_dummy_policy,
+)
 from tests.fixtures.toy_env import ToyEnvConfig
 from tests.policies.flux3.helpers import task_config
 
@@ -286,3 +295,89 @@ def test_rollout_saves_recordings_at_the_step_cap(tmp_path):
         dataset = LeRobotDataset(repo_id=f"eval_recording_env_{index}", root=root)
         assert [bool(dataset[i]["next.done"].item()) for i in range(len(dataset))] == expected
         assert bool(dataset[len(dataset) - 1]["next.success"].item()) == (index == 0)
+
+
+class DummyCountingEnv(gym.Env):
+    metadata = {"render_fps": 10}
+
+    def __init__(self, max_steps: int = 3):
+        super().__init__()
+        self.max_steps = max_steps
+        self.step_count = 0
+        self.action_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32)
+        self.observation_space = gym.spaces.Dict(
+            {
+                "agent_pos": gym.spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32),
+            }
+        )
+
+    def _max_episode_steps(self) -> int:
+        return self.max_steps
+
+    def reset(self, seed: int | None = None, options: dict | None = None):
+        super().reset(seed=seed)
+        self.step_count = 0
+        obs = {"agent_pos": np.zeros(4, dtype=np.float32)}
+        info = {"is_success": False}
+        return obs, info
+
+    def step(self, action: np.ndarray):
+        self.step_count += 1
+        terminated = self.step_count >= self.max_steps
+        truncated = False
+        reward = 1.0 if terminated else 0.0
+        obs = {"agent_pos": np.ones(4, dtype=np.float32) * self.step_count}
+        info = {"is_success": terminated}
+        return obs, reward, terminated, truncated, info
+
+
+def _action_postprocessor() -> PolicyProcessorPipeline:
+    return PolicyProcessorPipeline(
+        [],
+        to_transition=policy_action_to_transition,
+        to_output=transition_to_policy_action,
+    )
+
+
+def _make_dummy_env_features() -> dict:
+    return {
+        "agent_pos": PolicyFeature(type=FeatureType.STATE, shape=(4,)),
+        "action": PolicyFeature(type=FeatureType.ACTION, shape=(4,)),
+    }
+
+
+@pytest.mark.parametrize(
+    ("n_envs", "n_episodes", "expected_per_env"),
+    [
+        (1, 2, [2]),  # sequential batches append to the same dataset
+        (2, 3, [2, 1]),  # partial last batch records only the episodes asked for
+        (2, 5, [3, 2]),
+    ],
+)
+def test_eval_policy_recording_across_batches(tmp_path: Path, n_envs, n_episodes, expected_per_env):
+    vec_env = gym.vector.SyncVectorEnv([lambda: DummyCountingEnv(max_steps=3)] * n_envs)
+    pipeline = PolicyProcessorPipeline([])
+    recording_dir = tmp_path / "recordings"
+    try:
+        info = eval_policy(
+            env=vec_env,
+            policy=make_dummy_policy(),
+            env_preprocessor=pipeline,
+            env_postprocessor=pipeline,
+            preprocessor=pipeline,
+            postprocessor=_action_postprocessor(),
+            n_episodes=n_episodes,
+            max_episodes_rendered=0,
+            recording_dir=recording_dir,
+            env_features=_make_dummy_env_features(),
+        )
+    finally:
+        vec_env.close()
+
+    assert len(info["per_episode"]) == n_episodes
+    for i, expected in enumerate(expected_per_env):
+        root = recording_dir / f"env_{i}" if n_envs > 1 else recording_dir
+        repo_id = f"eval_recording_env_{i}" if n_envs > 1 else "eval_recording"
+        dataset = LeRobotDataset(repo_id, root=str(root))
+        assert dataset.meta.total_episodes == expected
+        assert dataset.meta.total_frames == expected * 3
