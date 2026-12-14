@@ -170,10 +170,7 @@ class SARMFrameScorer:
                 chunk = query_frames[start : start + self.batch_size]
                 # Windows are clamped to the episode, as `LeRobotDataset` does for `delta_timestamps`.
                 windows = torch.tensor(
-                    [
-                        delta_window(frame, config.observation_delta_indices, 0, num_frames)[0]
-                        for frame in chunk
-                    ]
+                    [delta_window(frame, config.frame_offsets, 0, num_frames)[0] for frame in chunk]
                 )
                 batch: dict[str, Any] = {
                     config.image_key: frames[windows],
