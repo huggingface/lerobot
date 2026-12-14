@@ -27,7 +27,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator
 from copy import deepcopy
 from functools import partial
-from typing import Any, Unpack
+from typing import Unpack
 
 import einops
 import numpy as np
@@ -322,7 +322,7 @@ class TDMPCPolicy(PreTrainedPolicy):
             batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
             batch[OBS_IMAGE] = batch[next(iter(self.config.image_features))]
 
-        info: dict[str, Any] = {}
+        info: dict[str, float | Tensor] = {}
 
         # (b, t) -> (t, b)
         for key in batch:

@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -1288,22 +1288,23 @@ class BatchedRandomSubsetApply(BatchedTransform):
         self.n_subset = n_subset
         self.random_order = random_order
 
-    def _children(self) -> list[BatchedTransform]:
-        """The child transforms, typed (`nn.ModuleList` iterates as plain modules)."""
-        return cast("list[BatchedTransform]", list(self.transforms))
-
     def make_params(
         self, shape: torch.Size, device: torch.device, generator: torch.Generator | None = None
     ) -> dict[str, Any]:
         weights = self.p.to(device).expand(shape[0], -1)
         return {
             "selected": torch.multinomial(weights, self.n_subset, replacement=False, generator=generator),
-            "transforms": [transform.make_params(shape, device, generator) for transform in self._children()],
+            "transforms": [
+                transform.make_params(shape, device, generator)
+                for transform in cast("Iterable[BatchedTransform]", self.transforms)
+            ],
         }
 
     def transform(self, frames: Tensor, params: dict[str, Any]) -> Tensor:
         selected = params["selected"]
-        children = list(zip(self._children(), params["transforms"], strict=True))
+        children = list(
+            zip(cast("Iterable[BatchedTransform]", self.transforms), params["transforms"], strict=True)
+        )
         if frames.shape[0] == 1 and not torch.compiler.is_compiling():
             return self._transform_one(frames, selected[0].tolist(), children)
         if not self.random_order:

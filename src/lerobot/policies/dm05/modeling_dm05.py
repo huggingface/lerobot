@@ -65,7 +65,7 @@ def prepare_compiled_suffix_inputs(
     *,
     dtype: torch.dtype,
     initial_noise: torch.Tensor | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, bool | torch.Tensor | None]]:
     """Build the call inputs needed by compiled DM05 suffix inference."""
     input_ids = model_inputs["input_ids"]
     pad_length = config.compile_suffix_pad_length
@@ -109,7 +109,7 @@ def prepare_compiled_suffix_inputs(
         call_inputs["prefill_actions"] = torch.zeros_like(initial_noise)
     else:
         call_inputs["prefill_actions"] = prefill_actions.to(device=device, dtype=dtype)
-    inference_kwargs = {
+    inference_kwargs: dict[str, bool | torch.Tensor | None] = {
         "use_compiled_suffix": True,
         "initial_noise": initial_noise,
         "action_prefix_mask": action_prefix_mask,
@@ -537,7 +537,7 @@ class DM05Policy(PreTrainedPolicy):
             dtype=model_dtype,
         )
         call_inputs = model_inputs
-        inference_kwargs = {"initial_noise": initial_noise}
+        inference_kwargs: dict[str, bool | torch.Tensor | None] = {"initial_noise": initial_noise}
         if self._compile_suffix_active:
             call_inputs, inference_kwargs = prepare_compiled_suffix_inputs(
                 self.config,

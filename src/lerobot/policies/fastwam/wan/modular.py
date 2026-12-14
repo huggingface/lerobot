@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 import torch
 import torch.nn as nn
@@ -1056,6 +1056,19 @@ class MoT(nn.Module):
         return tokens_all
 
 
+class FastWAMTrainingInputs(TypedDict):
+    """What `FastWAM.build_inputs` prepares from a training sample."""
+
+    context: torch.Tensor
+    context_mask: torch.Tensor
+    input_latents: torch.Tensor
+    first_frame_latents: torch.Tensor | None
+    fuse_vae_embedding_in_latents: bool
+    action: torch.Tensor
+    action_is_pad: torch.Tensor | None
+    image_is_pad: torch.Tensor | None
+
+
 class FastWAM(torch.nn.Module):
     """MoT world model with video/action experts."""
 
@@ -1370,7 +1383,7 @@ class FastWAM(torch.nn.Module):
         )
         return [Image.fromarray(frame.numpy()) for frame in frames]
 
-    def build_inputs(self, sample, tiled: bool = False):
+    def build_inputs(self, sample, tiled: bool = False) -> FastWAMTrainingInputs:
         video = sample["video"]
         if "context" not in sample or "context_mask" not in sample:
             raise ValueError("FastWAM training requires `sample['context']` and `sample['context_mask']`.")
@@ -1541,7 +1554,7 @@ class FastWAM(torch.nn.Module):
         valid_sum = valid.sum(dim=1).clamp(min=1.0)
         return (video_loss_token * valid).sum(dim=1) / valid_sum
 
-    def _sample_training_targets(self, inputs: dict[str, Any]) -> dict[str, torch.Tensor]:
+    def _sample_training_targets(self, inputs: FastWAMTrainingInputs) -> dict[str, torch.Tensor]:
         input_latents = inputs["input_latents"]
         batch_size = input_latents.shape[0]
         action = inputs["action"]
@@ -1573,7 +1586,7 @@ class FastWAM(torch.nn.Module):
             "timestep_action": timestep_action,
         }
 
-    def _run_training_mot(self, inputs: dict[str, Any], targets: dict[str, torch.Tensor]):
+    def _run_training_mot(self, inputs: FastWAMTrainingInputs, targets: dict[str, torch.Tensor]):
         action_context = None if self.world_model_only_conditioning else inputs["context"]
         video_pre = self.video_expert.pre_dit(
             x=targets["latents"],

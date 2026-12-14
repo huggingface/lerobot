@@ -36,16 +36,6 @@ from .converters import from_tensor_to_numpy, to_tensor
 from .pipeline import PolicyProcessorPipeline, ProcessorStep, ProcessorStepRegistry
 
 
-def _stats_to_tensors(
-    stats: dict[str, dict[str, Any]] | None,
-    *,
-    device: torch.device | str | None,
-    dtype: torch.dtype | None,
-) -> dict[str, dict[str, Tensor]]:
-    """Convert nested normalization stats to tensors (`to_tensor` dispatches dicts recursively)."""
-    return cast("dict[str, dict[str, Tensor]]", to_tensor(stats, device=device, dtype=dtype))
-
-
 @dataclass
 class _NormalizationMixin:
     """
@@ -144,7 +134,9 @@ class _NormalizationMixin:
         self.stats = self.stats or {}
         if self.dtype is None:
             self.dtype = torch.float32
-        self._tensor_stats = _stats_to_tensors(self.stats, device=self.device, dtype=self.dtype)
+        self._tensor_stats = cast(
+            dict[str, dict[str, Tensor]], to_tensor(self.stats, device=self.device, dtype=self.dtype)
+        )
         self._reshape_visual_stats()
 
     def _reshape_visual_stats(self) -> None:
@@ -180,7 +172,9 @@ class _NormalizationMixin:
             self.device = device
         if dtype is not None:
             self.dtype = dtype
-        self._tensor_stats = _stats_to_tensors(self.stats, device=self.device, dtype=self.dtype)
+        self._tensor_stats = cast(
+            dict[str, dict[str, Tensor]], to_tensor(self.stats, device=self.device, dtype=self.dtype)
+        )
         self._reshape_visual_stats()
         return self
 
@@ -230,7 +224,9 @@ class _NormalizationMixin:
         if self._stats_explicitly_provided and self.stats is not None:
             # Don't load from state_dict, keep the explicitly provided stats
             # But ensure _tensor_stats is properly initialized
-            self._tensor_stats = _stats_to_tensors(self.stats, device=self.device, dtype=self.dtype)
+            self._tensor_stats = cast(
+                dict[str, dict[str, Tensor]], to_tensor(self.stats, device=self.device, dtype=self.dtype)
+            )
             self._reshape_visual_stats()
             return
 
@@ -593,5 +589,7 @@ def hotswap_stats(
         if isinstance(step, _NormalizationMixin):
             step.stats = stats
             # Re-initialize tensor_stats on the correct device.
-            step._tensor_stats = _stats_to_tensors(stats, device=step.device, dtype=step.dtype)
+            step._tensor_stats = cast(
+                dict[str, dict[str, Tensor]], to_tensor(stats, device=step.device, dtype=step.dtype)
+            )
     return rp
