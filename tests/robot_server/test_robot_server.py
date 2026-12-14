@@ -1287,6 +1287,7 @@ def test_a_continued_episode_takes_no_seed_or_task_id(zenoh_endpoint, tmp_path, 
         client.start_episode("reach", **{"reset": False, **kwargs})
 
     assert error.value.code is code and message in str(error.value)
+    assert error.value.details is None
 
 
 def test_a_sim_continues_only_until_it_ends_its_episode(zenoh_endpoint, tmp_path):
@@ -1300,6 +1301,8 @@ def test_a_sim_continues_only_until_it_ends_its_episode(zenoh_endpoint, tmp_path
 
     assert moved["outcome"] == MoveOutcome.EPISODE_END
     assert error.value.code is ErrorCode.INCOMPATIBLE and "start with a reset" in str(error.value)
+    # Only this refusal says a reset is required, so a client resets for it and for nothing else.
+    assert error.value.details == {"reason": "reset_required"}
     assert restarted["reset"]
 
 
