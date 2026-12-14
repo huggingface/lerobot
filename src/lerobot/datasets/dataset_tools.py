@@ -1092,7 +1092,7 @@ def _copy_and_reindex_episodes_metadata(
         return
 
     logger.info(f"Aggregating statistics for {len(all_stats)} episodes")
-    aggregated_stats = aggregate_stats(all_stats)
+    aggregated_stats = aggregate_stats(all_stats, dst_meta.features)
     filtered_stats = {k: v for k, v in aggregated_stats.items() if k in dst_meta.features}
     write_stats(filtered_stats, dst_meta.root)
 
@@ -1378,7 +1378,7 @@ def _copy_episodes_metadata_and_stats(
         if added_episode_stats:
             # Later edits (delete, split) rebuild stats.json from the per-episode columns written above.
             stats = load_stats(dst_meta.root) or {}
-            stats.update(aggregate_stats(list(added_episode_stats.values())))
+            stats.update(aggregate_stats(list(added_episode_stats.values()), dst_meta.features))
             write_stats(stats, dst_meta.root)
     else:
         if src_dataset.meta.stats:
@@ -1928,7 +1928,7 @@ def recompute_stats(
         logger.warning("No episode stats computed")
         return dataset
 
-    new_stats = aggregate_stats(all_episode_stats) if all_episode_stats else {}
+    new_stats = aggregate_stats(all_episode_stats, dataset.meta.features) if all_episode_stats else {}
 
     if relative_action_stats is not None:
         new_stats[ACTION] = relative_action_stats
