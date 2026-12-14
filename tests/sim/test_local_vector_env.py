@@ -135,6 +135,54 @@ def test_simulator_metrics_freeze_with_the_env_that_reported_them():
         env.close()
 
 
+def test_batched_metric_presence_keeps_last_measurement(monkeypatch):
+    step = ToyVectorEnv.step
+    reports = iter(([2.0, 3.0], [0.0, 0.0]))
+    masks = iter(([True, True], [False, True]))
+
+    def sparse_step(self, actions):
+        obs, reward, terminated, truncated, info = step(self, actions)
+        info["metrics"] = {"progress": np.array(next(reports)), "_progress": np.array(next(masks))}
+        return obs, reward, terminated, truncated, info
+
+    monkeypatch.setattr(ToyVectorEnv, "step", sparse_step)
+    config = replace(ToyEnvConfig().sim_config(), type="toy_vector")
+    env = LocalVectorEnv(config, num_envs=2)
+    try:
+        env.reset(seed=[4, 5])
+        for _ in range(2):
+            _, _, _, _, info = env.step(np.zeros((2, 2), np.float32))
+        np.testing.assert_array_equal(info["metrics"]["progress"], [2.0, 0.0])
+        assert set(info["metrics"]) == {"progress"}
+    finally:
+        env.close()
+
+
+def test_snapshot_never_reported_metric_reads_as_zero(monkeypatch):
+    # Documents a known limitation: an env that never reports a metric is
+    # indistinguishable from one that reports a genuine 0.0 in the snapshot,
+    # because _snapshot() defaults missing values to 0.0.
+    step = ToyVectorEnv.step
+
+    def sparse_step(self, actions):
+        obs, reward, terminated, truncated, info = step(self, actions)
+        # Env 0 reports a genuine 0.0; env 1's mask is False (never reported).
+        info["metrics"] = {"progress": np.array([0.0, 0.0]), "_progress": np.array([True, False])}
+        return obs, reward, terminated, truncated, info
+
+    monkeypatch.setattr(ToyVectorEnv, "step", sparse_step)
+    config = replace(ToyEnvConfig().sim_config(), type="toy_vector")
+    env = LocalVectorEnv(config, num_envs=2)
+    try:
+        env.reset(seed=[4, 5])
+        _, _, _, _, info = env.step(np.zeros((2, 2), np.float32))
+        # Both envs read as 0.0: env 0 reported a genuine 0.0,
+        # env 1 never reported the metric (defaulted to 0.0).
+        np.testing.assert_array_equal(info["metrics"]["progress"], [0.0, 0.0])
+    finally:
+        env.close()
+
+
 def test_a_batched_simulator_that_autoresets_is_rejected():
     config = {
         **ToyEnvConfig().sim_settings(),
