@@ -132,7 +132,7 @@ A completed move has one of these outcomes:
 <details>
 <summary>Observation numbers and repeated requests</summary>
 
-Every observation is numbered. A reply's `observation_id` says which observation it reports, and its `frame_index` finds the same moment in the recorded episode.
+Every observation is numbered. A reply's `observation_id` says which observation it reports, and its `frame_index` finds the same moment in the recorded episode. A simulated robot's reply reports the state after the last action, which is recorded only when a later action follows: until then its `frame_index` is `None`.
 
 `RobotClient` never retries a request. A client of your own that retries must send the same request ID again: the server then returns its first reply instead of running the request twice, so a move runs at most once. A request ID sent again with other arguments is refused.
 

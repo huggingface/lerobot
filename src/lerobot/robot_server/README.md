@@ -115,12 +115,21 @@ sequenceDiagram
 
 `_step` runs while a session is open, the server is not faulted, and the robot is not a simulated one waiting between moves:
 
-1. Observe, and number the observation (`observation_id`, wall-clock `timestamp`).
+1. Observe a real robot, and number the observation (`observation_id`, wall-clock `timestamp`). A simulated robot is not observed here: its state changes only on `send_action`, so the reading taken after the last action is still current.
 2. If the environment ended the episode, end the move or run with `episode_end`. Nothing is sent or recorded.
 3. Pick the target: the policy's action during a run, the next point during a move, otherwise the last target again.
 4. Check it (`_check_target`): every joint present, finite, within its limits, and within one control step of the previous target at `max_velocity`. A target that fails is never sent: the step raises, which is a fault. Every path that sets the target goes through this check.
-5. Send it. Keep the action `send_action` returned as `sent`, since a driver may clamp the target, and record the frame with it.
-6. Count the run's step, or check whether the robot has settled once the last point is sent.
+5. Send it. Keep the action `send_action` returned as `sent`, since a driver may clamp the target, and record the frame with it. Count the step of a policy run.
+6. On a simulated robot, observe the state this action produced. If the action ended the episode (success, failure or truncation), end the move or run with `episode_end` now: the episode's end wins over settling and over the run's time limit.
+7. End the run with `time_limit` once its steps are used, or check whether the robot has settled once the last point is sent.
+
+So a simulated move or run replies with the state after its last action. A real robot's reply carries the latest observation, taken at the start of the step that resolved it. The observation after an episode's last action is in the reply, never in the dataset: each frame pairs an observation with the action sent after it, and its `frame_index` is `None` until a later action records it.
+
+Timing guarantees:
+
+- **Stop is cooperative.** `stop` is handled between control steps on the single control thread, so the action of the current step is sent first.
+- **`max_s` counts control steps.** A run lasts `round(max_s × fps)` steps, however long each step takes.
+- **The move deadline is checked while settling.** `timeout_s` bounds the trajectory's length before the move starts, and the time spent settling after it.
 
 Any exception in the step is a fault (see [section 7](#7-faults-disconnects-and-shutdown)). Without a session the loop sends nothing, and the robot keeps whatever its driver last received.
 
