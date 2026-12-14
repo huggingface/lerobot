@@ -247,7 +247,7 @@ The server decides each episode's `verdict`. On a simulated robot, pass the sim'
 
 ## Use a simulated robot
 
-A simulated robot (`--robot.type=sim`) works the same way: same calls, same limits, same recording. `start_episode` resets the scene, to the same scene for the same `seed`. With `reset=False` it goes on from where the last episode left it, for one task after another. Such an episode is never judged, and the sim refuses it once its environment has ended the episode.
+A simulated robot (`--robot.type=sim`) works the same way: same calls, same limits, same recording. `start_episode` resets the scene, to the same scene for the same `seed`. With `reset=False` it goes on from where the last episode left it, for one task after another. Such an episode is never judged, and the sim refuses it once its environment has ended the episode, with `details` `{"reason": "reset_required"}`: start the next one with a reset.
 
 One difference comes from the simulation itself: it advances only when the server sends it an action, as in `lerobot-rollout`. So between moves the simulated world waits for the client, however long the client thinks, and nothing is recorded meanwhile. A real robot keeps running, and the server holds it and records every step. `waits_for_client` in the robot descriptor says which one you have. The environment options go under `robot.env`, as in [Run a sim robot](./simulation#run-a-sim-robot). To try it, use the SO-101 tabletop simulation:
 

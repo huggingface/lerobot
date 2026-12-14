@@ -653,13 +653,14 @@ class RobotServer:
                 return
             reply = self._dispatch(pending, message)
         except Exception as exc:
+            details = None
             if isinstance(exc, ProtocolError):
-                code = exc.code
+                code, details = exc.code, exc.details
                 logger.debug("Request %s rejected: %s", pending.key, exc)
             else:
                 code = ErrorCode.EXECUTION
                 logger.exception("Request %s failed", pending.key)
-            reply = (message or Envelope(MessageType.DESCRIBE)).error(code, str(exc))
+            reply = (message or Envelope(MessageType.DESCRIBE)).error(code, str(exc), details=details)
         if reply is not None:
             self._send(pending, reply)
 
@@ -1032,8 +1033,11 @@ class RobotServer:
                     "A sim judges and records its task from a reset only: start with reset",
                 )
             if episode_ended(self.robot):
+                # The one refusal a client may answer with a reset: it names its reason.
                 raise ProtocolError(
-                    ErrorCode.INCOMPATIBLE, "The sim ended its last episode: start with a reset"
+                    ErrorCode.INCOMPATIBLE,
+                    "The sim ended its last episode: start with a reset",
+                    details={"reason": "reset_required"},
                 )
         if task_id is not None and checked is None:
             raise ProtocolError(ErrorCode.INCOMPATIBLE, "This robot has no checker: start without task_id")
