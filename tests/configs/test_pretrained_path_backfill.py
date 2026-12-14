@@ -87,6 +87,50 @@ def test_from_pretrained_backfills_path_type():
         assert isinstance(cfg.pretrained_path, Path)
 
 
+def _assert_temp_configs_removed(monkeypatch, module, load) -> None:
+    created: list[Path] = []
+    real_named_temporary_file = module.tempfile.NamedTemporaryFile
+
+    def tracking_named_temporary_file(*args, **kwargs):
+        handle = real_named_temporary_file(*args, **kwargs)
+        created.append(Path(handle.name))
+        return handle
+
+    monkeypatch.setattr(module.tempfile, "NamedTemporaryFile", tracking_named_temporary_file)
+    load()
+    assert created
+    assert [path for path in created if path.exists()] == []
+
+
+def test_from_pretrained_removes_temporary_config(monkeypatch):
+    import lerobot.configs.policies as policies_mod
+
+    def load():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_checkpoint(tmpdir)
+            cfg = PreTrainedConfig.from_pretrained(tmpdir)
+            assert isinstance(cfg, _DummyBackfillConfig)
+
+    _assert_temp_configs_removed(monkeypatch, policies_mod, load)
+
+
+def test_from_pretrained_removes_temporary_config_when_parse_fails(monkeypatch):
+    import lerobot.configs.policies as policies_mod
+
+    def fail_parse(*args, **kwargs):
+        raise RuntimeError("parse failed")
+
+    monkeypatch.setattr(policies_mod.draccus, "parse", fail_parse)
+
+    def load():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_checkpoint(tmpdir)
+            with pytest.raises(RuntimeError, match="parse failed"):
+                PreTrainedConfig.from_pretrained(tmpdir)
+
+    _assert_temp_configs_removed(monkeypatch, policies_mod, load)
+
+
 def test_from_pretrained_hub_id_backfills_repo_and_revision(monkeypatch, tmp_path):
     # Hub-id resolution goes through hf_hub_download; mock it to hand back a
     # local config file and check the backfilled path/revision track the args.
@@ -140,6 +184,37 @@ def test_reward_config_from_pretrained_backfills_path():
         assert isinstance(cfg, _DummyRewardBackfillConfig)
         assert cfg.pretrained_path == tmpdir
         assert cfg.pretrained_revision is None
+
+
+def test_reward_config_from_pretrained_removes_temporary_config(monkeypatch):
+    import lerobot.configs.rewards as rewards_mod
+
+    def load():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "config.json").write_text(json.dumps({"type": "_dummy_reward_backfill", "lr": 0.1}))
+            cfg = RewardModelConfig.from_pretrained(tmpdir)
+            assert isinstance(cfg, _DummyRewardBackfillConfig)
+
+    _assert_temp_configs_removed(monkeypatch, rewards_mod, load)
+
+
+def test_train_config_from_pretrained_removes_rewritten_temporary_config(monkeypatch):
+    import lerobot.configs.train as train_mod
+
+    def load():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "train_config.json").write_text(
+                json.dumps(
+                    {
+                        "dataset": {"repo_id": "user/data"},
+                        "policy": {"type": "_dummy_backfill", "trust_remote_code": True},
+                    }
+                )
+            )
+            cfg = TrainPipelineConfig.from_pretrained(tmpdir)
+            assert cfg.dataset.repo_id == "user/data"
+
+    _assert_temp_configs_removed(monkeypatch, train_mod, load)
 
 
 # ── The CLI entry points must hand --<field>.pretrained_revision to from_pretrained ──

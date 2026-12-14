@@ -162,13 +162,21 @@ class RewardModelConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
         if reward_type is None:
             raise ValueError(f"Missing 'type' field in {CONFIG_NAME} of {model_id}")
         config_cls = cls.get_choice_class(reward_type)
+        # delete=False so Windows can reopen the file after this handle closes.
+        # draccus only needs the path, so remove the file once parsing finishes.
         with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".json") as f:
             json.dump(config, f)
             config_file = f.name
 
-        cli_overrides = reward_kwargs.pop("cli_overrides", [])
-        with draccus.config_type("json"):
-            config = draccus.parse(config_cls, config_file, args=cli_overrides)
+        try:
+            cli_overrides = reward_kwargs.pop("cli_overrides", [])
+            with draccus.config_type("json"):
+                config = draccus.parse(config_cls, config_file, args=cli_overrides)
+        finally:
+            try:
+                os.unlink(config_file)
+            except OSError as exc:
+                logger.warning("Failed to remove temporary reward config %s: %s", config_file, exc)
 
         # Same backfill as PreTrainedConfig.from_pretrained: config.json does not
         # carry the source path, and direct callers (PreTrainedRewardModel,
