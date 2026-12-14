@@ -406,7 +406,7 @@ def test_stop_ends_a_move_and_the_robot_holds_the_last_trajectory_point(zenoh_en
         )
         mover.start()
         wait_for(lambda: len(server.robot.sent) > 0 and server.robot.sent[-1]["a.pos"] > 0.5)
-        assert client.stop() == {"cancelled": True}
+        assert client.stop()["cancelled"] is True
         mover.join(5)
         assert results[0]["status"] == MoveStatus.CANCELLED
         held = results[0]["target"]
@@ -414,7 +414,7 @@ def test_stop_ends_a_move_and_the_robot_holds_the_last_trajectory_point(zenoh_en
         count = len(server.robot.sent)
         wait_for(lambda: len(server.robot.sent) > count + 5)
         assert server.robot.sent[-1] == held
-        assert client.stop() == {"cancelled": False}
+        assert client.stop()["cancelled"] is False
 
 
 def test_a_lost_client_frees_the_robot_and_it_stops_receiving_commands(zenoh_endpoint):
@@ -678,7 +678,7 @@ def test_a_sim_waits_for_the_client_in_process_and_served(zenoh_endpoint, tmp_pa
         assert run["moved"]["outcome"] == MoveOutcome.REACHED
         assert run["moved"]["state"]["x.pos"] == pytest.approx(0.5, abs=0.01)
         assert run["rejected"]["status"] == MoveStatus.REJECTED
-        assert run["stopped"] == {"cancelled": False}
+        assert run["stopped"]["cancelled"] is False
         # The sim judges the attempt, not the client's claim.
         assert run["saved"]["verdict"] == {"success": False, "progress": 0.0, "source": "environment"}
         assert run["saved"]["claim"] is True
@@ -890,7 +890,7 @@ def test_stop_ends_a_policy_run_and_each_run_starts_fresh(zenoh_endpoint, policy
         again = client.run_policy("reach", max_s=0.1)
 
     assert busy["status"] == MoveStatus.REJECTED and "policy run is executing" in busy["reason"]
-    assert stopped == {"cancelled": True}
+    assert stopped["cancelled"] is True
     assert results[0]["status"] == MoveStatus.CANCELLED and results[0]["steps"] < 10 * FPS
     assert results[0]["target"] == held
     assert again["status"] == MoveStatus.COMPLETED and len(resets) == 2
@@ -1323,6 +1323,48 @@ def test_a_real_robot_always_continues(zenoh_endpoint):
     # A real scene is reset by hand: the server only records which the client asked for.
     assert reset["reset"] and not continued["reset"]
     assert reset["scene"] is None and continued["scene"] is None
+
+
+def test_a_move_planned_before_a_stop_never_runs(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
+        planned = client.observe(cameras=[])["observation_id"]
+        client.stop()  # arrives before the move planned on `planned`
+        stale = client.move_joints({"a.pos": 1.0}, timeout_s=2, observation_id=planned)
+        held = server.robot.position["a.pos"]
+        fresh = client.observe(cameras=[])["observation_id"]
+        moved = client.move_joints({"a.pos": 1.0}, timeout_s=2, observation_id=fresh)
+
+    assert stale["status"] == MoveStatus.REJECTED and "before the last stop or reset" in stale["reason"]
+    assert held == 0.0
+    assert fresh > planned and moved["status"] == MoveStatus.COMPLETED
+
+
+def test_a_move_planned_before_a_reset_never_runs(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
+        client.start_episode("reach")
+        planned = client.observe(cameras=[])["observation_id"]
+        client.end_episode()
+        client.start_episode("reach")  # the scene was reset
+        stale = client.move_joints({"a.pos": 1.0}, timeout_s=2, observation_id=planned)
+        held = server.robot.position["a.pos"]
+        client.end_episode()
+        # A continued episode keeps the world, so a plan made before it still holds.
+        continued_on = client.observe(cameras=[])["observation_id"]
+        client.start_episode("reach", reset=False)
+        kept = client.move_joints({"a.pos": 1.0}, timeout_s=2, observation_id=continued_on)
+
+    assert stale["status"] == MoveStatus.REJECTED and "before the last stop or reset" in stale["reason"]
+    assert held == 0.0 and kept["status"] == MoveStatus.COMPLETED
+
+
+@pytest.mark.parametrize("observation_id", ["3", 1.5, True, -1])
+def test_a_move_names_its_observation_by_number(zenoh_endpoint, observation_id):
+    with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
+        moved = client.move_joints({"a.pos": 1.0}, timeout_s=2, observation_id=observation_id)
+        held = server.robot.position["a.pos"]
+
+    assert moved["status"] == MoveStatus.REJECTED and "observation_id" in moved["reason"]
+    assert held == 0.0
 
 
 def test_a_real_robot_has_no_task_to_check(zenoh_endpoint):

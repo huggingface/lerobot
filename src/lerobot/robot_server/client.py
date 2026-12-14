@@ -145,7 +145,9 @@ class RobotClient:
         """
         return self._session_request("observe", {"cameras": cameras})
 
-    def move_joints(self, targets: dict[str, float], timeout_s: float = 10) -> dict[str, Any]:
+    def move_joints(
+        self, targets: dict[str, float], timeout_s: float = 10, observation_id: int | None = None
+    ) -> dict[str, Any]:
         """Move the joints to `targets` and return how the move ended.
 
         Actions missing from `targets` keep their current target. The server moves each action no faster than
@@ -156,6 +158,9 @@ class RobotClient:
                 Positions by action name, in the robot's action units.
             timeout_s (`float`, *optional*, defaults to `10`):
                 Longest the move may take, settling included. A longer move is rejected.
+            observation_id (`int`, *optional*):
+                The observation the move was planned on. The server rejects the move if a stop or reset came
+                after that observation, so a plan made before `stop` never runs after it.
 
         Returns:
             `dict`: `status` (`completed`, `rejected`, `cancelled` or `fault`) and `reason`. A completed move
@@ -164,11 +169,17 @@ class RobotClient:
             held, and the observation's `observation_id`, `timestamp` and `frame_index`.
         """
         return self._session_request(
-            "move_joints", {"targets": targets, "timeout_s": timeout_s}, timeout=timeout_s + self.timeout_s
+            "move_joints",
+            {"targets": targets, "timeout_s": timeout_s, "observation_id": observation_id},
+            timeout=timeout_s + self.timeout_s,
         )
 
     def move_to(
-        self, targets: dict[str, float], gripper: float | None = None, timeout_s: float = 10
+        self,
+        targets: dict[str, float],
+        gripper: float | None = None,
+        timeout_s: float = 10,
+        observation_id: int | None = None,
     ) -> dict[str, Any]:
         """Move the end effector in a straight line to a pose, and return how the move ended.
 
@@ -185,6 +196,9 @@ class RobotClient:
                 Gripper target reached during the move, in its action units.
             timeout_s (`float`, *optional*, defaults to `10`):
                 Longest the move may take, settling included.
+            observation_id (`int`, *optional*):
+                The observation the move was planned on. The server rejects the move if a stop or reset came
+                after that observation, so a plan made before `stop` never runs after it.
 
         Returns:
             `dict`: As `move_joints`, plus the end-effector pose reached (`end_effector`) and its distance from
@@ -193,11 +207,18 @@ class RobotClient:
         """
         return self._session_request(
             "move_to",
-            {"targets": targets, "gripper": gripper, "timeout_s": timeout_s},
+            {
+                "targets": targets,
+                "gripper": gripper,
+                "timeout_s": timeout_s,
+                "observation_id": observation_id,
+            },
             timeout=timeout_s + self.timeout_s,
         )
 
-    def run_policy(self, instruction: str | None = None, max_s: float = 10) -> dict[str, Any]:
+    def run_policy(
+        self, instruction: str | None = None, max_s: float = 10, observation_id: int | None = None
+    ) -> dict[str, Any]:
         """Run the server's policy for up to `max_s`, and return how the run ended.
 
         Needs a server with a `policy`. Each run starts from a fresh policy state, and every action passes the
@@ -208,6 +229,9 @@ class RobotClient:
                 What the policy is asked to do. Defaults to the active episode's task.
             max_s (`float`, *optional*, defaults to `10`):
                 Longest the run may take, in seconds at the server's control rate.
+            observation_id (`int`, *optional*):
+                The observation the run was decided on. The server rejects the run if a stop or reset came
+                after that observation, as for a move.
 
         Returns:
             `dict`: The `status`, and for a completed run its `outcome` (`time_limit`, or `episode_end` when the
@@ -215,15 +239,18 @@ class RobotClient:
         """
         return self._session_request(
             "run_policy",
-            {"instruction": instruction, "max_s": max_s},
+            {"instruction": instruction, "max_s": max_s, "observation_id": observation_id},
             timeout=max_s + self.timeout_s,
         )
 
     def stop(self) -> dict[str, Any]:
         """End the active move or policy run early. The robot holds the last target sent.
 
+        A move planned on an observation from before the stop is then rejected.
+
         Returns:
-            `dict`: `cancelled`, whether a move or run was ended.
+            `dict`: `cancelled`, whether a move or run was ended, and the `observation_id` taken right after the
+            stop: plan the next move from it or a later one.
         """
         return self._session_request("stop", {})
 

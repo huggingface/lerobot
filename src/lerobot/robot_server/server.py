@@ -243,6 +243,8 @@ class RobotServer:
         self._sent: dict[str, Any] = {}
         self._observation: RobotObservation = {}
         self._observation_id = 0
+        # The first observation after the last stop or reset: a move planned on an older one is rejected.
+        self._fresh_from = 0
         self._observed_at = 0.0
         self._observation_frame: int | None = None
         # Replies by (session, request ID), resent when a client repeats a request, and a digest of each request,
@@ -718,7 +720,7 @@ class RobotServer:
                 "move_to": self._start_move_to,
                 "run_policy": self._start_run,
             }
-            result = start[operation](body)
+            result = self._stale_plan(body.get("observation_id")) or start[operation](body)
             if result is not None:
                 return message.reply(MessageType.ACK, result)
             self._move_query, self._move_request = pending, message
@@ -728,7 +730,12 @@ class RobotServer:
         if operation == "stop":
             moving = self._move_query is not None
             self._end_move({"status": MoveStatus.CANCELLED, "reason": "Stopped by the client"})
-            return message.reply(MessageType.ACK, {"cancelled": moving})
+            # A move planned on what the robot saw before the stop must not run after it.
+            self._observe()
+            self._fresh_from = self._observation_id
+            return message.reply(
+                MessageType.ACK, {"cancelled": moving, "observation_id": self._observation_id}
+            )
         if operation == "start_episode":
             started = self._start_episode(
                 body.get("task"), body.get("seed"), body.get("task_id"), body.get("reset", True)
@@ -781,6 +788,22 @@ class RobotServer:
         if self.planner is not None:
             reply["end_effector"] = self.planner.pose(self._state())
         return reply
+
+    def _stale_plan(self, observation_id: Any) -> dict[str, Any] | None:
+        """Reject a move planned on an observation from before the last stop or reset, or return None.
+
+        A move without `observation_id` is not checked.
+        """
+        if observation_id is None:
+            return None
+        if type(observation_id) is not int or observation_id < 0:
+            return _rejected("observation_id must be a non-negative integer")
+        if observation_id < self._fresh_from:
+            return _rejected(
+                f"Planned on observation {observation_id}, before the last stop or reset: observe again and plan "
+                f"from observation {self._fresh_from} or later"
+            )
+        return None
 
     def _move_rejection(self, timeout_s: Any, name: str = "timeout_s") -> dict[str, Any] | None:
         """Return why no move or policy run can start now, or None."""
@@ -1042,6 +1065,8 @@ class RobotServer:
                 ErrorCode.INCOMPATIBLE, f"{outside}: move it inside its limits, then start again"
             )
         self._target = self._held_state()
+        if reset:
+            self._fresh_from = self._observation_id
         self._task, self._task_id = task, task_id
         self._episode_id = uuid.uuid4().hex
         self._ended = None  # an older episode's result is no longer returned
