@@ -163,6 +163,11 @@ class SimRobot(Robot):
         self.latest = self._env.latest
 
     @property
+    def task_id(self) -> str:
+        """The task the environment runs and judges, as `<suite>/<task ID>`."""
+        return f"{self._env.task_group}/{self._env.task_id}"
+
+    @property
     def episode_ended(self) -> bool:
         return self.latest is not None and bool(self.latest.terminated[0] or self.latest.truncated[0])
 

@@ -174,13 +174,13 @@ The policy runs on the control thread through `SyncInferenceEngine`, one action 
 
 ## 6. Episodes and recording
 
-`start_episode(task, seed)` is refused while an episode or a move is active. A `seed` is refused on a real robot. The server then:
+`start_episode(task, seed, task_id)` is refused while an episode or a move is active. A `seed` is refused on a real robot. A `task_id` must name the sim's own task, the descriptor's `task_id` (`<suite>/<task ID>`); a real robot has none. A recording sim requires it, so its dataset holds only judged episodes. The server then:
 
 1. resets a simulated robot through `robots.utils.start_episode`, to the seed if given;
 2. observes, and sets the target to the measured state;
-3. returns a new `episode_id`, and the `scene` for a simulated robot: environment, task, task ID and seed.
+3. returns a new `episode_id`, the `task_id` the attempt is judged on, and the `scene` for a simulated robot: environment, task ID and seed.
 
-While an episode is active and a dataset is configured, every step adds one frame: the observation, the action `send_action` returned, the task, and `success` set to false. Frame _k_ is written when frame _k + 1_ arrives. The last frame waits for `end_episode`, which writes the verdict on it and saves the episode. An episode with no frame is cleared instead. A reply's `frame_index` is the frame that holds its observation.
+While an episode is active and a dataset is configured, every step adds one frame: the observation, the action `send_action` returned, the task, and for a simulated robot `success` set to false. Frame _k_ is written when frame _k + 1_ arrives. The last frame waits for `end_episode`, which writes the verdict on it and saves the episode. An episode with no frame is cleared instead. A reply's `frame_index` is the frame that holds its observation.
 
 Between moves, the loop does what the robot's physics does (`waits_for_client` in the descriptor):
 
@@ -191,10 +191,10 @@ Between moves, the loop does what the robot's physics does (`waits_for_client` i
 
 The server decides the verdict (`_verdict`):
 
-- **Simulated robot:** `success` is the environment's `is_success` and `progress` its reward, whatever the client claims (`source: "environment"`).
-- **Real robot:** `success` is `claim is True`; no claim means a failure (`source: "client"`).
+- **The sim's own task**, started with its `task_id`: `success` is the environment's `is_success` and `progress` its reward, whatever the client claims (`source: "environment"`).
+- **Anything else**, free text on a simulated robot and every attempt on a real robot: `success` and `progress` are `None` (`source: "unverified"`). A real robot's dataset has no `success` column, so an unknown verdict is never written as a failure.
 
-The `claim` is stored apart from the verdict. After the environment ends the episode, moves are rejected until `end_episode`.
+The server never reads the task text. The `claim` is stored apart from the verdict. After the environment ends the episode, moves are rejected until `end_episode`.
 
 `end_episode` takes the `episode_id`. Every end (`_end_episode`) builds one result: the `episode_id`, the verdict, the claim, `ended_by` (`client`, `fault` or `session_closed`), `episode_index`, `frames` and `save_error`. The server keeps the last result with its session until the next `start_episode`. An `end_episode` for that episode returns it, so a client still gets the result after a fault ended the episode or after a lost reply, and the episode is saved once. Any other `episode_id` is `INCOMPATIBLE`. A save that raises sets `save_error`, leaves `episode_index` `None` and clears the episode buffer, so the next episode starts clean.
 
@@ -229,19 +229,19 @@ The shutdown steps run in nested `finally` blocks, so a failure in one still run
 
 ## 9. Engineering decisions to preserve
 
-| Decision                                                 | Reason and accepted tradeoff                                                                               |
-| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Only the server holds the robot                          | One place for limits, recording and stop; isolating the agent is the operator's job                        |
-| Position targets only; hold by resending the last target | A simple, safe hold; robots that take changes of position or velocities are refused                        |
-| Plan the whole move before sending                       | A rejected move never moves; planning time counts against one control step                                 |
-| One thread, no locks                                     | No races between requests and the robot; slow calls delay the tick                                         |
-| A simulation waits between moves; no clock option        | Same rule as `lerobot-rollout` and `lerobot-eval`; simulated scores ignore thinking time, real runs do not |
-| Reply once settled, with an outcome                      | The agent learns where the robot stopped, not just that it was sent; the rule depends on `max_velocity`    |
-| Paths start from the target held, not the measured state | Moves continue from what was sent; a blocked joint's offset stays in the target                            |
-| The server decides the verdict                           | A simulated attempt cannot be claimed into a success; real robots rely on the claim until a checker exists |
-| Limits come only from the operator                       | No client can widen them                                                                                   |
-| The client never retries                                 | A move never runs twice by accident                                                                        |
-| The protocol version is in the key                       | No negotiation code; an old client must be upgraded                                                        |
+| Decision                                                 | Reason and accepted tradeoff                                                                                 |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Only the server holds the robot                          | One place for limits, recording and stop; isolating the agent is the operator's job                          |
+| Position targets only; hold by resending the last target | A simple, safe hold; robots that take changes of position or velocities are refused                          |
+| Plan the whole move before sending                       | A rejected move never moves; planning time counts against one control step                                   |
+| One thread, no locks                                     | No races between requests and the robot; slow calls delay the tick                                           |
+| A simulation waits between moves; no clock option        | Same rule as `lerobot-rollout` and `lerobot-eval`; simulated scores ignore thinking time, real runs do not   |
+| Reply once settled, with an outcome                      | The agent learns where the robot stopped, not just that it was sent; the rule depends on `max_velocity`      |
+| Paths start from the target held, not the measured state | Moves continue from what was sent; a blocked joint's offset stays in the target                              |
+| The server decides the verdict                           | A simulated attempt cannot be claimed into a success; real-robot verdicts are unknown until a checker exists |
+| Limits come only from the operator                       | No client can widen them                                                                                     |
+| The client never retries                                 | A move never runs twice by accident                                                                          |
+| The protocol version is in the key                       | No negotiation code; an old client must be upgraded                                                          |
 
 ## 10. Future work
 
