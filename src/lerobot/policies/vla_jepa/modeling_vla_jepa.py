@@ -348,8 +348,7 @@ class VLAJEPAModel(nn.Module):
         )
 
         if self.config.enable_world_model and videos is not None:
-            if action_tokens is None:
-                raise RuntimeError("The world model needs the action token hidden states.")
+            assert action_tokens is not None, "The world model needs the action token hidden states."
             wm_loss = self._world_model_loss(videos, action_tokens, reduction=reduction)
         else:
             zero_shape = (embodied_action_tokens.shape[0],) if reduction == "none" else ()

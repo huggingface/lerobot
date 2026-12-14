@@ -819,8 +819,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
             Union[Tuple, Qwen2_5_VLACausalLMOutputWithPast]: Model outputs including losses, logits,
                 and auxiliary information, or tuple if return_dict=False
         """
-        if input_ids is None:
-            raise ValueError("train_step_forward requires input_ids.")
+        assert input_ids is not None, "train_step_forward requires input_ids."
         batch_size, seq_length = input_ids.shape
 
         # Set output configuration from model config if not specified

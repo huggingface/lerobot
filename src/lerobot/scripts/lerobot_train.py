@@ -662,8 +662,7 @@ def train(cfg: TrainPipelineConfig) -> None:
         processor_kwargs["dataset_meta"] = dataset.meta
     if not cfg.is_reward_model_training and processor_pretrained_path is not None:
         input_features, output_features = policy.config.input_features, policy.config.output_features
-        if input_features is None or output_features is None:
-            raise ValueError("make_policy() resolves the policy features; got None.")
+        assert input_features is not None and output_features is not None, "make_policy() resolves them."
         preprocessor_overrides = {
             "device_processor": {"device": device.type},
             "normalizer_processor": {

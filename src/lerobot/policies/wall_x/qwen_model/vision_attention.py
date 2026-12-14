@@ -170,9 +170,7 @@ class WallXVisionAttention(Qwen2_5_VLVisionAttention):
         if cu_seqlens.dtype != torch.int32:
             cu_seqlens = cu_seqlens.to(dtype=torch.int32)
         max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
-        if _varlen_attn is None:
-            # `_resolve_backend` only selects varlen when torch provides it.
-            raise RuntimeError("Wall-X packed varlen attention requires torch.nn.attention.varlen.")
+        assert _varlen_attn is not None, "`_resolve_backend` only selects varlen when torch provides it."
         varlen_kwargs = {"scale": self.scaling}
         if _VARLEN_USES_WINDOW_SIZE:
             varlen_kwargs["window_size"] = (-1, -1)

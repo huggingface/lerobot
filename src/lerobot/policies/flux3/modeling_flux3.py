@@ -505,8 +505,7 @@ class Flux3Policy(PreTrainedPolicy):
             w = nb / total
             loss = loss + losses["loss"] * w
             mse += torch.stack((losses["video_mse"], losses["action_mse"])).detach() * w
-        if not isinstance(loss, Tensor):
-            raise ValueError("flux3 training kept windows but computed no loss.")
+        assert isinstance(loss, Tensor), "flux3 training kept windows but computed no loss."
         video_mse, action_mse = mse.tolist()
         return loss, {"video_mse": video_mse, "action_mse": action_mse, "n_valid_windows": total}
 

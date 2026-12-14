@@ -43,10 +43,6 @@ def make_optimizer_and_scheduler(
     if cfg.optimizer is None:
         raise ValueError("Optimizer config is required but not provided in TrainPipelineConfig")
     optimizer = cfg.optimizer.build(params)
-    if isinstance(optimizer, dict):
-        raise ValueError(
-            f"Optimizer type '{cfg.optimizer.type}' builds one optimizer per parameter group; "
-            "training needs a single optimizer."
-        )
+    assert not isinstance(optimizer, dict), f"Training needs a single optimizer, got '{cfg.optimizer.type}'."
     lr_scheduler = cfg.scheduler.build(optimizer, cfg.steps) if cfg.scheduler is not None else None
     return optimizer, lr_scheduler

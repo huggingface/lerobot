@@ -194,8 +194,7 @@ class NATVLAPolicy(PreTrainedPolicy):
         stream.thread.join()
         if stream.error is not None:
             raise stream.error
-        if stream.decoder.tokens is None:
-            raise RuntimeError("Generation produced no action tokens.")
+        assert stream.decoder.tokens is not None, "Generation produced no action tokens."
         return tokenizer.decode(stream.decoder.tokens, self.action_dim)[:, :steps]
 
     @torch.no_grad()

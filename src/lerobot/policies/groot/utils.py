@@ -32,6 +32,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from lerobot.lerobot_types import EnvAction, PolicyAction, RobotAction
+
 
 def read_json(path: Path) -> dict[str, Any]:
     """Read a JSON object from ``path``, returning ``{}`` on any read/parse error."""
@@ -218,7 +220,9 @@ def relative_eef_to_absolute(action: np.ndarray, reference_state: np.ndarray) ->
     return out.astype(np.float32)
 
 
-def infer_n1_7_batch_size_and_device(obs: dict[str, Any], action: object) -> tuple[int, torch.device]:
+def infer_n1_7_batch_size_and_device(
+    obs: dict[str, Any], action: PolicyAction | RobotAction | EnvAction | None
+) -> tuple[int, torch.device]:
     for value in list(obs.values()) + [action]:
         if isinstance(value, torch.Tensor):
             return value.shape[0], value.device

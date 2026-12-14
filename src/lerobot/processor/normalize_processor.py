@@ -36,7 +36,12 @@ from .converters import from_tensor_to_numpy, to_tensor
 from .pipeline import PolicyProcessorPipeline, ProcessorStep, ProcessorStepRegistry
 
 
-def _stats_to_tensors(stats: Any, *, device: Any, dtype: Any) -> dict[str, dict[str, Tensor]]:
+def _stats_to_tensors(
+    stats: dict[str, dict[str, Any]] | None,
+    *,
+    device: torch.device | str | None,
+    dtype: torch.dtype | None,
+) -> dict[str, dict[str, Tensor]]:
     """Convert nested normalization stats to tensors (`to_tensor` dispatches dicts recursively)."""
     return cast("dict[str, dict[str, Tensor]]", to_tensor(stats, device=device, dtype=dtype))
 

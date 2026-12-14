@@ -23,9 +23,9 @@ import torch
 from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
-    ActionProcessorStep,
     NormalizerProcessorStep,
     PolicyAction,
+    PolicyActionProcessorStep,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
@@ -42,7 +42,7 @@ from .configuration_fastwam import FastWAMConfig
 
 @dataclass
 @ProcessorStepRegistry.register(name="fastwam_action_toggle_processor")
-class FastWAMActionToggleProcessorStep(ActionProcessorStep):
+class FastWAMActionToggleProcessorStep(PolicyActionProcessorStep):
     """Apply FastWAM LIBERO toggle semantics to configured action dimensions."""
 
     toggle_dimensions: list[int]

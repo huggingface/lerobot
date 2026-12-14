@@ -335,7 +335,7 @@ def save_pretrained_model(
         or not sharded
     ):
         if cfg.peft is not None:
-            save_peft_adapter(policy, pretrained_dir)
+            save_peft_adapter(cast("PeftModel", policy), pretrained_dir)
         else:
             policy.save_pretrained(pretrained_dir)
     if cfg.checkpoint_format in (CheckpointFormat.DCP, CheckpointFormat.SAFETENSORS_DCP) and sharded:
@@ -395,10 +395,7 @@ def save_training_state(
     if optimizer is not None and sharded:
         if accelerator is None or model is None:
             raise ValueError("Saving a sharded optimizer state requires the accelerator and model.")
-        if isinstance(optimizer, dict):
-            raise ValueError(
-                "Sharded optimizer state supports a single optimizer, not one per parameter group."
-            )
+        assert not isinstance(optimizer, dict), "Sharded optimizer state supports a single optimizer."
         # Collective — all ranks write their DCP shards into optimizer_0/.
         save_sharded_optimizer(accelerator, optimizer, model, save_dir)
     if ema is not None and sharded:
@@ -595,10 +592,7 @@ def resume_after_prepare(
         load_sharded_model(accelerator, unwrapped, pretrained_dir)
 
     if sharded:
-        if isinstance(optimizer, dict):
-            raise ValueError(
-                "Sharded optimizer state supports a single optimizer, not one per parameter group."
-            )
+        assert not isinstance(optimizer, dict), "Sharded optimizer state supports a single optimizer."
         # Requires the prepared optimizer: FSDP2's prepare rebinds param groups to DTensors but
         # never migrates optimizer.state — DCP reshards it here (works across topology changes).
         load_sharded_optimizer(accelerator, optimizer, unwrapped, training_state_dir)

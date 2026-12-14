@@ -91,19 +91,18 @@ def full_model_state_dict(module: nn.Module) -> dict[str, torch.Tensor]:
     )
 
 
-def save_peft_adapter(model: nn.Module, save_directory: Path) -> None:
+def save_peft_adapter(model: "PeftModel", save_directory: Path) -> None:
     """Write a PEFT model's adapter (`adapter_model.safetensors`, `adapter_config.json`).
 
     Collective when the model is sharded: call on all ranks. Only the main process writes.
 
     Args:
-        model (nn.Module): The (possibly sharded) `PeftModel` to save.
+        model (PeftModel): The (possibly sharded) PEFT model to save.
         save_directory (Path): The directory the adapter files are written into.
     """
-    peft_model = cast("PeftModel", model)
     if not is_sharded_module(model):
         if is_main_process():
-            peft_model.save_pretrained(save_directory)
+            model.save_pretrained(save_directory)
         return
 
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
@@ -111,7 +110,7 @@ def save_peft_adapter(model: nn.Module, save_directory: Path) -> None:
     options = StateDictOptions(full_state_dict=True, cpu_offload=True, ignore_frozen_params=True)
     state_dict = get_model_state_dict(model, options=options)  # {} off the main rank
     if is_main_process():
-        peft_model.save_pretrained(save_directory, state_dict=state_dict)
+        model.save_pretrained(save_directory, state_dict=state_dict)
 
 
 def _fsdp_plugin(accelerator: "Accelerator") -> object:

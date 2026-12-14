@@ -11,9 +11,9 @@ from torch.nn import functional
 from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import EnvTransition, RobotObservation, TransitionKey
 from lerobot.processor import (
-    ActionProcessorStep,
     ComplementaryDataProcessorStep,
     ObservationProcessorStep,
+    PolicyActionProcessorStep,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
@@ -156,7 +156,7 @@ class LongWAMPrompt(ComplementaryDataProcessorStep):
 
 
 @ProcessorStepRegistry.register(name="longwam_action_clamp")
-class LongWAMActionClamp(ActionProcessorStep):
+class LongWAMActionClamp(PolicyActionProcessorStep):
     """Clamp normalized training actions; inference has no action input."""
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
@@ -173,7 +173,7 @@ class LongWAMActionClamp(ActionProcessorStep):
 
 @ProcessorStepRegistry.register(name="longwam_action_toggle")
 @dataclass
-class LongWAMActionToggle(ActionProcessorStep):
+class LongWAMActionToggle(PolicyActionProcessorStep):
     dimensions: list[int]
 
     def action(self, action: torch.Tensor) -> torch.Tensor:

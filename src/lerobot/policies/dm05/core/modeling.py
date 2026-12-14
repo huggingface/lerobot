@@ -1464,8 +1464,7 @@ class DM05ForCausalLM(DM05CorePreTrainedModel):
         **kwargs,
     ) -> Gemma3CausalLMOutputWithPast:
         """Training forward; LeRobot integration only uses flow-matching loss."""
-        if input_ids is None:
-            raise ValueError("forward requires input_ids.")
+        assert input_ids is not None, "forward requires input_ids."
         validate_action_prefill_pair(prefill_actions, action_prefill_len)
         batch_size = input_ids.shape[0]
 
