@@ -1367,6 +1367,31 @@ def test_a_move_names_its_observation_by_number(zenoh_endpoint, observation_id):
     assert held == 0.0
 
 
+def test_check_judges_a_live_episode_without_ending_it(zenoh_endpoint, tmp_path):
+    with running(toy_server(zenoh_endpoint, tmp_path)), RobotClient(zenoh_endpoint) as client:
+        client.start_episode("reach", seed=0, task_id=TOY_TASK)
+        client.move_joints({"x.pos": 0.5}, timeout_s=5)
+        checked = client.check()
+        moved = client.move_joints({"x.pos": 1.2}, timeout_s=5)  # the episode is still live
+        ended = client.end_episode(claim=True)
+
+    assert checked["verdict"] == {"success": False, "progress": 0.0, "source": "environment"}
+    assert checked["checks"] == {"progress": pytest.approx(0.5, abs=0.02)}  # the toy's own step metrics
+    assert moved["outcome"] == MoveOutcome.EPISODE_END and ended["verdict"]["success"]
+
+
+def test_check_of_an_unjudged_episode_is_unverified(zenoh_endpoint, tmp_path):
+    with running(toy_server(zenoh_endpoint, tmp_path)), RobotClient(zenoh_endpoint) as client:
+        with pytest.raises(ProtocolError) as error:
+            client.check()  # no episode yet
+        client.start_episode("reach", seed=0)
+        client.move_joints({"x.pos": 1.2}, timeout_s=5)
+        checked = client.check()
+
+    assert error.value.code is ErrorCode.INCOMPATIBLE
+    assert checked == {"verdict": {"success": None, "progress": None, "source": "unverified"}, "checks": {}}
+
+
 def test_a_real_robot_has_no_task_to_check(zenoh_endpoint):
     with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
         assert client.descriptor["task_id"] is None

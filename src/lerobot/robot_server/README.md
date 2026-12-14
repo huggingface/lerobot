@@ -198,6 +198,8 @@ The server decides the verdict (`_verdict`):
 - **The sim's own task**, started with its `task_id`: `success` is the environment's `is_success` and `progress` its reward, whatever the client claims (`source: "environment"`).
 - **Anything else**, free text on a simulated robot and every attempt on a real robot: `success` and `progress` are `None` (`source: "unverified"`). A real robot's dataset has no `success` column, so an unknown verdict is never written as a failure.
 
+`check` returns the verdict of the active episode and the sim's step metrics (`checks`, e.g. which of its task's conditions hold) without ending it (`_check`), so a client can test a claim of success while the episode is live. For an unjudged episode the verdict is unverified and `checks` is empty. Without an active episode, `check` is `INCOMPATIBLE`.
+
 The server never reads the task text. The `claim` is stored apart from the verdict. After the environment ends the episode, moves are rejected until `end_episode`.
 
 `end_episode` takes the `episode_id`. Every end (`_end_episode`) builds one result: the `episode_id`, the verdict, the claim, `ended_by` (`client`, `fault` or `session_closed`), `episode_index`, `frames` and `save_error`. The server keeps the last result with its session until the next `start_episode`. An `end_episode` for that episode returns it, so a client still gets the result after a fault ended the episode or after a lost reply, and the episode is saved once. Any other `episode_id` is `INCOMPATIBLE`. A save that raises sets `save_error`, leaves `episode_index` `None` and clears the episode buffer, so the next episode starts clean.
