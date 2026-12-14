@@ -397,10 +397,8 @@ def make_dataloaders(
                     f"sample {sampler_state['start_index']}"
                 )
     else:
-        if not isinstance(dataset, StreamingLeRobotDataset):
-            raise TypeError(
-                f"dataset.streaming=true requires a StreamingLeRobotDataset, got {type(dataset).__name__}."
-            )
+        # `make_dataset` builds a StreamingLeRobotDataset when `dataset.streaming` is set.
+        dataset = cast(StreamingLeRobotDataset, dataset)
         shuffle = True
         sampler = None
         # Each DataLoader worker owns a frame-balanced part of the rank's episodes, with its own
@@ -754,10 +752,12 @@ def train(cfg: TrainPipelineConfig) -> None:
     ema = EMA(accelerator.unwrap_model(policy), cfg.ema) if cfg.ema is not None else None
     if cfg.resume:
         resume_after_prepare(cfg, accelerator, policy, optimizer, lr_scheduler, ema)
-        if isinstance(train_sampler, EpisodeAwareSampler):  # map-style datasets, not streaming
+        if not cfg.dataset.streaming:
             # The prepared dataloader calls `sampler.set_epoch(iteration)` at the start of every pass and
             # `iteration` is not checkpointed, so start it at the epoch the sampler was restored to.
-            cast("DataLoaderShard", dataloader).set_epoch(train_sampler.state_dict()["epoch"])
+            # Map-style datasets always use an EpisodeAwareSampler (see `make_dataloaders`).
+            epoch = cast(EpisodeAwareSampler, train_sampler).state_dict()["epoch"]
+            cast("DataLoaderShard", dataloader).set_epoch(epoch)
 
     # --- auxiliaries (after the core assembly, per the construction-order contract) -------------
     sample_weighter = None
