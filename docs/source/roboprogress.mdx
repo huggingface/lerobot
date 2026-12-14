@@ -1,0 +1,217 @@
+# RoboProgress
+
+RoboProgress is a **general-purpose video-language robotic reward model** with coarse-to-fine spatio-temporal visual grounding. Given a trajectory video and a task description, it predicts dense, frame-level task progress (which can decrease when the robot fails), task-completion probability, manipulated-object bounding boxes, and the ongoing manipulation subtask.
+
+**Paper**: [RoboProgress: Dense Reward Prediction with Spatio-Temporal Reasoning](https://arxiv.org/abs/2612.10013)
+**Project**: [di.ens.fr/willow/research/roboprogress](https://www.di.ens.fr/willow/research/roboprogress/)
+**Original code**: [github.com/paulpacaud/roboprogress](https://github.com/paulpacaud/roboprogress)
+**Checkpoint**: [paulpacaud/RoboProgress-Qwen3VL-4B-lerobot](https://huggingface.co/paulpacaud/RoboProgress-Qwen3VL-4B-lerobot)
+
+## Overview
+
+RoboProgress builds on `Qwen/Qwen3-VL-4B-Instruct` and performs two causal backbone passes per clip:
+
+1. **Object grounding (`<|obj|>`)**: predicts the normalized `xyxy` bounding box of the manipulated object at each frame.
+2. **Multi-scale region zoom-in (`<|region|>`)**: crops the predicted object box and a `2.5×` context box, re-encodes them with the frozen vision tower, pools each to a `3×3` grid (`18` tokens per frame), adds region-type and box-coordinate embeddings, and injects them into the `<|region|>` token positions.
+3. **Subtask grounding (`<|subtask|>`)**: projects the hidden state into a 384-d semantic space aligned with 9 manipulation primitives (`fold`, `manipulate`, `pick`, `place`, `press`, `pull`, `push`, `slide`, `twist`).
+4. **Progress & success prediction (`<|prog_token|>`)**: predicts a categorical distribution over `10` uniformly-spaced progress bins in `[0, 1]` and a binary task-completion logit.
+
+The LeRobot integration is **inference-only** for off-the-shelf scoring and evaluation.
+
+## What the LeRobot Integration Covers
+
+- Standard `reward_model.type=roboprogress` configuration through LeRobot.
+- Qwen3-VL image and text preprocessing through `RoboProgressEncoderProcessorStep`.
+- LeRobot reward-model save/load APIs through `PreTrainedRewardModel`.
+- Typed, frame-level progress, success-probability, object-box, and subtask predictions through `predict_progress()`.
+- Offline dataset scoring through `lerobot-score` and `RoboProgressFrameScorer`.
+
+## Installation Requirements
+
+1. Install LeRobot following the [Installation Guide](./installation).
+2. Install the RoboProgress optional extra:
+
+```bash
+pip install -e ".[roboprogress]"
+```
+
+or, with `uv` from a source checkout:
+
+```bash
+uv sync --extra roboprogress
+```
+
+GPU inference (~10 GB VRAM in `bfloat16`) is recommended.
+
+## Model Inputs and Outputs
+
+In LeRobot datasets, the preprocessor reads:
+
+| Config field                         | Default                  | Meaning                                                                 |
+| ------------------------------------ | ------------------------ | ----------------------------------------------------------------------- |
+| `reward_model.image_key`             | `observation.images.top` | Camera/video observation used by RoboProgress                           |
+| `reward_model.task_key`              | `task`                   | Key in complementary data that stores the task string                   |
+| `reward_model.max_frames`            | `8`                      | Maximum number of frames passed to RoboProgress                         |
+| `reward_model.num_subsampled_frames` | `8`                      | Frames sampled from each prefix during offline `lerobot-score` runs     |
+| `reward_model.stride`                | `1`                      | Score every Nth frame and interpolate in between during `lerobot-score` |
+
+`predict_progress()` returns a `RoboProgressOutput` with per-frame tensors of shape `(batch_size, num_frames, ...)`:
+
+- `progress`: float32 task progress in `[0, 1]`.
+- `success_probability`: float32 sigmoid completion probabilities in `[0, 1]`.
+- `object_box`: float32 normalized `xyxy` boxes `(batch_size, num_frames, 4)`.
+- `subtask_scores`: float32 cosine similarities against the 9 manipulation primitives.
+- `subtask_indices`: int64 indices into `ROBOPROGRESS_SUBTASK_PRIMITIVES`.
+
+## Usage
+
+### Load the Reward Model Directly
+
+```python
+from lerobot.rewards.roboprogress import RoboProgressRewardModel
+
+reward_model = RoboProgressRewardModel.from_pretrained(
+    "paulpacaud/RoboProgress-Qwen3VL-4B-lerobot",
+    cli_overrides=["--device=cuda"],
+)
+```
+
+### Encode Frames and Compute a Reward
+
+For a direct Python call, provide frames as `uint8` arrays with shape `(T, H, W, C)` and a task string:
+
+```python
+import torch
+
+from lerobot.rewards.roboprogress.modeling_roboprogress import ROBOPROGRESS_FEATURE_PREFIX
+from lerobot.rewards.roboprogress.processor_roboprogress import RoboProgressEncoderProcessorStep
+
+# frames: np.ndarray, shape (T, H, W, C), dtype uint8
+# task: str
+encoder = RoboProgressEncoderProcessorStep(
+    base_model_id=reward_model.config.base_model_id,
+    max_frames=reward_model.config.max_frames,
+    region_tokens_per_frame=reward_model.config.region_tokens_per_frame,
+)
+
+encoded = encoder.encode_samples([(frames, task)])
+batch = {
+    f"{ROBOPROGRESS_FEATURE_PREFIX}{key}": (
+        value.to(reward_model.config.device) if isinstance(value, torch.Tensor) else value
+    )
+    for key, value in encoded.items()
+}
+
+reward_model.eval()
+with torch.inference_mode():
+    prediction = reward_model.predict_progress(batch)
+last_frame_progress = prediction.progress[:, -1]
+last_frame_success = prediction.success_probability[:, -1]
+```
+
+### Use the Reward Factory
+
+```python
+import torch
+
+from lerobot.rewards import make_reward_model, make_reward_model_config, make_reward_pre_post_processors
+
+cfg = make_reward_model_config(
+    "roboprogress",
+    pretrained_path="paulpacaud/RoboProgress-Qwen3VL-4B-lerobot",
+    device="cuda",
+    image_key="observation.images.top",
+)
+reward_model = make_reward_model(cfg)
+preprocessor, _ = make_reward_pre_post_processors(cfg)
+
+reward_model.eval()
+with torch.inference_mode():
+    encoded = preprocessor(batch)
+    prediction = reward_model.predict_progress(encoded)
+last_frame_progress = prediction.progress[:, -1]
+last_frame_success = prediction.success_probability[:, -1]
+```
+
+### Score a LeRobot Dataset
+
+```bash
+uv sync --extra dataset --extra roboprogress
+
+uv run lerobot-score \
+    --repo_id=lerobot/libero_10_image \
+    --root=/path/to/local/dataset \
+    --reward_model.path=paulpacaud/RoboProgress-Qwen3VL-4B-lerobot \
+    --reward_model.image_key=observation.images.image \
+    --reward_model.device=cuda \
+    --batch_size=8
+```
+
+The default dataset score, named `roboprogress`, contains:
+
+- `roboprogress.progress`
+- `roboprogress.success_probability`
+- `roboprogress.subtask`
+
+For RA-BC weighting, select the progress signal explicitly:
+
+```yaml
+sample_weighting:
+  type: rabc
+  score_name: roboprogress
+  signal_name: roboprogress.progress
+```
+
+## Configuration Notes
+
+### Backbone and Vocabulary
+
+The published checkpoint uses a `Qwen/Qwen3-VL-4B-Instruct` backbone (`Qwen3VLModel`, without `lm_head`). RoboProgress adds eight special tokens to the tokenizer in a fixed order:
+
+```text
+<|split_token|>
+<|reward_token|>
+<|pref_token|>
+<|sim_token|>
+<|prog_token|>
+<|obj|>
+<|subtask|>
+<|region|>
+```
+
+Each frame is followed by `<|obj|>`, 18 copies of `<|region|>`, `<|subtask|>`, and `<|prog_token|>`. The LeRobot config stores a serialized `vlm_config` with the post-resize vocabulary (`151669 + 8 = 151677`) so the model reloads directly from `config.json` without downloading the base Qwen weights first.
+
+### Grounding, Progress, and Success Predictions
+
+- **Object box & region zoom-in**: Pass 1 reads `<|obj|>` to predict a normalized `xyxy` box. The box crop and a `2.5×` context crop are re-encoded by the vision tower, average-pooled to `3×3` grids, combined with learned region-type and box-coordinate embeddings, and injected at `<|region|>` for Pass 2.
+- **Subtask grounding**: Pass 2 projects `<|subtask|>` to a normalized 384-d vector and scores it by cosine similarity against the 9 frozen `all-MiniLM-L6-v2` primitive embeddings stored in the checkpoint's `primitive_embeddings` buffer.
+- **Progress & success**: Pass 2 reads `<|prog_token|>` to predict logits over `progress_discrete_bins=10` uniformly spaced bin centers in `[0, 1]` (decoded via softmax expectation) and a binary completion logit (decoded via `sigmoid`).
+
+## Limitations
+
+- The current LeRobot integration is inference-only; training is not implemented in `lerobot-train`.
+- RoboProgress operates on single-view RGB observations and does not use proprioceptive state.
+
+## References
+
+- [RoboProgress paper](https://arxiv.org/abs/2612.10013)
+- [RoboProgress project page](https://www.di.ens.fr/willow/research/roboprogress/)
+- [Original RoboProgress code](https://github.com/paulpacaud/roboprogress)
+- [LeRobot RoboProgress-4B checkpoint](https://huggingface.co/paulpacaud/RoboProgress-Qwen3VL-4B-lerobot)
+- [Original RoboProgress-4B checkpoint](https://huggingface.co/paulpacaud/RoboProgress-Qwen3VL-4B)
+- [Qwen3-VL-4B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct)
+
+## Citation
+
+```bibtex
+@article{pacaud2026roboprogress,
+  title={RoboProgress: Dense Reward Prediction with Spatio-Temporal Reasoning},
+  author={Pacaud, Paul and B{\"o}hle, Moritz and Marrie, Juliette and Lopetegui Gonzalez, Javier Alejandro and Schmid, Cordelia and Chen, Shizhe},
+  journal={arXiv preprint arXiv:2612.10013},
+  year={2026}
+}
+```
+
+## License
+
+This LeRobot integration follows the **Apache 2.0 License** used by LeRobot and the upstream RoboProgress repository.

@@ -43,21 +43,24 @@ Follow the [Installation Guide](./installation), then install the dataset extra 
 uv sync --extra dataset --extra robometer
 ```
 
-Replace `--extra robometer` with `--extra topreward` or `--extra sarm` for the other models. See [RoboMeter](./robometer), [TOPReward](./topreward), and [SARM](./sarm) for model requirements and checkpoints. GPU inference is recommended.
+Replace `--extra robometer` with `--extra roboprogress`, `--extra topreward`, or `--extra sarm` for the other models. See [RoboMeter](./robometer), [RoboProgress](./roboprogress), [TOPReward](./topreward), and [SARM](./sarm) for model requirements and checkpoints. GPU inference is recommended.
 
 ## What Scoring Produces
 
 Each model writes its signals to one score file:
 
-| Model     | Default score name | Signal                          | Meaning                                                                                        |
-| --------- | ------------------ | ------------------------------- | ---------------------------------------------------------------------------------------------- |
-| RoboMeter | `robometer`        | `robometer.progress`            | Task progress for the prefix ending at this frame.                                             |
-| RoboMeter | `robometer`        | `robometer.success_probability` | Success probability for the prefix ending at this frame.                                       |
-| TOPReward | `topreward`        | `topreward.progress`            | Task log-probability, min-max normalized per episode and interpolated between scored prefixes. |
-| SARM      | `sarm`             | `sarm.sparse_progress`          | Progress from the sparse head, using a window around this frame.                               |
-| SARM      | `sarm`             | `sarm.dense_progress`           | Progress from the dense head, available for dual-head models.                                  |
-| SARM      | `sarm`             | `sarm.sparse_stage`             | Most likely subtask from the sparse head, as an index into the signal's `labels`.              |
-| SARM      | `sarm`             | `sarm.dense_stage`              | Most likely subtask from the dense head, as an index into the signal's `labels`.               |
+| Model        | Default score name | Signal                             | Meaning                                                                                        |
+| ------------ | ------------------ | ---------------------------------- | ---------------------------------------------------------------------------------------------- |
+| RoboMeter    | `robometer`        | `robometer.progress`               | Task progress for the prefix ending at this frame.                                             |
+| RoboMeter    | `robometer`        | `robometer.success_probability`    | Success probability for the prefix ending at this frame.                                       |
+| RoboProgress | `roboprogress`     | `roboprogress.progress`            | Task progress for the prefix ending at this frame.                                             |
+| RoboProgress | `roboprogress`     | `roboprogress.success_probability` | Success probability for the prefix ending at this frame.                                       |
+| RoboProgress | `roboprogress`     | `roboprogress.subtask`             | Most likely manipulation primitive, as an index into the signal's `labels`.                    |
+| TOPReward    | `topreward`        | `topreward.progress`               | Task log-probability, min-max normalized per episode and interpolated between scored prefixes. |
+| SARM         | `sarm`             | `sarm.sparse_progress`             | Progress from the sparse head, using a window around this frame.                               |
+| SARM         | `sarm`             | `sarm.dense_progress`              | Progress from the dense head, available for dual-head models.                                  |
+| SARM         | `sarm`             | `sarm.sparse_stage`                | Most likely subtask from the sparse head, as an index into the signal's `labels`.              |
+| SARM         | `sarm`             | `sarm.dense_stage`                 | Most likely subtask from the dense head, as an index into the signal's `labels`.               |
 
 All signals are dense float32 values. The progress and success signals have a semantic range of `[0, 1]`. SARM writes the heads selected by `--reward_model.head_mode`, and a head's stage signal only when that head has several subtasks; failed predictions can produce NaN values.
 
@@ -80,6 +83,20 @@ uv run lerobot-score \
     --reward_model.path=lerobot/Robometer-4B \
     --reward_model.image_key=observation.images.image \
     --reward_model.device=cuda
+```
+
+### RoboProgress
+
+Score a dataset with the published RoboProgress checkpoint:
+
+```bash
+uv run lerobot-score \
+    --repo_id=lerobot/libero_10_image \
+    --root=/path/to/local/dataset \
+    --reward_model.path=paulpacaud/RoboProgress-Qwen3VL-4B-lerobot \
+    --reward_model.image_key=observation.images.image \
+    --reward_model.device=cuda \
+    --batch_size=8
 ```
 
 ### TOPReward
@@ -148,13 +165,13 @@ For checkpoint-based runs, pass commit hashes through `--revision` and `--reward
 
 Model-specific scoring options are fields of each reward model's config, so they are set with `--reward_model.<field>` like any other model setting and saved with checkpoints like the rest of the config. Options that change the score's values are recorded in its provenance. `--batch_size` is a `lerobot-score` option instead: it changes speed and memory use, not the values.
 
-| Flag                                   | Model           | Default  | Description                                                                      |
-| -------------------------------------- | --------------- | -------- | -------------------------------------------------------------------------------- |
-| `--batch_size`                         | RoboMeter, SARM | `32`     | Number of predictions computed together; lower it if the GPU runs out of memory. |
-| `--reward_model.num_subsampled_frames` | RoboMeter       | `4`      | Frames sampled from the prefix ending at each target frame.                      |
-| `--reward_model.num_samples`           | TOPReward       | `15`     | Evenly spaced prefixes to score per episode; shorter episodes use every prefix.  |
-| `--reward_model.head_mode`             | SARM            | `sparse` | Heads to score: `sparse`, `dense`, or `both`.                                    |
-| `--reward_model.stride`                | SARM            | `1`      | Evaluate every Nth frame and interpolate between valid predictions.              |
+| Flag                                   | Model                         | Default   | Description                                                                      |
+| -------------------------------------- | ----------------------------- | --------- | -------------------------------------------------------------------------------- |
+| `--batch_size`                         | RoboMeter, RoboProgress, SARM | `32`      | Number of predictions computed together; lower it if the GPU runs out of memory. |
+| `--reward_model.num_subsampled_frames` | RoboMeter, RoboProgress       | `4` / `8` | Frames sampled from the prefix ending at each target frame.                      |
+| `--reward_model.num_samples`           | TOPReward                     | `15`      | Evenly spaced prefixes to score per episode; shorter episodes use every prefix.  |
+| `--reward_model.head_mode`             | SARM                          | `sparse`  | Heads to score: `sparse`, `dense`, or `both`.                                    |
+| `--reward_model.stride`                | RoboProgress, SARM            | `1`       | Evaluate every Nth frame and interpolate between valid predictions.              |
 
 ## Resume or Replace Scores
 

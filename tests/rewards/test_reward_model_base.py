@@ -64,6 +64,7 @@ def test_reward_model_config_lookup():
     ("name", "module_path", "class_name"),
     [
         ("reward_classifier", "lerobot.rewards.classifier.modeling_classifier", "Classifier"),
+        ("roboprogress", "lerobot.rewards.roboprogress.modeling_roboprogress", "RoboProgressRewardModel"),
         ("sarm", "lerobot.rewards.sarm.modeling_sarm", "SARMRewardModel"),
         ("topreward", "lerobot.rewards.topreward.modeling_topreward", "TOPRewardModel"),
     ],
@@ -160,6 +161,16 @@ def _robometer_config(**kwargs):
     )
 
 
+def _roboprogress_config(**kwargs):
+    from lerobot.rewards.roboprogress import RoboProgressConfig
+
+    return RoboProgressConfig(
+        device="cpu",
+        vlm_config={"model_type": "fake", "text_config": {"hidden_size": 8, "vocab_size": 10}},
+        **kwargs,
+    )
+
+
 def _sarm_config(**kwargs):
     from lerobot.rewards.sarm import SARMConfig
 
@@ -176,10 +187,11 @@ def _topreward_config(**kwargs):
     ("make_config", "scoring_options"),
     [
         (_robometer_config, {"num_subsampled_frames": 2}),
+        (_roboprogress_config, {"num_subsampled_frames": 4, "stride": 3}),
         (_sarm_config, {"head_mode": "both", "stride": 5}),
         (_topreward_config, {"num_samples": 3}),
     ],
-    ids=["robometer", "sarm", "topreward"],
+    ids=["robometer", "roboprogress", "sarm", "topreward"],
 )
 def test_saved_reward_model_configs_keep_scoring_options(tmp_path, make_config, scoring_options):
     make_config(**scoring_options).save_pretrained(tmp_path)
@@ -806,9 +818,17 @@ def test_reward_checkpoint_consent_is_runtime_only(tmp_path, trust_remote_code):
     [
         ("topreward.modeling_topreward", "TOPRewardModel", "Qwen3VLForConditionalGeneration", "topreward"),
         ("robometer.modeling_robometer", "RobometerRewardModel", "AutoModelForImageTextToText", "robometer"),
+        (
+            "roboprogress.modeling_roboprogress",
+            "RoboProgressRewardModel",
+            "AutoModelForImageTextToText",
+            "roboprogress",
+        ),
         ("topreward.processor_topreward", "TOPRewardEncoderProcessorStep", "AutoProcessor", None),
         ("robometer.processor_robometer", "RobometerEncoderProcessorStep", "AutoProcessor", None),
+        ("roboprogress.processor_roboprogress", "RoboProgressEncoderProcessorStep", "AutoProcessor", None),
         ("robometer.configuration_robometer", "RobometerConfig", "AutoConfig", None),
+        ("roboprogress.configuration_roboprogress", "RoboProgressConfig", "AutoConfig", None),
         ("classifier.modeling_classifier", "Classifier", "AutoModel", "reward_classifier"),
     ],
 )
@@ -839,7 +859,11 @@ def test_reward_loaders_require_caller_consent(
         if config_type is None:
             constructor(trust_remote_code=trust_remote_code)
         else:
-            kwargs = {"vlm_config": {"text_config": {"vocab_size": 10}}} if config_type == "robometer" else {}
+            kwargs = (
+                {"vlm_config": {"text_config": {"vocab_size": 10}}}
+                if config_type in {"robometer", "roboprogress"}
+                else {}
+            )
             config = RewardModelConfig.get_choice_class(config_type)(
                 device="cpu", pretrained_path=None, trust_remote_code=trust_remote_code, **kwargs
             )
