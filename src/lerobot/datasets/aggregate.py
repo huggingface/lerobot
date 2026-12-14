@@ -842,5 +842,5 @@ def finalize_aggregation(
     write_info(aggr_meta.info, aggr_meta.root)
 
     logger.info("write stats")
-    aggr_meta.stats = aggregate_stats([m.stats for m in all_metadata])
+    aggr_meta.stats = aggregate_stats([m.stats for m in all_metadata], aggr_meta.features)
     write_stats(aggr_meta.stats, aggr_meta.root)
