@@ -1013,13 +1013,19 @@ class RobotServer:
     def _start_episode(self, task: Any, seed: Any, task_id: Any, reset: Any = True) -> dict[str, Any]:
         """Start an episode: reset a sim robot (to `seed` if given) and record an attempt at `task`.
 
-        The episode is judged only if `task_id` names the sim's own task. The server never reads `task`. Without
+        The episode is judged only if `task_id` names the sim's own task. The server never reads `task`. A judged
+        episode may leave `task` out: it then takes the instruction the sim's environment gives its own task. Without
         `reset`, a sim robot continues from where the last episode left it, unjudged: its checker judges a task
         from a reset only. A sim continues only while its environment has not ended its episode, since an
         environment is not stepped past its end.
         """
-        if not isinstance(task, str) or not task:
-            raise ProtocolError(ErrorCode.MALFORMED, "start_episode needs a task description")
+        if task is None and task_id is None:
+            raise ProtocolError(
+                ErrorCode.MALFORMED,
+                "start_episode needs a task description, or the sim's task_id to use its own",
+            )
+        if task is not None and (not isinstance(task, str) or not task):
+            raise ProtocolError(ErrorCode.MALFORMED, "The task description must be non-empty text")
         if seed is not None and (type(seed) is not int or seed < 0):
             raise ProtocolError(ErrorCode.MALFORMED, "seed must be a non-negative integer")
         if task_id is not None and (not isinstance(task_id, str) or not task_id):
@@ -1078,6 +1084,8 @@ class RobotServer:
         self._target = self._held_state()
         if reset:
             self._fresh_from = self._observation_id
+        if task is None:
+            task = self._sim_instruction()
         self._task, self._task_id = task, task_id
         self._episode_id = uuid.uuid4().hex
         self._ended = None  # an older episode's result is no longer returned
@@ -1090,6 +1098,7 @@ class RobotServer:
             "recording": self.dataset is not None,
             "reset": reset,
             "scene": scene,
+            "task": task,
             "task_id": task_id,
         }
 
@@ -1106,6 +1115,16 @@ class RobotServer:
             "task_id": self.robot.task_id,
             "seed": seed,
         }
+
+    def _sim_instruction(self) -> str:
+        """Return the instruction the sim's environment gives its own task, from the step of its last reset."""
+        from lerobot.robots.sim_robot import SimRobot
+
+        # Only a judged episode leaves its task out, and it is on a sim that has just reset.
+        latest = self.robot.latest if isinstance(self.robot, SimRobot) else None
+        if latest is None or not latest.task[0]:
+            raise ProtocolError(ErrorCode.EXECUTION, "The sim gave no instruction for its task: pass a task")
+        return latest.task[0]
 
     def _sim_task_id(self) -> str | None:
         """Return the task a sim robot judges, as `<suite>/<task ID>`. None for a real robot, which has no checker."""
