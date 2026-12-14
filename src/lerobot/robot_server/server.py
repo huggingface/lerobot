@@ -793,7 +793,7 @@ class RobotServer:
         return reply
 
     def _stale_plan(self, observation_id: Any) -> dict[str, Any] | None:
-        """Reject a move planned on an observation from before the last stop or reset, or return None.
+        """Reject a move planned on an observation from before the last stop or reset, or not made yet, or return None.
 
         A move without `observation_id` is not checked.
         """
@@ -801,6 +801,11 @@ class RobotServer:
             return None
         if type(observation_id) is not int or observation_id < 0:
             return _rejected("observation_id must be a non-negative integer")
+        if observation_id > self._observation_id:
+            return _rejected(
+                f"Observation {observation_id} is not made yet: the latest is {self._observation_id}. Plan from an "
+                "observation this server returned"
+            )
         if observation_id < self._fresh_from:
             return _rejected(
                 f"Planned on observation {observation_id}, before the last stop or reset: observe again and plan "

@@ -172,7 +172,7 @@ The policy runs on the control thread through `SyncInferenceEngine`, one action 
 
 `stop` ends the active move or run with `cancelled`, observes, and replies `{"cancelled": bool, "observation_id": int}`. The robot holds the last target sent: it does not slow down along the path.
 
-A move or run may carry the `observation_id` it was planned on (`_stale_plan`). The server rejects it if a stop or a reset came after that observation: the first observation after the last `stop` or `start_episode` with `reset` is the oldest a move may be planned on. A `stop` that arrives before a move planned on an older observation therefore leaves that move unrun, whatever order the client's threads send them in. A move without `observation_id` is not checked. A continued episode (`reset` false) keeps the world, so it does not invalidate plans.
+A move or run may carry the `observation_id` it was planned on (`_stale_plan`). The server rejects it if a stop or a reset came after that observation: the first observation after the last `stop` or `start_episode` with `reset` is the oldest a move may be planned on. A `stop` that arrives before a move planned on an older observation therefore leaves that move unrun, whatever order the client's threads send them in. It also rejects an `observation_id` the server has not made yet. A move without `observation_id` is not checked. A continued episode (`reset` false) keeps the world, so it does not invalidate plans.
 
 ## 6. Episodes and recording
 
