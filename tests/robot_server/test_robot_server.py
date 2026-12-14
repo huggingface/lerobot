@@ -1118,3 +1118,86 @@ def test_a_driver_that_clamps_keeps_requested_sent_and_measured_apart(zenoh_endp
         assert reply["state"]["a.pos"] == 1.0  # where the joint is
     recorded = LeRobotDataset("local/attempts", root=root)
     assert float(recorded[recorded.num_frames - 1]["action"][0]) == 1.0
+
+
+def toy_server(endpoint: str, tmp_path, max_episode_steps: int = 1000) -> RobotServerConfig:
+    """The toy sim, taking position targets, with limits past x = 1, where it succeeds and ends the episode."""
+    limits = {joint: replace(limit, min=-1.5, max=1.5) for joint, limit in TOY_LIMITS.items()}
+    env = replace(TOY, max_episode_steps=max_episode_steps)
+    robot = SimRobotConfig(env=env, calibration_dir=tmp_path)
+    return make_config(endpoint, robot=robot, limits=limits, fps=TOY_FPS)
+
+
+# Where the toy starts for seed 0, and the steps of one control tick at the toy's max_velocity of 1.
+TOY_START = np.random.default_rng(0).uniform(-0.1, 0.1, 2).astype(np.float32)
+TOY_TICK = 1.0 / TOY_FPS
+
+
+def ramp(goal: float) -> list[float]:
+    """x targets from the toy's start to `goal`, one tick at most apart, ending exactly on it."""
+    steps = math.ceil((goal - float(TOY_START[0])) / TOY_TICK)
+    return [float(x) for x in np.linspace(float(TOY_START[0]), goal, steps + 1)[1:]]
+
+
+@pytest.mark.parametrize(
+    "goal, max_episode_steps, outcome",
+    [
+        (1.0, 1000, RunOutcome.EPISODE_END),  # the last action succeeds
+        (0.5, len(ramp(0.5)), RunOutcome.EPISODE_END),  # the last action hits the episode's step limit
+        (0.5, 1000, RunOutcome.TIME_LIMIT),  # the last action ends nothing
+    ],
+)
+def test_the_last_action_of_a_policy_run_decides_its_outcome_and_state(
+    zenoh_endpoint, tmp_path, goal, max_episode_steps, outcome
+):
+    targets = ramp(goal)
+    with (
+        running(toy_server(zenoh_endpoint, tmp_path, max_episode_steps)) as server,
+        RobotClient(zenoh_endpoint) as client,
+    ):
+        client.start_episode("reach", seed=0)
+        # A policy whose run ends with its last action on `goal`.
+        queue = [{"x.pos": x, "y.pos": float(TOY_START[1])} for x in targets]
+        server.policy = SimpleNamespace(reset=lambda: None, set_task=lambda task: None)
+        server._policy_target = lambda: queue.pop(0)
+        result = client.run_policy("reach", max_s=len(targets) / TOY_FPS)
+        ended = client.end_episode()
+
+    assert result["status"] == MoveStatus.COMPLETED and result["outcome"] == outcome
+    assert result["steps"] == len(targets)
+    # The reply describes the state after the last action, not the one before it.
+    assert result["state"]["x.pos"] == pytest.approx(goal)
+    assert ended["verdict"]["success"] is (goal >= 1.0)
+
+
+@pytest.mark.parametrize(
+    "goal, max_episode_steps, outcome",
+    [
+        (1.0, 1000, MoveOutcome.EPISODE_END),  # the last trajectory point succeeds
+        (0.5, len(ramp(0.5)), MoveOutcome.EPISODE_END),  # the last trajectory point hits the step limit
+        (0.5, 1000, MoveOutcome.REACHED),
+    ],
+)
+def test_the_last_action_of_a_move_decides_its_outcome_and_state(
+    zenoh_endpoint, tmp_path, goal, max_episode_steps, outcome
+):
+    from lerobot.datasets import LeRobotDataset
+
+    root = tmp_path / "attempts"
+    dataset = DatasetRecordConfig(
+        repo_id="local/attempts", root=root, video=False, push_to_hub=False, no_stamp=True
+    )
+    config = replace(toy_server(zenoh_endpoint, tmp_path, max_episode_steps), dataset=dataset)
+    with running(config), RobotClient(zenoh_endpoint) as client:
+        client.start_episode("reach", seed=0)
+        moved = client.move_joints({"x.pos": goal}, timeout_s=5)
+        ended = client.end_episode()
+
+    assert moved["status"] == MoveStatus.COMPLETED and moved["outcome"] == outcome
+    assert moved["state"]["x.pos"] == pytest.approx(goal)
+    if outcome == MoveOutcome.EPISODE_END:
+        # The final observation is not a training frame: each frame pairs an observation with the action after it.
+        assert moved["frame_index"] is None
+        assert ended["frames"] == len(ramp(goal))
+        xs = [float(frame["observation.state"][0]) for frame in LeRobotDataset("local/attempts", root=root)]
+        assert xs[-1] < goal
