@@ -227,10 +227,13 @@ class RobotClient:
         """
         return self._session_request("stop", {})
 
-    def start_episode(self, task: str, seed: int | None = None, task_id: str | None = None) -> dict[str, Any]:
+    def start_episode(
+        self, task: str, seed: int | None = None, task_id: str | None = None, reset: bool = True
+    ) -> dict[str, Any]:
         """Start an attempt at `task`. A sim robot resets, and a recording server records every control step.
 
-        Reset a real scene by hand before calling this.
+        Reset a real scene by hand before calling this, or pass `reset=False` to go on from where the last
+        episode left it.
 
         Args:
             task (`str`):
@@ -240,13 +243,19 @@ class RobotClient:
             task_id (`str`, *optional*):
                 The sim's own task, as the descriptor's `task_id` gives it, when the attempt is at that task. Only
                 then does the sim judge the attempt. A sim that records episodes requires it. Sim robots only.
+            reset (`bool`, *optional*, defaults to `True`):
+                Whether the scene starts afresh. With `False`, a sim robot keeps its world as the last episode
+                left it, takes no `seed` or `task_id`, and the attempt is never judged. A sim refuses it once its
+                environment has ended its episode, and when it records episodes.
 
         Returns:
             `dict`: The `episode_id`, which `end_episode` sends back, the `episode_index`, whether it is
-            `recording`, for a sim robot the `scene` it reset to (environment, task ID and seed), and the
-            `task_id` the attempt is judged on, or `None`.
+            `recording`, whether it `reset`, for a reset sim robot the `scene` it reset to (environment, task ID
+            and seed), and the `task_id` the attempt is judged on, or `None`.
         """
-        started = self._session_request("start_episode", {"task": task, "seed": seed, "task_id": task_id})
+        started = self._session_request(
+            "start_episode", {"task": task, "seed": seed, "task_id": task_id, "reset": reset}
+        )
         self._episode_id = started["episode_id"]
         return started
 

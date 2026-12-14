@@ -174,11 +174,13 @@ The policy runs on the control thread through `SyncInferenceEngine`, one action 
 
 ## 6. Episodes and recording
 
-`start_episode(task, seed, task_id)` is refused while an episode or a move is active. A `seed` is refused on a real robot. A `task_id` must name the sim's own task, the descriptor's `task_id` (`<suite>/<task ID>`); a real robot has none. A recording sim requires it, so its dataset holds only judged episodes. The server then:
+`start_episode(task, seed, task_id, reset)` is refused while an episode or a move is active. A `seed` is refused on a real robot. A `task_id` must name the sim's own task, the descriptor's `task_id` (`<suite>/<task ID>`); a real robot has none. A recording sim requires it, so its dataset holds only judged episodes. The server then:
 
-1. resets a simulated robot through `robots.utils.start_episode`, to the seed if given;
+1. resets a simulated robot through `robots.utils.start_episode`, to the seed if given, unless `reset` is false;
 2. observes, and sets the target to the measured state;
-3. returns a new `episode_id`, the `task_id` the attempt is judged on, and the `scene` for a simulated robot: environment, task ID and seed.
+3. returns a new `episode_id`, `reset`, the `task_id` the attempt is judged on, and the `scene` a simulated robot reset to: environment, task ID and seed.
+
+With `reset` false, a simulated robot continues from where the last episode left it, so an interactive session can give it one task after another. A continued episode is never judged: the checker judges its task from a reset only, so it takes no `task_id` and no `seed`, and a recording sim refuses it. It is also refused once the environment has ended its episode (terminated or truncated): an environment is not stepped past its end. The environment's step limit keeps counting across continued episodes. A real robot never resets, so `reset` only records what the client asked for.
 
 While an episode is active and a dataset is configured, every step adds one frame: the observation, the action `send_action` returned, the task, and for a simulated robot `success` set to false. Frame _k_ is written when frame _k + 1_ arrives. The last frame waits for `end_episode`, which writes the verdict on it and saves the episode. An episode with no frame is cleared instead. A reply's `frame_index` is the frame that holds its observation.
 

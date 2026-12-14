@@ -730,7 +730,9 @@ class RobotServer:
             self._end_move({"status": MoveStatus.CANCELLED, "reason": "Stopped by the client"})
             return message.reply(MessageType.ACK, {"cancelled": moving})
         if operation == "start_episode":
-            started = self._start_episode(body.get("task"), body.get("seed"), body.get("task_id"))
+            started = self._start_episode(
+                body.get("task"), body.get("seed"), body.get("task_id"), body.get("reset", True)
+            )
             return message.reply(MessageType.ACK, started)
         if operation == "end_episode":
             return message.reply(
@@ -977,10 +979,13 @@ class RobotServer:
                     result["error_m"] = round(error, 4)
         self._send(query, request.reply(MessageType.ACK, result))
 
-    def _start_episode(self, task: Any, seed: Any, task_id: Any) -> dict[str, Any]:
+    def _start_episode(self, task: Any, seed: Any, task_id: Any, reset: Any = True) -> dict[str, Any]:
         """Start an episode: reset a sim robot (to `seed` if given) and record an attempt at `task`.
 
-        The episode is judged only if `task_id` names the sim's own task. The server never reads `task`.
+        The episode is judged only if `task_id` names the sim's own task. The server never reads `task`. Without
+        `reset`, a sim robot continues from where the last episode left it, unjudged: its checker judges a task
+        from a reset only. A sim continues only while its environment has not ended its episode, since an
+        environment is not stepped past its end.
         """
         if not isinstance(task, str) or not task:
             raise ProtocolError(ErrorCode.MALFORMED, "start_episode needs a task description")
@@ -988,7 +993,23 @@ class RobotServer:
             raise ProtocolError(ErrorCode.MALFORMED, "seed must be a non-negative integer")
         if task_id is not None and (not isinstance(task_id, str) or not task_id):
             raise ProtocolError(ErrorCode.MALFORMED, "task_id must be a non-empty string")
+        if not isinstance(reset, bool):
+            raise ProtocolError(ErrorCode.MALFORMED, "reset must be true or false")
         checked = self._sim_task_id()
+        if not reset:
+            if seed is not None:
+                raise ProtocolError(
+                    ErrorCode.INCOMPATIBLE, "A continued episode keeps the scene: start without seed"
+                )
+            if task_id is not None or (checked is not None and self.dataset is not None):
+                raise ProtocolError(
+                    ErrorCode.INCOMPATIBLE,
+                    "A sim judges and records its task from a reset only: start with reset",
+                )
+            if episode_ended(self.robot):
+                raise ProtocolError(
+                    ErrorCode.INCOMPATIBLE, "The sim ended its last episode: start with a reset"
+                )
         if task_id is not None and checked is None:
             raise ProtocolError(ErrorCode.INCOMPATIBLE, "This robot has no checker: start without task_id")
         if task_id is not None and task_id != checked:
@@ -998,7 +1019,7 @@ class RobotServer:
                 ErrorCode.INCOMPATIBLE,
                 f"This sim records only judged episodes: start with task_id={checked!r}",
             )
-        scene = self._scene(seed)
+        scene = self._scene(seed) if reset else None
         if seed is not None and scene is None:
             raise ProtocolError(
                 ErrorCode.INCOMPATIBLE, "Only a sim robot resets to a seed: reset a real scene by hand"
@@ -1012,7 +1033,8 @@ class RobotServer:
         if self.fault is not None:
             raise ProtocolError(ErrorCode.EXECUTION, self.fault)
         # A sim robot resets; a real scene is reset by hand before this call.
-        start_episode(self.robot, seed)
+        if reset:
+            start_episode(self.robot, seed)
         self._observe()
         outside = self._outside_limits()
         if outside is not None:
@@ -1030,6 +1052,7 @@ class RobotServer:
             "episode_id": self._episode_id,
             "episode_index": index,
             "recording": self.dataset is not None,
+            "reset": reset,
             "scene": scene,
             "task_id": task_id,
         }
