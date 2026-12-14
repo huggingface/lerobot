@@ -75,7 +75,7 @@ else:
 from lerobot.configs import PreTrainedConfig
 from lerobot.lerobot_types import BboxAnswer, Detection, PolicyOutput, PolicyPrediction
 from lerobot.optim import OptimizerParams
-from lerobot.utils.constants import ACTION
+from lerobot.utils.constants import ACTION, PREDICTION
 from lerobot.utils.device_utils import resolve_safetensors_device
 
 from ..checkpoint import SafetensorsCheckpoint
@@ -1688,8 +1688,7 @@ class G05NativeBackend(nn.Module):
                 positions=positions[..., :prefix],
             )
         loss = sum(loss_dict.values())
-        if not isinstance(loss, Tensor):
-            raise ValueError("G0.5 training computed no loss term.")
+        assert isinstance(loss, Tensor), "G0.5 training computed no loss term."
         return loss, loss_dict
 
 
@@ -1983,7 +1982,7 @@ class G05Policy(PreTrainedPolicy):
         if not self._action_queue:
             output = self.predict_action_chunk(batch, **kwargs)
             chunk, prediction = (
-                (output, None) if isinstance(output, Tensor) else (output["action"], output.get("prediction"))
+                (output, None) if isinstance(output, Tensor) else (output[ACTION], output.get(PREDICTION))
             )
             if chunk.ndim != 3:
                 raise ValueError(f"G0.5 action chunk must be [B,T,D], got {tuple(chunk.shape)}.")
