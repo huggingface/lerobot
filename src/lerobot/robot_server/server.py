@@ -741,6 +741,8 @@ class RobotServer:
                 body.get("task"), body.get("seed"), body.get("task_id"), body.get("reset", True)
             )
             return message.reply(MessageType.ACK, started)
+        if operation == "check":
+            return message.reply(MessageType.ACK, self._check())
         if operation == "end_episode":
             return message.reply(
                 MessageType.ACK, self._finish_episode(body.get("episode_id"), body.get("claim"))
@@ -1170,6 +1172,23 @@ class RobotServer:
             return result
         result.update(episode_index=index, frames=self._frames + 1)
         return result
+
+    def _check(self) -> dict[str, Any]:
+        """Return the active episode's verdict and the sim's step metrics (`checks`), without ending it.
+
+        A client checks a claim of success while the episode is still live. `checks` are the metrics the
+        environment reports for its task, e.g. which of its conditions hold; empty for an unjudged episode.
+        """
+        if self._task is None:
+            raise ProtocolError(ErrorCode.INCOMPATIBLE, "No active episode: start one first")
+        verdict = self._verdict()
+        latest = getattr(self.robot, "latest", None)
+        if verdict["source"] != "environment" or latest is None:
+            return {"verdict": verdict, "checks": {}}
+        return {
+            "verdict": verdict,
+            "checks": {name: float(values[0]) for name, values in latest.metrics.items()},
+        }
 
     def _verdict(self) -> dict[str, Any]:
         """Return the verdict of the active episode.

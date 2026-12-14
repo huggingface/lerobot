@@ -254,6 +254,15 @@ class RobotClient:
         """
         return self._session_request("stop", {})
 
+    def check(self) -> dict[str, Any]:
+        """Return the active episode's verdict without ending it, to check a claim of success.
+
+        Returns:
+            `dict`: The `verdict`, as `end_episode` gives it, and `checks`: the metrics the sim reports for its task,
+            e.g. which of its conditions hold. Both are judged only for an attempt at the sim's own task.
+        """
+        return self._session_request("check", {})
+
     def start_episode(
         self, task: str, seed: int | None = None, task_id: str | None = None, reset: bool = True
     ) -> dict[str, Any]:
