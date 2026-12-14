@@ -641,7 +641,18 @@ def pool_shards(
         manifest_path = shard_dir / SHARD_MANIFEST
         if not manifest_path.exists():
             raise FileNotFoundError(f"Missing shard manifest: {manifest_path}")
-        manifests.append((shard_dir, json.loads(manifest_path.read_text(encoding="utf-8"))))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("shard_id") != shard_id:
+            raise ValueError(
+                f"Shard slot {shard_id} contains a manifest for shard {manifest.get('shard_id')}. "
+                "Refusing to pool a misplaced shard directory."
+            )
+        if manifest.get("num_shards") != num_shards:
+            raise ValueError(
+                f"Shard slot {shard_id} was produced for {manifest.get('num_shards')} shards, "
+                f"but pooling expects {num_shards}."
+            )
+        manifests.append((shard_dir, manifest))
 
     if new_root.is_dir():
         shutil.rmtree(new_root)
@@ -875,6 +886,8 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+    if args.shard_id is not None and args.pool_only:
+        parser.error("--shard-id and --pool-only are mutually exclusive")
     if args.num_shards > 1 or args.shard_id is not None or args.pool_only:
         convert_dataset_sharded(**vars(args))
     else:

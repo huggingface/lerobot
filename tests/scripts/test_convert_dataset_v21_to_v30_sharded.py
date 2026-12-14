@@ -196,6 +196,37 @@ def _make_v21_dataset_again(tmp_path: Path) -> Path:
     return root
 
 
+def test_pool_rejects_a_misplaced_shard_manifest(tmp_path: Path) -> None:
+    root = tmp_path / "source"
+    _make_v21_dataset(root)
+
+    num_shards = 2
+    for shard_id in range(num_shards):
+        convert_module.convert_dataset_shard(
+            root,
+            shard_id,
+            num_shards,
+            DEFAULT_DATA_FILE_SIZE_IN_MB,
+            DEFAULT_VIDEO_FILE_SIZE_IN_MB,
+        )
+
+    # Swap the two manifests so each slot holds the other shard's manifest.
+    shard_dirs = [convert_module._shard_dir(root, shard_id) for shard_id in range(num_shards)]
+    first = (shard_dirs[0] / convert_module.SHARD_MANIFEST).read_text(encoding="utf-8")
+    second = (shard_dirs[1] / convert_module.SHARD_MANIFEST).read_text(encoding="utf-8")
+    (shard_dirs[0] / convert_module.SHARD_MANIFEST).write_text(second, encoding="utf-8")
+    (shard_dirs[1] / convert_module.SHARD_MANIFEST).write_text(first, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="misplaced"):
+        convert_module.pool_shards(
+            root,
+            tmp_path / "pooled",
+            num_shards,
+            DEFAULT_DATA_FILE_SIZE_IN_MB,
+            DEFAULT_VIDEO_FILE_SIZE_IN_MB,
+        )
+
+
 def test_shard_with_no_episodes_raises(tmp_path: Path) -> None:
     root = tmp_path / "dataset_v21"
     _make_v21_dataset(root, num_episodes=4)
