@@ -594,12 +594,22 @@ class RobotServer:
                 )
 
     def _outside_limits(self) -> str | None:
-        """Name the first joint whose measured position is outside its limits, or return None."""
+        """Name the first joint measured outside its limits by more than its tolerance, or return None.
+
+        A joint sent to a limit may settle past it by up to its tolerance, as it may settle short of any target.
+        """
         for joint, value in self._state().items():
             limit = self.config.limits[joint]
-            if not limit.min <= value <= limit.max:
+            if not limit.min - limit.tolerance <= value <= limit.max + limit.tolerance:
                 return f"{joint} is at {value:g}, outside its limit [{limit.min:g}, {limit.max:g}]"
         return None
+
+    def _held_state(self) -> dict[str, float]:
+        """Return the measured state as a target to hold: a joint just past a limit is held at that limit."""
+        return {
+            joint: min(max(value, self.config.limits[joint].min), self.config.limits[joint].max)
+            for joint, value in self._state().items()
+        }
 
     def _observe(self) -> None:
         self._observation = self.robot.get_observation()
@@ -742,7 +752,7 @@ class RobotServer:
         if outside is not None:
             # Holding it would send a target outside the limits, or pull it inside at full speed.
             raise ProtocolError(ErrorCode.INCOMPATIBLE, f"{outside}: move it inside its limits by hand")
-        self._target = self._state()
+        self._target = self._held_state()
         self._session_id = uuid.uuid4().hex
         self._session_prefix = session_prefix(self.config.name, self.instance_id, self._session_id)
         self._presence = self.transport.subscribe_liveliness(self._session_prefix + "/client_alive")
@@ -1009,7 +1019,7 @@ class RobotServer:
             raise ProtocolError(
                 ErrorCode.INCOMPATIBLE, f"{outside}: move it inside its limits, then start again"
             )
-        self._target = self._state()
+        self._target = self._held_state()
         self._task, self._task_id = task, task_id
         self._episode_id = uuid.uuid4().hex
         self._ended = None  # an older episode's result is no longer returned

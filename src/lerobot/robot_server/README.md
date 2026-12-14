@@ -135,7 +135,7 @@ Any exception in the step is a fault (see [section 7](#7-faults-disconnects-and-
 
 ## 5. Moves and policy runs
 
-`open` and `start_episode` are refused (`INCOMPATIBLE`) while a measured joint is outside its limits, naming the joint and its position: holding it would send a target outside the limits, or pull it back at full speed. Move it inside by hand. A move whose trajectory is longer than `timeout_s` is rejected before any point is built, and a `move_to` gripper target outside its limit is rejected before planning.
+`open` and `start_episode` are refused (`INCOMPATIBLE`) while a measured joint is outside its limits by more than its `tolerance`, naming the joint and its position: holding it would send a target outside the limits, or pull it back at full speed. Move it inside by hand. A joint sent to a limit can settle past it by up to its tolerance, as it can settle short of any target: it is held at the limit (`_held_state`). A move whose trajectory is longer than `timeout_s` is rejected before any point is built, and a `move_to` gripper target outside its limit is rejected before planning.
 
 Replies keep three things apart: `target`, what the server asked for; `sent`, what the driver reports it sent; and `state`, where the joints are. Recorded actions are `sent`.
 

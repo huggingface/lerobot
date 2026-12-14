@@ -262,7 +262,7 @@ Set `fps` to the simulation's own control rate: the server rejects any other rat
 - **One client at a time.** A second client is rejected while the first holds the robot.
 - **A lost client stops the robot.** If the client disappears, the server ends the move, saves the episode as failed on a real robot, and stops sending targets.
 - **Every target is checked before it is sent.** Each joint must be finite, within its limits and within one control step of the last target at `max_velocity`, for moves, policy runs and holding alike. A target that fails, or a policy action that is not finite, is a fault.
-- **A robot outside its limits is not held.** Connecting and `start_episode` are refused while a joint is outside its limits. Move it inside by hand.
+- **A robot outside its limits is not held.** Connecting and `start_episode` are refused while a joint is outside its limits by more than its `tolerance`. Move it inside by hand. A joint just past a limit, within its tolerance, is held at the limit.
 - **A fault stops everything.** If a robot call fails, the server rejects every request until it restarts.
 
 > [!WARNING]
