@@ -202,6 +202,34 @@ def test_temporal_stream_matches_map_reader(rgb_stream_root, action_offsets):
     assert sorted(ids) == list(range(sum(EPISODE_LENGTHS)))
 
 
+def test_grouped_stream_is_reusable_after_a_full_pass(rgb_stream_root):
+    """Iterating the same dataset twice must work.
+
+    The dataset object, its map function and the decode limiter are built once, so the second pass reuses an
+    asyncio.Semaphore that was already used by the first one: it only works because Datasets keeps one event loop
+    per process and thread across iterations (see ``datasets.iterable_dataset._AsyncMapLoopCache``).
+    """
+    dataset = StreamingLeRobotDataset(str(rgb_stream_root), root=rgb_stream_root, return_uint8=True)
+    frame_count = sum(EPISODE_LENGTHS)
+
+    assert sorted(int(sample["index"]) for sample in dataset) == list(range(frame_count))
+    assert sorted(int(sample["index"]) for sample in dataset) == list(range(frame_count))
+
+
+def test_grouped_stream_resumes_after_an_early_break(rgb_stream_root):
+    """The streaming flow of a training script: iterate, checkpoint, resume in a new iteration."""
+    dataset = StreamingLeRobotDataset(str(rgb_stream_root), root=rgb_stream_root, buffer_size=2)
+    with closing(iter(dataset)) as samples:
+        for _ in range(3):
+            next(samples)
+        state = dataset.state_dict()
+        expected = next(samples)
+    dataset.load_state_dict(state)
+    resumed = next(iter(dataset))
+    assert int(resumed["index"]) == int(expected["index"])
+    torch.testing.assert_close(resumed[CAMERAS[0]], expected[CAMERAS[0]], rtol=0, atol=0)
+
+
 def test_streaming_preserves_text_columns(rgb_stream_root, tmp_path):
     root = copytree(rgb_stream_root, tmp_path / "with_text")
     for path in root.glob("data/*/*.parquet"):
