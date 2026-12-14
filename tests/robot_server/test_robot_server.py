@@ -1360,6 +1360,17 @@ def test_a_move_planned_before_a_reset_never_runs(zenoh_endpoint):
     assert held == 0.0 and kept["status"] == MoveStatus.COMPLETED
 
 
+def test_a_move_planned_on_an_observation_not_yet_made_never_runs(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
+        latest = client.observe(cameras=[])["observation_id"]
+        # Far ahead: a robot that does not wait for the client observes at every control step.
+        future = client.move_joints({"a.pos": 1.0}, timeout_s=2, observation_id=latest + 1_000_000)
+        held = server.robot.position["a.pos"]
+
+    assert future["status"] == MoveStatus.REJECTED and "not made yet" in future["reason"]
+    assert held == 0.0
+
+
 @pytest.mark.parametrize("observation_id", ["3", 1.5, True, -1])
 def test_a_move_names_its_observation_by_number(zenoh_endpoint, observation_id):
     with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
