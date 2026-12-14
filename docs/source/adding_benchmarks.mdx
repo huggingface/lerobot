@@ -176,3 +176,28 @@ Add the page to the "Benchmarks" section of `docs/source/_toctree.yml`. Each ben
 - **Reference results** — the published success rate of at least one pretrained checkpoint you can run, with its revision and the `lerobot-eval` command that reproduces it. An integration that does not land near it is not finished.
 
 See `docs/source/libero.mdx` and `docs/source/metaworld.mdx` for complete examples.
+
+## Compare policy checkpoints on the same benchmark
+
+Run `lerobot-benchmark` with two or more Hub IDs or local checkpoints. Pass shared
+`lerobot-eval` options after `--`. Use `--eval-config path/to/eval.yaml` for an evaluation recipe, and repeat it to
+run every policy against several recipes. Install the evaluation, environment, and policy extras for the
+checkpoints you are comparing.
+
+```bash
+lerobot-benchmark \
+  --policy org/checkpoint-a \
+  --policy org/checkpoint-b \
+  --output-dir outputs/pusht-comparison \
+  -- --env.type=pusht --seed=1000 --eval.n_episodes=50 --eval.batch_size=4 --policy.device=cuda
+```
+
+Each checkpoint runs in its own process with the same evaluation options and
+writes its ordinary `eval_info.json`. The command prints a table and writes
+`comparison.json` in the output directory. The action timing is the mean latency
+of one batched `select_action` call, including action-queue hits and any first-call
+compilation. It excludes simulation and the pre/postprocessors. Peak CUDA memory
+is the maximum PyTorch allocation on the policy device during evaluation, in
+bytes in the JSON. The table leaves this field blank when running on other devices.
+The JSON also records each run's device. Pass the same `--policy.device` for all checkpoints
+when comparing latency.
