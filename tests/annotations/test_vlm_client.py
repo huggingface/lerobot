@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import shlex
 import sys
 from dataclasses import asdict
 from types import SimpleNamespace
@@ -27,7 +28,11 @@ import pytest
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 from lerobot.annotations.steerable_pipeline.config import VlmConfig  # noqa: E402
-from lerobot.annotations.steerable_pipeline.vlm_client import _bind_serve_port, make_vlm_client  # noqa: E402
+from lerobot.annotations.steerable_pipeline.vlm_client import (  # noqa: E402
+    _bind_serve_port,
+    _default_vllm_serve_command,
+    make_vlm_client,
+)
 
 pytestmark = pytest.mark.dataset
 
@@ -47,6 +52,14 @@ def test_bind_serve_port_appends_when_missing() -> None:
 def test_bind_serve_port_leaves_explicit_port_untouched() -> None:
     cmd = "vllm serve M --port 9000"
     assert _bind_serve_port(cmd, 8000) == cmd
+
+
+def test_default_vllm_serve_command_binds_loopback() -> None:
+    cmd = _bind_serve_port(_default_vllm_serve_command(VlmConfig(model_id="org/model")), 8000)
+    args = shlex.split(cmd)
+    assert args[:3] == ["vllm", "serve", "org/model"]
+    assert args[args.index("--host") + 1] == "127.0.0.1"
+    assert args[args.index("--port") + 1] == "8000"
 
 
 def test_api_key_is_read_from_environment(monkeypatch) -> None:
