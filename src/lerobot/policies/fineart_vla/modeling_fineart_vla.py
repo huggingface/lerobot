@@ -29,7 +29,7 @@ from torch import Tensor
 from torch.nn import functional
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import (
     ACTION,
     ACTION_CODE_TOKEN_MASK,
@@ -1600,7 +1600,7 @@ class FineARTVLAPolicy(PI05Policy):
         return groups
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         marks = batch.get(OBS_LANGUAGE_CAUSAL_MARKS)
         if marks is None:
             return super().predict_action_chunk(batch)

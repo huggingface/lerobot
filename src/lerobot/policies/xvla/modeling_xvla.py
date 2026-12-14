@@ -23,13 +23,13 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
 
 from lerobot.configs import FeatureType, NormalizationMode, PreTrainedConfig
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, NOISE, OBS_LANGUAGE_TOKENS, OBS_STATE
 from lerobot.utils.feature_spec import FeatureSpec
 from lerobot.utils.import_utils import _transformers_available, require_package
@@ -438,7 +438,7 @@ class XVLAPolicy(PreTrainedPolicy):
         return actions
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict a chunk of actions.
 
         `noise` is the starting sample of the flow, shaped `(batch_size, chunk_size, model.dim_action)`.

@@ -48,7 +48,7 @@ from safetensors.torch import load_file
 from torch import Tensor
 from torch.nn import CrossEntropyLoss
 
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, MESSAGES_RENDERED, NOISE
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import (
@@ -1974,7 +1974,7 @@ class WallXPolicy(PreTrainedPolicy):
         return require_single_text_output(outputs, policy_name="WALL-X")
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict action chunk for evaluation.
 
         `noise` is the optional starting sample of the diffusion mode, shape

@@ -50,7 +50,7 @@ from .history import (
     policy_history,
 )
 from .policy_runner import PolicyRunner
-from .prediction import ChunkPrediction, chunk_inference_context, predict_chunk
+from .prediction import ChunkPrediction, chunk_inference_context, predict_chunk, rename_prediction
 from .rtc import RTCInferenceEngine, supports_rtc_inference, validate_local_chunk_policy
 from .sync import SyncInferenceEngine
 
@@ -94,6 +94,7 @@ __all__ = [
     "next_interpolated_action",
     "policy_history",
     "predict_chunk",
+    "rename_prediction",
     "supports_rtc_inference",
     "trained_overlap_valid",
     "validate_local_chunk_policy",

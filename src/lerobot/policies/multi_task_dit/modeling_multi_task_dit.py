@@ -53,7 +53,7 @@ if TYPE_CHECKING or _diffusers_available:
 else:
     DDIMScheduler = None
     DDPMScheduler = None
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import (
     ACTION,
     NOISE,
@@ -151,7 +151,7 @@ class MultiTaskDiTPolicy(PreTrainedPolicy):
         return ChunkPolicySpec(prediction_steps=steps, execution_steps=steps)
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict the ``n_action_steps`` actions that follow the current observation.
 
         Observations come as their ``[B, n_obs_steps, ...]`` window, or as the current frame

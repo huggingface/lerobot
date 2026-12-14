@@ -40,7 +40,7 @@ from lerobot.policies.praxis.processor_praxis import (
     PraxisTileViewsProcessorStep,
     tile_views_so101,
 )
-from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_PREFIX, OBS_STATE, PREDICTION_PREFIX
 
 from .test_praxis import _ReferencePipeline
 from .tiny_model import (
@@ -300,8 +300,8 @@ def test_so101_chunk_api_and_prediction_split() -> None:
         obs[key] = torch.from_numpy(rng.integers(0, 256, shape, dtype=np.uint8)).float()[None] / 255
     out = policy.predict_action_chunk(obs)
     assert tuple(out[ACTION].shape) == (1, 21, SO101_JOINT_DIM)
-    frames = out["prediction"]["observation"]
-    assert [tuple(frames[k].shape[-2:]) for k in SO101_CAMERA_KEYS] == [(224, 416), (224, 288)]
+    frames = [out[PREDICTION_PREFIX + key.removeprefix(OBS_PREFIX)] for key in SO101_CAMERA_KEYS]
+    assert [tuple(frame.shape[-2:]) for frame in frames] == [(224, 416), (224, 288)]
 
 
 def test_so101_training_is_refused_with_a_message() -> None:

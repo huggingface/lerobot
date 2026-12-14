@@ -30,7 +30,7 @@ from huggingface_hub import snapshot_download
 from torch import Tensor
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.lerobot_types import PolicyOutput
+from lerobot.lerobot_types import BatchType, PolicyOutput
 from lerobot.utils.constants import ACTION, NOISE
 from lerobot.utils.import_utils import require_package
 
@@ -511,7 +511,7 @@ class DM05Policy(PreTrainedPolicy):
         return loss, {}
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Any]) -> PolicyOutput:
+    def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
         """Predict a full action chunk for one processed observation batch."""
         self.eval()
         model_inputs = self._prepare_model_inputs(batch, include_actions=False)
