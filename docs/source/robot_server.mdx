@@ -106,7 +106,7 @@ with RobotClient() as robot:
 | `move_to(targets, gripper=None, timeout_s=10)` | Moves the end effector in a straight line to a pose. See [Move the end effector](#move-the-end-effector).    |
 | `run_policy(instruction=None, max_s=10)`       | Runs the server's policy. See [Run a policy](#run-a-policy).                                                 |
 | `stop()`                                       | Ends the current move or policy run, from any thread. The robot holds the last target.                       |
-| `start_episode(task, seed=None)`               | Starts an attempt at `task`. See [Record episodes](#record-episodes).                                        |
+| `start_episode(task, seed=None, task_id=None)` | Starts an attempt at `task`. See [Record episodes](#record-episodes).                                        |
 | `end_episode(claim=None, timeout_s=60)`        | Ends the attempt and returns its result.                                                                     |
 | `close()`                                      | Releases the robot. The `with` block calls it.                                                               |
 
@@ -240,7 +240,7 @@ lerobot-robot-server --config_path=so101_server.yaml --dataset.repo_id=${HF_USER
 
 `start_episode(task)` starts an attempt and `end_episode()` saves it, failed attempts included. Reset a real scene by hand before `start_episode`. When the server stops, it pushes the dataset to the Hub, unless you add `--dataset.push_to_hub=false`.
 
-The server decides each episode's `verdict`. A simulated robot is judged by its environment (`source: "environment"`). A real robot has no checker yet, so its verdict is the client's `claim` (`source: "client"`): without a claim, the attempt failed.
+The server decides each episode's `verdict`. On a simulated robot, pass the sim's own task as `task_id`, from the descriptor's `task_id`, and its environment judges the attempt (`source: "environment"`). Free text without it, and every attempt on a real robot, has no checker: `success` is `None` (`source: "unverified"`), and the client's `claim` is kept beside it. A real robot's dataset has no success label, and a recording sim requires `task_id`, so an unknown verdict is never recorded as a failure.
 
 `start_episode` returns an `episode_id`, and `end_episode` ends that episode. The result also says what ended the episode (`ended_by`): the client, a robot fault, or a closed session. If a fault ended the episode, or the reply to `end_episode` was lost, calling `end_episode` again returns the same result and saves nothing more, until the next `start_episode`. If saving fails, `save_error` says why and `episode_index` is `None`.
 

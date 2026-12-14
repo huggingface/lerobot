@@ -44,6 +44,7 @@ from lerobot.robots.sim_robot import SimRobotConfig
 from lerobot.robots.so_follower import SO101FollowerConfig
 from lerobot.transport.protocol import ErrorCode, ProtocolError
 from lerobot.transport.zenoh import TransportError, ZenohConfig
+from lerobot.utils.constants import SUCCESS
 from tests.fixtures.arm_urdf import ARM_ACTIONS, ARM_FPS, ARM_START, ARM_URDF, arm_config
 from tests.fixtures.sim_server import free_port, serve_toy
 from tests.fixtures.toy_env import ToyEnvConfig
@@ -177,6 +178,8 @@ TOY_FPS = 20
 TOY_LIMITS = {
     joint: JointLimit(min=-0.9, max=0.9, max_velocity=1.0, tolerance=0.01) for joint in ("x.pos", "y.pos")
 }
+# The toy sim's one task, which start_episode names to have the sim judge the attempt.
+TOY_TASK = "reach/0"
 
 
 def make_config(endpoint: str, **overrides) -> RobotServerConfig:
@@ -460,8 +463,8 @@ def test_a_client_lost_during_a_move_stops_the_robot_where_it_is(zenoh_endpoint,
         assert 0 < held["a.pos"] < 10
 
     recorded = LeRobotDataset("local/attempts", root=root)
-    assert recorded.num_episodes == 1  # kept as a failed attempt
-    assert not bool(recorded[recorded.num_frames - 1]["next.success"])
+    assert recorded.num_episodes == 1  # kept as an attempt
+    assert SUCCESS not in recorded.meta.features  # a real robot has no checker
 
 
 def test_a_robot_fault_stops_commands_and_is_reported(zenoh_endpoint):
@@ -486,16 +489,17 @@ def test_without_a_dataset_episodes_record_nothing(zenoh_endpoint):
             "episode_index": None,
             "recording": False,
             "scene": None,
+            "task_id": None,
         }
         with pytest.raises(ProtocolError) as error:
             client.start_episode("reach")
         assert error.value.code is ErrorCode.BUSY
-        # A real robot has no checker: without a claim, the attempt failed.
+        # A real robot has no checker: the verdict is unknown.
         assert client.end_episode() == {
             "episode_id": started["episode_id"],
             "episode_index": None,
             "frames": 0,
-            "verdict": {"success": False, "progress": None, "source": "client"},
+            "verdict": {"success": None, "progress": None, "source": "unverified"},
             "claim": None,
             "ended_by": "client",
             "save_error": None,
@@ -517,13 +521,18 @@ def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endp
             "episode_index": 0,
             "recording": True,
             "scene": None,
+            "task_id": None,
         }
         moved = client.move_joints({"a.pos": 1.0}, timeout_s=2)
         assert moved["frame_index"] is not None
         # Thinking pauses are recorded too.
         time.sleep(0.1)
         first = client.end_episode(claim=True)
-        assert first["verdict"] == {"success": True, "progress": None, "source": "client"}
+        # A real robot has no checker: the claim is kept beside an unknown verdict.
+        assert (
+            first["verdict"] == {"success": None, "progress": None, "source": "unverified"}
+            and first["claim"] is True
+        )
         assert first["episode_index"] == 0
         assert first["frames"] >= 5 + 0.1 * FPS / 2
         client.start_episode("reach")
@@ -538,9 +547,8 @@ def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endp
     for frame in frames:
         by_episode.setdefault(int(frame["episode_index"]), []).append(frame)
     assert len(by_episode[0]) == first["frames"]
-    for episode, verdict in ((0, True), (1, False)):
-        successes = [bool(frame["next.success"]) for frame in by_episode[episode]]
-        assert successes == [False] * (len(successes) - 1) + [verdict]
+    assert SUCCESS not in recorded.meta.features  # unknown is never written as a failure
+    for episode in (0, 1):
         assert by_episode[episode][0]["task"] == "reach"
     # The action recorded is the target sent, so the first episode ends holding a.pos = 1.
     assert float(by_episode[0][-1]["action"][0]) == pytest.approx(1.0)
@@ -620,7 +628,7 @@ def test_a_request_id_reused_with_other_arguments_is_refused(zenoh_endpoint, mon
 
 def drive(client: RobotClient) -> dict[str, dict]:
     """One unchanged client script: a move, a second of thinking, a rejected move and a stop."""
-    episode = client.start_episode("reach", seed=0)
+    episode = client.start_episode("reach", seed=0, task_id=TOY_TASK)
     moved = client.move_joints({"x.pos": 0.5}, timeout_s=3)
     before = client.observe(cameras=[])
     time.sleep(1.0)
@@ -695,7 +703,7 @@ def test_a_sim_robot_is_judged_by_its_sim_whatever_the_client_claims(zenoh_endpo
     robot = SimRobotConfig(env=TOY, calibration_dir=tmp_path)
     config = make_config(zenoh_endpoint, robot=robot, limits=limits, fps=TOY_FPS)
     with running(config), RobotClient(zenoh_endpoint) as client:
-        client.start_episode("reach", seed=0)
+        client.start_episode("reach", seed=0, task_id=TOY_TASK)
         client.move_joints({"x.pos": x}, timeout_s=5)
         ended = client.end_episode(claim=not success)
     assert ended["verdict"] == {"success": success, "progress": float(x >= 1), "source": "environment"}
@@ -713,7 +721,7 @@ def test_a_move_ends_when_the_sim_ends_the_episode(zenoh_endpoint, tmp_path):
     )
     config = make_config(zenoh_endpoint, robot=robot, limits=limits, fps=TOY_FPS, dataset=dataset)
     with running(config), RobotClient(zenoh_endpoint) as client:
-        client.start_episode("reach", seed=0)
+        client.start_episode("reach", seed=0, task_id=TOY_TASK)
         # The sim succeeds and ends the episode once x is past 1, before the move reaches 1.2.
         moved = client.move_joints({"x.pos": 1.2}, timeout_s=5)
         # The sim waits while the client thinks.
@@ -995,7 +1003,7 @@ def test_a_failed_save_is_reported_and_the_next_episode_saves(zenoh_endpoint, tm
         client.move_joints({"a.pos": 1.0}, timeout_s=2)
         failed = client.end_episode(claim=True)
         assert failed["episode_index"] is None and "No space left" in failed["save_error"]
-        assert failed["verdict"]["source"] == "client"
+        assert failed["verdict"]["source"] == "unverified"
         assert client.end_episode(claim=True) == failed
 
         monkeypatch.setattr(server.dataset, "save_episode", save)
@@ -1155,7 +1163,7 @@ def test_the_last_action_of_a_policy_run_decides_its_outcome_and_state(
         running(toy_server(zenoh_endpoint, tmp_path, max_episode_steps)) as server,
         RobotClient(zenoh_endpoint) as client,
     ):
-        client.start_episode("reach", seed=0)
+        client.start_episode("reach", seed=0, task_id=TOY_TASK)
         # A policy whose run ends with its last action on `goal`.
         queue = [{"x.pos": x, "y.pos": float(TOY_START[1])} for x in targets]
         server.policy = SimpleNamespace(reset=lambda: None, set_task=lambda task: None)
@@ -1189,7 +1197,7 @@ def test_the_last_action_of_a_move_decides_its_outcome_and_state(
     )
     config = replace(toy_server(zenoh_endpoint, tmp_path, max_episode_steps), dataset=dataset)
     with running(config), RobotClient(zenoh_endpoint) as client:
-        client.start_episode("reach", seed=0)
+        client.start_episode("reach", seed=0, task_id=TOY_TASK)
         moved = client.move_joints({"x.pos": goal}, timeout_s=5)
         ended = client.end_episode()
 
@@ -1201,3 +1209,66 @@ def test_the_last_action_of_a_move_decides_its_outcome_and_state(
         assert ended["frames"] == len(ramp(goal))
         xs = [float(frame["observation.state"][0]) for frame in LeRobotDataset("local/attempts", root=root)]
         assert xs[-1] < goal
+
+
+def test_a_sim_judges_only_its_own_task(zenoh_endpoint, tmp_path):
+    with running(toy_server(zenoh_endpoint, tmp_path)), RobotClient(zenoh_endpoint) as client:
+        assert client.descriptor["task_id"] == TOY_TASK
+        with pytest.raises(ProtocolError) as error:
+            client.start_episode("reach", seed=0, task_id="reach/1")
+        assert error.value.code is ErrorCode.INCOMPATIBLE
+        # Free text: nothing checks the attempt, even when the sim's own task succeeds. The server never reads it.
+        free = client.start_episode("reach", seed=0)
+        client.move_joints({"x.pos": 1.2}, timeout_s=5)
+        free_ended = client.end_episode(claim=True)
+        checked = client.start_episode("touch the right wall", seed=0, task_id=TOY_TASK)
+        client.move_joints({"x.pos": 1.2}, timeout_s=5)
+        checked_ended = client.end_episode(claim=False)
+
+    assert free["task_id"] is None and checked["task_id"] == TOY_TASK
+    assert (
+        free_ended["verdict"] == {"success": None, "progress": None, "source": "unverified"}
+        and free_ended["claim"] is True
+    )
+    assert checked_ended["verdict"] == {"success": True, "progress": 1.0, "source": "environment"}
+    assert checked_ended["claim"] is False
+
+
+def test_a_real_robot_has_no_task_to_check(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
+        assert client.descriptor["task_id"] is None
+        with pytest.raises(ProtocolError) as error:
+            client.start_episode("reach", task_id=TOY_TASK)
+        assert error.value.code is ErrorCode.INCOMPATIBLE
+
+
+def test_a_dataset_records_only_verdicts_a_checker_gave(zenoh_endpoint, tmp_path):
+    from lerobot.datasets import LeRobotDataset
+
+    sim_root, real_root = tmp_path / "sim", tmp_path / "real"
+    with (
+        running(replace(toy_server(zenoh_endpoint, tmp_path), dataset=recording(sim_root))),
+        RobotClient(zenoh_endpoint) as client,
+    ):
+        # A recording sim judges every episode it records, so its dataset never holds an unknown.
+        with pytest.raises(ProtocolError) as error:
+            client.start_episode("reach", seed=0)
+        assert error.value.code is ErrorCode.INCOMPATIBLE
+        verdicts = []
+        for x in (1.2, 0.5):  # a success, then a failure
+            client.start_episode("reach", seed=0, task_id=TOY_TASK)
+            client.move_joints({"x.pos": x}, timeout_s=5)
+            verdicts.append(client.end_episode()["verdict"]["success"])
+    endpoint = f"tcp/127.0.0.1:{free_port()}"
+    with running(make_config(endpoint, dataset=recording(real_root))), RobotClient(endpoint) as client:
+        client.start_episode("reach")
+        client.move_joints({"a.pos": 1.0}, timeout_s=2)
+        unknown = client.end_episode(claim=True)["verdict"]["success"]
+
+    assert verdicts == [True, False] and unknown is None
+    sim = LeRobotDataset("local/attempts", root=sim_root)
+    for episode, success in enumerate(verdicts):
+        frames = [sim[i] for i in range(sim.num_frames) if int(sim[i]["episode_index"]) == episode]
+        assert [bool(frame[SUCCESS]) for frame in frames] == [False] * (len(frames) - 1) + [success]
+    real = LeRobotDataset("local/attempts", root=real_root)
+    assert real.num_episodes == 1 and SUCCESS not in real.meta.features

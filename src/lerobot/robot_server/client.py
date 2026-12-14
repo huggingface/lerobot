@@ -227,22 +227,26 @@ class RobotClient:
         """
         return self._session_request("stop", {})
 
-    def start_episode(self, task: str, seed: int | None = None) -> dict[str, Any]:
+    def start_episode(self, task: str, seed: int | None = None, task_id: str | None = None) -> dict[str, Any]:
         """Start an attempt at `task`. A sim robot resets, and a recording server records every control step.
 
         Reset a real scene by hand before calling this.
 
         Args:
             task (`str`):
-                What the attempt is about, recorded with the episode.
+                What the attempt is about, recorded with the episode. The server never reads it.
             seed (`int`, *optional*):
                 Seed of the sim scene. The same seed gives the same scene. Sim robots only.
+            task_id (`str`, *optional*):
+                The sim's own task, as the descriptor's `task_id` gives it, when the attempt is at that task. Only
+                then does the sim judge the attempt. A sim that records episodes requires it. Sim robots only.
 
         Returns:
             `dict`: The `episode_id`, which `end_episode` sends back, the `episode_index`, whether it is
-            `recording`, and for a sim robot the `scene` it reset to (environment, task and seed).
+            `recording`, for a sim robot the `scene` it reset to (environment, task ID and seed), and the
+            `task_id` the attempt is judged on, or `None`.
         """
-        started = self._session_request("start_episode", {"task": task, "seed": seed})
+        started = self._session_request("start_episode", {"task": task, "seed": seed, "task_id": task_id})
         self._episode_id = started["episode_id"]
         return started
 
@@ -251,9 +255,9 @@ class RobotClient:
     ) -> dict[str, Any]:
         """End the attempt. A recording server saves it, failed attempts included.
 
-        The server decides the `verdict` (`success`, `progress`, `source`). A sim robot is judged by its environment
-        (`source="environment"`), whatever `claim` says. A real robot has no checker yet, so its verdict is the claim
-        (`source="client"`).
+        The server decides the `verdict` (`success`, `progress`, `source`). An attempt at the sim's own task, started
+        with its `task_id`, is judged by the environment (`source="environment"`), whatever `claim` says. Any other
+        attempt, and every attempt on a real robot, has no checker: `success` is `None` (`source="unverified"`).
 
         The server may have ended the episode already, after a robot fault. Ending it again, or again after a lost
         reply, returns the result the server kept, and saves nothing more.

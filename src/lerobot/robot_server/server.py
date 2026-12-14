@@ -264,6 +264,8 @@ class RobotServer:
         # Task and ID of the active episode. Its last frame waits for the verdict before it is added.
         self._task: str | None = None
         self._episode_id: str | None = None
+        # The sim task the active episode attempts, if the client named it: only that attempt is judged.
+        self._task_id: str | None = None
         # The session and result of the last episode that ended, returned again if its client ends it again, until
         # the next episode starts.
         self._ended: tuple[str, dict[str, Any]] | None = None
@@ -362,6 +364,7 @@ class RobotServer:
             "max_move_s": self.config.max_move_s,
             "waits_for_client": self.waits_for_client,
             "records_episodes": self.dataset is not None,
+            "task_id": self._sim_task_id(),
             "end_effector": self._end_effector_descriptor(),
             "policy": self._policy_descriptor(),
         }
@@ -415,13 +418,15 @@ class RobotServer:
             )
 
     def _create_dataset(self, cfg: DatasetRecordConfig) -> LeRobotDataset:
-        """Create the episode dataset: robot observations, sent actions and the verdict."""
+        """Create the episode dataset: robot observations, sent actions and, for a sim, the verdict."""
         features = {
             **hw_to_dataset_features(self.robot.observation_features, OBS_STR, cfg.video),
             **hw_to_dataset_features(self.robot.action_features, ACTION),
-            # The last frame carries the episode verdict, as in lerobot-eval.
-            SUCCESS: {"dtype": "bool", "shape": (1,), "names": None},
         }
+        if self._sim_task_id() is not None:
+            # The last frame carries the episode verdict, as in lerobot-eval. A real robot has no checker, so its
+            # dataset has no success label: an unknown verdict is never written as a failure.
+            features[SUCCESS] = {"dtype": "bool", "shape": (1,), "names": None}
         cfg.stamp_repo_id()
         return LeRobotDataset.create(
             cfg.repo_id,
@@ -621,9 +626,10 @@ class RobotServer:
         self._last_frame = {
             **build_dataset_frame(dataset.features, self._observation, prefix=OBS_STR),
             **build_dataset_frame(dataset.features, sent, prefix=ACTION),
-            SUCCESS: np.array([False]),
             "task": task,
         }
+        if SUCCESS in dataset.features:
+            self._last_frame[SUCCESS] = np.array([False])
         self._observation_frame = self._frames
 
     def _reply(self, pending: PendingQuery) -> None:
@@ -714,7 +720,8 @@ class RobotServer:
             self._end_move({"status": MoveStatus.CANCELLED, "reason": "Stopped by the client"})
             return message.reply(MessageType.ACK, {"cancelled": moving})
         if operation == "start_episode":
-            return message.reply(MessageType.ACK, self._start_episode(body.get("task"), body.get("seed")))
+            started = self._start_episode(body.get("task"), body.get("seed"), body.get("task_id"))
+            return message.reply(MessageType.ACK, started)
         if operation == "end_episode":
             return message.reply(
                 MessageType.ACK, self._finish_episode(body.get("episode_id"), body.get("claim"))
@@ -960,12 +967,27 @@ class RobotServer:
                     result["error_m"] = round(error, 4)
         self._send(query, request.reply(MessageType.ACK, result))
 
-    def _start_episode(self, task: Any, seed: Any) -> dict[str, Any]:
-        """Start an episode: reset a sim robot (to `seed` if given) and record an attempt at `task`."""
+    def _start_episode(self, task: Any, seed: Any, task_id: Any) -> dict[str, Any]:
+        """Start an episode: reset a sim robot (to `seed` if given) and record an attempt at `task`.
+
+        The episode is judged only if `task_id` names the sim's own task. The server never reads `task`.
+        """
         if not isinstance(task, str) or not task:
             raise ProtocolError(ErrorCode.MALFORMED, "start_episode needs a task description")
         if seed is not None and (type(seed) is not int or seed < 0):
             raise ProtocolError(ErrorCode.MALFORMED, "seed must be a non-negative integer")
+        if task_id is not None and (not isinstance(task_id, str) or not task_id):
+            raise ProtocolError(ErrorCode.MALFORMED, "task_id must be a non-empty string")
+        checked = self._sim_task_id()
+        if task_id is not None and checked is None:
+            raise ProtocolError(ErrorCode.INCOMPATIBLE, "This robot has no checker: start without task_id")
+        if task_id is not None and task_id != checked:
+            raise ProtocolError(ErrorCode.INCOMPATIBLE, f"This sim judges {checked}, not {task_id}")
+        if task_id is None and checked is not None and self.dataset is not None:
+            raise ProtocolError(
+                ErrorCode.INCOMPATIBLE,
+                f"This sim records only judged episodes: start with task_id={checked!r}",
+            )
         scene = self._scene(seed)
         if seed is not None and scene is None:
             raise ProtocolError(
@@ -988,7 +1010,7 @@ class RobotServer:
                 ErrorCode.INCOMPATIBLE, f"{outside}: move it inside its limits, then start again"
             )
         self._target = self._state()
-        self._task = task
+        self._task, self._task_id = task, task_id
         self._episode_id = uuid.uuid4().hex
         self._ended = None  # an older episode's result is no longer returned
         self._last_frame = None
@@ -999,10 +1021,11 @@ class RobotServer:
             "episode_index": index,
             "recording": self.dataset is not None,
             "scene": scene,
+            "task_id": task_id,
         }
 
     def _scene(self, seed: int | None) -> dict[str, Any] | None:
-        """Return what a sim robot resets to: environment, task and seed. None for a real robot."""
+        """Return what a sim robot resets to: environment, task ID and seed. None for a real robot."""
         from lerobot.robots.sim_robot import SimRobot
 
         if not isinstance(self.robot, SimRobot):
@@ -1011,10 +1034,15 @@ class RobotServer:
         return {
             "env": env.type,
             "hub_path": getattr(env, "hub_path", None),
-            "task": env.task,
-            "task_id": self.robot.config.task_id,
+            "task_id": self.robot.task_id,
             "seed": seed,
         }
+
+    def _sim_task_id(self) -> str | None:
+        """Return the task a sim robot judges, as `<suite>/<task ID>`. None for a real robot, which has no checker."""
+        from lerobot.robots.sim_robot import SimRobot
+
+        return self.robot.task_id if isinstance(self.robot, SimRobot) else None
 
     def _finish_episode(self, episode_id: Any, claim: Any) -> dict[str, Any]:
         """End the active episode `episode_id`, or return the result of this session's last ended episode."""
@@ -1058,13 +1086,14 @@ class RobotServer:
             "episode_id": self._episode_id,
             "episode_index": None,
             "frames": 0,
-            "verdict": self._verdict(claim),
+            "verdict": self._verdict(),
             "claim": claim,
             "ended_by": ended_by,
             "save_error": None,
         }
         self._ended = (self._session_id, result)
         last_frame, self._task, self._episode_id, self._last_frame = self._last_frame, None, None, None
+        self._task_id = None
         if self.dataset is None:
             return result
         if last_frame is None:
@@ -1072,7 +1101,8 @@ class RobotServer:
             return result
         index = self.dataset.num_episodes
         try:
-            last_frame[SUCCESS] = np.array([result["verdict"]["success"]])
+            if SUCCESS in self.dataset.features:
+                last_frame[SUCCESS] = np.array([result["verdict"]["success"]])
             self.dataset.add_frame(last_frame)
             self.dataset.save_episode()
         except Exception as exc:
@@ -1083,16 +1113,16 @@ class RobotServer:
         result.update(episode_index=index, frames=self._frames + 1)
         return result
 
-    def _verdict(self, claim: bool | None) -> dict[str, Any]:
+    def _verdict(self) -> dict[str, Any]:
         """Return the verdict of the active episode.
 
-        A sim robot is judged by its environment, whatever the client claims. A real robot has no checker yet: its
-        verdict is the client's claim, or a failure without one.
+        Only an attempt at the sim's own task, named by its task ID, is judged: by the environment, whatever the
+        client claims. Any other attempt, and every attempt on a real robot, has an unknown verdict.
         """
         from lerobot.robots.sim_robot import SimRobot
 
-        if not isinstance(self.robot, SimRobot):
-            return {"success": claim is True, "progress": None, "source": "client"}
+        if self._task_id is None or not isinstance(self.robot, SimRobot):
+            return {"success": None, "progress": None, "source": "unverified"}
         latest = self.robot.latest
         if latest is None:  # Only before the sim's first reset.
             return {"success": False, "progress": None, "source": "environment"}
