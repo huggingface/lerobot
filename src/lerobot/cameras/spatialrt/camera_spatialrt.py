@@ -23,6 +23,7 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+import torch
 
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
@@ -81,6 +82,8 @@ class SpatialRTCamera(Camera):
             capsule_path=capsule_path,
             width=int(self.width or 224),
             height=int(self.height or 224),
+            offset_pos=(0.0, 0.0, 0.0),
+            offset_quat_wxyz=(1.0, 0.0, 0.0, 0.0),
         )
         self._sensor = srt.SplitSpaceSensor(cfg=cam_cfg, num_envs=1, device=self.config.device)
         self._connected = True
@@ -97,8 +100,10 @@ class SpatialRTCamera(Camera):
     @check_if_not_connected
     def read(self) -> NDArray[Any]:
         assert self._sensor is not None
-        rgbd = self._sensor.render_poses(self._pos, self._quat)
-        if hasattr(rgbd, "detach"):
+        pos_t = torch.as_tensor(self._pos, dtype=torch.float32, device=self.config.device)
+        quat_t = torch.as_tensor(self._quat, dtype=torch.float32, device=self.config.device)
+        rgbd = self._sensor.render_from_isaac_states(base_pos_w=pos_t, base_quat_wxyz=quat_t)
+        if isinstance(rgbd, torch.Tensor):
             arr = rgbd[0].detach().cpu().float().numpy()
         else:
             arr = np.asarray(rgbd[0], dtype=np.float32)
