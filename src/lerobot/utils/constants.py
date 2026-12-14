@@ -20,7 +20,7 @@ from huggingface_hub.constants import HF_HOME
 
 TRAIN_CONFIG_NAME = "train_config.json"
 
-OBS_STR: Final = "observation"
+OBS_STR = "observation"
 OBS_PREFIX = OBS_STR + "."
 OBS_ENV_STATE = OBS_STR + ".environment_state"
 OBS_STATE = OBS_STR + ".state"

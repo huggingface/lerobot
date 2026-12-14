@@ -62,7 +62,7 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from pprint import pformat
-from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypedDict, runtime_checkable
 
 import einops
 import gymnasium as gym
@@ -108,17 +108,6 @@ else:
 
 
 logger = logging.getLogger(__name__)
-
-
-class RolloutData(TypedDict):
-    """What `rollout` returns: `(batch, sequence, *)` tensors for every environment of the batch."""
-
-    action: Tensor
-    reward: Tensor
-    success: Tensor
-    done: Tensor
-    metrics: NotRequired[dict[str, Tensor]]
-    observation: NotRequired[dict[str, Tensor]]
 
 
 @runtime_checkable
@@ -203,7 +192,7 @@ def rollout(
     recording_private: bool = False,
     predicted_latents_callback: Callable[[PreTrainedPolicy], None] | None = None,
     max_episode_steps: int | None = None,
-) -> RolloutData:
+) -> dict:
     """Run a batched policy rollout once through a batch of environments.
 
     Note that all environments in the batch are run until the last environment is done. This means some
@@ -452,7 +441,7 @@ def rollout(
         all_observations.append(deepcopy(observation))
 
     # Stack the sequence along the first dimension so that we have (batch, sequence, *) tensors.
-    ret: RolloutData = {
+    ret: dict[str, Any] = {
         ACTION: torch.stack(all_actions, dim=1),
         "reward": torch.stack(all_rewards, dim=1),
         "success": torch.stack(all_successes, dim=1),
@@ -620,7 +609,7 @@ def eval_policy(
         # this won't be included).
         n_steps = rollout_data["done"].shape[1]
         # Note: this relies on a property of argmax: that it returns the first occurrence as a tiebreaker.
-        done_indices = torch.argmax(rollout_data["done"].to(torch.int64), dim=1)
+        done_indices = torch.argmax(rollout_data["done"].to(int), dim=1)
 
         # Make a mask with shape (batch, n_steps) to mask out rollout data after the first done
         # (batch-element-wise). Note the `done_indices + 1` to make sure to keep the data from the done step.
@@ -779,11 +768,7 @@ def eval_policy(
 
 
 def _compile_episode_data(
-    rollout_data: RolloutData,
-    done_indices: Tensor,
-    start_episode_index: int,
-    start_data_index: int,
-    fps: float,
+    rollout_data: dict, done_indices: Tensor, start_episode_index: int, start_data_index: int, fps: float
 ) -> dict:
     """Convenience function for `eval_policy(return_episode_data=True)`
 
