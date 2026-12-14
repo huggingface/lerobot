@@ -50,12 +50,13 @@ You can learn about the CLI options for this script in the `EvalPipelineConfig` 
 """
 
 import concurrent.futures as cf
+import hashlib
 import json
 import logging
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict
@@ -68,6 +69,7 @@ import einops
 import gymnasium as gym
 import numpy as np
 import torch
+from safetensors.torch import save as save_safetensors
 from termcolor import colored
 from torch import Tensor, nn
 from tqdm import trange
@@ -88,7 +90,10 @@ from lerobot.envs import (
 from lerobot.lerobot_types import PolicyAction
 from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
 from lerobot.processor import (
+    NormalizerProcessorStep,
     PolicyProcessorPipeline,
+    ProcessorStep,
+    UnnormalizerProcessorStep,
     bind_relative_anchor,
     policy_output_to_transition,
     transition_to_policy_action,
@@ -806,6 +811,23 @@ def _compile_episode_data(
     return data_dict
 
 
+def _normalization_stats_fingerprint(
+    steps: Sequence[ProcessorStep],
+    step_type: type[NormalizerProcessorStep] | type[UnnormalizerProcessorStep],
+) -> str | None:
+    """Hash the resolved statistics of matching steps after checkpoint loading and overrides."""
+    state = {
+        f"{index}.{name}": tensor.detach().clone(memory_format=torch.contiguous_format)
+        for index, step in enumerate(steps)
+        if isinstance(step, step_type)
+        for name, tensor in step.state_dict().items()
+    }
+    if not state:
+        return None
+    # Safetensors preserves tensor names, shapes, dtypes and bytes in a deterministic order.
+    return "sha256:" + hashlib.sha256(save_safetensors(state)).hexdigest()
+
+
 @parser.wrap()
 def eval_main(cfg: EvalPipelineConfig) -> None:
     logging.info(pformat(asdict(cfg)))
@@ -880,6 +902,23 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         preprocessor_overrides=preprocessor_overrides,
     )
 
+    policy_identity: dict[str, str] = {}
+    preprocessor_stats = _normalization_stats_fingerprint(preprocessor.steps, NormalizerProcessorStep)
+    if preprocessor_stats is not None:
+        policy_identity["preprocessor_stats"] = preprocessor_stats
+    postprocessor_stats = _normalization_stats_fingerprint(postprocessor.steps, UnnormalizerProcessorStep)
+    if postprocessor_stats is not None:
+        policy_identity["postprocessor_stats"] = postprocessor_stats
+    conventions = {
+        getattr(getattr(env, "descriptor", None), "semantics", None)
+        for tasks in envs.values()
+        for env in tasks.values()
+    }
+    if len(conventions) == 1:
+        convention = conventions.pop()
+        if isinstance(convention, str) and convention.strip():
+            policy_identity["controller_convention"] = convention
+
     recording_dir = Path(cfg.output_dir) / "recordings" if cfg.eval.recording else None
     max_episodes_rendered = 0 if cfg.eval.recording else 10
     videos_dir = None if cfg.eval.recording else Path(cfg.output_dir) / "videos"
@@ -934,6 +973,8 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         (Path(cfg.output_dir) / "task_descriptions.json").write_text(json.dumps(descriptions, indent=2))
 
     # Save info
+    if policy_identity:
+        info["policy_identity"] = policy_identity
     with open(Path(cfg.output_dir) / "eval_info.json", "w") as f:
         json.dump(info, f, indent=2)
 

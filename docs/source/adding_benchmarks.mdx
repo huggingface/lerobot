@@ -43,6 +43,8 @@ Put image orientation, quaternion conversion and state ordering in that simulato
 
 Success comes from `info["is_success"]`, which your environment reports on every `step()`. Your environment can also report numbers of its own. It puts them in `info["metrics"]`, a map from each name to one float per environment. They reach each episode's entry under `per_episode[i]["metrics"]`, taken at the step the episode ended. In `eval_info.json`, that is `per_task[k]["metrics"]["per_episode"][i]["metrics"]`. Every benchmark gets `per_task[k]["metrics"]["per_episode"]`, with each episode's `seed`, `success`, `sum_reward` and `max_reward`, so two runs can be compared episode by episode.
 
+When available, `eval_info.json` also includes `policy_identity`. Its `preprocessor_stats` and `postprocessor_stats` are SHA-256 fingerprints of the resolved statistics in the policy's standard normalizer and unnormalizer steps, including subclasses. The fingerprints use the loaded tensors after any overrides. `controller_convention` records the environment descriptor's convention when every evaluated environment declares the same non-blank convention.
+
 ## What your environment must provide
 
 ### Environment structure

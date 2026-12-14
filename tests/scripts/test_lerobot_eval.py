@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import json
+from dataclasses import replace
+from types import SimpleNamespace
 
 import gymnasium as gym
 import numpy as np
@@ -22,19 +24,31 @@ from torch import nn
 
 pytest.importorskip("datasets")
 
-from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
+from lerobot.configs.eval import EvalPipelineConfig
 from lerobot.datasets.io_utils import load_info
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.envs import make_env
+from lerobot.envs.configs import LiberoEnvConfig
 from lerobot.lerobot_types import TransitionKey
 from lerobot.policies import PreTrainedPolicy
+from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.flux3 import make_flux3_pre_post_processors
-from lerobot.processor import PolicyProcessorPipeline, ProcessorStep
+from lerobot.processor import (
+    NormalizerProcessorStep,
+    PolicyProcessorPipeline,
+    ProcessorStep,
+    UnnormalizerProcessorStep,
+)
 from lerobot.processor.factory import make_policy_processor_pipelines
+from lerobot.scripts import lerobot_eval
 from lerobot.scripts.lerobot_eval import eval_policy_all, rollout
+from lerobot.sim import SimSettings
+from lerobot.sim.local_vector_env import describe_suite
 from lerobot.utils.constants import ACTION, OBS_STATE
 from tests.fixtures.toy_env import ToyEnvConfig
 from tests.policies.flux3.helpers import task_config
+from tests.utils import resolve_without_simulator
 
 pytestmark = pytest.mark.dataset
 
@@ -221,6 +235,90 @@ def test_eval_info_keeps_each_episode_seed_when_the_environment_measures_nothing
     assert episode["seed"] == 0 and episode["success"] == metrics["successes"][0]
     assert "metrics" not in episode
     json.dumps(info)  # eval_info.json must stay serializable
+
+
+def test_eval_info_records_resolved_policy_normalization_stats(monkeypatch, tmp_path):
+    action_features = {ACTION: PolicyFeature(FeatureType.ACTION, (7,))}
+    state_features = {OBS_STATE: PolicyFeature(FeatureType.STATE, (8,))}
+    preprocessor, saved_postprocessor = make_policy_processor_pipelines(
+        [
+            NormalizerProcessorStep(
+                features=state_features,
+                norm_map={FeatureType.STATE: NormalizationMode.MEAN_STD},
+                stats={OBS_STATE: {"mean": [0.0] * 8, "std": [1.0] * 8}},
+            )
+        ],
+        [
+            UnnormalizerProcessorStep(
+                features=action_features,
+                norm_map={FeatureType.ACTION: NormalizationMode.MEAN_STD},
+                stats={ACTION: {"mean": [0.0] * 7, "std": [1.0] * 7}},
+            )
+        ],
+    )
+    checkpoint = tmp_path / "checkpoint"
+    saved_postprocessor.save_pretrained(checkpoint, config_filename="policy_postprocessor.json")
+    cfg = EvalPipelineConfig(
+        env=LiberoEnvConfig(),
+        policy=ACTConfig(device="cpu", output_features=action_features, pretrained_path=checkpoint),
+        output_dir=tmp_path,
+    )
+
+    def libero_descriptor(config):
+        settings = SimSettings(**config.sim_settings())
+        resolved = resolve_without_simulator(settings, monkeypatch, config.task)
+        return describe_suite(replace(resolved, features={ACTION: (7,), OBS_STATE: (8,)}), {config.task: [0]})
+
+    descriptor = libero_descriptor(cfg.env)
+    env = SimpleNamespace(descriptor=descriptor)
+    monkeypatch.setattr(lerobot_eval, "make_env", lambda *args, **kwargs: {"reach": {0: env}})
+    monkeypatch.setattr(
+        lerobot_eval, "make_policy", lambda **kwargs: SimpleNamespace(config=cfg.policy, eval=lambda: None)
+    )
+    monkeypatch.setattr(
+        lerobot_eval,
+        "eval_policy_all",
+        lambda **kwargs: {
+            "overall": {"pc_success": 0, "n_success": 0, "n_episodes": 1, "pc_success_ci95": (0, 0)}
+        },
+    )
+
+    def evaluate(stats=None):
+        overrides = {} if stats is None else {"unnormalizer_processor": {"stats": stats}}
+        postprocessor = PolicyProcessorPipeline.from_pretrained(
+            checkpoint, config_filename="policy_postprocessor.json", overrides=overrides
+        )
+        monkeypatch.setattr(
+            lerobot_eval, "make_pre_post_processors", lambda **kwargs: (preprocessor, postprocessor)
+        )
+        lerobot_eval.eval_main(cfg)
+        result = json.loads((tmp_path / "eval_info.json").read_text())
+        assert result["overall"]["n_episodes"] == 1
+        return result["policy_identity"]
+
+    original = evaluate()
+    reordered = evaluate({ACTION: {"std": [1.0] * 7, "mean": [0.0] * 7}})
+    overridden = evaluate({ACTION: {"mean": [0.5] * 7, "std": [1.0] * 7}})
+    assert original == reordered
+    assert original["controller_convention"] == "libero-delta-v1"
+    assert original["preprocessor_stats"] == overridden["preprocessor_stats"]
+    assert original["postprocessor_stats"] != overridden["postprocessor_stats"]
+    assert all(
+        value.startswith("sha256:")
+        for value in (original["preprocessor_stats"], original["postprocessor_stats"])
+    )
+
+    cfg.env = LiberoEnvConfig(control_mode="absolute")
+    absolute_descriptor = libero_descriptor(cfg.env)
+    env.descriptor = absolute_descriptor
+    assert evaluate()["controller_convention"] == "libero-eef-pose-v1"
+
+    for semantics in ("", " "):
+        env.descriptor = replace(absolute_descriptor, semantics=semantics)
+        assert "controller_convention" not in evaluate()
+
+    env.descriptor = None
+    assert "controller_convention" not in evaluate()
 
 
 def test_rollout_ends_at_the_step_cap_below_the_env_limit():
