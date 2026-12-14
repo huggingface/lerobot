@@ -24,14 +24,12 @@ from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
     ActionProcessorStep,
-    EnvAction,
     NormalizerProcessorStep,
     PolicyAction,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
     RelativeActionsProcessorStep,
-    RobotAction,
     UnnormalizerProcessorStep,
     load_pretrained_policy_processors,
     make_default_policy_processor_steps,
@@ -49,13 +47,9 @@ class FastWAMActionToggleProcessorStep(ActionProcessorStep):
 
     toggle_dimensions: list[int]
 
-    def action(
-        self, action: PolicyAction | RobotAction | EnvAction
-    ) -> PolicyAction | RobotAction | EnvAction:
+    def action(self, action: PolicyAction) -> PolicyAction:
         if not self.toggle_dimensions:
             return action
-        if not isinstance(action, torch.Tensor):
-            raise TypeError(f"FastWAM action toggle expects a tensor action, got {type(action).__name__}.")
         processed_action = action.clone()
         action_dim = int(processed_action.shape[-1])
         for dim in self.toggle_dimensions:

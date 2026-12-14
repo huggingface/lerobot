@@ -1810,8 +1810,7 @@ class MoTTextModelMixin:
 
             # add visual features to the hidden states of first several layers
             if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
-                if visual_pos_masks is None:
-                    raise ValueError("deepstack_visual_embeds requires visual_pos_masks")
+                assert visual_pos_masks is not None, "deepstack_visual_embeds requires visual_pos_masks"
                 hidden_states = self._deepstack_process(
                     hidden_states,
                     visual_pos_masks,
@@ -2196,7 +2195,7 @@ class MoTCausalLMOutput(ModelOutput):
     last_hidden_state_gen: Tensor | None = None
 
 
-class MoTForConditionalGenerationMixin:
+class MoTForConditionalGenerationMixin[ModelT: Qwen3VLMoTModel | Nemotron3DenseVLMoTModel]:
     """
     Language modeling head and forward shared by the MoT backbones. Each backbone builds `model` and `lm_head`
     in its `__init__`. The head reads the understanding pathway, the generation pathway is returned as is.
@@ -2204,9 +2203,7 @@ class MoTForConditionalGenerationMixin:
 
     # Set in `__init__` of each backbone. Annotations only, a class attribute would hide the module.
     config: Qwen3VLMoTConfig | Nemotron3DenseVLMoTConfig
-    if TYPE_CHECKING:
-        # `PreTrainedModel.__init_subclass__` evaluates class annotations, and both backbones are defined below.
-        model: "Qwen3VLMoTModel | Nemotron3DenseVLMoTModel"
+    model: ModelT
     lm_head: nn.Linear
     # Provided by `PreTrainedModel`, the loss of `config.loss_type` (causal LM loss by default).
     loss_function: Callable[..., Tensor]
@@ -2382,7 +2379,7 @@ class Qwen3VLMoTModel(MoTModelMixin, Qwen3VLMoTPreTrainedModel):
 
 
 class Qwen3VLMoTForConditionalGeneration(
-    MoTForConditionalGenerationMixin, Qwen3VLMoTPreTrainedModel, GenerationMixin
+    MoTForConditionalGenerationMixin[Qwen3VLMoTModel], Qwen3VLMoTPreTrainedModel, GenerationMixin
 ):
     """Qwen3-VL MoT backbone with a language modeling head on the understanding pathway."""
 
@@ -2784,7 +2781,9 @@ class Nemotron3DenseVLMoTModel(MoTModelMixin, Nemotron3DenseVLMoTPreTrainedModel
 
 
 class Nemotron3DenseVLMoTForConditionalGeneration(
-    MoTForConditionalGenerationMixin, Nemotron3DenseVLMoTPreTrainedModel, GenerationMixin
+    MoTForConditionalGenerationMixin[Nemotron3DenseVLMoTModel],
+    Nemotron3DenseVLMoTPreTrainedModel,
+    GenerationMixin,
 ):
     """
     Nemotron 3 Dense VL MoT backbone (Cosmos3 Edge) with a language modeling head on the understanding
