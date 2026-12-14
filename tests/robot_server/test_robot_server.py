@@ -1018,7 +1018,8 @@ def test_a_failed_save_is_reported_and_the_next_episode_saves(zenoh_endpoint, tm
 
 
 def test_a_robot_outside_its_limits_is_not_opened_and_never_moved(zenoh_endpoint):
-    config = make_config(zenoh_endpoint, robot=FollowerStubConfig(start={"a.pos": 12.0}))
+    # Past the limit by more than the joint's tolerance of 2.
+    config = make_config(zenoh_endpoint, robot=FollowerStubConfig(start={"a.pos": 12.5}))
     with running(config) as server:
         client = RobotClient(zenoh_endpoint)
         try:
@@ -1029,19 +1030,33 @@ def test_a_robot_outside_its_limits_is_not_opened_and_never_moved(zenoh_endpoint
         sent = list(server.robot.sent)
 
     assert error.value.code is ErrorCode.INCOMPATIBLE
-    assert "a.pos is at 12" in str(error.value) and "[-10, 10]" in str(error.value)
+    assert "a.pos is at 12.5" in str(error.value) and "[-10, 10]" in str(error.value)
     assert sent == []  # holding it would have pulled it back inside at full speed
 
 
 def test_an_episode_does_not_start_while_the_robot_is_outside_its_limits(zenoh_endpoint):
-    # The arm sags 11 below its target, so holding a.pos at 0 leaves it at -11.
-    config = make_config(zenoh_endpoint, robot=FollowerStubConfig(sag={"a.pos": 11.0}))
+    # The arm sags 13 below its target, so holding a.pos at 0 leaves it at -13: past its tolerance of 2.
+    config = make_config(zenoh_endpoint, robot=FollowerStubConfig(sag={"a.pos": 13.0}))
     with running(config) as server, RobotClient(zenoh_endpoint) as client:
-        wait_for(lambda: server.robot.position["a.pos"] == -11.0)
+        wait_for(lambda: server.robot.position["a.pos"] == -13.0)
         with pytest.raises(ProtocolError) as error:
             client.start_episode("reach")
 
-    assert error.value.code is ErrorCode.INCOMPATIBLE and "a.pos is at -11" in str(error.value)
+    assert error.value.code is ErrorCode.INCOMPATIBLE and "a.pos is at -13" in str(error.value)
+
+
+def test_a_joint_settled_just_past_its_limit_is_held_at_the_limit(zenoh_endpoint):
+    # A joint sent to its limit can settle a little past it, within its tolerance of 2.
+    config = make_config(zenoh_endpoint, robot=FollowerStubConfig(start={"a.pos": 10.5}))
+    with running(config) as server, RobotClient(zenoh_endpoint) as client:
+        observed = client.observe(cameras=[])
+        client.start_episode("reach")
+        moved = client.move_joints({"b.pos": 1.0}, timeout_s=2)
+        sent = list(server.robot.sent)
+
+    assert observed["state"]["a.pos"] == 10.5 and observed["target"]["a.pos"] == 10.0
+    assert moved["status"] == MoveStatus.COMPLETED
+    assert sent and all(-10 <= action["a.pos"] <= 10 for action in sent)
 
 
 def test_move_to_rejects_a_gripper_outside_its_limit_before_planning(zenoh_endpoint, tmp_path):
