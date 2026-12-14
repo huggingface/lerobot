@@ -180,7 +180,9 @@ A move or run may carry the `observation_id` it was planned on (`_stale_plan`). 
 
 1. resets a simulated robot through `robots.utils.start_episode`, to the seed if given, unless `reset` is false;
 2. observes, and sets the target to the measured state;
-3. returns a new `episode_id`, `reset`, the `task_id` the attempt is judged on, and the `scene` a simulated robot reset to: environment, task ID and seed.
+3. returns a new `episode_id`, `reset`, the `task` recorded, the `task_id` the attempt is judged on, and the `scene` a simulated robot reset to: environment, task ID and seed.
+
+A judged episode may leave `task` out: the server then records the instruction the sim's environment gives its own task (`latest.task`), and returns it as `task`, so a client can run the sim's task without knowing its text.
 
 With `reset` false, a simulated robot continues from where the last episode left it, so an interactive session can give it one task after another. A continued episode is never judged: the checker judges its task from a reset only, so it takes no `task_id` and no `seed`, and a recording sim refuses it. It is also refused once the environment has ended its episode (terminated or truncated): an environment is not stepped past its end. Only this refusal carries `details: {"reason": "reset_required"}`, so a client starts from a reset for it and reports every other `INCOMPATIBLE`. Error replies carry the `details` of the `ProtocolError` that caused them. The environment's step limit keeps counting across continued episodes. A real robot never resets, so `reset` only records what the client asked for.
 

@@ -490,6 +490,7 @@ def test_without_a_dataset_episodes_record_nothing(zenoh_endpoint):
             "recording": False,
             "reset": True,
             "scene": None,
+            "task": "reach",
             "task_id": None,
         }
         with pytest.raises(ProtocolError) as error:
@@ -523,6 +524,7 @@ def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endp
             "recording": True,
             "reset": True,
             "scene": None,
+            "task": "reach",
             "task_id": None,
         }
         moved = client.move_joints({"a.pos": 1.0}, timeout_s=2)
@@ -1304,6 +1306,34 @@ def test_a_sim_continues_only_until_it_ends_its_episode(zenoh_endpoint, tmp_path
     # Only this refusal says a reset is required, so a client resets for it and for nothing else.
     assert error.value.details == {"reason": "reset_required"}
     assert restarted["reset"]
+
+
+def test_a_judged_episode_without_task_text_takes_the_sims_instruction(zenoh_endpoint, tmp_path):
+    from lerobot.datasets import LeRobotDataset
+
+    root = tmp_path / "sim"
+    with (
+        running(replace(toy_server(zenoh_endpoint, tmp_path), dataset=recording(root))),
+        RobotClient(zenoh_endpoint) as client,
+    ):
+        started = client.start_episode(task_id=TOY_TASK, seed=0)
+        client.move_joints({"x.pos": 0.5}, timeout_s=5)
+        client.end_episode()
+
+    assert started["task"] == "Move to the target"  # the toy env's own instruction
+    recorded = LeRobotDataset("local/attempts", root=root)
+    assert recorded[0]["task"] == "Move to the target"
+
+
+def test_an_episode_names_its_task_by_text_or_by_the_sims_task_id(zenoh_endpoint, tmp_path):
+    with running(toy_server(zenoh_endpoint, tmp_path)), RobotClient(zenoh_endpoint) as client:
+        typed = client.start_episode("reach the far side", seed=0)
+        client.end_episode()
+        with pytest.raises(ProtocolError) as error:
+            client.start_episode()
+
+    assert typed["task"] == "reach the far side"
+    assert error.value.code is ErrorCode.MALFORMED and "task_id" in str(error.value)
 
 
 def test_a_recording_sim_records_no_continued_episode(zenoh_endpoint, tmp_path):

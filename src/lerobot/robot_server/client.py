@@ -264,7 +264,7 @@ class RobotClient:
         return self._session_request("check", {})
 
     def start_episode(
-        self, task: str, seed: int | None = None, task_id: str | None = None, reset: bool = True
+        self, task: str | None = None, seed: int | None = None, task_id: str | None = None, reset: bool = True
     ) -> dict[str, Any]:
         """Start an attempt at `task`. A sim robot resets, and a recording server records every control step.
 
@@ -272,8 +272,9 @@ class RobotClient:
         episode left it.
 
         Args:
-            task (`str`):
-                What the attempt is about, recorded with the episode. The server never reads it.
+            task (`str`, *optional*):
+                What the attempt is about, recorded with the episode. The server never reads it. Leave it out with
+                `task_id` to use the instruction the sim gives its own task.
             seed (`int`, *optional*):
                 Seed of the sim scene. The same seed gives the same scene. Sim robots only.
             task_id (`str`, *optional*):
@@ -287,7 +288,7 @@ class RobotClient:
         Returns:
             `dict`: The `episode_id`, which `end_episode` sends back, the `episode_index`, whether it is
             `recording`, whether it `reset`, for a reset sim robot the `scene` it reset to (environment, task ID
-            and seed), and the `task_id` the attempt is judged on, or `None`.
+            and seed), the `task` recorded, and the `task_id` the attempt is judged on, or `None`.
         """
         started = self._session_request(
             "start_episode", {"task": task, "seed": seed, "task_id": task_id, "reset": reset}
