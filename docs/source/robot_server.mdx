@@ -97,18 +97,18 @@ with RobotClient() as robot:
 
 ## What the client can do
 
-| Call                                                       | What it does                                                                                                 |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `describe()`                                               | Returns the robot descriptor: robot type, control rate, joints, cameras, limits, and what the server can do. |
-| `connect()`                                                | Takes the robot. The `with` block calls it.                                                                  |
-| `observe(cameras=None)`                                    | Returns the joint `state`, the `target` held, the action `sent` and `images`. `cameras=[]` skips the images. |
-| `move_joints(targets, timeout_s=10)`                       | Moves the joints to `targets`, by action name. Joints left out keep their target.                            |
-| `move_to(targets, gripper=None, timeout_s=10)`             | Moves the end effector in a straight line to a pose. See [Move the end effector](#move-the-end-effector).    |
-| `run_policy(instruction=None, max_s=10)`                   | Runs the server's policy. See [Run a policy](#run-a-policy).                                                 |
-| `stop()`                                                   | Ends the current move or policy run, from any thread. The robot holds the last target.                       |
-| `start_episode(task, seed=None, task_id=None, reset=True)` | Starts an attempt at `task`. See [Record episodes](#record-episodes).                                        |
-| `end_episode(claim=None, timeout_s=60)`                    | Ends the attempt and returns its result.                                                                     |
-| `close()`                                                  | Releases the robot. The `with` block calls it.                                                               |
+| Call                                                       | What it does                                                                                                                                                       |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `describe()`                                               | Returns the robot descriptor: robot type, control rate, joints, cameras, limits, and what the server can do.                                                       |
+| `connect()`                                                | Takes the robot. The `with` block calls it.                                                                                                                        |
+| `observe(cameras=None)`                                    | Returns the joint `state`, the `target` held, the action `sent` and `images`. `cameras=[]` skips the images.                                                       |
+| `move_joints(targets, timeout_s=10)`                       | Moves the joints to `targets`, by action name. Joints left out keep their target.                                                                                  |
+| `move_to(targets, gripper=None, timeout_s=10)`             | Moves the end effector in a straight line to a pose. See [Move the end effector](#move-the-end-effector).                                                          |
+| `run_policy(instruction=None, max_s=10)`                   | Runs the server's policy. See [Run a policy](#run-a-policy).                                                                                                       |
+| `stop()`                                                   | Ends the current move or policy run, from any thread. The robot holds the last target. A move then sent with an `observation_id` from before the stop is rejected. |
+| `start_episode(task, seed=None, task_id=None, reset=True)` | Starts an attempt at `task`. See [Record episodes](#record-episodes).                                                                                              |
+| `end_episode(claim=None, timeout_s=60)`                    | Ends the attempt and returns its result.                                                                                                                           |
+| `close()`                                                  | Releases the robot. The `with` block calls it.                                                                                                                     |
 
 `move_joints`, `move_to` and `run_policy` block until they end. Each reply has a `status`:
 
