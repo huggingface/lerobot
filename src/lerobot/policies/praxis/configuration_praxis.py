@@ -111,7 +111,6 @@ class PraxisConfig(PreTrainedConfig):
         n_action_steps: Commands executed per call. Below ``chunk_size`` every call
             is a cold start (no context), as in praxis.
         max_context_chunks: Executed chunks kept as context (0 to 3).
-        precompute_context: On CUDA, encode context and plan video passes during queued playback.
         num_steps: Euler steps of the flow sampler per call.
         t_shift: Shift of the timestep grid (1.0 = uniform).
         cfg_scale: Text guidance scale of the actions (1.0 = off).
@@ -154,7 +153,6 @@ class PraxisConfig(PreTrainedConfig):
     chunk_size: int = 24
     n_action_steps: int = 24
     max_context_chunks: int = 1
-    precompute_context: bool = False
 
     # The recommended sampler settings of `praxis-1-droid` (the praxis repository's `configs/inference_droid.yaml`).
     num_steps: int = 2
@@ -289,7 +287,7 @@ class PraxisConfig(PreTrainedConfig):
 
     @property
     def command_dim(self) -> int:
-        """Values of one command row of `select_action`: the wire pose and gripper of each arm (the
+        """Values of one command row of `predict_action_chunk`: the wire pose and gripper of each arm (the
         so101 rig: the six joint targets, in the units of the state)."""
         if self.embodiment == "so101":
             return SO101_JOINT_DIM
@@ -433,8 +431,10 @@ class PraxisConfig(PreTrainedConfig):
 
     @property
     def inference_deltas(self) -> Deltas:
-        """The current frame: the policy keeps the executed frames itself."""
-        return Deltas()
+        """The cameras and the state after every command of the longest executed chunk, the last
+        one current: the next chunk is conditioned on the executed one."""
+        window = range(1 - self.n_action_steps, 1)
+        return Deltas(observation={FeatureType.VISUAL: window, FeatureType.STATE: window})
 
     @property
     def action_key(self) -> str:

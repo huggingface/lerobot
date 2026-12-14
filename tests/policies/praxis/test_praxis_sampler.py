@@ -29,7 +29,9 @@ import torch
 from lerobot.policies.praxis.praxis_core import model as model_mod
 from lerobot.policies.praxis.praxis_core.layers import RotaryEmbedding, to_device_async
 from lerobot.policies.praxis.praxis_core.model import PraxisModel, SamplerSettings
+from lerobot.utils.constants import ACTION
 
+from .test_praxis import _stack_of
 from .tiny_model import LATENT_CHANNELS, TEXT_DIM, fake_observation, make_tiny_policy
 
 pytest.importorskip("transformers", reason="praxis requires the praxis extra (transformers)")
@@ -245,8 +247,8 @@ def test_a_plan_follows_the_model_flag(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_policy_skips_the_last_video_unless_it_returns_the_prediction(
     monkeypatch: pytest.MonkeyPatch, return_prediction: bool
 ) -> None:
-    """`select_action` skips the last step's video decoder unless `return_prediction` reads the video,
-    and the commands are those of the sampler with the decoder."""
+    """`predict_action_chunk` skips the last step's video decoder unless `return_prediction` reads the
+    video, and the commands are those of the sampler with the decoder."""
     commands, skips = {}, {}
     for force_decoder in (False, True):
         policy = make_tiny_policy(seed=11, return_prediction=return_prediction)
@@ -261,10 +263,9 @@ def test_policy_skips_the_last_video_unless_it_returns_the_prediction(
 
         monkeypatch.setattr(policy.model, "sample_window_joint", spy)
         policy.reset()
-        rows = []
-        for step in range(22):  # the cold-start chunk and the first command of the depth-1 chunk
-            out = policy.select_action(fake_observation(step))
-            rows.append((out["action"] if isinstance(out, dict) else out).clone())
-        commands[force_decoder], skips[force_decoder] = torch.stack(rows), seen
+        # The cold-start chunk, then the depth-1 chunk from the 21 frames executed after it.
+        first = policy.predict_action_chunk(fake_observation(0))[ACTION]
+        second = policy.predict_action_chunk(_stack_of(range(1, 22)))[ACTION]
+        commands[force_decoder], skips[force_decoder] = torch.cat([first, second], 1), seen
     assert skips[False] == [not return_prediction] * 2
     assert torch.equal(commands[False], commands[True])

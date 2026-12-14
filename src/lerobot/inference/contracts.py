@@ -26,12 +26,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
+from typing import Any
 
 import numpy as np
 import torch
 
 from lerobot.lerobot_types import PolicyPrediction
 from lerobot.policies import ChunkPolicySpec as ChunkPolicySpec, ExecutionMode as ExecutionMode
+from lerobot.utils.constants import OBS_ACTION
 from lerobot.utils.feature_spec import FeatureSpec as FeatureSpec
 
 DEFAULT_MAX_TEXT_INPUT_CHARS = 4096
@@ -61,19 +63,28 @@ class PolicyCapabilities:
     language: bool = False
     training_max_delay: int = 0
     rtc_horizon: int = 0
-    current_observation_only: bool = True
     retains_session_state: bool = True
     action_representation: str = "canonical"
     model_action_dim: int | None = None
+    complete_execution: bool = False
+    # Offsets before the current frame of each windowed input (see ``policy_history``).
+    history: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """Validate lengths, interval, and feature identity."""
+        """Validate lengths, interval, feature identity and the declared history."""
         if not math.isfinite(self.action_interval) or self.action_interval <= 0:
             raise ValueError("Policy action interval must be finite and positive.")
         if not self.modes or not 0 < self.execution_steps <= self.prediction_steps:
             raise ValueError("A valid mode and execution length are required.")
         if len({feature.name for feature in self.features}) != len(self.features):
             raise ValueError("Duplicate observation feature names.")
+        names = {feature.name for feature in self.features}
+        if missing := set(self.history) - {OBS_ACTION} - names:
+            raise ValueError(f"History features are not served observations: {sorted(missing)}.")
+        if self.complete_execution and (
+            self.modes != (ExecutionMode.CHUNK,) or self.execution_steps != self.prediction_steps
+        ):
+            raise ValueError("Complete execution runs whole plain chunks.")
         if self.model_action_dim is not None and (
             type(self.model_action_dim) is not int or self.model_action_dim <= 0
         ):
@@ -91,6 +102,8 @@ class ObservationSnapshot:
     observation_id: str = ""
     action_cursor: int | None = None
     execution_generation: int | None = None
+    # Sampled from immutable recorded captures; never mutated after sampling.
+    history: Mapping[str, tuple[Any, ...]] | None = None
 
     def __post_init__(self) -> None:
         """Copy camera buffers so asynchronous encoding sees a stable frame."""
