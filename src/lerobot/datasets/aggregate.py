@@ -302,6 +302,13 @@ def update_meta_data(
         # Clean up temporary columns
         df = df.drop(columns=["_orig_chunk", "_orig_file"])
 
+    # Older datasets store min/max of bool features as bool; current ones store float64
+    # (compute_stats casts every feature). Pyarrow can't write a column that mixes both.
+    for col in (c for c in df.columns if c.startswith("stats/")):
+        df[col] = df[col].map(
+            lambda v: v.astype(np.float64) if isinstance(v, np.ndarray) and v.dtype == np.bool_ else v
+        )
+
     df["dataset_from_index"] = df["dataset_from_index"] + dst_meta.info.total_frames
     df["dataset_to_index"] = df["dataset_to_index"] + dst_meta.info.total_frames
     df["episode_index"] = df["episode_index"] + dst_meta.info.total_episodes
