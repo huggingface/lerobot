@@ -2623,7 +2623,6 @@ def test_skip_if_missing_observation_step():
     with pytest.raises(ValueError, match="requires an observation"):
         StrictObsStep()(transition)
 
-    # With the field present, the hook still runs.
     out = TolerantObsStep()(create_transition(observation={"x": 1}))
     assert out[TransitionKey.OBSERVATION]["ran"] is True
 
@@ -2658,11 +2657,9 @@ def test_skip_if_missing_action_steps():
         out = step(action_less)
         assert out[TransitionKey.ACTION] is None
 
-    # Present action still processed.
     out = TolerantPolicyActionStep()(create_transition(action=torch.zeros(2)))
     assert torch.equal(out[TransitionKey.ACTION], torch.ones(2))
 
-    # A present-but-wrong-type action still raises, even with skip_if_missing.
     with pytest.raises(ValueError, match="PolicyAction"):
         TolerantPolicyActionStep()(create_transition(action={"joint": 1.0}))
     with pytest.raises(ValueError, match="RobotAction"):
@@ -2739,3 +2736,25 @@ def test_skip_if_missing_default_is_strict():
     assert DefaultActionStep.skip_if_missing is False
     with pytest.raises(ValueError, match="requires an action"):
         DefaultActionStep()(create_transition(observation={"x": 1}))
+
+
+@pytest.mark.parametrize(
+    "registry_name, replacement",
+    [
+        ("gym_hil_adapter_processor", "GymHILInfoAdapterStep"),
+        ("forward_kinematics_joints_to_ee", "ForwardKinematicsJointsToEEAction"),
+        ("inverse_kinematics_rl_step", "AddIKSolutionStep"),
+    ],
+)
+def test_removed_steps_raise_with_their_replacement(tmp_path, registry_name, replacement):
+    # Registers the kinematics stubs, which live outside `lerobot.processor`.
+    import lerobot.robots.so_follower.robot_kinematic_processor  # noqa: F401
+
+    with pytest.raises(RuntimeError, match=replacement):
+        ProcessorStepRegistry.get(registry_name)()
+
+    (tmp_path / "processor.json").write_text(
+        json.dumps({"name": "saved", "steps": [{"registry_name": registry_name, "config": {}}]})
+    )
+    with pytest.raises(ValueError, match=replacement):
+        DataProcessorPipeline.from_pretrained(tmp_path, config_filename="processor.json")

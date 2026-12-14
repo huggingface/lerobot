@@ -17,7 +17,7 @@
 import math
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
 
 import numpy as np
 import torch
@@ -345,13 +345,7 @@ class GymHILInfoAdapterStep(InfoProcessorStep):
 
 @ProcessorStepRegistry.register("gym_hil_teleop_data_adapter")
 class GymHILTeleopDataAdapterStep(ComplementaryDataProcessorStep):
-    """
-    Copies teleoperation data emitted by the `gym-hil` environment from `info` into the
-    transition's complementary data.
-
-    Copies `teleop_action` and `discrete_penalty` from `info` to `complementary_data`
-    when present.
-    """
+    """Copy the `gym-hil` `teleop_action` and `discrete_penalty` from `info` to complementary data."""
 
     def complementary_data(self, complementary_data: dict) -> dict:
         info = self.transition.get(TransitionKey.INFO) or {}
@@ -368,6 +362,18 @@ class GymHILTeleopDataAdapterStep(ComplementaryDataProcessorStep):
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
         return features
+
+
+@ProcessorStepRegistry.register("gym_hil_adapter_processor")
+class GymHILAdapterProcessorStep(ProcessorStep):
+    """Removed: split into `GymHILInfoAdapterStep` and `GymHILTeleopDataAdapterStep`."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        raise RuntimeError(
+            "GymHILAdapterProcessorStep was removed: use GymHILInfoAdapterStep() followed by "
+            "GymHILTeleopDataAdapterStep(). In a saved pipeline, replace 'gym_hil_adapter_processor' with "
+            "'gym_hil_info_adapter' and 'gym_hil_teleop_data_adapter'."
+        )
 
 
 @dataclass

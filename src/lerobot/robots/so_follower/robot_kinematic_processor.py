@@ -16,7 +16,7 @@
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 
@@ -25,6 +25,7 @@ from lerobot.model import RobotKinematics
 from lerobot.processor import (
     ComplementaryDataProcessorStep,
     ObservationProcessorStep,
+    ProcessorStep,
     ProcessorStepRegistry,
     RobotAction,
     RobotActionProcessorStep,
@@ -373,12 +374,7 @@ class InverseKinematicsEEToJoints(RobotActionProcessorStep):
 @ProcessorStepRegistry.register("add_ik_solution")
 @dataclass
 class AddIKSolutionStep(ComplementaryDataProcessorStep):
-    """
-    Records the latest IK solution in the transition's complementary data.
-
-    Placed immediately after an `InverseKinematicsEEToJoints` step, it exposes that step's joint-space
-    solution under ``complementary_data["IK_solution"]`` so that downstream consumers (e.g.
-    `EEReferenceAndDelta` with ``use_ik_solution=True``) can reuse it.
+    """Copy the IK solution of `ik_step` into ``complementary_data["IK_solution"]``.
 
     Args:
         ik_step (`InverseKinematicsEEToJoints`):
@@ -551,3 +547,30 @@ class ForwardKinematicsJointsToEEAction(RobotActionProcessorStep):
                 type=FeatureType.ACTION, shape=(1,)
             )
         return features
+
+
+@ProcessorStepRegistry.register(name="forward_kinematics_joints_to_ee")
+class ForwardKinematicsJointsToEE(ProcessorStep):
+    """Removed: split into `ForwardKinematicsJointsToEEAction` and `ForwardKinematicsJointsToEEObservation`."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        raise RuntimeError(
+            "ForwardKinematicsJointsToEE was removed: use "
+            "ForwardKinematicsJointsToEEAction(kinematics=..., motor_names=...) followed by "
+            "ForwardKinematicsJointsToEEObservation(kinematics=..., motor_names=...). In a saved pipeline, replace "
+            "'forward_kinematics_joints_to_ee' with 'forward_kinematics_joints_to_ee_action' and "
+            "'forward_kinematics_joints_to_ee_observation'."
+        )
+
+
+@ProcessorStepRegistry.register("inverse_kinematics_rl_step")
+class InverseKinematicsRLStep(ProcessorStep):
+    """Removed: use `InverseKinematicsEEToJoints` followed by `AddIKSolutionStep`."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        raise RuntimeError(
+            "InverseKinematicsRLStep was removed: use "
+            "ik_step = InverseKinematicsEEToJoints(kinematics=..., motor_names=...) followed by "
+            "AddIKSolutionStep(ik_step=ik_step). In a saved pipeline, replace 'inverse_kinematics_rl_step' with "
+            "'inverse_kinematics_ee_to_joints' and 'add_ik_solution'."
+        )

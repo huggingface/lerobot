@@ -171,12 +171,8 @@ class ProcessorStep(ABC):
     # Set by `ProcessorStepRegistry.register`; absent on unregistered steps, so read it with `getattr`.
     _registry_name: ClassVar[str]
 
-    # Consulted by the specialized single-field bases (ObservationProcessorStep, ActionProcessorStep,
-    # etc.): when True, the step is skipped (the transition is returned unchanged) if its target field
-    # is None, instead of raising a ValueError. Set it as a plain class attribute in subclasses
-    # (`skip_if_missing = True`) so that dataclass steps don't pick it up as a field. Use it for steps
-    # that must tolerate partial transitions, e.g. action steps in a preprocessor that also runs at
-    # inference time (where the action is None) or steps in RL pipelines that run on reset transitions.
+    # Single-field bases return the transition unchanged when their field is None instead of raising,
+    # e.g. action steps in a preprocessor that also runs at inference. A class attribute, not a dataclass field.
     skip_if_missing: ClassVar[bool] = False
 
     @property
@@ -1991,12 +1987,7 @@ PolicyProcessorPipeline = DataProcessorPipeline[TInput, TOutput]
 
 
 class ObservationProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` that specifically targets the observation in a transition.
-
-    The `observation` hook may read other parts of the transition via `self.transition`, but only the
-    observation may be written. Set `skip_if_missing = True` on a subclass to skip the step (instead of
-    raising) when the transition carries no observation.
-    """
+    """An abstract `ProcessorStep` that specifically targets the observation in a transition."""
 
     @abstractmethod
     def observation(self, observation: RobotObservation) -> RobotObservation:
@@ -2027,12 +2018,7 @@ class ObservationProcessorStep(ProcessorStep, ABC):
 
 
 class ActionProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` that specifically targets the action in a transition.
-
-    The `action` hook may read other parts of the transition via `self.transition`, but only the action
-    may be written. Set `skip_if_missing = True` on a subclass to skip the step (instead of raising)
-    when the transition carries no action, e.g. for steps in pipelines that also run at inference time.
-    """
+    """An abstract `ProcessorStep` that specifically targets the action in a transition."""
 
     @abstractmethod
     def action(
@@ -2065,12 +2051,7 @@ class ActionProcessorStep(ProcessorStep, ABC):
 
 
 class RobotActionProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` for processing a `RobotAction` (a dictionary).
-
-    The `action` hook may read other parts of the transition via `self.transition`, but only the action
-    may be written. Set `skip_if_missing = True` on a subclass to skip the step (instead of raising)
-    when the transition carries no action.
-    """
+    """An abstract `ProcessorStep` for processing a `RobotAction` (a dictionary)."""
 
     @abstractmethod
     def action(self, action: RobotAction) -> RobotAction:
@@ -2101,12 +2082,7 @@ class RobotActionProcessorStep(ProcessorStep, ABC):
 
 
 class PolicyActionProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` for processing a `PolicyAction` (a tensor).
-
-    The `action` hook may read other parts of the transition via `self.transition`, but only the action
-    may be written. Set `skip_if_missing = True` on a subclass to skip the step (instead of raising)
-    when the transition carries no action, e.g. for steps in pipelines that also run at inference time.
-    """
+    """An abstract `ProcessorStep` for processing a `PolicyAction` (a tensor)."""
 
     @abstractmethod
     def action(self, action: PolicyAction) -> PolicyAction:
@@ -2137,11 +2113,7 @@ class PolicyActionProcessorStep(ProcessorStep, ABC):
 
 
 class RewardProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` that specifically targets the reward in a transition.
-
-    Set `skip_if_missing = True` on a subclass to skip the step (instead of raising) when the
-    transition carries no reward.
-    """
+    """An abstract `ProcessorStep` that specifically targets the reward in a transition."""
 
     @abstractmethod
     def reward(self, reward) -> float | torch.Tensor:
@@ -2172,11 +2144,7 @@ class RewardProcessorStep(ProcessorStep, ABC):
 
 
 class DoneProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` that specifically targets the 'done' flag in a transition.
-
-    Set `skip_if_missing = True` on a subclass to skip the step (instead of raising) when the
-    transition carries no 'done' flag.
-    """
+    """An abstract `ProcessorStep` that specifically targets the 'done' flag in a transition."""
 
     @abstractmethod
     def done(self, done) -> bool | torch.Tensor:
@@ -2207,11 +2175,7 @@ class DoneProcessorStep(ProcessorStep, ABC):
 
 
 class TruncatedProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` that specifically targets the 'truncated' flag in a transition.
-
-    Set `skip_if_missing = True` on a subclass to skip the step (instead of raising) when the
-    transition carries no 'truncated' flag.
-    """
+    """An abstract `ProcessorStep` that specifically targets the 'truncated' flag in a transition."""
 
     @abstractmethod
     def truncated(self, truncated) -> bool | torch.Tensor:
@@ -2242,11 +2206,7 @@ class TruncatedProcessorStep(ProcessorStep, ABC):
 
 
 class InfoProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` that specifically targets the 'info' dictionary in a transition.
-
-    The `info` hook may read other parts of the transition via `self.transition`, but only the info
-    dictionary may be written.
-    """
+    """An abstract `ProcessorStep` that specifically targets the 'info' dictionary in a transition."""
 
     @abstractmethod
     def info(self, info) -> dict[str, Any]:
@@ -2277,11 +2237,7 @@ class InfoProcessorStep(ProcessorStep, ABC):
 
 
 class ComplementaryDataProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` that targets the 'complementary_data' in a transition.
-
-    The `complementary_data` hook may read other parts of the transition via `self.transition` (e.g. an
-    action or observation the step derives data from), but only the complementary data may be written.
-    """
+    """An abstract `ProcessorStep` that targets the 'complementary_data' in a transition."""
 
     @abstractmethod
     def complementary_data(self, complementary_data) -> dict[str, Any]:
