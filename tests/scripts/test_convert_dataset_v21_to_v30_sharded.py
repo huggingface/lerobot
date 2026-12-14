@@ -153,6 +153,49 @@ def test_sharded_conversion_matches_sequential(tmp_path: Path, num_shards: int) 
     assert meta_baseline[stat_columns].equals(meta_sharded[stat_columns])
 
 
+def test_worker_then_pool_only_matches_sequential(tmp_path: Path) -> None:
+    root = tmp_path / "source"
+    _make_v21_dataset(root)
+
+    num_shards = 3
+    # Run each worker shard as a standalone step (what a multi-machine fan-out does).
+    for shard_id in range(num_shards):
+        convert_module.convert_dataset_sharded(
+            repo_id="synthetic/smoke",
+            num_shards=num_shards,
+            shard_id=shard_id,
+            root=root,
+            push_to_hub=False,
+        )
+
+    # The pooled output lands in `root` (the worker shards live in sibling dirs).
+    convert_module.convert_dataset_sharded(
+        repo_id="synthetic/smoke",
+        num_shards=num_shards,
+        pool_only=True,
+        root=root,
+        push_to_hub=False,
+    )
+
+    sequential_root = tmp_path / "sequential"
+    sequential_source = _make_v21_dataset_again(tmp_path)
+    _convert_sequential(sequential_source, sequential_root)
+
+    baseline = _read_data_frames(sequential_root)
+    sharded = _read_data_frames(root)
+    assert len(baseline) == len(sharded)
+    for key in ("observation.state", "action", "timestamp"):
+        expected = np.asarray([np.asarray(x, dtype=np.float32) for x in baseline[key]])
+        actual = np.asarray([np.asarray(x, dtype=np.float32) for x in sharded[key]])
+        assert np.allclose(expected, actual), f"feature {key} differs"
+
+
+def _make_v21_dataset_again(tmp_path: Path) -> Path:
+    root = tmp_path / "source_v21_again"
+    _make_v21_dataset(root)
+    return root
+
+
 def test_shard_with_no_episodes_raises(tmp_path: Path) -> None:
     root = tmp_path / "dataset_v21"
     _make_v21_dataset(root, num_episodes=4)

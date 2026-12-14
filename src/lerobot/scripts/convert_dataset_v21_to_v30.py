@@ -731,38 +731,17 @@ def pool_shards(
     convert_info(root, new_root, data_file_size_in_mb, video_file_size_in_mb)
 
 
-def convert_dataset_sharded(
-    repo_id: str,
-    num_shards: int = 2,
-    branch: str | None = None,
-    data_file_size_in_mb: int | None = None,
-    video_file_size_in_mb: int | None = None,
-    root: str | Path | None = None,
-    push_to_hub: bool = True,
-    force_conversion: bool = False,
-):
-    """Run the v2.1 -> v3.0 conversion in sharded mode: workers first, then pooling."""
-    if data_file_size_in_mb is None:
-        data_file_size_in_mb = DEFAULT_DATA_FILE_SIZE_IN_MB
-    if video_file_size_in_mb is None:
-        video_file_size_in_mb = DEFAULT_VIDEO_FILE_SIZE_IN_MB
-
+def _resolve_dataset_root(repo_id: str, root: str | Path | None) -> Path:
     root = HF_LEROBOT_HOME / repo_id if root is None else Path(root)
-    use_local_dataset = False
     if root.exists():
         validate_local_dataset_version(root)
-        use_local_dataset = True
         logger.info(f"Using local dataset at {root}")
-
-    if not use_local_dataset:
+    else:
         snapshot_download(repo_id, repo_type="dataset", revision=V21, local_dir=root)
+    return root
 
-    for shard_id in range(num_shards):
-        convert_dataset_shard(root, shard_id, num_shards, data_file_size_in_mb, video_file_size_in_mb)
 
-    new_root = root.parent / f"{root.name}_v30"
-    pool_shards(root, new_root, num_shards, data_file_size_in_mb, video_file_size_in_mb)
-
+def _swap_and_push(repo_id: str, root: Path, new_root: Path, branch: str | None, push_to_hub: bool) -> None:
     old_root = root.parent / f"{root.name}_old"
     if old_root.is_dir() and root.is_dir():
         shutil.rmtree(str(root))
@@ -787,6 +766,46 @@ def convert_dataset_sharded(
         hub_api.create_tag(repo_id, tag=CODEBASE_VERSION, revision=branch, repo_type="dataset")
 
         LeRobotDataset(repo_id).push_to_hub()
+
+
+def convert_dataset_sharded(
+    repo_id: str,
+    num_shards: int = 2,
+    shard_id: int | None = None,
+    pool_only: bool = False,
+    branch: str | None = None,
+    data_file_size_in_mb: int | None = None,
+    video_file_size_in_mb: int | None = None,
+    root: str | Path | None = None,
+    push_to_hub: bool = True,
+    force_conversion: bool = False,
+):
+    """Run the v2.1 -> v3.0 conversion in sharded mode.
+
+    - ``--shard-id K`` converts a single worker shard (no pooling, no push).
+    - ``--pool-only`` merges the per-shard directories into the final v3.0 tree
+      (and pushes when requested), assuming every worker shard already exists.
+    - Neither flag runs every shard sequentially in-process and then pools.
+    """
+    if data_file_size_in_mb is None:
+        data_file_size_in_mb = DEFAULT_DATA_FILE_SIZE_IN_MB
+    if video_file_size_in_mb is None:
+        video_file_size_in_mb = DEFAULT_VIDEO_FILE_SIZE_IN_MB
+
+    root = _resolve_dataset_root(repo_id, root)
+    new_root = root.parent / f"{root.name}_v30"
+
+    if pool_only:
+        pool_shards(root, new_root, num_shards, data_file_size_in_mb, video_file_size_in_mb)
+    elif shard_id is not None:
+        convert_dataset_shard(root, shard_id, num_shards, data_file_size_in_mb, video_file_size_in_mb)
+        return  # A worker shard is self-contained: no pooling, no swap, no push.
+    else:
+        for worker_id in range(num_shards):
+            convert_dataset_shard(root, worker_id, num_shards, data_file_size_in_mb, video_file_size_in_mb)
+        pool_shards(root, new_root, num_shards, data_file_size_in_mb, video_file_size_in_mb)
+
+    _swap_and_push(repo_id, root, new_root, branch, push_to_hub)
 
 
 if __name__ == "__main__":
@@ -841,11 +860,26 @@ if __name__ == "__main__":
         help="Number of episode shards. When > 1, the conversion runs one worker per shard and then "
         "pools the shards into the final v3.0 layout.",
     )
+    parser.add_argument(
+        "--shard-id",
+        type=int,
+        default=None,
+        help="Convert only this worker shard (0-indexed) and stop, without pooling or pushing. "
+        "Use together with --num-shards to fan the shards out across machines.",
+    )
+    parser.add_argument(
+        "--pool-only",
+        action="store_true",
+        help="Merge the per-shard directories (and push, when requested) without running the workers. "
+        "Use after every --shard-id worker has finished.",
+    )
 
     args = parser.parse_args()
-    if args.num_shards > 1:
+    if args.num_shards > 1 or args.shard_id is not None or args.pool_only:
         convert_dataset_sharded(**vars(args))
     else:
         kwargs = vars(args)
         kwargs.pop("num_shards")
+        kwargs.pop("shard_id")
+        kwargs.pop("pool_only")
         convert_dataset(**kwargs)
