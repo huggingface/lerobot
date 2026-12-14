@@ -488,6 +488,7 @@ def test_without_a_dataset_episodes_record_nothing(zenoh_endpoint):
             "episode_id": started["episode_id"],
             "episode_index": None,
             "recording": False,
+            "reset": True,
             "scene": None,
             "task_id": None,
         }
@@ -520,6 +521,7 @@ def test_episodes_are_recorded_at_the_control_rate_with_their_verdict(zenoh_endp
             "episode_id": started["episode_id"],
             "episode_index": 0,
             "recording": True,
+            "reset": True,
             "scene": None,
             "task_id": None,
         }
@@ -1247,6 +1249,80 @@ def test_a_sim_judges_only_its_own_task(zenoh_endpoint, tmp_path):
     )
     assert checked_ended["verdict"] == {"success": True, "progress": 1.0, "source": "environment"}
     assert checked_ended["claim"] is False
+
+
+def test_a_continued_episode_keeps_the_sim_world_and_is_never_judged(zenoh_endpoint, tmp_path):
+    with running(toy_server(zenoh_endpoint, tmp_path)), RobotClient(zenoh_endpoint) as client:
+        first = client.start_episode("reach", seed=0)
+        client.move_joints({"x.pos": 0.5}, timeout_s=5)
+        client.end_episode()
+        continued = client.start_episode("reach further", reset=False)
+        kept = client.observe(cameras=[])["state"]["x.pos"]
+        client.move_joints({"x.pos": 1.2}, timeout_s=5)  # the sim's own task succeeds
+        ended = client.end_episode(claim=True)
+        reset = client.start_episode("reach", seed=0)
+        back = client.observe(cameras=[])["state"]["x.pos"]
+
+    assert first["reset"] and reset["reset"] and not continued["reset"]
+    assert continued["scene"] is None and continued["task_id"] is None
+    assert kept == pytest.approx(0.5, abs=0.02) and back == pytest.approx(float(TOY_START[0]), abs=0.02)
+    # The sim judges its task from a reset only.
+    assert ended["verdict"] == {"success": None, "progress": None, "source": "unverified"}
+
+
+@pytest.mark.parametrize(
+    "kwargs, code, message",
+    [
+        ({"seed": 0}, ErrorCode.INCOMPATIBLE, "keeps the scene"),
+        ({"task_id": TOY_TASK}, ErrorCode.INCOMPATIBLE, "from a reset"),
+        ({"reset": "no"}, ErrorCode.MALFORMED, "reset must be"),
+    ],
+)
+def test_a_continued_episode_takes_no_seed_or_task_id(zenoh_endpoint, tmp_path, kwargs, code, message):
+    with (
+        running(toy_server(zenoh_endpoint, tmp_path)),
+        RobotClient(zenoh_endpoint) as client,
+        pytest.raises(ProtocolError) as error,
+    ):
+        client.start_episode("reach", **{"reset": False, **kwargs})
+
+    assert error.value.code is code and message in str(error.value)
+
+
+def test_a_sim_continues_only_until_it_ends_its_episode(zenoh_endpoint, tmp_path):
+    with running(toy_server(zenoh_endpoint, tmp_path)), RobotClient(zenoh_endpoint) as client:
+        client.start_episode("reach", seed=0)
+        moved = client.move_joints({"x.pos": 1.2}, timeout_s=5)  # the sim succeeds and ends its episode
+        client.end_episode()
+        with pytest.raises(ProtocolError) as error:
+            client.start_episode("reach further", reset=False)
+        restarted = client.start_episode("reach", seed=0)
+
+    assert moved["outcome"] == MoveOutcome.EPISODE_END
+    assert error.value.code is ErrorCode.INCOMPATIBLE and "start with a reset" in str(error.value)
+    assert restarted["reset"]
+
+
+def test_a_recording_sim_records_no_continued_episode(zenoh_endpoint, tmp_path):
+    with (
+        running(replace(toy_server(zenoh_endpoint, tmp_path), dataset=recording(tmp_path / "sim"))),
+        RobotClient(zenoh_endpoint) as client,
+        pytest.raises(ProtocolError) as error,
+    ):
+        client.start_episode("reach", reset=False)
+
+    assert error.value.code is ErrorCode.INCOMPATIBLE and "from a reset" in str(error.value)
+
+
+def test_a_real_robot_always_continues(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
+        reset = client.start_episode("reach")
+        client.end_episode()
+        continued = client.start_episode("reach", reset=False)
+
+    # A real scene is reset by hand: the server only records which the client asked for.
+    assert reset["reset"] and not continued["reset"]
+    assert reset["scene"] is None and continued["scene"] is None
 
 
 def test_a_real_robot_has_no_task_to_check(zenoh_endpoint):
