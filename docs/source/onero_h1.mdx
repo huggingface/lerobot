@@ -1,0 +1,119 @@
+# Onero H1
+
+[Onero H1](https://github.com/OpenWonderLabs/onero_lerobot) is a SwitchBot dual-arm wheeled household robot integrated with LeRobot through an independently maintained ROS 2 plugin. The plugin supports teleoperation, dataset recording and replay, training, and policy deployment. Robot drivers remain in the plugin repository; no LeRobot source modifications are required.
+
+> [!IMPORTANT]
+> This integration is maintained by OpenWonderLabs, not the LeRobot team. The plugin currently targets **LeRobot 0.6.1**, with Ubuntu 24.04, ROS 2 Jazzy and Python 3.12+. Do not assume compatibility with LeRobot `main`. Report hardware and integration issues to the [plugin repository](https://github.com/OpenWonderLabs/onero_lerobot/issues).
+
+## Safety
+
+Teleoperation, active recording, replay and policy deployment can move the robot. Clear the workspace, keep the emergency stop accessible, and stop competing control publishers. Start acceptance with read-only observations, not replay or rollout. Starting the leader-arm runtime or a teleoperation handshake can also affect robot state. Setting `send_action=false` only disables adapter action publication; it does not make the entire system motion-free.
+
+## Installation and communication
+
+You need access to the H1 ROS 2 SDK, robot communication environment, and, for leader-arm teleoperation, the matching leader-arm runtime and USB-CAN devices.
+
+There are two installation paths:
+
+- **Fresh operator PC:** follow the separate [full-system installer](https://github.com/OpenWonderLabs/Onero_Lerobot_setup). Review its instructions first: it changes system packages, services and device rules, not just Python packages. It generates `~/h1_env.sh` for environment activation.
+- **Existing SDK and communication environment:** install the adapter from source as shown below. These scripts do not replace robot communication or leader-arm setup.
+
+```bash
+git clone https://github.com/OpenWonderLabs/onero_lerobot.git
+cd onero_lerobot
+git switch master
+bash scripts/setup.sh
+```
+
+Keep this checkout in place because the installation is editable. Review the setup script before running it. For a GPU workstation or Jetson Orin, use the platform-specific instructions in the [setup guide](https://github.com/OpenWonderLabs/onero_lerobot/blob/master/docs/setup.md) (Chinese); do not mix workstation CUDA and Jetson installers.
+
+For source installation, activate ROS and the virtual environment in each terminal, and load your site's SDK/communication environment:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source ~/.venvs/h1-lerobot/bin/activate
+# Load your site's robot SDK/communication environment here.
+```
+
+For the full-system installer, use `source ~/h1_env.sh` instead. Confirm that robot topics are available before starting control:
+
+```bash
+ros2 topic list | sort
+onero-h1-print-observation --no-cameras --count 3
+onero-h1-print-observation --count 3
+```
+
+Expected feedback topics include `/left_joint_states`, `/right_joint_states`, `/left_gripper_state`, and `/right_gripper_state`. Default image topics are `/head/camera/rgb`, `/left/camera/rgb`, and `/right/camera/rgb`. Leader-arm inputs use `/left/joint_states` and `/right/joint_states`; these are distinct from robot feedback.
+
+## State and action schema
+
+The scalar policy state and action have a fixed 16-dimensional order:
+
+```text
+left_joint_1..7.pos, left_gripper.pos, right_joint_1..7.pos, right_gripper.pos
+```
+
+This means seven left-arm joints, the left gripper, seven right-arm joints, and the right gripper. Lift, head, base and velocity channels are excluded. The default `head`, `left`, and `right` cameras are separate image features. There is no selectable native/interleaved layout.
+
+Datasets and checkpoints must agree on feature order, camera names and resolution, preprocessing, normalization and control frequency. Do not truncate or pad incompatible checkpoints. The ROS transport message layout is not the policy action layout.
+
+## Teleoperate
+
+The installed plugin registers robot type `onero_h1` and teleoperator type `onero_h1_ros_joint`. After completing communication setup and the safety checks, run:
+
+```bash
+lerobot-teleoperate \
+  --robot.type=onero_h1 --robot.id=h1 \
+  --robot.use_cameras=true \
+  --robot.camera_names='["head","left","right"]' \
+  --teleop.type=onero_h1_ros_joint --teleop.id=exo \
+  --display_data=false
+```
+
+Exiting teleoperation leaves the arms at their current pose; a subsequent task may adjust that pose.
+
+## Record a dataset
+
+The following example actively controls the robot and records one short episode locally. Replace `my/test` and the task description with your own values.
+
+```bash
+lerobot-record \
+  --robot.type=onero_h1 --robot.id=h1 \
+  --robot.use_cameras=true \
+  --teleop.type=onero_h1_ros_joint --teleop.id=exo \
+  --dataset.repo_id=my/test \
+  --dataset.single_task="pick cup" \
+  --dataset.num_episodes=1 --dataset.episode_time_s=30 \
+  --dataset.reset_time_s=10 --dataset.fps=30 \
+  --dataset.push_to_hub=false
+```
+
+For passive adapter recording, add `--robot.send_action=false`. The leader arm may still drive the robot directly. Follow the installed LeRobot version's recording controls and let encoding/finalization finish; do not interrupt saving repeatedly. Use the actual dataset ID and directory reported in the logs for subsequent commands.
+
+## Train and deploy
+
+After inspecting your dataset, an ACT training example is:
+
+```bash
+lerobot-train \
+  --dataset.repo_id=my/test \
+  --policy.type=act --policy.device=cuda --policy.push_to_hub=false \
+  --steps=100000 --save_freq=20000 --batch_size=8 \
+  --output_dir=outputs/train/act_h1
+```
+
+Use a new output directory for a new run. A short training smoke test does not establish that a policy is safe on hardware. Local datasets outside LeRobot's default cache also require the corresponding `--dataset.root`.
+
+For real-robot replay, control ownership and the teleoperation handshake must be established first: native `lerobot-replay` does not automatically perform the H1 handshake. Follow the plugin's [usage guide](https://github.com/OpenWonderLabs/onero_lerobot/blob/master/docs/usage.md) (Chinese) for replay and staged rollout checks rather than using replay as an installation test.
+
+The plugin also provides a [PI0.5 inference guide](https://github.com/OpenWonderLabs/onero_lerobot/blob/master/docs/native_pi05_inference.md) (Chinese), including loaded-weight verification and optional output filtering. PI0.5 requires additional dependencies and pretrained resources; install them using the plugin's pinned-version instructions.
+
+## Troubleshooting and further resources
+
+- **No observations:** check ROS environment activation, SDK startup and network/communication configuration before starting any controller.
+- **Missing images:** verify all configured camera topics publish continuously before recording.
+- **Unknown robot or teleoperator type:** confirm the plugin is installed in the same virtual environment as the LeRobot CLI and that LeRobot matches the supported version.
+- **Checkpoint shape or camera mismatch:** compare the complete dataset/checkpoint schema, not only the action dimension.
+- **Simulation:** the [robot model documentation](https://github.com/OpenWonderLabs/onero_lerobot/blob/master/urdf/README.md) describes the model assets; repository-level simulation tools require the complete checkout.
+
+See [Bring Your Own Hardware](./integrate_hardware) for LeRobot's plugin interface and [Third-Party Robots & Teleoperators](./third_party_robots) for other community integrations.
