@@ -169,6 +169,15 @@ def _build_raw_frame(
     return frame
 
 
+def _push_recordings_to_hub(datasets: list[LeRobotDataset], private: bool) -> None:
+    """Push finalized recording datasets, skipping any that recorded no episodes."""
+    for ds in datasets:
+        if ds.num_episodes > 0:
+            ds.push_to_hub(private=private)
+        else:
+            logging.warning("No episodes recorded for %s — skipping push to hub.", ds.repo_id)
+
+
 def rollout(
     env: gym.vector.VectorEnv,
     policy: PreTrainedPolicy,
@@ -218,8 +227,9 @@ def rollout(
         predicted_latents_callback: Optional callback invoked after every ``select_action`` with the policy
             itself. World-model policies (e.g. LingBot-VA) stash predicted video latents on
             ``policy.last_predicted_latents``; this lets the caller concatenate chunks and decode once.
-        recording_datasets: Optional pre-created LeRobotDataset instances (one per environment worker).
-            When provided, the caller owns their lifecycle (finalization/push).
+        recording_datasets: Optional pre-created LeRobotDataset instances, one per recorded environment
+            worker. Only the first ``len(recording_datasets)`` workers are recorded. When provided, the
+            caller owns their lifecycle (finalization/push).
     Returns:
         The dictionary described above.
     """
@@ -236,7 +246,7 @@ def rollout(
     if render_callback is not None:
         render_callback(env)
 
-    created_datasets_locally = False
+    owned_datasets: list[LeRobotDataset] = []  # datasets created here, so this call must finalize them
     raw_observation = None
     task_desc = ""
     if recording_datasets is None and recording_dir is not None and env_features is not None:
@@ -257,7 +267,7 @@ def rollout(
                     use_videos=True,
                 )
             )
-        created_datasets_locally = True
+        owned_datasets = recording_datasets
 
     if recording_datasets is not None:
         raw_observation = deepcopy(observation)
@@ -384,7 +394,7 @@ def rollout(
                 episode_ends = np.ones_like(episode_ends, dtype=bool)
 
             if recording_datasets is not None and raw_observation is not None:
-                for env_idx in range(env.num_envs):
+                for env_idx in range(len(recording_datasets)):
                     if done[env_idx]:
                         continue
                     frame = _build_raw_frame(
@@ -424,16 +434,11 @@ def rollout(
             progbar.set_postfix({"running_success_rate": f"{running_success_rate.item() * 100:.1f}%"})
             progbar.update()
     finally:
-        if created_datasets_locally and recording_datasets is not None:
-            for ds in recording_datasets:
-                if ds.has_pending_frames():
-                    ds.clear_episode_buffer()
-                ds.finalize()
-                if recording_repo_id is not None:
-                    if ds.num_episodes > 0:
-                        ds.push_to_hub(private=recording_private)
-                    else:
-                        logging.warning("No episodes recorded for %s — skipping push to hub.", ds.repo_id)
+        for ds in owned_datasets:
+            ds.finalize()
+
+    if owned_datasets and recording_repo_id is not None:
+        _push_recordings_to_hub(owned_datasets, recording_private)
 
     # Track the final observation.
     if return_observations:
@@ -626,7 +631,11 @@ def eval_policy(
                 recording_private=recording_private,
                 predicted_latents_callback=collect_predicted_latents if save_predicted_video else None,
                 max_episode_steps=max_episode_steps,
-                recording_datasets=recording_datasets,
+                recording_datasets=(
+                    recording_datasets[: n_episodes - batch_ix * env.num_envs]
+                    if recording_datasets is not None
+                    else None
+                ),
             )
 
             # Figure out where in each rollout sequence the first done condition was encountered (results after
@@ -745,16 +754,10 @@ def eval_policy(
 
         if recording_datasets is not None:
             for ds in recording_datasets:
-                if ds.has_pending_frames():
-                    ds.clear_episode_buffer()
                 ds.finalize()
-                if recording_repo_id is not None:
-                    if ds.num_episodes > 0:
-                        ds.push_to_hub(private=recording_private)
-                    else:
-                        logging.warning("No episodes recorded for %s — skipping push to hub.", ds.repo_id)
 
-        policy.train(was_training)
+    if recording_datasets is not None and recording_repo_id is not None:
+        _push_recordings_to_hub(recording_datasets, recording_private)
 
     # Compile eval info.
     success_stats = success_summary(all_successes[:n_episodes])
@@ -801,6 +804,8 @@ def eval_policy(
 
     if save_predicted_video:
         info["predicted_video_paths"] = predicted_video_paths
+
+    policy.train(was_training)
 
     return info
 

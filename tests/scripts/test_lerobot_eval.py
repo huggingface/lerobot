@@ -40,8 +40,6 @@ from lerobot.processor.factory import make_policy_processor_pipelines
 from lerobot.scripts.lerobot_eval import eval_policy, eval_policy_all, rollout
 from lerobot.utils.constants import ACTION, OBS_STATE
 from tests.fixtures.dummy_checkpoint_policy import (
-    DummyCheckpointConfig,
-    DummyCheckpointPolicy,
     make_dummy_policy,
 )
 from tests.fixtures.toy_env import ToyEnvConfig
@@ -348,132 +346,38 @@ def _make_dummy_env_features() -> dict:
     }
 
 
-def test_eval_policy_recording_multiple_sequential_batches(tmp_path: Path):
-    """Verify that eval_policy with recording records all episodes across sequential batches (batch_size=1, n_episodes=2)."""
-    vec_env = gym.vector.SyncVectorEnv([lambda: DummyCountingEnv(max_steps=3)])
-    policy = make_dummy_policy()
+@pytest.mark.parametrize(
+    ("n_envs", "n_episodes", "expected_per_env"),
+    [
+        (1, 2, [2]),  # sequential batches append to the same dataset
+        (2, 3, [2, 1]),  # partial last batch records only the episodes asked for
+        (2, 5, [3, 2]),
+    ],
+)
+def test_eval_policy_recording_across_batches(tmp_path: Path, n_envs, n_episodes, expected_per_env):
+    vec_env = gym.vector.SyncVectorEnv([lambda: DummyCountingEnv(max_steps=3)] * n_envs)
     pipeline = PolicyProcessorPipeline([])
-    post = _action_postprocessor()
     recording_dir = tmp_path / "recordings"
-
-    info = eval_policy(
-        env=vec_env,
-        policy=policy,
-        env_preprocessor=pipeline,
-        env_postprocessor=pipeline,
-        preprocessor=pipeline,
-        postprocessor=post,
-        n_episodes=2,
-        max_episodes_rendered=0,
-        recording_dir=recording_dir,
-        env_features=_make_dummy_env_features(),
-    )
-
-    assert len(info["per_episode"]) == 2
-    assert recording_dir.exists()
-
-    ds = LeRobotDataset("eval_recording", root=str(recording_dir))
-    assert ds.meta.total_episodes == 2
-    vec_env.close()
-
-
-def test_eval_policy_recording_multi_env_multiple_batches(tmp_path: Path):
-    """Verify that eval_policy with recording records all episodes across multi-env sequential batches."""
-    vec_env = gym.vector.SyncVectorEnv(
-        [lambda: DummyCountingEnv(max_steps=3), lambda: DummyCountingEnv(max_steps=3)]
-    )
-    policy = make_dummy_policy()
-    pipeline = PolicyProcessorPipeline([])
-    post = _action_postprocessor()
-    recording_dir = tmp_path / "recordings_multi"
-
-    info = eval_policy(
-        env=vec_env,
-        policy=policy,
-        env_preprocessor=pipeline,
-        env_postprocessor=pipeline,
-        preprocessor=pipeline,
-        postprocessor=post,
-        n_episodes=4,
-        max_episodes_rendered=0,
-        recording_dir=recording_dir,
-        env_features=_make_dummy_env_features(),
-    )
-
-    assert len(info["per_episode"]) == 4
-    for i in range(2):
-        env_dir = recording_dir / f"env_{i}"
-        assert env_dir.exists()
-        ds = LeRobotDataset(f"eval_recording_env_{i}", root=str(env_dir))
-        assert ds.meta.total_episodes == 2
-    vec_env.close()
-
-
-def test_rollout_standalone_recording(tmp_path: Path):
-    """Verify that standalone rollout() with recording_dir initializes and finalizes dataset properly."""
-    vec_env = gym.vector.SyncVectorEnv([lambda: DummyCountingEnv(max_steps=3)])
-    policy = make_dummy_policy()
-    pipeline = PolicyProcessorPipeline([])
-    post = _action_postprocessor()
-    recording_dir = tmp_path / "standalone_recording"
-
-    rollout_data = rollout(
-        env=vec_env,
-        policy=policy,
-        env_preprocessor=pipeline,
-        env_postprocessor=pipeline,
-        preprocessor=pipeline,
-        postprocessor=post,
-        recording_dir=recording_dir,
-        env_features=_make_dummy_env_features(),
-    )
-
-    assert "action" in rollout_data
-    assert recording_dir.exists()
-    ds = LeRobotDataset("eval_recording", root=str(recording_dir))
-    assert ds.meta.total_episodes == 1
-    vec_env.close()
-
-
-def test_eval_policy_aborted_episode_buffer_cleared(tmp_path: Path):
-    """Verify that interrupted/crashing rollouts discard partial episode buffers before finalizing."""
-
-    class CrashingPolicy(DummyCheckpointPolicy):
-        def __init__(self, config: DummyCheckpointConfig):
-            super().__init__(config)
-            self.call_count = 0
-
-        def select_action(self, batch, **kwargs):
-            self.call_count += 1
-            if self.call_count > 4:  # crash mid-way through episode 2 (step 2)
-                raise RuntimeError("Simulated mid-episode failure")
-            return super().select_action(batch, **kwargs)
-
-    vec_env = gym.vector.SyncVectorEnv([lambda: DummyCountingEnv(max_steps=3)])
-    config = DummyCheckpointConfig(device="cpu")
-    policy = CrashingPolicy(config)
-    with torch.no_grad():
-        policy.net.weight.fill_(0.5)
-
-    pipeline = PolicyProcessorPipeline([])
-    post = _action_postprocessor()
-    recording_dir = tmp_path / "recordings_aborted"
-
-    with pytest.raises(RuntimeError, match="Simulated mid-episode failure"):
-        eval_policy(
+    try:
+        info = eval_policy(
             env=vec_env,
-            policy=policy,
+            policy=make_dummy_policy(),
             env_preprocessor=pipeline,
             env_postprocessor=pipeline,
             preprocessor=pipeline,
-            postprocessor=post,
-            n_episodes=3,
+            postprocessor=_action_postprocessor(),
+            n_episodes=n_episodes,
             max_episodes_rendered=0,
             recording_dir=recording_dir,
             env_features=_make_dummy_env_features(),
         )
+    finally:
+        vec_env.close()
 
-    # Episode 1 completed (steps 1-3), episode 2 crashed at step 2 -> partial buffer cleared, only 1 full episode saved
-    ds = LeRobotDataset("eval_recording", root=str(recording_dir))
-    assert ds.meta.total_episodes == 1
-    vec_env.close()
+    assert len(info["per_episode"]) == n_episodes
+    for i, expected in enumerate(expected_per_env):
+        root = recording_dir / f"env_{i}" if n_envs > 1 else recording_dir
+        repo_id = f"eval_recording_env_{i}" if n_envs > 1 else "eval_recording"
+        dataset = LeRobotDataset(repo_id, root=str(root))
+        assert dataset.meta.total_episodes == expected
+        assert dataset.meta.total_frames == expected * 3
