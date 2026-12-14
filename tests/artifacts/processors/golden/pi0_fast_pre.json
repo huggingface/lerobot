@@ -84,8 +84,7 @@
         "allow_truncation": true,
         "fast_skip_tokens": 128,
         "max_action_tokens": 256,
-        "paligemma_tokenizer_name": "google/paligemma-3b-pt-224",
-        "trust_remote_code": true
+        "paligemma_tokenizer_name": "google/paligemma-3b-pt-224"
       },
       "registry_name": "action_tokenizer_processor"
     },

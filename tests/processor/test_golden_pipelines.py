@@ -63,6 +63,7 @@ from lerobot.utils.constants import (
 ARTIFACTS_DIR = Path(__file__).parents[1] / "artifacts" / "processors"
 sys.path.insert(0, str(ARTIFACTS_DIR))
 from generate_golden_processor_configs import (  # noqa: E402
+    POLICY_CONFIG_OVERRIDES,
     _as_serialized,
     _build_configs,
     _build_pipelines,
@@ -136,12 +137,16 @@ def test_pipelines_survive_a_save_load_roundtrip(policy_type, tmp_path):
     here; comparing shapes then catches a step silently dropped or reconstructed differently.
     """
     preprocessor, postprocessor = _build_pipelines(policy_type)
+    # Reloading needs the same consent the policy config gave at build time.
+    trust_remote_code = POLICY_CONFIG_OVERRIDES.get(policy_type, {}).get("trust_remote_code", False)
 
     for role, pipeline in (("pre", preprocessor), ("post", postprocessor)):
         save_dir = tmp_path / f"{policy_type}_{role}"
         pipeline.save_pretrained(save_dir)
 
-        reloaded = PolicyProcessorPipeline.from_pretrained(save_dir, config_filename=ROLE_FILENAMES[role])
+        reloaded = PolicyProcessorPipeline.from_pretrained(
+            save_dir, config_filename=ROLE_FILENAMES[role], trust_remote_code=trust_remote_code
+        )
 
         expected = json.loads((GOLDEN_DIR / f"{policy_type}_{role}.json").read_text())
         assert _shape(_as_serialized(reloaded.get_config())) == _shape(expected), (

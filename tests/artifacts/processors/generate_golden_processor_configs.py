@@ -56,6 +56,8 @@ JOINT_NAMES = [*(f"joint_{i}" for i in range(ACTION_DIM - 1)), "gripper"]
 # Policies whose factory cannot run on defaults plus the synthetic features, with the least extra
 # config that lets it. Passed to the config constructor, so the config's own validation still runs.
 POLICY_CONFIG_OVERRIDES: dict[str, dict[str, Any]] = {
+    # The FAST action tokenizer runs custom Hub code, which needs explicit consent.
+    "fineart_vla": {"trust_remote_code": True},
     # History conditioning cannot initialize its command-delta normalization from dataset stats.
     "flux3": {
         "normalization_stats": {
@@ -66,6 +68,8 @@ POLICY_CONFIG_OVERRIDES: dict[str, dict[str, Any]] = {
     "g05": {"embodiment": "so100", "raw_state_dim": STATE_DIM, "raw_action_dim": ACTION_DIM},
     # More than one visual feature needs explicit camera roles.
     "lawam": {"wrist_image_features": []},
+    # Same FAST action tokenizer as fineart_vla.
+    "pi0_fast": {"trust_remote_code": True},
     # Leaving the gripper unnormalized needs the dataset's joint names to find it.
     "molmoact2": {"dataset_feature_names": {OBS_STATE: JOINT_NAMES, ACTION: JOINT_NAMES}},
 }
