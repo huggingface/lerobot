@@ -490,10 +490,15 @@ class RobotServer:
             self.dataset.push_to_hub(tags=self.config.dataset.tags, private=self.config.dataset.private)
 
     def _step(self) -> None:
-        """Observe, send the next target and record the frame. Any robot error is a fault."""
+        """Observe, send the next target and record the frame, then resolve the move. Any error is a fault.
+
+        A sim changes only on `send_action`, so its state is read right after the action, and that reading also
+        starts its next step. An episode the action ended wins over settling and over a policy run's time limit.
+        """
         try:
             previous = self._state() if self._observation else None
-            self._observe()
+            if not self.waits_for_client:
+                self._observe()  # a real robot kept moving since the last step
             running = self._run_steps_left is not None
             if episode_ended(self.robot):
                 # The sim ignores actions until the next episode: send and record nothing.
@@ -513,7 +518,24 @@ class RobotServer:
             if self._task is not None and self.dataset is not None:
                 self._record(self.dataset, self._task, sent)
             if running:
-                self._count_run_step()
+                assert self._run_steps_left is not None
+                self._run_steps += 1
+                self._run_steps_left -= 1
+            if self.waits_for_client:
+                # The state this action produced. It is not recorded: a frame pairs an observation with the
+                # action sent after it, and after the last action of an episode there is none.
+                previous = self._state()
+                self._observe()
+                if episode_ended(self.robot):
+                    outcome = RunOutcome.EPISODE_END if running else MoveOutcome.EPISODE_END
+                    self._end_move(
+                        {"status": MoveStatus.COMPLETED, "outcome": outcome, "reason": _EPISODE_ENDED}
+                    )
+                    return
+            if running and self._run_steps_left == 0:
+                self._end_move(
+                    {"status": MoveStatus.COMPLETED, "outcome": RunOutcome.TIME_LIMIT, "reason": ""}
+                )
             if settling and previous is not None:
                 result = self._settle(previous)
                 if result is not None:
@@ -572,14 +594,6 @@ class RobotServer:
             if not limit.min <= value <= limit.max:
                 return f"{joint} is at {value:g}, outside its limit [{limit.min:g}, {limit.max:g}]"
         return None
-
-    def _count_run_step(self) -> None:
-        """Count a step of the policy run, and end the run when its time is up."""
-        assert self._run_steps_left is not None
-        self._run_steps += 1
-        self._run_steps_left -= 1
-        if self._run_steps_left == 0:
-            self._end_move({"status": MoveStatus.COMPLETED, "outcome": RunOutcome.TIME_LIMIT, "reason": ""})
 
     def _observe(self) -> None:
         self._observation = self.robot.get_observation()
