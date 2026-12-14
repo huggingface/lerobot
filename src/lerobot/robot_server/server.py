@@ -517,8 +517,7 @@ class RobotServer:
             self._sent = dict(sent)
             if self._task is not None and self.dataset is not None:
                 self._record(self.dataset, self._task, sent)
-            if running:
-                assert self._run_steps_left is not None
+            if self._run_steps_left is not None:
                 self._run_steps += 1
                 self._run_steps_left -= 1
             if self.waits_for_client:
@@ -549,10 +548,12 @@ class RobotServer:
 
     def _policy_target(self) -> dict[str, float]:
         """Return the policy's next action, clipped to the limits and to one step of speed from the target."""
-        assert self.policy is not None
+        if self.policy is None:
+            raise RuntimeError("No policy is loaded")
         frame = build_dataset_frame(self._policy_features, self._observation, prefix=OBS_STR)
         result = self.policy.get_action(frame)
-        assert result is not None  # get_action returns None only for a None frame
+        if result is None:
+            raise RuntimeError("The policy returned no action")
         # The policy may return a prediction with its action: keep the action.
         action = transition_to_policy_action(policy_output_to_transition(result))
         target = {}
