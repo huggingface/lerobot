@@ -20,6 +20,7 @@ from unittest import mock
 
 import numpy as np
 import pytest
+import torch
 
 from lerobot.cameras.configs import ColorMode
 from lerobot.cameras.spatialrt import SpatialRTCamera, SpatialRTCameraConfig
@@ -34,20 +35,33 @@ def _make_stub_spatialrt() -> types.SimpleNamespace:
         path.write_bytes(b"stub")
 
     class _Cfg:
-        def __init__(self, capsule_path: str, width: int, height: int) -> None:
+        def __init__(
+            self,
+            capsule_path: str,
+            width: int,
+            height: int,
+            offset_pos: tuple[float, float, float] = (0.0, 0.0, 0.0),
+            offset_quat_wxyz: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0),
+        ) -> None:
             self.capsule_path = capsule_path
             self.width = width
             self.height = height
+            self.offset_pos = offset_pos
+            self.offset_quat_wxyz = offset_quat_wxyz
 
     class _Sensor:
         def __init__(self, cfg: _Cfg, num_envs: int, device: str) -> None:
             del num_envs, device
             self.cfg = cfg
 
-        def render_poses(self, pos: np.ndarray, quat: np.ndarray) -> np.ndarray:
-            del pos, quat
-            out = np.zeros((1, self.cfg.height, self.cfg.width, 4), dtype=np.float32)
+        def render_from_isaac_states(
+            self, base_pos_w: torch.Tensor, base_quat_wxyz: torch.Tensor
+        ) -> torch.Tensor:
+            del base_quat_wxyz
+            out = torch.zeros((1, self.cfg.height, self.cfg.width, 4), dtype=torch.float32, device=base_pos_w.device)
             out[..., 0] = 0.8
+            out[..., 1] = 0.4
+            out[..., 2] = 0.2
             out[..., 3] = 1.5
             return out
 
@@ -84,6 +98,7 @@ def test_spatialrt_camera_lifecycle_and_depth():
     depth = cam.read_latest_depth()
     assert rgb.shape == (48, 64, 3)
     assert rgb.dtype == np.uint8
+    assert np.allclose(rgb[0, 0], [204, 102, 51], atol=1)
     assert depth.shape == (48, 64)
     assert np.allclose(depth, 1.5)
 
