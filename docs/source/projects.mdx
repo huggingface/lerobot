@@ -1,0 +1,46 @@
+# See what people built (projects, articles and papers)
+
+Projects built with LeRobot by its team and community, and the articles and papers behind them, each linked to the docs pages of the features it uses. Articles show results and the reasoning behind them as of their publication: for the commands to run today, follow the docs pages.
+
+## Projects
+
+- **[Unfolding Robotics: open-source t-shirt folding](https://huggingface.co/spaces/lerobot/robot-folding)**: two robot arms trained to fold t-shirts, from recording to running the policy, with the policy, data and code released. The best policy succeeds in 90% of 20 evaluated attempts. It uses [OpenArm](./openarm), [π₀.₅ (pi05)](./pi05), the [SARM](./sarm) reward model, [smoother motion with RTC](./rtc), [relative actions](./action_representations) and [human-in-the-loop corrections](./hil_data_collection).
+- **[Steer a robot with words](https://huggingface.co/spaces/lerobot/steer-a-robot)**: a simulated LIBERO kitchen in the browser, run by `lerobot-rollout`. A vision-language model turns free text into the instructions [MolmoAct2](./molmoact2) was trained on, through an [external planner](./inference#external-planner).
+- **[Unitree G1 in MuJoCo](https://huggingface.co/spaces/lerobot/g1_mujoco)**: a simulated [Unitree G1](./unitree_g1) standing and walking under a LeRobot locomotion policy, in the browser.
+
+## Articles
+
+- **[Extensive language support in LeRobot datasets](https://huggingface.co/spaces/lerobot/robots-that-talk)**: subtasks, plans, memory, visual questions and tool calls stored next to the robot's movements, and turned into training samples. Docs: [Add language annotations](./language_and_recipes), [Auto-label episodes with a VLM](./annotation_pipeline).
+- **[Prompting robots with LeRobot](https://huggingface.co/spaces/lerobot/language-conditioned-policies)**: steering a running policy with words, connecting an external planner, and policies that answer in text. Docs: [Interactive sessions](./inference#interactive-sessions), [FineART-VLA](./fineart_vla), [G0.5](./g05).
+- **[Streaming 100 TB+ robot datasets](https://huggingface.co/spaces/lerobot/streaming-dataloader)**: how LeRobot streams large datasets during training, and how bandwidth, memory and compute set the speed. Docs: [Train without downloading the dataset](./training_dataset_streaming).
+- **[Configurable video and depth encoding](https://huggingface.co/spaces/lerobot/a-follow-up-on-video-encoding)**: configurable encoding settings, a benchmark to find the right ones, and depth support. It follows [Scaling robotics datasets with video encoding](https://huggingface.co/blog/video-encoding). Docs: [Video size and quality settings](./video_encoding_parameters).
+- **[LeLab: 1,000 datasets and counting](https://huggingface.co/spaces/lerobot/lelab-blog)**: the browser interface for recording and training, and how the community improved it. Docs: [LeLab](./lelab).
+- **[LeRobotDataset v3.0](https://huggingface.co/blog/lerobot-datasets-v3)**: why the v3 format packs many episodes per file, and how it scales to millions of episodes. Docs: [What's in a LeRobot dataset](./datasets_explained), [Use datasets in Python](./lerobot-dataset-v3).
+- **[LeRobot community datasets](https://huggingface.co/blog/lerobot-datasets)**: the challenges of collecting and curating community datasets, and what makes a good dataset. Docs: [3. Record a dataset](./record_dataset).
+- **[SmolVLA](https://huggingface.co/blog/smolvla)**: a 450M-parameter vision-language-action model (VLA) trained on community datasets, which runs on consumer hardware. Docs: [SmolVLA](./smolvla).
+- **[π₀ and π₀-FAST](https://huggingface.co/blog/pi0)**: the first robotics foundation models ported to LeRobot. Docs: [π₀ (pi0)](./pi0), [π₀-FAST (pi0_fast)](./pi0fast).
+- **[Asynchronous robot inference](https://huggingface.co/blog/async-robot-inference)**: why computing the next actions while the robot executes the current ones removes pauses. Docs: [Run the policy on another computer](./remote_inference).
+- **Release announcements:** [v0.4.0](https://huggingface.co/blog/lerobot-release-v040), [v0.5.0](https://huggingface.co/blog/lerobot-release-v050), [v0.6.0](https://huggingface.co/blog/lerobot-release-v060).
+
+## Courses and papers
+
+- **[Robot Learning: A Tutorial](https://huggingface.co/spaces/lerobot/robot-learning-tutorial)** ([arXiv](https://arxiv.org/abs/2510.12403)): a free, hands-on course on robot learning with LeRobot, from classical robotics to reinforcement learning, imitation learning and generalist policies.
+- **[LeRobot: An Open-Source Library for End-to-End Robot Learning](https://arxiv.org/abs/2602.22818)**: the paper describing the library (ICLR 2026). How to cite it is in the [README](https://github.com/huggingface/lerobot#citation).
+- **[SmolVLA: A Vision-Language-Action Model for Affordable and Efficient Robotics](https://arxiv.org/abs/2506.01844)**.
+- **[LeRobot + SO-ARM101 tutorials, in Chinese](https://zihao-ai.feishu.cn/wiki/space/7589642043471924447)**: building the robot, teleoperating it, recording, training and running a policy.
+
+## From the community and partners
+
+- **[LeRobot goes to driving school](https://huggingface.co/blog/lerobot-goes-to-driving-school)**: [L2D](https://huggingface.co/datasets/yaak-ai/L2D), a large open self-driving dataset in the LeRobot format.
+- **[Grabette](https://huggingface.co/blog/grabette)**: a handheld gripper that records manipulation data and turns it into LeRobot datasets.
+- **[Building a healthcare robot with NVIDIA Isaac](https://huggingface.co/blog/lerobotxnvidia-healthcare)**: recording data, training policies and running them, from simulation to a real robot.
+- **Datasets shared by the community:** browse the [`LeRobot` tag on the Hub](https://huggingface.co/datasets?other=LeRobot).
+
+## Tools and assets
+
+- **[Dataset visualizer](https://huggingface.co/spaces/lerobot/visualize_dataset)**: watch any LeRobot dataset on the Hub in the browser. See [Explore a dataset in the browser](./using_dataset_tools#explore-a-dataset-in-the-browser).
+- **[Policy profiling dashboard](https://huggingface.co/spaces/lerobot/health-dashboard)**: measured training and inference speed and peak GPU memory for each policy, from LeRobot's CI. See [Which GPU do I need?](./hardware_guide).
+- **[Video encoding benchmark](https://huggingface.co/spaces/lerobot/video-benchmark)**: file size, decoding speed and image quality across encoding settings. See [Video size and quality settings](./video_encoding_parameters).
+- **Simulations on the Hub (EnvHub):** [CartPole](https://huggingface.co/spaces/lerobot/cartpole-env), the smallest one; the [SO-101 tabletop](https://huggingface.co/spaces/lerobot/so101-tabletop-mujoco) in MuJoCo, [many at once with MJWarp](https://huggingface.co/spaces/lerobot/so101-tabletop-mjwarp) and in [Isaac Sim](https://huggingface.co/spaces/lerobot/so101-tabletop-isaac); the [SO-101 blue cube](https://huggingface.co/spaces/lerobot/so101-blue-cube-mujoco). See [Share a simulation on the Hub (EnvHub)](./envhub).
+- **[Project Homunculus viewer](https://huggingface.co/spaces/lerobot/glove_visualizer)**: the Homunculus glove model over an animated hand, in the browser. See [Hope Jr](./hope_jr).
+- **[LeRobot brand assets](https://huggingface.co/spaces/lerobot/LeRobot-branding)**: logos, icons and banners, free to use.
