@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Synchronous composition of independently processed autonomous policies."""
+"""Composition of independently processed local and remote autonomous policies."""
 
 from __future__ import annotations
 
@@ -27,32 +27,40 @@ from threading import Event
 
 import torch
 
-from lerobot.configs import FeatureType, PreTrainedConfig
+from lerobot.configs import FeatureType, PolicyFeature, PreTrainedConfig
 from lerobot.processor import policy_output_to_transition, transition_to_policy_action
 from lerobot.utils.constants import OBS_STATE
 
 from .base import InferenceEngine
-from .sync import SyncInferenceEngine
+from .factory import RemoteInferenceConfig
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class PolicyComponentConfig:
-    """One checkpoint and its explicit mapping to robot channels, in training order."""
+    """One local checkpoint or remote deployment and its ordered robot channels."""
 
-    path: str
-    action_names: list[str]
+    path: str | None = None
+    action_names: list[str] = field(default_factory=list)
     state_names: list[str] = field(default_factory=list)
     # Checkpoint image feature -> robot dataset image feature (identity is allowed).
     image_map: dict[str, str] = field(default_factory=dict)
     revision: str | None = None
     device: str | None = None
+    remote: RemoteInferenceConfig | None = None
 
     def __post_init__(self) -> None:
         """Reject ambiguous channel declarations."""
-        if not self.path or not self.action_names:
-            raise ValueError("Each policy component requires a path and ordered action_names")
+        if bool(self.path) == (self.remote is not None) or not self.action_names:
+            raise ValueError(
+                "Each component requires exactly one path or remote deployment and ordered action_names"
+            )
+        if self.remote is not None:
+            if self.device is not None or self.revision is not None:
+                raise ValueError("A remote component owns its checkpoint revision and device on the server")
+            if self.remote.mode != "chunk":
+                raise ValueError("Composite remote components support chunk mode only")
         for names in (self.action_names, self.state_names):
             if len(names) != len(set(names)) or any(not name for name in names):
                 raise ValueError("Component channel names must be nonempty and unique")
@@ -82,7 +90,36 @@ class PolicyObservationView:
 
     def __init__(self, component: PolicyComponentConfig, policy: PreTrainedConfig, features: dict) -> None:
         """Check input selection and checkpoint action order before hardware connects."""
-        expected = policy.input_features or {}
+        self._configure(
+            component,
+            policy.input_features or {},
+            policy.action_feature,
+            getattr(policy, "action_feature_names", None),
+            features,
+        )
+
+    @classmethod
+    def from_features(
+        cls,
+        component: PolicyComponentConfig,
+        input_features: dict[str, PolicyFeature],
+        action_feature: PolicyFeature,
+        action_names: list[str],
+        features: dict,
+    ) -> PolicyObservationView:
+        """Validate a deployment's declared inputs without loading a local checkpoint."""
+        view = cls.__new__(cls)
+        view._configure(component, input_features, action_feature, action_names, features)
+        return view
+
+    def _configure(
+        self,
+        component: PolicyComponentConfig,
+        expected: dict[str, PolicyFeature],
+        action: PolicyFeature | None,
+        checkpoint_names: list[str] | None,
+        features: dict,
+    ) -> None:
         supported = {OBS_STATE, *component.image_map}
         if set(expected) != (supported if component.state_names else set(component.image_map)):
             raise ValueError("Declare every checkpoint input using state_names and image_map")
@@ -103,10 +140,8 @@ class PolicyObservationView:
             or tuple(expected[OBS_STATE].shape) != (len(component.state_names),)
         ):
             raise ValueError("Component state_names do not match the checkpoint state dimension")
-        action = policy.action_feature
         if action is None or tuple(action.shape) != (len(component.action_names),):
             raise ValueError("Component action_names do not match the checkpoint action dimension")
-        checkpoint_names = getattr(policy, "action_feature_names", None)
         if checkpoint_names and list(checkpoint_names) != component.action_names:
             raise ValueError("Component action_names differ from checkpoint action_feature_names order")
         if (
@@ -130,20 +165,23 @@ class PolicyObservationView:
 class CompositeInferenceEngine(InferenceEngine):
     """Evaluate every child on one capture and publish only a complete finite command.
 
-    Calls run sequentially on the control thread at one shared cadence. Child
-    SyncInferenceEngines retain their own processors and select_action queues.
-    A late command is dropped, not dispatched; deadlines cannot interrupt a blocked model call.
+    Local calls run on the control thread; remote workers own network inference.
+    Every child supplies one endpoint at the shared control cadence. Remote source
+    age is checked by each child, including after local processing. A late local
+    result is dropped; deadlines cannot interrupt a blocked local model call.
     """
 
     def __init__(
         self,
-        components: Sequence[tuple[SyncInferenceEngine, PolicyObservationView, list[str]]],
+        components: Sequence[tuple[InferenceEngine, PolicyObservationView, list[str]]],
         ordered_action_keys: list[str],
         *,
         task: str,
         max_observation_age_s: float,
         observation_time: Callable[[], float | None],
         shutdown_event: Event,
+        observation_frame: Callable[[dict], dict] | None = None,
+        observation_publishers: dict[InferenceEngine, Callable[[dict, float], None]] | None = None,
     ) -> None:
         """Own child engines with exclusive, complete action ownership."""
         super().__init__(task=task)
@@ -158,6 +196,12 @@ class CompositeInferenceEngine(InferenceEngine):
         if not math.isfinite(max_observation_age_s) or max_observation_age_s <= 0:
             raise ValueError("max_observation_age_s must be finite and positive")
         self._components = list(components)
+        self._observation_frame = observation_frame
+        self._publishers = observation_publishers or {}
+        self._waiting = False
+        self._has_dispatched = False
+        if self._publishers and observation_frame is None:
+            raise ValueError("Remote components require an observation frame builder")
         self._order = list(ordered_action_keys)
         self._max_age = max_observation_age_s
         self._observation_time = observation_time
@@ -171,29 +215,38 @@ class CompositeInferenceEngine(InferenceEngine):
 
     @property
     def control_thread_owns_policy(self) -> bool:
-        """Run all child policy work on the rollout thread."""
-        return True
+        """Report whether all children run inline; mixed runs pause during blocking saves."""
+        return not self._publishers
 
     @property
     def failed(self) -> bool:
         """Report a latched child or freshness failure."""
-        return self._failure is not None
+        return self._failure is not None or any(engine.failed for engine, _, _ in self._components)
 
     @property
     def failure_traceback(self) -> str | None:
         """Describe the terminal fault without clearing it."""
-        return self._failure
+        return self._failure or next(
+            (engine.failure_traceback for engine, _, _ in self._components if engine.failed), None
+        )
 
     def start(self) -> None:
-        """Start the synchronous children without enabling dispatch."""
-        for engine, _, _ in self._components:
-            engine.start()
+        """Start child resources without enabling dispatch."""
+        try:
+            for engine, _, _ in self._components:
+                engine.start()
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
-        """Revoke dispatch and stop the synchronous children."""
+        """Revoke dispatch and release every child, including unstarted remote sessions."""
         self.pause()
         for engine, _, _ in self._components:
-            engine.stop()
+            try:
+                engine.stop()
+            except Exception:
+                logger.exception("Could not stop a composite child")
 
     def pause(self) -> None:
         """Revoke dispatch and require a fresh reset on resumption."""
@@ -201,11 +254,27 @@ class CompositeInferenceEngine(InferenceEngine):
         self._needs_reset = True
         self._sampled_at = None
         self._result_version = None
+        self._waiting = False
+        self._has_dispatched = False
+        for engine in self._publishers:
+            engine.pause()
 
     def resume(self) -> None:
         """Enable a healthy composite without clearing terminal faults."""
         if not self.failed:
             self._active = True
+            if self._publishers:
+                # reset() may have been called while paused. Activate workers only
+                # after resetting them against the next captured observation.
+                self._needs_reset = True
+
+    def set_task(self, task: str) -> bool:
+        """Accept only instructions every deployment can represent."""
+        for engine in self._publishers:
+            if error := engine.text_input_error(task, instruction=True):
+                logger.warning("Composite instruction rejected: %s", error)
+                return False
+        return super().set_task(task)
 
     def reset(self) -> None:
         """Reset every child's policy and processors; terminal faults remain latched."""
@@ -217,11 +286,15 @@ class CompositeInferenceEngine(InferenceEngine):
             return
         for engine, _, _ in self._components:
             engine.reset()
+            if engine in self._publishers and self._active:
+                engine.resume()
+        self._waiting = False
+        self._has_dispatched = False
         self._needs_reset = False
 
     def dispatch_allowed(self) -> bool:
         """Gate complete commands on task version, freshness and session health."""
-        if self.failed or not self._active or self._shutdown.is_set():
+        if self.failed or not self._active or self._shutdown.is_set() or self._waiting:
             return False
         if self._result_version is not None and self._result_version != self.task_version:
             self._result_version = None
@@ -229,10 +302,17 @@ class CompositeInferenceEngine(InferenceEngine):
             self._needs_reset = True
             return False
         # A late command stays denied until the dispatcher's hold drops it.
-        return not self._late()
+        children_allowed = all(engine.dispatch_allowed() for engine in self._publishers)
+        return not self._late() and children_allowed
 
     def acknowledge_hold(self) -> None:
         """End a faulted run, or drop an undispatched command, once the dispatcher has held."""
+        for engine in self._publishers:
+            engine.acknowledge_hold()
+        if self._publishers and (self._result_version is not None or self._has_dispatched):
+            self._needs_reset = True
+            self._has_dispatched = False
+        self._waiting = False
         if self.failed:
             self._shutdown.set()
         elif self._late():
@@ -248,6 +328,9 @@ class CompositeInferenceEngine(InferenceEngine):
     def record_dispatch(self) -> None:
         """Complete this command and permit the next fresh capture."""
         super().record_dispatch()
+        self._has_dispatched = True
+        for engine in self._publishers:
+            engine.record_dispatch()
         # The next tick must be allowed to acquire a fresh command, even after a
         # blocking recording save. get_action resets queued child work after a gap.
         self._sampled_at = None
@@ -264,38 +347,70 @@ class CompositeInferenceEngine(InferenceEngine):
             return None
         return action
 
+    def _prepare_capture(self, sampled_at: float) -> tuple[str, int]:
+        with self._task_lock:
+            task, version = self._task, self._task_version
+            changed = self._task_changed
+            self._task_changed = False
+        gap = self._last_capture is not None and sampled_at - self._last_capture > self._max_age
+        if self._needs_reset or changed or gap:
+            self.reset()
+        for engine, _, _ in self._components:
+            engine.set_task(task)
+            if engine.task != task:
+                raise ValueError("A composite child rejected the shared instruction")
+        self._last_capture = sampled_at
+        return task, version
+
+    def notify_observation(self, obs: dict) -> None:
+        """Publish isolated captures to remote workers, including while waiting for actions."""
+        if not self._publishers or not self._active or self.failed:
+            return
+        try:
+            sampled_at = self._observation_time()
+            if sampled_at is None or not math.isfinite(sampled_at):
+                raise ValueError("Composite inference requires a timestamped robot observation")
+            self._prepare_capture(sampled_at)
+            assert self._observation_frame is not None
+            frame = self._observation_frame(obs)
+            for engine, view, _ in self._components:
+                if publish := self._publishers.get(engine):
+                    publish(view(frame), sampled_at)
+        except Exception:
+            self._failure = traceback.format_exc()
+
     def get_action(self, obs_frame: dict | None) -> torch.Tensor | None:
-        """Return one complete command, or latch a failure for the dispatcher to hold."""
+        """Merge one endpoint per child; never cache an incomplete combined command."""
         if obs_frame is None or not self.dispatch_allowed():
             return None
         try:
             sampled_at = self._observation_time()
             if sampled_at is None or not math.isfinite(sampled_at):
                 raise ValueError("Composite inference requires a timestamped robot observation")
-            with self._task_lock:
-                task, version = self._task, self._task_version
-                changed = self._task_changed
-                self._task_changed = False
-            gap = self._last_capture is not None and sampled_at - self._last_capture > self._max_age
-            if self._needs_reset or changed or gap:
-                self.reset()
+            task, version = self._prepare_capture(sampled_at)
             self._sampled_at = sampled_at
-            self._last_capture = sampled_at
             self._result_version = version
             command: dict[str, torch.Tensor] = {}
             started = time.monotonic()
-            for engine, view, keys in self._components:
+            # Remote endpoints are pulled first, so local queues do not advance while
+            # a remote child is still starting or waiting for its next prediction.
+            ordered = sorted(self._components, key=lambda item: item[0] not in self._publishers)
+            for engine, view, keys in ordered:
                 if not self.dispatch_allowed():
                     return None
-                engine.set_task(task)
                 result = engine.get_action(view(obs_frame))
                 if result is None:
+                    if engine in self._publishers and not engine.failed:
+                        self._waiting = True
+                        # If no endpoint was consumed, preserve pending remote work.
+                        if not command:
+                            self._sampled_at = self._result_version = None
+                        return None
                     raise ValueError("A composite child produced no action")
                 action = transition_to_policy_action(policy_output_to_transition(result))
                 if action.shape != (len(keys),) or not torch.isfinite(action).all():
                     raise ValueError("A composite child produced an invalid action shape or non-finite value")
-                # Clone before the next child can reuse any shared policy buffers.
-                command.update(zip(keys, action.clone(), strict=True))
+                command.update(zip(keys, action.detach().cpu().clone(), strict=True))
             if not self.dispatch_allowed():
                 return None
             self._set_dispatched_task(task)

@@ -58,11 +58,30 @@ Configure each policy's inputs and outputs:
 
 Each entry also accepts `revision` and `device`; otherwise it uses the rollout device. Both policies receive the same task and may read the same cameras or state channels.
 
+## Use a remote component
+
+To run one component on another computer, replace its `path` with a `remote` deployment. For example, the navigation entry can be:
+
+```yaml
+remote:
+  endpoint: tcp/GPU_HOST:7447
+  deployment: navigation
+  semantics: lekiwi-base-velocity-v1
+action_names: [x.vel, y.vel, theta.vel]
+state_names: [x.vel, y.vel, theta.vel]
+image_map:
+  observation.images.front: observation.images.front
+```
+
+Start the server using the [remote inference guide](./remote_inference), declaring only that component's observation and action channels. Its names, units and action FPS must match this entry. The server owns its checkpoint, revision, device and processors; omit local `path`, `revision` and `device` for remote entries. Keep the rollout's top-level `inference.type: sync`; the component's `remote` block selects its backend.
+
+Remote workers receive isolated observations and buffer action chunks. The coordinator sends a command only when every child is ready; otherwise the whole robot holds. Both local processing and remote source observations must fit `composite.max_observation_age_s` (and any tighter per-remote limit). Choose the budget to cover measured inference and chunk playback time. Resets, task changes and pauses invalidate every child's pending motion.
+
 ## Execution limits
 
-Composite rollout supports local synchronous inference with `base`, `sentry`, or `highlight` strategies and scalar float actions. Both policies run sequentially at the shared `fps`, so their combined processing time must fit the control period. Teleoperation, remote/RTC inference, interpolation and planners are not supported.
+Composite rollout supports local synchronous and remote chunk inference with `base`, `sentry`, or `highlight` strategies and scalar float actions. All components use the same action `fps`; local calls run sequentially and must fit the control period. Teleoperation, RTC, interpolation and planners are not supported.
 
-A failed child or an incomplete driver return holds the robot and ends the run. A command older than `max_observation_age_s` (observation-read-start to dispatch) is dropped and the robot holds; the next tick resets both policies and recomputes, so a slow first inference does not end the run. The age limit **cannot interrupt a hung model call or detect cached sensor data**. The robot still needs a watchdog and sensor-freshness checks.
+A failed child, expired remote source or incomplete driver return holds the robot and ends the run. A local command older than `max_observation_age_s` (observation-read-start to dispatch) is dropped and the robot holds; the next tick resets both policies and recomputes, so a slow first inference does not end the run. The age limit **cannot interrupt a hung model call or detect cached sensor data**. The robot still needs a watchdog and sensor-freshness checks.
 
 ## Record commands
 

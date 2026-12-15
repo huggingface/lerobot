@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from lerobot.configs import FeatureType, PreTrainedConfig
+from lerobot.configs import FeatureType, PolicyFeature, PreTrainedConfig
 from lerobot.datasets import (
     LeRobotDataset,
     aggregate_pipeline_dataset_features,
@@ -44,6 +44,7 @@ from lerobot.inference import (
     CompositeInferenceEngine,
     FeatureSpec,
     InferenceEngine,
+    PolicyComponentConfig,
     PolicyObservationView,
     RemoteInferenceConfig,
     RTCInferenceConfig,
@@ -75,7 +76,7 @@ from lerobot.robots import Robot, check_control_rate, make_robot_from_config
 from lerobot.robots.sim_robot import SimRobot
 from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
 from lerobot.utils.constants import OBS_STATE
-from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features
+from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts, hw_to_dataset_features
 from lerobot.utils.import_utils import _peft_available, require_package
 
 from .configs import RolloutConfig
@@ -718,6 +719,57 @@ def build_rollout_context(
         raise
 
 
+def _remote_component_view(
+    child: PolicyComponentConfig,
+    client: RemoteClient,
+    features: dict,
+    fps: float,
+) -> PolicyObservationView:
+    """Validate the child's selected robot channels against its remote deployment."""
+    if child.remote is None:
+        raise ValueError("Remote component requires deployment configuration")
+    capabilities = client.capabilities
+    declared = {}
+    selected = {target: features[source] for target, source in child.image_map.items() if source in features}
+    for spec in capabilities.features:
+        if spec.name == OBS_STATE:
+            declared[spec.name] = PolicyFeature(FeatureType.STATE, spec.shape)
+            if OBS_STATE in features:
+                selected[OBS_STATE] = {
+                    **features[OBS_STATE],
+                    "names": child.state_names,
+                    "shape": (len(child.state_names),),
+                }
+        elif spec.kind == "rgb" and len(spec.shape) == 3:
+            declared[spec.name] = PolicyFeature(FeatureType.VISUAL, (spec.shape[2], *spec.shape[:2]))
+        else:
+            raise ValueError("Composite remote inputs support observation.state and RGB images only")
+    action = capabilities.action_feature
+    if not action.names:
+        raise ValueError("Remote components require ordered action component names")
+    view = PolicyObservationView.from_features(
+        child,
+        declared,
+        PolicyFeature(FeatureType.ACTION, action.shape),
+        list(action.names),
+        features,
+    )
+    client.admit(
+        features=tuple(
+            _feature_spec(spec.name, selected[spec.name], spec.semantics) for spec in capabilities.features
+        ),
+        action_feature=_feature_spec(
+            "action",
+            {**features["action"], "shape": (len(child.action_names),), "names": child.action_names},
+            action.semantics,
+        ),
+        semantics=child.remote.semantics,
+        action_interval=1 / fps,
+        mode=child.remote.mode,
+    )
+    return view
+
+
 def build_composite_rollout_context(
     cfg: RolloutConfig,
     shutdown_event: Event,
@@ -735,6 +787,7 @@ def build_composite_rollout_context(
     wrapper, teleop = _prepare_rollout_devices(cfg, require_hold=True, processors=processors)
     robot = wrapper.inner
     dataset: LeRobotDataset | None = None
+    clients: list[RemoteClient] = []
     try:
         action_hw = robot.action_features
         observation_hw = robot.observation_features
@@ -747,11 +800,32 @@ def build_composite_rollout_context(
         if len(owned) != len(set(owned)) or set(owned) != set(action_hw):
             raise ValueError("Composite action ownership must cover every robot action exactly once")
         task = cfg.dataset.single_task if cfg.dataset else cfg.task
-        components = []
+        components: list[tuple[InferenceEngine, PolicyObservationView, list[str]]] = []
+        publishers: dict[InferenceEngine, Callable[[dict, float], None]] = {}
         if cfg.tf32 is not None:
             torch.backends.cuda.matmul.allow_tf32 = cfg.tf32
             torch.backends.cudnn.allow_tf32 = cfg.tf32
         for child in config.policies:
+            if child.remote is not None:
+                # The combined budget bounds every remote source as well as local processing.
+                remote_config = replace(
+                    child.remote,
+                    max_observation_age_s=min(
+                        config.max_observation_age_s,
+                        child.remote.max_observation_age_s,
+                    ),
+                )
+                client = RemoteClient.connect(remote_config)
+                clients.append(client)
+                if len(task) > client.descriptor["limits"]["max_input_chars"]:
+                    raise ValueError("Initial instruction exceeds a component's deployed text limit")
+                view = _remote_component_view(child, client, features, cfg.fps)
+                remote_engine = RemoteInferenceEngine(client, remote_config, task=task)
+                components.append((remote_engine, view, child.action_names))
+                publishers[remote_engine] = remote_engine.submit_observation
+                continue
+            if child.path is None:
+                raise ValueError("Local component requires a checkpoint path")
             policy_config = PreTrainedConfig.from_pretrained(child.path, revision=child.revision)
             policy_config.pretrained_path = Path(child.path)
             policy_config.pretrained_revision = child.revision
@@ -794,6 +868,8 @@ def build_composite_rollout_context(
             max_observation_age_s=config.max_observation_age_s,
             observation_time=lambda: wrapper.observation_time,
             shutdown_event=shutdown_event,
+            observation_frame=lambda obs: build_dataset_frame(features, obs, "observation"),
+            observation_publishers=publishers,
         )
         dataset = _build_rollout_dataset(cfg, robot, features)
         hardware = _connect_rollout_hardware(wrapper, teleop)
@@ -811,6 +887,11 @@ def build_composite_rollout_context(
             ),
         )
     except BaseException:
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                logger.exception("Could not close composite remote client after setup failed")
         _disconnect_setup_hardware(robot, teleop)
         if dataset is not None:
             try:
