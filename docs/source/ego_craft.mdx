@@ -63,12 +63,12 @@ RoboCasa env.
 
 ## Data Requirements
 
-| Embodiment | Cameras | `observation.state` / `action` |
-| --- | --- | --- |
-| `gripper`, `wuji` | `top_head`, `hand_left`, `hand_right` | G2 fields, described by `field_descriptions` in `info.json` |
-| `robotwin` | `cam_high`, `cam_left_wrist`, `cam_right_wrist` | 14 joints followed by the head-frame end-effector pose of each arm (26 values) |
-| `robocasa365` | `robot0_agentview_left`, `robot0_eye_in_hand`, `robot0_agentview_right` | LeRobot env layout (16-d state, 12-d action) or the OpenWAM training layout (19-d state, 15-d action) |
-| `gr1` | `ego_view` | The 52-d canvas (head-frame end-effector deltas and six hand channels per side) |
+| Embodiment        | Cameras                                                                 | `observation.state` / `action`                                                                        |
+| ----------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `gripper`, `wuji` | `top_head`, `hand_left`, `hand_right`                                   | G2 fields, described by `field_descriptions` in `info.json`                                           |
+| `robotwin`        | `cam_high`, `cam_left_wrist`, `cam_right_wrist`                         | 14 joints followed by the head-frame end-effector pose of each arm (26 values)                        |
+| `robocasa365`     | `robot0_agentview_left`, `robot0_eye_in_hand`, `robot0_agentview_right` | LeRobot env layout (16-d state, 12-d action) or the OpenWAM training layout (19-d state, 15-d action) |
+| `gr1`             | `ego_view`                                                              | The 52-d canvas (head-frame end-effector deltas and six hand channels per side)                       |
 
 G2 datasets are reordered by their `field_descriptions` (joint, effector, head, waist and
 end-effector fields) before packing. RoboCasa365 actions are absolute controller commands,
@@ -83,9 +83,9 @@ every control step.
 
 ## Training
 
-Fine-tune from an EgoCraft checkpoint with `--policy.init_checkpoint` (a safetensors file
-or its directory). This loads only the weights; the processor is built from
-`--policy.norm_stats_path`.
+Fine-tune from a checkpoint of the original EgoCraft training code with
+`--policy.init_checkpoint` (a safetensors file or its directory). This loads only the
+weights; the processor is built from `--policy.norm_stats_path`.
 
 ```bash
 lerobot-train \
@@ -113,26 +113,26 @@ To resume or fine-tune a LeRobot checkpoint, pass its `pretrained_model` directo
 
 ## Key Configuration Parameters
 
-| Parameter | Default | Description |
-| --- | --- | --- |
-| `qwen_model_name` | `Qwen/Qwen3.5-4B` | Backbone Hub id or directory |
-| `dino_model_name` | `facebook/dinov3-vits16-pretrain-lvd1689m` | Frozen goal encoder |
-| `embodiment` | `gripper` | `gripper`, `wuji`, `robotwin`, `robocasa365` or `gr1` |
-| `norm_stats_path` | empty | Canvas quantile statistics; required to start training |
-| `init_checkpoint` | empty | EgoCraft weights to start from |
-| `observation_history_offsets` | `(0,)` | Camera frame offsets given to the VLM, ending at `0` |
-| `use_goal_image_flow` | `true` | Denoise DINOv3 goal-image tokens with the actions |
-| `base_mode_gate` | `false` | `robocasa365`: zero base motion while in arm-control mode |
-| `chunk_size` | `30` | Actions per chunk, and the goal-frame offset |
-| `n_action_steps` | `30` | Actions executed before replanning |
-| `image_resolution` | `(448, 448)` | Letterboxed Qwen input size |
-| `color_jitter` | `0.2` | Brightness, contrast and saturation jitter of the current cameras (training only) |
-| `attn_implementation` | `sdpa` | Qwen attention; `flash_attention_2` when `flash_attn` is installed |
-| `repeated_diffusion_steps` | `8` | Noise samples per example, sharing one VLM pass |
-| `num_inference_steps` | `4` | Euler steps at inference |
-| `state_dropout_prob` | `0.5` | Probability of dropping the state token during training |
-| `checkpoint_mode` | `ffn` | `ffn` checkpoints the action-expert feed-forward, `blocks` whole blocks |
-| `optimizer_lr` | `2.5e-5` | Base AdamW rate. The VLM uses 0.4× without weight decay, the action expert 4× |
+| Parameter                     | Default                                    | Description                                                                       |
+| ----------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------- |
+| `qwen_model_name`             | `Qwen/Qwen3.5-4B`                          | Backbone Hub id or directory                                                      |
+| `dino_model_name`             | `facebook/dinov3-vits16-pretrain-lvd1689m` | Frozen goal encoder                                                               |
+| `embodiment`                  | `gripper`                                  | `gripper`, `wuji`, `robotwin`, `robocasa365` or `gr1`                             |
+| `norm_stats_path`             | empty                                      | Canvas quantile statistics; required to start training                            |
+| `init_checkpoint`             | empty                                      | EgoCraft weights to start from                                                    |
+| `observation_history_offsets` | `(0,)`                                     | Camera frame offsets given to the VLM, ending at `0`                              |
+| `use_goal_image_flow`         | `true`                                     | Denoise DINOv3 goal-image tokens with the actions                                 |
+| `base_mode_gate`              | `false`                                    | `robocasa365`: zero base motion while in arm-control mode                         |
+| `chunk_size`                  | `30`                                       | Actions per chunk, and the goal-frame offset                                      |
+| `n_action_steps`              | `30`                                       | Actions executed before replanning                                                |
+| `image_resolution`            | `(448, 448)`                               | Letterboxed Qwen input size                                                       |
+| `color_jitter`                | `0.2`                                      | Brightness, contrast and saturation jitter of the current cameras (training only) |
+| `attn_implementation`         | `sdpa`                                     | Qwen attention; `flash_attention_2` when `flash_attn` is installed                |
+| `repeated_diffusion_steps`    | `8`                                        | Noise samples per example, sharing one VLM pass                                   |
+| `num_inference_steps`         | `4`                                        | Euler steps at inference                                                          |
+| `state_dropout_prob`          | `0.5`                                      | Probability of dropping the state token during training                           |
+| `checkpoint_mode`             | `ffn`                                      | `ffn` checkpoints the action-expert feed-forward, `blocks` whole blocks           |
+| `optimizer_lr`                | `2.5e-5`                                   | Base AdamW rate. The VLM uses 0.4× without weight decay, the action expert 4×     |
 
 ## Inference
 
@@ -164,9 +164,9 @@ lerobot-eval \
   --eval.batch_size=1
 ```
 
-| Task | Episodes | Success rate |
-| --- | --- | --- |
-| CloseFridge | 50 | 96.0% |
+| Task        | Episodes | Success rate |
+| ----------- | -------- | ------------ |
+| CloseFridge | 50       | 96.0%        |
 
 48 of 50 episodes succeeded on 1× NVIDIA H200 (95% Wilson interval 86.5% to 98.9%).
 
