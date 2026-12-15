@@ -44,7 +44,7 @@ import huggingface_hub
 
 from lerobot.streaming import StorageLocation, hf_dataset_uri
 from lerobot.utils.constants import HF_LEROBOT_HOME
-from lerobot.utils.errors import _is_hub_rate_limit, _translate_hub_rate_limit
+from lerobot.utils.errors import is_hub_rate_limit, translate_hub_rate_limit
 from lerobot.utils.import_utils import _lancedb_available, require_package
 
 if TYPE_CHECKING or _lancedb_available:
@@ -311,7 +311,7 @@ def _connect(
 
 def _translate_lance_hub_rate_limit(repo_id: str | None, db_uri: str) -> AbstractContextManager[None]:
     """Use the repository or bucket named by the root when no repo ID is provided."""
-    return _translate_hub_rate_limit(repo_id or StorageLocation.parse(db_uri).repo_id, db_uri)
+    return translate_hub_rate_limit(repo_id or StorageLocation.parse(db_uri).repo_id, db_uri)
 
 
 def _materialize_meta(db, local_root: Path) -> None:
@@ -323,7 +323,7 @@ def _materialize_meta(db, local_root: Path) -> None:
         table = db.open_table(META_TABLE)
     except Exception as error:
         # A rate-limited or otherwise transient Hub read is not a missing meta table.
-        if _is_hub_rate_limit(error):
+        if is_hub_rate_limit(error):
             raise
         raise FileNotFoundError(
             f"Dataset has no '{META_TABLE}' table. Re-convert it with a converter that "

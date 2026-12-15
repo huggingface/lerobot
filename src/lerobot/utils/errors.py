@@ -53,7 +53,8 @@ class HubRateLimitError(OSError):
 _HUB_RATE_LIMIT_PATTERN = re.compile(r"\brate\s*limited\b", re.IGNORECASE)
 
 
-def _is_hub_rate_limit(error: BaseException) -> bool:
+def is_hub_rate_limit(error: BaseException) -> bool:
+    """Check for an OpenDAL rate-limit marker in the exception chain."""
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen:
@@ -67,14 +68,14 @@ def _is_hub_rate_limit(error: BaseException) -> bool:
 
 
 @contextmanager
-def _translate_hub_rate_limit(repo_id: str | None, uri: str) -> Iterator[None]:
+def translate_hub_rate_limit(repo_id: str | None, uri: str) -> Iterator[None]:
     """Turn a final Hub rate limit into a LeRobot error while preserving its cause."""
     try:
         yield
     except HubRateLimitError:
         raise
     except Exception as error:
-        if uri.startswith("hf://") and _is_hub_rate_limit(error):
+        if uri.startswith("hf://") and is_hub_rate_limit(error):
             raise HubRateLimitError(repo_id, uri) from error
         raise
 
