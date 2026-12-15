@@ -88,7 +88,8 @@ def test_control_ack_has_its_own_bound_before_fresh_startup_budget(session, monk
         release.set()
 
 
-def test_stop_cancels_outstanding_control_wait(session, monkeypatch):
+@pytest.mark.parametrize("started", [False, True])
+def test_stop_closes_client_and_cancels_outstanding_control_wait(session, monkeypatch, started):
     engine, client = session
     entered = Event()
 
@@ -99,10 +100,11 @@ def test_stop_cancels_outstanding_control_wait(session, monkeypatch):
     monkeypatch.setattr(client, "control", control)
     engine.reset()
     engine.resume()
-    engine.start()
-    assert entered.wait(2)
+    if started:
+        engine.start()
+        assert entered.wait(2)
     engine.stop()
-    assert not engine._thread.is_alive()
+    assert engine._thread is None or not engine._thread.is_alive()
     assert client.closed.is_set()
 
 

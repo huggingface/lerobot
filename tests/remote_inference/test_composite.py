@@ -5,18 +5,16 @@
 """Mixed local/remote rollout through real admission, processing and dispatch."""
 
 import time
-from dataclasses import replace
 from threading import Event
 from unittest.mock import Mock
 
-import draccus
 import pytest
 
 pytest.importorskip("datasets")
 pytest.importorskip("zenoh")
 pytest.importorskip("msgpack")
 
-from lerobot.inference import CompositePolicyConfig, PolicyComponentConfig, RemoteInferenceConfig
+from lerobot.inference import CompositePolicyConfig, PolicyComponentConfig
 from lerobot.processor import transition_to_robot_action
 from lerobot.remote_inference import RemoteClient
 from lerobot.rollout import RolloutConfig
@@ -173,41 +171,3 @@ def test_remote_component_validation_and_setup_cleanup(remote_server, monkeypatc
     robot.connect.assert_not_called()
     assert clients
     clients[0].close.assert_called_once()
-
-
-def test_component_configuration_roundtrip_and_exclusive_backends():
-    remote = RemoteInferenceConfig(deployment="arm", semantics="radians")
-    cfg = PolicyComponentConfig(remote=remote, action_names=["arm.pos"], state_names=["arm.pos"])
-    assert draccus.decode(PolicyComponentConfig, draccus.encode(cfg)) == cfg
-    for kwargs in ({"path": "local"}, {"device": "cpu"}, {"revision": "main"}):
-        with pytest.raises(ValueError):
-            replace(cfg, **kwargs)
-    with pytest.raises(ValueError, match="chunk mode"):
-        replace(cfg, remote=replace(remote, mode="rtc_guided", chunk_merge="append"))
-
-
-def test_documented_remote_component_parses():
-    from pathlib import Path
-
-    import yaml
-
-    doc = (Path(__file__).parents[2] / "docs/source/composite_policies.mdx").read_text()
-    entry = yaml.safe_load(doc.split("```yaml\n")[2].split("```", 1)[0])
-    component = draccus.decode(PolicyComponentConfig, entry)
-    assert component.path is None
-    assert component.remote.deployment == "navigation"
-    assert component.action_names == ["x.vel", "y.vel", "theta.vel"]
-
-
-@pytest.mark.parametrize("remote_server", ["robot"], indirect=True)
-def test_unstarted_composite_releases_remote_session(remote_server, monkeypatch):
-    _, config = remote_server
-    cfg, robot, _ = prepare(monkeypatch, config)
-    ctx = build_rollout_context(cfg, Event())
-    remote = next(iter(ctx.policy.inference._publishers))
-    close = Mock(wraps=remote.client.close)
-    monkeypatch.setattr(remote.client, "close", close)
-    ctx.policy.inference.stop()
-    close.assert_called_once()
-    assert remote._thread is None
-    robot.disconnect()

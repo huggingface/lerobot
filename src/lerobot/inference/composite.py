@@ -163,7 +163,7 @@ class PolicyObservationView:
 
 
 class CompositeInferenceEngine(InferenceEngine):
-    """Evaluate every child on one capture and publish only a complete finite command.
+    """Combine one action per child into a complete finite robot command.
 
     Local calls run on the control thread; remote workers own network inference.
     Every child supplies one endpoint at the shared control cadence. Remote source

@@ -4,7 +4,9 @@
 
 """Exercise composition through real sync inference and rollout dispatch."""
 
+import json
 from collections import deque
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -292,17 +294,20 @@ def test_child_feature_contract_rejects_mismatches(monkeypatch, field, value, ma
         PolicyObservationView(cfg, run.policies[1].config, run.ctx.data.dataset_features)
 
 
-def test_rollout_config_cli_and_yaml_roundtrip(monkeypatch):
+@pytest.mark.parametrize("remote", [False, True])
+def test_rollout_config_cli_and_yaml_roundtrip(monkeypatch: pytest.MonkeyPatch, remote: bool) -> None:
     from lerobot.rollout import RolloutConfig
     from tests.mocks.mock_robot import MockRobotConfig  # noqa: F401
 
     monkeypatch.setattr("sys.argv", ["lerobot-rollout"])
+    source = {"remote": {"deployment": "nav", "semantics": "velocity"}} if remote else {"path": "nav"}
+    policies = [{**source, "action_names": ["x.vel"]}, {"path": "arm", "action_names": ["arm.pos"]}]
     cfg = draccus.parse(
         RolloutConfig,
         args=[
             "--robot.type=mock_robot",
             "--device=cpu",
-            '--composite.policies=[{"path":"nav","action_names":["x.vel"]},{"path":"arm","action_names":["arm.pos"]}]',
+            f"--composite.policies={json.dumps(policies)}",
         ],
     )
     assert cfg.policy is None
@@ -310,6 +315,13 @@ def test_rollout_config_cli_and_yaml_roundtrip(monkeypatch):
     assert draccus.decode(RolloutConfig, draccus.encode(cfg)) == cfg
     with pytest.raises(ValueError, match="overlapping"):
         CompositePolicyConfig([cfg.composite.policies[0]] * 2)
+    if remote:
+        component = cfg.composite.policies[0]
+        for override in ({"path": "local"}, {"device": "cpu"}, {"revision": "main"}):
+            with pytest.raises(ValueError):
+                replace(component, **override)
+        with pytest.raises(ValueError, match="chunk mode"):
+            replace(component, remote=replace(component.remote, mode="rtc_guided", chunk_merge="append"))
 
 
 @pytest.mark.parametrize(
@@ -580,17 +592,23 @@ def test_partially_available_remote_command_resets_every_child(monkeypatch):
     )
 
 
-def test_remote_revocation_during_local_inference_holds_whole_command(monkeypatch):
+@pytest.mark.parametrize("stage", ["local_inference", "robot_processing"])
+def test_remote_revocation_before_dispatch_holds_whole_command(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
     run = setup(monkeypatch)
     (remote,) = install_buffered_children(run, [1])
     remote.allowed = True
     remote.actions.append(torch.tensor([11.0, 22.0]))
 
-    def revoke(_):
+    def revoke(value):
         remote.allowed = False
-        return torch.tensor([[0.2]])
+        return value
 
-    run.policies[0].output = revoke
+    if stage == "local_inference":
+        run.pipelines[0][1].transform = revoke
+    else:
+        run.ctx.processors.robot_action_processor = lambda pair: revoke(pair[0])
     assert tick(run) is None
     run.wrapper.send_action.assert_not_called()
     run.wrapper.hold.assert_called_once()
