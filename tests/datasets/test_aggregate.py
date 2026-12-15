@@ -323,9 +323,10 @@ def test_depth_marker_legacy_names(legacy_info, legacy_video_info):
     assert "video_info" not in merged[key]
 
 
-def test_features_equal_for_merge_legacy_layout():
+def test_merge_features_legacy_layout():
     """Older hub datasets (e.g. lerobot/pusht) keep a per-feature fps and a separate video_info
-    without the frame geometry; they stay mergeable with datasets created now."""
+    without the frame geometry; they stay mergeable with datasets created now, and the merged
+    features use the current layout whichever dataset comes first."""
     legacy = {
         "observation.image": {
             "dtype": "video",
@@ -366,6 +367,23 @@ def test_features_equal_for_merge_legacy_layout():
     other_codec = deepcopy(current)
     other_codec["observation.image"]["info"]["video.codec"] = "h264"
     assert not features_equal_for_merge(legacy, other_codec)
+
+    sources = [SimpleNamespace(features=legacy), SimpleNamespace(features=current)]
+    for metas in (sources, sources[::-1]):
+        merged = merge_video_feature_info_for_aggregate(metas)
+        assert merged["timestamp"] == current["timestamp"]
+        image = merged["observation.image"]
+        assert image.keys() == current["observation.image"].keys()
+        for info_key, value in current["observation.image"]["info"].items():
+            # Encoder settings the legacy dataset doesn't record are set to null, as before.
+            expected = None if info_key in VIDEO_ENCODER_INFO_KEYS else value
+            assert image["info"][info_key] == expected, info_key
+        assert "video.is_depth_map" not in image["info"]
+
+    merged = merge_video_feature_info_for_aggregate([sources[0], sources[0]])
+    assert "fps" not in merged["timestamp"]
+    assert "video_info" not in merged["observation.image"]
+    assert merged["observation.image"]["info"]["video.codec"] == "av1"
 
 
 def test_aggregate_datasets(tmp_path, lerobot_dataset_factory):

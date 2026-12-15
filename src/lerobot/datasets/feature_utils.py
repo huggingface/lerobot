@@ -143,6 +143,18 @@ def canonicalize_depth_marker(feature: dict) -> None:
     info["is_depth_map"] = depth
 
 
+def drop_legacy_layout(feature: dict) -> None:
+    """Rewrite a feature from the older layout to the current one, in place.
+
+    Older datasets carry a per-feature ``fps`` (now only stored at the dataset level) and keep
+    video info in a separate ``video_info`` dict (now ``info``).
+    """
+    feature.pop("fps", None)
+    video_info = feature.pop("video_info", None)
+    if video_info:
+        feature["info"] = {**video_info, **(feature.get("info") or {})}
+
+
 def features_equal_for_merge(features_a: dict[str, dict], features_b: dict[str, dict]) -> bool:
     """Return whether two LeRobotDatasetMetadata ``features`` dicts are compatible for aggregation.
 
@@ -151,19 +163,17 @@ def features_equal_for_merge(features_a: dict[str, dict], features_b: dict[str, 
     in ``info`` or a separate ``video_info`` dict) is canonicalized so datasets that only differ in
     how they flag depth remain mergeable.
 
-    Older datasets also carry a per-feature ``fps`` (the dataset-level fps is checked separately)
-    and keep video info in a separate ``video_info`` dict without the frame geometry (already
-    covered by ``shape``), so those differences are ignored too.
+    Features are compared in the current layout (see ``drop_legacy_layout``). Older datasets don't
+    record the frame geometry in their video info, so it is ignored: ``shape`` already covers it.
     """
 
     def _normalized(feature: dict) -> dict:
         normalized = deepcopy(feature)
+        drop_legacy_layout(normalized)
         canonicalize_depth_marker(normalized)
-        normalized.pop("fps", None)
-        info = {**normalized.pop("video_info", {}), **normalized["info"]}
         normalized["info"] = {
             info_key: info_value
-            for info_key, info_value in info.items()
+            for info_key, info_value in normalized["info"].items()
             if info_key not in VIDEO_ENCODER_INFO_KEYS and info_key not in _VIDEO_GEOMETRY_INFO_KEYS
         }
         return normalized

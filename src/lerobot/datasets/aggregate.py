@@ -30,7 +30,12 @@ from lerobot.configs import VIDEO_ENCODER_INFO_KEYS
 
 from .compute_stats import aggregate_stats
 from .dataset_metadata import LeRobotDatasetMetadata
-from .feature_utils import canonicalize_depth_marker, features_equal_for_merge, get_hf_features_from_features
+from .feature_utils import (
+    canonicalize_depth_marker,
+    drop_legacy_layout,
+    features_equal_for_merge,
+    get_hf_features_from_features,
+)
 from .io_utils import (
     get_file_size_in_mb,
     get_parquet_file_size_in_mb,
@@ -79,18 +84,27 @@ type VideoIndexState = dict[str, VideoIndex]
 def merge_video_feature_info_for_aggregate(all_metadata: list[LeRobotDatasetMetadata]) -> FeatureDict:
     """Create a merged video feature info dictionary for aggregation. The video encoder info is merged field-by-field: each key is kept only when every source agrees; otherwise that key is set to ``null`` (or ``{}`` for ``video.extra_options``) and a warning is logged.
 
+    The merged features always use the current layout, even when the sources use the older one.
+
     Args:
         all_metadata: List of LeRobotDatasetMetadata objects to merge.
 
     Returns:
         dict: A dictionary of merged video feature info.
     """
-    merged_info: FeatureDict = copy.deepcopy(all_metadata[0].features)
+    all_features: list[FeatureDict] = [copy.deepcopy(m.features) for m in all_metadata]
+    for features in all_features:
+        for feature in features.values():
+            drop_legacy_layout(feature)
+    merged_info = all_features[0]
     video_keys = [k for k in merged_info if merged_info[k].get("dtype") == "video"]
 
     for vk in video_keys:
-        video_infos = [m.features.get(vk, {}).get("info") or {} for m in all_metadata]
-        base_video_info = video_infos[0]
+        video_infos = [features.get(vk, {}).get("info") or {} for features in all_features]
+        # The first dataset wins; later ones only fill in keys it lacks (e.g. the frame geometry).
+        base_video_info: dict[str, Any] = {}
+        for info in reversed(video_infos):
+            base_video_info.update(info)
 
         merged_encoder_info: dict[str, Any] = {}
         fallback_keys: list[str] = []
