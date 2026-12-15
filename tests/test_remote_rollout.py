@@ -434,3 +434,85 @@ def test_remote_rollout_config_requires_no_local_policy(monkeypatch):
 def test_remote_budgets_reject_nonfinite_values(field):
     with pytest.raises(ValueError, match="finite and positive"):
         RemoteInferenceConfig(deployment="test", semantics="profile", **{field: float("nan")})
+
+
+class MixedRobot(PositionRobot):
+    action_features = {"joint.pos": float, "base.vel": float}
+    hold_action_values = {"base.vel": 0.0}
+
+
+def test_mixed_hold_uses_explicit_constants_and_driver_clipped_positions(monkeypatch):
+    robot = MixedRobot()
+    wrapper = ThreadSafeRobot(robot)
+    wrapper.configure_hold()
+    wrapper.get_observation()
+    wrapper.hold()
+    assert robot.sent == [{"joint.pos": 7.0, "base.vel": 0.0}]
+
+    def clipped(action):
+        robot.sent.append(action.copy())
+        return {"joint.pos": 8.0, "base.vel": action["base.vel"], "diagnostic": "ignored"}
+
+    monkeypatch.setattr(robot, "send_action", clipped)
+    wrapper.send_action({"joint.pos": 20.0, "base.vel": 0.3})
+    robot.position = 2.0
+    wrapper.get_observation()
+    wrapper.hold()
+    assert robot.sent[-1] == {"joint.pos": 8.0, "base.vel": 0.0}
+    # Hold constants belong to the wrapper, not a mutable driver dictionary.
+    robot.hold_action_values = {"base.vel": 0.5}
+    wrapper.hold()
+    assert robot.sent[-1]["base.vel"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "fixed", [{}, {"unknown": 0.0}, {"base.vel": float("nan")}, {"base.vel": float("inf")}]
+)
+def test_mixed_hold_rejects_incomplete_or_invalid_declarations(fixed):
+    robot = MixedRobot()
+    robot.hold_action_values = fixed
+    with pytest.raises(ValueError, match="position-hold contract"):
+        ThreadSafeRobot(robot).configure_hold()
+    assert robot.sent == []
+
+
+def test_fixed_hold_values_do_not_opt_in_an_unsupported_robot():
+    robot = MixedRobot()
+    robot.supports_position_hold = False
+    with pytest.raises(ValueError, match="position-hold contract"):
+        ThreadSafeRobot(robot).configure_hold()
+
+
+def test_new_rollout_never_reuses_previous_session_targets():
+    robot = MixedRobot()
+    previous = ThreadSafeRobot(robot)
+    previous.configure_hold()
+    previous.send_action({"joint.pos": 20.0, "base.vel": 0.3})
+    robot.disconnect()
+    robot.is_connected = True
+    robot.position = 4.0
+    current = ThreadSafeRobot(robot)
+    current.configure_hold()
+    current.get_observation()
+    current.hold()
+    assert robot.sent[-1] == {"joint.pos": 4.0, "base.vel": 0.0}
+
+
+def test_lekiwi_uses_shared_hold_without_driver_target_cache():
+    pytest.importorskip("zmq")
+    pytest.importorskip("cv2")
+    import json
+
+    from lerobot.robots.lekiwi import LeKiwiClient, LeKiwiClientConfig
+
+    robot = LeKiwiClient(LeKiwiClientConfig(remote_ip="localhost", cameras={}))
+    robot._is_connected = True
+    robot.zmq_cmd_socket = Mock()
+    wrapper = ThreadSafeRobot(robot)
+    wrapper.configure_hold()
+    command = dict.fromkeys(robot.action_features, 0.2)
+    wrapper.send_action(command)
+    wrapper.hold()
+    sent = json.loads(robot.zmq_cmd_socket.send_string.call_args.args[0])
+    assert sent == pytest.approx({key: 0.0 if key.endswith(".vel") else 0.2 for key in robot.action_features})
+    robot._is_connected = False
