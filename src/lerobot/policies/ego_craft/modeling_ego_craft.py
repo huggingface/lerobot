@@ -69,6 +69,7 @@ _UNUSED_CHECKPOINT_KEYS = (
     "action_model.action_learnable_tokens.",
     "action_model.state_learnable_tokens.",
 )
+_GOAL_FLOW_CHECKPOINT_KEYS = ("_target_encoder.", "action_model.img_in_proj.", "action_model.img_out_proj.")
 # transformers>=5.22 nests the DINOv3 encoder layers under `model.`.
 _CHECKPOINT_RENAMES = (("_target_encoder.model.layer.", "_target_encoder.model.model.layer."),)
 
@@ -78,7 +79,7 @@ def to_uint8_hwc(image: torch.Tensor | np.ndarray) -> np.ndarray:
     if isinstance(image, torch.Tensor):
         image = image.detach().cpu().numpy()
     if np.issubdtype(image.dtype, np.floating):
-        image = (255 * image).astype(np.uint8)
+        image = np.rint(255 * image).clip(0, 255).astype(np.uint8)
     if image.ndim != 3:
         raise ValueError(f"Expected a single CHW or HWC image, got shape {image.shape}.")
     if image.shape[0] == 3 and image.shape[-1] != 3:
@@ -425,8 +426,8 @@ class LayerwiseFlowMatchingHead(nn.Module):
         action_dim: int,
         state_dim: int,
         action_horizon: int,
-        goal_token_dim: int,
-        num_goal_tokens: int,
+        goal_token_dim: int = 0,
+        num_goal_tokens: int = 0,
         attention_head_dim: int = 64,
         dropout: float = 0.2,
         self_attention_interval: int = 4,
@@ -471,11 +472,12 @@ class LayerwiseFlowMatchingHead(nn.Module):
         self.action_decoder = MLP(hidden_dim, 1024, action_dim)
         self.position_embedding = nn.Embedding(max_seq_len, hidden_dim)
         nn.init.normal_(self.position_embedding.weight, mean=0.0, std=0.02)
-        self.img_in_proj = nn.Linear(goal_token_dim, hidden_dim)
-        self.img_out_proj = nn.Linear(hidden_dim, goal_token_dim)
-        self.register_buffer(
-            "img_pos_embed", image_position_embedding(num_goal_tokens, hidden_dim), persistent=False
-        )
+        if num_goal_tokens:
+            self.img_in_proj = nn.Linear(goal_token_dim, hidden_dim)
+            self.img_out_proj = nn.Linear(hidden_dim, goal_token_dim)
+            self.register_buffer(
+                "img_pos_embed", image_position_embedding(num_goal_tokens, hidden_dim), persistent=False
+            )
         # One projection per VLM layer, from the VLM width down to the DiT width.
         self.encoder_proj = nn.ModuleList(
             [nn.Linear(vlm_hidden_dim, hidden_dim, dtype=vlm_dtype) for _ in range(num_vlm_layers)]
@@ -531,9 +533,13 @@ class LayerwiseFlowMatchingHead(nn.Module):
                 output = run_block(self.action_self_attention_blocks[block_idx], output, temb=temb)
         return output
 
-    def _sequence(self, state_features: Tensor, goal_tokens: Tensor, action_features: Tensor) -> Tensor:
+    def _sequence(
+        self, state_features: Tensor, goal_tokens: Tensor | None, action_features: Tensor
+    ) -> Tensor:
         positions = torch.arange(action_features.shape[1], dtype=torch.long, device=action_features.device)
         action_features = action_features + self.position_embedding(positions).unsqueeze(0)
+        if goal_tokens is None:
+            return torch.cat((state_features, action_features), dim=1)
         return torch.cat((state_features, goal_tokens, action_features), dim=1)
 
     def _embed_goal(self, goal: Tensor) -> Tensor:
@@ -548,9 +554,9 @@ class LayerwiseFlowMatchingHead(nn.Module):
         state_keep_mask: Tensor | None,
         encoder_attention_mask: Tensor,
         action_mask: Tensor,
-        goal_tokens: Tensor,
+        goal_tokens: Tensor | None,
     ) -> tuple[Tensor, Tensor]:
-        """Return ``(action_loss, goal_image_loss)``.
+        """Return ``(action_loss, goal_image_loss)``; the goal loss is zero without goal tokens.
 
         ``actions`` is ``(B, H, D)`` and ``action_mask`` ``(B, D)``; pad dims stay exactly zero.
         ``vl_embs_list`` may hold the base batch ``B / R`` when ``R`` diffusion repeats share it.
@@ -568,9 +574,11 @@ class LayerwiseFlowMatchingHead(nn.Module):
         t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
         action_features = self.action_encoder(noisy_actions, t_discretized)
 
-        goal = goal_tokens.detach().float()
-        goal_noise = torch.randn_like(goal)
-        noisy_goal = self._embed_goal((1 - t) * goal_noise + t * goal)
+        noisy_goal = None
+        if goal_tokens is not None:
+            goal = goal_tokens.detach().float()
+            goal_noise = torch.randn_like(goal)
+            noisy_goal = self._embed_goal((1 - t) * goal_noise + t * goal)
 
         state_features = self.state_encoder(state)
         if state_keep_mask is not None:
@@ -584,6 +592,8 @@ class LayerwiseFlowMatchingHead(nn.Module):
         weights = mask.to(pred_actions.dtype)
         squared = (pred_actions - velocity) ** 2
         action_loss = (squared * weights).sum() / weights.expand_as(squared).sum().clamp(min=1.0)
+        if goal_tokens is None:
+            return action_loss, torch.zeros((), device=device)
 
         goal_out = output[:, 1 : 1 + self.num_goal_tokens]
         goal_out = self.img_out_proj(goal_out.to(self.img_out_proj.weight.dtype))
@@ -605,20 +615,25 @@ class LayerwiseFlowMatchingHead(nn.Module):
         mask = action_mask[:, None, :].to(device=device, dtype=dtype)
         actions = torch.randn((batch_size, self.action_horizon, self.action_dim), dtype=dtype, device=device)
         actions = actions * mask
-        goal = torch.randn(
-            (batch_size, self.num_goal_tokens, self.goal_token_dim), dtype=dtype, device=device
-        )
+        goal = None
+        if self.num_goal_tokens:
+            goal = torch.randn(
+                (batch_size, self.num_goal_tokens, self.goal_token_dim), dtype=dtype, device=device
+            )
         state_features = self.state_encoder(state)
         dt = 1.0 / self.num_inference_steps
         for step in range(self.num_inference_steps):
             t_discretized = int(step / float(self.num_inference_steps) * self.num_timestep_buckets)
             timesteps = torch.full((batch_size,), t_discretized, device=device, dtype=torch.long)
             action_features = self.action_encoder(actions, timesteps)
-            sequence = self._sequence(state_features, self._embed_goal(goal), action_features)
+            goal_tokens = None if goal is None else self._embed_goal(goal)
+            sequence = self._sequence(state_features, goal_tokens, action_features)
             temb = self.model.timestep_encoder(timesteps)
             output = self._run_blocks(sequence, vl_embs_list, encoder_attention_mask, temb)
             velocity = self.action_decoder(output)[:, -self.action_horizon :]
             actions = (actions + dt * velocity) * mask
+            if goal is None:
+                continue
             goal_velocity = self.img_out_proj(
                 output[:, 1 : 1 + self.num_goal_tokens].to(self.img_out_proj.weight.dtype)
             )
@@ -631,7 +646,7 @@ class LayerwiseFlowMatchingHead(nn.Module):
 
 
 class EgoCraftModel(nn.Module):
-    """Qwen3.5-VL backbone, frozen DINOv3 goal encoder and layerwise flow-matching head."""
+    """Qwen3.5-VL backbone, optional frozen DINOv3 goal encoder and layerwise flow-matching head."""
 
     def __init__(self, config: EgoCraftConfig):
         super().__init__()
@@ -639,7 +654,11 @@ class EgoCraftModel(nn.Module):
         self.qwen_vl_interface = QwenVLInterface(
             config.qwen_model_name, config.attn_implementation, dtype=config.dtype or torch.float32
         )
-        self._target_encoder = DINOv3GoalEncoder(config.dino_model_name, image_size=config.goal_image_size)
+        self._target_encoder = None
+        if config.use_goal_image_flow:
+            self._target_encoder = DINOv3GoalEncoder(
+                config.dino_model_name, image_size=config.goal_image_size
+            )
         self.action_model = LayerwiseFlowMatchingHead(
             vlm_hidden_dim=self.qwen_vl_interface.hidden_size,
             num_vlm_layers=self.qwen_vl_interface.num_layers,
@@ -647,8 +666,8 @@ class EgoCraftModel(nn.Module):
             action_dim=CANVAS_DIM,
             state_dim=CANVAS_DIM,
             action_horizon=config.chunk_size,
-            goal_token_dim=self._target_encoder.out_dim,
-            num_goal_tokens=self._target_encoder.num_tokens,
+            goal_token_dim=self._target_encoder.out_dim if self._target_encoder else 0,
+            num_goal_tokens=self._target_encoder.num_tokens if self._target_encoder else 0,
             num_inference_steps=config.num_inference_steps,
             checkpoint_mode=config.checkpoint_mode,
             vlm_dtype=self.qwen_vl_interface.model.dtype,
@@ -673,13 +692,17 @@ class EgoCraftModel(nn.Module):
     def forward(
         self,
         qwen_inputs: dict[str, Tensor],
-        goal_pixels: Tensor,
+        goal_pixels: Tensor | None,
         state: Tensor,
         actions: Tensor,
         action_mask: Tensor,
     ) -> dict[str, Tensor]:
         layers, vl_mask = self._vlm_conditioning(qwen_inputs, logits_to_keep=1)
-        goal_tokens = self._target_encoder.encode(goal_pixels)
+        goal_tokens = None
+        if self._target_encoder is not None:
+            goal_tokens = self._target_encoder.encode(goal_pixels).repeat(
+                self.config.repeated_diffusion_steps, 1, 1
+            )
         repeats = self.config.repeated_diffusion_steps
         with torch.autocast("cuda", dtype=torch.float32):
             device = layers[-1].device
@@ -700,7 +723,7 @@ class EgoCraftModel(nn.Module):
                 keep,
                 vl_mask,
                 action_mask.repeat(repeats, 1),
-                goal_tokens.repeat(repeats, 1, 1),
+                goal_tokens,
             )
         return {
             "action_loss": action_loss,
@@ -778,6 +801,9 @@ class EgoCraftPolicy(PreTrainedPolicy):
 
     def reset(self) -> None:
         self._action_queue: deque[Tensor] = deque([], maxlen=self.config.n_action_steps)
+        self._frames: deque[dict[str, Tensor]] = deque(
+            [], maxlen=1 - self.config.observation_history_offsets[0]
+        )
 
     def get_optim_params(self) -> list[dict[str, Any]]:
         """VLM at 0.4x the base rate without weight decay; action expert at 4x.
@@ -812,15 +838,17 @@ class EgoCraftPolicy(PreTrainedPolicy):
         if reduction != "mean":
             raise NotImplementedError("EgoCraft only supports reduction='mean'.")
         images, goal_images = self._camera_images(batch, training=self.training)
-        if goal_images is None:
-            raise ValueError(
-                "EgoCraft training needs the future head frame (image_observation_delta_indices)."
-            )
-        device = self._device()
+        goal_pixels = None
+        if self.config.use_goal_image_flow:
+            if goal_images is None:
+                raise ValueError(
+                    "EgoCraft training needs the future head frame (image_observation_delta_indices)."
+                )
+            goal_pixels = _goal_pixels(goal_images).to(self._device())
         state = batch[OBS_STATE]
         output = self.model(
             qwen_inputs=self.model.qwen_vl_interface.build_inputs(images, self._prompts(batch, len(images))),
-            goal_pixels=_goal_pixels(goal_images).to(device),
+            goal_pixels=goal_pixels,
             state=state,
             actions=batch[ACTION],
             action_mask=self._action_mask.expand(state.shape[0], -1),
@@ -850,30 +878,58 @@ class EgoCraftPolicy(PreTrainedPolicy):
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:
         self.eval()
+        # The history advances on every control step, also while queued actions are executed.
+        batch = self._with_history(batch)
         if len(self._action_queue) == 0:
             actions = self.predict_action_chunk(batch)[:, : self.config.n_action_steps]
             self._action_queue.extend(actions.transpose(0, 1))
         return self._action_queue.popleft()
 
+    def _with_history(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+        """Stack the configured history offsets of single-frame ``(B, C, H, W)`` cameras.
+
+        Before enough steps have passed, missing frames repeat the oldest one.
+        """
+        offsets = self.config.observation_history_offsets
+        keys = [f"{OBS_IMAGES}.{name}" for name in self.config.cameras]
+        if len(offsets) == 1 or batch[keys[0]].ndim != 4:
+            return batch
+        self._frames.append({key: batch[key] for key in keys})
+        latest = len(self._frames) - 1
+        batch = dict(batch)
+        for key in keys:
+            batch[key] = torch.stack(
+                [self._frames[max(0, latest + offset)][key] for offset in offsets], dim=1
+            )
+        return batch
+
     def _camera_images(
         self, batch: dict[str, Tensor], *, training: bool
     ) -> tuple[list[list[np.ndarray]], list[np.ndarray] | None]:
-        """Current frames of the three cameras and, when loaded, the future head frame.
+        """VLM images of every sample and, when loaded, the future head frame.
 
-        Cameras arrive as ``(B, C, H, W)``, or ``(B, 2, C, H, W)`` with the goal frame second.
+        Cameras arrive as ``(B, C, H, W)`` or ``(B, T, C, H, W)`` with the history offsets
+        first and an optional goal frame after them. The images are the past frames of each
+        camera in turn, followed by the current frame of each camera.
         """
         height, width = self.config.image_resolution
-        head, *wrists = (batch[f"{OBS_IMAGES}.{name}"] for name in self.config.cameras)
+        num_frames = len(self.config.observation_history_offsets)
+        cameras = [batch[f"{OBS_IMAGES}.{name}"] for name in self.config.cameras]
         images, goals = [], []
-        for index in range(head.shape[0]):
-            frames = [head[index], *(wrist[index] for wrist in wrists)]
-            current = [frame[0] if frame.ndim == 4 else frame for frame in frames]
-            cameras = [resize_with_pad(to_uint8_hwc(frame), height, width) for frame in current]
-            if head.ndim == 5 and head.shape[1] > 1:
-                goals.append(resize_with_pad(to_uint8_hwc(head[index][1]), height, width))
+        for index in range(cameras[0].shape[0]):
+            stacks = [camera[index] if camera.ndim == 5 else camera[index][None] for camera in cameras]
+            if any(len(stack) < num_frames for stack in stacks):
+                raise ValueError(
+                    f"EgoCraft needs {num_frames} frames per camera, see observation_history_offsets."
+                )
+            frames = [frame for stack in stacks for frame in stack[: num_frames - 1]]
+            frames += [stack[num_frames - 1] for stack in stacks]
+            sample = [resize_with_pad(to_uint8_hwc(frame), height, width) for frame in frames]
+            if len(stacks[0]) > num_frames:
+                goals.append(resize_with_pad(to_uint8_hwc(stacks[0][num_frames]), height, width))
             if training:
-                cameras = color_jitter(cameras, self.config.color_jitter)
-            images.append(cameras)
+                sample = color_jitter(sample, self.config.color_jitter)
+            images.append(sample)
         return images, goals or None
 
     @staticmethod
@@ -894,10 +950,13 @@ class EgoCraftPolicy(PreTrainedPolicy):
         from safetensors.torch import load_file
 
         expected = set(self.model.state_dict())
+        unused = _UNUSED_CHECKPOINT_KEYS
+        if not self.config.use_goal_image_flow:
+            unused += _GOAL_FLOW_CHECKPOINT_KEYS
         weights = {}
         for key, value in load_file(str(file)).items():
             key = _checkpoint_key(key, expected)
-            if not key.startswith(_UNUSED_CHECKPOINT_KEYS):
+            if not key.startswith(unused):
                 weights[key] = value
         result = self.model.load_state_dict(weights, strict=False)
         if result.missing_keys or result.unexpected_keys:

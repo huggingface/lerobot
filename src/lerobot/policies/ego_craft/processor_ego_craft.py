@@ -234,6 +234,91 @@ def pack_robotwin(
     return _robotwin_canvas(current), packed_actions
 
 
+def _rot6d_to_rotvec(basis: np.ndarray) -> np.ndarray:
+    """Gram-Schmidt the first two rotation-matrix columns, then convert to a rotation vector."""
+    x, y = basis[..., :3], basis[..., 3:]
+    x = x / np.linalg.norm(x, axis=-1, keepdims=True)
+    y = y - np.sum(x * y, axis=-1, keepdims=True) * x
+    y = y / np.linalg.norm(y, axis=-1, keepdims=True)
+    matrix = np.stack([x, y, np.cross(x, y)], axis=-1)
+    return Rotation.from_matrix(matrix.reshape(-1, 3, 3)).as_rotvec().reshape(*basis.shape[:-1], 3)
+
+
+def _quat_to_rotvec(quaternion: np.ndarray) -> np.ndarray:
+    return Rotation.from_quat(quaternion.reshape(-1, 4)).as_rotvec().reshape(*quaternion.shape[:-1], 3)
+
+
+def robocasa_state(state: np.ndarray) -> np.ndarray:
+    """RoboCasa365 state on the canvas.
+
+    Accepts the 19-d training layout (eef xyz, eef rot6d, gripper opening, base xyz, base rot6d)
+    or the 16-d LeRobot env layout (base xyz, base quat, eef xyz, eef quat, two finger joints).
+    """
+    state = np.asarray(state, dtype=np.float32)
+    packed = np.zeros((*state.shape[:-1], CANVAS_DIM), dtype=np.float32)
+    if state.shape[-1] == 19:
+        packed[..., 0:3], packed[..., 3:6] = state[..., 0:3], _rot6d_to_rotvec(state[..., 3:9])
+        packed[..., 6] = state[..., 9]
+        packed[..., 46:49], packed[..., 49:52] = state[..., 10:13], _rot6d_to_rotvec(state[..., 13:19])
+    elif state.shape[-1] == 16:
+        packed[..., 0:3], packed[..., 3:6] = state[..., 7:10], _quat_to_rotvec(state[..., 10:14])
+        # Finger separation mapped to the [-1, 1] gripper opening of the training data.
+        packed[..., 6] = np.clip(2.0 * (state[..., 14] - state[..., 15]) / 0.1 - 1.0, -1.0, 1.0)
+        packed[..., 46:49], packed[..., 49:52] = state[..., 0:3], _quat_to_rotvec(state[..., 3:7])
+    else:
+        raise ValueError(f"Expected a 19-d or 16-d RoboCasa365 state, got {state.shape[-1]}.")
+    return packed
+
+
+def robocasa_actions(actions: np.ndarray) -> np.ndarray:
+    """RoboCasa365 controller commands on the canvas.
+
+    Accepts the 15-d training layout (eef delta xyz, rot6d, gripper opening, base motion,
+    control mode) or the 12-d LeRobot env layout (base motion, control mode, eef delta xyz,
+    eef delta rotation vector, gripper close).
+    """
+    actions = np.asarray(actions, dtype=np.float32)
+    packed = np.zeros((*actions.shape[:-1], CANVAS_DIM), dtype=np.float32)
+    if actions.shape[-1] == 15:
+        packed[..., 0:3], packed[..., 3:6] = actions[..., 0:3], _rot6d_to_rotvec(actions[..., 3:9])
+        packed[..., 6] = actions[..., 9]
+        packed[..., 46:51] = actions[..., 10:15]
+    elif actions.shape[-1] == 12:
+        packed[..., 0:6], packed[..., 6] = actions[..., 5:11], -actions[..., 11]
+        packed[..., 46:51] = actions[..., 0:5]
+    else:
+        raise ValueError(f"Expected a 15-d or 12-d RoboCasa365 action, got {actions.shape[-1]}.")
+    return packed
+
+
+def robocasa_env_actions(packed: np.ndarray, base_mode_gate: bool = False) -> np.ndarray:
+    """Canvas actions to the 12-d LeRobot RoboCasa env command, discretizing gripper and mode."""
+    packed = np.asarray(packed, dtype=np.float32)
+    out = np.empty((*packed.shape[:-1], 12), dtype=np.float32)
+    mode = np.where(packed[..., 50] >= 0.5, 1.0, -1.0)
+    out[..., 0:4] = packed[..., 46:50]
+    if base_mode_gate:
+        out[..., 0:3] = np.where((mode < 0)[..., None], 0.0, out[..., 0:3])
+    out[..., 4] = mode
+    out[..., 5:11] = np.clip(packed[..., 0:6], -1.0, 1.0)
+    out[..., 11] = np.where(-packed[..., 6] >= 0.5, 1.0, -1.0)
+    return out
+
+
+def pack_robocasa(
+    state: np.ndarray, actions: np.ndarray | None, action_is_pad: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Pack RoboCasa365 absolute commands; ``action_is_pad`` steps stop the arm and the base."""
+    if actions is None:
+        return robocasa_state(state), None
+    packed_actions = robocasa_actions(actions)
+    if action_is_pad is not None:
+        pad = np.asarray(action_is_pad, dtype=bool).reshape(-1)
+        packed_actions[pad, 0:6] = 0
+        packed_actions[pad, 46:50] = 0
+    return robocasa_state(state), packed_actions
+
+
 def _hold_pose_on_pad(actions: np.ndarray, action_is_pad: np.ndarray | None) -> None:
     if action_is_pad is None:
         return
@@ -252,6 +337,25 @@ def pack_sample(
 ) -> tuple[np.ndarray, np.ndarray | None]:
     if embodiment == "robotwin":
         return pack_robotwin(state, actions, action_is_pad)
+    if embodiment == "robocasa365":
+        return pack_robocasa(state, actions, action_is_pad)
+    if embodiment == "gr1":
+        # The open-sourced GR1 checkpoint expects canvas vectors; packing from the
+        # native 30/33-d EEF layout stays in the dataset / serving adapters.
+        state = np.asarray(state, dtype=np.float32)
+        if state.shape[-1] != CANVAS_DIM:
+            raise ValueError(f"Expected a 52-d GR1 canvas state, got {state.shape[-1]}.")
+        if actions is None:
+            return state, None
+        actions = np.asarray(actions, dtype=np.float32)
+        if actions.shape[-1] != CANVAS_DIM:
+            raise ValueError(f"Expected 52-d GR1 canvas actions, got {actions.shape[-1]}.")
+        if action_is_pad is not None:
+            pad = np.asarray(action_is_pad, dtype=bool).reshape(-1)
+            actions = np.array(actions, copy=True)
+            actions[pad, 0:6] = 0
+            actions[pad, 26:32] = 0
+        return state, actions
     return pack_g2(state, actions, action_is_pad, effector_dim(embodiment))
 
 
@@ -326,6 +430,34 @@ class EgoCraftPackProcessorStep(ProcessorStep):
             feature = features.get(feature_type, {}).get(key)
             if feature is not None:
                 features[feature_type][key] = PolicyFeature(type=feature.type, shape=(CANVAS_DIM,))
+        return features
+
+
+@ProcessorStepRegistry.register(name="egocraft_robocasa_action_processor")
+@dataclass
+class EgoCraftRoboCasaActionProcessorStep(ProcessorStep):
+    """Map unnormalized canvas actions to the 12-d command of the LeRobot RoboCasa env."""
+
+    base_mode_gate: bool = False
+
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        action = transition.get(TransitionKey.ACTION)
+        if not isinstance(action, Tensor):
+            return transition
+        transition = transition.copy()
+        commands = robocasa_env_actions(_to_numpy(action.float()), self.base_mode_gate)
+        transition[TransitionKey.ACTION] = torch.from_numpy(commands).to(device=action.device)
+        return transition
+
+    def get_config(self) -> dict[str, Any]:
+        return {"base_mode_gate": self.base_mode_gate}
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        feature = features.get(PipelineFeatureType.ACTION, {}).get(ACTION)
+        if feature is not None:
+            features[PipelineFeatureType.ACTION][ACTION] = PolicyFeature(type=feature.type, shape=(12,))
         return features
 
 
@@ -405,7 +537,7 @@ def make_egocraft_pre_post_processors(
     }
 
     state_indices = action_indices = None
-    if config.embodiment != "robotwin":
+    if config.embodiment in ("gripper", "wuji"):
         features = getattr(config, "_dataset_features", None)
         if features is None:
             raise ValueError("EgoCraft needs the dataset features to reorder G2 state and action fields.")
@@ -427,8 +559,10 @@ def make_egocraft_pre_post_processors(
     output_steps: list[ProcessorStep] = [
         EgoCraftUnnormalizerProcessorStep(features=action_features, norm_map=norm_map, stats=canvas_stats),
         steps.unnormalize,
-        steps.to_cpu,
     ]
+    if config.embodiment == "robocasa365":
+        output_steps.append(EgoCraftRoboCasaActionProcessorStep(base_mode_gate=config.base_mode_gate))
+    output_steps.append(steps.to_cpu)
     return make_policy_processor_pipelines(input_steps=input_steps, output_steps=output_steps)
 
 
@@ -441,6 +575,7 @@ def _to_numpy(value: Any) -> np.ndarray:
 __all__ = [
     "EgoCraftNormalizerProcessorStep",
     "EgoCraftPackProcessorStep",
+    "EgoCraftRoboCasaActionProcessorStep",
     "EgoCraftUnnormalizerProcessorStep",
     "load_canvas_stats",
     "make_egocraft_pre_post_processors",

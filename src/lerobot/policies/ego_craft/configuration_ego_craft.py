@@ -28,6 +28,9 @@ EMBODIMENT_CAMERAS = {
     "gripper": ("top_head", "hand_left", "hand_right"),
     "wuji": ("top_head", "hand_left", "hand_right"),
     "robotwin": ("cam_high", "cam_left_wrist", "cam_right_wrist"),
+    "robocasa365": ("robot0_agentview_left", "robot0_eye_in_hand", "robot0_agentview_right"),
+    # RoboCasa-GR1 Tabletop uses the egocentric head camera only.
+    "gr1": ("ego_view",),
 }
 
 # 52-d head-frame canvas: per arm, end-effector xyz + rotation vector, then effector joints.
@@ -35,14 +38,29 @@ CANVAS_DIM = 52
 ARM_DIM = CANVAS_DIM // 2
 POSE_DIM = 6
 
+# RoboCasa365 (single-arm mobile manipulator) slots: end-effector xyz + rotation vector, gripper,
+# then base motion (xyz/yaw + torso) and control mode.
+ROBOCASA365_SLOTS = (0, 1, 2, 3, 4, 5, 6, 46, 47, 48, 49, 50)
+# GR1 hands24 recipe: left/right xyz+rotvec+6 Fourier hand channels. Waist is measured in the
+# state packing but not supervised as an action command.
+GR1_ACTION_SLOTS = (*range(12), *range(26, 38))
+
 
 def effector_dim(embodiment: str) -> int:
-    """Effector joints per arm: 1 for the grippers, 20 for the Wuji hand."""
-    return 20 if embodiment == "wuji" else 1
+    """Effector joints per arm: 1 for grippers, 6 for GR1 Fourier hands, 20 for the Wuji hand."""
+    if embodiment == "wuji":
+        return 20
+    if embodiment == "gr1":
+        return 6
+    return 1
 
 
 def action_mask(embodiment: str) -> tuple[bool, ...]:
     """Supervised canvas slots: the pose plus the effector joints of each arm."""
+    if embodiment == "robocasa365":
+        return tuple(index in ROBOCASA365_SLOTS for index in range(CANVAS_DIM))
+    if embodiment == "gr1":
+        return tuple(index in GR1_ACTION_SLOTS for index in range(CANVAS_DIM))
     valid = POSE_DIM + effector_dim(embodiment)
     return tuple(index % ARM_DIM < valid for index in range(CANVAS_DIM))
 
@@ -53,18 +71,26 @@ class EgoCraftConfig(PreTrainedConfig):
     """EgoCraft: Qwen3.5-VL with a layerwise flow-matching action expert.
 
     State and actions are packed onto a 52-d head-frame end-effector canvas by the
-    preprocessor and quantile-normalized there with ``norm_stats_path``. The future head
-    frame ``chunk_size`` steps ahead is the goal image of a frozen DINOv3 encoder.
+    preprocessor and quantile-normalized there with ``norm_stats_path``. With
+    ``use_goal_image_flow``, the future head frame ``chunk_size`` steps ahead is the goal
+    image of a frozen DINOv3 encoder, denoised jointly with the actions.
 
     Args:
         qwen_model_name: Hub id or local path of the Qwen3.5-VL backbone.
         dino_model_name: Hub id or local path of the frozen DINOv3 goal encoder.
-        embodiment: ``gripper`` (G2, 1-DoF grippers), ``wuji`` (G2, 20-DoF Wuji hands) or
-            ``robotwin`` (Aloha, recorded head-frame end-effector).
+        embodiment: ``gripper`` (G2, 1-DoF grippers), ``wuji`` (G2, 20-DoF Wuji hands),
+            ``robotwin`` (Aloha, recorded head-frame end-effector), ``robocasa365``
+            (RoboCasa PandaOmron, native controller commands) or ``gr1``
+            (RoboCasa-GR1 Tabletop, egocentric head camera, 24-d hand actions).
         norm_stats_path: ``norm_stats.json`` (or its directory) with q01/q99 of the 52-d state
             and actions. Saved into the processor, so only needed to start a training run.
         init_checkpoint: Optional safetensors file (or directory) with EgoCraft weights to start
             fine-tuning from. Use ``--policy.path`` for LeRobot checkpoints instead.
+        observation_history_offsets: Frame offsets of every camera given to the VLM, oldest
+            first and ending at the current frame ``0``.
+        use_goal_image_flow: Denoise DINOv3 goal-image tokens jointly with the actions.
+        base_mode_gate: RoboCasa365 only. Zero the base motion while the predicted control
+            mode is arm control.
     """
 
     qwen_model_name: str = "Qwen/Qwen3.5-4B"
@@ -72,6 +98,9 @@ class EgoCraftConfig(PreTrainedConfig):
     embodiment: str = "gripper"
     norm_stats_path: str = ""
     init_checkpoint: str = ""
+    observation_history_offsets: tuple[int, ...] = (0,)
+    use_goal_image_flow: bool = True
+    base_mode_gate: bool = False
 
     n_obs_steps: int = 1
     chunk_size: int = 30
@@ -130,10 +159,16 @@ class EgoCraftConfig(PreTrainedConfig):
             raise ValueError(f"state_dropout_prob must be in [0, 1], got {self.state_dropout_prob}.")
         if not 0.0 <= self.color_jitter <= 1.0:
             raise ValueError(f"color_jitter must be in [0, 1], got {self.color_jitter}.")
+        offsets = tuple(self.observation_history_offsets)
+        if not offsets or offsets[-1] != 0 or any(a >= b for a, b in zip(offsets, offsets[1:], strict=False)):
+            raise ValueError(
+                f"observation_history_offsets must increase strictly and end at 0, got {offsets}."
+            )
+        self.observation_history_offsets = offsets
 
     @property
-    def cameras(self) -> tuple[str, str, str]:
-        """Dataset camera names: head, left wrist, right wrist."""
+    def cameras(self) -> tuple[str, ...]:
+        """Dataset camera names; the first is the head / egocentric camera."""
         return EMBODIMENT_CAMERAS[self.embodiment]
 
     def set_dataset_feature_metadata(self, features: dict[str, Any]) -> None:
@@ -173,9 +208,10 @@ class EgoCraftConfig(PreTrainedConfig):
 
     @property
     def image_observation_delta_indices(self) -> list[int]:
-        # The current frame and the goal frame one chunk ahead. LeRobot loads both for every
-        # camera; the policy keeps the future frame of the head camera only.
-        return [0, self.chunk_size]
+        # The history frames, then the goal frame one chunk ahead. LeRobot loads every offset
+        # for every camera; the policy keeps the future frame of the head camera only.
+        offsets = list(self.observation_history_offsets)
+        return [*offsets, self.chunk_size] if self.use_goal_image_flow else offsets
 
     @property
     def action_delta_indices(self) -> list[int]:
