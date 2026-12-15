@@ -123,6 +123,21 @@ def test_robocasa_and_gr1_embodiments():
     assert EgoCraftConfig(push_to_hub=False, embodiment="gr1").cameras == ("ego_view",)
 
 
+def test_robocasa_checkpoint_declares_the_env_interface():
+    config = EgoCraftConfig(push_to_hub=False, embodiment="robocasa365")
+    config.input_features = {
+        **{
+            f"{OBS_IMAGES}.{name}": PolicyFeature(FeatureType.VISUAL, (3, 512, 512))
+            for name in config.cameras
+        },
+        OBS_STATE: PolicyFeature(FeatureType.STATE, (19,)),
+    }
+    config.output_features = {ACTION: PolicyFeature(FeatureType.ACTION, (15,))}
+    config.validate_features()
+    assert config.robot_state_feature.shape == (16,)
+    assert config.action_feature.shape == (12,)
+
+
 def _rot6d(rotation: Rotation) -> np.ndarray:
     matrix = rotation.as_matrix()
     return np.concatenate([matrix[:, 0], matrix[:, 1]])

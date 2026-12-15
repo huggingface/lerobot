@@ -19,9 +19,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from lerobot.configs import NormalizationMode, PreTrainedConfig
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
-from lerobot.utils.constants import OBS_IMAGES, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
 # Camera names (head, left wrist, right wrist) of each supported embodiment's datasets.
 EMBODIMENT_CAMERAS = {
@@ -41,6 +41,10 @@ POSE_DIM = 6
 # RoboCasa365 (single-arm mobile manipulator) slots: end-effector xyz + rotation vector, gripper,
 # then base motion (xyz/yaw + torso) and control mode.
 ROBOCASA365_SLOTS = (0, 1, 2, 3, 4, 5, 6, 46, 47, 48, 49, 50)
+# RoboCasa365 simulator interface. Datasets may use the 19-d / 15-d OpenWAM layouts instead; the
+# processor reads both.
+ROBOCASA365_ENV_STATE_DIM = 16
+ROBOCASA365_ENV_ACTION_DIM = 12
 # GR1 hands24 recipe: left/right xyz+rotvec+6 Fourier hand channels. Waist is measured in the
 # state packing but not supervised as an action command.
 GR1_ACTION_SLOTS = (*range(12), *range(26, 38))
@@ -184,6 +188,10 @@ class EgoCraftConfig(PreTrainedConfig):
             raise ValueError(f"EgoCraft ({self.embodiment}) is missing dataset features: {missing}")
         if self.action_feature is None:
             raise ValueError("EgoCraft requires an action feature.")
+        if self.embodiment == "robocasa365":
+            # Checkpoints declare the simulator interface whatever layout they were trained on.
+            self.input_features[OBS_STATE] = PolicyFeature(FeatureType.STATE, (ROBOCASA365_ENV_STATE_DIM,))
+            self.output_features[ACTION] = PolicyFeature(FeatureType.ACTION, (ROBOCASA365_ENV_ACTION_DIM,))
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(
