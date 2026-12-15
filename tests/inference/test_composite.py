@@ -44,6 +44,9 @@ class Pipeline:
     def reset(self):
         self.resets += 1
 
+    def get_steps(self, step_type):
+        return []
+
 
 class Policy:
     _action_queue_attrs = PreTrainedPolicy._action_queue_attrs
@@ -399,6 +402,7 @@ def test_context_loads_separate_checkpoints_before_connection(monkeypatch, stage
     robot.is_connected = False
     robot.supports_command_hold = stage != "hold"
     robot.supports_position_hold = False
+    robot.hold_action_values = {}
     robot.get_observation.return_value = run.obs
     order = []
 
@@ -544,3 +548,48 @@ def test_documented_yaml_parses_without_loading_checkpoints(monkeypatch):
     cfg = draccus.decode(RolloutConfig, data)
     assert cfg.robot.type == "lekiwi_client"
     assert cfg.composite.policies[0].action_names == ["x.vel", "y.vel", "theta.vel"]
+
+
+@pytest.mark.parametrize("boundary", ["task", "pause", "capture_gap"])
+def test_relative_chunk_reanchors_after_control_boundary(monkeypatch, boundary):
+    from lerobot.processor import (
+        AbsoluteActionsProcessorStep,
+        RelativeActionsProcessorStep,
+        bind_relative_anchor,
+    )
+    from tests.test_rollout_action_ordering import _AnchorPipeline
+
+    run = setup(monkeypatch)
+    child, _, keys = run.components[1]
+    relative = RelativeActionsProcessorStep(enabled=True, action_names=keys)
+    absolute = AbsoluteActionsProcessorStep(enabled=True, relative_step=relative)
+    pre = _AnchorPipeline(relative, is_preprocessor=True)
+    post = _AnchorPipeline(absolute, is_preprocessor=False)
+    policy = run.policies[1]
+    bind_relative_anchor(policy, pre)
+    child._preprocessor, child._postprocessor = pre, post
+
+    def queued(_):
+        if not policy._action_queue:
+            policy._action_queue.extend([torch.tensor([[10.0, 20.0]]), torch.tensor([[30.0, 40.0]])])
+        return policy._action_queue.popleft()
+
+    policy.output = queued
+    assert transition_to_robot_action(tick(run))["arm.a.pos"] == 11
+    assert len(policy._action_queue) == 1
+    run.obs["arm.a.pos"], run.obs["arm.b.pos"] = 100.0, 200.0
+    if boundary == "task":
+        run.engine.set_task("new task")
+    elif boundary == "pause":
+        run.engine.pause()
+        run.engine.resume()
+    else:
+        run.clock.capture = run.clock.now = 12.0
+
+    command = transition_to_robot_action(tick(run))
+    assert command == pytest.approx({"arm.a.pos": 110, "arm.b.pos": 220, "x.vel": 0.2})
+    assert len(policy._action_queue) == 1
+    run.obs["arm.a.pos"], run.obs["arm.b.pos"] = 1000.0, 2000.0
+    command = transition_to_robot_action(tick(run))
+    assert command == pytest.approx({"arm.a.pos": 130, "arm.b.pos": 240, "x.vel": 0.2})
+    assert not run.engine.failed

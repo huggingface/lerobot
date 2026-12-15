@@ -40,6 +40,7 @@ class ThreadSafeRobot:
         self._lock = Lock()
         self._position_hold_enabled = False
         self._command_hold_enabled = False
+        self._hold_action_values: dict[str, float] = {}
         self._observed_positions: dict[str, float] = {}
         self._last_applied_action: dict[str, float] | None = None
         self._observation_time: float | None = None
@@ -88,21 +89,28 @@ class ThreadSafeRobot:
             return self._hardware_failure
 
     def _validated_positions(self, action: Any) -> dict[str, float]:
-        if not isinstance(action, dict) or set(action) != set(self.action_features):
+        keys = self.action_features.keys() - self._hold_action_values.keys()
+        if not isinstance(action, dict) or not keys.issubset(action):
             raise RuntimeError("Position hold requires the applied position target for every actuator")
-        positions = {key: float(value) for key, value in action.items()}
+        positions = {key: float(action[key]) for key in keys}
         if not all(math.isfinite(value) for value in positions.values()):
             raise RuntimeError("Position hold requires finite position targets for every actuator")
         return positions
 
     def _configure_position_hold(self) -> None:
-        """Enable the explicit, robot-supported position hold; reject mixed control modes."""
+        """Retain positions and apply explicitly declared constants to other channels."""
+        fixed = dict(getattr(self._robot, "hold_action_values", {}))
+        features = self.action_features
         if (
             not self._robot.supports_position_hold
-            or not self.action_features
-            or any(not key.endswith(".pos") for key in self.action_features)
+            or not features
+            or not fixed.keys() <= features.keys()
+            or any(value is not float for value in features.values())
+            or any(not key.endswith(".pos") for key in features.keys() - fixed.keys())
+            or any(not math.isfinite(value) for value in fixed.values())
         ):
             raise ValueError(f"{self.robot_type} has no supported local position-hold contract")
+        self._hold_action_values = fixed
         self._position_hold_enabled = True
 
     def configure_hold(self) -> None:
@@ -142,7 +150,7 @@ class ThreadSafeRobot:
                     target = self._last_applied_action
                     if target is None:
                         target = self._validated_positions(self._observed_positions)
-                    applied_action = self._robot.send_action(target.copy())
+                    applied_action = self._robot.send_action({**target, **self._hold_action_values})
                     self._last_applied_action = self._validated_positions(applied_action)
             except Exception as exc:
                 self._record_hardware_failure("hold", exc)

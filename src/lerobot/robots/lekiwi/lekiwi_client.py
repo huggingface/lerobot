@@ -41,7 +41,8 @@ class LeKiwiClient(Robot):
     config_class = LeKiwiClientConfig
     name = "lekiwi_client"
     arm_action_prefix = "arm_"
-    supports_command_hold = True
+    supports_position_hold = True
+    hold_action_values = {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
 
     def __init__(self, config: LeKiwiClientConfig) -> None:
         require_package("pyzmq", extra="lekiwi", import_name="zmq")
@@ -72,7 +73,6 @@ class LeKiwiClient(Robot):
         self.last_frames: dict[str, np.ndarray] = {}
 
         self.last_remote_state: RobotObservation = {}
-        self._last_arm_targets: dict[str, float] = {}
 
         self._is_connected = False
         self.logs: dict[str, float] = {}
@@ -301,7 +301,6 @@ class LeKiwiClient(Robot):
         if self.zmq_cmd_socket is None:
             raise DeviceNotConnectedError(f"{self} command socket is not initialized")
         self.zmq_cmd_socket.send_string(json.dumps(action))  # action is in motor space
-        self._last_arm_targets.update((key, value) for key, value in action.items() if key.endswith(".pos"))
 
         # TODO(Steven): Remove the np conversion when it is possible to record a non-numpy array value
         actions = np.array([action.get(k, 0.0) for k in self._state_order], dtype=np.float32)
@@ -309,18 +308,6 @@ class LeKiwiClient(Robot):
         action_sent = {key: actions[i] for i, key in enumerate(self._state_order)}
         action_sent[ACTION] = actions
         return action_sent
-
-    @check_if_not_connected
-    def hold(self) -> None:
-        """Stop the base and keep the arm at its last commanded, else last observed, position."""
-        arm = {
-            key: self._last_arm_targets.get(key, self.last_remote_state.get(key))
-            for key in self._state_order
-            if key.endswith(".pos")
-        }
-        if any(value is None for value in arm.values()):
-            raise RuntimeError("LeKiwi hold needs a commanded or observed arm position")
-        self.send_action({**arm, "x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0})
 
     @check_if_not_connected
     def disconnect(self) -> None:
