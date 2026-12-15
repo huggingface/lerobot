@@ -238,6 +238,7 @@ def make_vla_jepa_pre_post_processors(
         enabled=config.use_relative_actions,
         exclude_joints=getattr(config, "relative_exclude_joints", []),
         action_names=getattr(config, "action_feature_names", None),
+        state_names=getattr(config, "state_feature_names", None),
     )
 
     input_steps = [

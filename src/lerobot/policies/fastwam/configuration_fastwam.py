@@ -228,6 +228,7 @@ class FastWAMConfig(PreTrainedConfig):
     relative_exclude_joints: list[str] = field(default_factory=lambda: ["gripper"])
     # Filled in at runtime from dataset metadata by `make_policy`; used to build the exclude mask.
     action_feature_names: list[str] | None = None
+    state_feature_names: list[str] | None = None
     model_id: str = WAN22_MODEL_ID
     tokenizer_model_id: str = WAN_T5_TOKENIZER_ID
     text_encoder_model_id: str = WAN22_DIFFUSERS_MODEL_ID

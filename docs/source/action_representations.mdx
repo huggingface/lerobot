@@ -170,7 +170,9 @@ lerobot-train \
 
 The `relative_exclude_joints` parameter specifies joints that should remain in absolute space. For example, gripper commands are typically binary (open/close) and don't benefit from relative encoding.
 
-For policy configurations that define `action_feature_names`, `make_policy` fills this list from the dataset action feature's `names` metadata.
+Each action dim is anchored on the state dim with the same name, so the state may list its joints in a different order than the action, or have extra dims. An action dim with no state dim of the same name (for example a base velocity command that is never measured) must be listed in `relative_exclude_joints`, otherwise training stops with an error naming it. Without names for both features, action dim `i` is anchored on state dim `i`.
+
+For policy configurations that define `action_feature_names` and `state_feature_names`, `make_policy` fills them from the `names` metadata of the dataset's action and state features.
 Names may be a flat sequence or a dictionary whose values are all lists or tuples.
 For example, `{"arm": ["shoulder", "elbow"], "hand": ["gripper"]}` becomes `["shoulder", "elbow", "gripper"]`, not the group keys.
 Group insertion order and within-group order are preserved, so declare names in the same order as the action vector.

@@ -22,7 +22,7 @@ import numpy as np
 import torch
 
 from lerobot.configs import is_depth_map
-from lerobot.processor import RelativeActionsProcessorStep, to_relative_actions
+from lerobot.processor import RelativeActionsProcessorStep
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 from .io_utils import load_image_as_numpy
@@ -692,7 +692,7 @@ def _compute_relative_chunk_batch(
     all_actions: np.ndarray,
     all_states: np.ndarray,
     chunk_size: int,
-    relative_mask: list[bool],
+    relative_step: RelativeActionsProcessorStep,
 ) -> np.ndarray:
     """Vectorised relative-action computation for a batch of start indices.
 
@@ -704,7 +704,7 @@ def _compute_relative_chunk_batch(
     frame_idx = start_indices[:, None] + offsets[None, :]
     chunks = torch.from_numpy(all_actions[frame_idx])
     states = torch.from_numpy(all_states[start_indices])
-    relative = to_relative_actions(chunks, states, relative_mask)
+    relative = relative_step.to_relative(chunks, states)
     return relative.reshape(-1, all_actions.shape[1]).numpy()
 
 
@@ -725,7 +725,7 @@ def compute_relative_action_stats(
         hf_dataset: The underlying HuggingFace dataset with "action",
             "observation.state", and "episode_index" columns.
         features: Dataset feature metadata (must contain "action" with "shape"
-            and optionally "names").
+            and optionally "names"; the "observation.state" names pair state dims with action dims).
         chunk_size: Number of consecutive frames per action chunk.
         exclude_joints: Joint names whose dimensions should remain absolute
             (not converted to relative actions).
@@ -744,13 +744,12 @@ def compute_relative_action_stats(
         exclude_joints = []
 
     action_dim = features[ACTION]["shape"][0]
-    action_names = features.get(ACTION, {}).get("names")
-    mask_step = RelativeActionsProcessorStep(
+    relative_step = RelativeActionsProcessorStep(
         enabled=True,
         exclude_joints=exclude_joints,
-        action_names=action_names,
+        action_names=features.get(ACTION, {}).get("names"),
+        state_names=features.get(OBS_STATE, {}).get("names"),
     )
-    relative_mask = mask_step._build_mask(action_dim)
 
     logger.info("Loading action/state data for relative action stats...")
     all_actions = np.array(hf_dataset[ACTION], dtype=np.float32)
@@ -785,7 +784,7 @@ def compute_relative_action_stats(
                     all_actions,
                     all_states,
                     chunk_size,
-                    relative_mask,
+                    relative_step,
                 )
                 for batch in batches
             ]
@@ -794,12 +793,12 @@ def compute_relative_action_stats(
     else:
         for batch in batches:
             running_stats.update(
-                _compute_relative_chunk_batch(batch, all_actions, all_states, chunk_size, relative_mask)
+                _compute_relative_chunk_batch(batch, all_actions, all_states, chunk_size, relative_step)
             )
 
     stats = running_stats.get_statistics()
 
-    relative_dims = sum(relative_mask)
+    relative_dims = sum(relative_step._build_mask(action_dim))
     total_frames = len(valid_starts) * chunk_size
     logger.info(
         f"Relative action stats ({len(valid_starts)} chunks, {total_frames} frames): "

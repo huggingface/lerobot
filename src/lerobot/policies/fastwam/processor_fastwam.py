@@ -113,6 +113,7 @@ def make_fastwam_pre_post_processors(
         enabled=config.use_relative_actions,
         exclude_joints=config.relative_exclude_joints,
         action_names=config.action_feature_names,
+        state_names=config.state_feature_names,
     )
 
     input_steps: list[ProcessorStep] = [
@@ -175,6 +176,7 @@ def make_fastwam_pre_post_processors_from_pretrained(
             enabled=config.use_relative_actions,
             exclude_joints=config.relative_exclude_joints,
             action_names=config.action_feature_names,
+            state_names=config.state_feature_names,
         )
         absolute_step = AbsoluteActionsProcessorStep(
             enabled=config.use_relative_actions, relative_step=relative_step

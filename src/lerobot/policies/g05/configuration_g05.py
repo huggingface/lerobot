@@ -299,6 +299,7 @@ class G05Config(PreTrainedConfig):
     use_relative_actions: bool = False
     relative_exclude_joints: tuple[str, ...] = ()
     action_feature_names: tuple[str, ...] = ()
+    state_feature_names: tuple[str, ...] = ()
     use_stepwise_action_norm: bool = False
     joint_signs: tuple[float, ...] = ()
     joint_offsets: tuple[float, ...] = ()
@@ -380,6 +381,7 @@ class G05Config(PreTrainedConfig):
             self.normalization_clip = (clip[0], clip[1])
         self.relative_exclude_joints = tuple(self.relative_exclude_joints)
         self.action_feature_names = tuple(self.action_feature_names)
+        self.state_feature_names = tuple(self.state_feature_names)
         self.joint_signs = tuple(float(value) for value in self.joint_signs)
         self.joint_offsets = tuple(float(value) for value in self.joint_offsets)
         if len(self.joint_signs) != len(self.joint_offsets):

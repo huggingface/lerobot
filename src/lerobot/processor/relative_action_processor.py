@@ -41,19 +41,14 @@ __all__ = [
 ]
 
 
-def _state_offset(actions: Tensor, state: Tensor, mask: Sequence[bool]) -> Tensor:
+def _state_offset(
+    actions: Tensor, state: Tensor, mask: Sequence[bool], state_index: Sequence[int | None] | None
+) -> Tensor:
     """The state laid out over the action dims, zero wherever the action stays absolute.
 
-    Dims are matched by index: action dim ``i`` is anchored on state dim ``i``. Action dims
-    past the state have no anchor, so the mask must leave them absolute.
+    Action dim ``i`` is anchored on state dim ``state_index[i]``, or on state dim ``i`` when
+    ``state_index`` is None. A relative action dim without a state dim is an error.
     """
-    action_dim, state_dim = actions.shape[-1], state.shape[-1]
-    unanchored = [i for i in range(state_dim, len(mask)) if mask[i]]
-    if unanchored:
-        raise ValueError(
-            f"Relative actions anchor action dim i on state dim i, but the state has {state_dim} dims "
-            f"and action dims {unanchored} are set to be relative. Keep them absolute with `exclude_joints`."
-        )
     # _last_state is cached before DeviceProcessorStep moves the transition, so it can be on CPU
     # while the actions are on CUDA.
     state = state.to(device=actions.device, dtype=actions.dtype)
@@ -62,38 +57,53 @@ def _state_offset(actions: Tensor, state: Tensor, mask: Sequence[bool]) -> Tenso
     # the CURRENT frame -- delta 0, i.e. index 0.
     if state.ndim == 3:
         state = state[:, 0]
-    dims = min(len(mask), state_dim, action_dim)
+    anchors = list(range(state.shape[-1])) if state_index is None else list(state_index)
+    unanchored = [i for i, m in enumerate(mask) if m and (i >= len(anchors) or anchors[i] is None)]
+    if unanchored:
+        raise ValueError(
+            f"Action dims {unanchored} are set to be relative but have no state dim to anchor on. "
+            "Keep them absolute with `exclude_joints`."
+        )
+    # Lay the state out in action order; a dim without an anchor reads dim 0 under a zero mask.
+    state = state[..., [0 if j is None else j for j in anchors]]
+    dims = min(len(mask), len(anchors), actions.shape[-1])
     mask_t = torch.tensor(mask[:dims], dtype=actions.dtype, device=actions.device)
-    offset = actions.new_zeros(*state.shape[:-1], action_dim)
+    offset = actions.new_zeros(*state.shape[:-1], actions.shape[-1])
     offset[..., :dims] = state[..., :dims] * mask_t
     # Broadcast the anchor over the action horizon.
     return offset.unsqueeze(-2) if actions.ndim == 3 else offset
 
 
-def to_relative_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) -> Tensor:
+def to_relative_actions(
+    actions: Tensor, state: Tensor, mask: Sequence[bool], state_index: Sequence[int | None] | None = None
+) -> Tensor:
     """Convert absolute actions to relative: relative = action - state (for masked dims).
 
     Args:
         actions: (B, T, action_dim) or (B, action_dim).
         state: (B, state_dim), or (B, T_obs, state_dim) for a temporally stacked
             observation (collapsed to the current frame). Broadcast across time dimension.
-        mask: Which dims to convert. Can be shorter than action_dim; action dims past
-            ``state_dim`` must be left absolute.
+        mask: Which dims to convert. Can be shorter than action_dim.
+        state_index: The state dim each action dim is anchored on (None for an absolute dim).
+            Defaults to the same index, i.e. the state lists the action's joints first, in order.
     """
-    return actions - _state_offset(actions, state, mask)
+    return actions - _state_offset(actions, state, mask, state_index)
 
 
-def to_absolute_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) -> Tensor:
+def to_absolute_actions(
+    actions: Tensor, state: Tensor, mask: Sequence[bool], state_index: Sequence[int | None] | None = None
+) -> Tensor:
     """Convert relative actions back to absolute: absolute = relative + state (for masked dims).
 
     Args:
         actions: (B, T, action_dim) or (B, action_dim).
         state: (B, state_dim), or (B, T_obs, state_dim) for a temporally stacked
             observation (collapsed to the current frame). Broadcast across time dimension.
-        mask: Which dims to convert. Can be shorter than action_dim; action dims past
-            ``state_dim`` must be left absolute.
+        mask: Which dims to convert. Can be shorter than action_dim.
+        state_index: The state dim each action dim is anchored on (None for an absolute dim).
+            Defaults to the same index, i.e. the state lists the action's joints first, in order.
     """
-    return actions + _state_offset(actions, state, mask)
+    return actions + _state_offset(actions, state, mask, state_index)
 
 
 @ProcessorStepRegistry.register("relative_actions_processor")
@@ -106,18 +116,31 @@ class RelativeActionsProcessorStep(ProcessorStep):
     Caches the last seen state so a paired AbsoluteActionsProcessorStep can reverse
     the conversion during postprocessing.
 
+    Each action dim is anchored on the state dim of the same name. Without names for both
+    features, action dim ``i`` is anchored on state dim ``i``.
+
     Attributes:
         enabled: Whether to apply the relative conversion.
         exclude_joints: Joint names to keep absolute (not converted to relative).
         action_names: Action dimension names from dataset metadata, used to build
-            the mask from exclude_joints. If None, all dims are converted.
+            the mask from exclude_joints and to pair action dims with state dims.
+        state_names: State dimension names from dataset metadata, used to pair action dims
+            with state dims.
     """
 
     enabled: bool = False
     exclude_joints: list[str] = field(default_factory=list)
     action_names: list[str] | None = None
+    state_names: list[str] | None = None
     _last_state: torch.Tensor | None = field(default=None, init=False, repr=False)
     _count_queued_actions: Callable[[], int] | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # Grouped metadata ({"motors": [...]}) keeps the per-dim names in its values.
+        for attr in ("action_names", "state_names"):
+            names = getattr(self, attr)
+            if isinstance(names, dict):
+                setattr(self, attr, [name for group in names.values() for name in group])
 
     def _build_mask(self, action_dim: int) -> list[bool]:
         if not self.exclude_joints or self.action_names is None:
@@ -137,6 +160,41 @@ class RelativeActionsProcessorStep(ProcessorStep):
             mask.extend([True] * (action_dim - len(mask)))
 
         return mask
+
+    def _state_index(self, action_dim: int, state_dim: int) -> list[int | None] | None:
+        """The state dim of the same name as each action dim, or None when the names can't pair them."""
+        action_names, state_names = self.action_names, self.state_names
+        if (
+            not action_names
+            or not state_names
+            or len(action_names) != action_dim
+            or len(state_names) != state_dim
+        ):
+            return None
+        position: dict[str, int] = {}
+        for j, name in enumerate(state_names):
+            position.setdefault(name, j)
+        index = [position.get(name) for name in action_names]
+        mask = self._build_mask(action_dim)
+        unpaired = [name for name, j, m in zip(action_names, index, mask, strict=True) if m and j is None]
+        if unpaired:
+            raise ValueError(
+                f"Relative actions anchor each action dim on the state dim of the same name, and the state "
+                f"has no {unpaired}. Keep them absolute with `exclude_joints`."
+            )
+        return index
+
+    def _anchors(self, action: Tensor, state: Tensor) -> tuple[list[bool], list[int | None] | None]:
+        mask = self._build_mask(action.shape[-1])
+        return mask, self._state_index(action.shape[-1], state.shape[-1])
+
+    def to_relative(self, action: Tensor, state: Tensor) -> Tensor:
+        """``action`` relative to ``state``, with this step's excluded joints and name pairing."""
+        return to_relative_actions(action, state, *self._anchors(action, state))
+
+    def to_absolute(self, action: Tensor, state: Tensor) -> Tensor:
+        """Inverse of :meth:`to_relative`."""
+        return to_absolute_actions(action, state, *self._anchors(action, state))
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         observation = transition.get(TransitionKey.OBSERVATION, {})
@@ -158,8 +216,7 @@ class RelativeActionsProcessorStep(ProcessorStep):
         if not isinstance(action, torch.Tensor):
             raise ValueError(f"RelativeActionsProcessorStep expects a tensor action, got {type(action)}")
 
-        mask = self._build_mask(action.shape[-1])
-        new_transition[TransitionKey.ACTION] = to_relative_actions(action, state, mask)
+        new_transition[TransitionKey.ACTION] = self.to_relative(action, state)
         return new_transition
 
     def reset(self) -> None:
@@ -181,6 +238,7 @@ class RelativeActionsProcessorStep(ProcessorStep):
             "enabled": self.enabled,
             "exclude_joints": self.exclude_joints,
             "action_names": self.action_names,
+            "state_names": self.state_names,
         }
 
     def transform_features(
@@ -225,8 +283,7 @@ class AbsoluteActionsProcessorStep(PolicyActionProcessorStep):
                 "but no state has been cached. Ensure the preprocessor runs before the postprocessor."
             )
 
-        mask = self.relative_step._build_mask(action.shape[-1])
-        return to_absolute_actions(action, cached_state, mask)
+        return self.relative_step.to_absolute(action, cached_state)
 
     def get_config(self) -> dict[str, Any]:
         return {"enabled": self.enabled}

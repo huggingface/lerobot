@@ -88,6 +88,7 @@ class LingbotVLAV2Config(PreTrainedConfig):
     relative_exclude_joints: list[str] = field(default_factory=lambda: ["gripper"])
     # Populated from the dataset at training time.
     action_feature_names: list[str] | None = None
+    state_feature_names: list[str] | None = None
 
     # ==================== Pretrained backbone ====================
     tokenizer_path: str = "Qwen/Qwen3-VL-4B-Instruct"
