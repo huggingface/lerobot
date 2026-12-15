@@ -21,6 +21,8 @@ from typing import Any, Literal, overload
 
 from draccus.choice_types import ChoiceRegistry
 
+logger = logging.getLogger(__name__)
+
 
 @overload
 def is_package_available(
@@ -81,7 +83,7 @@ def is_package_available(
             else:
                 # For packages other than "torch", don't attempt the fallback and set as not available
                 package_exists = False
-        logging.debug(f"Detected {pkg_name} version: {package_version}")
+        logger.debug(f"Detected {pkg_name} version: {package_version}")
     if return_version:
         return package_exists, package_version
     else:
@@ -271,9 +273,9 @@ def register_third_party_plugins() -> None:
         try:
             importlib.import_module(module_name)
             imported.append(module_name)
-            logging.info("Imported third-party plugin: %s", module_name)
+            logger.info("Imported third-party plugin: %s", module_name)
         except Exception:
-            logging.exception("Could not import third-party plugin: %s", module_name)
+            logger.exception("Could not import third-party plugin: %s", module_name)
             failed.append(module_name)
 
     for dist in importlib.metadata.distributions():
@@ -283,4 +285,4 @@ def register_third_party_plugins() -> None:
         if dist_name.startswith(prefixes):
             attempt_import(dist_name)
 
-    logging.debug("Third-party plugin import summary: imported=%s failed=%s", imported, failed)
+    logger.debug("Third-party plugin import summary: imported=%s failed=%s", imported, failed)
