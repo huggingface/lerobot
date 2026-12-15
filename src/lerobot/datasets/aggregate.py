@@ -29,7 +29,7 @@ import tqdm
 from lerobot.configs import VIDEO_ENCODER_INFO_KEYS
 
 from .compute_stats import aggregate_stats
-from .dataset_metadata import LeRobotDatasetMetadata
+from .dataset_metadata import CUSTOM_EPISODE_METADATA_PREFIX, LeRobotDatasetMetadata
 from .feature_utils import canonicalize_depth_marker, features_equal_for_merge, get_hf_features_from_features
 from .io_utils import (
     get_file_size_in_mb,
@@ -134,15 +134,26 @@ def validate_all_metadata(all_metadata: list[LeRobotDatasetMetadata]) -> tuple[i
         tuple: A tuple containing (fps, robot_type, features) from the first metadata.
 
     Raises:
-        ValueError: If any metadata has different fps, robot_type, or features
+        ValueError: If any metadata has different fps, robot_type, features, or custom episode metadata
                    than the first metadata in the list.
     """
+
+    def custom_episode_features(meta: LeRobotDatasetMetadata) -> dict[str, Any]:
+        episode_features = meta.episodes.features if meta.episodes is not None else {}
+        return {
+            name: feature
+            for name, feature in episode_features.items()
+            if name.startswith(CUSTOM_EPISODE_METADATA_PREFIX)
+        }
 
     fps = all_metadata[0].fps
     robot_type = all_metadata[0].robot_type
     features = all_metadata[0].features
+    custom_features = custom_episode_features(all_metadata[0])
 
     for meta in tqdm.tqdm(all_metadata, desc="Validate all meta data"):
+        if custom_episode_features(meta) != custom_features:
+            raise ValueError("All datasets must have the same custom episode metadata schema.")
         if fps != meta.fps:
             raise ValueError(f"Same fps is expected, but got fps={meta.fps} instead of {fps}.")
         if robot_type != meta.robot_type:

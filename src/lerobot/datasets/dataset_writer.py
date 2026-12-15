@@ -22,6 +22,7 @@ import contextlib
 import logging
 import shutil
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 import datasets
@@ -41,7 +42,7 @@ from lerobot.configs import (
 )
 
 from .compute_stats import compute_episode_stats
-from .dataset_metadata import LeRobotDatasetMetadata
+from .dataset_metadata import EpisodeMetadataValue, LeRobotDatasetMetadata
 from .feature_utils import (
     get_hf_features_from_features,
     validate_episode_buffer,
@@ -272,8 +273,11 @@ class DatasetWriter:
         self,
         episode_data: dict | None = None,
         parallel_encoding: bool = True,
+        *,
+        episode_metadata: Mapping[str, EpisodeMetadataValue] | None = None,
     ) -> None:
         """Save the current episode in self.episode_buffer to disk."""
+        custom_metadata = self._meta._prepare_custom_episode_metadata(episode_metadata)
         episode_buffer = episode_data if episode_data is not None else self.episode_buffer
 
         validate_episode_buffer(episode_buffer, self._meta.total_episodes, self._meta.features)
@@ -324,6 +328,7 @@ class DatasetWriter:
             ep_stats = compute_episode_stats(episode_buffer, self._meta.features)
 
         ep_metadata = self._save_episode_data(episode_buffer)
+        ep_metadata.update(custom_metadata)
 
         if streaming_encoder is not None:
             streaming_results = streaming_encoder.finish_episode()

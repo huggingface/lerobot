@@ -36,6 +36,7 @@ import lerobot.datasets.lerobot_dataset as lerobot_dataset_module
 import lerobot.datasets.utils as dataset_utils_module
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.dataset_reader import DatasetReader
+from lerobot.datasets.dataset_tools import merge_datasets, split_dataset
 from lerobot.datasets.dataset_writer import DatasetWriter
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.utils.constants import ACTION
@@ -673,6 +674,158 @@ def test_add_frame_works_in_write_mode(tmp_path):
         repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=tmp_path / "ds"
     )
     dataset.add_frame(_make_frame())  # should not raise
+
+
+def test_custom_episode_metadata_round_trip_and_resume(tmp_path):
+    root = tmp_path / "ds"
+    dataset = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID,
+        fps=DEFAULT_FPS,
+        features=SIMPLE_FEATURES,
+        root=root,
+        use_videos=False,
+        metadata_buffer_size=1,
+    )
+    for metadata in [
+        {"object_id": 2, "mass": 0.25, "length": 12},
+        {"mass": 0.5, "length": 23, "object_id": 3},
+    ]:
+        for _ in range(2):
+            dataset.add_frame(_make_frame())
+        dataset.save_episode(episode_metadata=metadata)
+    dataset.finalize()
+
+    resumed = LeRobotDataset.resume(DUMMY_REPO_ID, root=root)
+    for _ in range(2):
+        resumed.add_frame(_make_frame())
+    # The order of the input mapping does not affect the schema across shards.
+    resumed.save_episode(episode_metadata={"mass": 0.75, "object_id": 4, "length": 34})
+    resumed.finalize()
+
+    loaded = LeRobotDataset(DUMMY_REPO_ID, root=root)
+    assert list(loaded.meta.episodes["custom/object_id"]) == [2, 3, 4]
+    assert list(loaded.meta.episodes["custom/mass"]) == [0.25, 0.5, 0.75]
+    assert loaded.meta.episodes.features["custom/object_id"].dtype == "int64"
+    assert loaded.meta.episodes.features["custom/mass"].dtype == "float64"
+    assert "custom/object_id" not in loaded.features
+    assert list(loaded.meta.episodes["length"]) == [2, 2, 2]
+    assert list(loaded.meta.episodes["custom/length"]) == [12, 23, 34]
+
+
+@pytest.mark.parametrize(
+    "invalid, message",
+    [
+        ({"stats/state/mean": 0.5}, "metadata name"),
+        ({"object_id": 2**63}, "64-bit"),
+        ({"object_id": float("nan")}, "finite"),
+        ({"object_id": float("inf")}, "finite"),
+        ({"object_id": ["blue"]}, "scalar"),
+        ({"object_id": True}, "same names and types"),
+        ({}, "same names and types"),
+    ],
+)
+def test_invalid_custom_episode_metadata_leaves_episode_available_for_retry(tmp_path, invalid, message):
+    dataset = LeRobotDataset.create(DUMMY_REPO_ID, DEFAULT_FPS, SIMPLE_FEATURES, root=tmp_path / "ds")
+    for _ in range(2):
+        dataset.add_frame(_make_frame())
+    dataset.save_episode(episode_metadata={"object_id": 1})
+
+    for _ in range(3):
+        dataset.add_frame(_make_frame())
+    with pytest.raises(ValueError, match=message):
+        dataset.save_episode(episode_metadata=invalid)
+    assert dataset.num_episodes == 1
+    assert dataset.num_frames == 2
+
+    dataset.save_episode(episode_metadata={"object_id": 2})
+    dataset.finalize()
+    assert dataset.num_episodes == 2
+    assert dataset.num_frames == 5
+
+
+@pytest.mark.parametrize("invalid", [{"surface": "\ud800"}, {"\ud800": "wood"}], ids=["value", "name"])
+def test_invalid_utf8_episode_metadata_can_be_retried(tmp_path, invalid):
+    dataset = LeRobotDataset.create(
+        DUMMY_REPO_ID, DEFAULT_FPS, SIMPLE_FEATURES, root=tmp_path / "ds", metadata_buffer_size=1
+    )
+    for _ in range(2):
+        dataset.add_frame(_make_frame())
+
+    with pytest.raises(ValueError, match="valid UTF-8"):
+        dataset.save_episode(episode_metadata=invalid)
+
+    assert dataset.num_episodes == 0
+    assert not list(dataset.root.glob("data/**/*.parquet"))
+    dataset.save_episode(episode_metadata={"surface": "wood"})
+    dataset.finalize()
+
+    loaded = LeRobotDataset(DUMMY_REPO_ID, root=dataset.root)
+    assert loaded.meta.episodes[0]["custom/surface"] == "wood"
+    assert loaded.num_frames == 2
+
+
+def test_custom_episode_metadata_cannot_be_added_after_first_episode(tmp_path):
+    dataset = LeRobotDataset.create(DUMMY_REPO_ID, DEFAULT_FPS, SIMPLE_FEATURES, root=tmp_path / "ds")
+    for _ in range(2):
+        dataset.add_frame(_make_frame())
+    dataset.save_episode()
+
+    for _ in range(2):
+        dataset.add_frame(_make_frame())
+    with pytest.raises(ValueError, match="same names and types"):
+        dataset.save_episode(episode_metadata={"object_id": 1})
+
+    dataset.save_episode()
+    dataset.finalize()
+
+
+def test_split_preserves_custom_episode_metadata(tmp_path):
+    dataset = LeRobotDataset.create(DUMMY_REPO_ID, DEFAULT_FPS, SIMPLE_FEATURES, root=tmp_path / "ds")
+    for surface in ["wood", "metal"]:
+        for _ in range(2):
+            dataset.add_frame(_make_frame())
+        dataset.save_episode(episode_metadata={"surface": surface, "has_grip": True})
+    dataset.finalize()
+
+    split = split_dataset(dataset, {"val": [1]}, output_dir=tmp_path / "split")["val"]
+
+    assert split.meta.episodes[0]["episode_index"] == 0
+    assert split.meta.episodes[0]["custom/surface"] == "metal"
+    assert split.meta.episodes[0]["custom/has_grip"] is True
+
+
+def test_merge_requires_compatible_custom_episode_metadata(tmp_path):
+    left = LeRobotDataset.create("local/left", DEFAULT_FPS, SIMPLE_FEATURES, root=tmp_path / "left")
+    right = LeRobotDataset.create("local/right", DEFAULT_FPS, SIMPLE_FEATURES, root=tmp_path / "right")
+    for _ in range(2):
+        left.add_frame(_make_frame())
+        right.add_frame(_make_frame())
+    left.save_episode(episode_metadata={"mass": 1})
+    left.finalize()
+    right.save_episode(episode_metadata={"mass": 1.5})
+    right.finalize()
+
+    merged_root = tmp_path / "merged"
+    with pytest.raises(ValueError, match="custom episode metadata schema"):
+        merge_datasets([left, right], "local/merged", output_dir=merged_root)
+    assert not merged_root.exists()
+
+
+def test_merge_preserves_compatible_custom_episode_metadata(tmp_path):
+    inputs = []
+    for surface in ["wood", "metal"]:
+        dataset = LeRobotDataset.create(
+            f"local/{surface}", DEFAULT_FPS, SIMPLE_FEATURES, root=tmp_path / surface
+        )
+        for _ in range(2):
+            dataset.add_frame(_make_frame())
+        dataset.save_episode(episode_metadata={"surface": surface})
+        dataset.finalize()
+        inputs.append(dataset)
+
+    merged = merge_datasets(inputs, "local/merged", output_dir=tmp_path / "merged")
+
+    assert list(merged.meta.episodes["custom/surface"]) == ["wood", "metal"]
 
 
 # ── Resume mode ──────────────────────────────────────────────────────
