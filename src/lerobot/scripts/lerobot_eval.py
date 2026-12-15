@@ -584,7 +584,7 @@ def eval_policy(
         recording_datasets = []
         multi_env = env.num_envs > 1
         base_repo_id = recording_repo_id or "eval_recording"
-        for i in range(env.num_envs):
+        for i in range(min(env.num_envs, n_episodes)):
             root = str(recording_dir / f"env_{i}") if multi_env else str(recording_dir)
             repo_id = f"{base_repo_id}_env_{i}" if multi_env else base_repo_id
             recording_datasets.append(

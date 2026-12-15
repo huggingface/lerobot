@@ -352,6 +352,7 @@ def _make_dummy_env_features() -> dict:
         (1, 2, [2]),  # sequential batches append to the same dataset
         (2, 3, [2, 1]),  # partial last batch records only the episodes asked for
         (2, 5, [3, 2]),
+        (2, 1, [1]),  # fewer episodes than envs: no empty dataset for the unused env
     ],
 )
 def test_eval_policy_recording_across_batches(tmp_path: Path, n_envs, n_episodes, expected_per_env):
@@ -381,3 +382,5 @@ def test_eval_policy_recording_across_batches(tmp_path: Path, n_envs, n_episodes
         dataset = LeRobotDataset(repo_id, root=str(root))
         assert dataset.meta.total_episodes == expected
         assert dataset.meta.total_frames == expected * 3
+    if n_envs > 1:
+        assert len(list(recording_dir.iterdir())) == len(expected_per_env)
