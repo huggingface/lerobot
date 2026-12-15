@@ -22,7 +22,6 @@ from lerobot.configs import FeatureType, PolicyFeature
 from lerobot.inference import (
     CompositeInferenceEngine,
     CompositePolicyConfig,
-    InferenceEngine,
     PolicyComponentConfig,
     PolicyObservationView,
     SyncInferenceEngine,
@@ -32,6 +31,7 @@ from lerobot.processor import transition_to_robot_action
 from lerobot.rollout.strategies.core import send_next_action
 from lerobot.utils.action_interpolator import ActionInterpolator
 from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
+from tests.inference.test_dispatch_helpers import GateEngine
 
 pytestmark = pytest.mark.dataset
 
@@ -505,55 +505,22 @@ def test_relative_chunk_retains_then_refreshes_its_anchor(
     assert not run.engine.failed
 
 
-class BufferedChild(InferenceEngine):
-    """Controllable remote-style endpoint source, without network timing in gate tests."""
-
-    def __init__(self):
-        super().__init__()
-        self.actions = deque()
-        self.allowed = False
-        self.resets = 0
-        self.stopped = False
-        self.captures = []
-
-    @property
-    def control_thread_owns_policy(self):
-        return False
-
-    def start(self):
-        pass
-
-    def stop(self):
-        self.stopped = True
-
-    def reset(self):
-        self.resets += 1
-        self.actions.clear()
-        self.allowed = False
-
-    def pause(self):
-        self.allowed = False
-
-    def resume(self):
-        pass
-
-    def dispatch_allowed(self):
-        return self.allowed
-
-    def get_action(self, frame):
-        return self.actions.popleft() if self.actions else None
-
-    def publish(self, frame, captured_at):
-        self.captures.append((frame, captured_at))
-
-
 def install_buffered_children(run, indices):
     children = []
     for index in indices:
         _, view, keys = run.components[index]
-        child = BufferedChild()
+        child = GateEngine()
+        child.allowed = child.control_thread_owns_policy = False
+
+        def reset(child=child):
+            child.actions.clear()
+            child.allowed = False
+
+        child.reset = Mock(side_effect=reset)
+        child.pause = lambda child=child: setattr(child, "allowed", False)
+        child.stop = Mock()
         run.engine._components[index] = (child, view, keys)
-        run.engine._publishers[child] = child.publish
+        run.engine._publishers[child] = Mock()
         children.append(child)
     run.engine._observation_frame = lambda obs: build_dataset_frame(
         run.ctx.data.dataset_features, obs, "observation"
@@ -572,7 +539,7 @@ def test_remote_wait_does_not_consume_local_actions(monkeypatch):
     run.wrapper.hold.assert_called_once()
     remote.actions.append(torch.tensor([11.0, 22.0]))
     assert transition_to_robot_action(tick(run))["arm.a.pos"] == 11
-    assert remote.resets == 1, "Waiting must not repeatedly cancel initial remote work"
+    assert remote.reset.call_count == 1, "Waiting must not repeatedly cancel initial remote work"
 
 
 def test_partially_available_remote_command_resets_every_child(monkeypatch):
@@ -583,7 +550,7 @@ def test_partially_available_remote_command_resets_every_child(monkeypatch):
     assert tick(run) is None
     run.wrapper.send_action.assert_not_called()
     run.engine.notify_observation(run.obs)
-    assert first.resets == second.resets == 2
+    assert first.reset.call_count == second.reset.call_count == 2
     first.allowed = second.allowed = True
     first.actions.append(torch.tensor([0.3]))
     second.actions.append(torch.tensor([33.0, 44.0]))
@@ -613,7 +580,7 @@ def test_remote_revocation_before_dispatch_holds_whole_command(
     run.wrapper.send_action.assert_not_called()
     run.wrapper.hold.assert_called_once()
     run.engine.notify_observation(run.obs)
-    assert remote.resets == 2
+    assert remote.reset.call_count == 2
     assert not run.engine.failed
 
 
@@ -622,4 +589,4 @@ def test_child_shutdown_failure_does_not_leak_other_children(monkeypatch):
     first, second = install_buffered_children(run, [0, 1])
     monkeypatch.setattr(first, "stop", Mock(side_effect=RuntimeError("close failed")))
     run.engine.stop()
-    assert second.stopped
+    second.stop.assert_called_once()
