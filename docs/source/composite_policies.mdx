@@ -2,11 +2,7 @@
 
 Combine existing checkpoints into one robot command: for example, a navigation policy controls the base while a manipulation policy controls the arm. Each policy keeps its own inputs and processors; every robot action channel must have exactly one owner.
 
-## Configure a base and an arm
-
-Save the following as `composite.yaml` and replace the placeholder checkpoint paths, robot IP, camera names and channel orders to match your setup.
-
-This template uses LeKiwi channel names. The robot must support hold; `LeKiwiClient` holds by stopping the base and keeping the arm at its last target.
+Save this LeKiwi example as `composite.yaml`, replacing the checkpoint paths, robot IP and input mappings with your setup. Other robots work with their own channel names and [hold support](./integrate_hardware#waiting-between-predictions).
 
 ```yaml
 robot:
@@ -28,26 +24,20 @@ composite:
       image_map:
         observation.images.front: observation.images.front
     - path: /path/to/manipulation/pretrained_model
-      action_names:
+      action_names: &arm_joints
         - arm_shoulder_pan.pos
         - arm_shoulder_lift.pos
         - arm_elbow_flex.pos
         - arm_wrist_flex.pos
         - arm_wrist_roll.pos
         - arm_gripper.pos
-      state_names:
-        - arm_shoulder_pan.pos
-        - arm_shoulder_lift.pos
-        - arm_elbow_flex.pos
-        - arm_wrist_flex.pos
-        - arm_wrist_roll.pos
-        - arm_gripper.pos
+      state_names: *arm_joints
       image_map:
         observation.images.wrist: observation.images.wrist
 ```
 
 ```bash
-lerobot-rollout --config_path=composite.yaml --task="navigate to the table and pick up the cube"
+lerobot-rollout --config_path=composite.yaml
 ```
 
 Configure each policy's inputs and outputs:
@@ -64,16 +54,4 @@ Composite rollout supports local synchronous inference with `base`, `sentry`, or
 
 A failed child or an incomplete driver return holds the robot and ends the run. A command older than `max_observation_age_s` (observation-read-start to dispatch) is dropped and the robot holds; the next tick resets both policies and recomputes, so a slow first inference does not end the run. The age limit **cannot interrupt a hung model call or detect cached sensor data**. The robot still needs a watchdog and sensor-freshness checks.
 
-## Record commands
-
-Use the sentry or highlight strategy:
-
-```bash
-lerobot-rollout --config_path=composite.yaml \
-  --strategy.type=sentry \
-  --task="navigate to the table and pick up the cube" \
-  --dataset.repo_id=YOUR_USER/rollout_navigation_manipulation \
-  --dataset.fps=10
-```
-
-Each recorded action contains the complete driver-reported command after processing and clipping, in robot action order; it does not measure actual motion.
+To record, add `--strategy.type=sentry --dataset.repo_id=YOUR_USER/rollout --dataset.fps=10`. Recorded actions are the complete driver-reported commands after processing and clipping, in robot action order.
