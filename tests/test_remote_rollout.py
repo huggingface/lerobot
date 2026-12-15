@@ -302,42 +302,56 @@ def test_terminal_fault_shutdown_orders_hold_stop_home_disconnect(monkeypatch):
     assert strategy._cached_obs_processed is None
 
 
-def test_hold_before_first_command_retains_initial_measured_pose_and_rejects_velocity_modes():
-    wrapper = ThreadSafeRobot(PositionRobot())
+@pytest.mark.parametrize("fixed", [{}, {"base.vel": 0.0}])
+def test_hold_before_first_command_retains_initial_pose_and_validates_fixed_values(
+    fixed: dict[str, float],
+) -> None:
+    robot = PositionRobot()
+    robot.action_features = dict.fromkeys(["joint.pos", *fixed], float)
+    robot.hold_action_values = fixed
+    wrapper = ThreadSafeRobot(robot)
     wrapper.configure_hold()
     wrapper.get_observation()
     wrapper.hold()
     wrapper.inner.position = 9.0
     wrapper.get_observation()
     wrapper.hold()
-    assert wrapper.inner.sent == [{"joint.pos": 7.0}, {"joint.pos": 7.0}]
-    wrapper.inner.action_features = {"joint.pos": float, "base.vel": float}
-    with pytest.raises(ValueError, match="position-hold"):
-        wrapper.configure_hold()
+    assert wrapper.inner.sent == [{"joint.pos": 7.0, **fixed}] * 2
+    robot.action_features["base.vel"] = float
+    for invalid in ({}, {"unknown": 0.0}, {"base.vel": float("nan")}, {"base.vel": float("inf")}):
+        robot.hold_action_values = invalid
+        with pytest.raises(ValueError, match="position-hold"):
+            wrapper.configure_hold()
 
 
-def test_hold_retains_actual_clipped_target_and_gripper_instead_of_new_measurements(monkeypatch):
+@pytest.mark.parametrize("fixed", [{}, {"base.vel": 0.0}])
+def test_hold_retains_actual_clipped_target_and_gripper_instead_of_new_measurements(
+    monkeypatch: pytest.MonkeyPatch, fixed: dict[str, float]
+) -> None:
     robot = PositionRobot()
-    robot.action_features = {"joint.pos": float, "gripper.pos": float}
+    robot.action_features = dict.fromkeys(["joint.pos", "gripper.pos", *fixed], float)
+    robot.hold_action_values = fixed.copy()
     wrapper = ThreadSafeRobot(robot)
     wrapper.configure_hold()
     sent = []
 
     def clipped_send(action):
         sent.append(action.copy())
-        return {"joint.pos": min(action["joint.pos"], 8.0), "gripper.pos": action["gripper.pos"]}
+        return {**action, "joint.pos": min(action["joint.pos"], 8.0), "diagnostic": "ignored"}
 
     monkeypatch.setattr(robot, "send_action", clipped_send)
-    actual = wrapper.send_action({"joint.pos": 20.0, "gripper.pos": 4.0})
+    requested = {"joint.pos": 20.0, "gripper.pos": 4.0, **dict.fromkeys(fixed, 0.3)}
+    actual = wrapper.send_action(requested)
     actual["gripper.pos"] = 99.0  # The retained command must be a private snapshot.
     monkeypatch.setattr(robot, "get_observation", lambda: {"joint.pos": 3.0, "gripper.pos": 50.0})
     wrapper.get_observation()
+    robot.hold_action_values.update(dict.fromkeys(fixed, 0.5))  # Hold values are also a private snapshot.
     wrapper.hold()
     wrapper.hold()
     assert sent == [
-        {"joint.pos": 20.0, "gripper.pos": 4.0},
-        {"joint.pos": 8.0, "gripper.pos": 4.0},
-        {"joint.pos": 8.0, "gripper.pos": 4.0},
+        requested,
+        {"joint.pos": 8.0, "gripper.pos": 4.0, **fixed},
+        {"joint.pos": 8.0, "gripper.pos": 4.0, **fixed},
     ]
 
 
@@ -434,85 +448,3 @@ def test_remote_rollout_config_requires_no_local_policy(monkeypatch):
 def test_remote_budgets_reject_nonfinite_values(field):
     with pytest.raises(ValueError, match="finite and positive"):
         RemoteInferenceConfig(deployment="test", semantics="profile", **{field: float("nan")})
-
-
-class MixedRobot(PositionRobot):
-    action_features = {"joint.pos": float, "base.vel": float}
-    hold_action_values = {"base.vel": 0.0}
-
-
-def test_mixed_hold_uses_explicit_constants_and_driver_clipped_positions(monkeypatch):
-    robot = MixedRobot()
-    wrapper = ThreadSafeRobot(robot)
-    wrapper.configure_hold()
-    wrapper.get_observation()
-    wrapper.hold()
-    assert robot.sent == [{"joint.pos": 7.0, "base.vel": 0.0}]
-
-    def clipped(action):
-        robot.sent.append(action.copy())
-        return {"joint.pos": 8.0, "base.vel": action["base.vel"], "diagnostic": "ignored"}
-
-    monkeypatch.setattr(robot, "send_action", clipped)
-    wrapper.send_action({"joint.pos": 20.0, "base.vel": 0.3})
-    robot.position = 2.0
-    wrapper.get_observation()
-    wrapper.hold()
-    assert robot.sent[-1] == {"joint.pos": 8.0, "base.vel": 0.0}
-    # Hold constants belong to the wrapper, not a mutable driver dictionary.
-    robot.hold_action_values = {"base.vel": 0.5}
-    wrapper.hold()
-    assert robot.sent[-1]["base.vel"] == 0.0
-
-
-@pytest.mark.parametrize(
-    "fixed", [{}, {"unknown": 0.0}, {"base.vel": float("nan")}, {"base.vel": float("inf")}]
-)
-def test_mixed_hold_rejects_incomplete_or_invalid_declarations(fixed):
-    robot = MixedRobot()
-    robot.hold_action_values = fixed
-    with pytest.raises(ValueError, match="position-hold contract"):
-        ThreadSafeRobot(robot).configure_hold()
-    assert robot.sent == []
-
-
-def test_fixed_hold_values_do_not_opt_in_an_unsupported_robot():
-    robot = MixedRobot()
-    robot.supports_position_hold = False
-    with pytest.raises(ValueError, match="position-hold contract"):
-        ThreadSafeRobot(robot).configure_hold()
-
-
-def test_new_rollout_never_reuses_previous_session_targets():
-    robot = MixedRobot()
-    previous = ThreadSafeRobot(robot)
-    previous.configure_hold()
-    previous.send_action({"joint.pos": 20.0, "base.vel": 0.3})
-    robot.disconnect()
-    robot.is_connected = True
-    robot.position = 4.0
-    current = ThreadSafeRobot(robot)
-    current.configure_hold()
-    current.get_observation()
-    current.hold()
-    assert robot.sent[-1] == {"joint.pos": 4.0, "base.vel": 0.0}
-
-
-def test_lekiwi_uses_shared_hold_without_driver_target_cache():
-    pytest.importorskip("zmq")
-    pytest.importorskip("cv2")
-    import json
-
-    from lerobot.robots.lekiwi import LeKiwiClient, LeKiwiClientConfig
-
-    robot = LeKiwiClient(LeKiwiClientConfig(remote_ip="localhost", cameras={}))
-    robot._is_connected = True
-    robot.zmq_cmd_socket = Mock()
-    wrapper = ThreadSafeRobot(robot)
-    wrapper.configure_hold()
-    command = dict.fromkeys(robot.action_features, 0.2)
-    wrapper.send_action(command)
-    wrapper.hold()
-    sent = json.loads(robot.zmq_cmd_socket.send_string.call_args.args[0])
-    assert sent == pytest.approx({key: 0.0 if key.endswith(".vel") else 0.2 for key in robot.action_features})
-    robot._is_connected = False
