@@ -584,6 +584,83 @@ def test_end_episode_waits_for_a_save_longer_than_other_requests(zenoh_endpoint,
             client.end_episode(timeout_s=0.5)
 
 
+def hold_still(server: RobotServer, monkeypatch, step_s: float = 0.0) -> None:
+    """Give `server` a policy that holds the target, on a robot whose every step takes `step_s` longer."""
+    server.policy = SimpleNamespace(reset=lambda: None, set_task=lambda task: None)
+    monkeypatch.setattr(server, "_policy_target", lambda: dict(server._target))
+    send = server.robot.send_action
+
+    def slow_send(action: RobotAction) -> RobotAction:
+        time.sleep(step_s)
+        return send(action)
+
+    monkeypatch.setattr(server.robot, "send_action", slow_send)
+
+
+def test_a_run_slower_than_real_time_answers_within_its_reply_budget(zenoh_endpoint, monkeypatch):
+    # The server keeps a request 0.1 s past max_move_s, less than the run below takes.
+    monkeypatch.setattr("lerobot.robot_server.server._MOVE_REPLY_MARGIN_S", 0.1)
+    with (
+        running(make_config(zenoh_endpoint, max_move_s=0.4)) as server,
+        RobotClient(zenoh_endpoint, timeout_s=0.5) as client,
+    ):
+        # 0.4 s of control steps take 2 s, like a sim that records its cameras.
+        hold_still(server, monkeypatch, step_s=5 / FPS)
+        with pytest.raises(TimeoutError):
+            client.run_policy("hold", max_s=0.4)  # waits max_s + timeout_s by default
+        stopped = client.stop()
+        result = client.run_policy("hold", max_s=0.4, reply_timeout_s=10)
+
+    assert stopped["cancelled"] is True
+    assert result["status"] == MoveStatus.COMPLETED and result["outcome"] == RunOutcome.TIME_LIMIT
+    assert result["steps"] == 0.4 * FPS
+
+
+def test_a_lost_reply_times_out_at_its_reply_budget_and_the_robot_is_stopped(zenoh_endpoint, monkeypatch):
+    with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
+        hold_still(server, monkeypatch)
+        send = server._send
+
+        def lose_runs(pending, reply) -> None:  # The network drops every run's reply.
+            if pending.key.endswith("/run_policy"):
+                pending.drop()
+            else:
+                send(pending, reply)
+
+        monkeypatch.setattr(server, "_send", lose_runs)
+        client.start_episode("hold")
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            client.run_policy(max_s=20, reply_timeout_s=0.5)
+        waited = time.monotonic() - started
+        stopped = client.stop()
+        sent = len(server.robot.sent)
+        time.sleep(0.1)
+        ended = client.end_episode()
+
+    # The budget bounds the wait, not max_s plus the client's 10 s.
+    assert 0.5 <= waited < 3
+    assert stopped["cancelled"] is True
+    assert all(action == server.robot.sent[sent - 1] for action in server.robot.sent[sent:])
+    assert ended["ended_by"] == "client"
+
+
+def test_a_repeated_run_request_takes_over_its_reply(zenoh_endpoint, monkeypatch):
+    monkeypatch.setattr("lerobot.robot_server.server._MOVE_REPLY_MARGIN_S", 0.1)
+    with (
+        running(make_config(zenoh_endpoint, max_move_s=0.4)) as server,
+        RobotClient(zenoh_endpoint, timeout_s=0.5) as client,
+    ):
+        hold_still(server, monkeypatch, step_s=5 / FPS)
+        monkeypatch.setattr("lerobot.robot_server.client.uuid.uuid4", lambda: SimpleNamespace(hex="repeated"))
+        with pytest.raises(TimeoutError):
+            client.run_policy("hold", max_s=0.4, reply_timeout_s=0.2)
+        result = client.run_policy("hold", max_s=0.4, reply_timeout_s=10)
+
+    # One run, answered on the repeat, past the server's own margin.
+    assert result["status"] == MoveStatus.COMPLETED and result["steps"] == 0.4 * FPS
+
+
 def test_observations_are_numbered_in_capture_order(zenoh_endpoint):
     with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
         first = client.observe(cameras=[])
