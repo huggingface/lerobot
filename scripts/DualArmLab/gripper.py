@@ -1,6 +1,9 @@
-# 用途  只计算从臂 J6 目标，复用遥操循环里已经采集的反馈，不访问串口。
-# 入口  teleop_guard.py 每次开始跟随时创建一个 GripperController。
-# 测试  python -m pytest -q tests/scripts/test_gripper.py
+# 用途  只计算从臂 J6 目标，复用执行循环里已经采集的反馈，不访问串口。
+# 环境  在仓库根目录执行 conda activate dualarmlab
+# 入口  executor.py 每个运动会话创建一个 GripperController。
+# 帮助  python scripts/DualArmLab/so101.py teleoperate --help
+# 示例  python -m pytest -q tests/scripts/test_gripper.py
+# 说明  示例只用模拟反馈测试接触、夹持和释放，不上力。
 """Contact-aware position control. All positions are in follower encoder counts."""
 
 from collections import deque
@@ -48,7 +51,7 @@ class GripperController:
         return self._hold
 
     def command(self, *, request: int, previous: int, position: int, current: int, load: int) -> int:
-        """输入主臂换算目标、上帧实际指令和本帧写入前的反馈。"""
+        """输入从臂坐标目标、上帧实际指令和本帧写入前的反馈。"""
         self.relief_raw = 0
         if self.contact_raw is not None:
             self._tightest = min(self._tightest, request)

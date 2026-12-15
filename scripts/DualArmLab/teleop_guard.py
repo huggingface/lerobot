@@ -1,4 +1,5 @@
 # 用途  负责串口互斥、姿态预检、跟随和退出卸力。
+# 环境  在仓库根目录执行 conda activate dualarmlab
 # 入口  内部模块，so101.py 调用 run_pair()，torque.py 调用保持和卸力接口。
 # 帮助  python scripts/DualArmLab/so101.py preflight --help
 # 示例  python scripts/DualArmLab/so101.py preflight --watch
@@ -23,11 +24,9 @@ from lerobot.robots.so_follower import SO101Follower
 from lerobot.teleoperators.so_leader import SO101Leader
 
 if TYPE_CHECKING or __package__:
-    from .gripper import GripperController
     from .joints import joint_label, joint_values
     from .motion_log import MotionLog
 else:
-    from gripper import GripperController
     from joints import joint_label, joint_values
     from motion_log import MotionLog
 
@@ -219,6 +218,25 @@ def _targets(
 ) -> dict[str, int]:
     # LeRobot 将容差内的手柄读数映射到 0% 或 100%，原始刻度仍保留在 leader_raw。
     desired = _units(leader, source)
+    if trace is not None:
+        trace["leader"] = desired
+    return convert_action(follower, desired, current, startup=startup, display=display, trace=trace)
+
+
+def convert_action(
+    follower: SerialMotorsBus,
+    desired: dict[str, float],
+    current: dict[str, int],
+    *,
+    startup: bool,
+    display: bool = False,
+    trace: dict[str, object] | None = None,
+) -> dict[str, int]:
+    """统一从臂坐标下的绝对目标。百分比越界必须在 LeRobot 自动截断前拒绝。"""
+    if desired.keys() != follower.motors.keys() or not all(math.isfinite(v) for v in desired.values()):
+        raise ValueError("需要完整、有限的六轴目标")
+    if not 0 <= desired["gripper"] <= 100:
+        raise ValueError("J6 请求开度超出 0–100%")
     actual = _units(follower, current)
     grip = follower.calibration["gripper"]
     pos = current["gripper"]
@@ -230,7 +248,7 @@ def _targets(
     converted = follower._unnormalize({m.id: desired[n] for n, m in follower.motors.items()})
     targets = {n: converted[m.id] for n, m in follower.motors.items()}
     if trace is not None:
-        trace.update(leader=desired, follower=actual, target_raw=targets)
+        trace.update(follower=actual, target_raw=targets)
     errors = []
     mismatch = []
     if display:
@@ -518,59 +536,26 @@ def _follow(
     *,
     clip: bool,
 ) -> None:
+    # 仅运动模式需要执行器。只读检查和力矩面板不创建夹爪控制器。
+    if TYPE_CHECKING or __package__:
+        from .executor import Executor
+    else:
+        from executor import Executor
+
     current, _ = _preflight(leader, follower, display=False, startup_log=log)
-    grip = follower.calibration["gripper"]
-    controller = GripperController(grip.range_min, grip.range_max)
     with _holding(follower, current, steps, teleop=True, log=log) as previous:
-        first = True
+        arm = Executor(follower, previous, steps if clip else None, "teleoperate", log)
         if log is not None:
             log.event("following", hold_raw=previous)
         print("从臂已原位上力，开始跟随。Ctrl+C 停止并卸力。", flush=True)
         while True:
             start = time.monotonic()
-            trace: dict[str, object] = {"write_ok": False, "phase": "following"}
-            try:
+            with arm.cycle(start) as trace:
                 source = _positions(leader, follower=False, torque=0, trace=trace)
-                current = _positions(follower, follower=True, torque=1, trace=trace)
-                feedback_start = time.monotonic()
-                try:
-                    currents, loads = read_feedback(follower, trace)
-                finally:
-                    finished = time.monotonic()
-                    trace["feedback_read_ms"] = round((finished - feedback_start) * 1000, 3)
-                    trace["read_ms"] = round((finished - start) * 1000, 3)
-                targets = _targets(leader, follower, source, current, startup=first, trace=trace)
-                # target_raw 保留原始意图。只替换 J6，仍经可选限步和最终校准范围检查。
-                adjusted = targets.copy()
-                adjusted["gripper"] = controller.command(
-                    request=targets["gripper"],
-                    previous=previous["gripper"],
-                    position=current["gripper"],
-                    current=currents["gripper"],
-                    load=loads["gripper"],
-                )
-                trace.update(
-                    j6_state=controller.state,
-                    j6_contact_raw=controller.contact_raw,
-                    j6_relief_raw=controller.relief_raw,
-                )
-                goals = _limit_step(adjusted, current, previous, steps) if clip else adjusted
-                trace["command_raw"] = goals
-                if log is not None:
-                    trace["command"] = _units(follower, goals)
-                trace["limited"] = [joint_label(n) for n in goals if goals[n] != adjusted[n]]
-                write_start = time.monotonic() if log is not None else None
-                _fresh(start)
-                trace["write_attempted"] = True
-                _write_goals(follower, goals)
-                trace["write_ok"] = True
-                if write_start is not None:
-                    trace["write_ms"] = round((time.monotonic() - write_start) * 1000, 3)
-            finally:
-                if log is not None:
-                    log.frame(start, trace)
-            previous = goals
-            first = False
+                obs = arm.get_observation(start, trace)
+                desired = _units(leader, source)
+                trace["leader"] = desired
+                arm.send_action(desired, obs, start, trace)
             time.sleep(max(0.0, 1 / fps - (time.monotonic() - start)))
 
 
