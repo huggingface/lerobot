@@ -1,6 +1,6 @@
 This file provides guidance to AI agents when working with code in this repository.
 
-> **User-facing help → [`AGENT_GUIDE.md`](./AGENT_GUIDE.md)** (SO-101 setup, recording, picking a policy, training duration, eval — with copy-pasteable commands).
+> **Helping someone use LeRobot (not changing its code)?** Answer from the docs in [`docs/source/`](./docs/source/): [`index.mdx`](./docs/source/index.mdx) says where to start for each goal, and [`_toctree.yml`](./docs/source/_toctree.yml) lists every page by topic.
 
 ## Project Overview
 
