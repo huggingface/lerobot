@@ -1,0 +1,11 @@
+calibration_id,height_group,point_id,repeat,plane_height_above_table_mm,reference_method,reference_x_mm,reference_y_mm,reference_z_mm,u_px,v_px,vision_x_mm,vision_y_mm,vision_z_from_plane_mm,probe_x_mm,probe_y_mm,probe_z_mm,tool_offset_id,approach_direction,t_image_available_ns,t_state_ns,notes
+SYNTHETIC-01,cube_top,center,1,30,synthetic,260.0,-60.0,30.0,299.91627215,280.21953308,260.0,-60.0,30.0,260.3,-60.4,30.2,synthetic-probe,synthetic,,,synthetic only
+SYNTHETIC-01,cube_top,edge_A,1,30,synthetic,190.0,-130.0,30.0,198.40734543,354.74061575,190.0,-130.0,30.0,190.3,-130.4,30.2,synthetic-probe,synthetic,,,synthetic only
+SYNTHETIC-01,cube_top,edge_B,1,30,synthetic,190.0,25.0,30.0,231.16923887,162.8046154,190.0,25.0,30.0,190.3,24.6,30.2,synthetic-probe,synthetic,,,synthetic only
+SYNTHETIC-01,cube_top,edge_C,1,30,synthetic,330.0,25.0,30.0,395.67631016,194.3286532,330.0,25.0,30.0,330.3,24.6,30.2,synthetic-probe,synthetic,,,synthetic only
+SYNTHETIC-01,cube_top,edge_D,1,30,synthetic,330.0,-130.0,30.0,370.2137571,377.02195289,330.0,-130.0,30.0,330.3,-130.4,30.2,synthetic-probe,synthetic,,,synthetic only
+SYNTHETIC-01,box_opening,center,1,70,synthetic,260.0,-60.0,70.0,309.2171869,279.37807501,260.0,-60.0,70.0,260.3,-60.4,70.2,synthetic-probe,synthetic,,,synthetic only
+SYNTHETIC-01,box_opening,edge_A,1,70,synthetic,190.0,-130.0,70.0,198.62528564,360.83664786,190.0,-130.0,70.0,190.3,-130.4,70.2,synthetic-probe,synthetic,,,synthetic only
+SYNTHETIC-01,box_opening,edge_B,1,70,synthetic,190.0,25.0,70.0,234.35370807,151.42414008,190.0,25.0,70.0,190.3,24.6,70.2,synthetic-probe,synthetic,,,synthetic only
+SYNTHETIC-01,box_opening,edge_C,1,70,synthetic,330.0,25.0,70.0,412.53960718,186.29338659,330.0,25.0,70.0,330.3,24.6,70.2,synthetic-probe,synthetic,,,synthetic only
+SYNTHETIC-01,box_opening,edge_D,1,70,synthetic,330.0,-130.0,70.0,385.49504796,384.6129299,330.0,-130.0,70.0,330.3,-130.4,70.2,synthetic-probe,synthetic,,,synthetic only

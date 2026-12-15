@@ -1,0 +1,6 @@
+source,calibration_id,board_id,point_id,board_x_mm,board_y_mm,board_z_mm,base_x_mm,base_y_mm,base_z_mm,u_px,v_px
+synthetic,SYNTHETIC-01,synthetic-five,Q01,-22.0,38.0,0.0,230.2375304,-27.7169486,5.0,266.32890902,237.75516277
+synthetic,SYNTHETIC-01,synthetic-five,Q02,22.0,38.0,0.0,273.1770182,-18.1148452,5.0,317.22122986,235.23320279
+synthetic,SYNTHETIC-01,synthetic-five,Q03,0.0,0.0,0.0,260.0,-60.0,5.0,294.84094667,280.67804489
+synthetic,SYNTHETIC-01,synthetic-five,Q04,-22.0,-38.0,0.0,246.8229818,-101.8851548,5.0,271.88262278,327.30901427
+synthetic,SYNTHETIC-01,synthetic-five,Q05,22.0,-38.0,0.0,289.7624696,-92.2830514,5.0,323.13567578,323.17770822

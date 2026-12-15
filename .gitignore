@@ -174,5 +174,6 @@ outputs/
 .cache/*
 *.stl
 *.urdf
+!/configs/DualArmLab/so101_follower_fk.urdf
 *.xml
 *.part

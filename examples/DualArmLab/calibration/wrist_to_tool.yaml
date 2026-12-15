@@ -1,0 +1,13 @@
+# 纯合成对算样例，禁止作为真实标定。字段定义见 docs/DualArmLab/视觉标定与机械臂交接.md
+version: 1
+calibration_id: SYNTHETIC-01
+source: synthetic
+camera: wrist
+camera_id: synthetic-wrist-01
+tool_frame: gripper_frame_link
+length_unit: m
+T_tool_wrist:
+  - [0, -1, 0, 0.012]
+  - [1, 0, 0, 0.006]
+  - [0, 0, 1, -0.05]
+  - [0, 0, 0, 1]
