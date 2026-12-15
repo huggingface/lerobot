@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from scipy.spatial.transform import Rotation
 from torch import nn
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
@@ -18,9 +19,14 @@ from lerobot.policies.ego_craft.modeling_ego_craft import EgoCraftPolicy
 from lerobot.policies.ego_craft.processor_ego_craft import (
     EgoCraftNormalizerProcessorStep,
     EgoCraftPackProcessorStep,
+    EgoCraftRoboCasaActionProcessorStep,
     EgoCraftUnnormalizerProcessorStep,
     make_egocraft_pre_post_processors,
+    pack_robocasa,
     pack_robotwin,
+    robocasa_actions,
+    robocasa_env_actions,
+    robocasa_state,
 )
 from lerobot.policies.factory import get_policy_class
 from lerobot.processor import PolicyProcessorPipeline
@@ -94,6 +100,130 @@ def test_action_mask_covers_pose_and_effectors():
     assert gripper.sum() == 14 and wuji.sum() == 52
     assert gripper[:7].all() and not gripper[7:26].any() and gripper[26:33].all()
     assert action_mask("robotwin") == action_mask("gripper")
+
+
+def test_history_and_goal_flow_set_the_image_offsets():
+    config = EgoCraftConfig(
+        push_to_hub=False, observation_history_offsets=(-6, -4, -2, 0), use_goal_image_flow=False
+    )
+    assert config.image_observation_delta_indices == [-6, -4, -2, 0]
+    config = EgoCraftConfig(push_to_hub=False, observation_history_offsets=(-2, 0))
+    assert config.image_observation_delta_indices == [-2, 0, 30]
+    for offsets in ((), (-2,), (0, -2), (-2, -2, 0)):
+        with pytest.raises(ValueError, match="observation_history_offsets"):
+            EgoCraftConfig(push_to_hub=False, observation_history_offsets=offsets)
+
+
+def test_robocasa_and_gr1_embodiments():
+    robocasa = np.array(action_mask("robocasa365"))
+    assert np.flatnonzero(robocasa).tolist() == [0, 1, 2, 3, 4, 5, 6, 46, 47, 48, 49, 50]
+    gr1 = np.array(action_mask("gr1"))
+    assert np.flatnonzero(gr1).tolist() == [*range(12), *range(26, 38)]
+    assert EgoCraftConfig(push_to_hub=False, embodiment="robocasa365").cameras[1] == "robot0_eye_in_hand"
+    assert EgoCraftConfig(push_to_hub=False, embodiment="gr1").cameras == ("ego_view",)
+
+
+def _rot6d(rotation: Rotation) -> np.ndarray:
+    matrix = rotation.as_matrix()
+    return np.concatenate([matrix[:, 0], matrix[:, 1]])
+
+
+def test_robocasa_env_state_matches_training_state():
+    rng = np.random.default_rng(3)
+    eef, base = Rotation.random(random_state=1), Rotation.random(random_state=2)
+    eef_pos, base_pos, fingers = rng.normal(size=3), rng.normal(size=3), np.array([0.03, -0.01])
+    env16 = np.concatenate([base_pos, base.as_quat(), eef_pos, eef.as_quat(), fingers])
+    opening = np.clip(2 * (fingers[0] - fingers[1]) / 0.1 - 1, -1, 1)
+    state19 = np.concatenate([eef_pos, _rot6d(eef), [opening], base_pos, _rot6d(base)])
+    np.testing.assert_allclose(robocasa_state(env16), robocasa_state(state19), atol=1e-5)
+    packed = robocasa_state(state19)
+    np.testing.assert_allclose(packed[3:6], eef.as_rotvec(), atol=1e-5)
+    assert not packed[7:46].any()
+
+
+def test_robocasa_env_actions_round_trip():
+    rng = np.random.default_rng(4)
+    env12 = rng.uniform(-1, 1, size=(HORIZON, 12)).astype(np.float32)
+    env12[:, 4] = np.where(env12[:, 4] > 0, 1.0, -1.0)
+    env12[:, 11] = np.where(env12[:, 11] > 0, 1.0, -1.0)
+    canvas = robocasa_actions(env12)
+    assert not canvas[:, ~np.array(action_mask("robocasa365"))].any()
+    np.testing.assert_allclose(robocasa_env_actions(canvas), env12, atol=1e-6)
+
+    gated = robocasa_env_actions(canvas, base_mode_gate=True)
+    arm_mode = env12[:, 4] < 0
+    assert not gated[arm_mode, 0:3].any()
+    np.testing.assert_allclose(gated[~arm_mode], env12[~arm_mode], atol=1e-6)
+
+    rot6d = np.stack([_rot6d(Rotation.from_rotvec(r)) for r in env12[:, 8:11]])
+    train15 = np.concatenate([env12[:, 5:8], rot6d, -env12[:, 11:12], env12[:, 0:4], env12[:, 4:5]], axis=-1)
+    np.testing.assert_allclose(robocasa_actions(train15), canvas, atol=1e-5)
+
+
+def test_robocasa_padding_stops_arm_and_base():
+    rng = np.random.default_rng(5)
+    env12 = rng.uniform(-1, 1, size=(HORIZON, 12)).astype(np.float32)
+    pad = np.array([False, True, False, True])
+    _, packed = pack_robocasa(np.zeros(16) + [0, 0, 0, 0, 0, 0, 1, *[0] * 6, 1, 0, 0], env12, pad)
+    assert not packed[pad][:, [*range(6), 46, 47, 48, 49]].any()
+    np.testing.assert_allclose(packed[pad][:, [6, 50]], robocasa_actions(env12)[pad][:, [6, 50]])
+
+
+def test_robocasa_postprocessor_emits_env_command():
+    step = EgoCraftRoboCasaActionProcessorStep()
+    canvas = torch.from_numpy(robocasa_actions(np.ones((2, 12), dtype=np.float32)))
+    assert step({"action": canvas})["action"].shape == (2, 12)
+
+    from lerobot.configs import PipelineFeatureType
+
+    features = step.transform_features(
+        {PipelineFeatureType.ACTION: {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(52,))}}
+    )
+    assert features[PipelineFeatureType.ACTION][ACTION].shape == (12,)
+
+
+def test_select_action_stacks_history_every_step():
+    policy = EgoCraftPolicy.__new__(EgoCraftPolicy)
+    nn.Module.__init__(policy)
+    policy.config = EgoCraftConfig(
+        push_to_hub=False,
+        embodiment="robocasa365",
+        observation_history_offsets=(-4, -2, 0),
+        use_goal_image_flow=False,
+        n_action_steps=2,
+    )
+    EgoCraftPolicy.reset(policy)
+    keys = [f"{OBS_IMAGES}.{name}" for name in policy.config.cameras]
+    for step in range(6):
+        batch = policy._with_history({key: torch.full((1, 3, 2, 2), float(step)) for key in keys})
+    stacked = batch[keys[0]]
+    assert stacked.shape == (1, 3, 3, 2, 2)
+    assert stacked[0, :, 0, 0, 0].tolist() == [1.0, 3.0, 5.0]
+
+    EgoCraftPolicy.reset(policy)
+    first = policy._with_history({key: torch.zeros(1, 3, 2, 2) for key in keys})
+    assert first[keys[0]].shape == (1, 3, 3, 2, 2)
+
+
+def test_camera_images_order_history_then_current():
+    policy = EgoCraftPolicy.__new__(EgoCraftPolicy)
+    nn.Module.__init__(policy)
+    policy.config = EgoCraftConfig(
+        push_to_hub=False,
+        embodiment="robocasa365",
+        observation_history_offsets=(-2, 0),
+        use_goal_image_flow=False,
+        image_resolution=(4, 4),
+    )
+    batch = {
+        f"{OBS_IMAGES}.{name}": torch.stack(
+            [torch.full((3, 4, 4), (10 * camera + frame) / 255) for frame in range(2)]
+        )[None]
+        for camera, name in enumerate(policy.config.cameras)
+    }
+    images, goals = policy._camera_images(batch, training=False)
+    assert goals is None
+    assert [int(image[0, 0, 0]) for image in images[0]] == [0, 10, 20, 1, 11, 21]
 
 
 def test_robotwin_packing_holds_pose_on_padded_steps():
@@ -233,6 +363,34 @@ def test_action_expert_forward_and_sampling_shapes():
     actions = head.predict_action(vl, torch.randn(batch, 1, CANVAS_DIM), vl_mask, mask[:batch])
     assert actions.shape == (batch, HORIZON, CANVAS_DIM)
     assert not actions[..., ~mask[0]].any()
+
+
+def test_action_expert_without_goal_flow():
+    pytest.importorskip("diffusers")
+    from lerobot.policies.ego_craft.modeling_ego_craft import LayerwiseFlowMatchingHead
+
+    torch.manual_seed(0)
+    head = LayerwiseFlowMatchingHead(
+        vlm_hidden_dim=16,
+        num_vlm_layers=4,
+        hidden_dim=64,
+        action_dim=CANVAS_DIM,
+        state_dim=CANVAS_DIM,
+        action_horizon=HORIZON,
+        num_inference_steps=2,
+    )
+    assert not hasattr(head, "img_in_proj") and not hasattr(head, "img_out_proj")
+    vl = [torch.randn(2, 5, 64) for _ in range(4)]
+    vl_mask = torch.ones(2, 5, dtype=torch.bool)
+    mask = torch.tensor(action_mask("robocasa365")).expand(2, -1)
+    action_loss, goal_loss = head(
+        vl, torch.randn(2, HORIZON, CANVAS_DIM), torch.randn(2, 1, CANVAS_DIM), None, vl_mask, mask, None
+    )
+    action_loss.backward()
+    assert torch.isfinite(action_loss) and goal_loss.item() == 0.0
+    head.eval()
+    actions = head.predict_action(vl, torch.randn(2, 1, CANVAS_DIM), vl_mask, mask)
+    assert actions.shape == (2, HORIZON, CANVAS_DIM) and not actions[..., ~mask[0]].any()
 
 
 def test_fsdp_declaration_is_applied_to_the_plugin():

@@ -50,6 +50,7 @@ from lerobot.processor import (
     make_default_policy_processor_steps,
     make_policy_processor_pipelines,
 )
+from lerobot.processor.normalize_processor import _NormalizationMixin
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.import_utils import _scipy_available, require_package
 
@@ -461,7 +462,7 @@ class EgoCraftRoboCasaActionProcessorStep(ProcessorStep):
         return features
 
 
-class _ClippedQuantileMixin:
+class _ClippedQuantileMixin(_NormalizationMixin):
     """Quantile normalization to ``[-1, 1]`` with the span widened by ``eps`` and the output clipped."""
 
     def _apply_transform(

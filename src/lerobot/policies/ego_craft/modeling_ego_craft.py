@@ -70,6 +70,7 @@ _UNUSED_CHECKPOINT_KEYS = (
     "action_model.state_learnable_tokens.",
 )
 _GOAL_FLOW_CHECKPOINT_KEYS = ("_target_encoder.", "action_model.img_in_proj.", "action_model.img_out_proj.")
+_UNUSED_WITHOUT_GOAL_FLOW = _UNUSED_CHECKPOINT_KEYS + _GOAL_FLOW_CHECKPOINT_KEYS
 # transformers>=5.22 nests the DINOv3 encoder layers under `model.`.
 _CHECKPOINT_RENAMES = (("_target_encoder.model.layer.", "_target_encoder.model.model.layer."),)
 
@@ -315,6 +316,8 @@ class BasicTransformerBlock(nn.Module):
         # are concatenated along the query axis and the VLM keys/values are projected once.
         attention_input = norm_hidden_states
         if conditioning_repeats != 1:
+            if encoder_hidden_states is None:
+                raise ValueError("Conditioning repeats need encoder_hidden_states.")
             batch, tokens, width = norm_hidden_states.shape
             conditioning_batch = encoder_hidden_states.shape[0]
             if batch != conditioning_batch * conditioning_repeats:
@@ -819,7 +822,7 @@ class EgoCraftPolicy(PreTrainedPolicy):
                 no_decay.update(id(p) for p in module.parameters(recurse=False))
         vlm = [p for p in self.model.qwen_vl_interface.parameters() if p.requires_grad]
         action = [p for p in action_model.parameters() if p.requires_grad]
-        groups = [
+        groups: list[dict[str, Any]] = [
             {"params": vlm, "lr": base_lr * 0.4, "weight_decay": 0.0},
             {
                 "params": [p for p in action if id(p) not in no_decay],
@@ -950,9 +953,7 @@ class EgoCraftPolicy(PreTrainedPolicy):
         from safetensors.torch import load_file
 
         expected = set(self.model.state_dict())
-        unused = _UNUSED_CHECKPOINT_KEYS
-        if not self.config.use_goal_image_flow:
-            unused += _GOAL_FLOW_CHECKPOINT_KEYS
+        unused = _UNUSED_CHECKPOINT_KEYS if self.config.use_goal_image_flow else _UNUSED_WITHOUT_GOAL_FLOW
         weights = {}
         for key, value in load_file(str(file)).items():
             key = _checkpoint_key(key, expected)
