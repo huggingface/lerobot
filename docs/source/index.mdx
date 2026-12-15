@@ -15,43 +15,6 @@
 
 It works with low-cost arms like the SO-101 as well as mobile robots and humanoids, and every dataset and policy can be shared on the [Hugging Face Hub](https://huggingface.co/lerobot), where thousands are already available.
 
-<div align="center" style="display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; margin: 20px 0;">
-  <a href="https://discord.gg/s3KuuzsPFb" target="_blank">
-    <img alt="Discord" src="https://img.shields.io/badge/Discord-Join_the_Community-5865F2?style=flat&logo=discord&logoColor=white">
-  </a>
-  <a href="https://x.com/LeRobotHF" target="_blank">
-    <img alt="X (Twitter)" src="https://img.shields.io/badge/X-Follow_%40LeRobotHF-black?style=flat&logo=x&logoColor=white">
-  </a>
-  <a href="https://huggingface.co/lerobot" target="_blank">
-    <img alt="Hugging Face Hub" src="https://img.shields.io/badge/HF_Hub-Models_%26_Datasets-FFD21E?style=flat">
-  </a>
-</div>
-
-<div align="center">
-  <img src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/robots_control_video.webp" width="640px" alt="Reachy 2 Demo">
-</div>
-
-## How it works
-
-<img
-  class="block dark:hidden"
-  src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/docs/how-it-works-loop-light.png"
-  alt="The LeRobot loop: set up, teleoperate, record, train and run, then record more and train again if the policy isn't good enough yet"
-/>
-<img
-  class="hidden dark:block"
-  src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/docs/how-it-works-loop-dark.png"
-  alt="The LeRobot loop: set up, teleoperate, record, train and run, then record more and train again if the policy isn't good enough yet"
-/>
-
-1. **Set up:** build or unbox your robot, connect it to your computer and calibrate it.
-2. **Teleoperate:** control the robot yourself, usually by moving a second "leader" arm with your hand.
-3. **Record:** do the task a few dozen times. Each try is saved as an episode: the camera videos plus the robot's movements.
-4. **Train:** a policy learns to copy what you did.
-5. **Run:** the policy controls the robot and does the task on its own.
-
-New to robot learning? [How robot learning works](./how_it_works) explains this loop and the words you'll meet, in five minutes.
-
 ## Where to start
 
 <div class="grid grid-cols-1 md:grid-cols-2 gap-4 my-6">
@@ -97,7 +60,44 @@ New to robot learning? [How robot learning works](./how_it_works) explains this 
   </a>
 </div>
 
-Want to add your own robot, policy or benchmark? Start with [Contribute to LeRobot](./contributing).
+Want to add your own robot, policy or benchmark? Start with [Contribute to LeRobot](./contributing). To see what others built, browse [projects, articles and papers](./projects).
+
+<div align="center" style="display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; margin: 20px 0;">
+  <a href="https://discord.gg/s3KuuzsPFb" target="_blank">
+    <img alt="Discord" src="https://img.shields.io/badge/Discord-Join_the_Community-5865F2?style=flat&logo=discord&logoColor=white">
+  </a>
+  <a href="https://x.com/LeRobotHF" target="_blank">
+    <img alt="X (Twitter)" src="https://img.shields.io/badge/X-Follow_%40LeRobotHF-black?style=flat&logo=x&logoColor=white">
+  </a>
+  <a href="https://huggingface.co/lerobot" target="_blank">
+    <img alt="Hugging Face Hub" src="https://img.shields.io/badge/HF_Hub-Models_%26_Datasets-FFD21E?style=flat">
+  </a>
+</div>
+
+<div align="center">
+  <img src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/robots_control_video.webp" width="640px" alt="Reachy 2 Demo">
+</div>
+
+## How it works
+
+<img
+  class="block dark:hidden"
+  src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/docs/how-it-works-loop-light.png"
+  alt="The LeRobot loop: set up, teleoperate, record, train and run, then record more and train again if the policy isn't good enough yet"
+/>
+<img
+  class="hidden dark:block"
+  src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/docs/how-it-works-loop-dark.png"
+  alt="The LeRobot loop: set up, teleoperate, record, train and run, then record more and train again if the policy isn't good enough yet"
+/>
+
+1. **Set up:** build or unbox your robot, connect it to your computer and calibrate it.
+2. **Teleoperate:** control the robot yourself, usually by moving a second "leader" arm with your hand.
+3. **Record:** do the task a few dozen times. Each try is saved as an episode: the camera videos plus the robot's movements.
+4. **Train:** a policy learns to copy what you did.
+5. **Run:** the policy controls the robot and does the task on its own.
+
+New to robot learning? [How robot learning works](./how_it_works) explains this loop and the words you'll meet, in five minutes.
 
 ## See a robot dataset, nothing to install
 
@@ -134,7 +134,7 @@ Want to add your own robot, policy or benchmark? Start with [Contribute to LeRob
 
 ## What's in these docs
 
-- **[Get started](./how_it_works):** how robot learning works, installation, a first try without a robot, troubleshooting and a glossary.
+- **[Get started](./how_it_works):** how robot learning works, installation, a first try without a robot, troubleshooting, a glossary, and what people built with LeRobot.
 - **[Teach your robot a task](./il_robots):** the step-by-step tutorial, from setting up your robot to running your own policy.
 - **[Robots & hardware](./robots):** every supported robot, teleoperation devices, cameras, motors, and which GPU you need.
 - **[Policies](./policies):** which policy to choose, and a page for each one.
