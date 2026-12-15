@@ -19,9 +19,10 @@ import logging
 from collections.abc import Sequence
 
 import numpy as np
+import torch
 
 from lerobot.configs import is_depth_map
-from lerobot.processor import RelativeActionsProcessorStep
+from lerobot.processor import RelativeActionsProcessorStep, to_relative_actions
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 from .io_utils import load_image_as_numpy
@@ -691,7 +692,7 @@ def _compute_relative_chunk_batch(
     all_actions: np.ndarray,
     all_states: np.ndarray,
     chunk_size: int,
-    relative_mask: np.ndarray,
+    relative_mask: list[bool],
 ) -> np.ndarray:
     """Vectorised relative-action computation for a batch of start indices.
 
@@ -701,11 +702,10 @@ def _compute_relative_chunk_batch(
         return np.empty((0, all_actions.shape[1]), dtype=np.float32)
     offsets = np.arange(chunk_size)
     frame_idx = start_indices[:, None] + offsets[None, :]
-    chunks = all_actions[frame_idx].copy()
-    states = all_states[start_indices]
-    mask_dim = len(relative_mask)
-    chunks[:, :, :mask_dim] -= states[:, None, :mask_dim] * relative_mask[None, None, :]
-    return chunks.reshape(-1, all_actions.shape[1])
+    chunks = torch.from_numpy(all_actions[frame_idx])
+    states = torch.from_numpy(all_states[start_indices])
+    relative = to_relative_actions(chunks, states, relative_mask)
+    return relative.reshape(-1, all_actions.shape[1]).numpy()
 
 
 def compute_relative_action_stats(
@@ -750,7 +750,7 @@ def compute_relative_action_stats(
         exclude_joints=exclude_joints,
         action_names=action_names,
     )
-    relative_mask = np.array(mask_step._build_mask(action_dim), dtype=np.float32)
+    relative_mask = mask_step._build_mask(action_dim)
 
     logger.info("Loading action/state data for relative action stats...")
     all_actions = np.array(hf_dataset[ACTION], dtype=np.float32)
@@ -799,11 +799,11 @@ def compute_relative_action_stats(
 
     stats = running_stats.get_statistics()
 
-    excluded_dims = int(len(relative_mask) - relative_mask.sum())
+    relative_dims = sum(relative_mask)
     total_frames = len(valid_starts) * chunk_size
     logger.info(
         f"Relative action stats ({len(valid_starts)} chunks, {total_frames} frames): "
-        f"relative_dims={int(relative_mask.sum())}/{len(relative_mask)} (excluded={excluded_dims}), "
+        f"relative_dims={relative_dims}/{action_dim} (excluded={action_dim - relative_dims}), "
         f"mean={np.abs(stats['mean']).mean():.4f}, std={stats['std'].mean():.4f}, "
         f"q01={stats['q01'].mean():.4f}, q99={stats['q99'].mean():.4f}"
     )

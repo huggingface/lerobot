@@ -41,23 +41,33 @@ __all__ = [
 ]
 
 
-def _mask_within_state(mask: Sequence[bool], state_dim: int) -> list[bool]:
-    """Trim ``mask`` to ``state_dim``; action dims past the state must stay absolute.
+def _state_offset(actions: Tensor, state: Tensor, mask: Sequence[bool]) -> Tensor:
+    """The state laid out over the action dims, zero wherever the action stays absolute.
 
-    The action may carry trailing dims with no state counterpart.
-    They are fine as long as the mask leaves them absolute; asking to convert one is an error.
+    Dims are matched by index: action dim ``i`` is anchored on state dim ``i``. Action dims
+    past the state have no anchor, so the mask must leave them absolute.
     """
-    mask = [bool(m) for m in mask]
-    if len(mask) <= state_dim:
-        return mask
-    converted = [i for i, m in enumerate(mask[state_dim:], start=state_dim) if m]
-    if converted:
+    action_dim, state_dim = actions.shape[-1], state.shape[-1]
+    unanchored = [i for i in range(state_dim, len(mask)) if mask[i]]
+    if unanchored:
         raise ValueError(
-            f"Relative conversion requested for action dims {converted}, but the state only has "
-            f"{state_dim} dims. Keep action dims without a state counterpart absolute "
-            "(e.g. via `exclude_joints`)."
+            f"Relative actions anchor action dim i on state dim i, but the state has {state_dim} dims "
+            f"and action dims {unanchored} are set to be relative. Keep them absolute with `exclude_joints`."
         )
-    return mask[:state_dim]
+    # _last_state is cached before DeviceProcessorStep moves the transition, so it can be on CPU
+    # while the actions are on CUDA.
+    state = state.to(device=actions.device, dtype=actions.dtype)
+    # A temporally stacked observation (a policy whose ``observation_delta_indices`` spans several
+    # frames, e.g. VLA-JEPA or LingBot-VA) hands over a (B, T_obs, state_dim) state. The anchor is
+    # the CURRENT frame -- delta 0, i.e. index 0.
+    if state.ndim == 3:
+        state = state[:, 0]
+    dims = min(len(mask), state_dim, action_dim)
+    mask_t = torch.tensor(mask[:dims], dtype=actions.dtype, device=actions.device)
+    offset = actions.new_zeros(*state.shape[:-1], action_dim)
+    offset[..., :dims] = state[..., :dims] * mask_t
+    # Broadcast the anchor over the action horizon.
+    return offset.unsqueeze(-2) if actions.ndim == 3 else offset
 
 
 def to_relative_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) -> Tensor:
@@ -67,27 +77,10 @@ def to_relative_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
         actions: (B, T, action_dim) or (B, action_dim).
         state: (B, state_dim), or (B, T_obs, state_dim) for a temporally stacked
             observation (collapsed to the current frame). Broadcast across time dimension.
-        mask: Which dims to convert. Can be shorter than action_dim.
+        mask: Which dims to convert. Can be shorter than action_dim; action dims past
+            ``state_dim`` must be left absolute.
     """
-    # Align state to the same device/dtype as actions. _last_state is cached before
-    # DeviceProcessorStep moves the transition, so it can be on CPU while actions are on CUDA.
-    if state.device != actions.device or state.dtype != actions.dtype:
-        state = state.to(device=actions.device, dtype=actions.dtype)
-    # A temporally stacked observation (a policy whose ``observation_delta_indices`` spans several
-    # frames, e.g. VLA-JEPA or LingBot-VA) hands over a (B, T_obs, state_dim) state. The reference
-    # is the CURRENT frame -- delta 0, i.e. index 0 -- so collapse to it and let the offset
-    # broadcast over the action horizon. pi0/pi05 pass a 2D (B, state_dim) state and are unaffected.
-    if state.ndim == 3:
-        state = state[:, 0]
-    mask = _mask_within_state(mask, state.shape[-1])
-    mask_t = torch.tensor(mask, dtype=actions.dtype, device=actions.device)
-    dims = mask_t.shape[0]
-    state_offset = state[..., :dims] * mask_t
-    if actions.ndim == 3:
-        state_offset = state_offset.unsqueeze(-2)
-    actions = actions.clone()
-    actions[..., :dims] -= state_offset
-    return actions
+    return actions - _state_offset(actions, state, mask)
 
 
 def to_absolute_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) -> Tensor:
@@ -97,27 +90,10 @@ def to_absolute_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
         actions: (B, T, action_dim) or (B, action_dim).
         state: (B, state_dim), or (B, T_obs, state_dim) for a temporally stacked
             observation (collapsed to the current frame). Broadcast across time dimension.
-        mask: Which dims to convert. Can be shorter than action_dim.
+        mask: Which dims to convert. Can be shorter than action_dim; action dims past
+            ``state_dim`` must be left absolute.
     """
-    # Align state to the same device/dtype as actions. _last_state is cached before
-    # DeviceProcessorStep moves the transition, so it can be on CPU while actions are on CUDA.
-    if state.device != actions.device or state.dtype != actions.dtype:
-        state = state.to(device=actions.device, dtype=actions.dtype)
-    # A temporally stacked observation (a policy whose ``observation_delta_indices`` spans several
-    # frames, e.g. VLA-JEPA or LingBot-VA) hands over a (B, T_obs, state_dim) state. The reference
-    # is the CURRENT frame -- delta 0, i.e. index 0 -- so collapse to it and let the offset
-    # broadcast over the action horizon. pi0/pi05 pass a 2D (B, state_dim) state and are unaffected.
-    if state.ndim == 3:
-        state = state[:, 0]
-    mask = _mask_within_state(mask, state.shape[-1])
-    mask_t = torch.tensor(mask, dtype=actions.dtype, device=actions.device)
-    dims = mask_t.shape[0]
-    state_offset = state[..., :dims] * mask_t
-    if actions.ndim == 3:
-        state_offset = state_offset.unsqueeze(-2)
-    actions = actions.clone()
-    actions[..., :dims] += state_offset
-    return actions
+    return actions + _state_offset(actions, state, mask)
 
 
 @ProcessorStepRegistry.register("relative_actions_processor")

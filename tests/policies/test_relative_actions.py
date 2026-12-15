@@ -15,7 +15,7 @@ import torch
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
-from lerobot.datasets.compute_stats import get_feature_stats
+from lerobot.datasets.compute_stats import compute_relative_action_stats, get_feature_stats
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.processor import (
     DataProcessorPipeline,
@@ -126,27 +126,34 @@ def test_exclude_joints_supports_partial_name_matching():
     assert step._build_mask(len(names)) == [True, False, True, False]
 
 
-def test_trailing_action_dims_without_state_stay_absolute():
-    """Action dims past the state round-trip unchanged when excluded."""
-    names = ["joint_1.pos", "joint_2.pos", "aux_0", "aux_1"]
-    step = RelativeActionsProcessorStep(enabled=True, exclude_joints=["aux_"], action_names=names)
-    mask = step._build_mask(len(names))
-    actions = torch.randn(4, CHUNK_SIZE, len(names))
-    state = torch.randn(4, 2)
+def test_action_longer_than_state():
+    """Action dims past the state stay absolute when excluded, and raise when converted."""
+    names = ["joint_1.pos", "joint_2.pos", "aux"]
+    relative_step = RelativeActionsProcessorStep(enabled=True, exclude_joints=["aux"], action_names=names)
+    absolute_step = AbsoluteActionsProcessorStep(enabled=True, relative_step=relative_step)
+    actions, state = torch.randn(4, CHUNK_SIZE, 3), torch.randn(4, 2)
 
-    relative = to_relative_actions(actions, state, mask)
-    torch.testing.assert_close(relative[..., :2], actions[..., :2] - state.unsqueeze(1))
-    torch.testing.assert_close(relative[..., 2:], actions[..., 2:])
-    torch.testing.assert_close(to_absolute_actions(relative, state, mask), actions)
+    transition = create_transition(observation={OBS_STATE: state}, action=actions)
+    relative = relative_step(transition)[TransitionKey.ACTION]
+    absolute = absolute_step(create_transition(action=relative))[TransitionKey.ACTION]
+    torch.testing.assert_close(relative[..., 2], actions[..., 2])
+    torch.testing.assert_close(absolute, actions)
+    with pytest.raises(ValueError, match=r"action dims \[2\]"):
+        to_relative_actions(actions, state, [True] * 3)
 
 
-def test_converting_an_action_dim_without_state_raises():
-    actions = torch.randn(4, CHUNK_SIZE, 4)
-    state = torch.randn(4, 2)
-    with pytest.raises(ValueError, match=r"action dims \[2, 3\]"):
-        to_relative_actions(actions, state, [True] * 4)
-    with pytest.raises(ValueError, match=r"action dims \[3\]"):
-        to_absolute_actions(actions, state, [True, True, False, True])
+def test_relative_action_stats_with_action_longer_than_state():
+    names = ["joint_1.pos", "joint_2.pos", "aux"]
+    actions, state = torch.randn(20, 3), torch.randn(20, 2)
+    hf_dataset = {ACTION: actions.numpy(), OBS_STATE: state.numpy(), "episode_index": np.zeros(20)}
+    features = {ACTION: {"shape": (3,), "names": names}}
+
+    stats = compute_relative_action_stats(hf_dataset, features, CHUNK_SIZE, exclude_joints=["aux"])
+
+    starts = torch.arange(20 - CHUNK_SIZE + 1)
+    chunks = actions[starts[:, None] + torch.arange(CHUNK_SIZE)]
+    expected = to_relative_actions(chunks, state[starts], [True, True, False]).reshape(-1, 3).mean(0)
+    np.testing.assert_allclose(stats["mean"], expected.numpy(), rtol=1e-5, atol=1e-6)
 
 
 # Chunk-level relative stats test
