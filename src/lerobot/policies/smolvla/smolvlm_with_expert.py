@@ -13,7 +13,8 @@
 # limitations under the License.
 
 import copy
-from typing import TYPE_CHECKING
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -72,6 +73,39 @@ def get_intermediate_size(hidden_dim, ffn_dim_multiplier=4, multiple_of=256):
     return hidden_dim
 
 
+def _resolve_torch_dtype(dtype: Any) -> torch.dtype | None:
+    if isinstance(dtype, str):
+        return getattr(torch, dtype)
+    return dtype
+
+
+def _cast_floating_parameters(module: nn.Module, dtype: Any) -> None:
+    """Cast floating-point parameters without changing buffer dtypes or mutating torch's global default dtype."""
+    resolved = _resolve_torch_dtype(dtype)
+    if resolved is None:
+        return
+    for param in module.parameters():
+        if param.is_floating_point() and param.dtype != resolved:
+            param.data = param.data.to(dtype=resolved)
+
+
+@contextmanager
+def _suspend_config_dtypes(config: Any):
+    """Temporarily clear ``dtype`` on ``config`` and sub-configs so ``transformers`` skips ``torch.set_default_dtype``."""
+    configs = [config]
+    for key in getattr(config, "sub_configs", ()):
+        if (sub_config := getattr(config, key, None)) is not None:
+            configs.append(sub_config)
+    saved = [(cfg, getattr(cfg, "dtype", None)) for cfg in configs]
+    for cfg, _ in saved:
+        cfg.dtype = None
+    try:
+        yield
+    finally:
+        for cfg, orig_dtype in saved:
+            cfg.dtype = orig_dtype
+
+
 class SmolVLMWithExpertModel(nn.Module):
     def __init__(
         self,
@@ -115,9 +149,15 @@ class SmolVLMWithExpertModel(nn.Module):
                 config.dtype = vlm_dtype
                 if getattr(config, "text_config", None) is not None:
                     config.text_config.dtype = vlm_dtype
-            self.vlm = SmolVLMForConditionalGeneration(config=config)
+            with _suspend_config_dtypes(config):
+                self.vlm = SmolVLMForConditionalGeneration(config=config)
             if vlm_dtype is not None:
-                self.vlm.to(dtype=vlm_dtype)
+                _cast_floating_parameters(self.vlm, vlm_dtype)
+            else:
+                if getattr(config, "vision_config", None) is not None:
+                    _cast_floating_parameters(self.vlm.model.vision_model, config.vision_config.dtype)
+                if getattr(config, "text_config", None) is not None:
+                    _cast_floating_parameters(self.vlm.model.text_model, config.text_config.dtype)
         self.processor = AutoProcessor.from_pretrained(
             repo_id,
             revision=revision,
@@ -140,7 +180,9 @@ class SmolVLMWithExpertModel(nn.Module):
                 f"Number of layers in the VLM {len(self.get_vlm_model().text_model.layers)} are not multiple of num_expert_layers {num_expert_layers}"
             )
             lm_expert_config.num_hidden_layers = num_expert_layers
-        self.lm_expert = AutoModel.from_config(lm_expert_config)
+        with _suspend_config_dtypes(lm_expert_config):
+            self.lm_expert = AutoModel.from_config(lm_expert_config)
+        _cast_floating_parameters(self.lm_expert, getattr(lm_expert_config, "dtype", None))
 
         self.num_expert_layers = len(self.lm_expert.layers)
         self.self_attn_every_n_layers = self_attn_every_n_layers
