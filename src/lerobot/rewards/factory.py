@@ -29,6 +29,7 @@ from lerobot.processor import PolicyAction, PolicyProcessorPipeline
 from .classifier.configuration_classifier import RewardClassifierConfig
 from .pretrained import PreTrainedRewardModel
 from .robometer.configuration_robometer import RobometerConfig
+from .roboprogress.configuration_roboprogress import RoboProgressConfig
 from .sarm.configuration_sarm import SARMConfig
 from .topreward.configuration_topreward import TOPRewardConfig
 
@@ -222,6 +223,14 @@ def make_reward_pre_post_processors(
         from .robometer.processor_robometer import make_robometer_pre_post_processors
 
         return make_robometer_pre_post_processors(
+            config=reward_cfg,
+            dataset_stats=kwargs.get("dataset_stats"),
+        )
+
+    elif isinstance(reward_cfg, RoboProgressConfig):
+        from .roboprogress.processor_roboprogress import make_roboprogress_pre_post_processors
+
+        return make_roboprogress_pre_post_processors(
             config=reward_cfg,
             dataset_stats=kwargs.get("dataset_stats"),
         )

@@ -24,6 +24,7 @@ from .factory import (
 from .prediction import ProgressOutput as ProgressOutput
 from .pretrained import PreTrainedRewardModel as PreTrainedRewardModel
 from .robometer.configuration_robometer import RobometerConfig as RobometerConfig
+from .roboprogress.configuration_roboprogress import RoboProgressConfig as RoboProgressConfig
 from .sarm.configuration_sarm import SARMConfig as SARMConfig
 from .sarm.rabc import RABCWeights
 from .scoring import (
@@ -44,6 +45,7 @@ __all__ = [
     # Configuration classes
     "RewardClassifierConfig",
     "RobometerConfig",
+    "RoboProgressConfig",
     "SARMConfig",
     "TOPRewardConfig",
     # Base class

@@ -119,6 +119,8 @@
     title: SARM
   - local: robometer
     title: ROBOMETER
+  - local: roboprogress
+    title: RoboProgress
   - local: topreward
     title: TOPReward
   title: "Reward Models"
