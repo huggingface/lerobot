@@ -25,7 +25,7 @@ discord = "https://discord.gg/s3KuuzsPFb"
 
 [project]
 name = "lerobot"
-version = "0.7.1"
+version = "0.7.2"
 description = "🤗 LeRobot: State-of-the-art Machine Learning for Real-World Robotics in Pytorch"
 dynamic = ["readme"]
 license = { text = "Apache-2.0" }
@@ -209,6 +209,7 @@ unitree_g1 = [
 # Seeed Studio reBot B601 follower (motorbridge / CAN) + StarArm102 / reBot Arm 102
 # leader (motorbridge-smart-servo / FashionStar UART servos).
 rebot = ["lerobot[motorbridge-dep]", "lerobot[motorbridge-smart-servo-dep]"]
+metal = ["lerobot[motorbridge-dep]", "lerobot[placo-dep]"]
 yam = [
     "lerobot[motorbridge-dep]",
     "lerobot[placo-dep]",
@@ -314,7 +315,7 @@ video_benchmark = ["scikit-image>=0.23.2,<0.27.0", "pandas>=2.2.3,<3.2.0"]
 # NOTE: Explicitly listing scipy helps flatten the dependency tree.
 aloha = ["lerobot[dataset]", "gym-aloha>=0.1.5,<0.2.0", "lerobot[scipy-dep]"]
 pusht = ["lerobot[dataset]", "gym-pusht>=0.1.8,<0.2.0", "lerobot[pygame-dep]"]
-libero = ["lerobot[dataset]", "lerobot[transformers-dep]", "hf-libero>=0.1.5,<0.2.0; sys_platform == 'linux'", "lerobot[scipy-dep]"]
+libero = ["lerobot[dataset]", "lerobot[transformers-dep]", "hf-libero>=0.1.6,<0.2.0; sys_platform == 'linux'", "lerobot[scipy-dep]"]
 metaworld = ["lerobot[dataset]", "metaworld==3.0.0", "lerobot[scipy-dep]"]
 # NOTE: vlabench is NOT exposed as a `lerobot` extra. Its only distribution
 # is the OpenMOSS/VLABench GitHub repo (package name `VLABench`, no PyPI
@@ -355,6 +356,7 @@ all = [
     "lerobot[openarms]",
     "lerobot[rebot]",
     "lerobot[yam]",
+    "lerobot[metal]",
     "lerobot[kinematics]",
     "lerobot[intelrealsense]",
     "lerobot[diffusion]",

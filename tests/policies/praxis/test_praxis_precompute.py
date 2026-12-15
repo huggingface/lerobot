@@ -63,6 +63,47 @@ def test_precompute_matches_queued_actions(context_chunks, action_guidance) -> N
     torch.testing.assert_close(torch.stack(actual), torch.stack(expected), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("return_prediction", [False, True])
+def test_precompute_skips_the_last_video_unless_it_returns_the_prediction(return_prediction) -> None:
+    """The plan skips the last step's video as the sampler at refill does: only `return_prediction` reads it.
+
+    The commands and the predicted frames are those of the policy without the precompute.
+    """
+    image_shape = (3, *TILE)
+    policy = make_tiny_policy(image_shape=image_shape, return_prediction=return_prediction)
+    observations = [fake_observation(tick, image_shape=image_shape) for tick in range(46)]
+    expected = [policy.select_action(obs) for obs in observations]
+
+    policy.reset()
+    policy.config.precompute_context = True
+    skips: list[bool | None] = []
+    plan = policy.model.plan_window_joint
+
+    def spy(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        out = plan(*args, **kwargs)
+        skips.append(out.video is None)
+        return out
+
+    with (
+        patch.object(
+            policy.vae, "stream_encode", side_effect=lambda: BufferingEncode(policy.vae), create=True
+        ),
+        patch.object(policy.model, "plan_window_joint", side_effect=spy),
+        patch.object(policy.model, "finish_window_joint", wraps=policy.model.finish_window_joint) as finish,
+    ):
+        actual = [policy.select_action(obs) for obs in observations]
+    assert finish.call_count == 2
+    assert skips == [not return_prediction] * 2
+    for got, want in zip(actual, expected, strict=True):
+        if not return_prediction:
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+            continue
+        torch.testing.assert_close(got["action"], want["action"], rtol=0, atol=0)
+        assert got["prediction"]["observation"].keys() == want["prediction"]["observation"].keys()
+        for key, frames in want["prediction"]["observation"].items():
+            assert torch.equal(got["prediction"]["observation"][key], frames)
+
+
 def test_precompute_discards_a_plan_for_a_different_instruction() -> None:
     image_shape = (3, *TILE)
     policy = make_tiny_policy(image_shape=image_shape)

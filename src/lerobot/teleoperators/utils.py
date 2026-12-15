@@ -131,6 +131,14 @@ def make_teleoperator_from_config(
         from .bi_rebot_102_leader import BiRebot102Leader
 
         return BiRebot102Leader(config)
+    elif config.type == "metal_leader":
+        from .metal_leader import MetalLeader
+
+        return MetalLeader(config)
+    elif config.type == "bi_metal_leader":
+        from .bi_metal_leader import BiMetalLeader
+
+        return BiMetalLeader(config)
     else:
         try:
             return cast("Teleoperator", make_device_from_device_class(config))
