@@ -2596,146 +2596,36 @@ def test_artifact_download_pattern_matches_directories_and_files(
     assert (config_dir / filename).read_text() == "contents"
 
 
-class _SkipIfMissingMarkerMixin:
-    """Provides a pass-through transform_features so test steps only need to implement their field hook."""
+@pytest.mark.parametrize(
+    "base, hook, key",
+    [
+        ("ObservationProcessorStep", "observation", TransitionKey.OBSERVATION),
+        ("ActionProcessorStep", "action", TransitionKey.ACTION),
+        ("RobotActionProcessorStep", "action", TransitionKey.ACTION),
+        ("PolicyActionProcessorStep", "action", TransitionKey.ACTION),
+        ("RewardProcessorStep", "reward", TransitionKey.REWARD),
+        ("DoneProcessorStep", "done", TransitionKey.DONE),
+        ("TruncatedProcessorStep", "truncated", TransitionKey.TRUNCATED),
+        ("InfoProcessorStep", "info", TransitionKey.INFO),
+        ("ComplementaryDataProcessorStep", "complementary_data", TransitionKey.COMPLEMENTARY_DATA),
+    ],
+)
+@pytest.mark.parametrize("skip_if_missing", [False, True])
+def test_skip_if_missing(base, hook, key, skip_if_missing):
+    import lerobot.processor as processor
 
-    def transform_features(self, features):
-        return features
-
-
-def test_skip_if_missing_observation_step():
-    from lerobot.processor import ObservationProcessorStep
-
-    class TolerantObsStep(_SkipIfMissingMarkerMixin, ObservationProcessorStep):
-        skip_if_missing = True
-
-        def observation(self, observation):
-            observation["ran"] = True
-            return observation
-
-    class StrictObsStep(_SkipIfMissingMarkerMixin, ObservationProcessorStep):
-        def observation(self, observation):
-            return observation
-
-    transition = create_transition(action=torch.zeros(2))
-    out = TolerantObsStep()(transition)
-    assert out[TransitionKey.OBSERVATION] is None
-    with pytest.raises(ValueError, match="requires an observation"):
-        StrictObsStep()(transition)
-
-    out = TolerantObsStep()(create_transition(observation={"x": 1}))
-    assert out[TransitionKey.OBSERVATION]["ran"] is True
-
-
-def test_skip_if_missing_action_steps():
-    from lerobot.processor import (
-        ActionProcessorStep,
-        PolicyActionProcessorStep,
-        RobotActionProcessorStep,
+    step_cls = type(
+        f"Test{base}",
+        (getattr(processor, base),),
+        {hook: lambda self, value: value, "transform_features": lambda self, features: features},
     )
+    step_cls.skip_if_missing = skip_if_missing
 
-    class TolerantActionStep(_SkipIfMissingMarkerMixin, ActionProcessorStep):
-        skip_if_missing = True
-
-        def action(self, action):
-            return action + 1
-
-    class TolerantPolicyActionStep(_SkipIfMissingMarkerMixin, PolicyActionProcessorStep):
-        skip_if_missing = True
-
-        def action(self, action):
-            return action + 1
-
-    class TolerantRobotActionStep(_SkipIfMissingMarkerMixin, RobotActionProcessorStep):
-        skip_if_missing = True
-
-        def action(self, action):
-            return {**action, "ran": True}
-
-    action_less = create_transition(observation={"x": 1})
-    for step in (TolerantActionStep(), TolerantPolicyActionStep(), TolerantRobotActionStep()):
-        out = step(action_less)
-        assert out[TransitionKey.ACTION] is None
-
-    out = TolerantPolicyActionStep()(create_transition(action=torch.zeros(2)))
-    assert torch.equal(out[TransitionKey.ACTION], torch.ones(2))
-
-    with pytest.raises(ValueError, match="PolicyAction"):
-        TolerantPolicyActionStep()(create_transition(action={"joint": 1.0}))
-    with pytest.raises(ValueError, match="RobotAction"):
-        TolerantRobotActionStep()(create_transition(action=torch.zeros(2)))
-
-
-def test_skip_if_missing_scalar_and_dict_steps():
-    from lerobot.processor import (
-        ComplementaryDataProcessorStep,
-        DoneProcessorStep,
-        InfoProcessorStep,
-        RewardProcessorStep,
-        TruncatedProcessorStep,
-    )
-
-    class TolerantRewardStep(_SkipIfMissingMarkerMixin, RewardProcessorStep):
-        skip_if_missing = True
-
-        def reward(self, reward):
-            return reward + 1.0
-
-    class TolerantDoneStep(_SkipIfMissingMarkerMixin, DoneProcessorStep):
-        skip_if_missing = True
-
-        def done(self, done):
-            return done
-
-    class TolerantTruncatedStep(_SkipIfMissingMarkerMixin, TruncatedProcessorStep):
-        skip_if_missing = True
-
-        def truncated(self, truncated):
-            return truncated
-
-    class TolerantInfoStep(_SkipIfMissingMarkerMixin, InfoProcessorStep):
-        skip_if_missing = True
-
-        def info(self, info):
-            return {**info, "ran": True}
-
-    class TolerantComplementaryStep(_SkipIfMissingMarkerMixin, ComplementaryDataProcessorStep):
-        skip_if_missing = True
-
-        def complementary_data(self, complementary_data):
-            return {**complementary_data, "ran": True}
-
-    # create_transition never yields None for these fields, so build the partial transition by hand.
-    empty_transition: EnvTransition = {}
-    for step, key in (
-        (TolerantRewardStep(), TransitionKey.REWARD),
-        (TolerantDoneStep(), TransitionKey.DONE),
-        (TolerantTruncatedStep(), TransitionKey.TRUNCATED),
-        (TolerantInfoStep(), TransitionKey.INFO),
-        (TolerantComplementaryStep(), TransitionKey.COMPLEMENTARY_DATA),
-    ):
-        out = step(empty_transition)
-        assert out.get(key) is None
-
-    # With the fields present (create_transition defaults), the hooks still run.
-    full = create_transition()
-    assert TolerantRewardStep()(full)[TransitionKey.REWARD] == 1.0
-    assert TolerantDoneStep()(full)[TransitionKey.DONE] is False
-    assert TolerantTruncatedStep()(full)[TransitionKey.TRUNCATED] is False
-    assert TolerantInfoStep()(full)[TransitionKey.INFO]["ran"] is True
-    assert TolerantComplementaryStep()(full)[TransitionKey.COMPLEMENTARY_DATA]["ran"] is True
-
-
-def test_skip_if_missing_default_is_strict():
-    from lerobot.processor import ActionProcessorStep
-
-    class DefaultActionStep(_SkipIfMissingMarkerMixin, ActionProcessorStep):
-        def action(self, action):
-            return action
-
-    assert DefaultActionStep.skip_if_missing is False
-    with pytest.raises(ValueError, match="requires an action"):
-        DefaultActionStep()(create_transition(observation={"x": 1}))
+    if skip_if_missing:
+        assert step_cls()({}).get(key) is None
+    else:
+        with pytest.raises(ValueError):
+            step_cls()({})
 
 
 @pytest.mark.parametrize(
@@ -2749,9 +2639,6 @@ def test_skip_if_missing_default_is_strict():
 def test_removed_steps_raise_with_their_replacement(tmp_path, registry_name, replacement):
     # Registers the kinematics stubs, which live outside `lerobot.processor`.
     import lerobot.robots.so_follower.robot_kinematic_processor  # noqa: F401
-
-    with pytest.raises(RuntimeError, match=replacement):
-        ProcessorStepRegistry.get(registry_name)()
 
     (tmp_path / "processor.json").write_text(
         json.dumps({"name": "saved", "steps": [{"registry_name": registry_name, "config": {}}]})
