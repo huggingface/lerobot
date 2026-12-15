@@ -1,6 +1,6 @@
 # SO-101 仿真组交接
 
-[虚实统一接口 V1](../../../docs/DualArmLab/虚实统一接口与数据采集规范-v1.0.md) · [首批实验细则](../../../docs/DualArmLab/README.md) · [训练与部署计划](../../../docs/DualArmLab/协作与部署.md)
+[虚实统一接口 V1](../../../docs/DualArmLab/虚实统一接口与数据采集规范-v1.0.md) · [视觉标定与底座坐标](../../../docs/DualArmLab/视觉标定与机械臂交接.md) · [首批实验细则](../../../docs/DualArmLab/README.md) · [训练与部署计划](../../../docs/DualArmLab/协作与部署.md)
 
 ## 交付目标
 

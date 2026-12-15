@@ -48,6 +48,9 @@ pytestmark = [pytest.mark.dataset, pytest.mark.hardware]
         (so101, "probe"),
         (so101, "calibrate"),
         (so101, "preflight"),
+        (so101, "pose"),
+        (so101, "calibrate-tcp"),
+        (so101, "calibration-check"),
         (so101, "teleoperate"),
         (so101, "video"),
         (so101, "replay"),
@@ -496,6 +499,89 @@ def cli_dir(pair: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pat
 
     monkeypatch.setattr(devices, "SO101Follower", follower)
     return tmp_path / "dualarmlab-logs" / "teleop"
+
+
+@pytest.mark.parametrize("mode", ["once", "watch", "fault", "manual"])
+def test_pose_read_only(
+    pair: tuple, cli_dir: Path, mode: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Even a fault or a cancelled watch must leave torque and both camera streams untouched."""
+    pytest.importorskip("placo")
+    from scripts.DualArmLab import pose
+
+    leader, follower = pair
+    bus = follower.bus
+    bus.write = Mock(side_effect=AssertionError("unexpected register write"))
+    bus.registers["Torque_Enable"] = dict.fromkeys(bus.motors, 1)
+    if mode == "fault":
+        bus.registers["Status"]["wrist_flex"] = 1
+        with pytest.raises(SystemExit, match="1"):
+            so101.main(["pose"])
+        assert "Status" in capsys.readouterr().err
+    elif mode == "manual":
+        with pytest.raises(SystemExit, match="1"):
+            so101.main(["calibrate-tcp", "--kind", "probe", "--collect"])
+        assert "卸力" in capsys.readouterr().err
+    else:
+        monkeypatch.setattr(pose.time, "sleep", Mock(side_effect=KeyboardInterrupt))
+        so101.main(["pose", "--json"] + (["--watch"] if mode == "watch" else []))
+        row = json.loads(capsys.readouterr().out)
+        assert row["source"] == "follower" and row["arm_id"] == follower.config.id
+        assert row["t_state_ns"] > 0 and len(row["servo_calibration_sha256"]) == 64
+        assert row["state"] == [0, 0, 0, 0, 0, 50]
+        assert row["T_base_tcp"] is None and row["T_base_probe"] is None
+    assert not cli_dir.exists()
+    leader.bus.connect.assert_not_called()
+    bus.connect.assert_called_once()
+    bus.write.assert_not_called()
+    bus.sync_write.assert_not_called()
+    bus.enable_torque.assert_not_called()
+    bus.disable_torque.assert_not_called()
+    bus.disconnect.assert_called_once_with(disable_torque=False)
+
+
+def test_collect_pivot_then_probe_with_same_follower(
+    pair: tuple,
+    cli_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Replay a pivot through the real normalization and mock register I/O, including calibration changes."""
+    pytest.importorskip("placo")
+    bus = pair[1].bus
+    fixture = Path(__file__).resolve().parents[2] / "examples/DualArmLab/calibration/pivot.jsonl"
+    values = iter(json.loads(line)["state"] for line in fixture.read_text().splitlines())
+
+    def place_probe(prompt: str) -> str:
+        q = next(values, None)
+        if q is None:
+            return "done"
+        for name, angle in zip(joints.JOINTS, q, strict=True):
+            tick = 1000 + 20 * angle if name == "gripper" else 2000 + angle * 4095 / 360
+            bus.registers["Present_Position"][name] = round(tick)
+        return ""
+
+    monkeypatch.setattr("builtins.input", place_probe)
+    out = tmp_path / "probe.yaml"
+    so101.main(["calibrate-tcp", "--kind", "probe", "--collect", "--output", str(out), "--max-error-mm", "1"])
+    capsys.readouterr()
+    so101.main(["pose", "--json", "--tcp", str(out)])
+    sample = json.loads(capsys.readouterr().out)
+    np.testing.assert_allclose(
+        np.array(sample["T_base_probe"])[:3, 3], [0.30011, -0.05331, 0.08926], atol=0.001
+    )
+    assert sample["tool_offset_id"] and sample["T_base_tcp"] is None
+    monkeypatch.setattr(devices, "calibration_path", lambda arm: fixture)
+    with pytest.raises(SystemExit, match="1"):
+        so101.main(["pose", "--tcp", str(out)])
+    assert "校准版本" in capsys.readouterr().err
+    pair[0].bus.connect.assert_not_called()
+    bus.sync_write.assert_not_called()
+    bus.disable_torque.assert_not_called()
+    bus.enable_torque.assert_not_called()
+    assert bus.disconnect.call_count == 3
+    assert all(call.kwargs == {"disable_torque": False} for call in bus.disconnect.call_args_list)
 
 
 def test_watch_cli(pair: tuple, cli_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:

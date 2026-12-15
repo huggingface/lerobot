@@ -1,0 +1,15 @@
+# 纯合成对算样例，禁止作为真实标定。字段定义见 docs/DualArmLab/视觉标定与机械臂交接.md
+version: 1
+calibration_id: SYNTHETIC-01
+source: synthetic
+camera: wrist
+camera_id: synthetic-wrist-01
+model: opencv_pinhole
+pixel_space: raw
+image_wh: [640, 480]
+K:
+  - [550.0, 0.0, 321.0]
+  - [0.0, 551.0, 240.0]
+  - [0.0, 0.0, 1.0]
+# k1, k2, p1, p2, k3
+D: [-0.1, 0.01, 0.0, 0.0, 0.0]

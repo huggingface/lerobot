@@ -2,7 +2,7 @@
 
 试行版 1.0　2026-12-15 更新　[首批示教与验收记录表](./SO101-首批示教与验收.xlsx)
 
-[统一入口与双摄 A–E 测试](运行与联调.md) · [虚实统一接口 V1](虚实统一接口与数据采集规范-v1.0.md) · [团队分工、ACT 训练与部署](协作与部署.md) · [仿真交接](../../scripts/DualArmLab/sim/README.md)
+[统一入口与双摄 A–E 测试](运行与联调.md) · [视觉标定与机械臂交接](视觉标定与机械臂交接.md) · [虚实统一接口 V1](虚实统一接口与数据采集规范-v1.0.md) · [团队分工、ACT 训练与部署](协作与部署.md) · [仿真交接](../../scripts/DualArmLab/sim/README.md)
 
 **视频中的完整任务**是在浅色桌面上逐个抓取 4 个黑色小方块，每次 1 块，放入同一个白框内。框在整轮中保持静止，已经放进去的方块留在框内。最后核对 4 块都在框内且夹爪已撤离。
 
@@ -114,8 +114,11 @@
 | 工具 | 查看用法 | 说明 |
 |---|---|---|
 | 设备与遥操作 | `python scripts/DualArmLab/so101.py --help` | 在 `dualarmlab` 环境中运行。`check` 只查看配置与路径，`preflight --watch` 只读两臂姿态。 |
+| 从臂位姿与工具偏移 | `python scripts/DualArmLab/so101.py pose --help` | 默认只读从臂。用 `--state` 或 `--motion-log` 离线复算。固定点拟合另用 `calibrate-tcp`。 |
+| 视觉标定核对 | `python scripts/DualArmLab/so101.py calibration-check --help` | [交接文件与验收](视觉标定与机械臂交接.md)。仅离线计算，默认读本机 C01 目录。 |
 | 双摄录像和统计 | `python scripts/DualArmLab/so101.py video --help` | 默认录制两路，`--measure-only` 只测新帧，`--report` 离线分析。`--teleop` 等待人工确认后才启动遥操。 |
 | 标准示教回放 | `python scripts/DualArmLab/so101.py replay --help` | 默认只回读一集动作。真机执行需要 `--execute` 和终端确认。 |
+| ACT 离线质检 | `python scripts/DualArmLab/so101.py dataset-check --help` | [合成样例与 VS Code 命令](ACT离线质检.md)。检查原片归属、布局、裁剪、数据划分和动作窗口。 |
 | ACT 训练 | `python scripts/DualArmLab/so101.py train --help` | 用本地 LeRobotDataset 调用原生训练程序。`--dry-run` 只检查参数与元信息。 |
 | ACT 策略 | `python scripts/DualArmLab/so101.py rollout --help` | 默认合成输入检查。真机运行需要 `--execute --seconds N` 和终端确认。 |
 | 从臂力矩 | `python scripts/DualArmLab/torque.py --help` | 在 `dualarmlab` 环境中运行。无参数会打开面板并读取状态。 |

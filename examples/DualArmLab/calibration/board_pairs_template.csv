@@ -1,0 +1,6 @@
+source,calibration_id,board_id,point_id,board_x_mm,board_y_mm,board_z_mm,base_x_mm,base_y_mm,base_z_mm,u_px,v_px
+real,,,Q01,,,,,,,,
+real,,,Q02,,,,,,,,
+real,,,Q03,,,,,,,,
+real,,,Q04,,,,,,,,
+real,,,Q05,,,,,,,,

@@ -1,0 +1,39 @@
+{
+  "episodes": [
+    {
+      "trial_id": "T01", "batch_id": "S01", "dataset_id": "example/real_train", "episode_index": 0,
+      "source": "real", "split": "train", "cube": "P1", "box": "B1", "status": "合格",
+      "total_frames": 9, "S": 1, "G": 2, "L": 3, "B": 4, "R": 5, "E": 6
+    },
+    {
+      "trial_id": "T02", "batch_id": "S02", "dataset_id": "example/sim_train", "episode_index": 0,
+      "source": "sim", "split": "train", "cube": "P2", "box": "B2", "status": "合格",
+      "total_frames": 7, "S": 0, "G": 1, "L": 2, "B": 4, "R": 5, "E": 6
+    },
+    {
+      "trial_id": "V01", "batch_id": "S03", "dataset_id": "example/real_val", "episode_index": 0,
+      "source": "real", "split": "val", "cube": "P1", "box": "B1", "status": "合格",
+      "total_frames": 10, "S": 2, "G": 3, "L": 4, "B": 5, "R": 6, "E": 7
+    }
+  ],
+  "clips": [
+    {
+      "dataset_id": "example/act_train", "episode_index": 0, "split": "train",
+      "source_dataset_id": "example/real_train", "source_episode_index": 0,
+      "dataset_from_index": 0, "dataset_to_index": 6
+    },
+    {
+      "dataset_id": "example/act_train", "episode_index": 1, "split": "train",
+      "source_dataset_id": "example/sim_train", "source_episode_index": 0,
+      "dataset_from_index": 6, "dataset_to_index": 13
+    },
+    {
+      "dataset_id": "example/act_val", "episode_index": 0, "split": "val",
+      "source_dataset_id": "example/real_val", "source_episode_index": 0,
+      "dataset_from_index": 0, "dataset_to_index": 6
+    }
+  ],
+  "annotations": [
+    {"source_dataset_id": "example/real_train", "source_episode_index": 0, "source_frame_index": 0, "split": "train"}
+  ]
+}
