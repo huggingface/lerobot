@@ -48,7 +48,7 @@ class MoveOutcome(StrEnum):
 
     # Every joint settled within its tolerance of its target.
     REACHED = "reached"
-    # Only gripper joints settled short of their target: the gripper closed on an object.
+    # Only gripper joints stopped short. Contact is possible, but a grasp is unverified.
     CONTACT = "contact"
     # Another joint settled short of its target, or after move_to the end effector stopped short of its goal.
     BLOCKED = "blocked"

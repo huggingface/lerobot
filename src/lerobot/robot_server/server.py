@@ -979,7 +979,7 @@ class RobotServer:
             reason = ", ".join(
                 f"{joint} stopped {abs(error):g} from its target" for joint, error in short.items()
             )
-            # A gripper that stops short has closed on something. Any other joint that does is blocked.
+            # A short gripper move alone cannot confirm a grasp.
             outcome = (
                 MoveOutcome.CONTACT if all("gripper" in joint for joint in short) else MoveOutcome.BLOCKED
             )

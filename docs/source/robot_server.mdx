@@ -125,7 +125,7 @@ A completed move has one of these outcomes:
 | Outcome       | Meaning                                                                                                                                                             |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `reached`     | Every joint stopped within its `tolerance` of the target. After `move_to`, the end effector also stopped within `position_tolerance_m` of its goal.                 |
-| `contact`     | Only the gripper stopped short: it closed on an object.                                                                                                             |
+| `contact`     | Only the gripper stopped short. Verify the grasp separately.                                                                                                        |
 | `blocked`     | Another joint stopped short, or after `move_to` the end effector stopped farther than `position_tolerance_m` from its goal. `reason` says which joints and how far. |
 | `timed_out`   | The robot was still moving when `timeout_s` ran out.                                                                                                                |
 | `episode_end` | The environment ended the episode. New moves are rejected until `end_episode`.                                                                                      |
@@ -154,7 +154,7 @@ The angles mean the same on every arm: `approach_axis` and `closing_axis` in the
 with RobotClient() as robot:
     robot.move_to({"x": 0.25, "y": 0.0, "z": 0.08, "pitch": 90, "yaw": 0}, gripper=100)  # above the cube, open
     robot.move_to({"z": 0.02})  # straight down
-    result = robot.move_to({}, gripper=0)  # close: "contact" if it holds something
+    result = robot.move_to({}, gripper=0)  # close and check the outcome
 ```
 
 The TCP moves in a straight line, at up to `max_linear_velocity`. The server plans every step before anything moves, and rejects the whole move if the target is outside `end_effector_bounds` or any step is out of reach. Each reply carries the end-effector pose, and a completed `move_to` also carries its distance from the goal (`error_m`).

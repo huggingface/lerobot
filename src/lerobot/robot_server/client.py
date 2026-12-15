@@ -172,7 +172,7 @@ class RobotClient:
 
         Returns:
             `dict`: `status` (`completed`, `rejected`, `cancelled` or `fault`) and `reason`. A completed move
-            adds its `outcome`: `reached`, `contact` (the gripper stopped on an object), `blocked`, `timed_out`
+            adds its `outcome`: `reached`, `contact` (only gripper joints stopped short), `blocked`, `timed_out`
             or `episode_end` (the environment ended the episode). A started move adds the measured `state`, the `target`
             held, and the observation's `observation_id`, `timestamp` and `frame_index`.
         """

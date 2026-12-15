@@ -290,6 +290,14 @@ def test_the_so101_follower_example_config_parses(tmp_path):
             MoveOutcome.CONTACT,
             "",
         ),
+        # A joint limit in the stub can produce contact even without an object.
+        (
+            ("a.pos", "gripper.pos"),
+            {"gripper.pos": (-0.5, 10)},
+            {"gripper.pos": -4.0},
+            MoveOutcome.CONTACT,
+            "gripper.pos stopped 3.5",
+        ),
         # A blocked joint is never reported as a grasp, even when the gripper stopped short too.
         (
             ("a.pos", "gripper.pos"),
