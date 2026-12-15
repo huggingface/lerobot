@@ -16,6 +16,7 @@
 
 import json
 import logging
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -555,3 +556,72 @@ def test_direct_init_with_load_vlm_weights_still_loads_backbone(tmp_path):
     cfg = _make_tiny_smolvla_config(meta_dir, load_vlm_weights=True)
     with pytest.raises(OSError):
         SmolVLAPolicy(cfg)
+
+
+@skip_if_package_missing("transformers")
+def test_from_pretrained_complete_checkpoint_avoids_set_default_dtype(tmp_path, monkeypatch):
+    full_dir, meta_dir = _build_tiny_vlm_dirs(tmp_path)
+    source_policy = SmolVLAPolicy(_make_tiny_smolvla_config(full_dir, load_vlm_weights=True))
+    ckpt_dir = tmp_path / "ckpt_no_default_dtype"
+    source_policy.save_pretrained(ckpt_dir)
+
+    cfg = PreTrainedConfig.from_pretrained(ckpt_dir, local_files_only=True)
+    assert isinstance(cfg, SmolVLAConfig)
+    cfg.vlm_model_name = str(meta_dir)
+
+    def _fail_set_default_dtype(_dtype):
+        raise AssertionError("fast-path skeleton build must not mutate torch default dtype")
+
+    monkeypatch.setattr(torch, "set_default_dtype", _fail_set_default_dtype)
+    restored = SmolVLAPolicy.from_pretrained(ckpt_dir, config=cfg, strict=True, local_files_only=True)
+
+    source_policy.eval()
+    _assert_policies_match_exactly(restored, source_policy)
+
+
+@skip_if_package_missing("transformers")
+def test_from_pretrained_concurrent_loads_preserve_dtypes(tmp_path):
+    full_dir, meta_dir = _build_tiny_vlm_dirs(tmp_path)
+    torch.manual_seed(29)
+    source_policy = SmolVLAPolicy(_make_tiny_smolvla_config(full_dir, load_vlm_weights=True))
+    ckpt_dir = tmp_path / "ckpt_concurrent"
+    source_policy.save_pretrained(ckpt_dir)
+
+    serial_cfg = PreTrainedConfig.from_pretrained(ckpt_dir, local_files_only=True)
+    assert isinstance(serial_cfg, SmolVLAConfig)
+    serial_cfg.vlm_model_name = str(meta_dir)
+    reference = SmolVLAPolicy.from_pretrained(ckpt_dir, config=serial_cfg, strict=True, local_files_only=True)
+
+    for _ in range(5):
+        barrier = threading.Barrier(2)
+        loaded: list[SmolVLAPolicy | None] = [None, None]
+        errors: list[BaseException] = []
+
+        def _worker(
+            slot: int,
+            sync: threading.Barrier = barrier,
+            out: list[SmolVLAPolicy | None] = loaded,
+            errs: list[BaseException] = errors,
+        ) -> None:
+            try:
+                worker_cfg = PreTrainedConfig.from_pretrained(ckpt_dir, local_files_only=True)
+                assert isinstance(worker_cfg, SmolVLAConfig)
+                worker_cfg.vlm_model_name = str(meta_dir)
+                sync.wait(timeout=10)
+                out[slot] = SmolVLAPolicy.from_pretrained(
+                    ckpt_dir, config=worker_cfg, strict=True, local_files_only=True
+                )
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errs.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(slot,)) for slot in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert not errors
+        assert torch.get_default_dtype() == torch.float32
+        for policy in loaded:
+            assert policy is not None
+            _assert_policies_match_exactly(policy, reference)
