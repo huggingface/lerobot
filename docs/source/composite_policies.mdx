@@ -6,7 +6,7 @@ Combine existing checkpoints into one robot command: for example, a navigation p
 
 Save the following as `composite.yaml` and replace the placeholder checkpoint paths, robot IP, camera names and channel orders to match your setup.
 
-This template uses LeKiwi channel names. **The current `LeKiwiClient` lacks the required hold support, so rollout rejects it before connecting.** LeKiwi deployment requires a driver hold implementation that stops the base and retains the arm position.
+This template uses LeKiwi channel names. The robot must support hold; `LeKiwiClient` holds by stopping the base and keeping the arm at its last target.
 
 ```yaml
 robot:
@@ -46,8 +46,6 @@ composite:
         observation.images.wrist: observation.images.wrist
 ```
 
-Once the driver supports hold:
-
 ```bash
 lerobot-rollout --config_path=composite.yaml --task="navigate to the table and pick up the cube"
 ```
@@ -64,7 +62,7 @@ Each entry also accepts `revision` and `device`; otherwise it uses the rollout d
 
 Composite rollout supports local synchronous inference with `base`, `sentry`, or `highlight` strategies and scalar float actions. Both policies run sequentially at the shared `fps`, so their combined processing time must fit the control period. Teleoperation, remote/RTC inference, interpolation and planners are not supported.
 
-A failed child or an expired command rejects the entire command, holds the robot and ends the run. `max_observation_age_s` limits observation-read-start to dispatch, but **cannot interrupt a hung model call or detect cached sensor data**. The robot still needs a watchdog and sensor-freshness checks.
+A failed child or an incomplete driver return holds the robot and ends the run. A command older than `max_observation_age_s` (observation-read-start to dispatch) is dropped and the robot holds; the next tick resets both policies and recomputes, so a slow first inference does not end the run. The age limit **cannot interrupt a hung model call or detect cached sensor data**. The robot still needs a watchdog and sensor-freshness checks.
 
 ## Record commands
 

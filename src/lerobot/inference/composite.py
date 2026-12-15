@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 import traceback
@@ -32,6 +33,8 @@ from lerobot.utils.constants import OBS_STATE
 
 from .base import InferenceEngine
 from .sync import SyncInferenceEngine
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -129,7 +132,7 @@ class CompositeInferenceEngine(InferenceEngine):
 
     Calls run sequentially on the control thread at one shared cadence. Child
     SyncInferenceEngines retain their own processors and select_action queues.
-    Deadlines reject late results; they cannot interrupt a blocked model call.
+    A late command is dropped, not dispatched; deadlines cannot interrupt a blocked model call.
     """
 
     def __init__(
@@ -225,15 +228,22 @@ class CompositeInferenceEngine(InferenceEngine):
             self._sampled_at = None
             self._needs_reset = True
             return False
-        if self._sampled_at is not None and time.monotonic() - self._sampled_at > self._max_age:
-            self._failure = "Composite command exceeded max_observation_age_s"
-            return False
-        return True
+        # A late command stays denied until the dispatcher's hold drops it.
+        return not self._late()
 
     def acknowledge_hold(self) -> None:
-        """End a faulted run only after the dispatcher has applied its hold."""
+        """End a faulted run, or drop an undispatched command, once the dispatcher has held."""
         if self.failed:
             self._shutdown.set()
+        elif self._late():
+            # The next capture is then more than max_age after this one, so get_action
+            # resets the children before recomputing (e.g. after a slow first call).
+            logger.warning("Dropped a composite command older than max_observation_age_s")
+            self._sampled_at = None
+            self._result_version = None
+
+    def _late(self) -> bool:
+        return self._sampled_at is not None and time.monotonic() - self._sampled_at > self._max_age
 
     def record_dispatch(self) -> None:
         """Complete this command and permit the next fresh capture."""
@@ -242,6 +252,17 @@ class CompositeInferenceEngine(InferenceEngine):
         # blocking recording save. get_action resets queued child work after a gap.
         self._sampled_at = None
         self._result_version = None
+
+    def applied_action(self, applied: dict) -> dict[str, float] | None:
+        """Return the driver-reported command in robot order, or latch a fault if it is incomplete."""
+        try:
+            action = {key: float(applied[key]) for key in self._order}
+        except (KeyError, TypeError, ValueError):
+            action = None
+        if action is None or not all(math.isfinite(value) for value in action.values()):
+            self._failure = "Robot send_action did not return every action channel as a finite value"
+            return None
+        return action
 
     def get_action(self, obs_frame: dict | None) -> torch.Tensor | None:
         """Return one complete command, or latch a failure for the dispatcher to hold."""

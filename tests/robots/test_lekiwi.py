@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -47,3 +48,21 @@ def test_lekiwi_calibrates_its_arm_by_hand_and_leaves_its_wheels_at_the_whole_en
         for motor in robot.base_motors
     }
     robot.bus.write_calibration.assert_called_once_with(robot.calibration)
+
+
+def test_lekiwi_client_hold_stops_the_base_and_keeps_the_arm():
+    pytest.importorskip("zmq")
+    from lerobot.robots.lekiwi import LeKiwiClient, LeKiwiClientConfig
+
+    robot = LeKiwiClient(LeKiwiClientConfig(remote_ip="localhost", id="kiwi", cameras={}))
+    robot._is_connected = True
+    robot.zmq_cmd_socket = MagicMock()
+    arm = [key for key in robot.action_features if key.endswith(".pos")]
+    with pytest.raises(RuntimeError, match="arm position"):
+        robot.hold()
+
+    robot.last_remote_state = dict.fromkeys(robot.action_features, 1.0)
+    robot.send_action({arm[0]: 5.0, "x.vel": 0.3})
+    robot.hold()
+    sent = json.loads(robot.zmq_cmd_socket.send_string.call_args.args[0])
+    assert sent == {**dict.fromkeys(arm, 1.0), arm[0]: 5.0, "x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}

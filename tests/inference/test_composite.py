@@ -197,35 +197,31 @@ def test_child_failure_never_dispatches_partial_or_cached_action(monkeypatch, ba
     assert run.engine.failed and not run.engine.dispatch_allowed()
 
 
-def test_late_result_is_rejected_and_hold_precedes_shutdown(monkeypatch):
+@pytest.mark.parametrize("stage", ["inference", "robot_processing"])
+def test_late_command_is_dropped_held_then_recomputed_from_a_fresh_capture(monkeypatch, stage):
     run = setup(monkeypatch)
+    late = {"pending": True}
 
-    def late(_):
-        run.clock.now += 0.6
-        return torch.tensor([[11.0, 22.0]])
+    def slow_once(value):
+        if late.pop("pending", False):
+            run.clock.now += 0.6
+        return value
 
-    run.policies[1].output = late
-    run.wrapper.hold.side_effect = lambda: (
-        pytest.fail("shutdown before hold") if run.shutdown.is_set() else None
-    )
+    if stage == "inference":
+        run.components[1][0]._postprocessor.transform = slow_once
+    else:
+        run.ctx.processors.robot_action_processor = lambda pair: slow_once(pair[0])
     assert tick(run) is None
     run.wrapper.send_action.assert_not_called()
     run.wrapper.hold.assert_called_once()
-    assert run.shutdown.is_set()
-    assert "max_observation_age_s" in run.engine.failure_traceback
+    assert not run.engine.failed and not run.shutdown.is_set()
 
-
-def test_deadline_is_checked_again_after_robot_processing(monkeypatch):
-    run = setup(monkeypatch)
-
-    def slow_processor(pair):
-        run.clock.now += 0.6
-        return pair[0]
-
-    run.ctx.processors.robot_action_processor = slow_processor
-    assert tick(run) is None
-    run.wrapper.send_action.assert_not_called()
-    assert run.engine.failed
+    run.clock.capture = run.clock.now
+    assert transition_to_robot_action(tick(run)) == pytest.approx(
+        {"arm.b.pos": 22, "x.vel": 0.2, "arm.a.pos": 11}
+    )
+    # The capture gap after a dropped command resets both children before recomputing.
+    assert [policy.resets for policy in run.policies] == [2, 2]
 
 
 def test_episode_task_pause_and_recording_gap_reset_both_children(monkeypatch):
@@ -463,7 +459,7 @@ def test_context_loads_separate_checkpoints_before_connection(monkeypatch, stage
 
 def test_recording_uses_complete_driver_command_after_processing_and_clipping(monkeypatch):
     run = setup(monkeypatch)
-    run.ctx.data.record_applied_action = True
+    run.ctx.data.applied_action = run.engine.applied_action
     run.ctx.processors.robot_action_processor = lambda pair: {
         key: value * 2 for key, value in pair[0].items()
     }
@@ -474,6 +470,13 @@ def test_recording_uses_complete_driver_command_after_processing_and_clipping(mo
     assert run.wrapper.send_action.call_args.args[0]["x.vel"] == pytest.approx(0.4)
     frame = build_dataset_frame(run.ctx.data.dataset_features, command, "action")
     np.testing.assert_allclose(frame["action"], [44, 0.1, 22])
+
+    # An incomplete driver return latches a fault: the next tick holds and ends the run.
+    run.wrapper.send_action.side_effect = lambda action: {"x.vel": 0.1}
+    assert tick(run) is None and run.engine.failed
+    assert tick(run) is None
+    run.wrapper.hold.assert_called_once()
+    assert run.shutdown.is_set()
 
 
 def test_relative_child_keeps_its_anchor_while_its_chunk_drains(monkeypatch):

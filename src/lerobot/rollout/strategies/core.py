@@ -528,7 +528,7 @@ def send_next_action(
     ticks rather than as loop-body time.
 
     Returns the step as a transition: the canonical action dict (or the driver-reported
-    command when ``record_applied_action`` is enabled), plus the policy's prediction.
+    command when ``applied_action`` is set), plus the policy's prediction.
     ``None`` while waiting or faulted. A supported hold command may still have been sent.
     """
     engine = ctx.policy.inference
@@ -562,18 +562,18 @@ def send_next_action(
     action_dict = {k: interp[i].item() for i, k in enumerate(ordered_keys)}
     with section("send"):
         processed = ctx.processors.robot_action_processor((action_dict, obs_raw))
-        record_applied = getattr(ctx.data, "record_applied_action", False)
+        applied_action = getattr(ctx.data, "applied_action", None)
+        recorded: dict[str, float] | None = action_dict
 
         def send() -> None:
-            nonlocal action_dict
+            nonlocal recorded
             applied = wrapper.send_action(processed)
-            if record_applied:
-                # Drivers may include auxiliary fields; the recorded vector follows
-                # the complete autonomous ownership order, after clipping/processing.
-                action_dict = {key: float(applied[key]) for key in ordered_keys}
-                if not all(math.isfinite(value) for value in action_dict.values()):
-                    raise ValueError("Robot returned a non-finite applied action")
+            if applied_action is not None:
+                # The command already reached the robot: an incomplete return latches a
+                # fault, so the next tick holds and ends the run instead of raising here.
+                recorded = applied_action(applied)
 
-        if not commit_action(engine, interpolator, send, hold=hold):
+        if not commit_action(engine, interpolator, send, hold=hold) or recorded is None:
             return None
+        action_dict = recorded
     return create_transition(action=action_dict, prediction=predictions[-1] if predictions else None)

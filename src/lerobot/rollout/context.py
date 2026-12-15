@@ -259,7 +259,7 @@ class DatasetContext:
     hw_features: dict = field(default_factory=dict)
     ordered_action_keys: list[str] = field(default_factory=list)
     # Composite rollouts record the complete driver-reported command after robot-side processing.
-    record_applied_action: bool = False
+    applied_action: Callable[[dict], dict[str, float] | None] | None = None
 
 
 @dataclass
@@ -807,7 +807,7 @@ def build_composite_rollout_context(
                 features,
                 hw_to_dataset_features(observation_hw, "observation"),
                 list(action_hw),
-                record_applied_action=True,
+                applied_action=inference.applied_action,
             ),
         )
     except BaseException:
