@@ -328,10 +328,17 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
     ) -> T:
         """Load a checkpoint, checking keys after all shards and load-state hooks have run.
 
-        The default streams one shard at a time. Custom loaders can inspect the whole
-        checkpoint through its keys, shapes and tensors without creating a temporary file.
+        The default streams one shard at a time, onto the device the model's parameters are on:
+        `from_pretrained` moves the policy to `map_location` afterwards. Loading on the GPU first would
+        keep a wider checkpoint's size (fp32 weights for a bf16 policy) reserved there. Custom loaders
+        can inspect the whole checkpoint through its keys, shapes and tensors without creating a
+        temporary file.
         """
-        device = resolve_safetensors_device(map_location)
+        param = next(model.parameters(), None)
+        if param is not None and param.device.type != "meta":
+            device = str(param.device)
+        else:
+            device = resolve_safetensors_device(map_location)
         if len(checkpoint.files) == 1:
             missing_keys, unexpected_keys = load_model_as_safetensor(
                 model, str(checkpoint.files[0]), strict=strict, device=device

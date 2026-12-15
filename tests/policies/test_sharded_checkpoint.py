@@ -20,6 +20,7 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
+from lerobot.policies import pretrained
 from lerobot.policies.checkpoint import SafetensorsCheckpoint, safetensors_shard_names
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.utils import rename_legacy_vision_model_keys
@@ -81,6 +82,55 @@ def test_strict_load_rejects_unexpected_keys(tmp_path):
     files = write_shards(tmp_path, model.state_dict(), {"extra": torch.ones(1)})
     with pytest.raises(RuntimeError, match="unexpected keys.*extra"):
         PreTrainedPolicy._load_weight_files(model, files, "cpu", True)
+
+
+@pytest.mark.parametrize("shards", [1, 2])
+def test_load_keeps_weights_on_the_model_device(tmp_path, shards):
+    # An fp32 checkpoint for a bf16 model built on the CPU, loaded for another device: `from_pretrained` moves the
+    # policy afterwards. Without CUDA, loading on "cuda" first would raise.
+    model = nn.Linear(64, 64).to(torch.bfloat16)
+    state = {"weight": torch.ones(64, 64), "bias": torch.ones(64)}
+    files = write_shards(
+        tmp_path, *([state] if shards == 1 else [{"weight": state["weight"]}, {"bias": state["bias"]}])
+    )
+    PreTrainedPolicy._load_weight_files(model, files, "cuda", True)
+    assert model.weight.device.type == "cpu"
+    assert torch.equal(model.weight, torch.ones(64, 64, dtype=torch.bfloat16))
+
+
+def buffers_only():
+    model = nn.Module()
+    model.register_buffer("a", torch.zeros(1))
+    return model
+
+
+@pytest.mark.parametrize("shards", [1, 2])
+@pytest.mark.parametrize(
+    "make_model, expected",
+    [
+        (lambda: nn.Linear(2, 2), "cpu"),  # the first parameter's device, whatever map_location says
+        (buffers_only, "cuda:1"),  # no parameter: map_location
+        (lambda: nn.Linear(2, 2, device="meta"), "cuda:1"),  # parameters not allocated yet: map_location
+    ],
+)
+def test_load_device_is_the_first_parameters_else_map_location(
+    tmp_path, monkeypatch, shards, make_model, expected
+):
+    devices = []
+
+    def load_model(model, filename, strict, device):
+        devices.append(device)
+        return [], []
+
+    def load_file(filename, device):
+        devices.append(device)
+        return {}
+
+    monkeypatch.setattr(pretrained, "load_model_as_safetensor", load_model)
+    monkeypatch.setattr(pretrained, "load_file", load_file)
+    files = write_shards(tmp_path, *[{"a": torch.ones(1)} for _ in range(shards)])
+    PreTrainedPolicy._load_weight_files(make_model(), files, "cuda:1", False)
+    assert devices == [expected] * shards
 
 
 def test_checkpoint_reader_inspects_and_loads_all_shards(tmp_path):
