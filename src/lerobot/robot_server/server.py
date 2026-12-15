@@ -199,6 +199,20 @@ def _rejected(reason: str) -> dict[str, Any]:
     return {"status": MoveStatus.REJECTED, "reason": reason}
 
 
+@dataclass
+class _ActiveMove:
+    """One accepted command, including the query that receives its final reply."""
+
+    query: PendingQuery
+    request: Envelope
+    trajectory: list[dict[str, float]] = field(default_factory=list)
+    deadline: float = 0.0
+    goal: dict[str, float] | None = None
+    still_steps: int = 0
+    run_steps_left: int | None = None
+    run_steps: int = 0
+
+
 class RobotServer:
     """Serve one robot. Only the thread running `serve` touches the robot and the dataset.
 
@@ -256,18 +270,7 @@ class RobotServer:
         # so a request ID reused with other arguments is refused instead of answered with another request's reply.
         self._replies: OrderedDict[tuple[str, str], Envelope] = OrderedDict()
         self._requests: OrderedDict[tuple[str, str], str] = OrderedDict()
-        # The active move: its waiting query and the trajectory points not yet sent.
-        self._move_query: PendingQuery | None = None
-        self._move_request: Envelope | None = None
-        self._trajectory: list[dict[str, float]] = []
-        # Monotonic deadline for the robot to settle once the trajectory is sent.
-        self._move_deadline = 0.0
-        self._still_steps = 0
-        # Pose the active move_to aims for, to report the final error.
-        self._move_goal: dict[str, float] | None = None
-        # Steps the policy run has left and has run. None when no policy runs.
-        self._run_steps_left: int | None = None
-        self._run_steps = 0
+        self._move: _ActiveMove | None = None
         # Task and ID of the active episode. Its last frame waits for the verdict before it is added.
         self._task: str | None = None
         self._episode_id: str | None = None
@@ -324,7 +327,7 @@ class RobotServer:
                         self._reply(pending)
                 self._watch_client()
                 # A sim waits for the client: nothing is sent, observed or recorded between moves.
-                waiting = self.waits_for_client and self._move_query is None
+                waiting = self.waits_for_client and self._move is None
                 if self._session_id and self.fault is None and not waiting:
                     self._step()
                 next_step += period
@@ -511,27 +514,28 @@ class RobotServer:
             previous = self._state() if self._observation else None
             if not self.waits_for_client:
                 self._observe()  # a real robot kept moving since the last step
-            running = self._run_steps_left is not None
+            move = self._move
+            running = move is not None and move.run_steps_left is not None
             if episode_ended(self.robot):
                 # The sim ignores actions until the next episode: send and record nothing.
                 outcome = RunOutcome.EPISODE_END if running else MoveOutcome.EPISODE_END
                 self._end_move({"status": MoveStatus.COMPLETED, "outcome": outcome, "reason": _EPISODE_ENDED})
                 return
             # Trajectory fully sent: wait for the robot to settle on its last point.
-            settling = self._move_query is not None and not self._trajectory and not running
+            settling = move is not None and not move.trajectory and not running
             held = self._target
             if running:
                 self._target = self._policy_target()
-            elif self._trajectory:
-                self._target = self._trajectory.pop(0)
+            elif move is not None and move.trajectory:
+                self._target = move.trajectory.pop(0)
             self._check_target(self._target, held)
             sent = self.robot.send_action(dict(self._target))
             self._sent = dict(sent)
             if self._task is not None and self.dataset is not None:
                 self._record(self.dataset, self._task, sent)
-            if self._run_steps_left is not None:
-                self._run_steps += 1
-                self._run_steps_left -= 1
+            if move is not None and move.run_steps_left is not None:
+                move.run_steps += 1
+                move.run_steps_left -= 1
             if self.waits_for_client:
                 # The state this action produced. It is not recorded: a frame pairs an observation with the
                 # action sent after it, and after the last action of an episode there is none.
@@ -543,12 +547,12 @@ class RobotServer:
                         {"status": MoveStatus.COMPLETED, "outcome": outcome, "reason": _EPISODE_ENDED}
                     )
                     return
-            if running and self._run_steps_left == 0:
+            if move is not None and move.run_steps_left == 0:
                 self._end_move(
                     {"status": MoveStatus.COMPLETED, "outcome": RunOutcome.TIME_LIMIT, "reason": ""}
                 )
-            if settling and previous is not None:
-                result = self._settle(previous)
+            if move is not None and settling and previous is not None:
+                result = self._settle(move, previous)
                 if result is not None:
                     # After recording, so the reply names the saved frame.
                     self._end_move({"status": MoveStatus.COMPLETED, **result})
@@ -690,12 +694,12 @@ class RobotServer:
         if key in self._replies:
             self._send(pending, self._replies[key])
             return True
-        move = self._move_request
-        if move is not None and self._move_query is not None and (move.session_id, move.request_id) == key:
+        move = self._move
+        if move is not None and (move.request.session_id, move.request.request_id) == key:
             # The move answers the latest copy of its request: the client stopped waiting for the earlier one.
-            self._move_query.drop()
+            move.query.drop()
             pending.deadline = math.inf
-            self._move_query = pending
+            move.query = pending
             return True
         return False
 
@@ -729,18 +733,19 @@ class RobotServer:
                 "move_to": self._start_move_to,
                 "run_policy": self._start_run,
             }
-            result = self._stale_plan(body.get("observation_id")) or start[operation](body)
+            move = _ActiveMove(pending, message)
+            result = self._stale_plan(body.get("observation_id")) or start[operation](body, move)
             if result is not None:
                 return message.reply(MessageType.ACK, result)
             # A sim may step slower than real time: the reply waits for the move's last step, and the client's
             # own deadline bounds how long it waits.
             pending.deadline = math.inf
-            self._move_query, self._move_request = pending, message
+            self._move = move
             return None
         if operation == "observe":
             return message.reply(MessageType.ACK, self._observation_reply(body.get("cameras")))
         if operation == "stop":
-            moving = self._move_query is not None
+            moving = self._move is not None
             self._end_move({"status": MoveStatus.CANCELLED, "reason": "Stopped by the client"})
             # A move planned on what the robot saw before the stop must not run after it.
             self._observe()
@@ -796,7 +801,7 @@ class RobotServer:
             "target": dict(self._target),
             "sent": dict(self._sent),
             "images": {camera: self._observation[camera] for camera in cameras},
-            "moving": self._move_query is not None,
+            "moving": self._move is not None,
             **self._observation_ref(),
         }
         if self.planner is not None:
@@ -830,13 +835,13 @@ class RobotServer:
             return {"status": MoveStatus.FAULT, "reason": self.fault}
         if episode_ended(self.robot):
             return _rejected(_EPISODE_ENDED)
-        if self._move_query is not None:
+        if self._move is not None:
             return _rejected("Another move or policy run is executing: stop it or wait for its result")
         if not isinstance(timeout_s, int | float) or not 0 < timeout_s <= self.config.max_move_s:
             return _rejected(f"{name} must be in (0, {self.config.max_move_s:g}]")
         return None
 
-    def _start_move_joints(self, body: dict[str, Any]) -> dict[str, Any] | None:
+    def _start_move_joints(self, body: dict[str, Any], move: _ActiveMove) -> dict[str, Any] | None:
         """Start a joint move. Return the result if it is rejected, or None once it starts."""
         targets, timeout_s = body.get("targets"), body.get("timeout_s", self.config.max_move_s)
         rejection = self._move_rejection(timeout_s)
@@ -865,9 +870,9 @@ class RobotServer:
             {j: start[j] + (goal[j] - start[j]) * step / steps for j in self.joints}
             for step in range(1, steps + 1)
         ]
-        return self._begin_move(trajectory, timeout_s)
+        return self._begin_move(move, trajectory, timeout_s)
 
-    def _start_move_to(self, body: dict[str, Any]) -> dict[str, Any] | None:
+    def _start_move_to(self, body: dict[str, Any], move: _ActiveMove) -> dict[str, Any] | None:
         """Start a straight-line end-effector move. Return the result if it is rejected, or None once it starts."""
         targets, gripper = body.get("targets", {}), body.get("gripper")
         timeout_s = body.get("timeout_s", self.config.max_move_s)
@@ -923,9 +928,9 @@ class RobotServer:
             if min(values) < limit.min - 1e-6 or max(values) > limit.max + 1e-6:
                 return _rejected(f"The move needs {joint} outside its limit [{limit.min:g}, {limit.max:g}]")
         goal = {**self.planner.pose(self._target), **targets}
-        return self._begin_move(trajectory, timeout_s, goal)
+        return self._begin_move(move, trajectory, timeout_s, goal)
 
-    def _start_run(self, body: dict[str, Any]) -> dict[str, Any] | None:
+    def _start_run(self, body: dict[str, Any], move: _ActiveMove) -> dict[str, Any] | None:
         """Start a policy run. Return the result if it is rejected, or None once it starts."""
         instruction = body.get("instruction") or self._task
         max_s = body.get("max_s", self.config.max_move_s)
@@ -939,23 +944,25 @@ class RobotServer:
         # Every run starts from a fresh policy: nothing queued by an earlier run is sent.
         self.policy.reset()
         self.policy.set_task(instruction)
-        self._run_steps_left = max(1, round(max_s * self.config.fps))
-        self._run_steps = 0
+        move.run_steps_left = max(1, round(max_s * self.config.fps))
         return None
 
     def _begin_move(
-        self, trajectory: list[dict[str, float]], timeout_s: float, goal: dict[str, float] | None = None
+        self,
+        move: _ActiveMove,
+        trajectory: list[dict[str, float]],
+        timeout_s: float,
+        goal: dict[str, float] | None = None,
     ) -> dict[str, Any] | None:
         """Start sending `trajectory`, one point per step, unless it is longer than `timeout_s`."""
         if len(trajectory) / self.config.fps > timeout_s:
             return _too_long(len(trajectory) / self.config.fps)
-        self._trajectory = trajectory
-        self._move_goal = goal
-        self._move_deadline = time.monotonic() + timeout_s
-        self._still_steps = 0
+        move.trajectory = trajectory
+        move.goal = goal
+        move.deadline = time.monotonic() + timeout_s
         return None
 
-    def _settle(self, previous: dict[str, float]) -> dict[str, Any] | None:
+    def _settle(self, move: _ActiveMove, previous: dict[str, float]) -> dict[str, Any] | None:
         """Return the move outcome once the robot has settled or time is up, else None."""
         state = self._state()
         moving = [
@@ -964,17 +971,17 @@ class RobotServer:
             if abs(state[joint] - previous[joint]) * self.config.fps
             > _STILL_FRACTION * self.config.limits[joint].max_velocity
         ]
-        self._still_steps = 0 if moving else self._still_steps + 1
-        if self._still_steps >= _STILL_STEPS:
+        move.still_steps = 0 if moving else move.still_steps + 1
+        if move.still_steps >= _STILL_STEPS:
             short = {
                 joint: state[joint] - self._target[joint]
                 for joint in self.joints
                 if abs(state[joint] - self._target[joint]) > self.config.limits[joint].tolerance
             }
-            if not short and self._move_goal is not None and self.planner is not None:
+            if not short and move.goal is not None and self.planner is not None:
                 # Joints a little short of their targets can leave the end effector far from its goal.
                 pose = self.planner.pose(state)
-                error = math.dist([pose[d] for d in "xyz"], [self._move_goal[d] for d in "xyz"])
+                error = math.dist([pose[d] for d in "xyz"], [move.goal[d] for d in "xyz"])
                 if error > self.planner.config.position_tolerance_m:
                     reason = f"The end effector stopped {error * 1000:.0f} mm from its target"
                     return {"outcome": MoveOutcome.BLOCKED, "reason": reason}
@@ -988,7 +995,7 @@ class RobotServer:
                 MoveOutcome.CONTACT if all("gripper" in joint for joint in short) else MoveOutcome.BLOCKED
             )
             return {"outcome": outcome, "reason": reason}
-        if time.monotonic() >= self._move_deadline:
+        if time.monotonic() >= move.deadline:
             return {
                 "outcome": MoveOutcome.TIMED_OUT,
                 "reason": f"Still moving when timeout_s ran out: {moving}",
@@ -997,14 +1004,12 @@ class RobotServer:
 
     def _end_move(self, result: dict[str, Any]) -> None:
         """End the active move, if any. The robot holds the last target sent."""
-        query, request, goal = self._move_query, self._move_request, self._move_goal
-        steps = self._run_steps if self._run_steps_left is not None else None
-        self._move_query, self._move_request, self._trajectory, self._move_goal = None, None, [], None
-        self._run_steps_left = None
-        if query is None or request is None:
+        move, self._move = self._move, None
+        if move is None:
             return
-        if steps is not None:
-            result = {**result, "steps": steps}
+        query, request, goal = move.query, move.request, move.goal
+        if move.run_steps_left is not None:
+            result = {**result, "steps": move.run_steps}
         if self._observation:
             result = {
                 **result,
@@ -1077,7 +1082,7 @@ class RobotServer:
             )
         if self._task is not None:
             raise ProtocolError(ErrorCode.BUSY, "An episode is active: end it first")
-        if self._move_query is not None:
+        if self._move is not None:
             raise ProtocolError(
                 ErrorCode.BUSY, "A move or policy run is executing: stop it or wait for its result"
             )
@@ -1152,7 +1157,7 @@ class RobotServer:
                 ErrorCode.MALFORMED, "end_episode needs the episode_id that start_episode returned"
             )
         if self._task is not None and episode_id == self._episode_id:
-            if self._move_query is not None:
+            if self._move is not None:
                 raise ProtocolError(
                     ErrorCode.BUSY, "A move or policy run is executing: stop it or wait for its result"
                 )
