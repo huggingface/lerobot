@@ -208,6 +208,7 @@ unitree_g1 = [
 # Seeed Studio reBot B601 follower (motorbridge / CAN) + StarArm102 / reBot Arm 102
 # leader (motorbridge-smart-servo / FashionStar UART servos).
 rebot = ["lerobot[motorbridge-dep]", "lerobot[motorbridge-smart-servo-dep]"]
+metal = ["lerobot[motorbridge-dep]", "lerobot[placo-dep]"]
 yam = [
     "lerobot[motorbridge-dep]",
     "lerobot[placo-dep]",
@@ -353,6 +354,7 @@ all = [
     "lerobot[openarms]",
     "lerobot[rebot]",
     "lerobot[yam]",
+    "lerobot[metal]",
     "lerobot[kinematics]",
     "lerobot[intelrealsense]",
     "lerobot[diffusion]",
