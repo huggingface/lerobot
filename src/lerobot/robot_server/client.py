@@ -64,8 +64,8 @@ class RobotClient:
             name (`str`, *optional*, defaults to `"robot"`):
                 Name the server serves its robot under.
             timeout_s (`float`, *optional*, defaults to `10`):
-                Time limit of each request other than a move, and extra time a move's reply may take after its
-                own `timeout_s`.
+                Time limit of each request other than a move or policy run, and the extra time their reply may
+                take by default: see their `reply_timeout_s`.
             zenoh_config_path (`str`, *optional*):
                 Zenoh JSON5 file with TLS and access-control settings.
             max_payload_bytes (`int`, *optional*, defaults to `DEFAULT_MAX_PAYLOAD_BYTES`):
@@ -146,7 +146,11 @@ class RobotClient:
         return self._session_request("observe", {"cameras": cameras})
 
     def move_joints(
-        self, targets: dict[str, float], timeout_s: float = 10, observation_id: int | None = None
+        self,
+        targets: dict[str, float],
+        timeout_s: float = 10,
+        observation_id: int | None = None,
+        reply_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Move the joints to `targets` and return how the move ended.
 
@@ -161,6 +165,10 @@ class RobotClient:
             observation_id (`int`, *optional*):
                 The observation the move was planned on. The server rejects the move if a stop or reset came
                 after that observation, so a plan made before `stop` never runs after it.
+            reply_timeout_s (`float`, *optional*):
+                Longest to wait for the reply, in wall-clock seconds. Defaults to `timeout_s` plus the client's
+                `timeout_s`. A sim steps as fast as it can render, record and run a policy, often slower than real
+                time, so give it the wall time its steps take. On a timeout the move may still run: call `stop`.
 
         Returns:
             `dict`: `status` (`completed`, `rejected`, `cancelled` or `fault`) and `reason`. A completed move
@@ -171,7 +179,7 @@ class RobotClient:
         return self._session_request(
             "move_joints",
             {"targets": targets, "timeout_s": timeout_s, "observation_id": observation_id},
-            timeout=timeout_s + self.timeout_s,
+            timeout=reply_timeout_s or timeout_s + self.timeout_s,
         )
 
     def move_to(
@@ -180,6 +188,7 @@ class RobotClient:
         gripper: float | None = None,
         timeout_s: float = 10,
         observation_id: int | None = None,
+        reply_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Move the end effector in a straight line to a pose, and return how the move ended.
 
@@ -199,6 +208,10 @@ class RobotClient:
             observation_id (`int`, *optional*):
                 The observation the move was planned on. The server rejects the move if a stop or reset came
                 after that observation, so a plan made before `stop` never runs after it.
+            reply_timeout_s (`float`, *optional*):
+                Longest to wait for the reply, in wall-clock seconds. Defaults to `timeout_s` plus the client's
+                `timeout_s`. A sim steps as fast as it can render, record and run a policy, often slower than real
+                time, so give it the wall time its steps take. On a timeout the move may still run: call `stop`.
 
         Returns:
             `dict`: As `move_joints`, plus the end-effector pose reached (`end_effector`) and its distance from
@@ -213,11 +226,15 @@ class RobotClient:
                 "timeout_s": timeout_s,
                 "observation_id": observation_id,
             },
-            timeout=timeout_s + self.timeout_s,
+            timeout=reply_timeout_s or timeout_s + self.timeout_s,
         )
 
     def run_policy(
-        self, instruction: str | None = None, max_s: float = 10, observation_id: int | None = None
+        self,
+        instruction: str | None = None,
+        max_s: float = 10,
+        observation_id: int | None = None,
+        reply_timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Run the server's policy for up to `max_s`, and return how the run ended.
 
@@ -228,10 +245,15 @@ class RobotClient:
             instruction (`str`, *optional*):
                 What the policy is asked to do. Defaults to the active episode's task.
             max_s (`float`, *optional*, defaults to `10`):
-                Longest the run may take, in seconds at the server's control rate.
+                Longest the run may take, in control steps at the server's rate: `max_s × fps` steps, however
+                long each takes.
             observation_id (`int`, *optional*):
                 The observation the run was decided on. The server rejects the run if a stop or reset came
                 after that observation, as for a move.
+            reply_timeout_s (`float`, *optional*):
+                Longest to wait for the reply, in wall-clock seconds. Defaults to `max_s` plus the client's
+                `timeout_s`. A sim steps as fast as it can render, record and run a policy, often slower than real
+                time, so give it the wall time its steps take. On a timeout the run may go on: call `stop`.
 
         Returns:
             `dict`: The `status`, and for a completed run its `outcome` (`time_limit`, or `episode_end` when the
@@ -240,7 +262,7 @@ class RobotClient:
         return self._session_request(
             "run_policy",
             {"instruction": instruction, "max_s": max_s, "observation_id": observation_id},
-            timeout=max_s + self.timeout_s,
+            timeout=reply_timeout_s or max_s + self.timeout_s,
         )
 
     def stop(self) -> dict[str, Any]:

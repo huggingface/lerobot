@@ -84,7 +84,8 @@ _REMEMBERED_REPLIES = 128
 # The robot has settled when every joint moves slower than this fraction of its max_velocity for this many steps.
 _STILL_FRACTION = 0.05
 _STILL_STEPS = 3
-# Extra time a move's reply may take after the move, e.g. while an episode is saved.
+# Extra time past max_move_s a request's reply may take, e.g. while an episode is saved. A move's reply waits for
+# the move instead, however long its steps take.
 _MOVE_REPLY_MARGIN_S = 30.0
 _EPISODE_ENDED = "The episode has ended: call end_episode, then start_episode for a new one"
 
@@ -686,8 +687,11 @@ class RobotServer:
             self._send(pending, self._replies[key])
             return True
         move = self._move_request
-        if move is not None and (move.session_id, move.request_id) == key:
-            self._move_query = pending  # the move answers the latest copy of its request
+        if move is not None and self._move_query is not None and (move.session_id, move.request_id) == key:
+            # The move answers the latest copy of its request: the client stopped waiting for the earlier one.
+            self._move_query.drop()
+            pending.deadline = math.inf
+            self._move_query = pending
             return True
         return False
 
@@ -724,6 +728,9 @@ class RobotServer:
             result = self._stale_plan(body.get("observation_id")) or start[operation](body)
             if result is not None:
                 return message.reply(MessageType.ACK, result)
+            # A sim may step slower than real time: the reply waits for the move's last step, and the client's
+            # own deadline bounds how long it waits.
+            pending.deadline = math.inf
             self._move_query, self._move_request = pending, message
             return None
         if operation == "observe":

@@ -231,7 +231,7 @@ The shutdown steps run in nested `finally` blocks, so a failure in one still run
 - **Instance and session IDs.** The instance ID changes at every start, so a client from before a restart gets `STALE`. Every session operation checks the session ID.
 - **Request IDs.** The server keeps the last 128 replies by session and request ID, and resends a reply when a request repeats. It also keeps a digest of each request's key and body, and refuses (`MALFORMED`) a request ID sent again with other arguments. A repeat of the active move's request takes over its pending query. `RobotClient` makes a new ID for every call and never retries, so today this protects only other clients that resend.
 - **Errors versus results.** A malformed or refused request is a `ProtocolError` (`STALE`, `BUSY`, `MALFORMED`, `INCOMPATIBLE`, `UNSUPPORTED`, `EXECUTION`), which the client raises. A move's `rejected`, `cancelled` and `fault` are results, returned as data.
-- **Timeouts.** The move queryable allows `max_move_s` plus 30 s for a reply, so it covers settling and saving the episode.
+- **Timeouts.** A request's reply may take `max_move_s` plus 30 s, which covers saving an episode. A move or policy run replies after its last step, however long its steps take: a sim steps slower than real time while it renders, records or runs a policy. The client bounds that wait with `reply_timeout_s`, in wall-clock seconds, by default the move's `timeout_s` or the run's `max_s` plus its own `timeout_s`. After a timeout the move may still run: `stop` ends it.
 - **Payloads.** Messages are capped at 32 MiB by default. Camera images travel uncompressed.
 - **Security.** The server listens on `tcp/127.0.0.1:7450` by default. TLS and access control come from a Zenoh configuration file.
 
