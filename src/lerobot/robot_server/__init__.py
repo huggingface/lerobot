@@ -19,6 +19,35 @@ drives the robot with; it needs only the ``remote`` extra, not torch.
 """
 
 from .client import RobotClient
-from .protocol import DEFAULT_ENDPOINT, MoveOutcome, MoveStatus, RunOutcome
+from .protocol import (
+    DEFAULT_ENDPOINT,
+    CheckResult,
+    EpisodeResult,
+    EpisodeStart,
+    MoveOutcome,
+    MoveResult,
+    MoveStatus,
+    Observation,
+    PolicyResult,
+    RobotDescriptor,
+    RunOutcome,
+    StopResult,
+    Verdict,
+)
 
-__all__ = ["DEFAULT_ENDPOINT", "MoveOutcome", "MoveStatus", "RobotClient", "RunOutcome"]
+__all__ = [
+    "DEFAULT_ENDPOINT",
+    "CheckResult",
+    "EpisodeResult",
+    "EpisodeStart",
+    "MoveOutcome",
+    "MoveResult",
+    "MoveStatus",
+    "Observation",
+    "PolicyResult",
+    "RobotClient",
+    "RobotDescriptor",
+    "RunOutcome",
+    "StopResult",
+    "Verdict",
+]

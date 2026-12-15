@@ -18,6 +18,7 @@ Keys carry the protocol version, so a client and a server of different versions 
 """
 
 from enum import StrEnum
+from typing import Any, Literal, NotRequired, TypedDict
 
 from lerobot.transport.protocol import validate_segment
 
@@ -65,6 +66,137 @@ class RunOutcome(StrEnum):
     TIME_LIMIT = "time_limit"
     # The environment ended the episode: the task succeeded, failed for good or ran out of steps.
     EPISODE_END = "episode_end"
+
+
+class PolicyDescriptor(TypedDict):
+    """Identify the policy loaded by the server."""
+
+    type: str
+    path: str
+    revision: str | None
+
+
+class EndEffectorDescriptor(TypedDict):
+    """Describe the pose dimensions and limits accepted by `move_to`."""
+
+    dimensions: list[str]
+    gripper: str | None
+    end_effector_bounds: dict[str, list[float]]
+    max_linear_velocity: float
+    max_angular_velocity: float
+    position_tolerance_m: float
+
+
+class RobotDescriptor(TypedDict):
+    """Capabilities advertised by a connected server."""
+
+    name: str
+    instance_id: str
+    protocol_version: int
+    robot_type: str
+    fps: int
+    joints: list[str]
+    cameras: dict[str, list[int]]
+    limits: dict[str, dict[str, float]]
+    max_move_s: float
+    waits_for_client: bool
+    records_episodes: bool
+    task_id: str | None
+    end_effector: EndEffectorDescriptor | None
+    policy: PolicyDescriptor | None
+
+
+class ObservationRef(TypedDict):
+    """Link a command to its observation and optional dataset frame."""
+
+    observation_id: int
+    timestamp: float
+    frame_index: int | None
+
+
+class Observation(ObservationRef):
+    """Measured state, held target and requested camera frames."""
+
+    state: dict[str, float]
+    target: dict[str, float]
+    sent: dict[str, Any]
+    images: dict[str, Any]
+    moving: bool
+    end_effector: NotRequired[dict[str, float]]
+
+
+class _ActionResult(TypedDict):
+    """Rejected requests can return before the server takes an observation."""
+
+    status: Literal["completed", "rejected", "cancelled", "fault"]
+    reason: str
+    observation_id: NotRequired[int]
+    timestamp: NotRequired[float]
+    frame_index: NotRequired[int | None]
+    state: NotRequired[dict[str, float]]
+    target: NotRequired[dict[str, float]]
+    sent: NotRequired[dict[str, Any]]
+    end_effector: NotRequired[dict[str, float]]
+
+
+class MoveResult(_ActionResult):
+    """Report how a joint or Cartesian move ended."""
+
+    outcome: NotRequired[Literal["reached", "contact", "blocked", "timed_out", "episode_end"]]
+    error_m: NotRequired[float]
+
+
+class PolicyResult(_ActionResult):
+    """Report the control steps executed after a policy run starts."""
+
+    outcome: NotRequired[Literal["time_limit", "episode_end"]]
+    steps: NotRequired[int]
+
+
+class StopResult(TypedDict):
+    """Identify the observation at which the server handled a stop."""
+
+    cancelled: bool
+    observation_id: int
+
+
+class Verdict(TypedDict):
+    """An unverified task has `success=None` even if the client claims success."""
+
+    success: bool | None
+    progress: float | None
+    source: str
+
+
+class CheckResult(TypedDict):
+    """Pair a task verdict with its individual measurements."""
+
+    verdict: Verdict
+    checks: dict[str, float]
+
+
+class EpisodeStart(TypedDict):
+    """Identify the accepted task and initial scene."""
+
+    episode_id: str
+    episode_index: int | None
+    recording: bool
+    reset: bool
+    scene: dict[str, Any] | None
+    task: str
+    task_id: str | None
+
+
+class EpisodeResult(TypedDict):
+    """Keep the client claim separate from the server verdict."""
+
+    episode_id: str
+    episode_index: int | None
+    frames: int
+    verdict: Verdict
+    claim: bool | None
+    ended_by: str
+    save_error: str | None
 
 
 def server_prefix(name: str) -> str:

@@ -69,9 +69,13 @@ from lerobot.utils.robot_utils import precise_sleep
 from .protocol import (
     DEFAULT_ENDPOINT,
     PROTOCOL_VERSION,
+    EndEffectorDescriptor,
     MoveOutcome,
     MoveStatus,
+    PolicyDescriptor,
+    RobotDescriptor,
     RunOutcome,
+    Verdict,
     instance_prefix,
     server_prefix,
     session_prefix,
@@ -344,7 +348,7 @@ class RobotServer:
         """Stop `serve`: end the session and disconnect the robot. Safe to call from another thread."""
         self._stop.set()
 
-    def describe(self) -> dict[str, Any]:
+    def describe(self) -> RobotDescriptor:
         """Return the robot descriptor: robot type, control rate, joints, cameras and limits."""
         features = self.robot.observation_features
         return {
@@ -372,7 +376,7 @@ class RobotServer:
             "policy": self._policy_descriptor(),
         }
 
-    def _end_effector_descriptor(self) -> dict[str, Any] | None:
+    def _end_effector_descriptor(self) -> EndEffectorDescriptor | None:
         """Return what `move_to` accepts, or None without an end effector."""
         ee = self.config.end_effector
         if ee is None:
@@ -386,7 +390,7 @@ class RobotServer:
             "position_tolerance_m": ee.position_tolerance_m,
         }
 
-    def _policy_descriptor(self) -> dict[str, Any] | None:
+    def _policy_descriptor(self) -> PolicyDescriptor | None:
         """Return what `run_policy` runs (policy type and pinned source), or None without a policy."""
         policy = self.config.policy
         if policy is None:
@@ -706,7 +710,7 @@ class RobotServer:
     def _dispatch(self, pending: PendingQuery, message: Envelope) -> Envelope | None:
         """Answer a request by its key: describe, open, or a session operation."""
         if pending.key == server_prefix(self.config.name) + "/describe":
-            return message.reply(MessageType.DESCRIPTOR, self.describe())
+            return message.reply(MessageType.DESCRIPTOR, dict(self.describe()))
         if message.instance_id != self.instance_id:
             raise ProtocolError(ErrorCode.STALE, "Server instance does not match")
         if pending.key == instance_prefix(self.config.name, self.instance_id) + "/open":
@@ -1225,7 +1229,7 @@ class RobotServer:
             "checks": {name: float(values[0]) for name, values in latest.metrics.items()},
         }
 
-    def _verdict(self) -> dict[str, Any]:
+    def _verdict(self) -> Verdict:
         """Return the verdict of the active episode.
 
         Only an attempt at the sim's own task, named by its task ID, is judged: by the environment, whatever the

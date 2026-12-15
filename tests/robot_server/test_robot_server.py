@@ -37,7 +37,15 @@ from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.envs import EnvClientConfig
 from lerobot.envs.configs import HubEnvConfig
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.robot_server import MoveOutcome, MoveStatus, RobotClient, RunOutcome
+from lerobot.robot_server import (
+    MoveOutcome,
+    MoveResult,
+    MoveStatus,
+    Observation,
+    RobotClient,
+    RobotDescriptor,
+    RunOutcome,
+)
 from lerobot.robot_server.server import JointLimit, RobotServer, RobotServerConfig
 from lerobot.robots import Robot, RobotConfig
 from lerobot.robots.sim_robot import SimRobotConfig
@@ -344,6 +352,7 @@ def test_limits_must_be_a_range_with_a_positive_speed():
 def test_a_move_stays_under_the_max_velocities_and_holds_its_target(zenoh_endpoint):
     with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
         descriptor = client.descriptor
+        assert descriptor.keys() == RobotDescriptor.__required_keys__
         assert descriptor["protocol_version"] == 3
         assert descriptor["joints"] == ["a.pos", "b.pos"]
         assert descriptor["cameras"] == {"front": [4, 4, 3]}
@@ -352,6 +361,7 @@ def test_a_move_stays_under_the_max_velocities_and_holds_its_target(zenoh_endpoi
         result = client.move_joints({"a.pos": 1.0, "b.pos": -1.0}, timeout_s=2)
         assert result["status"] == MoveStatus.COMPLETED
         assert result["outcome"] == MoveOutcome.REACHED
+        assert MoveResult.__required_keys__ <= result.keys() <= MoveResult.__annotations__.keys()
         assert result["state"] == {"a.pos": 1.0, "b.pos": -1.0}
         # a.pos needs 0.1 s at 10 units/s, so both joints move together over five steps at 50 Hz.
         sent = np.array([[action["a.pos"], action["b.pos"]] for action in server.robot.sent])
@@ -366,6 +376,7 @@ def test_a_move_stays_under_the_max_velocities_and_holds_its_target(zenoh_endpoi
 
         obs = client.observe()
         assert obs["state"] == {"a.pos": 1.0, "b.pos": -1.0}
+        assert Observation.__required_keys__ <= obs.keys() <= Observation.__annotations__.keys()
         assert obs["images"]["front"].shape == (4, 4, 3)
         assert client.observe(cameras=[])["images"] == {}
         with pytest.raises(ProtocolError) as error:
