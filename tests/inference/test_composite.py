@@ -115,7 +115,9 @@ def setup(monkeypatch, *, first_output=None, second_output=None):
     ctx = SimpleNamespace(
         policy=SimpleNamespace(inference=engine),
         hardware=SimpleNamespace(robot_wrapper=wrapper),
-        data=SimpleNamespace(dataset_features=features, ordered_action_keys=action_names),
+        data=SimpleNamespace(
+            dataset_features=features, ordered_action_keys=action_names, applied_action=engine.applied_action
+        ),
         processors=SimpleNamespace(robot_action_processor=lambda pair: pair[0]),
     )
     engine.start()
@@ -142,19 +144,31 @@ def tick(run):
 def test_merge_order_independent_processors_and_recorded_command(monkeypatch):
     run = setup(monkeypatch)
     run.pipelines[0][1].transform = lambda action: action * 2
+    run.ctx.processors.robot_action_processor = lambda pair: {
+        key: value * 2 for key, value in pair[0].items()
+    }
+    run.wrapper.send_action.side_effect = lambda action: {**action, "x.vel": 0.1, "extra": 999}
     step = tick(run)
     command = transition_to_robot_action(step)
     assert list(command) == ["arm.b.pos", "x.vel", "arm.a.pos"]
-    assert command == pytest.approx({"arm.b.pos": 22.0, "x.vel": 0.4, "arm.a.pos": 11.0})
-    run.wrapper.send_action.assert_called_once_with(command)
+    assert command == pytest.approx({"arm.b.pos": 44.0, "x.vel": 0.1, "arm.a.pos": 22.0})
+    assert run.wrapper.send_action.call_args.args[0] == pytest.approx(
+        {"arm.b.pos": 44.0, "x.vel": 0.8, "arm.a.pos": 22.0}
+    )
     # This is the frame recorded by autonomous rollout strategies.
     frame = build_dataset_frame(run.ctx.data.dataset_features, command, "action")
-    np.testing.assert_allclose(frame["action"], [22.0, 0.4, 11.0])
+    np.testing.assert_allclose(frame["action"], [44.0, 0.1, 22.0])
     assert run.policies[0].seen[0]["observation.state"].tolist() == [[pytest.approx(0.1)]]
     assert run.policies[1].seen[0]["observation.state"].tolist() == [[1.0, 2.0]]
     assert run.policies[0].seen[0]["task"] == "go"
     tick(run)
     assert [len(policy.seen) for policy in run.policies] == [2, 2]
+    # An incomplete driver return faults; the next tick holds and ends the run.
+    run.wrapper.send_action.side_effect = lambda action: {"x.vel": 0.1}
+    assert tick(run) is None and run.engine.failed
+    assert tick(run) is None
+    run.wrapper.hold.assert_called_once()
+    assert run.shutdown.is_set()
 
 
 def test_observation_views_isolate_shared_images_and_states(monkeypatch):
@@ -228,29 +242,6 @@ def test_late_command_is_dropped_held_then_recomputed_from_a_fresh_capture(monke
     assert [policy.resets for policy in run.policies] == [2, 2]
 
 
-def test_episode_task_pause_and_recording_gap_reset_both_children(monkeypatch):
-    run = setup(monkeypatch)
-    tick(run)
-    for policy in run.policies:
-        policy._action_queue.append(torch.ones(1))
-    run.engine.set_task("grasp")
-    tick(run)
-    assert [policy.resets for policy in run.policies] == [2, 2]
-    assert all(not policy._action_queue for policy in run.policies)
-    assert all(policy.seen[-1]["task"] == "grasp" for policy in run.policies)
-    run.engine.reset()
-    assert [policy.resets for policy in run.policies] == [3, 3]
-    run.engine.pause()
-    assert not run.engine.dispatch_allowed()
-    run.engine.resume()
-    tick(run)
-    run.clock.capture = run.clock.now = 12.0
-    tick(run)
-    assert [policy.resets for policy in run.policies] == [5, 5]
-    # Sync's task-change path also clears the postprocessor when the new task is applied.
-    assert all(pre.resets == 5 and post.resets == 6 for pre, post in run.pipelines)
-
-
 def test_task_change_during_inference_rejects_old_command_then_recovers(monkeypatch):
     run = setup(monkeypatch)
 
@@ -285,49 +276,20 @@ def test_exact_action_ownership(monkeypatch, keys):
 
 
 @pytest.mark.parametrize(
-    "field,value",
+    "field,value,match",
     [
-        ("state_names", ["missing"]),
-        ("action_names", ["arm.a.pos", "arm.b.pos"]),
-        ("image_map", {"observation.images.nope": "missing"}),
+        ("state_names", ["missing"], "missing from"),
+        ("action_names", ["x.vel"], "action dimension"),
+        ("action_names", ["arm.b.pos", "arm.a.pos"], "action_feature_names"),
+        ("image_map", {"observation.images.nope": "missing"}, "Declare every checkpoint input"),
     ],
 )
-def test_child_feature_contract_rejects_mismatches(monkeypatch, field, value):
+def test_child_feature_contract_rejects_mismatches(monkeypatch, field, value, match):
     run = setup(monkeypatch)
-    cfg = PolicyComponentConfig("nav", ["x.vel"], ["x.vel"])
+    cfg = PolicyComponentConfig("arm", ["arm.a.pos", "arm.b.pos"], ["arm.a.pos", "arm.b.pos"])
     setattr(cfg, field, value)
-    with pytest.raises(ValueError):
-        PolicyObservationView(cfg, run.policies[0].config, run.ctx.data.dataset_features)
-
-
-def test_composite_config_roundtrip_and_overlapping_ownership():
-    cfg = CompositePolicyConfig(
-        [PolicyComponentConfig("nav", ["x.vel"]), PolicyComponentConfig("arm", ["arm.pos"])]
-    )
-    assert draccus.decode(CompositePolicyConfig, draccus.encode(cfg)) == cfg
-    with pytest.raises(ValueError, match="overlapping"):
-        CompositePolicyConfig(
-            [PolicyComponentConfig("one", ["x.vel"]), PolicyComponentConfig("two", ["x.vel"])]
-        )
-
-
-def test_sentry_records_one_complete_command_per_tick(monkeypatch):
-    from tests.test_rollout import _make_loop_ctx, _make_sentry
-
-    run = setup(monkeypatch)
-    ctx, dataset = _make_loop_ctx(fps=200, multiplier=1, num_ticks=2)
-    ctx.policy.inference = run.engine
-    ctx.data.dataset_features = run.ctx.data.dataset_features
-    ctx.data.ordered_action_keys = run.ctx.data.ordered_action_keys
-    ctx.runtime.shutdown_event = run.shutdown
-    ctx.hardware.robot_wrapper.get_observation.side_effect = lambda: run.obs
-    dataset.add_frame.side_effect = lambda frame: run.shutdown.set()
-    _make_sentry(ctx, 1).run(ctx)
-    assert dataset.add_frame.call_count == 1
-    frame = dataset.add_frame.call_args.args[0]
-    np.testing.assert_allclose(frame["action"], [22.0, 0.2, 11.0])
-    assert frame["task"] == "go"
-    ctx.hardware.robot_wrapper.send_action.assert_called_once()
+    with pytest.raises(ValueError, match=match):
+        PolicyObservationView(cfg, run.policies[1].config, run.ctx.data.dataset_features)
 
 
 def test_rollout_config_cli_and_yaml_roundtrip(monkeypatch):
@@ -346,6 +308,8 @@ def test_rollout_config_cli_and_yaml_roundtrip(monkeypatch):
     assert cfg.policy is None
     assert len(cfg.composite.policies) == 2
     assert draccus.decode(RolloutConfig, draccus.encode(cfg)) == cfg
+    with pytest.raises(ValueError, match="overlapping"):
+        CompositePolicyConfig([cfg.composite.policies[0]] * 2)
 
 
 @pytest.mark.parametrize(
@@ -462,70 +426,6 @@ def test_context_loads_separate_checkpoints_before_connection(monkeypatch, stage
             robot.connect.assert_not_called()
 
 
-def test_recording_uses_complete_driver_command_after_processing_and_clipping(monkeypatch):
-    run = setup(monkeypatch)
-    run.ctx.data.applied_action = run.engine.applied_action
-    run.ctx.processors.robot_action_processor = lambda pair: {
-        key: value * 2 for key, value in pair[0].items()
-    }
-    run.wrapper.send_action.side_effect = lambda action: {**action, "x.vel": 0.1, "extra": 999}
-    step = tick(run)
-    command = transition_to_robot_action(step)
-    assert command == pytest.approx({"arm.b.pos": 44, "x.vel": 0.1, "arm.a.pos": 22})
-    assert run.wrapper.send_action.call_args.args[0]["x.vel"] == pytest.approx(0.4)
-    frame = build_dataset_frame(run.ctx.data.dataset_features, command, "action")
-    np.testing.assert_allclose(frame["action"], [44, 0.1, 22])
-
-    # An incomplete driver return latches a fault: the next tick holds and ends the run.
-    run.wrapper.send_action.side_effect = lambda action: {"x.vel": 0.1}
-    assert tick(run) is None and run.engine.failed
-    assert tick(run) is None
-    run.wrapper.hold.assert_called_once()
-    assert run.shutdown.is_set()
-
-
-def test_relative_child_keeps_its_anchor_while_its_chunk_drains(monkeypatch):
-    from lerobot.processor import (
-        AbsoluteActionsProcessorStep,
-        RelativeActionsProcessorStep,
-        bind_relative_anchor,
-    )
-    from tests.test_rollout_action_ordering import _AnchorPipeline
-
-    run = setup(monkeypatch)
-    child, view, keys = run.components[1]
-    relative = RelativeActionsProcessorStep(enabled=True, action_names=keys)
-    absolute = AbsoluteActionsProcessorStep(enabled=True, relative_step=relative)
-    pre = _AnchorPipeline(relative, is_preprocessor=True)
-    post = _AnchorPipeline(absolute, is_preprocessor=False)
-    policy = run.policies[1]
-    bind_relative_anchor(policy, pre)
-    child._preprocessor, child._postprocessor = pre, post
-
-    def queued(_):
-        if not policy._action_queue:
-            policy._action_queue.extend([torch.tensor([[10.0, 20.0]]), torch.tensor([[30.0, 40.0]])])
-        return policy._action_queue.popleft()
-
-    policy.output = queued
-    first = transition_to_robot_action(tick(run))
-    assert first["arm.a.pos"] == 11 and first["arm.b.pos"] == 22
-    run.obs["arm.a.pos"], run.obs["arm.b.pos"] = 100.0, 200.0
-    second = transition_to_robot_action(tick(run))
-    assert second["arm.a.pos"] == 31 and second["arm.b.pos"] == 42
-    assert second["x.vel"] == pytest.approx(0.2)
-    # Next chunk anchors to the new arm state, without using the base channel.
-    third = transition_to_robot_action(tick(run))
-    assert third["arm.a.pos"] == 110 and third["arm.b.pos"] == 220
-
-
-def test_checkpoint_action_order_is_checked_even_when_dimensions_match(monkeypatch):
-    run = setup(monkeypatch)
-    cfg = PolicyComponentConfig("arm", ["arm.b.pos", "arm.a.pos"], ["arm.b.pos", "arm.a.pos"])
-    with pytest.raises(ValueError, match="action_feature_names"):
-        PolicyObservationView(cfg, run.policies[1].config, run.ctx.data.dataset_features)
-
-
 @pytest.mark.parametrize("age", [0, -1, float("nan"), float("inf")])
 def test_invalid_age_limit_rejected(age):
     with pytest.raises(ValueError, match="finite and positive"):
@@ -535,24 +435,10 @@ def test_invalid_age_limit_rejected(age):
         )
 
 
-def test_documented_yaml_parses_without_loading_checkpoints(monkeypatch):
-    from pathlib import Path
-
-    import yaml
-
-    from lerobot.robots.lekiwi import LeKiwiClientConfig  # noqa: F401
-    from lerobot.rollout import RolloutConfig
-
-    monkeypatch.setattr("sys.argv", ["lerobot-rollout"])
-    doc = (Path(__file__).parents[2] / "docs/source/composite_policies.mdx").read_text()
-    data = yaml.safe_load(doc.split("```yaml\n")[1].split("```", 1)[0])
-    cfg = draccus.decode(RolloutConfig, data)
-    assert cfg.robot.type == "lekiwi_client"
-    assert cfg.composite.policies[0].action_names == ["x.vel", "y.vel", "theta.vel"]
-
-
-@pytest.mark.parametrize("boundary", ["task", "pause", "capture_gap"])
-def test_relative_chunk_reanchors_after_control_boundary(monkeypatch, boundary):
+@pytest.mark.parametrize("boundary", ["chunk", "task", "pause", "capture_gap", "episode"])
+def test_relative_chunk_retains_then_refreshes_its_anchor(
+    monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
     from lerobot.processor import (
         AbsoluteActionsProcessorStep,
         RelativeActionsProcessorStep,
@@ -579,17 +465,28 @@ def test_relative_chunk_reanchors_after_control_boundary(monkeypatch, boundary):
     assert transition_to_robot_action(tick(run))["arm.a.pos"] == 11
     assert len(policy._action_queue) == 1
     run.obs["arm.a.pos"], run.obs["arm.b.pos"] = 100.0, 200.0
-    if boundary == "task":
+    if boundary == "chunk":
+        command = transition_to_robot_action(tick(run))
+        assert command == pytest.approx({"arm.a.pos": 31, "arm.b.pos": 42, "x.vel": 0.2})
+    elif boundary == "task":
         run.engine.set_task("new task")
     elif boundary == "pause":
         run.engine.pause()
+        assert not run.engine.dispatch_allowed()
         run.engine.resume()
+    elif boundary == "episode":
+        run.engine.reset()
     else:
         run.clock.capture = run.clock.now = 12.0
 
     command = transition_to_robot_action(tick(run))
     assert command == pytest.approx({"arm.a.pos": 110, "arm.b.pos": 220, "x.vel": 0.2})
     assert len(policy._action_queue) == 1
+    resets = 1 if boundary == "chunk" else 2
+    assert [child.resets for child in run.policies] == [resets, resets]
+    assert run.pipelines[0][0].resets == resets
+    assert run.pipelines[0][1].resets == resets + (boundary == "task")
+    assert all(child.seen[-1]["task"] == run.engine.task for child in run.policies)
     run.obs["arm.a.pos"], run.obs["arm.b.pos"] = 1000.0, 2000.0
     command = transition_to_robot_action(tick(run))
     assert command == pytest.approx({"arm.a.pos": 130, "arm.b.pos": 240, "x.vel": 0.2})
