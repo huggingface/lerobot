@@ -14,7 +14,9 @@
 
 """Keys and result statuses shared by the robot server and its client.
 
-Keys carry the protocol version, so a client and a server of different versions never talk to each other.
+Keys carry the protocol version. Keep wire values and their typed replies here.
+When changing a reply, test it through `RobotClient` and update its public docstring.
+Use `NotRequired` for absent fields and `None` for a present field with an unknown value.
 """
 
 from enum import StrEnum

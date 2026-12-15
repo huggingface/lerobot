@@ -69,9 +69,13 @@ from lerobot.utils.robot_utils import precise_sleep
 from .protocol import (
     DEFAULT_ENDPOINT,
     PROTOCOL_VERSION,
+    CheckResult,
     EndEffectorDescriptor,
+    EpisodeStart,
     MoveOutcome,
     MoveStatus,
+    Observation,
+    ObservationRef,
     PolicyDescriptor,
     RobotDescriptor,
     RunOutcome,
@@ -628,7 +632,7 @@ class RobotServer:
         self._observed_at = time.time()
         self._observation_frame = None
 
-    def _observation_ref(self) -> dict[str, Any]:
+    def _observation_ref(self) -> ObservationRef:
         """Return the latest observation's number, capture time and episode frame, if recorded."""
         return {
             "observation_id": self._observation_id,
@@ -743,7 +747,7 @@ class RobotServer:
             self._move = move
             return None
         if operation == "observe":
-            return message.reply(MessageType.ACK, self._observation_reply(body.get("cameras")))
+            return message.reply(MessageType.ACK, dict(self._observation_reply(body.get("cameras"))))
         if operation == "stop":
             moving = self._move is not None
             self._end_move({"status": MoveStatus.CANCELLED, "reason": "Stopped by the client"})
@@ -757,9 +761,9 @@ class RobotServer:
             started = self._start_episode(
                 body.get("task"), body.get("seed"), body.get("task_id"), body.get("reset", True)
             )
-            return message.reply(MessageType.ACK, started)
+            return message.reply(MessageType.ACK, dict(started))
         if operation == "check":
-            return message.reply(MessageType.ACK, self._check())
+            return message.reply(MessageType.ACK, dict(self._check()))
         if operation == "end_episode":
             return message.reply(
                 MessageType.ACK, self._finish_episode(body.get("episode_id"), body.get("claim"))
@@ -789,20 +793,23 @@ class RobotServer:
         self._opened_at = time.monotonic()
         return {"session_id": self._session_id, "descriptor": self.describe()}
 
-    def _observation_reply(self, cameras: Any) -> dict[str, Any]:
+    def _observation_reply(self, cameras: Any) -> Observation:
         if self.fault is not None:
             raise ProtocolError(ErrorCode.EXECUTION, self.fault)
         if cameras is None:
             cameras = self.cameras
         if not isinstance(cameras, list) or not set(cameras) <= set(self.cameras):
             raise ProtocolError(ErrorCode.INCOMPATIBLE, f"Cameras must be a list drawn from {self.cameras}")
-        reply = {
+        ref = self._observation_ref()
+        reply: Observation = {
             "state": self._state(),
             "target": dict(self._target),
             "sent": dict(self._sent),
             "images": {camera: self._observation[camera] for camera in cameras},
             "moving": self._move is not None,
-            **self._observation_ref(),
+            "observation_id": ref["observation_id"],
+            "timestamp": ref["timestamp"],
+            "frame_index": ref["frame_index"],
         }
         if self.planner is not None:
             reply["end_effector"] = self.planner.pose(self._state())
@@ -1026,7 +1033,7 @@ class RobotServer:
                     result["error_m"] = round(error, 4)
         self._send(query, request.reply(MessageType.ACK, result))
 
-    def _start_episode(self, task: Any, seed: Any, task_id: Any, reset: Any = True) -> dict[str, Any]:
+    def _start_episode(self, task: Any, seed: Any, task_id: Any, reset: Any = True) -> EpisodeStart:
         """Start an episode: reset a sim robot (to `seed` if given) and record an attempt at `task`.
 
         The episode is judged only if `task_id` names the sim's own task. The server never reads `task`. A judged
@@ -1217,7 +1224,7 @@ class RobotServer:
         result.update(episode_index=index, frames=self._frames + 1)
         return result
 
-    def _check(self) -> dict[str, Any]:
+    def _check(self) -> CheckResult:
         """Return the active episode's verdict and the sim's step metrics (`checks`), without ending it.
 
         A client checks a claim of success while the episode is still live. `checks` are the metrics the

@@ -97,6 +97,7 @@ class RobotClient:
         )
         self.instance_id = ""
         self.session_id = ""
+        # Only a successful connection supplies the capabilities of the active instance.
         self.descriptor: RobotDescriptor | None = None
         # The last episode this client started, which end_episode ends by default.
         self._episode_id: str | None = None

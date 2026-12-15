@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
+from typing import get_args, get_type_hints
 
 import draccus
 import numpy as np
@@ -38,13 +39,19 @@ from lerobot.envs import EnvClientConfig
 from lerobot.envs.configs import HubEnvConfig
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.robot_server import (
+    CheckResult,
+    EpisodeResult,
+    EpisodeStart,
     MoveOutcome,
     MoveResult,
     MoveStatus,
     Observation,
+    PolicyResult,
     RobotClient,
     RobotDescriptor,
     RunOutcome,
+    StopResult,
+    Verdict,
 )
 from lerobot.robot_server.server import JointLimit, RobotServer, RobotServerConfig
 from lerobot.robots import Robot, RobotConfig
@@ -498,6 +505,35 @@ def test_a_robot_fault_stops_commands_and_is_reported(zenoh_endpoint):
         with pytest.raises(ProtocolError) as error:
             client.observe()
         assert error.value.code is ErrorCode.EXECUTION
+
+
+def test_wire_values_match_the_action_types():
+    move = get_type_hints(MoveResult)
+    policy = get_type_hints(PolicyResult)
+    assert set(get_args(move["status"])) == set(MoveStatus)
+    assert set(get_args(move["outcome"])) == set(MoveOutcome)
+    assert set(get_args(policy["outcome"])) == set(RunOutcome)
+
+
+def test_stop_invalidates_the_observation_and_the_episode_result_can_be_replayed(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
+        started = client.start_episode("reach")
+        assert started.keys() == EpisodeStart.__required_keys__
+        old = client.observe(cameras=[])
+        stopped = client.stop()
+        assert stopped.keys() == StopResult.__required_keys__
+        assert stopped["observation_id"] > old["observation_id"]
+        rejected = client.move_joints({"a.pos": 1.0}, observation_id=old["observation_id"])
+        assert rejected.keys() == MoveResult.__required_keys__
+        assert rejected["status"] == MoveStatus.REJECTED
+        checked = client.check()
+        assert checked.keys() == CheckResult.__required_keys__
+        ended = client.end_episode(claim=True)
+        assert ended.keys() == EpisodeResult.__required_keys__
+        assert ended["verdict"].keys() == Verdict.__required_keys__
+        assert ended["verdict"] == checked["verdict"]
+        assert ended["claim"] is True and ended["verdict"]["success"] is None
+        assert client.end_episode(episode_id=started["episode_id"], claim=True) == ended
 
 
 def test_without_a_dataset_episodes_record_nothing(zenoh_endpoint):
@@ -958,6 +994,7 @@ def test_run_policy_sends_its_actions_within_the_limits_for_max_s(zenoh_endpoint
 
     assert descriptor["policy"] == {"type": "act", "path": str(policy_path), "revision": None}
     assert result["status"] == MoveStatus.COMPLETED and result["outcome"] == RunOutcome.TIME_LIMIT
+    assert PolicyResult.__required_keys__ <= result.keys() <= PolicyResult.__annotations__.keys()
     assert result["steps"] == 0.5 * FPS
     # The policy asks for about 100: each joint ramps at its max_velocity and stops at its limit.
     assert result["target"] == {"a.pos": pytest.approx(5.0), "b.pos": pytest.approx(10.0)}
