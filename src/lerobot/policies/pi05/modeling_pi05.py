@@ -14,13 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import builtins
 import logging
 from collections import deque
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Unpack, cast
+from typing import TYPE_CHECKING, Any, Self, Unpack, cast
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -31,6 +30,7 @@ from lerobot.utils.import_utils import _transformers_available, require_package
 
 # Conditional import for type checking and lazy loading
 if TYPE_CHECKING or _transformers_available:
+    from transformers import DynamicCache
     from transformers.models.auto import CONFIG_MAPPING
     from transformers.models.gemma import modeling_gemma
 
@@ -50,6 +50,7 @@ else:
     sdpa_attention_forward = None
     PaliGemmaForConditionalGenerationWithPiGemma = None
 from lerobot.configs import PreTrainedConfig
+from lerobot.optim import OptimizerParams
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
 
 from ..common.flow_matching import (
@@ -67,7 +68,7 @@ from ..common.vla_utils import (
     prepare_attention_masks_4d,
     resize_with_pad_torch,
 )
-from ..pretrained import PreTrainedPolicy, RTCActionSelectKwargs, T
+from ..pretrained import PreTrainedPolicy, RTCActionSelectKwargs
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_pi05 import DEFAULT_IMAGE_SIZE, PI05Config
 from .memory import encode_video_with_mem, sample_observation_history
@@ -221,9 +222,9 @@ def compute_layer_complete(
         norm_backend: Optional fused-norm kernels exposing ``input_norm(norm, x, cond)`` and
             ``residual_norm(norm, residual, out, gate, cond)``.
     """
-    query_states = []
-    key_states = []
-    value_states = []
+    query_parts = []
+    key_parts = []
+    value_parts = []
     gates = []
     for i, hidden_states in enumerate(inputs_embeds):
         layer = layers[i]
@@ -240,13 +241,13 @@ def compute_layer_complete(
             query_state = layer.self_attn.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
             key_state = layer.self_attn.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
             value_state = layer.self_attn.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        query_states.append(query_state)
-        key_states.append(key_state)
-        value_states.append(value_state)
+        query_parts.append(query_state)
+        key_parts.append(key_state)
+        value_parts.append(value_state)
     # Concatenate and process attention
-    query_states = torch.cat(query_states, dim=2)
-    key_states = torch.cat(key_states, dim=2)
-    value_states = torch.cat(value_states, dim=2)
+    query_states = torch.cat(query_parts, dim=2)
+    key_states = torch.cat(key_parts, dim=2)
+    value_states = torch.cat(value_parts, dim=2)
     dummy_tensor = torch.zeros(
         query_states.shape[0],
         query_states.shape[2],
@@ -506,8 +507,8 @@ class PaliGemmaWithExpertModel(
     def forward(
         self,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        past_key_values: list[torch.FloatTensor] | None = None,
+        position_ids: torch.Tensor | None = None,
+        past_key_values: "DynamicCache | None" = None,
         inputs_embeds: list[torch.Tensor | None] | None = None,
         use_cache: bool | None = None,
         adarms_cond: list[torch.Tensor | None] | None = None,
@@ -678,7 +679,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         # Compile model if requested
         if config.compile_model:
-            self.sample_actions = torch.compile(self.sample_actions, mode=config.compile_mode)
+            self.sample_actions = torch.compile(self.sample_actions, mode=config.compile_mode)  # type: ignore[method-assign]
             # Also compile the main forward pass used during training
             self.forward = torch.compile(self.forward, mode=config.compile_mode)  # type: ignore[method-assign]
 
@@ -807,14 +808,14 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         num_lang_embs = lang_emb.shape[1]
         att_masks += [0] * num_lang_embs
 
-        embs = torch.cat(embs, dim=1)
-        pad_masks = torch.cat(pad_masks, dim=1)
-        att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks.device)
+        prefix_embs = torch.cat(embs, dim=1)
+        prefix_pad_masks = torch.cat(pad_masks, dim=1)
+        prefix_att_masks = torch.tensor(att_masks, dtype=torch.bool, device=prefix_pad_masks.device)
 
-        bsize = pad_masks.shape[0]
-        att_masks = att_masks[None, :].expand(bsize, len(att_masks))
+        bsize = prefix_pad_masks.shape[0]
+        prefix_att_masks = prefix_att_masks[None, :].expand(bsize, len(prefix_att_masks))
 
-        return embs, pad_masks, att_masks
+        return prefix_embs, prefix_pad_masks, prefix_att_masks
 
     def embed_suffix(self, noisy_actions, timestep):
         """Embed noisy_actions, timestep to prepare for Expert Gemma processing."""
@@ -1095,7 +1096,7 @@ class PI05Policy(PreTrainedPolicy):
 
     @classmethod
     def from_pretrained(
-        cls: builtins.type[T],
+        cls,
         pretrained_name_or_path: str | Path,
         *,
         config: PreTrainedConfig | None = None,
@@ -1108,7 +1109,7 @@ class PI05Policy(PreTrainedPolicy):
         revision: str | None = None,
         strict: bool = True,
         **kwargs,
-    ) -> T:
+    ) -> Self:
         """Load a native LeRobot checkpoint or convert the PI05 base checkpoint."""
         if cls.use_native_pretrained_loader:
             return super().from_pretrained(
@@ -1305,7 +1306,7 @@ class PI05Policy(PreTrainedPolicy):
 
         return fixed_state_dict
 
-    def get_optim_params(self) -> dict:
+    def get_optim_params(self) -> OptimizerParams:
         return self.parameters()
 
     def reset(self):

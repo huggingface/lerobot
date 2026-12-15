@@ -212,7 +212,7 @@ class Qwen3VLTextDecoderLayer(GradientCheckpointingLayer):
         compute_kqv: bool = False,
         output_atten: bool = False,
         **kwargs: Unpack[FlashAttentionKwargs],
-    ) -> torch.FloatTensor | tuple[torch.FloatTensor, torch.FloatTensor, torch.FloatTensor]:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         param_dtype = self.self_attn.q_proj.weight.dtype
         hidden_states = hidden_states.to(param_dtype)
         if att_output is not None:
@@ -286,13 +286,13 @@ def preprcess_grid_thw(self, grid_thw: torch.Tensor):
 def forward_without_grid_thw(
     self,
     hidden_states: torch.Tensor,
-    grid_thw: torch.Tensor = None,
+    grid_thw: torch.Tensor | None = None,
     pos_embeds: torch.Tensor | None = None,
     position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
     cu_seqlens: torch.Tensor | None = None,
     max_seqlen: int | None = None,
     **kwargs,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
     hidden_states = self.patch_embed(hidden_states)
 
     if position_embeddings is None or cu_seqlens is None or max_seqlen is None:

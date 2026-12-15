@@ -44,7 +44,7 @@ from lerobot.utils.constants import (
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available
 
-from .pipeline import ActionProcessorStep, ObservationProcessorStep, ProcessorStepRegistry
+from .pipeline import ObservationProcessorStep, PolicyActionProcessorStep, ProcessorStepRegistry
 
 # Conditional import for type checking and lazy loading
 if TYPE_CHECKING or _transformers_available:
@@ -340,7 +340,7 @@ class TokenizerProcessorStep(ObservationProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="action_tokenizer_processor")
-class ActionTokenizerProcessorStep(ActionProcessorStep):
+class ActionTokenizerProcessorStep(PolicyActionProcessorStep):
     """
     Processor step to tokenize action data using a fast action tokenizer.
 
@@ -431,6 +431,8 @@ class ActionTokenizerProcessorStep(ActionProcessorStep):
         if action is None:
             # During inference, no action is available, skip tokenization
             return new_transition
+        if not isinstance(action, torch.Tensor):
+            raise ValueError(f"Action should be a PolicyAction type (tensor), but got {type(action)}")
 
         # Tokenize and get masks for the full formatted sequence and the discrete action codes.
         tokens, mask, code_mask = self._tokenize_action(action)
@@ -571,7 +573,7 @@ class ActionTokenizerProcessorStep(ActionProcessorStep):
     def action(self, action: torch.Tensor) -> torch.Tensor:
         """
         This method is not used since we override __call__.
-        Required by ActionProcessorStep ABC.
+        Required by PolicyActionProcessorStep ABC.
         """
         tokens, _, _ = self._tokenize_action(action)
         return tokens

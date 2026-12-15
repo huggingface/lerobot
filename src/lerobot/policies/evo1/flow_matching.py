@@ -75,7 +75,7 @@ class CategorySpecificLinear(nn.Module):
             for category in range(num_categories):
                 nn.init.xavier_uniform_(self.weight[category])
 
-    def forward(self, x: torch.Tensor, category_id: torch.LongTensor):
+    def forward(self, x: torch.Tensor, category_id: torch.Tensor):
         if self.num_categories <= 1:
             if x.dtype != self.linear.weight.dtype:
                 x = x.to(dtype=self.linear.weight.dtype)
@@ -87,7 +87,7 @@ class CategorySpecificLinear(nn.Module):
         orig_shape = x.shape
         x_flat = x.reshape(-1, orig_shape[-1])
         if category_id.dim() == 0:
-            cid = category_id.item()
+            cid = int(category_id.item())
             out = x_flat @ self.weight[cid] + self.bias[cid]
         else:
             category_id = category_id.reshape(-1)
@@ -109,7 +109,7 @@ class CategorySpecificMLP(nn.Module):
         self.fc2 = CategorySpecificLinear(hidden_dim, output_dim, num_categories)
         self.activation = nn.ReLU(inplace=True)
 
-    def forward(self, x: torch.Tensor, category_id: torch.LongTensor):
+    def forward(self, x: torch.Tensor, category_id: torch.Tensor):
         out = self.activation(self.fc1(x, category_id))
         out = self.fc2(out, category_id)
         return out
@@ -131,7 +131,7 @@ class MultiEmbodimentActionEncoder(nn.Module):
         self.pos_encoding = SinusoidalPositionalEncoding(hidden_dim, max_len=horizon)
         self.activation = nn.ReLU(inplace=True)
 
-    def forward(self, action_seq: torch.Tensor, category_id: torch.LongTensor):
+    def forward(self, action_seq: torch.Tensor, category_id: torch.Tensor):
         batch_size, horizon, action_dim = action_seq.shape
         if self.horizon != horizon:
             raise ValueError(
@@ -248,7 +248,7 @@ class FlowmatchingActionHead(nn.Module):
             self.action_encoder = None
             self.single_action_proj = nn.Linear(self.per_action_dim, self.embed_dim)
 
-    def _project_actions(self, action_seq: torch.Tensor, embodiment_id: torch.LongTensor) -> torch.Tensor:
+    def _project_actions(self, action_seq: torch.Tensor, embodiment_id: torch.Tensor) -> torch.Tensor:
         if self.horizon > 1 and self.action_encoder is not None:
             return self.action_encoder(action_seq, embodiment_id)
         if self.single_action_proj is None:
@@ -257,7 +257,7 @@ class FlowmatchingActionHead(nn.Module):
 
     def _expand_action_mask(
         self,
-        action_mask: torch.Tensor,
+        action_mask: torch.Tensor | None,
         batch_size: int,
         per_action_dim: int,
         device: torch.device,
@@ -293,9 +293,9 @@ class FlowmatchingActionHead(nn.Module):
         self,
         fused_tokens: torch.Tensor,
         state: torch.Tensor | None,
-        embodiment_id: torch.LongTensor | None,
+        embodiment_id: torch.Tensor | None,
         context_mask: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.LongTensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """Normalize the VL context and embodiment ids shared by training and inference.
 
         Returns the context tokens ``(B, S, E)``, a key_padding_mask for
@@ -331,11 +331,11 @@ class FlowmatchingActionHead(nn.Module):
     def forward(
         self,
         fused_tokens: torch.Tensor,
-        state: torch.Tensor = None,
-        actions_gt: torch.Tensor = None,
-        embodiment_id: torch.LongTensor = None,
-        action_mask: torch.Tensor = None,
-        context_mask: torch.Tensor = None,
+        state: torch.Tensor | None = None,
+        actions_gt: torch.Tensor | None = None,
+        embodiment_id: torch.Tensor | None = None,
+        action_mask: torch.Tensor | None = None,
+        context_mask: torch.Tensor | None = None,
     ):
         if actions_gt is None:
             return self.get_action(
@@ -402,10 +402,10 @@ class FlowmatchingActionHead(nn.Module):
     def get_action(
         self,
         fused_tokens: torch.Tensor,
-        state: torch.Tensor = None,
-        embodiment_id: torch.LongTensor = None,
-        action_mask: torch.Tensor = None,
-        context_mask: torch.Tensor = None,
+        state: torch.Tensor | None = None,
+        embodiment_id: torch.Tensor | None = None,
+        action_mask: torch.Tensor | None = None,
+        context_mask: torch.Tensor | None = None,
         inference_delay: int | None = None,
         prev_chunk_left_over: torch.Tensor | None = None,
         execution_horizon: int | None = None,

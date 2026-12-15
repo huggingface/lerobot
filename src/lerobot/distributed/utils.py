@@ -16,12 +16,14 @@
 """Rank utilities and post-`prepare()` sharding finalization."""
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch.distributed as dist
 from torch import nn
 
 if TYPE_CHECKING:
+    from peft import PeftModel
+
     from .parallel_dims import ParallelDims
 
 
@@ -38,7 +40,7 @@ def is_main_process() -> bool:
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
-def unwrap_peft_model(model: nn.Module) -> nn.Module:
+def unwrap_peft_model[ModuleT: nn.Module](model: ModuleT) -> ModuleT:
     """Return the policy a PEFT `PeftModel` wraps, or `model` itself.
 
     Args:
@@ -49,7 +51,8 @@ def unwrap_peft_model(model: nn.Module) -> nn.Module:
     """
     from accelerate.utils import is_peft_model
 
-    return model.get_base_model() if is_peft_model(model) else model
+    # Callers type a PEFT-wrapped policy as the policy it wraps, so the unwrapped type is the same.
+    return cast("PeftModel", model).get_base_model() if is_peft_model(model) else model
 
 
 def strip_accelerate_cp_hooks(model: nn.Module) -> int:

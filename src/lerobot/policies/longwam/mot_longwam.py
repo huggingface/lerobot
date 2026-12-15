@@ -54,6 +54,9 @@ Rotary = tuple[Tensor, Tensor]
 
 
 class ActionExpert(nn.Module):
+    rope_cos: Tensor
+    rope_sin: Tensor
+
     def __init__(self, config: LongWAMConfig) -> None:
         super().__init__()
         vc, dim = config.video_config, config.action_hidden_dim
@@ -92,7 +95,7 @@ class ActionExpert(nn.Module):
         self.register_buffer("rope_sin", sin, persistent=False)
 
 
-def _attention_inputs(block: nn.Module, x: Tensor, modulation: Tensor, rope: Rotary):
+def _attention_inputs(block: "WanTransformerBlock", x: Tensor, modulation: Tensor, rope: Rotary):
     # Preserve the released Long-WAM checkpoint's modulation/residual precision.
     shift, scale, gate, ff_shift, ff_scale, ff_gate = (
         block.scale_shift_table.unsqueeze(1).to(modulation) + modulation
@@ -105,7 +108,9 @@ def _attention_inputs(block: nn.Module, x: Tensor, modulation: Tensor, rope: Rot
     return apply_rotary_emb(q, rope), apply_rotary_emb(k, rope), v, (gate, ff_shift, ff_scale, ff_gate)
 
 
-def _finish_block(block: nn.Module, x: Tensor, attention: Tensor, gates, context: Tensor) -> Tensor:
+def _finish_block(
+    block: "WanTransformerBlock", x: Tensor, attention: Tensor, gates, context: Tensor
+) -> Tensor:
     gate, shift, scale, ff_gate = gates
     attention = attention.transpose(1, 2).flatten(2)
     attention = block.attn1.to_out[1](block.attn1.to_out[0](attention))

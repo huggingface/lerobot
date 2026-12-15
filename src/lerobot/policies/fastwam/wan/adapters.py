@@ -38,6 +38,8 @@ class WanVideoVAE38(torch.nn.Module):
     upsampling_factor = 16
     temporal_downsample_factor = 4
     z_dim = 48
+    latents_mean: torch.Tensor
+    latents_std: torch.Tensor
 
     def __init__(
         self,

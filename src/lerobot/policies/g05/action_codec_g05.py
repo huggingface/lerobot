@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as functional
@@ -38,6 +38,8 @@ def g05_codec_parts(at_config: Mapping[str, Any]) -> tuple[list[str], list[str],
 
 class _BlockDCT(nn.Module):
     """Blockwise DCT and its inverse over an action horizon."""
+
+    basis: Tensor
 
     def __init__(self, block_size: int) -> None:
         """Store the transform block size."""
@@ -78,6 +80,8 @@ def _rotate_half(values: Tensor) -> Tensor:
 
 class _CodecAttention(nn.Module):
     """Self-attention with rotary position embeddings for the codec."""
+
+    _inverse_frequency: Tensor
 
     def __init__(self, dimension: int, num_heads: int, head_dim: int, rope_base: int) -> None:
         """Build the projections and the rotary cache."""
@@ -173,6 +177,7 @@ class _CodecDownBlock(nn.Module):
         """Build the strided convolution and the transformer layers."""
         super().__init__()
         stride_h, stride_a = stride
+        self.conv: nn.Conv2d | nn.Identity
         if stride_h > 1 or input_channels != output_channels:
             kernel_h = 2 * stride_h if stride_h > 1 else 1
             self.conv = nn.Conv2d(
@@ -215,6 +220,7 @@ class _CodecUpBlock(nn.Module):
             [_CodecTransformerLayer(input_channels, config) for _ in range(depth)]
         )
         stride_h, stride_a = stride
+        self.conv: nn.ConvTranspose2d | nn.Identity
         if stride_h > 1 or input_channels != output_channels:
             kernel_h = 2 * stride_h if stride_h > 1 else 1
             self.conv = nn.ConvTranspose2d(
@@ -307,6 +313,11 @@ class _CodecDecoder(nn.Module):
 class _CodecQuantizer(nn.Module):
     """Single vector-quantizer codebook (inference only; the codebook ships trained)."""
 
+    codebook: Tensor
+    embed_avg: Tensor
+    cluster_size: Tensor
+    inited: Tensor
+
     def __init__(self, config: Mapping[str, Any]) -> None:
         """Build the projections and the codebook buffers."""
         super().__init__()
@@ -375,15 +386,16 @@ class _ResidualCodecQuantizer(nn.Module):
         """Rebuild values from their per-level codes."""
         if not 1 <= codes.shape[1] <= len(self.quantizers):
             raise ValueError("invalid number of residual codebooks")
+        first = cast(_CodecQuantizer, self.quantizers[0])
         quantized = torch.zeros(
             codes.shape[0],
-            self.quantizers[0].input_dim,
+            first.input_dim,
             codes.shape[-1],
-            dtype=self.quantizers[0].codebook.dtype,
+            dtype=first.codebook.dtype,
             device=codes.device,
         )
         for level, quantizer in enumerate(self.quantizers[: codes.shape[1]]):
-            quantized = quantized + quantizer.decode_codes(codes[:, level])
+            quantized = quantized + cast(_CodecQuantizer, quantizer).decode_codes(codes[:, level])
         return quantized
 
 

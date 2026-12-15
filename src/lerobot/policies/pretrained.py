@@ -21,7 +21,7 @@ import os
 import warnings
 from copy import copy
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, TypeVar, Unpack
+from typing import TYPE_CHECKING, Any, ClassVar, Self, TypedDict, TypeVar, Unpack
 
 from huggingface_hub import hf_hub_download, save_torch_state_dict
 from huggingface_hub.constants import SAFETENSORS_INDEX_FILE, SAFETENSORS_SINGLE_FILE
@@ -181,7 +181,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         # Lazy imports: the persistence layer pulls in lerobot.distributed only when saving.
         from lerobot.distributed import full_model_state_dict, is_main_process, is_sharded_module
 
-        model_to_save = self.module if hasattr(self, "module") else self
+        model_to_save: nn.Module = getattr(self, "module", self)
         if is_sharded_module(model_to_save):
             logging.info("Gathering the full state dict from all ranks (sharded policy).")
         state_dict = full_model_state_dict(model_to_save)  # collective when sharded; {} off-main
@@ -299,7 +299,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         ]
 
     @classmethod
-    def _load_weight_files(cls, model: T, files: list[Path], map_location: str, strict: bool) -> T:
+    def _load_weight_files(cls, model: Self, files: list[Path], map_location: str, strict: bool) -> Self:
         """Dispatch a checkpoint to the policy's loader without writing a merged copy.
 
         Override `_load_checkpoint` to filter, rename or assign tensors across all shards.
@@ -324,8 +324,8 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
 
     @classmethod
     def _load_checkpoint(
-        cls, model: T, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
-    ) -> T:
+        cls, model: Self, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
+    ) -> Self:
         """Load a checkpoint, checking keys after all shards and load-state hooks have run.
 
         The default streams one shard at a time. Custom loaders can inspect the whole
@@ -357,7 +357,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         return model
 
     @classmethod
-    def _load_as_safetensor(cls, model: T, model_file: str, map_location: str, strict: bool) -> T:
+    def _load_as_safetensor(cls, model: Self, model_file: str, map_location: str, strict: bool) -> Self:
         """Compatibility entry point for a single weights file."""
         return cls._load_checkpoint(model, SafetensorsCheckpoint([Path(model_file)]), map_location, strict)
 

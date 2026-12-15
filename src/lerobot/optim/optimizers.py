@@ -101,6 +101,7 @@ class AdamConfig(OptimizerConfig):
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
         kwargs = asdict(self)
         kwargs.pop("grad_clip_norm")
+        assert not isinstance(params, dict), "This optimizer takes parameters or param groups, not a dict."
         return torch.optim.Adam(params, **kwargs)
 
 
@@ -117,6 +118,7 @@ class AdamWConfig(OptimizerConfig):
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
         kwargs = asdict(self)
         kwargs.pop("grad_clip_norm")
+        assert not isinstance(params, dict), "This optimizer takes parameters or param groups, not a dict."
         return torch.optim.AdamW(params, **kwargs)
 
 
@@ -133,6 +135,7 @@ class SGDConfig(OptimizerConfig):
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
         kwargs = asdict(self)
         kwargs.pop("grad_clip_norm")
+        assert not isinstance(params, dict), "This optimizer takes parameters or param groups, not a dict."
         return torch.optim.SGD(params, **kwargs)
 
 
@@ -264,6 +267,7 @@ class PraxisAdamWConfig(OptimizerConfig):
     def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
         kwargs = asdict(self)
         kwargs.pop("grad_clip_norm")
+        assert not isinstance(params, dict), "This optimizer takes parameters or param groups, not a dict."
         return AdamW(params, **kwargs)
 
 
@@ -306,7 +310,7 @@ class MultiAdamConfig(OptimizerConfig):
             AssertionError: If params is not a dict
         """
         assert isinstance(params, dict), "MultiAdamConfig requires a dict of parameter groups as inputs."
-        optimizers = {}
+        optimizers: dict[str, torch.optim.Optimizer] = {}
 
         for name, group_params in params.items():
             # Get group-specific hyperparameters or use defaults

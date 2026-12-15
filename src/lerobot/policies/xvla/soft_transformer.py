@@ -228,7 +228,7 @@ class DomainAwareLinear(nn.Module):
         nn.init.xavier_uniform_(self.fc.weight)
         nn.init.zeros_(self.bias.weight)
 
-    def forward(self, x: torch.Tensor, domain_id: torch.LongTensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, domain_id: torch.Tensor) -> torch.Tensor:
         """
         Parameters
         ----------
@@ -323,8 +323,10 @@ class SoftPromptedTransformer(nn.Module):
         )
 
         if use_hetero_proj:
-            self.vlm_proj = DomainAwareLinear(multi_modal_input_size, hidden_size, num_domains=num_domains)
-            self.aux_visual_proj = DomainAwareLinear(
+            self.vlm_proj: DomainAwareLinear | nn.Linear = DomainAwareLinear(
+                multi_modal_input_size, hidden_size, num_domains=num_domains
+            )
+            self.aux_visual_proj: DomainAwareLinear | nn.Linear = DomainAwareLinear(
                 multi_modal_input_size, hidden_size, num_domains=num_domains
             )
         else:
@@ -348,7 +350,7 @@ class SoftPromptedTransformer(nn.Module):
 
     def forward(
         self,
-        domain_id: torch.LongTensor,
+        domain_id: torch.Tensor,
         vlm_features: torch.Tensor,
         aux_visual_inputs: torch.Tensor,
         action_with_noise: torch.Tensor,

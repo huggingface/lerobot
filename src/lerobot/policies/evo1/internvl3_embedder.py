@@ -74,7 +74,7 @@ def _batched_pixel_values(
     image_size: int,
     mean: torch.Tensor,
     std: torch.Tensor,
-    dtype: torch.dtype,
+    dtype: torch.dtype | None,
     device: torch.device | str,
 ) -> torch.Tensor:
     """Build InternVL3 ``pixel_values`` from per-camera ``[0, 1]`` image batches without leaving the device.
@@ -113,7 +113,7 @@ class InternVL3Embedder(nn.Module):
         image_size=448,
         device: str | torch.device | None = None,
         num_language_layers: int | None = 14,
-        model_dtype: torch.dtype = torch.bfloat16,
+        model_dtype: torch.dtype | None = torch.bfloat16,
         use_flash_attn: bool = True,
         max_text_length: int = 1024,
         enable_gradient_checkpointing: bool = True,
@@ -194,14 +194,15 @@ class InternVL3Embedder(nn.Module):
         def _enable_ckpt(module: nn.Module | None) -> bool:
             if module is None:
                 return False
-            if hasattr(module, "gradient_checkpointing_enable"):
+            gradient_checkpointing_enable = getattr(module, "gradient_checkpointing_enable", None)
+            if gradient_checkpointing_enable is not None:
                 try:
-                    module.gradient_checkpointing_enable(gradient_checkpointing_kwargs=checkpoint_kwargs)
+                    gradient_checkpointing_enable(gradient_checkpointing_kwargs=checkpoint_kwargs)
                 except TypeError:
-                    module.gradient_checkpointing_enable()
+                    gradient_checkpointing_enable()
                 return True
             if hasattr(module, "gradient_checkpointing"):
-                module.gradient_checkpointing = True
+                module.gradient_checkpointing = True  # type: ignore[assignment]  # torch stub: Module.__setattr__ only admits Tensor | Module, any value works at runtime
                 return True
             return False
 

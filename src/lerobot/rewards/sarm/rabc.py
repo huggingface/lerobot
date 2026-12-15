@@ -42,7 +42,7 @@ from lerobot.utils.sample_weighting import SampleWeighter
 from ..scoring import load_signal_descriptors
 
 if TYPE_CHECKING or (_datasets_available and _av_available):
-    from lerobot.datasets import LeRobotDataset, load_scores
+    from lerobot.datasets import LeRobotDataset, StreamingLeRobotDataset, load_scores
 
 
 class RABCWeights(SampleWeighter):
@@ -70,7 +70,7 @@ class RABCWeights(SampleWeighter):
 
     def __init__(
         self,
-        dataset: LeRobotDataset,
+        dataset: LeRobotDataset | StreamingLeRobotDataset,
         score_name: str,
         signal_name: str,
         chunk_size: int = 50,

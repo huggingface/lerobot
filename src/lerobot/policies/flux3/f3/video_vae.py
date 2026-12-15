@@ -112,6 +112,10 @@ DECODE_SAFETY_FACTOR = 1.25
 
 
 class DistributedRunningStats(nn.Module):
+    running_mean: Tensor
+    running_var: Tensor
+    initialized: Tensor
+
     def __init__(self, num_channels: int, momentum: float = 0.01, device: str | torch.device | None = None):
         super().__init__()
         self.momentum = momentum
@@ -195,7 +199,7 @@ class TemporalMerging(nn.Module):
     def __init__(
         self,
         dim: int,
-        out_dim: int | None = None,
+        out_dim: int,
         zero_pad: bool = False,
         avg_skip: bool = True,
     ):

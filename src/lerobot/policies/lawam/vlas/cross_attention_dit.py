@@ -116,6 +116,7 @@ class BasicTransformerBlock(nn.Module):
 
         # Define 3 blocks. Each block has its own normalization layer.
         # 1. Self-Attn
+        self.norm1: AdaLayerNorm | nn.LayerNorm
         if norm_type == "ada_norm":
             self.norm1 = AdaLayerNorm(dim)
         else:
@@ -142,6 +143,7 @@ class BasicTransformerBlock(nn.Module):
             inner_dim=ff_inner_dim,
             bias=ff_bias,
         )
+        self.final_dropout: nn.Dropout | None
         if final_dropout:
             self.final_dropout = nn.Dropout(dropout)
         else:
@@ -195,7 +197,7 @@ class BasicTransformerBlock(nn.Module):
             encoder_hidden_states=encoder_hidden_states,
             attention_mask=(encoder_attention_mask if encoder_hidden_states is not None else attention_mask),
         )
-        if self.final_dropout:
+        if self.final_dropout is not None:
             attn_output = self.final_dropout(attn_output)
 
         hidden_states = attn_output + hidden_states

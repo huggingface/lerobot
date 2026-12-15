@@ -36,6 +36,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Sequence
 from dataclasses import replace
+from typing import cast
 
 import torch
 from safetensors import safe_open
@@ -223,7 +224,8 @@ def load_action_checkpoint(
         raise ValueError(f"checkpoint has unexpected keys, e.g. {sorted(unexpected)[:6]}")
     fresh_missing = [k for k in expected.keys() - sd.keys() if k.startswith(fresh_prefixes)]
     if fresh_missing:
-        emb, emb_cond = model.emb_in[modality].weight, model.emb_in[f"{modality}_cond"].weight
+        emb_in = cast(dict[str, nn.Linear], model.emb_in)  # an nn.ModuleDict of nn.Linear
+        emb, emb_cond = emb_in[modality].weight, emb_in[f"{modality}_cond"].weight
         fresh = fresh_head_state_dict(emb.shape[0], modality, emb.shape[1], head_seed, emb_cond.shape[1])
         sd.update({k: fresh[k] for k in fresh_missing})
     model.load_state_dict({k: v.to(dtype) for k, v in sd.items()}, strict=True)

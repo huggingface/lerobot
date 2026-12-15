@@ -15,9 +15,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable
 from dataclasses import asdict
-from typing import Any
+from typing import Any, Unpack
 
 import torch
 import torch.nn as nn
@@ -28,7 +27,7 @@ from lerobot.configs import PolicyFeature
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
 from lerobot.utils.hub import split_hub_reference
 
-from ..pretrained import PreTrainedPolicy
+from ..pretrained import ActionSelectKwargs, PreTrainedPolicy
 from ..utils import get_device_from_parameters
 from .configuration_gaussian_actor import GaussianActorConfig, is_image_feature
 
@@ -82,14 +81,14 @@ class GaussianActorPolicy(
         pass
 
     @torch.no_grad()
-    def predict_action_chunk(self, batch: dict[str, Tensor]) -> Tensor:
+    def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
         """Predict a chunk of actions given environment observations."""
         raise NotImplementedError(
             "GaussianActorPolicy does not support action chunking. It returns single actions!"
         )
 
     @torch.no_grad()
-    def select_action(self, batch: dict[str, Tensor]) -> Tensor:
+    def select_action(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
         """Select action for inference/evaluation"""
 
         observations_features = None
@@ -183,7 +182,9 @@ class GaussianActorObservationEncoder(nn.Module):
             return
 
         if self.config.vision_encoder_name is not None:
-            self.image_encoder = PretrainedImageEncoder(self.config)
+            self.image_encoder: PretrainedImageEncoder | DefaultImageEncoder = PretrainedImageEncoder(
+                self.config
+            )
         else:
             self.image_encoder = DefaultImageEncoder(self.config)
 
@@ -332,10 +333,10 @@ class MLP(nn.Module):
     Arguments:
         input_dim (int): Size of input feature dimension.
         hidden_dims (list[int]): Sizes for each hidden layer.
-        activations (Callable or str): Activation to apply between layers.
+        activations (nn.Module or str): Activation module, or the name of an `nn` activation class.
         activate_final (bool): Whether to apply activation at the final layer.
         dropout_rate (Optional[float]): Dropout probability applied before normalization and activation.
-        final_activation (Optional[Callable or str]): Activation for the final layer when `activate_final` is True.
+        final_activation (Optional[nn.Module or str]): Activation for the final layer when `activate_final` is True.
 
     For each layer, `in_dim` is updated to the previous `out_dim`. All constructed modules are
     stored in `self.net` as an `nn.Sequential` container.
@@ -345,10 +346,10 @@ class MLP(nn.Module):
         self,
         input_dim: int,
         hidden_dims: list[int],
-        activations: Callable[[torch.Tensor], torch.Tensor] | str = nn.SiLU(),
+        activations: nn.Module | str = nn.SiLU(),
         activate_final: bool = False,
         dropout_rate: float | None = None,
-        final_activation: Callable[[torch.Tensor], torch.Tensor] | str | None = None,
+        final_activation: nn.Module | str | None = None,
     ):
         super().__init__()
         layers: list[nn.Module] = []
@@ -384,11 +385,11 @@ class DiscreteCritic(nn.Module):
         input_dim: int,
         hidden_dims: list[int],
         output_dim: int = 3,
-        activations: Callable[[torch.Tensor], torch.Tensor] | str = nn.SiLU(),
+        activations: nn.Module | str = nn.SiLU(),
         activate_final: bool = False,
         dropout_rate: float | None = None,
         init_final: float | None = None,
-        final_activation: Callable[[torch.Tensor], torch.Tensor] | str | None = None,
+        final_activation: nn.Module | str | None = None,
     ):
         super().__init__()
         self.encoder = encoder
@@ -411,7 +412,7 @@ class DiscreteCritic(nn.Module):
             orthogonal_init()(self.output_layer.weight)
 
     def forward(
-        self, observations: torch.Tensor, observation_features: torch.Tensor | None = None
+        self, observations: dict[str, torch.Tensor], observation_features: torch.Tensor | None = None
     ) -> torch.Tensor:
         device = get_device_from_parameters(self)
         observations = {k: v.to(device) for k, v in observations.items()}
@@ -423,7 +424,7 @@ class Policy(nn.Module):
     def __init__(
         self,
         encoder: GaussianActorObservationEncoder,
-        network: nn.Module,
+        network: MLP,
         action_dim: int,
         std_min: float = -5,
         std_max: float = 2,

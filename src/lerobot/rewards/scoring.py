@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from lerobot.configs import RewardModelConfig
 
 if TYPE_CHECKING or (_datasets_available and _av_available):
-    from lerobot.datasets import LeRobotDataset, add_scores, load_scores_info
+    from lerobot.datasets import LeRobotDataset, StreamingLeRobotDataset, add_scores, load_scores_info
 
 
 @dataclass(frozen=True)
@@ -198,7 +198,9 @@ def score_dataset(
     )
 
 
-def load_signal_descriptors(dataset: LeRobotDataset, name: str) -> dict[str, SignalDescriptor]:
+def load_signal_descriptors(
+    dataset: LeRobotDataset | StreamingLeRobotDataset, name: str
+) -> dict[str, SignalDescriptor]:
     """Load the signal descriptors stored with a score.
 
     Args:

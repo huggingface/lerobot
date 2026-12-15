@@ -61,6 +61,7 @@ import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
 from lerobot.configs import FeatureType
+from lerobot.optim import OptimizerParams
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
 from lerobot.utils.feature_spec import FeatureSpec
 from lerobot.utils.import_utils import require_package
@@ -191,7 +192,7 @@ class SmolVLAPolicy(PreTrainedPolicy):
             if model_value is not None:
                 model_value.rtc_processor = self.rtc_processor
 
-    def get_optim_params(self) -> dict:
+    def get_optim_params(self) -> OptimizerParams:
         return self.parameters()
 
     def _get_action_chunk(
@@ -602,7 +603,7 @@ class VLAFlowMatching(nn.Module):
         return sample_time_beta(bsize, device, alpha=1.5, beta=1.0, scale=0.999, offset=0.001)
 
     def embed_prefix(
-        self, images, img_masks, lang_tokens, lang_masks, state: torch.Tensor = None
+        self, images, img_masks, lang_tokens, lang_masks, state: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed images with SigLIP and language tokens with embedding layer to prepare
         for SmolVLM transformer processing.
@@ -680,20 +681,20 @@ class VLAFlowMatching(nn.Module):
 
         # Set attention masks so that image and language inputs do not attend to state or actions
         att_masks += [1] * (states_seq_len)
-        embs = torch.cat(embs, dim=1)
-        pad_masks = torch.cat(pad_masks, dim=1)
-        att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks.device)
-        att_masks = att_masks[None, :]
+        prefix_embs = torch.cat(embs, dim=1)
+        prefix_pad_masks = torch.cat(pad_masks, dim=1)
+        prefix_att_masks = torch.tensor(att_masks, dtype=torch.bool, device=prefix_pad_masks.device)
+        prefix_att_masks = prefix_att_masks[None, :]
 
-        seq_len = pad_masks.shape[1]
+        seq_len = prefix_pad_masks.shape[1]
         if seq_len < self.prefix_length:
-            embs = pad_tensor(embs, self.prefix_length, pad_value=0)
-            pad_masks = pad_tensor(pad_masks, self.prefix_length, pad_value=0)
-            att_masks = pad_tensor(att_masks, self.prefix_length, pad_value=0)
+            prefix_embs = pad_tensor(prefix_embs, self.prefix_length, pad_value=0)
+            prefix_pad_masks = pad_tensor(prefix_pad_masks, self.prefix_length, pad_value=0)
+            prefix_att_masks = pad_tensor(prefix_att_masks, self.prefix_length, pad_value=0)
 
-        att_masks = att_masks.expand(bsize, -1)
+        prefix_att_masks = prefix_att_masks.expand(bsize, -1)
 
-        return embs, pad_masks, att_masks
+        return prefix_embs, prefix_pad_masks, prefix_att_masks
 
     def embed_suffix(self, noisy_actions, timestep):
         """Embed state, noisy_actions, timestep to prepare for Expert Gemma processing."""

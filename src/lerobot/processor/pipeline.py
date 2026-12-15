@@ -1907,7 +1907,11 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(action=action)
         transformed_transition = self._forward(transition)
-        return _require_component(transformed_transition[TransitionKey.ACTION], "action")
+        # mypy solves `T` as `object` for a union component, so narrow it here.
+        processed = transformed_transition[TransitionKey.ACTION]
+        if processed is None:
+            raise ValueError("A processor step dropped the action from the transition.")
+        return processed
 
     def process_reward(self, reward: float | torch.Tensor) -> float | torch.Tensor:
         """Processes only the reward part of a transition through the pipeline.
@@ -1920,7 +1924,11 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(reward=reward)
         transformed_transition = self._forward(transition)
-        return _require_component(transformed_transition[TransitionKey.REWARD], "reward")
+        # mypy solves `T` as `object` for a union component, so narrow it here.
+        processed = transformed_transition[TransitionKey.REWARD]
+        if processed is None:
+            raise ValueError("A processor step dropped the reward from the transition.")
+        return processed
 
     def process_done(self, done: bool | torch.Tensor) -> bool | torch.Tensor:
         """Processes only the done flag of a transition through the pipeline.
@@ -1933,7 +1941,11 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(done=done)
         transformed_transition = self._forward(transition)
-        return _require_component(transformed_transition[TransitionKey.DONE], "done flag")
+        # mypy solves `T` as `object` for a union component, so narrow it here.
+        processed = transformed_transition[TransitionKey.DONE]
+        if processed is None:
+            raise ValueError("A processor step dropped the done flag from the transition.")
+        return processed
 
     def process_truncated(self, truncated: bool | torch.Tensor) -> bool | torch.Tensor:
         """Processes only the truncated flag of a transition through the pipeline.
@@ -1946,7 +1958,11 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         """
         transition: EnvTransition = create_transition(truncated=truncated)
         transformed_transition = self._forward(transition)
-        return _require_component(transformed_transition[TransitionKey.TRUNCATED], "truncated flag")
+        # mypy solves `T` as `object` for a union component, so narrow it here.
+        processed = transformed_transition[TransitionKey.TRUNCATED]
+        if processed is None:
+            raise ValueError("A processor step dropped the truncated flag from the transition.")
+        return processed
 
     def process_info(self, info: dict[str, Any]) -> dict[str, Any]:
         """Processes only the info dictionary of a transition through the pipeline.

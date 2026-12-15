@@ -43,6 +43,7 @@ class DINOv3Encoder(nn.Module):
 
         hidden_size = getattr(self.model.config, "hidden_size", None)
         self.feature_dim = int(hidden_size) if hidden_size is not None else 1024
+        self.latent_norms: nn.ModuleList | None
         if self.norm_layer_type == "bn":
             self.latent_norms = nn.ModuleList(
                 [nn.SyncBatchNorm(self.feature_dim, affine=False) for _ in range(self.num_latent_layers)]

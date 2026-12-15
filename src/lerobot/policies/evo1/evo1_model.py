@@ -127,7 +127,7 @@ class Evo1Model(nn.Module):
     def predict_action(
         self,
         fused_tokens: torch.Tensor,
-        state: torch.Tensor,
+        state: torch.Tensor | None,
         actions_gt: torch.Tensor | None = None,
         action_mask: torch.Tensor | None = None,
         embodiment_ids: torch.Tensor | None = None,

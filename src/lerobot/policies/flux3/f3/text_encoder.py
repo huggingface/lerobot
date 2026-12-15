@@ -149,7 +149,7 @@ def load_text_encoder(
     device: str | torch.device = "cpu",
     *,
     compile_model: bool = False,
-) -> nn.Module:
+) -> Qwen3VLEmbedder:
     """Load and freeze Qwen3-VL-4B from a Hub id or local path."""
     if not spec or not spec.strip():
         raise ValueError("text_encoder_id must be a non-empty Hub ID or local path")
@@ -162,7 +162,11 @@ def load_text_encoder(
 
 @torch.no_grad()
 def text_context(
-    text_encoder: nn.Module, caption: str, device: str | torch.device, *, fixed_length: int | None = None
+    text_encoder: Qwen3VLEmbedder,
+    caption: str,
+    device: str | torch.device,
+    *,
+    fixed_length: int | None = None,
 ) -> Tensor:
     """Caption -> ctx ``(1, L, 20480)`` bf16, ``L`` a multiple of 80. The empty caption is the CFG null."""
     ctx = (

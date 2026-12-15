@@ -380,6 +380,8 @@ class SARMEncodingProcessorStep(ProcessorStep):
             task = self._generate_perturbed_task()
 
         # Encode text with CLIP
+        if not isinstance(task, str):
+            raise ValueError(f"SARM encodes the task text with CLIP and needs a task string, got {task!r}.")
         observation["text_features"] = self._encode_text_clip(task, batch_size)
 
         # Store lengths for model
@@ -451,10 +453,9 @@ class SARMEncodingProcessorStep(ProcessorStep):
             obs_indices, _ = compute_absolute_indices(
                 frame_idx, ep_start, ep_end, n_obs_steps, frame_gap=frame_gap
             )
-            obs_indices = obs_indices.tolist()
 
             # Compute targets for observation frames
-            for t_idx, abs_idx in enumerate(obs_indices):
+            for t_idx, abs_idx in enumerate(obs_indices.tolist()):
                 rel_frame = abs_idx - ep_start
                 targets[b_idx, t_idx] = find_stage_and_tau(
                     rel_frame,
@@ -468,7 +469,7 @@ class SARMEncodingProcessorStep(ProcessorStep):
                 )
 
             # Compute targets for rewind frames (if any)
-            rewind_step = rewind_steps[b_idx].item()
+            rewind_step = int(rewind_steps[b_idx].item())
             if rewind_step > 0:
                 _, rewind_indices = apply_rewind_augmentation(
                     frame_idx,
@@ -537,7 +538,7 @@ class SARMEncodingProcessorStep(ProcessorStep):
 
             images_list.append(Image.fromarray(img))
 
-        all_embeddings = []
+        frame_embeddings: list[torch.Tensor] = []
         for i in range(0, num_frames, self.config.clip_batch_size):
             batch_imgs = images_list[i : i + self.config.clip_batch_size]
 
@@ -557,12 +558,9 @@ class SARMEncodingProcessorStep(ProcessorStep):
             if embeddings.dim() == 1:
                 embeddings = embeddings.unsqueeze(0)
 
-            all_embeddings.append(embeddings)
+            frame_embeddings.append(embeddings)
 
-        all_embeddings = torch.cat(all_embeddings)  # (B*T, 512)
-        all_embeddings = all_embeddings.reshape(batch_size, seq_length, -1)  # (B, T, 512)
-
-        return all_embeddings
+        return torch.cat(frame_embeddings).reshape(batch_size, seq_length, -1)  # (B*T, 512) -> (B, T, 512)
 
     @torch.no_grad()
     def _encode_text_clip(self, text: str, batch_size: int) -> torch.Tensor:

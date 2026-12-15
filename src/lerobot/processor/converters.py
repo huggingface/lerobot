@@ -433,7 +433,7 @@ def transition_to_batch(transition: EnvTransition) -> dict[str, Any]:
     if not isinstance(transition, dict):
         raise ValueError(f"Transition should be a EnvTransition type (dict) got {type(transition)}")
 
-    batch = {
+    batch: dict[str, Any] = {
         ACTION: transition.get(TransitionKey.ACTION),
         REWARD: transition.get(TransitionKey.REWARD, 0.0),
         DONE: transition.get(TransitionKey.DONE, False),

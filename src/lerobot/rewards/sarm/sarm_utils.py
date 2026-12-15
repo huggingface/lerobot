@@ -14,7 +14,7 @@
 
 import random
 from collections.abc import Sequence
-from typing import overload
+from typing import Literal, overload
 
 import numpy as np
 import torch
@@ -23,6 +23,32 @@ from numpy.typing import NDArray
 
 type SubtaskNames = Sequence[str] | NDArray[np.object_]
 type SubtaskFrames = Sequence[int] | NDArray[np.int64]
+
+
+@overload
+def find_stage_and_tau(
+    current_frame: int,
+    episode_length: int,
+    subtask_names: SubtaskNames | None,
+    subtask_start_frames: SubtaskFrames | None,
+    subtask_end_frames: SubtaskFrames | None,
+    global_subtask_names: list[str],
+    temporal_proportions: dict[str, float] | None,
+    return_combined: Literal[False] = False,
+) -> tuple[int, float]: ...
+
+
+@overload
+def find_stage_and_tau(
+    current_frame: int,
+    episode_length: int,
+    subtask_names: SubtaskNames | None,
+    subtask_start_frames: SubtaskFrames | None,
+    subtask_end_frames: SubtaskFrames | None,
+    global_subtask_names: list[str],
+    temporal_proportions: dict[str, float] | None,
+    return_combined: Literal[True],
+) -> float: ...
 
 
 def find_stage_and_tau(

@@ -31,7 +31,7 @@ It is rebased on the native ``transformers.models.qwen2_5_vl`` classes and only 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -72,17 +72,17 @@ from .configuration_qwen2_5_vl import Qwen2_5_VLConfig, Qwen2_5_VLTextConfig
 
 @dataclass
 class Qwen2_5_VLACausalLMOutputWithPast(ModelOutput):  # noqa: N801
-    loss: torch.FloatTensor | None = None
-    flow_loss: torch.FloatTensor | None = None
-    cross_entropy_loss: torch.FloatTensor | None = None
-    logits: torch.FloatTensor | None = None
-    past_key_values: list[torch.FloatTensor] | None = None
-    hidden_states: tuple[torch.FloatTensor] | None = None
-    attentions: tuple[torch.FloatTensor] | None = None
-    rope_deltas: torch.LongTensor | None = None
+    loss: torch.Tensor | None = None
+    flow_loss: torch.Tensor | None = None
+    cross_entropy_loss: torch.Tensor | None = None
+    logits: torch.Tensor | None = None
+    past_key_values: list[torch.Tensor] | None = None
+    hidden_states: tuple[torch.Tensor] | None = None
+    attentions: tuple[torch.Tensor] | None = None
+    rope_deltas: torch.Tensor | None = None
 
-    channel_loss_dict: dict[str, torch.FloatTensor] | None = None
-    channel_loss_count_dict: dict[str, torch.FloatTensor] | None = None
+    channel_loss_dict: dict[str, torch.Tensor] | None = None
+    channel_loss_count_dict: dict[str, torch.Tensor] | None = None
 
 
 class BlockSparseMLP(nn.Module):
@@ -163,9 +163,9 @@ class Qwen2_5_VLDecoderLayer_with_MoE(Qwen2_5_VLDecoderLayer):  # noqa: N801
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
+        position_ids: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
-        token_types: torch.LongTensor | None = None,
+        token_types: torch.Tensor | None = None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs,
@@ -192,10 +192,10 @@ class Qwen2_5_VLDecoderLayer_with_MoE(Qwen2_5_VLDecoderLayer):  # noqa: N801
         hidden_states = hidden_states.to(self.post_attention_layernorm.weight.dtype)
         hidden_states = self.post_attention_layernorm(hidden_states)
         if self.mlp is None:  # using moe mlp
-            hidden_states = hidden_states.to(self.moe.experts[0].down_proj.weight.dtype)
+            hidden_states = hidden_states.to(cast(BlockSparseMLP, self.moe.experts[0]).down_proj.weight.dtype)
             hidden_states = self.moe(hidden_states, token_types)
         else:
-            hidden_states = hidden_states.to(self.mlp.down_proj.weight.dtype)
+            hidden_states = hidden_states.to(cast(nn.Linear, self.mlp.down_proj).weight.dtype)
             hidden_states = self.mlp(hidden_states)
 
         hidden_states = residual + hidden_states
@@ -253,14 +253,14 @@ class Qwen2_5_VLMoEModel(Qwen2_5_VLTextModel):  # noqa: N801
     @capture_outputs
     def forward(
         self,
-        input_ids: torch.LongTensor | None = None,
+        input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
+        position_ids: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
-        moe_token_types: torch.LongTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        moe_token_types: torch.Tensor | None = None,
         use_cache: bool | None = None,
-        cache_position: torch.LongTensor | None = None,
+        cache_position: torch.Tensor | None = None,
         **kwargs,
     ) -> BaseModelOutputWithPast:
         self._require_eager_attention(self.config._attn_implementation)

@@ -48,6 +48,8 @@ if TYPE_CHECKING or _transformers_available:
         PreTrainedModel,
         Qwen3VLConfig,
         Qwen3VLForConditionalGeneration,
+        Qwen3VLTextModel,
+        Qwen3VLVisionModel,
     )
     from transformers.feature_extraction_utils import BatchFeature
 else:
@@ -337,17 +339,17 @@ class Qwen3Backbone(nn.Module):
 
     def set_frozen_modules_to_eval_mode(self) -> None:
         if self.training:
-            if self.language_model and not self.tune_llm:
+            if not self.tune_llm:
                 self.language_model.eval()
-            if self.visual and not self.tune_visual:
+            if not self.tune_visual:
                 self.visual.eval()
 
     @property
-    def language_model(self) -> nn.Module:
+    def language_model(self) -> Qwen3VLTextModel:
         return getattr(self.model, "model", self.model).language_model
 
     @property
-    def visual(self) -> nn.Module:
+    def visual(self) -> Qwen3VLVisionModel:
         return getattr(self.model, "model", self.model).visual
 
     def _from_backbone_config(

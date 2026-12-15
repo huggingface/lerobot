@@ -30,7 +30,7 @@ Every function that touches sharded state is a collective and must run on ALL ra
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
@@ -42,6 +42,7 @@ from .utils import is_main_process
 
 if TYPE_CHECKING:
     from accelerate import Accelerator
+    from peft import PeftModel
 
 
 def is_sharded_module(module: nn.Module) -> bool:
@@ -83,16 +84,20 @@ def full_model_state_dict(module: nn.Module) -> dict[str, torch.Tensor]:
 
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
-    return get_model_state_dict(module, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
+    # A full state dict gathers every DTensor into a plain tensor.
+    return cast(
+        dict[str, torch.Tensor],
+        get_model_state_dict(module, options=StateDictOptions(full_state_dict=True, cpu_offload=True)),
+    )
 
 
-def save_peft_adapter(model: nn.Module, save_directory: Path) -> None:
+def save_peft_adapter(model: "PeftModel", save_directory: Path) -> None:
     """Write a PEFT model's adapter (`adapter_model.safetensors`, `adapter_config.json`).
 
     Collective when the model is sharded: call on all ranks. Only the main process writes.
 
     Args:
-        model (nn.Module): The (possibly sharded) `PeftModel` to save.
+        model (PeftModel): The (possibly sharded) PEFT model to save.
         save_directory (Path): The directory the adapter files are written into.
     """
     if not is_sharded_module(model):

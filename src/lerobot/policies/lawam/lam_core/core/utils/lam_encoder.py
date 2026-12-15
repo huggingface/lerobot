@@ -50,11 +50,13 @@ class LAMEncoder(nn.Module):
         self.context_dim = context_dim
         self.max_state_dim = max_state_dim
         self.num_embodiments = int(num_embodiments)
+        self.project_in: nn.Linear | nn.Identity
         if input_dim != context_dim:
             self.project_in = nn.Linear(input_dim, context_dim)
         else:
             self.project_in = nn.Identity()
-        if code_dim != context_dim:
+        self.out_proj: nn.Linear | nn.Identity
+        if code_dim is not None and code_dim != context_dim:
             self.out_proj = nn.Linear(context_dim, code_dim)
         else:
             self.out_proj = nn.Identity()

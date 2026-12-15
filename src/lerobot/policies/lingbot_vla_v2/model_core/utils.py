@@ -21,7 +21,7 @@ from torch import Tensor
 
 
 def create_sinusoidal_pos_embedding(
-    time: torch.tensor,
+    time: Tensor,
     dimension: int,
     min_period: float,
     max_period: float,

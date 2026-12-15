@@ -128,7 +128,7 @@ batched_prc_txts = _batched(prc_txts)
 
 def _compress_time(t_ids: Tensor) -> Tensor:
     t_max = torch.max(t_ids)
-    remap = torch.zeros((t_max + 1,), device=t_ids.device, dtype=t_ids.dtype)
+    remap = torch.zeros(int(t_max) + 1, device=t_ids.device, dtype=t_ids.dtype)
     uniq = torch.unique(t_ids, sorted=True)
     remap[uniq] = torch.arange(len(uniq), device=t_ids.device, dtype=t_ids.dtype)
     return remap[t_ids]

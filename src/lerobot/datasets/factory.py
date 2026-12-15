@@ -152,6 +152,7 @@ def make_dataset(cfg: "TrainPipelineConfig") -> LeRobotDataset | StreamingLeRobo
                 f"{DEFAULT_STORAGE_FORMAT!r} layout. Note that some formats (e.g. 'lance') "
                 "support remote map-style access without streaming mode."
             )
+        dataset: LeRobotDataset | StreamingLeRobotDataset
         if not cfg.dataset.streaming:
             if repo_type == "bucket" and ds_meta.storage_format == DEFAULT_STORAGE_FORMAT:
                 raise ValueError(

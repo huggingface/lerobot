@@ -35,7 +35,7 @@ import torch
 
 from lerobot.lerobot_types import PolicyPrediction
 from lerobot.processor import (
-    policy_output_to_transition,
+    policy_action_to_transition,
     transition_to_policy_action,
     transition_to_prediction,
 )
@@ -92,7 +92,8 @@ def next_interpolated_action(
             frame = obs_frame() if callable(obs_frame) else obs_frame
             result = engine.get_action(frame)
         if result is not None:
-            step = policy_output_to_transition(result)
+            # Engines return a bare action, or a transition carrying the action and its prediction.
+            step = policy_action_to_transition(result) if isinstance(result, torch.Tensor) else result
             interpolator.add(transition_to_policy_action(step).cpu())
             if on_prediction is not None and (prediction := transition_to_prediction(step)):
                 on_prediction(prediction)

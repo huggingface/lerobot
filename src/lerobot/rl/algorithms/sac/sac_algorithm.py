@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import asdict
 from typing import Any
 
@@ -599,11 +599,11 @@ class CriticHead(nn.Module):
         self,
         input_dim: int,
         hidden_dims: list[int],
-        activations: Callable[[torch.Tensor], torch.Tensor] | str = nn.SiLU(),
+        activations: nn.Module | str = nn.SiLU(),
         activate_final: bool = False,
         dropout_rate: float | None = None,
         init_final: float | None = None,
-        final_activation: Callable[[torch.Tensor], torch.Tensor] | str | None = None,
+        final_activation: nn.Module | str | None = None,
     ):
         super().__init__()
         self.net = MLP(

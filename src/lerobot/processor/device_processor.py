@@ -77,7 +77,7 @@ class DeviceProcessorStep(ProcessorStep):
                 raise ValueError(
                     f"Invalid float_dtype '{self.float_dtype}'. Available options: {list(self.DTYPE_MAPPING.keys())}"
                 )
-            self._target_float_dtype = self.DTYPE_MAPPING[self.float_dtype]
+            self._target_float_dtype: torch.dtype | None = self.DTYPE_MAPPING[self.float_dtype]
         else:
             self._target_float_dtype = None
 

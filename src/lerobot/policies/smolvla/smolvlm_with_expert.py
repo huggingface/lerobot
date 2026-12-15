@@ -233,9 +233,9 @@ class SmolVLMWithExpertModel(nn.Module):
         use_cache: bool = True,
         past_key_values: "DynamicCache | None" = None,
     ) -> "tuple[list[torch.Tensor], DynamicCache | None]":
-        query_states = []
-        key_states = []
-        value_states = []
+        query_parts = []
+        key_parts = []
+        value_parts = []
         for i, hidden_states in enumerate(inputs_embeds):
             layer = model_layers[i][layer_idx]
             if hidden_states is None or layer is None:
@@ -250,15 +250,15 @@ class SmolVLMWithExpertModel(nn.Module):
             key_state = layer.self_attn.k_proj(hidden_states).view(hidden_shape)
             value_state = layer.self_attn.v_proj(hidden_states).view(hidden_shape)
 
-            query_states.append(query_state)
-            key_states.append(key_state)
-            value_states.append(value_state)
+            query_parts.append(query_state)
+            key_parts.append(key_state)
+            value_parts.append(value_state)
 
         # B,L,H,D with L sequence length, H number of heads, D head dim
         # concatenate on the number of embeddings/tokens
-        query_states = torch.cat(query_states, dim=1)
-        key_states = torch.cat(key_states, dim=1)
-        value_states = torch.cat(value_states, dim=1)
+        query_states = torch.cat(query_parts, dim=1)
+        key_states = torch.cat(key_parts, dim=1)
+        value_states = torch.cat(value_parts, dim=1)
         seq_len = query_states.shape[1]
         if seq_len < position_ids.shape[1]:
             _position_ids = position_ids[:, :seq_len]
@@ -418,7 +418,7 @@ class SmolVLMWithExpertModel(nn.Module):
     def forward(
         self,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
+        position_ids: torch.Tensor | None = None,
         past_key_values: "DynamicCache | None" = None,
         inputs_embeds: list[torch.Tensor | None] | None = None,
         use_cache: bool | None = None,
@@ -478,7 +478,7 @@ class SmolVLMWithExpertModel(nn.Module):
                     use_cache=use_cache,
                     past_key_values=past_key_values,
                 )
-            outputs_embeds = []
+            outputs_embeds: list[torch.Tensor | None] = []
             start = 0
             for i, hidden_states in enumerate(inputs_embeds):
                 layer = model_layers[i][layer_idx]

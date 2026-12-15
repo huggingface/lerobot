@@ -226,8 +226,8 @@ class RTCProcessor:
         tau_tensor = torch.as_tensor(tau)
         squared_one_minus_tau = (1 - tau_tensor) ** 2
         inv_r2 = (squared_one_minus_tau + tau_tensor**2) / (squared_one_minus_tau)
-        c = torch.nan_to_num((1 - tau_tensor) / tau_tensor, posinf=max_guidance_weight)
-        guidance_weight = torch.nan_to_num(c * inv_r2, posinf=max_guidance_weight)
+        c = torch.nan_to_num((1 - tau_tensor) / tau_tensor, posinf=self.rtc_config.max_guidance_weight)
+        guidance_weight = torch.nan_to_num(c * inv_r2, posinf=self.rtc_config.max_guidance_weight)
         guidance_weight = torch.minimum(guidance_weight, max_guidance_weight)
 
         result = v_t - guidance_weight * correction

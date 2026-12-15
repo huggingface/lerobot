@@ -26,6 +26,7 @@ import re
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from lerobot.utils.import_utils import _transformers_available, _wallx_deps_available
@@ -621,7 +622,9 @@ def img_key_mapping(img_keys: list[str]) -> list[str]:
     return processed_img_keys
 
 
-def get_action_tokens(normalized_actions: torch.Tensor | list, action_tokenizer) -> list[list[str]]:
+def get_action_tokens(
+    normalized_actions: torch.Tensor | np.ndarray | list, action_tokenizer
+) -> list[list[str]]:
     """Convert normalized actions to action token strings.
 
     Args:
@@ -636,8 +639,9 @@ def get_action_tokens(normalized_actions: torch.Tensor | list, action_tokenizer)
 
     all_action_tokens = []
     for i in range(len(normalized_actions)):
-        if isinstance(normalized_actions[i], torch.Tensor):
-            normalized_actions[i] = normalized_actions[i].cpu().numpy()
+        action = normalized_actions[i]
+        if isinstance(action, torch.Tensor):
+            normalized_actions[i] = action.cpu().numpy()
 
         token_id = action_tokenizer(normalized_actions[i])
         action_tokens = [f"<|action_token_{j}|>" for j in token_id[0]]
@@ -690,10 +694,10 @@ def replace_action_token(
         if dof_masks is None:
             raise ValueError("dof_masks are required to tokenize actions.")
         # Extract actions based on chunk sizes and DOF masks
-        norm_action = [action[:32, dof_masks[i, 0].bool()] for i, action in enumerate(norm_action)]
+        masked_actions = [action[:32, dof_masks[i, 0].bool()] for i, action in enumerate(norm_action)]
 
         # Convert to action tokens and pad
-        actions_fast_tokens = get_action_tokens(norm_action, action_tokenizer)
+        actions_fast_tokens = get_action_tokens(masked_actions, action_tokenizer)
         actions_fast_token_strs = pad_action_token_strs(actions_fast_tokens)
 
         # Replace action placeholders with actual tokens

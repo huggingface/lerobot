@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 import torch
 from torch import Tensor, nn
@@ -209,8 +209,8 @@ class LaWAMPolicy(PreTrainedPolicy):
 
     @classmethod
     def _load_checkpoint(
-        cls, model: LaWAMPolicy, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
-    ) -> LaWAMPolicy:
+        cls, model: Self, checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
+    ) -> Self:
         """Stage LaWAM checkpoint loading on CPU to avoid duplicate accelerator weights."""
         del map_location
         model.to("cpu")

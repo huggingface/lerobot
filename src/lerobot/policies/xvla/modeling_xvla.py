@@ -18,13 +18,12 @@
 
 from __future__ import annotations
 
-import builtins
 import logging
 import os
 import re
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 import torch
 from torch import Tensor, nn
@@ -39,7 +38,7 @@ from lerobot.utils.feature_spec import FeatureSpec
 from lerobot.utils.import_utils import _transformers_available, require_package
 
 from ..common.vla_utils import pad_vector, resize_with_pad
-from ..pretrained import PreTrainedPolicy, T
+from ..pretrained import PreTrainedPolicy
 from ..utils import populate_queues
 from .action_hub import build_action_space
 from .configuration_xvla import XVLAConfig
@@ -159,8 +158,8 @@ class XVLAModel(nn.Module):
 
     def forward_vlm(
         self,
-        input_ids: torch.LongTensor,
-        pixel_values: torch.FloatTensor,
+        input_ids: torch.Tensor,
+        pixel_values: torch.Tensor,
         image_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         """
@@ -196,10 +195,10 @@ class XVLAModel(nn.Module):
 
     def forward(
         self,
-        input_ids: torch.LongTensor,
-        image_input: torch.FloatTensor,
+        input_ids: torch.Tensor,
+        image_input: torch.Tensor,
         image_mask: torch.Tensor,
-        domain_id: torch.LongTensor,
+        domain_id: torch.Tensor,
         proprio: torch.Tensor,
         action: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
@@ -234,10 +233,10 @@ class XVLAModel(nn.Module):
     @torch.no_grad()
     def generate_actions(
         self,
-        input_ids: torch.LongTensor,
-        image_input: torch.FloatTensor,
+        input_ids: torch.Tensor,
+        image_input: torch.Tensor,
         image_mask: torch.Tensor,
-        domain_id: torch.LongTensor,
+        domain_id: torch.Tensor,
         proprio: torch.Tensor,
         steps: int,
         *,
@@ -470,7 +469,7 @@ class XVLAPolicy(PreTrainedPolicy):
 
     @classmethod
     def from_pretrained(
-        cls: builtins.type[T],
+        cls,
         pretrained_name_or_path: str | Path,
         *,
         config: PreTrainedConfig | None = None,
@@ -483,7 +482,7 @@ class XVLAPolicy(PreTrainedPolicy):
         revision: str | None = None,
         strict: bool = False,
         **kwargs,
-    ):
+    ) -> Self:
         """
         Loads XVLA model weights with:
         - automatic prefix 'model.' added to all keys

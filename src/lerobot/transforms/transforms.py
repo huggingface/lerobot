@@ -14,10 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import torch
 from torch import Tensor, nn
@@ -1184,6 +1184,8 @@ class BatchedPlanckianJitter(BatchedTransform):
             A fixed color temperature or range in Kelvin, between 3000 K and 15000 K.
     """
 
+    table: Tensor
+
     def __init__(self, temperature: int | Sequence[int] = (3_000, 15_000)) -> None:
         super().__init__()
         self.temperature = _check_pair(temperature, "temperature", int)
@@ -1256,6 +1258,8 @@ class BatchedRandomSubsetApply(BatchedTransform):
             memory grow by a factor of `n_subset`.
     """
 
+    p: Tensor
+
     def __init__(
         self,
         transforms: Sequence[BatchedTransform],
@@ -1290,12 +1294,17 @@ class BatchedRandomSubsetApply(BatchedTransform):
         weights = self.p.to(device).expand(shape[0], -1)
         return {
             "selected": torch.multinomial(weights, self.n_subset, replacement=False, generator=generator),
-            "transforms": [transform.make_params(shape, device, generator) for transform in self.transforms],
+            "transforms": [
+                transform.make_params(shape, device, generator)
+                for transform in cast("Iterable[BatchedTransform]", self.transforms)
+            ],
         }
 
     def transform(self, frames: Tensor, params: dict[str, Any]) -> Tensor:
         selected = params["selected"]
-        children = list(zip(self.transforms, params["transforms"], strict=True))
+        children = list(
+            zip(cast("Iterable[BatchedTransform]", self.transforms), params["transforms"], strict=True)
+        )
         if frames.shape[0] == 1 and not torch.compiler.is_compiling():
             return self._transform_one(frames, selected[0].tolist(), children)
         if not self.random_order:

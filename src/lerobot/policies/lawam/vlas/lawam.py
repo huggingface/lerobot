@@ -20,6 +20,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as functional
+from transformers import Qwen3VLForConditionalGeneration
 
 from ..lam_core.core.lam_model import build_latent_action_model
 from ..latent_world.processor_utils import (
@@ -147,7 +148,7 @@ class VLMToLAMQFormer(nn.Module):
 def _load_vlm_and_processor(
     cfg: LatentWorldPolicyConfig,
     vlm_model_id: str,
-) -> tuple[nn.Module, Any, int]:
+) -> tuple[Qwen3VLForConditionalGeneration, Any, int]:
     processor_spec = build_latent_world_processor_spec(policy_cfg=cfg, vlm_model_id=vlm_model_id)
     vlm, processor = load_qwen3vl(
         processor_spec.model_id,
@@ -326,7 +327,7 @@ class LatentWorldPolicyBackend(nn.Module):
         self,
         *,
         inputs_embeds: torch.Tensor,
-        placeholder_mask: torch.BoolTensor,
+        placeholder_mask: torch.Tensor,
         queries: torch.Tensor,
         num_queries: int,
         name: str,
@@ -361,12 +362,12 @@ class LatentWorldPolicyBackend(nn.Module):
     def _run_vlm_stage(
         self,
         *,
-        input_ids: torch.LongTensor,
-        attention_mask: torch.LongTensor,
-        pixel_values: torch.FloatTensor,
-        image_grid_thw: torch.LongTensor | None,
-        act_placeholder_mask: torch.BoolTensor,
-        flow_placeholder_mask: torch.BoolTensor,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor | None,
+        act_placeholder_mask: torch.Tensor,
+        flow_placeholder_mask: torch.Tensor,
         act_query: torch.Tensor,
         flow_query: torch.Tensor,
     ) -> dict[str, Any]:

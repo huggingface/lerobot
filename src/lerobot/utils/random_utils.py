@@ -80,9 +80,9 @@ def deserialize_numpy_rng_state(rng_state_dict: dict[str, torch.Tensor]) -> None
     np_state = (
         "MT19937",
         rng_state_dict["np_rng_state_values"].numpy(),
-        rng_state_dict["np_rng_state_index"].item(),
-        rng_state_dict["np_rng_has_gauss"].item(),
-        rng_state_dict["np_rng_cached_gaussian"].item(),
+        int(rng_state_dict["np_rng_state_index"].item()),
+        int(rng_state_dict["np_rng_has_gauss"].item()),
+        float(rng_state_dict["np_rng_cached_gaussian"].item()),
     )
     np.random.set_state(np_state)
 

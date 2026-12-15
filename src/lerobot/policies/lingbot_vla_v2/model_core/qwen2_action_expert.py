@@ -195,6 +195,8 @@ class FixQwen2RMSNorm(nn.Module):
 class Qwen2TokenMoeBlock(nn.Module):
     """Token-level routing MoE block with all-to-all computation for torch.compile compatibility."""
 
+    e_score_correction_bias: torch.Tensor
+
     def __init__(self, config):
         super().__init__()
         self.num_experts = config.num_experts
@@ -227,7 +229,7 @@ class Qwen2TokenMoeBlock(nn.Module):
         if self._use_shared_expert_gate:
             self.shared_expert_gate = torch.nn.Linear(config.hidden_size, 1, bias=False)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Token-level routing with all-to-all computation for torch.compile compatibility."""
         batch_size, sequence_length, hidden_dim = hidden_states.shape
 
@@ -296,10 +298,7 @@ class Qwen2DecoderLayer(GradientCheckpointingLayer):
         output_atten: bool = False,
         ada_cond: torch.Tensor | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
-    ) -> (
-        tuple[torch.FloatTensor, torch.FloatTensor, torch.FloatTensor]
-        | tuple[torch.FloatTensor, torch.FloatTensor | None]
-    ):
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor | None]:
         # Ensure input dtypes match weight dtype (needed for gradient checkpointing
         # recomputation where autocast context is lost)
         param_dtype = self.self_attn.q_proj.weight.dtype

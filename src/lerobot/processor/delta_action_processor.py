@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import torch
 
 from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
-from lerobot.lerobot_types import PolicyAction, RobotAction
+from lerobot.lerobot_types import EnvAction, PolicyAction, RobotAction
 
 from .pipeline import ActionProcessorStep, ProcessorStepRegistry, RobotActionProcessorStep
 
@@ -41,7 +41,7 @@ class MapTensorToDeltaActionDictStep(ActionProcessorStep):
 
     use_gripper: bool = True
 
-    def action(self, action: PolicyAction) -> RobotAction:
+    def action(self, action: PolicyAction | RobotAction | EnvAction) -> RobotAction:
         if not isinstance(action, torch.Tensor):
             raise ValueError("Only PolicyAction is supported for this processor")
 

@@ -22,8 +22,8 @@ TODO(alexander-soare):
 
 import math
 from collections import deque
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypedDict
+from collections.abc import Callable, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import einops
 import numpy as np
@@ -86,7 +86,7 @@ class DiffusionPolicy(PreTrainedPolicy):
 
         self.reset()
 
-    def get_optim_params(self) -> dict:
+    def get_optim_params(self) -> Iterator[nn.Parameter]:
         return self.diffusion.parameters()
 
     def reset(self):
@@ -218,20 +218,24 @@ class DiffusionModel(nn.Module):
             num_images = len(self.config.image_features)
             if self.config.use_separate_rgb_encoder_per_camera:
                 encoders = [DiffusionRgbEncoder(config) for _ in range(num_images)]
-                self.rgb_encoder = nn.ModuleList(encoders)
+                self.rgb_encoder: nn.ModuleList | DiffusionRgbEncoder = nn.ModuleList(encoders)
                 global_cond_dim += encoders[0].feature_dim * num_images
             else:
-                self.rgb_encoder = DiffusionRgbEncoder(config)
-                global_cond_dim += self.rgb_encoder.feature_dim * num_images
+                rgb_encoder = DiffusionRgbEncoder(config)
+                self.rgb_encoder = rgb_encoder
+                global_cond_dim += rgb_encoder.feature_dim * num_images
         if self.config.env_state_feature:
             global_cond_dim += self.config.env_state_feature.shape[0]
 
-        self.unet = DiffusionConditionalUnet1d(config, global_cond_dim=global_cond_dim * config.n_obs_steps)
+        self.unet: nn.Module = DiffusionConditionalUnet1d(
+            config, global_cond_dim=global_cond_dim * config.n_obs_steps
+        )
 
         if config.compile_model:
             # Compile the U-Net. "reduce-overhead" is preferred for the small-batch repetitive loops
             # common in diffusion inference.
-            self.unet = torch.compile(self.unet, mode=config.compile_mode)
+            # torch.compile of a Module returns an OptimizedModule (an nn.Module).
+            self.unet = cast(nn.Module, torch.compile(self.unet, mode=config.compile_mode))
 
         self.noise_scheduler = _make_noise_scheduler(
             config.noise_scheduler_type,
@@ -298,7 +302,9 @@ class DiffusionModel(nn.Module):
                 img_features_list = torch.cat(
                     [
                         encoder(images)
-                        for encoder, images in zip(self.rgb_encoder, images_per_camera, strict=True)
+                        for encoder, images in zip(
+                            cast(nn.ModuleList, self.rgb_encoder), images_per_camera, strict=True
+                        )
                     ]
                 )
                 # Separate batch and sequence dims back out. The camera index dim gets absorbed into the
@@ -442,6 +448,8 @@ class SpatialSoftmax(nn.Module):
     linear mapping (in_channels, H, W) -> (num_kp, H, W).
     """
 
+    pos_grid: Tensor
+
     def __init__(self, input_shape, num_kp=None):
         """
         Args:
@@ -522,7 +530,7 @@ class DiffusionRgbEncoder(nn.Module):
         )
         # Note: This assumes that the layer4 feature map is children()[-3]
         # TODO(alexander-soare): Use a safer alternative.
-        self.backbone = nn.Sequential(*(list(backbone_model.children())[:-2]))
+        self.backbone: nn.Module = nn.Sequential(*(list(backbone_model.children())[:-2]))
         if config.use_group_norm:
             if config.pretrained_backbone_weights:
                 raise ValueError(
@@ -531,7 +539,10 @@ class DiffusionRgbEncoder(nn.Module):
             self.backbone = _replace_submodules(
                 root_module=self.backbone,
                 predicate=lambda x: isinstance(x, nn.BatchNorm2d),
-                func=lambda x: nn.GroupNorm(num_groups=x.num_features // 16, num_channels=x.num_features),
+                func=lambda x: nn.GroupNorm(
+                    num_groups=cast(nn.BatchNorm2d, x).num_features // 16,
+                    num_channels=cast(nn.BatchNorm2d, x).num_features,
+                ),
             )
 
         # Set up pooling and final layers.
@@ -622,8 +633,8 @@ class DiffusionSinusoidalPosEmb(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         device = x.device
         half_dim = self.dim // 2
-        emb = math.log(10000) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=device) * -emb)
+        scale = math.log(10000) / (half_dim - 1)
+        emb = torch.exp(torch.arange(half_dim, device=device) * -scale)
         emb = x.unsqueeze(-1) * emb.unsqueeze(0)
         emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
         return emb
@@ -754,7 +765,7 @@ class DiffusionConditionalUnet1d(nn.Module):
 
         # If there is a global conditioning feature, concatenate it to the timestep embedding.
         if global_cond is not None:
-            global_feature = torch.cat([timesteps_embed, global_cond], axis=-1)
+            global_feature = torch.cat([timesteps_embed, global_cond], dim=-1)
         else:
             global_feature = timesteps_embed
 
@@ -762,7 +773,7 @@ class DiffusionConditionalUnet1d(nn.Module):
 
         # Run encoder, keeping track of skip features to pass to the decoder.
         encoder_skip_features: list[Tensor] = []
-        for resnet, resnet2, downsample in self.down_modules:
+        for resnet, resnet2, downsample in cast(Iterable[nn.ModuleList], self.down_modules):
             if use_gc:
                 x = checkpoint(resnet, x, global_feature, use_reentrant=False)
                 x = checkpoint(resnet2, x, global_feature, use_reentrant=False)
@@ -779,7 +790,7 @@ class DiffusionConditionalUnet1d(nn.Module):
                 x = mid_module(x, global_feature)
 
         # Run decoder, using the skip features from the encoder.
-        for resnet, resnet2, upsample in self.up_modules:
+        for resnet, resnet2, upsample in cast(Iterable[nn.ModuleList], self.up_modules):
             x = torch.cat((x, encoder_skip_features.pop()), dim=1)
             if use_gc:
                 x = checkpoint(resnet, x, global_feature, use_reentrant=False)

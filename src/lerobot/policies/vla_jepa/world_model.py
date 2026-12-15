@@ -184,7 +184,9 @@ class ACRoPEAttention(nn.Module):
 
         if action_tokens > 0:
             x = x.view(batch_size, -1, action_tokens + grid_height * grid_width, channels)
-            action_q, action_k, action_v = [], [], []
+            action_q_parts: list[torch.Tensor] = []
+            action_k_parts: list[torch.Tensor] = []
+            action_v_parts: list[torch.Tensor] = []
             for idx in range(action_tokens):
                 action_token = x[:, :, idx : idx + 1, :].flatten(1, 2)
                 qkv = self.qkv(action_token).unflatten(-1, (3, self.num_heads, -1)).permute(2, 0, 3, 1, 4)
@@ -201,17 +203,17 @@ class ACRoPEAttention(nn.Module):
                 )
                 qr = q[..., self.d_dim :]
                 kr = k[..., self.d_dim :]
-                action_q.append(
+                action_q_parts.append(
                     torch.cat([qd, qr], dim=-1).view(batch_size, self.num_heads, num_frames, 1, -1)
                 )
-                action_k.append(
+                action_k_parts.append(
                     torch.cat([kd, kr], dim=-1).view(batch_size, self.num_heads, num_frames, 1, -1)
                 )
-                action_v.append(v.view(batch_size, self.num_heads, num_frames, 1, -1))
+                action_v_parts.append(v.view(batch_size, self.num_heads, num_frames, 1, -1))
 
-            action_q = torch.cat(action_q, dim=3).flatten(2, 3)
-            action_k = torch.cat(action_k, dim=3).flatten(2, 3)
-            action_v = torch.cat(action_v, dim=3).flatten(2, 3)
+            action_q = torch.cat(action_q_parts, dim=3).flatten(2, 3)
+            action_k = torch.cat(action_k_parts, dim=3).flatten(2, 3)
+            action_v = torch.cat(action_v_parts, dim=3).flatten(2, 3)
             x = x[:, :, action_tokens:, :].flatten(1, 2)
 
         qkv = self.qkv(x).unflatten(-1, (3, self.num_heads, -1)).permute(2, 0, 3, 1, 4)

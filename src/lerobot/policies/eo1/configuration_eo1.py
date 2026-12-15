@@ -107,8 +107,9 @@ class EO1Config(PreTrainedConfig):
 
     # Policy-level dtype request for the Qwen backbone. `torch.bfloat16` is set as the default because
     # `Qwen/Qwen2.5-VL-3B-Instruct` is published in bf16. The EO1 flow-matching head still keeps its own
-    # parameters in fp32. `Literal["auto"]` is introduced only for backward compatibility.
-    dtype: torch.dtype | Literal["auto"] | None = torch.bfloat16
+    # parameters in fp32. `"auto"`, the default up to v0.6.1, is still accepted so the configs of those
+    # checkpoints load; `__post_init__` resolves it before the base class validates `dtype`.
+    dtype: torch.dtype | Literal["auto"] | None = torch.bfloat16  # type: ignore[assignment]
     force_fp32_autocast: bool = True
 
     # Optional attention backend request passed through to the Qwen backbone.

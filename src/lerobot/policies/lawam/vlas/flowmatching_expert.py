@@ -22,6 +22,8 @@ from .cross_attention_dit import AlternateVLDiT, DiT
 class ContinuousTimeEncoder(nn.Module):
     """Maps continuous time in seconds to sinusoidal embeddings."""
 
+    freqs: torch.Tensor
+
     def __init__(self, embedding_dim: int, max_period: float = 10000.0):
         super().__init__()
         if embedding_dim <= 0:
@@ -452,6 +454,7 @@ class ConditionalFlowMatchingHead(nn.Module):
                 future_token_count=future_token_count,
             )
         if self.config.use_state:
+            assert cond_state is not None
             state_token_valid = torch.ones((batch_size, 1), dtype=torch.bool, device=device)
             if future_tokens is not None and future_token_valid is not None:
                 hidden_states = torch.cat((cond_state, future_tokens, noisy_trajectory_emb), dim=1)
@@ -674,6 +677,7 @@ class ConditionalFlowMatchingHead(nn.Module):
                 )
 
             if self.config.use_state:
+                assert cond_state is not None
                 state_token_valid = torch.ones((batch_size, 1), dtype=torch.bool, device=device)
                 if future_tokens is not None and future_token_valid is not None:
                     hidden_states = torch.cat((cond_state, future_tokens, action_features), dim=1)

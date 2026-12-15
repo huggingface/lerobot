@@ -540,15 +540,16 @@ def build_rollout_context(
                 "inference_delay and prev_chunk_left_over. Use '--inference.type=sync' instead."
             )
         policy.config.rtc_config = cfg.inference.rtc
-        if hasattr(policy, "init_rtc_processor"):
-            policy.init_rtc_processor()
+        init_rtc_processor = getattr(policy, "init_rtc_processor", None)
+        if init_rtc_processor is not None:
+            init_rtc_processor()
 
     policy = policy.to(cfg.device)
     policy.eval()
     logger.info("Policy loaded: type=%s, device=%s", policy_config.type, cfg.device)
 
     torch_compile_active = cfg.use_torch_compile
-    if cfg.use_torch_compile and policy.type not in ("pi0", "pi05"):
+    if cfg.use_torch_compile:
         torch_compile_active = _wrap_predict_action_chunk_with_torch_compile(
             policy,
             backend=cfg.torch_compile_backend,

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import builtins
 from collections import deque
+from collections.abc import Mapping
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Unpack
@@ -182,7 +183,7 @@ class Evo1Policy(PreTrainedPolicy):
     def reset(self):
         self._action_queue = deque([], maxlen=self.config.n_action_steps)
 
-    def _normalize_task_batch(self, batch: dict[str, Tensor | list[str] | str]) -> list[str]:
+    def _normalize_task_batch(self, batch: Mapping[str, Tensor | list[str] | str]) -> list[str]:
         prompts = batch.get(self.config.task_field)
         if prompts is None and self.config.task_field != "task":
             prompts = batch.get("task")

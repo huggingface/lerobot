@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import torch
 from torch import nn
@@ -50,6 +50,16 @@ else:
     GradientCheckpointingLayer = None
     BaseModelOutputWithPast = None
     create_causal_mask = None
+
+
+@overload
+def _gated_residual(x: torch.Tensor, y: torch.Tensor, gate: torch.Tensor | None) -> torch.Tensor: ...
+
+
+@overload
+def _gated_residual(
+    x: torch.Tensor | None, y: torch.Tensor | None, gate: torch.Tensor | None
+) -> torch.Tensor | None: ...
 
 
 def _gated_residual(
@@ -101,8 +111,9 @@ class PiGemmaRMSNorm(nn.Module):
         self.dim = dim
         self.cond_dim = cond_dim
         if cond_dim is not None:
-            self.dense = nn.Linear(cond_dim, dim * 3, bias=True)
-            nn.init.zeros_(self.dense.weight)
+            dense = nn.Linear(cond_dim, dim * 3, bias=True)
+            nn.init.zeros_(dense.weight)
+            self.dense: nn.Linear | None = dense
         else:
             self.weight = nn.Parameter(torch.zeros(dim))
             self.dense = None
@@ -172,10 +183,10 @@ def _get_pi_gemma_decoder_layer_base():
             self,
             hidden_states: torch.Tensor,
             attention_mask: torch.Tensor | None = None,
-            position_ids: torch.LongTensor | None = None,
+            position_ids: torch.Tensor | None = None,
             past_key_values=None,
             use_cache: bool = False,
-            cache_position: torch.LongTensor | None = None,
+            cache_position: torch.Tensor | None = None,
             position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
             adarms_cond: torch.Tensor | None = None,
             **kwargs,
@@ -227,15 +238,15 @@ class PiGemmaModel(GemmaModel):
 
     def forward(
         self,
-        input_ids: torch.LongTensor | None = None,
+        input_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
+        position_ids: torch.Tensor | None = None,
         past_key_values: DynamicCache | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
-        cache_position: torch.LongTensor | None = None,
+        cache_position: torch.Tensor | None = None,
         adarms_cond: torch.Tensor | None = None,
         **kwargs,
     ) -> BaseModelOutputWithPast:
@@ -289,7 +300,12 @@ class PiGemmaModel(GemmaModel):
         # embed positions
         hidden_states = inputs_embeds
         # Convert to bfloat16 if the first layer uses bfloat16
-        if len(self.layers) > 0 and self.layers[0].self_attn.q_proj.weight.dtype == torch.bfloat16:
+        q_proj = (
+            cast(nn.Linear, self.layers[0].get_submodule("self_attn.q_proj"))
+            if len(self.layers) > 0
+            else None
+        )
+        if q_proj is not None and q_proj.weight.dtype == torch.bfloat16:
             hidden_states = hidden_states.to(torch.bfloat16)
 
         # create position embeddings to be shared across the decoder layers
