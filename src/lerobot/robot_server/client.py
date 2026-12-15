@@ -16,7 +16,7 @@
 
 import logging
 import uuid
-from typing import Any
+from typing import Any, cast
 
 from lerobot.transport.protocol import CodecLimits, Envelope, MessageType, query_reply
 from lerobot.transport.zenoh import ZenohConfig, ZenohTransport
@@ -24,6 +24,14 @@ from lerobot.transport.zenoh import ZenohConfig, ZenohTransport
 from .protocol import (
     DEFAULT_ENDPOINT,
     DEFAULT_MAX_PAYLOAD_BYTES,
+    CheckResult,
+    EpisodeResult,
+    EpisodeStart,
+    MoveResult,
+    Observation,
+    PolicyResult,
+    RobotDescriptor,
+    StopResult,
     instance_prefix,
     server_prefix,
     session_prefix,
@@ -89,15 +97,16 @@ class RobotClient:
         )
         self.instance_id = ""
         self.session_id = ""
-        self.descriptor: dict[str, Any] = {}
+        # Only a successful connection supplies the capabilities of the active instance.
+        self.descriptor: RobotDescriptor | None = None
         # The last episode this client started, which end_episode ends by default.
         self._episode_id: str | None = None
 
-    def connect(self) -> dict[str, Any]:
+    def connect(self) -> RobotDescriptor:
         """Open a session and take the robot. No other client can take it until this one closes.
 
         Returns:
-            `dict`: The robot descriptor, as `describe` returns it.
+            `RobotDescriptor`: The robot descriptor, as `describe` returns it.
         """
         if self.session_id:
             raise RuntimeError("Robot session already open")
@@ -114,12 +123,12 @@ class RobotClient:
             self.close()
             raise
         self.session_id = body["session_id"]
-        self.descriptor = body["descriptor"]
+        self.descriptor = cast(RobotDescriptor, body["descriptor"])
         # The server holds the robot while this token lives, and frees it when the token disappears.
         self.transport.declare_token(self._prefix + "/client_alive")
         return self.descriptor
 
-    def describe(self) -> dict[str, Any]:
+    def describe(self) -> RobotDescriptor:
         """Return the robot descriptor: robot type, control rate, joints, cameras and limits."""
         try:
             self.transport.open()
@@ -128,11 +137,14 @@ class RobotClient:
                 f"Could not connect to a robot server at {self.endpoint} ({error}): start one with "
                 "lerobot-robot-server, or check the endpoint"
             ) from error
-        return self._request(
-            server_prefix(self.name) + "/describe", MessageType.DESCRIBE, {}, MessageType.DESCRIPTOR
+        return cast(
+            RobotDescriptor,
+            self._request(
+                server_prefix(self.name) + "/describe", MessageType.DESCRIBE, {}, MessageType.DESCRIPTOR
+            ),
         )
 
-    def observe(self, cameras: list[str] | None = None) -> dict[str, Any]:
+    def observe(self, cameras: list[str] | None = None) -> Observation:
         """Return the latest observation.
 
         The observation has the joint `state`, the `target` held, camera `images`, its `observation_id` and
@@ -143,7 +155,7 @@ class RobotClient:
             cameras (`list[str]`, *optional*):
                 Cameras to include. `None` includes every camera, `[]` none.
         """
-        return self._session_request("observe", {"cameras": cameras})
+        return cast(Observation, self._session_request("observe", {"cameras": cameras}))
 
     def move_joints(
         self,
@@ -151,7 +163,7 @@ class RobotClient:
         timeout_s: float = 10,
         observation_id: int | None = None,
         reply_timeout_s: float | None = None,
-    ) -> dict[str, Any]:
+    ) -> MoveResult:
         """Move the joints to `targets` and return how the move ended.
 
         Actions missing from `targets` keep their current target. The server moves each action no faster than
@@ -171,15 +183,18 @@ class RobotClient:
                 time, so give it the wall time its steps take. On a timeout the move may still run: call `stop`.
 
         Returns:
-            `dict`: `status` (`completed`, `rejected`, `cancelled` or `fault`) and `reason`. A completed move
-            adds its `outcome`: `reached`, `contact` (the gripper stopped on an object), `blocked`, `timed_out`
+            `MoveResult`: `status` (`completed`, `rejected`, `cancelled` or `fault`) and `reason`. A completed move
+            adds its `outcome`: `reached`, `contact` (only gripper joints stopped short), `blocked`, `timed_out`
             or `episode_end` (the environment ended the episode). A started move adds the measured `state`, the `target`
             held, and the observation's `observation_id`, `timestamp` and `frame_index`.
         """
-        return self._session_request(
-            "move_joints",
-            {"targets": targets, "timeout_s": timeout_s, "observation_id": observation_id},
-            timeout=reply_timeout_s or timeout_s + self.timeout_s,
+        return cast(
+            MoveResult,
+            self._session_request(
+                "move_joints",
+                {"targets": targets, "timeout_s": timeout_s, "observation_id": observation_id},
+                timeout=reply_timeout_s or timeout_s + self.timeout_s,
+            ),
         )
 
     def move_to(
@@ -189,7 +204,7 @@ class RobotClient:
         timeout_s: float = 10,
         observation_id: int | None = None,
         reply_timeout_s: float | None = None,
-    ) -> dict[str, Any]:
+    ) -> MoveResult:
         """Move the end effector in a straight line to a pose, and return how the move ended.
 
         Needs a server with an `end_effector`. The server plans every step before moving, and rejects the whole
@@ -214,19 +229,22 @@ class RobotClient:
                 time, so give it the wall time its steps take. On a timeout the move may still run: call `stop`.
 
         Returns:
-            `dict`: As `move_joints`, plus the end-effector pose reached (`end_effector`) and its distance from
+            `MoveResult`: As `move_joints`, plus the end-effector pose reached (`end_effector`) and its distance from
             the goal position (`error_m`). A move that ends farther than `position_tolerance_m` from its goal is
             `blocked`.
         """
-        return self._session_request(
-            "move_to",
-            {
-                "targets": targets,
-                "gripper": gripper,
-                "timeout_s": timeout_s,
-                "observation_id": observation_id,
-            },
-            timeout=reply_timeout_s or timeout_s + self.timeout_s,
+        return cast(
+            MoveResult,
+            self._session_request(
+                "move_to",
+                {
+                    "targets": targets,
+                    "gripper": gripper,
+                    "timeout_s": timeout_s,
+                    "observation_id": observation_id,
+                },
+                timeout=reply_timeout_s or timeout_s + self.timeout_s,
+            ),
         )
 
     def run_policy(
@@ -235,7 +253,7 @@ class RobotClient:
         max_s: float = 10,
         observation_id: int | None = None,
         reply_timeout_s: float | None = None,
-    ) -> dict[str, Any]:
+    ) -> PolicyResult:
         """Run the server's policy for up to `max_s`, and return how the run ended.
 
         Needs a server with a `policy`. Each run starts from a fresh policy state, and every action passes the
@@ -256,38 +274,41 @@ class RobotClient:
                 time, so give it the wall time its steps take. On a timeout the run may go on: call `stop`.
 
         Returns:
-            `dict`: The `status`, and for a completed run its `outcome` (`time_limit`, or `episode_end` when the
+            `PolicyResult`: The `status`, and for a completed run its `outcome` (`time_limit`, or `episode_end` when the
             environment ended the episode). Also the control `steps` run, and the final state, target and observation.
         """
-        return self._session_request(
-            "run_policy",
-            {"instruction": instruction, "max_s": max_s, "observation_id": observation_id},
-            timeout=reply_timeout_s or max_s + self.timeout_s,
+        return cast(
+            PolicyResult,
+            self._session_request(
+                "run_policy",
+                {"instruction": instruction, "max_s": max_s, "observation_id": observation_id},
+                timeout=reply_timeout_s or max_s + self.timeout_s,
+            ),
         )
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self) -> StopResult:
         """End the active move or policy run early. The robot holds the last target sent.
 
         A move planned on an observation from before the stop is then rejected.
 
         Returns:
-            `dict`: `cancelled`, whether a move or run was ended, and the `observation_id` taken right after the
+            `StopResult`: `cancelled`, whether a move or run was ended, and the `observation_id` taken right after the
             stop: plan the next move from it or a later one.
         """
-        return self._session_request("stop", {})
+        return cast(StopResult, self._session_request("stop", {}))
 
-    def check(self) -> dict[str, Any]:
+    def check(self) -> CheckResult:
         """Return the active episode's verdict without ending it, to check a claim of success.
 
         Returns:
-            `dict`: The `verdict`, as `end_episode` gives it, and `checks`: the metrics the sim reports for its task,
+            `CheckResult`: The `verdict`, as `end_episode` gives it, and `checks`: the metrics the sim reports for its task,
             e.g. which of its conditions hold. Both are judged only for an attempt at the sim's own task.
         """
-        return self._session_request("check", {})
+        return cast(CheckResult, self._session_request("check", {}))
 
     def start_episode(
         self, task: str | None = None, seed: int | None = None, task_id: str | None = None, reset: bool = True
-    ) -> dict[str, Any]:
+    ) -> EpisodeStart:
         """Start an attempt at `task`. A sim robot resets, and a recording server records every control step.
 
         Reset a real scene by hand before calling this, or pass `reset=False` to go on from where the last
@@ -308,7 +329,7 @@ class RobotClient:
                 environment has ended its episode, and when it records episodes.
 
         Returns:
-            `dict`: The `episode_id`, which `end_episode` sends back, the `episode_index`, whether it is
+            `EpisodeStart`: The `episode_id`, which `end_episode` sends back, the `episode_index`, whether it is
             `recording`, whether it `reset`, for a reset sim robot the `scene` it reset to (environment, task ID
             and seed), the `task` recorded, and the `task_id` the attempt is judged on, or `None`.
         """
@@ -316,11 +337,11 @@ class RobotClient:
             "start_episode", {"task": task, "seed": seed, "task_id": task_id, "reset": reset}
         )
         self._episode_id = started["episode_id"]
-        return started
+        return cast(EpisodeStart, started)
 
     def end_episode(
         self, claim: bool | None = None, episode_id: str | None = None, timeout_s: float = 60
-    ) -> dict[str, Any]:
+    ) -> EpisodeResult:
         """End the attempt. A recording server saves it, failed attempts included.
 
         The server decides the `verdict` (`success`, `progress`, `source`). An attempt at the sim's own task, started
@@ -340,12 +361,12 @@ class RobotClient:
                 longer for longer episodes.
 
         Returns:
-            `dict`: The `episode_id`, the `verdict`, the `claim`, what ended the episode (`ended_by`: `client`,
+            `EpisodeResult`: The `episode_id`, the `verdict`, the `claim`, what ended the episode (`ended_by`: `client`,
             `fault` or `session_closed`), the `episode_index` and `frames` saved (`None` and 0 when nothing was
             saved), and `save_error` when saving failed.
         """
         body = {"episode_id": episode_id or self._episode_id, "claim": claim}
-        return self._session_request("end_episode", body, timeout=timeout_s)
+        return cast(EpisodeResult, self._session_request("end_episode", body, timeout=timeout_s))
 
     def close(self) -> None:
         """Release the robot and close the connection. Log a warning if the server does not answer."""

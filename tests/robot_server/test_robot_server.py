@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
+from typing import get_args, get_type_hints
 
 import draccus
 import numpy as np
@@ -37,7 +38,21 @@ from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.envs import EnvClientConfig
 from lerobot.envs.configs import HubEnvConfig
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.robot_server import MoveOutcome, MoveStatus, RobotClient, RunOutcome
+from lerobot.robot_server import (
+    CheckResult,
+    EpisodeResult,
+    EpisodeStart,
+    MoveOutcome,
+    MoveResult,
+    MoveStatus,
+    Observation,
+    PolicyResult,
+    RobotClient,
+    RobotDescriptor,
+    RunOutcome,
+    StopResult,
+    Verdict,
+)
 from lerobot.robot_server.server import JointLimit, RobotServer, RobotServerConfig
 from lerobot.robots import Robot, RobotConfig
 from lerobot.robots.sim_robot import SimRobotConfig
@@ -290,6 +305,14 @@ def test_the_so101_follower_example_config_parses(tmp_path):
             MoveOutcome.CONTACT,
             "",
         ),
+        # A joint limit in the stub can produce contact even without an object.
+        (
+            ("a.pos", "gripper.pos"),
+            {"gripper.pos": (-0.5, 10)},
+            {"gripper.pos": -4.0},
+            MoveOutcome.CONTACT,
+            "gripper.pos stopped 3.5",
+        ),
         # A blocked joint is never reported as a grasp, even when the gripper stopped short too.
         (
             ("a.pos", "gripper.pos"),
@@ -336,6 +359,7 @@ def test_limits_must_be_a_range_with_a_positive_speed():
 def test_a_move_stays_under_the_max_velocities_and_holds_its_target(zenoh_endpoint):
     with running(make_config(zenoh_endpoint)) as server, RobotClient(zenoh_endpoint) as client:
         descriptor = client.descriptor
+        assert descriptor.keys() == RobotDescriptor.__required_keys__
         assert descriptor["protocol_version"] == 3
         assert descriptor["joints"] == ["a.pos", "b.pos"]
         assert descriptor["cameras"] == {"front": [4, 4, 3]}
@@ -344,6 +368,7 @@ def test_a_move_stays_under_the_max_velocities_and_holds_its_target(zenoh_endpoi
         result = client.move_joints({"a.pos": 1.0, "b.pos": -1.0}, timeout_s=2)
         assert result["status"] == MoveStatus.COMPLETED
         assert result["outcome"] == MoveOutcome.REACHED
+        assert MoveResult.__required_keys__ <= result.keys() <= MoveResult.__annotations__.keys()
         assert result["state"] == {"a.pos": 1.0, "b.pos": -1.0}
         # a.pos needs 0.1 s at 10 units/s, so both joints move together over five steps at 50 Hz.
         sent = np.array([[action["a.pos"], action["b.pos"]] for action in server.robot.sent])
@@ -358,6 +383,7 @@ def test_a_move_stays_under_the_max_velocities_and_holds_its_target(zenoh_endpoi
 
         obs = client.observe()
         assert obs["state"] == {"a.pos": 1.0, "b.pos": -1.0}
+        assert Observation.__required_keys__ <= obs.keys() <= Observation.__annotations__.keys()
         assert obs["images"]["front"].shape == (4, 4, 3)
         assert client.observe(cameras=[])["images"] == {}
         with pytest.raises(ProtocolError) as error:
@@ -479,6 +505,35 @@ def test_a_robot_fault_stops_commands_and_is_reported(zenoh_endpoint):
         with pytest.raises(ProtocolError) as error:
             client.observe()
         assert error.value.code is ErrorCode.EXECUTION
+
+
+def test_wire_values_match_the_action_types():
+    move = get_type_hints(MoveResult)
+    policy = get_type_hints(PolicyResult)
+    assert set(get_args(move["status"])) == set(MoveStatus)
+    assert set(get_args(move["outcome"])) == set(MoveOutcome)
+    assert set(get_args(policy["outcome"])) == set(RunOutcome)
+
+
+def test_stop_invalidates_the_observation_and_the_episode_result_can_be_replayed(zenoh_endpoint):
+    with running(make_config(zenoh_endpoint)), RobotClient(zenoh_endpoint) as client:
+        started = client.start_episode("reach")
+        assert started.keys() == EpisodeStart.__required_keys__
+        old = client.observe(cameras=[])
+        stopped = client.stop()
+        assert stopped.keys() == StopResult.__required_keys__
+        assert stopped["observation_id"] > old["observation_id"]
+        rejected = client.move_joints({"a.pos": 1.0}, observation_id=old["observation_id"])
+        assert rejected.keys() == MoveResult.__required_keys__
+        assert rejected["status"] == MoveStatus.REJECTED
+        checked = client.check()
+        assert checked.keys() == CheckResult.__required_keys__
+        ended = client.end_episode(claim=True)
+        assert ended.keys() == EpisodeResult.__required_keys__
+        assert ended["verdict"].keys() == Verdict.__required_keys__
+        assert ended["verdict"] == checked["verdict"]
+        assert ended["claim"] is True and ended["verdict"]["success"] is None
+        assert client.end_episode(episode_id=started["episode_id"], claim=True) == ended
 
 
 def test_without_a_dataset_episodes_record_nothing(zenoh_endpoint):
@@ -939,6 +994,7 @@ def test_run_policy_sends_its_actions_within_the_limits_for_max_s(zenoh_endpoint
 
     assert descriptor["policy"] == {"type": "act", "path": str(policy_path), "revision": None}
     assert result["status"] == MoveStatus.COMPLETED and result["outcome"] == RunOutcome.TIME_LIMIT
+    assert PolicyResult.__required_keys__ <= result.keys() <= PolicyResult.__annotations__.keys()
     assert result["steps"] == 0.5 * FPS
     # The policy asks for about 100: each joint ramps at its max_velocity and stops at its limit.
     assert result["target"] == {"a.pos": pytest.approx(5.0), "b.pos": pytest.approx(10.0)}
