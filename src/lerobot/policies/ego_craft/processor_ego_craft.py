@@ -43,6 +43,7 @@ from lerobot.lerobot_types import EnvTransition, TransitionKey
 from lerobot.processor import (
     NormalizerProcessorStep,
     PolicyAction,
+    PolicyActionProcessorStep,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
@@ -408,7 +409,7 @@ class EgoCraftPackProcessorStep(ProcessorStep):
 
         observation[OBS_STATE] = torch.from_numpy(np.stack(packed_states)).to(device=state.device)
         transition[TransitionKey.OBSERVATION] = observation
-        if actions is not None:
+        if isinstance(action, Tensor):
             transition[TransitionKey.ACTION] = torch.from_numpy(np.stack(packed_actions)).to(
                 device=action.device
             )
@@ -436,19 +437,16 @@ class EgoCraftPackProcessorStep(ProcessorStep):
 
 @ProcessorStepRegistry.register(name="egocraft_robocasa_action_processor")
 @dataclass
-class EgoCraftRoboCasaActionProcessorStep(ProcessorStep):
+class EgoCraftRoboCasaActionProcessorStep(PolicyActionProcessorStep):
     """Map unnormalized canvas actions to the 12-d command of the LeRobot RoboCasa env."""
+
+    skip_if_missing = True
 
     base_mode_gate: bool = False
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        action = transition.get(TransitionKey.ACTION)
-        if not isinstance(action, Tensor):
-            return transition
-        transition = transition.copy()
+    def action(self, action: PolicyAction) -> PolicyAction:
         commands = robocasa_env_actions(_to_numpy(action.float()), self.base_mode_gate)
-        transition[TransitionKey.ACTION] = torch.from_numpy(commands).to(device=action.device)
-        return transition
+        return torch.from_numpy(commands).to(device=action.device)
 
     def get_config(self) -> dict[str, Any]:
         return {"base_mode_gate": self.base_mode_gate}

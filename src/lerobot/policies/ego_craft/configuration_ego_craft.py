@@ -191,7 +191,10 @@ class EgoCraftConfig(PreTrainedConfig):
         if self.embodiment == "robocasa365":
             # Checkpoints declare the simulator interface whatever layout they were trained on.
             self.input_features[OBS_STATE] = PolicyFeature(FeatureType.STATE, (ROBOCASA365_ENV_STATE_DIM,))
-            self.output_features[ACTION] = PolicyFeature(FeatureType.ACTION, (ROBOCASA365_ENV_ACTION_DIM,))
+            self.output_features = {
+                **(self.output_features or {}),
+                ACTION: PolicyFeature(FeatureType.ACTION, (ROBOCASA365_ENV_ACTION_DIM,)),
+            }
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(
