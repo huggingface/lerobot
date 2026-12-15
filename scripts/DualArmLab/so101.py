@@ -1,8 +1,10 @@
-# 用途  检查 SO-101 设备、校准单臂、对齐并遥操作。以下命令按需单独运行。
+# 用途  SO-101 设备、遥操、双摄录像、示教回放、ACT 训练与推理。以下命令按需单独运行。
 # 环境  在仓库根目录执行 conda activate dualarmlab
-# 配置  configs/DualArmLab/so101.yaml 定义设备，teleoperate.yaml 单独配置纯遥操频率和限步。
+# 入口  直接运行本文件，在命令后指定所需的子命令。无参数时显示用法。
+# 配置  configs/DualArmLab/ 下的 so101.yaml 定义设备，teleoperate.yaml 管遥操，train_act.yaml 管训练。
 # 帮助  python scripts/DualArmLab/so101.py --help
 # 示例  python scripts/DualArmLab/so101.py probe --help
+# 说明  check、帮助和默认回放、推理不打开设备。带 --execute 的命令会请求控制真机。
 #
 # 查看配置和设备路径，不打开串口
 # python scripts/DualArmLab/so101.py check
@@ -17,154 +19,29 @@
 # 真机遥操作，最高 60 Hz，J6 接触后减小闭合量。清空运动范围，Ctrl+C 停止并请求卸力
 # python scripts/DualArmLab/so101.py teleoperate
 # 日志  ~/dualarmlab-logs/teleop/，每次遥操作按启动时间保存中文摘要、运动明细和原始 JSONL
-"""DualArmLab SO-101 设备检查、单臂校准与无视觉遥操作。"""
+# 双摄限时录像，不启动机械臂。测速、联动和真机执行见 docs/DualArmLab/运行与联调.md
+# python scripts/DualArmLab/so101.py video --seconds 60
+# 离线回读、检查训练参数、加载本地 ACT 模型。替换为本机数据集和模型目录。
+# python scripts/DualArmLab/so101.py replay --root ~/data/demo --episode 0
+# python scripts/DualArmLab/so101.py train --root ~/data/demo --dry-run
+# python scripts/DualArmLab/so101.py rollout --policy ~/models/pretrained_model --device cpu
+"""DualArmLab SO-101 设备、遥操、双摄录像、示教回放和 ACT 训练与推理。"""
 
 import argparse
+import os
 import subprocess
-from contextlib import ExitStack
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import draccus
 import yaml
-
-from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
-from lerobot.scripts.lerobot_calibrate import CalibrateConfig, calibrate
-from lerobot.scripts.lerobot_record import RecordConfig
-from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
-from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, ROBOTS, TELEOPERATORS
-
-if TYPE_CHECKING or __package__:
-    from .joints import joint_label, joint_values
-    from .motion_log import MotionLog
-    from .teleop_guard import MAX_FPS, read_feedback, read_status, reserve_port, run_pair
-else:
-    from joints import joint_label, joint_values
-    from motion_log import MotionLog
-    from teleop_guard import MAX_FPS, read_feedback, read_status, reserve_port, run_pair
-
-CONFIG = Path(__file__).resolve().parents[2] / "configs" / "DualArmLab" / "so101.yaml"
-TELEOP_CONFIG = CONFIG.with_name("teleoperate.yaml")
-
-
-def load_teleop_settings(path: Path = TELEOP_CONFIG) -> tuple[int, dict[str, float] | None]:
-    """Require an explicit step setting so an incomplete file cannot silently disable limiting."""
-    settings = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(settings, dict) or set(settings) != {"fps", "max_relative_target"}:
-        raise ValueError(f"{path.name} 必须明确指定 fps 和 max_relative_target")
-    fps, caps = settings["fps"], settings["max_relative_target"]
-    if type(fps) is not int or not 1 <= fps <= MAX_FPS:
-        raise ValueError(f"遥操频率必须为 1–{MAX_FPS} 的整数")
-    if caps is not None and not isinstance(caps, dict):
-        raise ValueError("遥操 max_relative_target 应为 null 或六轴字典")
-    return fps, caps
-
-
-def load_config(path: Path = CONFIG) -> RecordConfig:
-    """读取团队 YAML，校验两条臂的身份和单位。"""
-    with path.open(encoding="utf-8") as stream:
-        cfg = draccus.load(RecordConfig, stream)
-    if not isinstance(cfg.teleop, SO101LeaderConfig) or not isinstance(cfg.robot, SO101FollowerConfig):
-        raise ValueError("请检查 SO-101 主从臂类型")
-    if not cfg.teleop.id or not cfg.robot.id or cfg.teleop.id == cfg.robot.id:
-        raise ValueError("请分别设置主臂和从臂的 id")
-    if Path(cfg.teleop.port).resolve() == Path(cfg.robot.port).resolve():
-        raise ValueError("主臂和从臂指向同一个串口")
-    if cfg.teleop.use_degrees != cfg.robot.use_degrees:
-        raise ValueError("主从臂的关节单位不一致")
-    return cfg
-
-
-def one_arm(cfg: RecordConfig, role: str) -> CalibrateConfig:
-    """构造不打开相机的单臂配置。"""
-    # LeRobot 校准每次只接受一条臂。去掉 cameras，避免从臂连接时打开相机。
-    if role == "leader":
-        return CalibrateConfig(teleop=cfg.teleop)
-    if role == "follower":
-        return CalibrateConfig(robot=replace(cfg.robot, cameras={}))
-    raise ValueError(f"未知的机械臂角色 {role}")
-
-
-def calibration_path(arm: CalibrateConfig) -> Path:
-    """解析当前设备的本地校准文件路径。"""
-    # 只拼路径。实例化硬件对象会创建目录，检查时避免这一副作用。
-    if arm.teleop is not None:
-        default = HF_LEROBOT_CALIBRATION / TELEOPERATORS / SO101Leader.name
-    else:
-        default = HF_LEROBOT_CALIBRATION / ROBOTS / SO101Follower.name
-    return (arm.device.calibration_dir or default) / f"{arm.device.id}.json"
-
-
-def check(cfg: RecordConfig) -> None:
-    """列出设备路径和配置，不连接设备。"""
-    print(f"配置文件 {CONFIG}")
-    fps, caps = load_teleop_settings()
-    mode = "无逐帧限步" if caps is None else "启用逐帧限步"
-    print(f"无视觉遥操原位上力后立即跟随，最高 {fps} Hz，{mode}，J6 接触保持，配置 {TELEOP_CONFIG}")
-    for role in ("leader", "follower"):
-        arm = one_arm(cfg, role)
-        port = Path(arm.device.port)
-        file = calibration_path(arm)
-        target = port.resolve() if port.is_char_device() else "未接入"
-        print(f"{role}  {arm.device.id}  {port} -> {target}")
-        print(f"  校准文件 {'已存在' if file.is_file() else '未生成'}  {file}")
-    for name, cam in cfg.robot.cameras.items():
-        path = Path(cam.index_or_path)
-        print(f"{name}  {path} -> {path.resolve() if path.is_char_device() else '未接入'}")
-        print(f"  请求 {cam.width}x{cam.height} {cam.fourcc} {cam.fps} FPS")
-    print(f"试录频率 {cfg.dataset.fps} Hz，上传数据集 {cfg.dataset.push_to_hub}")
-
-
-def check_positions(arm: CalibrateConfig, *, show_feedback: bool = False) -> None:
-    """只读检查单圈范围，允许在没有校准文件时使用。"""
-    # 只连接总线。整臂 connect() 会配置舵机，从臂还可能恢复力矩。
-    device = SO101Leader(arm.teleop) if arm.teleop is not None else SO101Follower(arm.robot)
-    bus = device.bus
-    bus.connect()
-    try:
-        positions = bus.sync_read("Present_Position", normalize=False, num_retry=2)
-        print(arm.device.id, joint_values(positions))
-        for name, motor in bus.motors.items():
-            limit = bus.resolution(motor.model) - 1
-            if name not in positions or not 0 <= positions[name] <= limit:
-                raise ValueError(
-                    f"{joint_label(name)} 位置 {positions.get(name)} 超出单圈范围 0–{limit}，"
-                    "请核对关节读数，已停止，未写入舵机。"
-                )
-        if show_feedback and arm.robot is not None:
-            # 型号和固件用于核对状态位定义。额外查询只在只读 probe 中执行。
-            try:
-                model, major, minor, torque, temperature = (
-                    bus.sync_read(key, motors=["gripper"], normalize=False, num_retry=1)["gripper"]
-                    for key in (
-                        "Model_Number",
-                        "Firmware_Major_Version",
-                        "Firmware_Minor_Version",
-                        "Torque_Enable",
-                        "Present_Temperature",
-                    )
-                )
-                print(f"J6 型号编号 {model}  固件 {major}.{minor}  力矩开关 {torque}  温度原值 {temperature}")
-            except (OSError, RuntimeError, ValueError, KeyError) as exc:
-                print(f"J6 附加信息读取失败，继续核对状态码。{exc}")
-            status = read_status(bus, "从臂")
-            current, load = read_feedback(bus)
-            print("从臂反馈（仅查询，不改变力矩）")
-            for name in bus.motors:
-                print(
-                    f"{joint_label(name)}  状态码 {status[name]}  |  电流原值 {current[name]:>5}  |  "
-                    f"负载原值 {load[name]:>5}"
-                )
-    finally:
-        # LeRobot 的默认断开行为会关闭力矩，检查阶段必须显式禁用该行为。
-        bus.disconnect(disable_torque=False)
 
 
 def build_parser() -> argparse.ArgumentParser:
     """构造帮助与参数解析器，不读取配置或连接设备。"""
     parser = argparse.ArgumentParser(
+        prog="so101.py",
         description=__doc__,
+        allow_abbrev=False,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "在仓库根目录激活 dualarmlab 后，按需选择一条命令\n"
@@ -180,6 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     def command(name: str, description: str, example: str = "") -> argparse.ArgumentParser:
         return commands.add_parser(
             name,
+            allow_abbrev=False,
             help=description,
             description=description,
             epilog=f"示例  python scripts/DualArmLab/so101.py {name}{example}",
@@ -201,47 +79,97 @@ def build_parser() -> argparse.ArgumentParser:
         "执行前支撑从臂并远离运动范围，Ctrl+C 停止并请求卸力。"
         "逐帧记录从臂 J1–J6 的电流、负载和状态码。中文摘要、运动明细和原始日志自动保存到 ~/dualarmlab-logs/teleop/",
     )
+    video = command("video", "双摄独立录像或测速。默认不启动机械臂。", " --seconds 60")
+    video.add_argument("--no-preview", action="store_true", help="不打开预览窗口")
+    video.add_argument("--teleop", action="store_true", help="录像就绪后等待终端手动确认，再启动真实遥操")
+    video.add_argument(
+        "--measure-only", action="store_true", help="只测新帧，保存时间戳并输出统计，不编码视频"
+    )
+    video.add_argument("--seconds", type=int, help="录像或测速秒数，最少 3 秒，不与 --teleop 同用")
+    video.add_argument("--report", type=Path, help="只分析已有双摄目录中的时间戳，不打开设备")
+    video.add_argument("--motion-log", type=Path, help="配合 --report 统计同次遥操 JSONL 的配对情况")
+
+    train = command(
+        "train", "使用本地标准数据和 LeRobot 原生训练程序训练 ACT。", " --root ~/data/demo --dry-run"
+    )
+    train.add_argument("--root", type=Path, required=True, help="本地 LeRobotDataset 根目录")
+    train.add_argument("--output-dir", type=Path, help="新训练目录，默认在 ~/dualarmlab-models/ 下按时间创建")
+    train.add_argument("--steps", type=int, help="覆盖 train_act.yaml 中的优化步数")
+    train.add_argument("--batch-size", type=int, help="每批样本数")
+    train.add_argument("--num-workers", type=int, help="数据读取子进程数，设 0 时只用主进程")
+    train.add_argument("--device", choices=("cpu", "cuda"), help="覆盖训练设备")
+    train.add_argument("--dry-run", action="store_true", help="检查数据集元信息和训练参数，打印命令后退出")
+
+    replay = command("replay", "默认离线回读指定集，逐帧检查六轴请求。", " --root ~/data/demo --episode 0")
+    replay.add_argument("--root", type=Path, required=True, help="本地 LeRobotDataset 根目录")
+    replay.add_argument("--episode", type=int, required=True, help="从 0 开始的示教编号，只回放这一集")
+    rollout = command(
+        "rollout", "默认用合成输入验证本地 ACT 模型和处理器。", " --policy ~/models/pretrained_model"
+    )
+    rollout.add_argument("--policy", type=Path, required=True, help="本地 pretrained_model 目录")
+    rollout.add_argument("--device", choices=("cpu", "cuda"), default="cuda", help="默认 cuda")
+    rollout.add_argument("--samples", type=int, default=1, help="离线预热后推理次数，默认 1 次")
+    rollout.add_argument("--seconds", type=int, help="真机执行的最长秒数，仅 --execute 时必填")
+    for sub in (replay, rollout):
+        sub.add_argument(
+            "--execute", action="store_true", help="终端二次确认后启动真机，Ctrl+C 停止并请求卸力"
+        )
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
-    """选择检查、校准或遥操作。"""
+    """先解析参数，再按命令加载依赖。"""
     parser = build_parser()
     args = parser.parse_args(argv)
-    cfg = load_config()
-    paired = args.action in ("preflight", "teleoperate")
     try:
-        if args.action == "check":
-            check(cfg)
-            return
-        roles = ["leader", "follower"] if paired else [args.role]
-        with ExitStack() as reserved:
-            if paired:
-                fps, caps = load_teleop_settings()
-            log = reserved.enter_context(MotionLog().session()) if args.action == "teleoperate" else None
-            for role in roles:
-                arm = one_arm(cfg, role)
-                port = Path(arm.device.port)
-                if not port.is_char_device():
-                    raise ValueError(f"{role} 未接入，请检查 {arm.device.port}")
-                if paired and not calibration_path(arm).is_file():
-                    raise ValueError(f"请先校准 {role}，缺少 {calibration_path(arm)}")
-                reserved.enter_context(reserve_port(port))
-
-            if paired:
-                run_pair(
-                    SO101Leader(cfg.teleop),
-                    SO101Follower(replace(cfg.robot, cameras={}, max_relative_target=caps)),
-                    fps,
-                    move=args.action == "teleoperate",
-                    watch=args.action == "preflight" and args.watch,
-                    log=log,
-                )
+        if args.action == "video":
+            if args.report:
+                if args.teleop or args.measure_only or args.seconds is not None or args.no_preview:
+                    parser.error("--report 仅可配合 --motion-log")
+                if TYPE_CHECKING or __package__:
+                    from .video_stats import report
+                else:
+                    from video_stats import report
+                report(args.report.expanduser(), args.motion_log.expanduser() if args.motion_log else None)
+                return
+            if args.motion_log:
+                parser.error("--motion-log 需同时指定 --report")
+            if args.teleop and (args.measure_only or args.seconds is not None):
+                parser.error("--teleop 需要持续录像，不能与 --measure-only 或 --seconds 同用")
+            if args.seconds is not None and args.seconds < 3:
+                parser.error("--seconds 至少为 3 秒")
+            if TYPE_CHECKING or __package__:
+                from . import record_video
             else:
-                single = one_arm(cfg, args.role)
-                check_positions(single, show_feedback=args.action == "probe")
-                if args.action == "calibrate":
-                    calibrate(single)
+                import record_video
+            record_video.run(args)
+        elif args.action == "train":
+            if TYPE_CHECKING or __package__:
+                from . import training
+            else:
+                import training
+            training.run(args)
+        elif args.action in ("replay", "rollout"):
+            if args.action == "rollout" and args.samples < 1:
+                parser.error("--samples 应为正整数")
+            if args.action == "rollout" and (
+                args.execute != (args.seconds is not None) or args.execute and args.seconds <= 0
+            ):
+                parser.error("真机 rollout 必须同时提供 --execute 和正整数 --seconds")
+            if __name__ == "__main__":
+                # 本地缺文件时，禁止原生数据集读取器退回 Hub 补下载。只改变本次命令的进程环境。
+                os.environ.update(HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1")
+            if TYPE_CHECKING or __package__:
+                from . import rollout
+            else:
+                import rollout
+            rollout.run(args)
+        else:
+            if TYPE_CHECKING or __package__:
+                from . import devices
+            else:
+                import devices
+            devices.run(args)
     except KeyboardInterrupt:
         print("操作已中止。")
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.TimeoutExpired, yaml.YAMLError) as exc:

@@ -1,8 +1,9 @@
 # 用途  在本机记录主从位置、目标、限步、控制周期和退出原因。
-# 入口  内部模块，so101.py teleoperate 自动调用 MotionLog().session()。
+# 环境  在仓库根目录执行 conda activate dualarmlab
+# 入口  so101.py 的 teleoperate、replay --execute 和 rollout --execute 按来源记录。
 # 帮助  python scripts/DualArmLab/so101.py teleoperate --help
 # 示例  ls -lt ~/dualarmlab-logs/teleop/
-# 说明  每次按本机时间创建 JSONL，退出时另存中文摘要和运动明细。J1–J6 电流和负载均为驱动原值。
+# 说明  每次按本机时间创建 JSONL，遥操退出时另存中文摘要和运动明细。J1–J6 电流和负载均为驱动原值。
 """Local SO-101 motion logs. The writer has no access to the buses."""
 
 import json
@@ -24,14 +25,14 @@ else:
     from motion_report import report_paths, write_reports
 
 
-def _new_file() -> TextIO:
-    directory = Path.home() / "dualarmlab-logs" / "teleop"
+def _new_file(source: str = "teleop") -> TextIO:
+    directory = Path.home() / "dualarmlab-logs" / source
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d_%H-%M-%S_%f")
     index = 0
     while True:
         suffix = f"_{index}" if index else ""
-        path = directory / f"teleop_{stamp}{suffix}.jsonl"
+        path = directory / f"{source}_{stamp}{suffix}.jsonl"
         if any(sidecar.exists() for sidecar in report_paths(path)):
             index += 1
             continue
@@ -44,7 +45,10 @@ def _new_file() -> TextIO:
 class MotionLog:
     """Queue immutable snapshots without waiting on disk in the control loop."""
 
-    def __init__(self) -> None:
+    def __init__(self, source: str = "teleop") -> None:
+        if source not in ("teleop", "replay", "rollout"):
+            raise ValueError("未知运动日志来源")
+        self.source = source
         self._queue: Queue[dict[str, object] | None] = Queue(maxsize=512)
         self._started = time.monotonic()
         self._previous: float | None = None
@@ -90,7 +94,7 @@ class MotionLog:
     @contextmanager
     def session(self) -> Iterator["MotionLog"]:
         """Open before connecting, drain only after the caller has released the arms."""
-        stream = _new_file()
+        stream = _new_file(self.source)
         try:
             print(f"本机运动日志  {stream.name}", flush=True)
             worker = Thread(target=self._write, args=(stream,), name="motion-log", daemon=True)
@@ -99,6 +103,7 @@ class MotionLog:
             try:
                 self.event(
                     "start",
+                    source=self.source,
                     units="J1-J5 degrees, J6 percent, *_raw counts",
                     feedback="从臂 J1–J6，current_raw 电流原值，load_raw 负载原值，status 状态码",
                 )
@@ -118,7 +123,7 @@ class MotionLog:
             except OSError as exc:
                 print(f"无法确认运动日志已完整保存。{exc}", file=sys.stderr)
             else:
-                if self._error is None:
+                if self._error is None and self.source == "teleop":
                     try:
                         summary, details = write_reports(Path(stream.name))
                         print(f"遥操摘要  {summary}\n运动明细  {details}", flush=True)

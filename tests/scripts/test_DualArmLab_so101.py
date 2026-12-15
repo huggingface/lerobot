@@ -1,7 +1,9 @@
 # 用途  用模拟串口验证 SO-101 预检、跟随、运动日志和力矩工具，不连接真机。
 # 环境  在装有项目测试依赖的 dualarmlab 环境中，从仓库根目录运行。
+# 入口  用 pytest 运行，模拟从臂反馈和串口写入。
 # 帮助  python -m pytest --help
 # 示例  python -m pytest -q tests/scripts/test_DualArmLab_so101.py
+# 说明  使用临时校准配置和模拟舵机，不修改本机校准。
 """Offline SO-101 tests using LeRobot's conversions and simulated register I/O."""
 
 import csv
@@ -10,9 +12,11 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 pytest.importorskip("rustypot")
@@ -20,7 +24,18 @@ pytest.importorskip("datasets")
 pytest.importorskip("deepdiff")
 
 from lerobot.motors import MotorCalibration
-from scripts.DualArmLab import joints, motion_log, motion_report, so101, teleop_guard, torque, torque_view
+from scripts.DualArmLab import (
+    devices,
+    executor,
+    interface,
+    joints,
+    motion_log,
+    motion_report,
+    so101,
+    teleop_guard,
+    torque,
+    torque_view,
+)
 
 pytestmark = [pytest.mark.dataset, pytest.mark.hardware]
 
@@ -34,6 +49,10 @@ pytestmark = [pytest.mark.dataset, pytest.mark.hardware]
         (so101, "calibrate"),
         (so101, "preflight"),
         (so101, "teleoperate"),
+        (so101, "video"),
+        (so101, "replay"),
+        (so101, "train"),
+        (so101, "rollout"),
         (torque, ""),
         (torque, "panel"),
         (torque, "status"),
@@ -46,7 +65,9 @@ def test_cli_help_before_config(
 ) -> None:
     """No help command may reach configuration, hardware or the GUI."""
     config = Mock(side_effect=AssertionError("Unexpected device configuration"))
-    monkeypatch.setattr(module, "load_config" if module is so101 else "_config", config)
+    monkeypatch.setattr(
+        devices if module is so101 else module, "load_config" if module is so101 else "_config", config
+    )
     script = Path(module.__file__).name
     monkeypatch.setattr("sys.argv", [script, *command.split(), "--help"])
     with pytest.raises(SystemExit) as stopped:
@@ -65,12 +86,28 @@ def test_torque_cli_default_and_actions() -> None:
 
 def test_independent_teleop_settings() -> None:
     """The kit's teleoperation defaults must not change the recording or manual hold settings."""
-    assert so101.load_teleop_settings() == (60, None)
-    cfg = so101.load_config()
-    assert cfg.dataset.fps == 15
+    assert devices.load_teleop_settings() == (60, None)
+    cfg = devices.load_config()
+    assert cfg.dataset.fps == 30
     assert {cam.fps for cam in cfg.robot.cameras.values()} == {30}
     assert cfg.robot.max_relative_target["wrist_flex"] == 2.0
     assert torque._config().max_relative_target == cfg.robot.max_relative_target
+
+
+def test_trial_task_and_camera_contract(capsys: pytest.CaptureFixture[str]) -> None:
+    cfg = devices.load_config()
+    assert cfg.dataset.repo_id == "local/pick_black_cube_into_white_bin_trial"
+    assert cfg.dataset.single_task == interface.configured_task()
+    assert "small black cube" in cfg.dataset.single_task
+    assert "inside the white bin" in cfg.dataset.single_task
+    assert not cfg.dataset.push_to_hub
+    assert set(cfg.robot.cameras) == set(interface.VIEWS)
+    for camera in cfg.robot.cameras.values():
+        assert (camera.height, camera.width, 3) == interface.IMAGE_SHAPE
+        assert camera.fps == cfg.dataset.fps == interface.FPS
+    devices.check(cfg)
+    output = capsys.readouterr().out
+    assert cfg.dataset.repo_id in output and cfg.dataset.single_task in output
 
 
 @pytest.mark.parametrize(
@@ -87,15 +124,15 @@ def test_bad_teleop_config(tmp_path: Path, settings: dict) -> None:
     path = tmp_path / "test.yaml"
     path.write_text(json.dumps(settings), encoding="utf-8")
     with pytest.raises(ValueError):
-        so101.load_teleop_settings(path)
+        devices.load_teleop_settings(path)
 
 
 @pytest.fixture
 def pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
     """Set up two six-axis arms without touching a serial port or a user's calibration."""
-    cfg = so101.load_config()
-    leader = so101.SO101Leader(replace(cfg.teleop, calibration_dir=tmp_path, port="fake-leader"))
-    follower = so101.SO101Follower(
+    cfg = devices.load_config()
+    leader = devices.SO101Leader(replace(cfg.teleop, calibration_dir=tmp_path, port="fake-leader"))
+    follower = devices.SO101Follower(
         replace(cfg.robot, calibration_dir=tmp_path, port="fake-follower", cameras={})
     )
     for arm in (leader, follower):
@@ -443,21 +480,21 @@ def cli_dir(pair: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Pat
     """Dispatch the real CLI with a private home, no cameras and simulated buses."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(
-        so101,
+        devices,
         "load_config",
-        lambda: SimpleNamespace(teleop=pair[0].config, robot=pair[1].config, dataset=SimpleNamespace(fps=15)),
+        lambda: SimpleNamespace(teleop=pair[0].config, robot=pair[1].config, dataset=SimpleNamespace(fps=30)),
     )
     monkeypatch.setattr(Path, "is_char_device", lambda path: True)
-    monkeypatch.setattr(so101, "calibration_path", lambda arm: Path(__file__))
-    monkeypatch.setattr(so101, "reserve_port", lambda port: nullcontext())
-    monkeypatch.setattr(so101, "SO101Leader", lambda config: pair[0])
+    monkeypatch.setattr(devices, "calibration_path", lambda arm: Path(__file__))
+    monkeypatch.setattr(devices, "reserve_port", lambda port: nullcontext())
+    monkeypatch.setattr(devices, "SO101Leader", lambda config: pair[0])
 
-    def follower(config: so101.SO101FollowerConfig) -> so101.SO101Follower:
+    def follower(config: devices.SO101FollowerConfig) -> devices.SO101Follower:
         assert config.cameras == {}
         pair[1].config = config
         return pair[1]
 
-    monkeypatch.setattr(so101, "SO101Follower", follower)
+    monkeypatch.setattr(devices, "SO101Follower", follower)
     return tmp_path / "dualarmlab-logs" / "teleop"
 
 
@@ -543,7 +580,7 @@ def test_feedback_reports_and_status_stop(
     """A status fault interrupts sampling and the last attempted frame must not look like a write."""
     monkeypatch.setattr("sys.argv", ["so101.py", "teleoperate"])
     leader, follower = pair
-    monkeypatch.setattr(so101, "load_teleop_settings", lambda: (30, follower.config.max_relative_target))
+    monkeypatch.setattr(devices, "load_teleop_settings", lambda: (30, follower.config.max_relative_target))
     leader.bus.registers["Present_Position"]["gripper"] = 2200
     bus = follower.bus
 
@@ -692,6 +729,9 @@ def test_direct_follow_logs_sustained_offset(
     bus.sync_read.side_effect = read
     monkeypatch.setattr(teleop_guard, "time", SimpleNamespace(monotonic=clock, sleep=advance))
     monkeypatch.setattr(motion_log, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(
+        executor, "time", SimpleNamespace(monotonic=clock, perf_counter_ns=lambda: round(clock() * 1e9))
+    )
     so101.main()
     bus.disable_torque.assert_called_once()
     (summary,) = cli_dir.glob("遥操摘要_*.txt")
@@ -756,7 +796,7 @@ def test_teleop_j4_uses_calibrated_range(
     monkeypatch.setattr("sys.argv", ["so101.py", "teleoperate"])
     if clip:
         caps = pair[1].config.max_relative_target
-        monkeypatch.setattr(so101, "load_teleop_settings", lambda: (30, caps))
+        monkeypatch.setattr(devices, "load_teleop_settings", lambda: (30, caps))
     for arm in pair:
         cal = arm.bus.calibration["wrist_flex"]
         cal.range_min, cal.range_max = 803, 3146
@@ -1044,7 +1084,7 @@ def test_motion_log_disk_error(
     stream = Mock()
     stream.write.side_effect = OSError("disk full")
     stream.close.side_effect = OSError("flush failed")
-    monkeypatch.setattr(motion_log, "_new_file", lambda: stream)
+    monkeypatch.setattr(motion_log, "_new_file", lambda source: stream)
     monkeypatch.setattr(teleop_guard.time, "sleep", Mock(side_effect=RuntimeError("signal lost")))
     with pytest.raises(SystemExit):
         so101.main()
@@ -1522,3 +1562,200 @@ def test_torque_dashboard_states(scale: float) -> None:
     assert len({render(None), render(states), *(render({**states, name: 1}) for name in states)}) == 8
     for cmd, title, width in torque_view.ACTIONS:
         assert torque_view.control(cmd, title, width, "normal", scale).width == round(width * scale)
+
+
+def test_replay_uses_actual_feedback_twice_and_keeps_j6_state(
+    pair: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """每个 30 Hz 意图复用两次，两轮间仍需重新查询电流并保持接触状态。"""
+    monkeypatch.setattr(executor.time, "sleep", Mock())
+    leader, follower = pair
+    bus = follower.bus
+    bus.registers["Present_Current"]["gripper"] = 520
+    bus.registers["Present_Load"]["gripper"] = -500
+    action = interface.action_request([0, 0, 0, 0, 0, 40])
+    log = Mock()
+    executor.run_automatic(follower, log, actions=[action] * 5)
+    leader.bus.sync_read.assert_not_called()
+    leader.bus.sync_write.assert_not_called()
+    rows = [call.args[1] for call in log.frame.call_args_list]
+    assert [row["action_index"] for row in rows] == [i // 2 for i in range(10)]
+    assert sum(call.args[0] == "Present_Current" for call in bus.sync_read.call_args_list) == 10
+    assert all(row["write_ok"] and row["action_source"] == "replay" and "leader" not in row for row in rows)
+    assert all(
+        row["t_state_ns"] <= row["t_obs_ns"] <= row["t_request_ns"] <= row["t_write_ns"] for row in rows
+    )
+    assert rows[0]["state"] == [0, 0, 0, 0, 0, 50]
+    assert rows[0]["action"][-1] == 40
+    assert rows[0]["action_sent"][-1] == 47
+    assert rows[4]["j6_state"] == "夹持保持"
+    assert rows[4]["action_sent"][-1] == 49
+    assert rows[8]["j6_relief_raw"] == 5
+    bus.disable_torque.assert_called_once()
+    assert not any(bus.registers["Torque_Enable"].values())
+
+
+@pytest.mark.parametrize("invalid", [101, -1, float("nan"), float("inf")])
+def test_automatic_invalid_tail_never_arms(pair: tuple, invalid: float) -> None:
+    follower = pair[1]
+    action = interface.action_request([0, 0, 0, 0, 0, 50])
+    with pytest.raises(ValueError, match="第 1 帧"):
+        executor.run_automatic(follower, Mock(), actions=[action, {**action, "gripper": invalid}])
+    follower.bus.sync_write.assert_not_called()
+    follower.bus.enable_torque.assert_not_called()
+
+
+def test_automatic_no_motion_before_full_preflight(pair: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    follower = pair[1]
+    action = interface.action_request([0, 0, 0, 0, 0, 50])
+    with pytest.raises(ValueError, match="一个动作来源"):
+        executor.run_automatic(follower, Mock(), actions=[action], policy=Mock(), seconds=1)
+    with pytest.raises(ValueError, match="一个动作来源"):
+        executor.run_automatic(follower, Mock())
+    with pytest.raises(ValueError, match="第 0 帧"):
+        executor.run_automatic(follower, Mock(), actions=[{**action, "wrist_roll": 25}])
+    with pytest.raises(ValueError, match="J1 目标"):
+        executor.run_automatic(follower, Mock(), actions=[action, {**action, "shoulder_pan": 150}])
+    policy = Mock()
+
+    def move_during_prediction(state: list[float]) -> dict:
+        follower.bus.registers["Present_Position"]["wrist_roll"] += 7
+        return action
+
+    monkeypatch.setattr(executor.time, "sleep", Mock())
+    policy.first_request.side_effect = move_during_prediction
+    with pytest.raises(ValueError, match="推理期间"):
+        executor.run_automatic(follower, Mock(), policy=policy, seconds=1)
+    follower.config.max_relative_target = None
+    with pytest.raises(ValueError, match="限步"):
+        executor.run_automatic(follower, Mock(), actions=[action])
+    follower.bus.sync_write.assert_not_called()
+    follower.bus.enable_torque.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [RuntimeError("过期"), KeyboardInterrupt(), ConnectionError("断开")])
+def test_policy_fault_always_releases(
+    pair: tuple, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    monkeypatch.setattr(executor.time, "sleep", Mock())
+    follower = pair[1]
+    bus, log, policy = follower.bus, Mock(), Mock()
+    action = interface.action_request([0, 0, 0, 0, 0, 50])
+    policy.first_request.return_value = action
+    policy.current.side_effect = [action, action, error]
+    with pytest.raises(type(error)):
+        executor.run_automatic(follower, log, policy=policy, seconds=1)
+    assert [c.kwargs["update"] for c in policy.current.call_args_list] == [True, False, True]
+    rows = [c.args[1] for c in log.frame.call_args_list]
+    assert rows[0]["action_source"] == "rollout"
+    assert not rows[-1]["write_ok"] and "action_sent" not in rows[-1]
+    assert bus.sync_write.call_count == 3  # 原位保持和两次反馈周期。
+    bus.disable_torque.assert_called_once()
+    assert not any(bus.registers["Torque_Enable"].values())
+
+
+def test_automatic_failed_write_keeps_intent_but_never_marks_sent(
+    pair: tuple, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(executor.time, "sleep", Mock())
+    follower = pair[1]
+    bus, log = follower.bus, Mock()
+    original = bus.sync_write.side_effect
+
+    def write(*args, **kwargs) -> None:
+        if bus.sync_write.call_count > 1:
+            raise ConnectionError("写入失败")
+        original(*args, **kwargs)
+
+    bus.sync_write.side_effect = write
+    with pytest.raises(ConnectionError, match="写入失败"):
+        executor.run_automatic(follower, log, actions=[interface.action_request([0, 0, 0, 0, 0, 50])])
+    trace = log.frame.call_args.args[1]
+    assert trace["action"][-1] == 50 and trace["write_attempted"]
+    assert not trace["write_ok"] and "action_sent" not in trace
+    bus.disable_torque.assert_called_once()
+
+
+def test_replay_cli_reserves_only_follower_and_closes(
+    pair: tuple, cli_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts.DualArmLab import rollout
+
+    leader, follower = pair
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "replay")
+    monkeypatch.setattr(executor.time, "sleep", Mock())
+    action = interface.action_request([0, 0, 0, 0, 0, 50])
+    monkeypatch.setattr(rollout, "load_episode", lambda *_: [action])
+    so101.main(["replay", "--episode", "0", "--root", "demo", "--execute"])
+    leader.bus.connect.assert_not_called()
+    follower.bus.connect.assert_called_once()
+    follower.bus.disable_torque.assert_called_once()
+    follower.bus.disconnect.assert_called_once_with(disable_torque=False)
+    (log,) = (cli_dir.parent / "replay").glob("replay_*.jsonl")
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert rows[-1]["frames"] == 2 and rows[-1]["dropped"] == 0
+    assert not cli_dir.exists()
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_rollout_cli_uses_live_views_only_after_warmup(
+    pair: tuple, cli_dir: Path, monkeypatch: pytest.MonkeyPatch, stale: bool
+) -> None:
+    """Exercise the full CLI with synthetic cameras and motors, including the threaded policy boundary."""
+    from scripts.DualArmLab import record_video, rollout
+
+    leader, follower = pair
+    engine = Mock()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "rollout")
+    monkeypatch.setattr(executor.time, "sleep", Mock())
+    monkeypatch.setattr(rollout.time, "perf_counter_ns", lambda: 2_010_000_000)
+    specs = dict.fromkeys(interface.VIEWS, SimpleNamespace(fps=30, width=640, height=480))
+    cameras = {
+        name: SimpleNamespace(
+            frame_lock=Lock(),
+            latest_timestamp=1.0 if stale and name == "wrist" else 2.0,
+            latest_frame=np.full(interface.IMAGE_SHAPE, i, dtype=np.uint8),
+        )
+        for i, name in enumerate(interface.VIEWS, start=1)
+    }
+    monkeypatch.setattr(record_video, "camera_specs", lambda _: specs)
+    monkeypatch.setattr(record_video, "open_cameras", lambda _: nullcontext(cameras))
+    monkeypatch.setattr(rollout, "load_policy", lambda *_: engine)
+
+    def infer(frame: dict[str, np.ndarray]) -> np.ndarray:
+        if not frame["observation.state"].any():
+            # Synthetic warm-up output must never be sent to the actuators.
+            return np.array([120, 0, 0, 0, 0, 0])
+        assert frame["observation.state"].tolist() == [0, 0, 0, 0, 0, 50]
+        assert frame["observation.images.top"][0, 0, 0] == 1
+        assert frame["observation.images.wrist"][0, 0, 0] == 2
+        return np.array([0, 0, 0, 0, 0, 50])
+
+    engine.get_action.side_effect = infer
+    args = ["rollout", "--policy", "demo", "--execute", "--seconds", "1"]
+    if stale:
+        with pytest.raises(SystemExit) as stopped:
+            so101.main(args)
+        assert stopped.value.code == 1
+        follower.bus.enable_torque.assert_not_called()
+        follower.bus.sync_write.assert_not_called()
+    else:
+        so101.main(args)
+        follower.bus.disable_torque.assert_called_once()
+        assert follower.bus.sync_write.call_count == 61
+        assert not any(follower.bus.registers["Torque_Enable"].values())
+    leader.bus.connect.assert_not_called()
+    follower.bus.disconnect.assert_called_once_with(disable_torque=False)
+    engine.start.assert_called_once()
+    engine.stop.assert_called_once()
+    (log,) = (cli_dir.parent / "rollout").glob("rollout_*.jsonl")
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert rows[-1]["frames"] == (0 if stale else 60)
+    assert rows[-1]["dropped"] == 0
+    for row in rows:
+        if row["event"] == "frame":
+            assert row["action_sent"] == [0, 0, 0, 0, 0, 50]
+            assert row["policy_state_ns"] == 2_010_000_000
+            assert row["top_ns"] == row["wrist_ns"] == 2_000_000_000
