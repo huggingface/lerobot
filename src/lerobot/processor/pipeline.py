@@ -171,6 +171,10 @@ class ProcessorStep(ABC):
     # Set by `ProcessorStepRegistry.register`; absent on unregistered steps, so read it with `getattr`.
     _registry_name: ClassVar[str]
 
+    # Single-field bases return the transition unchanged when their field is None instead of raising,
+    # e.g. action steps in a preprocessor that also runs at inference. A class attribute, not a dataclass field.
+    skip_if_missing: ClassVar[bool] = False
+
     @property
     def transition(self) -> EnvTransition:
         """Provides access to the most recent transition being processed.
@@ -2003,6 +2007,8 @@ class ObservationProcessorStep(ProcessorStep, ABC):
         new_transition = self._current_transition
 
         observation = new_transition.get(TransitionKey.OBSERVATION)
+        if observation is None and self.skip_if_missing:
+            return new_transition
         if observation is None or not isinstance(observation, dict):
             raise ValueError("ObservationProcessorStep requires an observation in the transition.")
 
@@ -2035,6 +2041,8 @@ class ActionProcessorStep(ProcessorStep, ABC):
 
         action = new_transition.get(TransitionKey.ACTION)
         if action is None:
+            if self.skip_if_missing:
+                return new_transition
             raise ValueError("ActionProcessorStep requires an action in the transition.")
 
         processed_action = self.action(action)
@@ -2063,6 +2071,8 @@ class RobotActionProcessorStep(ProcessorStep, ABC):
         new_transition = self._current_transition
 
         action = new_transition.get(TransitionKey.ACTION)
+        if action is None and self.skip_if_missing:
+            return new_transition
         if action is None or not isinstance(action, dict):
             raise ValueError(f"Action should be a RobotAction type (dict), but got {type(action)}")
 
@@ -2072,7 +2082,7 @@ class RobotActionProcessorStep(ProcessorStep, ABC):
 
 
 class PolicyActionProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` for processing a `PolicyAction` (a tensor or dict of tensors)."""
+    """An abstract `ProcessorStep` for processing a `PolicyAction` (a tensor)."""
 
     @abstractmethod
     def action(self, action: PolicyAction) -> PolicyAction:
@@ -2092,6 +2102,8 @@ class PolicyActionProcessorStep(ProcessorStep, ABC):
         new_transition = self._current_transition
 
         action = new_transition.get(TransitionKey.ACTION)
+        if action is None and self.skip_if_missing:
+            return new_transition
         if not isinstance(action, torch.Tensor):
             raise ValueError(f"Action should be a PolicyAction type (tensor), but got {type(action)}")
 
@@ -2122,6 +2134,8 @@ class RewardProcessorStep(ProcessorStep, ABC):
 
         reward = new_transition.get(TransitionKey.REWARD)
         if reward is None:
+            if self.skip_if_missing:
+                return new_transition
             raise ValueError("RewardProcessorStep requires a reward in the transition.")
 
         processed_reward = self.reward(reward)
@@ -2151,6 +2165,8 @@ class DoneProcessorStep(ProcessorStep, ABC):
 
         done = new_transition.get(TransitionKey.DONE)
         if done is None:
+            if self.skip_if_missing:
+                return new_transition
             raise ValueError("DoneProcessorStep requires a done flag in the transition.")
 
         processed_done = self.done(done)
@@ -2180,6 +2196,8 @@ class TruncatedProcessorStep(ProcessorStep, ABC):
 
         truncated = new_transition.get(TransitionKey.TRUNCATED)
         if truncated is None:
+            if self.skip_if_missing:
+                return new_transition
             raise ValueError("TruncatedProcessorStep requires a truncated flag in the transition.")
 
         processed_truncated = self.truncated(truncated)
@@ -2208,6 +2226,8 @@ class InfoProcessorStep(ProcessorStep, ABC):
         new_transition = self._current_transition
 
         info = new_transition.get(TransitionKey.INFO)
+        if info is None and self.skip_if_missing:
+            return new_transition
         if info is None or not isinstance(info, dict):
             raise ValueError("InfoProcessorStep requires an info dictionary in the transition.")
 
@@ -2237,6 +2257,8 @@ class ComplementaryDataProcessorStep(ProcessorStep, ABC):
         new_transition = self._current_transition
 
         complementary_data = new_transition.get(TransitionKey.COMPLEMENTARY_DATA)
+        if complementary_data is None and self.skip_if_missing:
+            return new_transition
         if complementary_data is None or not isinstance(complementary_data, dict):
             raise ValueError("ComplementaryDataProcessorStep requires complementary data in the transition.")
 

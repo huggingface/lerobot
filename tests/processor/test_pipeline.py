@@ -2594,3 +2594,54 @@ def test_artifact_download_pattern_matches_directories_and_files(
 
     assert config["steps"][0]["config"]["asset"] == str(config_dir / artifact)
     assert (config_dir / filename).read_text() == "contents"
+
+
+@pytest.mark.parametrize(
+    "base, hook, key",
+    [
+        ("ObservationProcessorStep", "observation", TransitionKey.OBSERVATION),
+        ("ActionProcessorStep", "action", TransitionKey.ACTION),
+        ("RobotActionProcessorStep", "action", TransitionKey.ACTION),
+        ("PolicyActionProcessorStep", "action", TransitionKey.ACTION),
+        ("RewardProcessorStep", "reward", TransitionKey.REWARD),
+        ("DoneProcessorStep", "done", TransitionKey.DONE),
+        ("TruncatedProcessorStep", "truncated", TransitionKey.TRUNCATED),
+        ("InfoProcessorStep", "info", TransitionKey.INFO),
+        ("ComplementaryDataProcessorStep", "complementary_data", TransitionKey.COMPLEMENTARY_DATA),
+    ],
+)
+@pytest.mark.parametrize("skip_if_missing", [False, True])
+def test_skip_if_missing(base, hook, key, skip_if_missing):
+    import lerobot.processor as processor
+
+    step_cls = type(
+        f"Test{base}",
+        (getattr(processor, base),),
+        {hook: lambda self, value: value, "transform_features": lambda self, features: features},
+    )
+    step_cls.skip_if_missing = skip_if_missing
+
+    if skip_if_missing:
+        assert step_cls()({}).get(key) is None
+    else:
+        with pytest.raises(ValueError):
+            step_cls()({})
+
+
+@pytest.mark.parametrize(
+    "registry_name, replacement",
+    [
+        ("gym_hil_adapter_processor", "GymHILInfoAdapterStep"),
+        ("forward_kinematics_joints_to_ee", "ForwardKinematicsJointsToEEAction"),
+        ("inverse_kinematics_rl_step", "AddIKSolutionStep"),
+    ],
+)
+def test_removed_steps_raise_with_their_replacement(tmp_path, registry_name, replacement):
+    # Registers the kinematics stubs, which live outside `lerobot.processor`.
+    import lerobot.robots.so_follower.robot_kinematic_processor  # noqa: F401
+
+    (tmp_path / "processor.json").write_text(
+        json.dumps({"name": "saved", "steps": [{"registry_name": registry_name, "config": {}}]})
+    )
+    with pytest.raises(ValueError, match=replacement):
+        DataProcessorPipeline.from_pretrained(tmp_path, config_filename="processor.json")

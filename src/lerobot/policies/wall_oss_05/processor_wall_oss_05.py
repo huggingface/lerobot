@@ -429,29 +429,22 @@ class WallOSS05PadStateProcessorStep(ObservationProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="wall_oss_05_pad_action")
-class WallOSS05PadActionProcessorStep(ProcessorStep):
+class WallOSS05PadActionProcessorStep(PolicyActionProcessorStep):
     """Zero-pad normalized training actions to the fixed 26D Wall-OSS contract."""
+
+    skip_if_missing = True
 
     max_action_dim: int = 26
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        action = transition.get(TransitionKey.ACTION)
-        if action is None:
-            return transition
-        if not isinstance(action, torch.Tensor):
-            raise ValueError(f"Wall-OSS-0.5 action should be a PolicyAction tensor, got {type(action)}.")
+    def action(self, action: PolicyAction) -> PolicyAction:
         action_dim = action.shape[-1]
         if action_dim > self.max_action_dim:
             raise ValueError(
                 f"Wall-OSS-0.5 action has {action_dim} dims, which exceeds max_action_dim={self.max_action_dim}."
             )
         if action_dim == self.max_action_dim:
-            return transition
-        new_transition = transition.copy()
-        new_transition[TransitionKey.ACTION] = torch.nn.functional.pad(
-            action, (0, self.max_action_dim - action_dim)
-        )
-        return new_transition
+            return action
+        return torch.nn.functional.pad(action, (0, self.max_action_dim - action_dim))
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
