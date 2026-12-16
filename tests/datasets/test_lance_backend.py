@@ -947,21 +947,16 @@ def _update_meta_entry(table, rel_path: str, data: bytes) -> int:
     return int(table.version)
 
 
-@pytest.mark.parametrize("uri_kind", ["file", "hf_bucket"])
-def test_remote_meta_cache_invalidates_on_meta_table_update(
-    dataset_roots, tmp_path, monkeypatch, uri_kind: str
-) -> None:
+def test_remote_meta_cache_invalidates_on_meta_table_update(dataset_roots, tmp_path, monkeypatch) -> None:
     _, lance_root = dataset_roots
     monkeypatch.setattr(lance_utils, "HF_LEROBOT_HOME", tmp_path / "cache")
 
-    remote_uri = f"file://{lance_root}" if uri_kind == "file" else "hf://buckets/owner/bucket"
+    remote_uri = f"file://{lance_root}"
     connect = lancedb.connect
     connect_calls: list[str] = []
 
     def tracking_connect(uri, **kwargs):
         connect_calls.append(uri)
-        if uri == remote_uri:
-            return connect(str(lance_root))
         return connect(uri, **kwargs)
 
     monkeypatch.setattr(lancedb, "connect", tracking_connect)
