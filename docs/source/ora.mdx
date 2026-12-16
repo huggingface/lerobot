@@ -91,24 +91,6 @@ which needs a recipe that supervises one.
 `generate_text` answers a rendered query, for example a visual question, in a reasoning turn on the current
 observation.
 
-## Evaluation
-
-The release is evaluated on the [ABC benchmark](./abc) (`--env.type=abc`), whose 29 simulated tasks run on the same
-bimanual YAM station. The env names its cameras `top`, `left` and `right`, so they are renamed to the checkpoint's
-labels. With `abc_sim` installed as the ABC page describes, `--env.task=` with no value runs all 29 tasks:
-
-```bash
-MUJOCO_GL=egl lerobot-eval \
-  --policy.path=lerobot/ora \
-  --policy.device=cuda \
-  --env.type=abc \
-  --env.task= \
-  --rename_map='{"observation.images.top": "observation.images.base_0_rgb", "observation.images.left": "observation.images.left_wrist_0_rgb", "observation.images.right": "observation.images.right_wrist_0_rgb"}' \
-  --eval.batch_size=1 \
-  --eval.n_episodes=20 \
-  --seed=0
-```
-
 ## Fine-tuning on a new embodiment
 
 A new robot needs its own action codec, because the codec defines what each action token means. Train one with
