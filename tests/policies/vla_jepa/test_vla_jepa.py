@@ -812,37 +812,49 @@ def test_world_model_view_merge_keeps_each_sample_with_its_own_views(
         )
 
 
-def test_world_model_loss_ignores_frames_past_the_episode_end(patch_vla_jepa_external_models: None) -> None:
+@pytest.mark.parametrize("reduction", ["mean", "none"])
+def test_world_model_loss_ignores_frames_past_the_episode_end(
+    patch_vla_jepa_external_models: None, reduction: str
+) -> None:
     """Delta-timestamp loading repeats the last frame past the episode end and flags it in
-    `<camera>_is_pad`; those frames must not be world-model targets."""
-    num_frames = 5
+    `<camera>_is_pad`; a target made of such frames must not count in the world-model loss.
+
+    The video and the predictions are fixed, so only the mask decides which errors count. Padded
+    frames still reach the video encoder: the mask drops their targets, not their influence."""
+    num_frames = 5  # tubelet size 1 and one token per frame: the targets are frames 1..4
     policy = VLAJEPAPolicy(make_config(num_video_frames=num_frames))
-    policy.eval()  # no dropout; the training inputs are still built below
     batch = make_train_batch(batch_size=1, num_video_frames=num_frames)
-    camera = next(iter(policy.config.image_features))
-    batch[f"{camera}_is_pad"] = torch.tensor([[False, False, False, True, True]])
+    pad_key = f"{next(iter(policy.config.image_features))}_is_pad"
+    batch[pad_key] = torch.tensor([[False, False, False, True, True]])
 
     inputs = policy._prepare_model_inputs(batch, training=True)
     assert inputs["video_is_pad"].tolist() == [[[False, False, False, True, True]]]
 
-    def wm_loss(videos: Tensor) -> Tensor:
-        set_seed_all(0)
-        _, action_tokens = policy.model._encode_qwen(
-            inputs["images"], inputs["instructions"], need_action_tokens=True
-        )
-        return policy.model._world_model_loss(videos, action_tokens, video_is_pad=inputs["video_is_pad"])
+    class FixedPredictor(nn.Module):
+        """Predicts zeros, plus a large error at one target frame."""
 
-    changed = inputs["videos"].clone()
-    changed[:, :, 3:] = torch.rand_like(changed[:, :, 3:])  # only the padded frames
-    torch.testing.assert_close(wm_loss(changed), wm_loss(inputs["videos"]))
-    # Without the padding mask the padded frames are targets and change the loss.
-    unmasked = {"video_is_pad": None}
-    with torch.no_grad():
-        set_seed_all(0)
-        _, tokens = policy.model._encode_qwen(
-            inputs["images"], inputs["instructions"], need_action_tokens=True
-        )
-        assert not torch.allclose(
-            policy.model._world_model_loss(changed, tokens, **unmasked),
-            policy.model._world_model_loss(inputs["videos"], tokens, **unmasked),
-        )
+        error_frame: int | None = None
+
+        def forward(self, states: Tensor, actions: Tensor) -> Tensor:
+            prediction = torch.zeros_like(states)  # [B, target frames, hidden]
+            if self.error_frame is not None:
+                prediction[:, self.error_frame - 1] = 100.0
+            return prediction
+
+    predictor = FixedPredictor()
+    policy.model.video_predictor = predictor
+
+    def wm_loss(error_frame: int | None, flagged: bool = True) -> float:
+        predictor.error_frame = error_frame
+        sample = batch if flagged else {k: v for k, v in batch.items() if k != pad_key}
+        _, logs = policy.forward(sample, reduction=reduction)
+        return logs["wm_loss"]
+
+    clean = wm_loss(None)
+    # Frames 3 and 4 are padding: an error on their targets does not count.
+    assert wm_loss(3) == pytest.approx(clean)
+    assert wm_loss(4) == pytest.approx(clean)
+    # Frame 2 is the last real frame: the same error counts there.
+    assert wm_loss(2) > clean + 1
+    # Without the flags, a padded target counts as before.
+    assert wm_loss(3, flagged=False) > wm_loss(None, flagged=False) + 1
