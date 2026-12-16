@@ -29,8 +29,8 @@ class BiOpenArmFollowerConfig(RobotConfig):
 
     id: str | None = "bi_openarm_follower"
 
-    left_arm_config: OpenArmFollowerConfigBase
-    right_arm_config: OpenArmFollowerConfigBase
+    left_arm_config: OpenArmFollowerConfigBase = field(default_factory=OpenArmFollowerConfigBase)
+    right_arm_config: OpenArmFollowerConfigBase = field(default_factory=OpenArmFollowerConfigBase)
 
     # Top-level cameras not attached to a specific side. Keys are kept as-is in
     # observations (no `left_`/`right_` prefix). Per-arm cameras (declared on

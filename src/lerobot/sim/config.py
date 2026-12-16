@@ -52,6 +52,10 @@ class SimConfig:
         features (`dict[str, tuple[int, ...]]`, *optional*):
             Shape of each observation, with LeRobot keys, and of the `action`. Given, the env is described
             without building its simulator, and the simulator is checked against them when it is built.
+        calibration (`dict[str, dict[str, int]] | None`, *optional*):
+            Calibration of the simulated robot's motors, for a robot class that reads one (the YAM's gripper
+            limits): `MotorCalibration` fields by motor, in the env's names. A robot class run in the env uses it
+            instead of its calibration file.
     """
 
     type: str
@@ -64,6 +68,7 @@ class SimConfig:
     action_names: tuple[str, ...] = ()
     robot_type: str = ""
     features: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    calibration: dict[str, dict[str, int]] | None = None
 
     def __post_init__(self) -> None:
         """Check `control_mode`, `fps` and `features`, and fill in the default `semantics`."""
@@ -114,6 +119,7 @@ class SimSettings:
     action_names: list[str] | None = None
     robot_type: str | None = None
     features: dict[str, list[int]] | None = None
+    calibration: dict[str, dict[str, int]] | None = None
 
     def __post_init__(self) -> None:
         """Read a missing task (an env config's `None`) as every task."""

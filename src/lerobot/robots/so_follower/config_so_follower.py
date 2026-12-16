@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 from lerobot.cameras import CameraConfig
 
-from ..config import RobotConfig
+from ..config import RobotConfig, hardware_address
 
 
 @dataclass
@@ -26,7 +26,7 @@ class SOFollowerConfig:
     """Base configuration class for SO Follower robots."""
 
     # Port to connect to the arm
-    port: str
+    port: str | None = hardware_address()
 
     disable_torque_on_disconnect: bool = True
 

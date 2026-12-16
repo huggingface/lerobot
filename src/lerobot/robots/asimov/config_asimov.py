@@ -17,7 +17,7 @@ from math import degrees, isfinite
 
 from lerobot.cameras import CameraConfig
 
-from ..config import RobotConfig
+from ..config import RobotConfig, hardware_address
 from .camera_asimov import AsimovCameraConfig  # noqa: F401
 
 
@@ -31,7 +31,7 @@ class AsimovConfig(RobotConfig):
     Prepare MOVE mode in Asimov Manager before sending locomotion commands.
     """
 
-    host: str
+    host: str | None = hardware_address()
     # Saved Menlo SDK profile for onboard video; credentials stay in the SDK store/environment.
     sdk_robot: str | None = None
     command_port: int = 8850
@@ -55,7 +55,7 @@ class AsimovConfig(RobotConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if not self.host.strip():
+        if self.host is not None and not self.host.strip():
             raise ValueError("host must be the Asimov robot's address.")
         for name in ("command_port", "state_port", "version_port"):
             value = getattr(self, name)

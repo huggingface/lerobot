@@ -90,7 +90,7 @@ class DamiaoMotorsBus(MotorsBusBase):
 
     def __init__(
         self,
-        port: str,
+        port: str | None,
         motors: dict[str, Motor],
         calibration: dict[str, MotorCalibration] | None = None,
         can_interface: str = "auto",
@@ -165,6 +165,8 @@ class DamiaoMotorsBus(MotorsBusBase):
         """
 
         try:
+            if self.port is None:
+                raise ValueError("no port is set")
             # Auto-detect interface type based on port name
             if self.can_interface == "auto":
                 if self.port.startswith("/dev/"):

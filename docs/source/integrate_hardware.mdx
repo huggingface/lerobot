@@ -48,13 +48,13 @@ from dataclasses import dataclass, field
 
 from lerobot.cameras import CameraConfig
 from lerobot.cameras.opencv import OpenCVCameraConfig
-from lerobot.robots import RobotConfig
+from lerobot.robots import RobotConfig, hardware_address
 
 
 @RobotConfig.register_subclass("my_cool_robot")
 @dataclass
 class MyCoolRobotConfig(RobotConfig):
-    port: str
+    port: str | None = hardware_address()
     cameras: dict[str, CameraConfig] = field(
         default_factory=lambda: {
             "cam_1": OpenCVCameraConfig(
@@ -67,6 +67,8 @@ class MyCoolRobotConfig(RobotConfig):
     )
 ```
 <!-- prettier-ignore-end -->
+
+`hardware_address()` declares a setting only the hardware needs, here the port of the motor bus. `make_robot_from_config` refuses to build the real robot while it is unset, and a simulated robot runs without it (see [Run Your Robot in Simulation](#run-your-robot-in-simulation)).
 
 [Cameras tutorial](./cameras) to understand how to detect and add your camera.
 
@@ -371,9 +373,10 @@ A robot runs in a simulator with `--robot.type=my_cool_robot --robot.env.*` (see
       self.bus = self._Controller(channel=self.config.port)
   ```
 
+- **Declare its hardware addresses with `hardware_address()`**, such as `port: str | None = hardware_address()`. A simulated robot runs without them, so you don't pass a placeholder port.
 - **Leave `cameras` empty in simulation.** The simulator provides the camera frames.
 
-The simulator must declare your robot's `name` as its robot type and use your bus's names and units. A robot that holds other robots, such as a bimanual robot with `left_arm` and `right_arm`, has its names under the prefix it gives each of them: the left arm's `shoulder_pan.pos` is the simulator's `left_shoulder_pan.pos`. Your robot reads its calibration file as on hardware, so a robot that needs one to connect needs one in simulation too, with the values of the simulated robot. A robot whose transport has no twin is refused: write one, or run its simulator with `--robot.type=sim` instead.
+The simulator must declare your robot's `name` as its robot type and use your bus's names and units. A robot that holds other robots, such as a bimanual robot with `left_arm` and `right_arm`, has its names under the prefix it gives each of them: the left arm's `shoulder_pan.pos` is the simulator's `left_shoulder_pan.pos`. A robot that needs a calibration to connect needs one in simulation too: the simulator declares the calibration of the robot it simulates (`calibration` in its [`sim_settings`](./envhub#sim_settings)), otherwise your robot reads its calibration file as on hardware. A robot whose transport has no twin is refused: write one, or run its simulator with `--robot.type=sim` instead.
 
 ### Write a twin for your transport
 

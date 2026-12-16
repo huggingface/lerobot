@@ -20,7 +20,7 @@ from typing import Literal
 
 from lerobot.cameras import CameraConfig
 
-from ..config import RobotConfig
+from ..config import RobotConfig, hardware_address
 from ..yam_follower.mit_control import _GRIPPER_FRICTION_NM
 
 JOINT_NAMES = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_yaw", "wrist_roll")
@@ -43,7 +43,7 @@ MAX_JOINT_SPEED_DEG_S = 280.0
 class MetalFollowerConfig:
     """Settings of one Metal arm, shared by the single-arm and bimanual robots and the leader."""
 
-    port: str
+    port: str | None = hardware_address()
     initial_position_deg: list[float] | None = field(default_factory=lambda: [0.0] * 6)
     initial_tolerance_deg: float = 11.5
     kp: list[float] = field(default_factory=lambda: [100.0, 100.0, 100.0, 50.0, 20.0, 20.0])
@@ -131,8 +131,8 @@ class MetalFollowerRobotConfig(RobotConfig, MetalFollowerConfig):
     the gripper closed, and the gripper stroke is fixed.
 
     Args:
-        port (`str`):
-            SocketCAN interface of the arm, such as `can0`.
+        port (`str`, *optional*):
+            SocketCAN interface of the arm, such as `can0`. Required on hardware, unset in simulation.
         initial_position_deg (`list[float] | None`, *optional*):
             Position, in degrees, the arm must be in before torque is enabled; the arm isn't moved there.
             Zeros are the folded rest pose; `None` skips this check.

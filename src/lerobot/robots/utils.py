@@ -14,6 +14,7 @@
 
 import logging
 import math
+from dataclasses import fields, is_dataclass
 from pprint import pformat
 from typing import cast
 
@@ -26,13 +27,36 @@ logger = logging.getLogger(__name__)
 
 
 def make_robot_from_config(config: RobotConfig) -> Robot:
-    # TODO(Steven): Consider just using the make_device_from_device_class for all types
     # A sim robot: an env alone, or a robot class run in an env (--robot.type=so101_follower --robot.env.*).
     if config.type == "sim" or config.env is not None:
         from .sim_robot import SimRobot
 
         return SimRobot(config)
-    elif config.type == "koch_follower":
+    missing = _missing_hardware_addresses(config)
+    if missing:
+        flags = " and ".join(f"--robot.{name}" for name in missing)
+        raise ValueError(
+            f"Set {flags} to connect to the hardware. Only a simulated robot (--robot.env.*) runs without."
+        )
+    return _make_robot(config)
+
+
+def _missing_hardware_addresses(config: object, path: str = "") -> list[str]:
+    """The unset `hardware_address()` fields of `config` and of the configs it holds (a bimanual robot's arms)."""
+    missing = []
+    for item in fields(config):  # type: ignore[arg-type]
+        value = getattr(config, item.name)
+        if item.metadata.get("hardware_address") and value is None:
+            missing.append(f"{path}{item.name}")
+        elif is_dataclass(value) and not isinstance(value, type):
+            missing += _missing_hardware_addresses(value, f"{path}{item.name}.")
+    return missing
+
+
+def _make_robot(config: RobotConfig) -> Robot:
+    """The robot class of `config`, on hardware or, with its transports then swapped, in a sim env."""
+    # TODO(Steven): Consider just using the make_device_from_device_class for all types
+    if config.type == "koch_follower":
         from .koch_follower import KochFollower
 
         return KochFollower(config)

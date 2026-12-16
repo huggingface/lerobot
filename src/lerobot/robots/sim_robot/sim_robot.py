@@ -23,6 +23,7 @@ import numpy as np
 
 from lerobot.envs import make_task_env
 from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.motors import MotorCalibration
 from lerobot.sim import EnvDescriptor, StepResult
 from lerobot.utils.constants import OBS_IMAGES, OBS_STATE, OBS_STR
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
@@ -83,6 +84,11 @@ class SimRobot(Robot):
         self.robot: Robot | None = None
         # Whether the env steps once per send_action, rather than from the robot's own control loop.
         self.steps_on_action = True
+        # The calibration the env declares for the robot it simulates, in the env's motor names.
+        self.env_calibration: dict[str, MotorCalibration] = {
+            name: MotorCalibration(**values)
+            for name, values in (descriptor.config.get("calibration") or {}).items()
+        }
         if not isinstance(config, SimRobotConfig):
             try:
                 self.robot, self.steps_on_action = simulate(replace(config, env=None), self)

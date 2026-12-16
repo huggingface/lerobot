@@ -20,7 +20,7 @@ from typing import Literal
 
 from lerobot.cameras import CameraConfig
 
-from ..config import RobotConfig
+from ..config import RobotConfig, hardware_address
 
 JOINT_NAMES = tuple(f"joint_{i}" for i in range(1, 7))
 MOTOR_NAMES = (*JOINT_NAMES, "gripper")
@@ -41,7 +41,7 @@ JOINT_LIMITS_DEG = tuple((math.degrees(lower), math.degrees(upper)) for lower, u
 class YamFollowerConfig:
     """Settings of one YAM follower arm, shared by the single-arm and bimanual robots."""
 
-    port: str
+    port: str | None = hardware_address()
     initial_position_deg: list[float] | None = field(default_factory=lambda: [0.0] * 6)
     initial_tolerance_deg: float = 11.5
     kp: list[float] = field(default_factory=lambda: [80.0, 80.0, 80.0, 10.0, 10.0, 10.0])
@@ -110,8 +110,8 @@ class YamFollowerRobotConfig(RobotConfig, YamFollowerConfig):
     """Configuration for a single YAM follower.
 
     Args:
-        port (`str`):
-            SocketCAN interface of the arm, e.g. `can0`.
+        port (`str`, *optional*):
+            SocketCAN interface of the arm, e.g. `can0`. Required on hardware, unset in simulation.
         initial_position_deg (`list[float] | None`, *optional*):
             Position, in degrees, the arm must be in before torque is enabled; the arm isn't moved there.
             Zeros are the folded position; `None` skips this check.

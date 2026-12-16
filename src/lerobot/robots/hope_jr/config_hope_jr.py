@@ -18,14 +18,14 @@ from dataclasses import dataclass, field
 
 from lerobot.cameras import CameraConfig
 
-from ..config import RobotConfig
+from ..config import RobotConfig, hardware_address
 
 
 @RobotConfig.register_subclass("hope_jr_hand")
 @dataclass
 class HopeJrHandConfig(RobotConfig):
-    port: str  # Port to connect to the hand
     side: str  # "left" / "right"
+    port: str | None = hardware_address()  # Port to connect to the hand
 
     disable_torque_on_disconnect: bool = True
 
@@ -40,7 +40,7 @@ class HopeJrHandConfig(RobotConfig):
 @RobotConfig.register_subclass("hope_jr_arm")
 @dataclass
 class HopeJrArmConfig(RobotConfig):
-    port: str  # Port to connect to the hand
+    port: str | None = hardware_address()  # Port to connect to the arm
     disable_torque_on_disconnect: bool = True
 
     # `max_relative_target` limits the magnitude of the relative positional target vector for safety purposes.

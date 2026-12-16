@@ -35,9 +35,9 @@ class BiYamFollowerConfig(RobotConfig):
             Directory of the gripper calibration files.
         env (`EnvConfig | None`, *optional*):
             Sim env to run the robot in instead of the hardware (`--robot.env.type=...`).
-        left_arm_config (`YamFollowerConfig`):
+        left_arm_config (`YamFollowerConfig`, *optional*):
             Settings of the left arm.
-        right_arm_config (`YamFollowerConfig`):
+        right_arm_config (`YamFollowerConfig`, *optional*):
             Settings of the right arm.
         cameras (`dict[str, CameraConfig]`, *optional*):
             Cameras not attached to an arm. Their keys aren't prefixed, unlike those of per-arm cameras.
@@ -45,11 +45,11 @@ class BiYamFollowerConfig(RobotConfig):
 
     id: str | None = "bi_yam_follower"
 
-    left_arm_config: YamFollowerConfig
-    right_arm_config: YamFollowerConfig
+    left_arm_config: YamFollowerConfig = field(default_factory=YamFollowerConfig)
+    right_arm_config: YamFollowerConfig = field(default_factory=YamFollowerConfig)
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.left_arm_config.port == self.right_arm_config.port:
+        if self.left_arm_config.port is not None and self.left_arm_config.port == self.right_arm_config.port:
             raise ValueError("YAM arms use duplicate motor IDs and require distinct CAN interfaces")

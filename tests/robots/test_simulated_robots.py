@@ -100,7 +100,6 @@ def _env(tmp_path: Path, source: str, robot_type: str) -> HubEnvConfig:
 
 def test_so_follower_runs_through_its_own_class(tmp_path):
     config = SOFollowerRobotConfig(
-        port="unused",
         max_relative_target=5.0,
         calibration_dir=tmp_path,
         env=_env(tmp_path, SO_ENV, "so_follower"),
@@ -131,18 +130,22 @@ def test_so_follower_runs_through_its_own_class(tmp_path):
 
 
 def test_env_round_trips_through_a_saved_config():
-    config = SOFollowerRobotConfig(
-        port="unused", env=HubEnvConfig(hub_path="user/env", trust_remote_code=True)
-    )
+    config = SOFollowerRobotConfig(env=HubEnvConfig(hub_path="user/env", trust_remote_code=True))
     saved = draccus.encode(config, RobotConfig)
     assert saved["env"]["type"] == "envhub"
     assert draccus.decode(RobotConfig, saved) == config
 
 
+def test_a_real_robot_needs_its_hardware_address():
+    with pytest.raises(ValueError, match=r"Set --robot.port to connect to the hardware"):
+        make_robot_from_config(SOFollowerRobotConfig())
+    config = BiSOFollowerConfig(left_arm_config=SOFollowerConfig(port="/dev/ttyACM0"))
+    with pytest.raises(ValueError, match=r"Set --robot.right_arm_config.port to connect"):
+        make_robot_from_config(config)
+
+
 def test_env_must_simulate_the_robot(tmp_path):
-    config = SOFollowerRobotConfig(
-        port="unused", calibration_dir=tmp_path, env=_env(tmp_path, SO_ENV, "koch_follower")
-    )
+    config = SOFollowerRobotConfig(calibration_dir=tmp_path, env=_env(tmp_path, SO_ENV, "koch_follower"))
     with pytest.raises(ValueError, match="not 'so_follower'.*--robot.type=sim"):
         make_robot_from_config(config)
 
@@ -330,7 +333,9 @@ from gymnasium import spaces
 
 
 def sim_settings(task, **_):
-    return {"fps": FPS, "state_names": STATE, "action_names": ACTION, "robot_type": ROBOT_TYPE}
+    return {
+        "fps": FPS, "state_names": STATE, "action_names": ACTION, "robot_type": ROBOT_TYPE, "calibration": CALIBRATION
+    }
 
 
 class Echo(gym.Env):
@@ -362,10 +367,12 @@ def make_env(n_envs=1, use_async_envs=False, **_):
 """
 
 
-def _echo_env(tmp_path, robot_type, state, action, fps=30, init=None, cameras=()) -> HubEnvConfig:
+def _echo_env(
+    tmp_path, robot_type, state, action, fps=30, init=None, cameras=(), calibration=None
+) -> HubEnvConfig:
     header = (
-        f"ROBOT_TYPE, STATE, ACTION, FPS, INIT, CAMERAS = {robot_type!r}, {state!r}, {action!r}, {fps}, "
-        f"{init or {}!r}, {list(cameras)!r}\n"
+        f"ROBOT_TYPE, STATE, ACTION, FPS, INIT, CAMERAS, CALIBRATION = {robot_type!r}, {state!r}, {action!r}, "
+        f"{fps}, {init or {}!r}, {list(cameras)!r}, {calibration!r}\n"
     )
     path = tmp_path / "env"
     path.mkdir()
@@ -383,8 +390,8 @@ SO_MOTORS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist
 def test_each_arm_of_a_bimanual_robot_speaks_its_side_of_the_env(tmp_path):
     names = _names(SO_MOTORS, ["pos"], "left_") + _names(SO_MOTORS, ["pos"], "right_")
     config = BiSOFollowerConfig(
-        left_arm_config=SOFollowerConfig(port="unused"),
-        right_arm_config=SOFollowerConfig(port="unused"),
+        left_arm_config=SOFollowerConfig(),
+        right_arm_config=SOFollowerConfig(),
         calibration_dir=tmp_path,
         env=_echo_env(tmp_path, "bi_so_follower", names, names),
     )
@@ -403,7 +410,7 @@ def test_mobile_base_velocities_go_through_its_wheels(tmp_path):
     motors = [f"arm_{m}" for m in SO_MOTORS] + ["base_left_wheel", "base_back_wheel", "base_right_wheel"]
     names = _names(motors, ["pos", "vel"])
     config = LeKiwiConfig(
-        port="unused", cameras={}, calibration_dir=tmp_path, env=_echo_env(tmp_path, "lekiwi", names, names)
+        cameras={}, calibration_dir=tmp_path, env=_echo_env(tmp_path, "lekiwi", names, names)
     )
     robot = make_robot_from_config(config)
     try:
@@ -423,13 +430,13 @@ def test_mobile_base_velocities_go_through_its_wheels(tmp_path):
 
 def test_mit_motors_receive_the_robot_gains(tmp_path, monkeypatch):
     monkeypatch.setattr("lerobot.motors.damiao.damiao.require_package", lambda *_, **__: None)
-    motors = list(OpenArmFollowerConfig(port="unused").motor_config)
+    motors = list(OpenArmFollowerConfig().motor_config)
     state = _names(motors, ["pos", "vel", "torque"])
     action = _names(motors, ["pos", "vel", "kp", "kd", "tau"])
     # The echo env returns the commanded gains as state, so that the test sees what the robot sent.
     state += _names(motors, ["kp", "kd"])
     config = OpenArmFollowerConfig(
-        port="unused", calibration_dir=tmp_path, env=_echo_env(tmp_path, "openarm_follower", state, action)
+        calibration_dir=tmp_path, env=_echo_env(tmp_path, "openarm_follower", state, action)
     )
     robot = make_robot_from_config(config)
     try:
@@ -443,12 +450,9 @@ def test_mit_motors_receive_the_robot_gains(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def yam(tmp_path, monkeypatch):
+def yam(monkeypatch):
     monkeypatch.setattr("lerobot.robots.yam_follower.yam_follower.require_package", lambda *_, **__: None)
-    gripper = MotorCalibration(id=7, drive_mode=0, homing_offset=0, range_min=6, range_max=350)
-    for robot_id in ("sim_left", "sim_right"):
-        (tmp_path / f"{robot_id}.json").write_text(json.dumps({"gripper": vars(gripper)}))
-    return YamFollowerConfig(port="unused", gravity_compensation=False)
+    return YamFollowerConfig(gravity_compensation=False)
 
 
 def test_two_arms_with_their_own_control_loops_step_the_env_once(tmp_path, yam):
@@ -460,14 +464,18 @@ def test_two_arms_with_their_own_control_loops_step_the_env_once(tmp_path, yam):
     action = _names(YAM_MOTORS, ["pos", "vel", "kp", "kd", "tau"], "left_") + _names(
         YAM_MOTORS, ["pos", "vel", "kp", "kd", "tau"], "right_"
     )
-    # Open grippers, within the calibrated stroke.
+    # Open grippers, within the stroke of the gripper the env declares: no calibration file is read.
     init = {"left_gripper.pos": 0.2, "right_gripper.pos": 0.2}
+    gripper = vars(MotorCalibration(id=7, drive_mode=0, homing_offset=0, range_min=6, range_max=350))
+    calibration = {"left_gripper": gripper, "right_gripper": gripper}
     config = BiYamFollowerConfig(
         left_arm_config=yam,
-        right_arm_config=replace(yam, port="other"),
+        right_arm_config=replace(yam),
         id="sim",
         calibration_dir=tmp_path,
-        env=_echo_env(tmp_path, "bi_yam_follower", state, action, fps=100, init=init),
+        env=_echo_env(
+            tmp_path, "bi_yam_follower", state, action, fps=100, init=init, calibration=calibration
+        ),
     )
     robot = make_robot_from_config(config)
     steps = []
@@ -475,6 +483,8 @@ def test_two_arms_with_their_own_control_loops_step_the_env_once(tmp_path, yam):
     robot.step = lambda: (steps.append(time.monotonic()), step())  # type: ignore[method-assign]
     try:
         assert not robot.steps_on_action
+        assert robot.robot.left_arm.calibration["gripper"].range_max == 350
+        assert not list(tmp_path.glob("*.json"))
         robot.connect()
         # Both arms' control loops run at 100 Hz; the env steps at its 100 Hz, not once per arm.
         start = len(steps)
@@ -497,7 +507,6 @@ def test_a_robot_still_needs_its_calibration(tmp_path, yam):
 
     names = _names(YAM_MOTORS, ["pos", "vel", "torque"])
     config = YamFollowerRobotConfig(
-        port="unused",
         id="uncalibrated",
         calibration_dir=tmp_path,
         env=_echo_env(tmp_path, "yam_follower", names, names),
@@ -571,8 +580,8 @@ def test_a_bimanual_arm_disconnecting_first_hands_the_env_clock_over(tmp_path, m
     ]
     action = [*_names(MOTOR_NAMES, mit, "left_"), *_names(MOTOR_NAMES, mit, "right_")]
     config = BiMetalFollowerConfig(
-        left_arm_config=MetalFollowerConfig(port="can0", gravity_compensation=False),
-        right_arm_config=MetalFollowerConfig(port="can1", gravity_compensation=False),
+        left_arm_config=MetalFollowerConfig(gravity_compensation=False),
+        right_arm_config=MetalFollowerConfig(gravity_compensation=False),
         env=_echo_env(tmp_path, "bi_metal_follower", state, action, fps=100),
     )
     robot = make_robot_from_config(config)
@@ -622,7 +631,7 @@ def test_a_client_runs_with_its_host_in_the_env(tmp_path):
     names = _names(motors, ["pos", "vel"])
     # A LeKiwi env: the client reaches it through LeKiwi's host, as on the robot.
     env = _echo_env(tmp_path, "lekiwi", names, names, cameras=("front",))
-    robot = make_robot_from_config(LeKiwiClientConfig(remote_ip="unused", cameras={}, env=env))
+    robot = make_robot_from_config(LeKiwiClientConfig(cameras={}, env=env))
     try:
         assert robot.robot_type == "lekiwi_client"
         robot.connect()
@@ -650,7 +659,7 @@ def test_a_robot_with_its_own_sdk_client_runs_under_it(tmp_path):
     )
     state = [*(f"{joint}.pos" for joint in ASIMOV_JOINTS), *imu, "vx", "vy", "vyaw"]
     env = _echo_env(tmp_path, "asimov", state, ["vx", "vy", "vyaw"], fps=50, init={"imu.quat.w": 1.0})
-    robot = make_robot_from_config(AsimovConfig(host="127.0.0.1", max_linear_velocity=0.3, env=env))
+    robot = make_robot_from_config(AsimovConfig(max_linear_velocity=0.3, env=env))
     try:
         robot.connect()
         # The SDK client clamps the command to the robot's limits and holds it, as on hardware.

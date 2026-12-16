@@ -200,6 +200,7 @@ class _Swap:
                 if (id(value), prefix) not in self.twins:
                     port = self.ports.setdefault(prefix, SimPort(self, prefix))
                     self.twins[id(value), prefix] = (twin.make(value, port, obj), twin)
+                    self._calibrate(robot, prefix)
                 if isinstance(obj, (dict, list)):
                     obj[key] = self.twins[id(value), prefix][0]
                 else:
@@ -215,23 +216,34 @@ class _Swap:
             ):
                 self(value, robot, prefix)
 
+    def _calibrate(self, robot: Robot, prefix: str) -> None:
+        """Give `robot` the calibration the env declares for it, in place of the one from its calibration file."""
+        calibration = {
+            name.removeprefix(prefix): values
+            for name, values in self.sim.env_calibration.items()
+            if name.startswith(prefix)
+        }
+        if calibration:
+            robot.calibration = calibration
+
 
 def _check_calibration(robot: Robot, name: str) -> None:
     if not robot.is_calibrated:
         raise ValueError(
-            f"{name} reads its calibration in simulation too, as on hardware: none at {robot.calibration_fpath}"
+            f"{name} needs a calibration in simulation too: the env declares none (`calibration` in its sim "
+            f"settings), and there is no calibration file at {robot.calibration_fpath}"
         )
 
 
 def simulate(config: RobotConfig, sim: SimRobot) -> tuple[Robot, bool]:
     """Build the robot of `config` on `sim`'s env, and return it with whether the env steps on `send_action`."""
-    from ..utils import make_robot_from_config
+    from ..utils import _make_robot
 
     if getattr(config, "cameras", None):
         raise ValueError(
             f"The env provides the cameras of a simulated {config.type}: leave --robot.cameras empty"
         )
-    robot = make_robot_from_config(config)
+    robot = _make_robot(config)
     swap = _Swap(sim)
     try:
         swap(robot, robot)

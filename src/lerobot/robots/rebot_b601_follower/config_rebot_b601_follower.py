@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 from lerobot.cameras import CameraConfig
 
-from ..config import RobotConfig
+from ..config import RobotConfig, hardware_address
 from .motor_family import MOTOR_PROFILES, ArmControlMode, GripperControlMode, MotorFamily
 
 
@@ -27,7 +27,7 @@ class RebotB601FollowerConfig:
     """Configuration shared by the Damiao and RobStride B601 follower arms."""
 
     # Serial device or native CAN channel.
-    port: str
+    port: str | None = hardware_address()
 
     # Motor family: "dm" or "rs".
     motor_family: MotorFamily = MotorFamily.DM

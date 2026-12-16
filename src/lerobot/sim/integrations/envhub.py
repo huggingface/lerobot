@@ -42,6 +42,7 @@ _DEFAULTS: dict[str, Any] = {
     "action_names": [],
     "robot_type": "",
     "features": {},
+    "calibration": None,
 }
 
 

@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import abc
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args, get_type_hints
 
@@ -97,3 +97,13 @@ class RobotConfig(draccus.ChoiceRegistry, abc.ABC):
     @property
     def type(self) -> str:
         return self.get_choice_name(self.__class__)
+
+
+def hardware_address() -> Any:
+    """A robot's address on its hardware, such as its port: needed to connect to the hardware, not in simulation.
+
+    Declare it as `port: str | None = hardware_address()`. `make_robot_from_config` refuses to build the real robot
+    while it is unset. A simulated robot (`--robot.env.*`) runs without it, since its env takes the place of the
+    hardware.
+    """
+    return field(default=None, metadata={"hardware_address": True})
