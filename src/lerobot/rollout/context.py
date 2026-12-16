@@ -133,9 +133,9 @@ def _validate_trained_rtc_rollout_config(policy_config, inference_config: RTCInf
 
 
 def _align_to_checkpoint_order(
-    features: dict[str, type | tuple], policy_action_names: list[str] | None, *, what: str
+    features: dict[str, type | tuple], checkpoint_order: list[str] | None, *, what: str
 ) -> dict[str, type | tuple]:
-    """Order ``features`` so its motor entries follow the checkpoint's joint order.
+    """Order ``features`` so its motor entries follow ``checkpoint_order``.
 
     One rule for both sides: the policy emits and consumes tensors in the order it was
     trained on, so whichever dict is about to be flattened into a tensor has to match it.
@@ -147,21 +147,21 @@ def _align_to_checkpoint_order(
     the only meaningful one. ``what`` names the side being aligned, so the warning says
     which of the two reordered.
     """
-    if not policy_action_names:
+    if not checkpoint_order:
         return features
 
     motor_names = [name for name, feature in features.items() if not isinstance(feature, tuple)]
-    if set(motor_names) != set(policy_action_names) or motor_names == policy_action_names:
+    if set(motor_names) != set(checkpoint_order) or motor_names == checkpoint_order:
         return features
 
     logger.warning(
         "Robot %s order %s differs from checkpoint joint order %s; reordering %s",
         what,
         motor_names,
-        policy_action_names,
+        checkpoint_order,
         what,
     )
-    reordered = {name: features[name] for name in policy_action_names}
+    reordered = {name: features[name] for name in checkpoint_order}
     reordered.update({name: feature for name, feature in features.items() if name not in reordered})
     return reordered
 
@@ -169,8 +169,9 @@ def _align_to_checkpoint_order(
 def _assert_state_matches_action_order(dataset_features: dict, ordered_action_keys: list[str]) -> None:
     """Reject a state layout that is a permutation of the action dispatch order.
 
-    ``send_next_action`` labels the action tensor positionally with ``ordered_action_keys``,
-    so a permuted ``observation.state`` commands every joint with another joint's value.
+    Only for a checkpoint without ``state_feature_names``: its relative actions anchor action
+    dim ``i`` on state dim ``i``, so a permuted ``observation.state`` commands every joint with
+    another joint's value.
     Differing *sets* are legitimate (extra ``.vel`` channels, an uncommanded base) and pass.
     """
     state_ft = dataset_features.get(OBS_STATE)
@@ -580,14 +581,18 @@ def build_rollout_context(
             if isinstance(v, tuple) or (v is float and (keep_all or k.endswith((".pos", ".vel"))))
         }
         policy_action_names = getattr(policy_config, "action_feature_names", None)
-        checkpoint_order = list(policy_action_names) if policy_action_names else None
+        policy_state_names = getattr(policy_config, "state_feature_names", None)
+        action_order = list(policy_action_names) if policy_action_names else None
+        # Without state names (older checkpoints), the state follows the action order: their
+        # relative actions pair state and action dims by index.
+        state_order = list(policy_state_names) if policy_state_names else action_order
         observation_features_hw = _align_to_checkpoint_order(
-            observation_features_hw, checkpoint_order, what="state"
+            observation_features_hw, state_order, what="state"
         )
         action_features_hw = {
             k: v for k, v in robot.action_features.items() if keep_all or k.endswith((".pos", ".vel"))
         }
-        action_features_hw = _align_to_checkpoint_order(action_features_hw, checkpoint_order, what="action")
+        action_features_hw = _align_to_checkpoint_order(action_features_hw, action_order, what="action")
 
         dataset_features = _aggregate_rollout_features(
             processors,
@@ -598,7 +603,8 @@ def build_rollout_context(
         hw_features = hw_to_dataset_features(observation_features_hw, "observation")
         # ``action_features_hw`` is already in checkpoint order, so it *is* the dispatch order.
         ordered_action_keys = list(action_features_hw)
-        _assert_state_matches_action_order(dataset_features, ordered_action_keys)
+        if not policy_state_names:
+            _assert_state_matches_action_order(dataset_features, ordered_action_keys)
 
         # Validate visual features if no rename_map is active
         rename_map = cfg.rename_map

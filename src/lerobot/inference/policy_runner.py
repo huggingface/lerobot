@@ -187,13 +187,16 @@ class PolicyRunner:
         if checkpoint_names and tuple(checkpoint_names) != action.names:
             raise ValueError("Canonical action component order differs from checkpoint action_feature_names.")
         state = next((feature for feature in self.capabilities.features if feature.name == OBS_STATE), None)
-        if (
-            state is not None
-            and state.names
-            and action.names
-            and set(state.names) == set(action.names)
-            and state.names != action.names
-        ):
+        if state is None or not state.names:
+            return
+        checkpoint_state_names = getattr(self.policy.config, "state_feature_names", None)
+        if checkpoint_state_names:
+            if tuple(checkpoint_state_names) != state.names:
+                raise ValueError(
+                    "Canonical state component order differs from checkpoint state_feature_names."
+                )
+        # Without state names, relative actions anchor action dim i on state dim i.
+        elif action.names and set(state.names) == set(action.names) and state.names != action.names:
             raise ValueError("State and action component order must be aligned.")
 
     def _batch(self, observation: ObservationSnapshot) -> dict[str, Any]:
