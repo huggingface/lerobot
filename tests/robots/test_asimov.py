@@ -303,7 +303,7 @@ def test_actions_convert_units_and_return_sdk_command(setup_robot, caplog):
         sent = robot.send_action(action)
         robot.send_action(action)
     # Report clamping once without flooding the control loop's logs.
-    assert [record.message.startswith("Asimov clamped") for record in caplog.records] == [True]
+    assert sum(record.message.startswith("Asimov clamped") for record in caplog.records) == 1
     assert sent == pytest.approx({"x.vel": 0.3, "y.vel": -0.2, "theta.vel": 40.0})
     env.client.set_velocity.assert_any_call(
         vx=0.9,
