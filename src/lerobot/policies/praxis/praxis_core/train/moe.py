@@ -1,12 +1,10 @@
-# Vendored from runwayml/praxis-1-oss at commit 8dad1a4, original path praxis/train/moe.py.
-# Import paths are rewritten to the LeRobot package; the class PraxisPolicy of praxis.model
-# is renamed PraxisModel here. Keep this file in sync with the upstream file.
+# Adapted from runwayml/praxis-1-oss at commit 8dad1a4, original path praxis/train/moe.py.
 """Load balance of the mixture-of-experts layers during fine-tuning.
 
 The router of each MoE layer picks ``top_k`` experts per token. Two terms keep
 the load of the experts balanced. Both follow the original training code.
 
-* The routing bias (``expert_bias``) changes after each optimizer step. Each
+* The routing bias (``e_score_correction_bias``) changes after each optimizer step. Each
   layer counts how often the router picked each expert during the step, over
   all micro-steps and all ranks. The target count of an expert is
   ``tokens * top_k / num_experts``. The bias of an expert below the target
@@ -28,11 +26,14 @@ it records nothing.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
-from ..layers import MoEFeedForward
+if TYPE_CHECKING:
+    from transformers.models.praxis.modeling_praxis import PraxisTopkRouter
 
 __all__ = [
     "RoutingStats",
@@ -94,7 +95,10 @@ class RoutingStats:
         self.counts: Tensor | None = None
         self.tokens = 0
 
-    def __call__(self, layer: MoEFeedForward, logits: Tensor, top_idx: Tensor) -> None:
+    def __call__(
+        self, layer: PraxisTopkRouter, _inputs: tuple, output: tuple[Tensor, Tensor, Tensor]
+    ) -> None:
+        logits, _, top_idx = output
         if not layer.training:
             return
         first_pass = torch._C._current_graph_task_id() == -1
@@ -111,24 +115,27 @@ class RoutingStats:
             self.tokens += int(top_idx.shape[0])
 
 
-def track_routing(model: nn.Module, seq_balance: bool, unbiased_picks: bool) -> list[MoEFeedForward]:
+def track_routing(model: nn.Module, seq_balance: bool, unbiased_picks: bool) -> list[PraxisTopkRouter]:
     """Install a ``RoutingStats`` hook on each MoE layer of ``model``.
 
     Return the MoE layers in module order (encoder before decoder, block
     order).
     """
-    layers = [m for m in model.modules() if isinstance(m, MoEFeedForward)]
+    from transformers.models.praxis.modeling_praxis import PraxisTopkRouter
+
+    layers = [m for m in model.modules() if isinstance(m, PraxisTopkRouter)]
     for layer in layers:
         layer.routing_hook = RoutingStats(seq_balance, unbiased_picks)
+        layer.register_forward_hook(layer.routing_hook)
     return layers
 
 
-def _stats(layer: MoEFeedForward) -> RoutingStats | None:
-    hook = layer.routing_hook
+def _stats(layer: PraxisTopkRouter) -> RoutingStats | None:
+    hook = getattr(layer, "routing_hook", None)
     return hook if isinstance(hook, RoutingStats) else None
 
 
-def take_sequence_balance_losses(layers: list[MoEFeedForward]) -> list[Tensor]:
+def take_sequence_balance_losses(layers: list[PraxisTopkRouter]) -> list[Tensor]:
     """Return the stored sequence balance losses in layer order and clear them."""
     losses = []
     for layer in layers:
@@ -149,12 +156,10 @@ def update_expert_biases(model: nn.Module, speed: float, group: dist.ProcessGrou
     without tokens in the step keeps its bias. ``speed`` 0 only clears the
     counts.
     """
-    pairs = [
-        (m, st) for m in model.modules() if isinstance(m, MoEFeedForward) and (st := _stats(m)) is not None
-    ]
+    pairs = [(m, st) for m in model.modules() if (st := _stats(m)) is not None]
     if not pairs:
         return
-    device = pairs[0][0].expert_bias.device
+    device = pairs[0][0].e_score_correction_bias.device
     rows = []
     for layer, st in pairs:
         counts = st.counts
@@ -175,4 +180,4 @@ def update_expert_biases(model: nn.Module, speed: float, group: dist.ProcessGrou
         target = total * layer.top_k / layer.num_experts
         under = (counts < target).float()
         over = (counts > target).float()
-        layer.expert_bias.add_((under - over) * speed)
+        layer.e_score_correction_bias.add_((under - over) * speed)

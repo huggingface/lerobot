@@ -36,7 +36,7 @@ from lerobot.policies.factory import make_pre_post_processors
 from lerobot.policies.praxis.configuration_praxis import PraxisConfig
 from lerobot.policies.praxis.praxis_core import single_arm as sa
 from lerobot.policies.praxis.praxis_core.checkpoint import CheckpointError, model_variant
-from lerobot.policies.praxis.praxis_core.model import SamplerSettings
+from lerobot.policies.praxis.praxis_core.sampler import SamplerSettings
 from lerobot.policies.praxis.processor_praxis import PraxisTileViewsProcessorStep, tile_views
 
 from .tiny_model import tiny_lerobot_config

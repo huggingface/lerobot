@@ -34,7 +34,6 @@ from collections.abc import Mapping
 import torch
 from torch import Tensor, nn
 
-from .action_expert import ActionExpert
 from .single_arm import ACTION_DIM as ACTION_DIM, GRIP_DIMS, Q99_DIMS as _Q99_DIMS, VIEWS
 
 # The geometry of the rig comes from praxis.single_arm, the serve path of the
@@ -59,7 +58,7 @@ ACTION_FORMULA = (
 )
 PROPRIO_FORMULA = "(p - mean) / max(std, 1e-6) on all dims"
 #: The init std of the output head.
-HEAD_INIT_STD = ActionExpert.HEAD_INIT_STD
+HEAD_INIT_STD = 1e-3
 
 _NORM_VECTORS = ("action_q01", "action_q99", "proprio_mean", "proprio_std")
 

@@ -1,124 +1,38 @@
-# Vendored from runwayml/praxis-1-oss at commit 8dad1a4, original path praxis/sampler.py.
-# Import paths are rewritten to the LeRobot package; the class PraxisPolicy of praxis.model
-# is renamed PraxisModel here. Keep this file in sync with the upstream file.
-"""Timestep grids, guidance and noise of the reverse-flow sampler.
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
-The sampler moves a noise sample from t = 1 to t = 0 along the predicted
-velocity field (:meth:`praxis.model.PraxisModel.sample_window_joint`). This
-module holds no neural network code.
-
-Conventions:
-
-* Noising is ``x_t = (1 - t) * x0 + t * eps``. The models predict the
-  velocity ``v = eps - x0``.
-* One Euler step is ``x + dt * v`` with ``dt = t_next - t_cur``. ``dt`` is
-  negative.
-* The window sampler draws its noise with :func:`seeded_normal` on the CPU
-  and steps on the float64 grid of :func:`window_time_grid`.
-* :func:`sampler_timesteps`, :func:`action_substep_grid` and
-  :func:`sampler_num_evals` validate the sampler settings of a server
-  session.
-"""
+"""Seeded window sampling and asynchronous video precomputation for Praxis."""
 
 from __future__ import annotations
 
-import logging
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
+from torch import Tensor
 
-SOLVERS: tuple[str, ...] = ("euler", "heun")
+from .vae import from_policy_latent, to_policy_latent
 
-
-def sampler_timesteps(num_steps: int, t_shift: float = 1.0) -> torch.Tensor:
-    """Return the descending float32 grid ``(num_steps + 1,)`` from 1 to 0.
-
-    The grid is ``u = linspace(1, 0, num_steps + 1)`` warped by the flow shift
-    ``t = s * u / (1 + (s - 1) * u)``. ``s = 1`` returns ``u`` unchanged. The
-    end points are exactly 1 and 0 for every ``s``.
-    """
-    num_steps = int(num_steps)
-    if num_steps < 1:
-        raise ValueError(f"num_steps must be >= 1, got {num_steps}")
-    s = float(t_shift)
-    if not (math.isfinite(s) and s > 0.0):
-        raise ValueError(f"t_shift must be a finite float > 0, got {t_shift!r}")
-    u = torch.linspace(1.0, 0.0, num_steps + 1)
-    if s == 1.0:
-        return u
-    return s * u / (1.0 + (s - 1.0) * u)
+if TYPE_CHECKING:
+    from transformers import PraxisForConditionalGeneration
+    from transformers.models.praxis.modeling_praxis import PraxisModelOutput
 
 
-def action_substep_grid(
-    num_steps: int, action_steps: int | None, t_shift: float = 1.0
-) -> tuple[int, torch.Tensor]:
-    """Return ``(m, ts)`` for expert-only sub-steps.
-
-    The expert takes ``m = action_steps // num_steps`` Euler steps per backbone
-    step on the finer grid ``ts = sampler_timesteps(action_steps, t_shift)``.
-    The sub-steps read the taps of one backbone call again. ``action_steps``
-    ``None`` or equal to ``num_steps`` gives ``m = 1`` (the joint sampler).
-    """
-    num_steps = int(num_steps)
-    if action_steps is None or int(action_steps) == num_steps:
-        return 1, sampler_timesteps(num_steps, t_shift)
-    action_steps = int(action_steps)
-    if action_steps < num_steps or action_steps % num_steps != 0:
-        raise ValueError(f"action_steps={action_steps} must be a positive multiple of num_steps={num_steps}")
-    return action_steps // num_steps, sampler_timesteps(action_steps, t_shift)
-
-
-def sampler_num_evals(num_steps: int, solver: str = "euler", action_steps: int | None = None) -> int:
-    """Return the number of backbone calls per chunk and validate the knobs.
-
-    ``euler`` makes one call per step. ``heun`` makes a predictor call and a
-    corrector call per step. The last step to t = 0 stays Euler, so heun makes
-    ``2 * num_steps - 1`` calls. Heun refuses expert-only sub-steps.
-    """
-    if solver not in SOLVERS:
-        raise ValueError(f"solver must be one of {SOLVERS}, got {solver!r}")
-    num_steps = int(num_steps)
-    if num_steps < 1:
-        raise ValueError(f"num_steps must be >= 1, got {num_steps}")
-    if solver == "euler":
-        return num_steps
-    if action_steps is not None and int(action_steps) != num_steps:
-        raise ValueError(
-            "solver='heun' has no action_steps sub-stepping form (action_steps="
-            f"{action_steps}, num_steps={num_steps}); use solver='euler' or "
-            "action_steps == num_steps"
-        )
-    if num_steps == 1:
-        logging.getLogger(__name__).warning(
-            "solver=heun at num_steps=1 is plain euler (the final step to t=0 "
-            "takes no corrector); num_evals=1"
-        )
-    return 2 * num_steps - 1
-
-
-def guidance_combine(v_cond: torch.Tensor, v_uncond: torch.Tensor, scale: float) -> torch.Tensor:
-    """Return the guided velocity ``v_u + scale * (v_c - v_u)`` in float32.
-
-    ``scale == 1.0`` returns ``v_cond`` itself, with no cast and no
-    arithmetic, so a sampler without guidance keeps its exact bits.
-    """
-    if float(scale) == 1.0:
-        return v_cond
-    return v_uncond.float() + float(scale) * (v_cond.float() - v_uncond.float())
-
-
-def check_guidance(cfg_scale: float, cfg_video_scale: float) -> bool:
-    """Validate the two guidance scales. Return True if guidance is on.
-
-    Guidance is off when both scales are 1.0. A scale must be finite and not
-    negative. A scale of 0.0 gives the unconditional velocity.
-    """
-    for name, value in (("cfg_scale", cfg_scale), ("cfg_video_scale", cfg_video_scale)):
-        v = float(value)
-        if not math.isfinite(v) or v < 0.0:
-            raise ValueError(f"{name} must be a finite float >= 0, got {value!r}")
-    return not (float(cfg_scale) == 1.0 and float(cfg_video_scale) == 1.0)
+def guidance_combine(conditional: Tensor, negative: Tensor, scale: float) -> Tensor:
+    return negative.float() + scale * (conditional.float() - negative.float())
 
 
 # ---------------------------------------------------------------------------
@@ -131,18 +45,9 @@ ACTION_SALT = 1
 
 
 def window_time_grid(num_steps: int, shift: float = 1.0) -> list[float]:
-    """Return the descending grid of the window sampler as Python floats.
-
-    The grid is ``u = linspace(1, 0, num_steps + 1)`` in float64, warped by
-    ``t = s * u / (1 + (s - 1) * u)``. ``shift`` 1 keeps ``u``. The values
-    stay float64 (:func:`sampler_timesteps` rounds them to float32).
-    """
-    if num_steps < 1:
-        raise ValueError(f"num_steps must be >= 1, got {num_steps}")
-    ts = torch.linspace(1.0, 0.0, num_steps + 1, dtype=torch.float64)
-    if shift != 1.0:
-        ts = shift * ts / (1.0 + (shift - 1.0) * ts)
-    return [float(t) for t in ts]
+    """Follow the float64 Euler grid used by Transformers sample_actions."""
+    times = [step / num_steps for step in range(num_steps, -1, -1)]
+    return [shift * t / (1 + (shift - 1) * t) for t in times]
 
 
 def seeded_normal(shape: Sequence[int], seed: int, salt: int) -> torch.Tensor:
@@ -155,3 +60,141 @@ def seeded_normal(shape: Sequence[int], seed: int, salt: int) -> torch.Tensor:
     s = (int(seed) * 1000003 + int(salt)) & 0x7FFFFFFFFFFFFFFF
     gen = torch.Generator().manual_seed(s)
     return torch.randn(tuple(shape), generator=gen)
+
+
+@dataclass(frozen=True)
+class SamplerSettings:
+    num_steps: int = 2
+    t_shift: float = 12.5
+    cfg_scale: float = 1.0
+    cfg_video_scale: float = 4.0
+
+    def __post_init__(self) -> None:
+        for name in ("cfg_scale", "cfg_video_scale"):
+            scale = getattr(self, name)
+            if not math.isfinite(scale) or scale < 0:
+                raise ValueError(f"{name} must be a finite float >= 0, got {scale!r}")
+
+    @property
+    def guided(self) -> bool:
+        return self.cfg_scale != 1 or self.cfg_video_scale != 1
+
+
+@dataclass
+class TrunkPlan:
+    """Video passes saved until the latest proprioceptive state arrives."""
+
+    taps: list[tuple[PraxisModelOutput, PraxisModelOutput | None]]
+    video: Tensor | None
+    n_chunks: int
+    seed: int
+    settings: SamplerSettings
+
+
+class WindowSampler:
+    def __init__(self, model: PraxisForConditionalGeneration, settings: SamplerSettings) -> None:
+        self.model = model
+        self.settings = settings
+        model.config.num_inference_steps = settings.num_steps
+        model.config.timestep_shift = settings.t_shift
+        model.config.action_guidance_scale = settings.cfg_scale
+        model.config.video_guidance_scale = settings.cfg_video_scale
+
+    def _action_noise(self, chunks: int, seed: int) -> Tensor:
+        cfg = self.model.config
+        shape = (1, chunks * cfg.latents_per_chunk, cfg.action_expert_config.action_size)
+        return seeded_normal(shape, seed, ACTION_SALT).to(self.model.device, non_blocking=True)
+
+    def _inputs(
+        self, text: Tensor, text_uncond: Tensor | None, anchor: Tensor, cleans: list[Tensor], seed: int
+    ) -> tuple[Tensor, Tensor | None, Tensor, Tensor | None, Tensor]:
+        device, dtype = self.model.device, self.model.dtype
+        # Runway draws noise in the patched channel order, including all context chunks.
+        frames = (len(cleans) + 1) * self.model.config.latents_per_chunk
+        shape = (1, anchor.shape[1], frames, *anchor.shape[-2:])
+        noise = seeded_normal(shape, seed, VIDEO_SALT).to(device, non_blocking=True)
+        clean = from_policy_latent(torch.cat(cleans, dim=2).to(device, dtype)) if cleans else None
+        negative = text_uncond.to(device, dtype) if text_uncond is not None else None
+        return (
+            text.to(device, dtype),
+            negative,
+            from_policy_latent(anchor.to(device, dtype)),
+            clean,
+            from_policy_latent(noise),
+        )
+
+    @torch.no_grad()
+    def sample_window_joint(
+        self,
+        text: Tensor,
+        text_uncond: Tensor | None,
+        anchor: Tensor,
+        cleans: list[Tensor],
+        proprio_all: Tensor,
+        seed: int,
+        skip_last_video: bool = False,
+    ) -> tuple[Tensor | None, Tensor]:
+        text, negative, anchor, clean, noise = self._inputs(text, text_uncond, anchor, cleans, seed)
+        result = self.model.sample_actions(
+            text_embeds=text,
+            negative_text_embeds=negative,
+            anchor_latents=anchor,
+            clean_latents=clean,
+            proprio=proprio_all.reshape(1, len(cleans) + 1, -1).to(self.model.device, torch.float32),
+            video_noise=noise,
+            action_noise=self._action_noise(len(cleans) + 1, seed),
+            return_video=not skip_last_video,
+        )
+        video = to_policy_latent(result.video_latents) if result.video_latents is not None else None
+        return video, result.actions
+
+    @torch.no_grad()
+    def plan_window_joint(
+        self,
+        text: Tensor,
+        text_uncond: Tensor | None,
+        anchor: Tensor,
+        cleans: list[Tensor],
+        seed: int,
+        skip_last_video: bool = False,
+    ) -> TrunkPlan:
+        """Run just the video path while the previous action chunk is executing."""
+        text, negative, anchor, clean, video = self._inputs(text, text_uncond, anchor, cleans, seed)
+        chunks = len(cleans) + 1
+        settings = self.settings
+        steps = window_time_grid(settings.num_steps, settings.t_shift)
+        taps = []
+        for time, next_time in zip(steps[:-1], steps[1:], strict=True):
+            decode = not skip_last_video or next_time > 0
+            timestep = torch.full((1, chunks), time, dtype=self.model.dtype, device=anchor.device)
+            args = (anchor, video.to(self.model.dtype), timestep, clean)
+            cond = self.model.model(text, *args, decode=decode)
+            guide_video = decode and settings.cfg_video_scale != 1
+            guide_action = settings.cfg_scale != 1
+            other = None
+            if negative is not None and (guide_video or guide_action):
+                other = self.model.model(negative, *args, decode=guide_video)
+            if decode:
+                velocity = cond.video_velocity.float()
+                if guide_video and other is not None:
+                    velocity = guidance_combine(velocity, other.video_velocity, settings.cfg_video_scale)
+                video = video + (next_time - time) * velocity
+            taps.append((cond, other if guide_action else None))
+        last = (
+            None if skip_last_video else to_policy_latent(video[:, :, -self.model.config.latents_per_chunk :])
+        )
+        return TrunkPlan(taps, last, chunks, seed, settings)
+
+    @torch.no_grad()
+    def finish_window_joint(self, plan: TrunkPlan, proprio_all: Tensor) -> tuple[Tensor | None, Tensor]:
+        actions = self._action_noise(plan.n_chunks, plan.seed)
+        proprio = proprio_all.reshape(1, plan.n_chunks, -1).to(actions.device, torch.float32)
+        steps = window_time_grid(plan.settings.num_steps, plan.settings.t_shift)
+        for (cond, other), time, next_time in zip(plan.taps, steps[:-1], steps[1:], strict=True):
+            timestep = torch.full((1, plan.n_chunks), time, device=actions.device, dtype=torch.float32)
+            velocity = self.model.action_expert(actions, timestep, proprio, cond).float()
+            if other is not None:
+                uncond = self.model.action_expert(actions, timestep, proprio, other)
+                velocity = guidance_combine(velocity, uncond, plan.settings.cfg_scale)
+            actions = actions + (next_time - time) * velocity
+        return plan.video, actions[:, -self.model.config.latents_per_chunk :]

@@ -48,6 +48,7 @@ import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import load_file, save_file
 
+from lerobot.policies.praxis.configuration_praxis import ATTENTION_BACKENDS
 from lerobot.policies.praxis.praxis_core import rig
 from lerobot.policies.praxis.praxis_core.checkpoint import (
     BASE_HEAD_TENSORS,
@@ -58,7 +59,7 @@ from lerobot.policies.praxis.praxis_core.checkpoint import (
     validate_config,
     weight_map,
 )
-from lerobot.policies.praxis.praxis_core.model import PraxisModel
+from lerobot.policies.praxis.praxis_core.model import transformers_config
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from convert_checkpoint import build_config, read_checksums, write_checksums  # noqa: E402
@@ -136,8 +137,11 @@ def init_heads(
     new = {k: v.to(torch.bfloat16).contiguous() for k, v in new.items()}
     # Every tensor of the model must come from the base or the heads, with the heads' shapes right.
     with torch.device("meta"):
-        model = PraxisModel.from_config(cfg)
-    expected = model.state_dict()
+        from transformers import PraxisForConditionalGeneration
+        from transformers.core_model_loading import revert_weight_conversion
+
+        model = PraxisForConditionalGeneration(transformers_config(cfg))
+        expected = revert_weight_conversion(model, model.state_dict())
     missing = sorted(set(expected) - set(names) - set(new))
     unexpected = sorted((set(names) | set(new)) - set(expected))
     if missing or unexpected:
@@ -193,7 +197,7 @@ def main() -> None:
     parser.add_argument("--device", default="cuda", help="the device written into the config")
     parser.add_argument("--exterior-image-key", default="observation.images.exterior")
     parser.add_argument("--wrist-image-key", default="observation.images.wrist")
-    parser.add_argument("--attention-backend", default=None, choices=("auto", "flash", "triton", "eager"))
+    parser.add_argument("--attention-backend", default=None, choices=ATTENTION_BACKENDS)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     overrides = {
