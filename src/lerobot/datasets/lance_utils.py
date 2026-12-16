@@ -33,7 +33,6 @@ import multiprocessing
 import os
 import re
 import shutil
-import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -295,11 +294,6 @@ def _storage_options(
     return options
 
 
-def _is_hub_git_uri(uri: str) -> bool:
-    """True for Hub Git repository URIs (e.g. ``hf://datasets/...``), not mutable object stores."""
-    return StorageLocation.parse(uri).kind in (LocationKind.HF_DATASET, LocationKind.HF_OTHER)
-
-
 def _connect(
     db_uri: str,
     storage_options: dict[str, str] | None,
@@ -359,7 +353,7 @@ def _materialize_meta(db, local_root: Path, *, table=None) -> None:
     if table is None:
         table = _open_meta_table(db)
 
-    tmp_dir = local_root / f"meta.tmp-{os.getpid()}-{threading.get_ident()}"
+    tmp_dir = local_root / f"meta.tmp-{os.getpid()}"
     try:
         tmp_resolved = tmp_dir.resolve()
         for batch in table.search().select(["path", "data"]).to_batches():
@@ -435,9 +429,9 @@ def resolve_lance_root(
     force_cache_sync: bool = False,
 ) -> tuple[str, Path]:
     """Resolve a Lance dataset to its connect URI and the local root holding ``meta/``"""
+    db_uri = resolve_lance_uri(repo_id, root)
     if root is not None and is_remote_uri(root):
-        db_uri = str(root).rstrip("/")
-        if _is_hub_git_uri(db_uri):
+        if StorageLocation.parse(db_uri).kind in (LocationKind.HF_DATASET, LocationKind.HF_OTHER):
             local_root = _remote_cache_root(db_uri, storage_options, revision)
             if force_cache_sync:
                 shutil.rmtree(local_root / "meta", ignore_errors=True)
@@ -456,13 +450,7 @@ def resolve_lance_root(
             _materialize_meta(db, local_root, table=table)
         return db_uri, local_root
     if root is not None:
-        root_path = Path(root)
-    elif repo_id is not None:
-        root_path = HF_LEROBOT_HOME / repo_id
-    else:
-        raise ValueError("Either repo_id or root must be provided to locate a lance dataset.")
-    if (root_path / f"{FRAMES_TABLE}.lance").exists():
-        return str(root_path), root_path
+        return db_uri, Path(root)
     if repo_id is not None:
-        return hf_dataset_uri(repo_id), root_path
-    raise FileNotFoundError(f"No '{FRAMES_TABLE}.lance' table under {root_path}.")
+        return db_uri, HF_LEROBOT_HOME / repo_id
+    raise ValueError("Either repo_id or root must be provided to locate a lance dataset.")

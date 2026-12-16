@@ -54,9 +54,9 @@ from .dataset_reader import BaseDatasetReader
 from .depth_utils import dequantize_depth
 from .feature_utils import check_delta_timestamps, get_delta_indices
 
-# Re-exported: storage.py resolves localize_root on this module; the others are
-# this format's public helpers (converters, DataLoader worker context).
-from .lance_utils import (  # noqa: F401
+# Re-exported: storage.py resolves localize_root on this module; build_video_byte_index
+# and lance_mp_context are this format's public helpers (converters, DataLoader worker context).
+from .lance_utils import (
     _OPEN_PROBE_BYTES,
     _RANGE_SLACK,
     FRAMES_TABLE,
@@ -68,10 +68,9 @@ from .lance_utils import (  # noqa: F401
     _RangeReader,
     _SparseBlobSource,
     _VideoDecoderLRU,
-    build_video_byte_index,
-    lance_mp_context,
-    localize_root,
-    resolve_lance_root,
+    build_video_byte_index,  # noqa: F401
+    lance_mp_context,  # noqa: F401
+    localize_root,  # noqa: F401
     resolve_lance_uri,
     to_lance_column,
 )
