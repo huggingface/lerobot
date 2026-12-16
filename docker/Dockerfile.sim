@@ -21,8 +21,6 @@
 ARG SIM=libero
 # With SIM=envhub, the image an EnvHub repository builds from its own envhub.Dockerfile, if it has one.
 ARG ENVHUB_IMAGE=
-# Set by BuildKit: the RoboWild stage selects its arm64 variant with it.
-ARG TARGETARCH
 
 # ---------------------------------------------------------------------------- shared base
 # Plain Ubuntu: the NVIDIA container runtime mounts the host driver (EGL, Vulkan, CUDA) into any image. A
@@ -206,7 +204,7 @@ RUN git clone https://github.com/NVlabs/RoboLab.git ~/robolab \
     && uv pip install --no-cache -e ~/robolab
 
 # ---------------------------------------------------------------------------- RoboWild
-FROM base AS robowild_deps
+FROM base AS robowild_native
 # Isaac Sim's Kit renders through X and OpenGL libraries the base lacks; RoboWild's assets are git LFS objects.
 USER root
 RUN apt-get update \
@@ -225,20 +223,14 @@ RUN GIT_LFS_SKIP_SMUDGE=1 git clone https://huggingface.co/datasets/xlangai/Robo
     && git -C ${ASSETS_DIR} checkout ${ROBOWILD_ASSETS_REVISION} \
     && git -C ${ASSETS_DIR} lfs install --local && git -C ${ASSETS_DIR} lfs pull \
     && rm -rf ${ASSETS_DIR}/.git
-# RoboWild's own dependencies, pinned. topoly (task 28-02's knot check) has no arm64 wheel.
+# RoboWild's own dependencies, pinned.
 ARG ROBOWILD_SHA=46ecbc348ae44e5399480493577f460fafdc24a8
 RUN git clone https://github.com/xlang-ai/RoboWild.git ~/robowild \
     && git -C ~/robowild checkout ${ROBOWILD_SHA} \
     && rm -rf ~/robowild/.git \
     && uv pip install --no-cache "pydantic==2.11.10" "psutil==5.9.8" "python-dotenv==1.2.4" "pyyaml==6.0.3" \
-         "topoly==1.1.0; platform_machine == 'x86_64'" \
+         "topoly==1.1.0" \
     && uv pip install --no-cache --no-deps -e ~/robowild/source/robowild
-
-FROM robowild_deps AS robowild_amd64
-# On arm64, Isaac Sim needs OpenMP loaded first and checks LD_PRELOAD for it.
-FROM robowild_deps AS robowild_arm64
-ENV LD_PRELOAD=/lib/aarch64-linux-gnu/libgomp.so.1
-FROM robowild_${TARGETARCH} AS robowild_native
 
 # ---------------------------------------------------------------------------- RoboMME
 FROM base AS robomme_native
