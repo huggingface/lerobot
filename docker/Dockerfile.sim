@@ -119,6 +119,20 @@ FROM base AS metaworld_native
 # MuJoCo 3.17 changed the equality-constraint data layout, which metaworld 3.0.0's mocap welds assume.
 RUN uv pip install "metaworld==3.0.0" "mujoco==3.15.0"
 
+# ---------------------------------------------------------------------------- ABC
+FROM base AS abc_native
+# abc_sim (Apache-2.0) at the abc-rigor commit Ora pins, with the physics and IK versions of Ora's abc-sim env.
+# Editable: abc_sim reads its scenes and assets from the checkout (its wheel ships no scene files).
+ARG ABC_RIGOR_SHA=254140d84269579b9fda112be17b36b846449931
+RUN git clone https://github.com/Tonghe-Zhang/abc-rigor.git ~/abc-rigor \
+    && git -C ~/abc-rigor checkout ${ABC_RIGOR_SHA} \
+    && rm -rf ~/abc-rigor/.git \
+    && uv pip install --no-cache "mujoco==4.0.1" "mink==1.3.0" "daqp==0.12.0" "qpsolvers==4.13.0" "tyro==1.0.16" \
+    && uv pip install --no-cache --no-deps -e ~/abc-rigor/abc_sim
+# The 37 simulator asset packages (640 MB; CC BY 4.0, CC0, MIT and Apache-2.0, see docs/source/abc.mdx), each
+# checked against the sha256 in the commit's abc_sim/models/assets_manifest.json.
+RUN python ~/abc-rigor/prepare.py --sim
+
 # ---------------------------------------------------------------------------- EnvHub
 # Any EnvHub Space (user/repo[@revision][:env.py]), from the `envhub` build context that
 # `lerobot-env-server --envhub=... --docker=true` downloads on the host. Each layer is rebuilt only when the files it
@@ -401,6 +415,7 @@ import lerobot.scripts.lerobot_env_server; import lerobot.sim.integrations.$modu
 # Simulators with their own torch import environment dependencies lazily; import those here. A build has
 # no GPU driver, so RoboTwin's planner (CuRobo's motion generator) is only importable at runtime.
 RUN case "${SIM}" in \
+        abc) python -c "import lerobot.sim.integrations.abc, abc_sim, mink; abc_sim.resolve_task('put_relative')" ;; \
         robolab) python -c "import lerobot.env_server.server, lerobot.sim.integrations.robolab, robolab.constants, isaacsim" ;; \
         robomme) python -c "import lerobot.env_server.server, scipy.sparse, trimesh, mani_skill.utils.common" ;; \
         robotwin) python -c "import lerobot.env_server.server, warp, sapien.core, mplib, toppra, open3d, cv2, \

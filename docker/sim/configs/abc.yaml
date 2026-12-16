@@ -1,0 +1,10 @@
+# Settings left out (fps, control_mode, semantics, component names) come from the integration's sim_settings().
+deployment: abc
+sim:
+  type: abc
+  # Empty: the 29 tasks of Ora's ABC suite, one suite each. Clients pick theirs with --env.task.
+  task: ""
+  kwargs:
+    episode_length: null
+    observation_height: 450
+    observation_width: 600

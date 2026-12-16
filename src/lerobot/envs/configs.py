@@ -777,3 +777,35 @@ class RoboLabEnvConfig(EnvConfig):
                 "observation_width": self.observation_width,
             },
         }
+
+
+@EnvConfig.register_subclass("abc")
+@dataclass
+class AbcEnvConfig(EnvConfig):
+    """ABC: 29 bimanual YAM manipulation tasks in MuJoCo, as Ora's headless ABC suite runs them.
+
+    Each task is its own suite; `task` is a comma-separated list of task names, or empty for all 29. Actions are
+    absolute end-effector poses per arm (position, two rotation-matrix columns, gripper closure) at 30 Hz; the env
+    solves inverse kinematics for them.
+
+    Requires abc_sim, MuJoCo 4.0.1 and mink, best run from the abc_native stage of docker/Dockerfile.sim.
+    Benchmark: https://github.com/amazon-far/Ora
+    """
+
+    task: str | None = None
+    fps: int = 30
+    # Steps before an episode is truncated; unset, the suite's budget (3840, or 11520 for its four long tasks).
+    episode_length: int | None = None
+    observation_height: int = 450
+    observation_width: int = 600
+
+    def sim_settings(self) -> dict[str, Any]:
+        return {
+            "type": "abc",
+            "task": self.task or "",
+            "kwargs": {
+                "episode_length": self.episode_length,
+                "observation_height": self.observation_height,
+                "observation_width": self.observation_width,
+            },
+        }
