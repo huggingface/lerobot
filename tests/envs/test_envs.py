@@ -274,6 +274,7 @@ def test_make_env_from_hub_requires_trust_remote_code():
         envhub.make_envs(hub_id, 1, False)
 
 
+@pytest.mark.hub
 @pytest.mark.parametrize(
     "hub_id",
     [
@@ -316,6 +317,7 @@ def test_make_env_from_hub_with_trust(hub_id):
     env.close()
 
 
+@pytest.mark.hub
 def test_make_env_from_hub_async():
     """Test loading hub environment with async vector environments."""
     hub_id = "lerobot/cartpole-env"

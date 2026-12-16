@@ -174,7 +174,7 @@ jobs:
           hf auth login --token "$HF_USER_TOKEN" --add-to-git-credential
           hf auth whoami
       - name: Run pytest on CPU
-        run: pytest tests -vv --maxfail=10
+        run: pytest tests --hub -vv --maxfail=10
       - name: Run end-to-end tests
         run: make test-end-to-end
 
@@ -205,7 +205,7 @@ jobs:
           hf auth login --token "$HF_USER_TOKEN" --add-to-git-credential
           hf auth whoami
       - name: Run pytest on GPU
-        run: pytest tests -vv --maxfail=10
+        run: pytest tests --hub -vv --maxfail=10
       - name: Run end-to-end tests
         run: make test-end-to-end
 
@@ -241,4 +241,4 @@ jobs:
           python -c "import torch; print(f'PyTorch CUDA available: {torch.cuda.is_available()}'); print(f'Number of GPUs: {torch.cuda.device_count()}')"
 
       - name: Run multi-GPU training tests
-        run: pytest -vv tests/training/
+        run: pytest -vv --hub tests/training/

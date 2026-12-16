@@ -19,15 +19,20 @@ import importlib.util
 import os
 import re
 import shutil
+import sys
 import tempfile
 import traceback
 from collections.abc import Iterator
 from pathlib import Path
 
 import draccus.wrappers.docstring as _draccus_docstring
+import httpx
 import pytest
 import torch
 import yaml
+from huggingface_hub import constants as hf_constants
+from huggingface_hub.errors import LocalEntryNotFoundError, OfflineModeIsEnabled
+from huggingface_hub.utils import set_client_factory
 
 from lerobot.configs.types import FeatureType, PipelineFeatureType, PolicyFeature
 from lerobot.utils.import_utils import is_package_available
@@ -94,6 +99,57 @@ def _needs_gpu(item) -> bool:
     return any(NEEDS_GPU_REASON.search(mark.kwargs.get("reason", "")) for mark in item.iter_markers("skipif"))
 
 
+# Tests run offline: the Hugging Face Hub is unreachable unless `--hub` is passed. Tests that need the Hub are
+# marked `hub` and skipped without it; Full Tests and GPU Tests pass `--hub`, which also lifts the guard for the
+# tests that only run there (they need extras Fast Tests does not install). Hub calls in other tests should use
+# local fixtures or mocks (tests/fixtures/hub.py).
+HUB_OPTION = "--hub"
+HUB_HINT = (
+    "This test reached for the Hugging Face Hub, which tests cannot do by default. Build what it needs locally "
+    f"(tests/fixtures/) or mock the call; if it really needs the Hub, mark it `@pytest.mark.hub` and run it with "
+    f"`{HUB_OPTION}`."
+)
+
+
+class HubAccessInTestsError(OfflineModeIsEnabled):
+    """Raised for any request to the Hugging Face Hub made by a test run without `--hub`."""
+
+
+def _refuse_hub_request(request: httpx.Request) -> None:
+    raise HubAccessInTestsError(f"Cannot reach {request.url}. {HUB_HINT}")
+
+
+def _go_offline(config) -> None:
+    """Put the Hub in offline mode for the whole session, as an offline user would see it."""
+    monkeypatch = pytest.MonkeyPatch()
+    config.add_cleanup(monkeypatch.undo)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")  # read by subprocesses and by libraries imported later
+    monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", True)
+    if (datasets_config := sys.modules.get("datasets.config")) is not None:
+        monkeypatch.setattr(datasets_config, "HF_HUB_OFFLINE", True)
+    # Requests that still go out (offline mode does not stop every code path) fail with the hint.
+    set_client_factory(lambda: httpx.Client(event_hooks={"request": [_refuse_hub_request]}))
+
+
+def _is_hub_error(exc: BaseException | None) -> bool:
+    """Whether `exc`, or an exception it was raised from, comes from the Hub being offline."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, (OfflineModeIsEnabled, LocalEntryNotFoundError)):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        HUB_OPTION,
+        action="store_true",
+        help="Allow Hugging Face Hub access: run the tests marked `hub` and let every test go online.",
+    )
+
+
 def _write_libero_config(config) -> None:
     """Give an installed LIBERO its default config, which it otherwise asks for on stdin when imported."""
     spec = importlib.util.find_spec("libero")
@@ -122,12 +178,22 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "gpu: run by the GPU Tests job (added to policy tests and `require_cuda` tests)"
     )
+    config.addinivalue_line(
+        "markers",
+        f"hub: needs the Hugging Face Hub; skipped unless `{HUB_OPTION}` is passed (Full Tests passes it)",
+    )
+    if not config.getoption(HUB_OPTION, default=False):
+        _go_offline(config)
     _write_libero_config(config)
 
 
 @pytest.hookimpl(tryfirst=True)  # before `-m` deselects by mark
 def pytest_collection_modifyitems(config, items):
+    skip_hub = pytest.mark.skip(reason=f"needs the Hugging Face Hub: run with `{HUB_OPTION}`")
+    run_hub = config.getoption(HUB_OPTION, default=False)
     for item in items:
+        if not run_hub and item.get_closest_marker("hub") is not None:
+            item.add_marker(skip_hub)
         if not any(mark.name in TIER_MARKS for mark in item.iter_markers()):
             item.add_marker(pytest.mark.base)
         if _needs_gpu(item):
@@ -138,6 +204,8 @@ def pytest_collection_modifyitems(config, items):
 def pytest_runtest_makereport(item, call):
     outcome = yield
     report = outcome.get_result()
+    if report.failed and call.excinfo is not None and _is_hub_error(call.excinfo.value):
+        report.sections.append(("Hugging Face Hub", HUB_HINT))
     if report.skipped and isinstance(report.longrepr, tuple) and item.get_closest_marker("gpu") is None:
         reason = report.longrepr[2]
         if NEEDS_GPU_REASON.search(reason):

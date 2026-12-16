@@ -98,7 +98,7 @@ jobs:
           uv run hf auth whoami
 
       - name: Run pytest (all extras)
-        run: uv run pytest tests -vv --maxfail=10
+        run: uv run pytest tests --hub -vv --maxfail=10
 
       - name: Run end-to-end tests
         run: uv run make test-end-to-end
@@ -162,7 +162,7 @@ jobs:
         run: docker exec -e HF_USER_TOKEN "$TEST_CONTAINER" bash -c 'hf auth login --token "$HF_USER_TOKEN" --add-to-git-credential && hf auth whoami'
       # Tests without the `gpu` mark do not use the GPU and already ran in the Full Tests job (see tests/conftest.py)
       - name: Run pytest on GPU
-        run: docker exec "$TEST_CONTAINER" pytest tests -vv --maxfail=10 -m gpu
+        run: docker exec "$TEST_CONTAINER" pytest tests --hub -vv --maxfail=10 -m gpu
       - name: Run end-to-end tests
         run: docker exec "$TEST_CONTAINER" make test-end-to-end
       - name: Remove test container and image
