@@ -16,11 +16,13 @@
 
 import logging
 from dataclasses import dataclass, field
+from typing import Literal
 
-from lerobot.streaming.episode_pool import StreamingSamplingStrategy
 from lerobot.transforms import ImageTransformsConfig
+from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
+from .types import StreamingSamplingStrategy
 from .video import DEFAULT_DEPTH_UNIT, DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT
 
 logger = logging.getLogger(__name__)
@@ -36,11 +38,15 @@ class DatasetConfig:
     # Hub repository type: "dataset" (default) or "bucket" for an HF Storage Bucket
     # (hf://buckets/). Whether a bucket needs streaming=true depends on the dataset's
     # storage format, so that is checked at load time in the dataset factory.
-    repo_type: str = "dataset"
+    repo_type: Literal["dataset", "bucket"] = "dataset"
     # Root directory for a concrete local dataset tree (e.g. 'dataset/path'). If None, local datasets are
     # looked up under $HF_LEROBOT_HOME/repo_id and Hub downloads use a revision-safe cache under $HF_LEROBOT_HOME/hub.
     # With streaming=true, an 'hf://buckets/OWNER/BUCKET' URI is also accepted and implies repo_type="bucket".
+    # With a subfolder, this is the local copy of the repository or local metadata cache and the dataset lives in root/subfolder.
     root: str | None = None
+    # Path of the dataset inside its Hub repository or Storage Bucket, for repositories or buckets that hold several datasets.
+    # Only this folder is downloaded or synced.
+    subfolder: str | None = None
     episodes: list[int] | None = None
     # Episode indices to drop (e.g. corrupt or heterogeneous ones). Applied on top of `episodes`.
     exclude_episodes: list[int] | None = None
@@ -78,10 +84,33 @@ class DatasetConfig:
     video_decoder_cache_size: int | None = None
     # Fraction of episodes held out per task for offline evaluation (0.0 = disabled).
     eval_split: float = 0.0
+    # Storage connection options (string keys and values) for Lance dataset backends.
+    # Configs are logged and saved; credential-like entries are removed in __post_init__.
+    storage_options: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
         if self.repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {self.repo_type!r}")
+        validate_dataset_subfolder(self.subfolder)
+        if self.streaming and self.storage_options is not None:
+            raise ValueError("dataset.storage_options is not supported with dataset.streaming=true.")
+        if self.storage_options and any(key.lower() == "revision" for key in self.storage_options):
+            raise ValueError(
+                "dataset.storage_options must not contain 'revision'; use dataset.revision instead."
+            )
+        if self.storage_options:
+            credential_keys = sorted(
+                key for key in self.storage_options if "token" in key.lower() or "key" in key.lower()
+            )
+            if credential_keys:
+                logger.warning(
+                    "Removing credential-like entries from dataset.storage_options (%s) because training "
+                    "configs are saved to disk. Provide these credentials through environment variables instead.",
+                    ", ".join(credential_keys),
+                )
+                self.storage_options = {
+                    key: value for key, value in self.storage_options.items() if key not in credential_keys
+                }
         if self.eval_split != 0.0 and self.streaming:
             raise ValueError(
                 "eval_split requires map-style datasets and is not supported with dataset.streaming=true."
@@ -136,18 +165,21 @@ TRACKIO_RESUME_MODES = frozenset({"allow", "must", "never"})
 class TrackioConfig:
     """Training run tracking with Trackio (https://huggingface.co/docs/trackio).
 
-    Runs are stored in a local SQLite database under `~/.cache/huggingface/trackio` and viewed with
-    `trackio show --project <project>`. Set `space_id` to sync the run to a Hugging Face Space instead.
+    On by default. Runs go to a Hugging Face Space (see `space_id`), or stay local (`trackio show`) with
+    `push_to_hub=false` or when no Space can be used.
     """
 
-    enable: bool = False
+    enable: bool = True
     # Opt in with False to duplicate checkpoint weights in Trackio; Hub uploads are configured separately.
     disable_artifact: bool = True
     project: str = "lerobot"
-    # Hugging Face Space (`user/space`) to log to instead of the local database; created if missing.
-    # Required for remote jobs (--job.target), whose local database vanishes with the pod.
+    # Hugging Face Space (`user/space`) to sync the run to, created if missing. Defaults to
+    # `$TRACKIO_SPACE_ID`, else the private `<user>/lerobot-trackio` when logged in to the Hub.
     space_id: str | None = None
+    # False keeps the run in the local database only, ignoring `$TRACKIO_SPACE_ID`. Remote jobs need True.
+    push_to_hub: bool = True
     # Whether a newly created Space is private. Ignored if the Space already exists.
+    # Defaults to True for the automatically selected <user>/lerobot-trackio Space.
     private: bool | None = None
     # Run name. Defaults to "<job_name>-<short id>", persisted in the checkpoint so resuming reattaches to it.
     run_name: str | None = None
@@ -181,10 +213,19 @@ class EvalConfig:
     recording_repo_id: str | None = None
     # Whether the pushed recording repositories should be private.
     recording_private: bool = False
+    # Cap each episode at this many steps (the env's own limit still applies when lower).
+    # For quick end-to-end checks such as CI; success rates from capped episodes are not meaningful.
+    max_episode_steps: int | None = None
 
     def __post_init__(self) -> None:
         if self.recording_repo_id is not None and not self.recording:
             raise ValueError("eval.recording_repo_id requires eval.recording=true.")
+        if self.max_episode_steps is not None and self.max_episode_steps < 1:
+            raise ValueError(f"eval.max_episode_steps must be at least 1, got {self.max_episode_steps}.")
+        if self.n_episodes < 1:
+            raise ValueError(f"eval.n_episodes must be at least 1, got {self.n_episodes}.")
+        if self.batch_size < 0:
+            raise ValueError(f"eval.batch_size must be at least 0, got {self.batch_size}.")
         if self.batch_size == 0:
             self.batch_size = self._auto_batch_size()
         if self.batch_size > self.n_episodes:
@@ -199,59 +240,6 @@ class EvalConfig:
         # Each async env worker needs ~1 core; leave headroom for main process + inference.
         by_cpu = max(1, math.floor(cpu_cores * 0.7))
         return min(by_cpu, self.n_episodes, 64)
-
-
-@dataclass
-class EMAConfig:
-    """Exponential moving average (EMA) of the policy weights.
-
-    Standard practice for diffusion-style policies (Chi et al. 2023, "Diffusion Policy", section V.D):
-    the reference implementation enables it in every config and evaluates the EMA weights. Off by
-    default here because it keeps a second full copy of the parameters in memory.
-
-    The decay follows the warmup schedule from diffusers' `EMAModel`:
-    `decay_t = 1 - (1 + t / inv_gamma) ** -power`, clamped to `[min_decay, max_decay]`.
-    The defaults mirror the reference implementation. Alternatively, set `decay` for a constant
-    decay at every step, as used by openpi for pi0/pi05 (`ema_decay=0.99`).
-    """
-
-    enable: bool = False
-    # Constant decay coefficient (openpi-style, e.g. 0.99 for pi0/pi05). When set, the warmup
-    # schedule below is bypassed and the shadow uses this decay at every step.
-    decay: float | None = None
-    # Number of optimizer steps during which the shadow stays a hard copy of the live weights.
-    update_after_step: int = 0
-    # Warmup schedule parameters (see class docstring).
-    inv_gamma: float = 1.0
-    power: float = 0.75
-    min_decay: float = 0.0
-    max_decay: float = 0.9999
-    # Evaluate the EMA weights (instead of the live ones) during periodic env eval.
-    # Offline eval-loss (--eval_steps) always uses the live weights: it runs on every rank
-    # while the EMA shadow only lives on the main process.
-    use_for_eval: bool = True
-
-    def __post_init__(self) -> None:
-        if not (0.0 <= self.min_decay <= self.max_decay <= 1.0):
-            raise ValueError(
-                "Expected 0 <= ema.min_decay <= ema.max_decay <= 1, got "
-                f"min_decay={self.min_decay} and max_decay={self.max_decay}."
-            )
-        if self.inv_gamma <= 0:
-            raise ValueError(f"ema.inv_gamma must be positive, got {self.inv_gamma}.")
-        if self.power <= 0:
-            raise ValueError(f"ema.power must be positive, got {self.power}.")
-        if self.update_after_step < 0:
-            raise ValueError(f"ema.update_after_step must be >= 0, got {self.update_after_step}.")
-        if self.decay is not None:
-            if not 0.0 <= self.decay <= 1.0:
-                raise ValueError(f"ema.decay must be in [0, 1], got {self.decay}.")
-            # Keep the literals in sync with the field defaults above.
-            if self.min_decay != 0.0 or self.max_decay != 0.9999:
-                raise ValueError(
-                    "ema.decay (constant decay) and ema.min_decay/ema.max_decay (schedule clamp) are "
-                    "mutually exclusive: set one or the other."
-                )
 
 
 @dataclass
@@ -295,7 +283,7 @@ class JobConfig:
     # List available flavors + pricing with `hf jobs hardware` command.
     target: str | None = None
     # Runtime image for the remote job (ignored for local runs).
-    image: str = "huggingface/lerobot-gpu:latest"
+    image: str = "cr.hf.co/lerobot/lerobot-images:latest-gpu"
     # Max wall-clock for the remote job as an HF Jobs duration string (e.g. "2h").
     # Defaults to "2d": We pass an explicit, generous cap instead. Set a smaller
     # value to fail fast, or a larger one for long runs.

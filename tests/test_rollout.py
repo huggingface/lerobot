@@ -23,7 +23,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -32,8 +32,12 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 # Hoisted rather than re-imported inside each test: the module-scoped `importorskip`
 # above already guards everything below it.
-from lerobot.processor import transition_to_prediction  # noqa: E402
+from lerobot.inference import SyncInferenceEngine, sync  # noqa: E402
+from lerobot.processor import make_default_processors, transition_to_prediction  # noqa: E402
+from lerobot.rollout import BaseStrategyConfig, status  # noqa: E402
+from lerobot.rollout.strategies import BaseStrategy  # noqa: E402
 from lerobot.utils.cycle_timer import CycleTimer  # noqa: E402
+from tests.interactive_helpers import _FakeEngine, _loop_ctx  # noqa: E402
 
 pytestmark = pytest.mark.dataset
 
@@ -277,7 +281,7 @@ def test_build_rollout_context_uses_resolved_device(
     # Emulate a checkpoint saved on a different host without needing that device locally.
     policy_config.device = checkpoint_device
     robot_config = MockRobotConfig(random_values=False, static_values=[0.0, 0.0, 0.0])
-    cfg = RolloutConfig(robot=robot_config, policy=policy_config, device=runtime_device)
+    cfg = RolloutConfig(robot=robot_config, policy=policy_config, device=runtime_device, tf32=None)
     robot = MockRobot(robot_config)
     policy = torch.nn.Linear(3, 3)
 
@@ -326,6 +330,7 @@ def test_local_setup_failure_releases_hardware_and_dataset(monkeypatch, tmp_path
         robot=MockRobotConfig(random_values=False, static_values=[0.0, 0.0, 0.0]),
         policy=ACTConfig(device="cpu", pretrained_path=Path("unused-checkpoint")),
         device="cpu",
+        tf32=None,
     )
     cfg.dataset = DatasetRecordConfig(repo_id="user/rollout_test", single_task="task", root=tmp_path)
     robot = MockRobot(cfg.robot)
@@ -625,6 +630,22 @@ def test_rollout_config_enforces_strategy_declarations():
 
         cfg = make(strategy=RecorderConfig(), teleop=MockTeleopConfig(), dataset=dataset)
         assert cfg.dataset.streaming_encoding is True
+        # One frame is recorded per control cycle, so the dataset runs at --fps.
+        with pytest.raises(ValueError, match="pass --dataset.fps=50"):
+            make(
+                strategy=RecorderConfig(),
+                teleop=MockTeleopConfig(),
+                dataset=DatasetRecordConfig(repo_id="user/rollout_test"),
+                fps=50,
+            )
+        # A resumed dataset keeps its own rate, so --dataset.fps is not compared.
+        make(
+            strategy=RecorderConfig(),
+            teleop=MockTeleopConfig(),
+            dataset=DatasetRecordConfig(repo_id="user/rollout_test"),
+            fps=50,
+            resume=True,
+        )
 
         # requires_streaming_encoding() is a method so it can depend on the config's fields.
         dagger = make(
@@ -635,6 +656,25 @@ def test_rollout_config_enforces_strategy_declarations():
         assert dagger.dataset.streaming_encoding is False
     finally:
         RolloutStrategyConfig.get_known_choices().pop("test_recorder")
+
+
+def test_resumed_dataset_must_record_at_fps(monkeypatch):
+    from lerobot.configs.dataset import DatasetRecordConfig
+    from lerobot.rollout import context
+
+    finalized = []
+    dataset = SimpleNamespace(fps=15, finalize=lambda: finalized.append(True))
+    monkeypatch.setattr(context.LeRobotDataset, "resume", lambda *args, **kwargs: dataset)
+    cfg = SimpleNamespace(
+        dataset=DatasetRecordConfig(repo_id="user/rollout_test"),
+        resume=True,
+        fps=30,
+        strategy=SimpleNamespace(extra_dataset_features=dict),
+    )
+    with pytest.raises(ValueError, match="pass --fps=15"):
+        context._build_rollout_dataset(cfg, SimpleNamespace(), {})
+    # The resumed dataset's writers are closed, since setup cleanup never sees it.
+    assert finalized
 
 
 def test_setup_defaults_to_starting_the_engine():
@@ -649,7 +689,11 @@ def test_setup_defaults_to_starting_the_engine():
 
     engine = MagicMock()
     ctx = SimpleNamespace(
-        runtime=SimpleNamespace(cfg=SimpleNamespace(interpolation_multiplier=2)),
+        runtime=SimpleNamespace(
+            cfg=SimpleNamespace(
+                interpolation_multiplier=2, interactive=False, status_interval_s=5, device="cpu"
+            )
+        ),
         policy=SimpleNamespace(inference=engine),
     )
     strategy = MinimalStrategy(BaseStrategyConfig())
@@ -1049,7 +1093,7 @@ def _make_loop_ctx(fps: float, multiplier: int, num_ticks: int, on_tick=None):
         processors=SimpleNamespace(
             robot_observation_processor=MagicMock(side_effect=lambda obs: obs),
             robot_action_processor=lambda pair: pair[0],
-            teleop_action_processor=lambda pair: pair[0],
+            teleop_action_processor=make_default_processors()[0],
         ),
         policy=SimpleNamespace(inference=engine),
         data=SimpleNamespace(dataset=dataset, dataset_features=_LOOP_FEATURES, ordered_action_keys=["m.pos"]),
@@ -1195,6 +1239,36 @@ def test_episodic_records_once_per_interpolation_cycle():
 
     assert dataset.add_frame.call_count == 4
     assert _recorded_actions(dataset) == [1.0, 2.0, 3.0, 4.0]
+
+
+def test_episodic_episode_ends_with_the_sim_episode():
+    from unittest.mock import PropertyMock
+
+    from lerobot.robots.sim_robot import SimRobot
+    from lerobot.rollout import EpisodicStrategyConfig
+    from lerobot.rollout.strategies import EpisodicStrategy
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=8)
+    # The sim robot's episode ends at the third action, before the loop's own time is up.
+    sim_robot = MagicMock(spec=SimRobot)
+    type(sim_robot).episode_ended = PropertyMock(side_effect=[False, False, True])
+    ctx.hardware.robot_wrapper.inner = sim_robot
+    strategy = EpisodicStrategy(EpisodicStrategyConfig())
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+
+    strategy._policy_loop(
+        ctx=ctx,
+        robot=ctx.hardware.robot_wrapper,
+        events={"exit_early": False},
+        features=_LOOP_FEATURES,
+        timer=CycleTimer(200.0, 1),
+        control_time_s=10.0,
+        dataset=dataset,
+    )
+
+    assert _recorded_actions(dataset) == [1.0, 2.0, 3.0]
 
 
 def test_dagger_continuous_records_once_per_interpolation_cycle():
@@ -1365,6 +1439,33 @@ def test_starved_engine_is_counted_through_the_real_dispatch_path(caplog):
     assert dataset.add_frame.call_count == 0
 
 
+def test_base_strategy_starts_the_next_sim_episode_with_fresh_policy_state():
+    import itertools
+    from unittest.mock import PropertyMock
+
+    from lerobot.robots.sim_robot import SimRobot
+    from lerobot.rollout import BaseStrategyConfig
+    from lerobot.rollout.strategies import BaseStrategy
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=4)
+    # The sim robot's episode ends at the second action.
+    sim_robot = MagicMock(spec=SimRobot)
+    type(sim_robot).episode_ended = PropertyMock(
+        side_effect=itertools.chain([False, True], itertools.repeat(False))
+    )
+    ctx.hardware.robot_wrapper.inner = sim_robot
+    strategy = BaseStrategy(BaseStrategyConfig())
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+
+    strategy.run(ctx)
+
+    sim_robot.start_episode.assert_called_once_with()
+    ctx.policy.inference.reset.assert_called_once_with()
+    assert ctx.hardware.robot_wrapper.send_action.call_count == 4
+
+
 def test_episodic_run_reports_a_summary_per_episode_and_for_the_run(caplog, clock):
     from lerobot.rollout import EpisodicStrategyConfig
     from lerobot.rollout.strategies import EpisodicStrategy
@@ -1426,6 +1527,9 @@ def _relative_pre_post():
 
     class _Pre:
         steps = [relative_step]
+
+        def get_steps(self, step_type):
+            return [s for s in self.steps if isinstance(s, step_type)]
 
         def __call__(self, observation):
             # Run the relative step so it caches the anchor, then pass the batch through.
@@ -1544,11 +1648,11 @@ def test_sync_relative_holds_anchor_across_chunk():
 
 def test_sync_engine_without_a_relative_step_binds_nothing():
     """A pipeline with no enabled relative step has nothing to bind, and the engine still runs."""
-    from lerobot.processor import bind_relative_anchor
+    from lerobot.processor import PolicyProcessorPipeline, bind_relative_anchor
 
     policy = MagicMock()
     policy.config.use_amp = False
-    assert bind_relative_anchor(policy, MagicMock(steps=[])) is None
+    assert bind_relative_anchor(policy, PolicyProcessorPipeline(steps=[])) is None
     _build_sync_engine(policy, MagicMock(steps=[]), MagicMock())  # must not raise
 
 
@@ -1651,3 +1755,143 @@ def test_log_telemetry_passes_the_step_only_with_display_data(monkeypatch):
     core.RolloutStrategy._log_telemetry({"x": 1.0}, step, runtime)
     assert logged[-1]["action"] == step[TransitionKey.ACTION]
     assert logged[-1]["policy_step"] is step  # passed as is; the viewer extracts what to show
+
+
+@pytest.fixture
+def probes(monkeypatch, clock):
+    monkeypatch.setattr(status, "time", SimpleNamespace(monotonic=clock.perf_counter))
+    rss = Mock(side_effect=[2 * 1024**3, None])
+    gpu = Mock(side_effect=[(5 * 1024**3, 80 * 1024**3), None])
+    monkeypatch.setattr(status, "_process_rss_bytes", rss)
+    monkeypatch.setattr(status, "_gpu_memory_bytes", gpu)
+    return rss, gpu
+
+
+def test_periodic_logs_use_interval_metrics_and_omit_unavailable_measurements(probes, clock, caplog):
+    engine = _FakeEngine()
+    strategy = BaseStrategy(BaseStrategyConfig())
+    strategy.setup(_loop_ctx(engine, interactive=False, status_interval_s=1, device="cuda:1"))
+    timer = CycleTimer(4)
+    with caplog.at_level(logging.INFO, logger=status.logger.name):
+        for tick in range(9):
+            strategy._tick(timer)
+            if tick == 0:
+                timer.note_starved_tick()
+                engine.latency.record(0.04, 0.1)
+                engine.latency.record(0.02, 0.2)
+            if tick < 4:
+                probes[0].assert_not_called()
+                probes[1].assert_not_called()
+            timer.wait()
+    lines = [r.message for r in caplog.records if r.name == status.logger.name]
+    assert lines == [
+        "Rollout: loop 4.0/4 Hz · over budget 0/3 · starved 1 · infer 30.0 ms (worst 40.0) "
+        "· process 2.00 GiB · GPU 5.00/80.0 GiB",
+        "Rollout: loop 4.0/4 Hz · over budget 0/4 · starved 0",
+    ]
+    assert probes[0].call_count == probes[1].call_count == 2
+    probes[1].assert_called_with("cuda:1")
+    assert timer.snapshot().starved_ticks == 1
+
+
+@pytest.mark.parametrize("interactive, interval", [(False, 0), (True, 5)])
+def test_disabled_and_interactive_skip_measurements(probes, clock, caplog, interactive, interval):
+    engine = _FakeEngine()
+    strategy = BaseStrategy(BaseStrategyConfig())
+    strategy.setup(_loop_ctx(engine, interactive=interactive, status_interval_s=interval))
+    timer = CycleTimer(1)
+    with caplog.at_level(logging.INFO):
+        strategy._tick(timer)
+        timer.wait()
+        clock.advance(20)
+        strategy._tick(timer)
+    probes[0].assert_not_called()
+    probes[1].assert_not_called()
+    assert engine.latency.interval_s == 0
+    assert not any(r.message.startswith("Rollout:") for r in caplog.records)
+
+
+def test_sync_latency_excludes_precomputed_actions(monkeypatch, clock):
+    monkeypatch.setattr(sync, "time", SimpleNamespace(monotonic=clock.perf_counter))
+    policy = Mock()
+    policy.count_queued_actions.return_value = 0
+
+    def select(_obs):
+        clock.advance(0.02)
+        return torch.zeros(1, 2)
+
+    policy.select_action.side_effect = select
+    engine = SyncInferenceEngine(policy, lambda x: x, lambda x: x, {}, [], "test", "cpu", "mock")
+    engine.latency.configure(1)
+    engine.get_action({})
+    policy.count_queued_actions.return_value = 3
+    engine.get_action({})
+    assert engine.latency.recent(clock.now) == pytest.approx([0.02])
+
+
+@pytest.mark.parametrize("with_arm", [False, True])
+def test_rollout_connects_and_cleans_up_mobile_teleoperator(monkeypatch, with_arm):
+    from lerobot.configs.dataset import DatasetRecordConfig
+    from lerobot.rollout import DAggerStrategyConfig, RolloutConfig
+    from lerobot.rollout.context import (
+        _connect_rollout_hardware,
+        _disconnect_setup_hardware,
+        _prepare_rollout_devices,
+        _resolve_robot_processors,
+    )
+    from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
+    from tests.mocks.mock_robot import MockRobot, MockRobotConfig
+    from tests.mocks.mock_teleop import MockTeleop, MockTeleopConfig
+
+    cfg = RolloutConfig(
+        robot=MockRobotConfig(),
+        policy=SimpleNamespace(device="cpu"),
+        strategy=DAggerStrategyConfig(),
+        dataset=DatasetRecordConfig(repo_id="user/mobile_rollout"),
+        teleop=CompositeTeleoperatorConfig(
+            base=MockTeleopConfig(n_motors=1), arm=MockTeleopConfig(n_motors=2) if with_arm else None
+        ),
+    )
+    robot = MockRobot(cfg.robot)
+    base = MockTeleop(cfg.teleop.base)
+    arm = MockTeleop(cfg.teleop.arm) if with_arm else None
+    if arm:
+        arm.motors = ["motor_2", "motor_3"]
+    monkeypatch.setattr("lerobot.rollout.context.make_robot_from_config", lambda _: robot)
+    monkeypatch.setattr(
+        "lerobot.rollout.context.make_teleoperator_from_config",
+        lambda config, **kwargs: CompositeTeleoperator([(base, "")] + ([(arm, "")] if arm else [])),
+    )
+    processors = _resolve_robot_processors(None, None, None)
+    wrapper, teleop = _prepare_rollout_devices(cfg, processors=processors)
+    hw = _connect_rollout_hardware(wrapper, teleop)
+    observation = robot.get_observation()
+    action = processors.teleop_action_processor((hw.teleop.get_action(), observation))
+    assert set(action) == set(robot.action_features)
+    _disconnect_setup_hardware(robot, hw.teleop)
+    assert not robot.is_connected and not base.is_connected
+    assert arm is None or not arm.is_connected
+
+
+def test_dagger_correction_holds_joints_where_the_policy_left_them():
+    from lerobot.processor import make_default_teleop_action_processor
+    from lerobot.rollout import DAggerStrategyConfig
+    from lerobot.rollout.strategies import DAggerStrategy
+    from lerobot.rollout.strategies.dagger import DAggerPhase
+    from lerobot.teleoperators.composite import CompositeTeleoperator
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=1)
+    base = MagicMock(feedback_features={})
+    base.get_action.return_value = {}
+    pipeline = make_default_teleop_action_processor(
+        CompositeTeleoperator([(base, "")]), SimpleNamespace(action_features={"m.pos": float})
+    )
+    ctx.processors.teleop_action_processor = pipeline
+    assert pipeline(({}, {"m.pos": 1.0})) == {"m.pos": 1.0}  # First correction latches 1.0.
+
+    # The policy then moves the joint to 5.0 before the next correction.
+    DAggerStrategy(DAggerStrategyConfig(smooth_handover=False))._apply_transition(
+        DAggerPhase.PAUSED, DAggerPhase.CORRECTING, None, ActionInterpolator(multiplier=1), base, ctx, None
+    )
+    assert pipeline(({}, {"m.pos": 5.0})) == {"m.pos": 5.0}

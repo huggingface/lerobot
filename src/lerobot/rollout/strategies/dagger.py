@@ -58,13 +58,13 @@ from lerobot.common.control_utils import (
     teleop_smooth_move_to,
     teleop_supports_feedback,
 )
-from lerobot.datasets import VideoEncodingManager
-from lerobot.datasets.utils import DEFAULT_VIDEO_FILE_SIZE_IN_MB
+from lerobot.datasets import DEFAULT_VIDEO_FILE_SIZE_IN_MB, VideoEncodingManager
 from lerobot.inference import InferenceEngine
 from lerobot.lerobot_types import RobotAction
 from lerobot.processor import robot_action_to_transition, transition_to_robot_action
 from lerobot.teleoperators import Teleoperator
-from lerobot.utils import ACTION, OBS_STR, ActionInterpolator
+from lerobot.utils.action_interpolator import ActionInterpolator
+from lerobot.utils.constants import ACTION, OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame
 from lerobot.utils.keyboard_input import create_key_listener
@@ -384,7 +384,7 @@ class DAggerStrategy(RolloutStrategy):
         with VideoEncodingManager(dataset):
             try:
                 while not events.stop_recording.is_set() and not ctx.runtime.shutdown_event.is_set():
-                    timer.tick(new_cycle=interpolator.needs_new_action())
+                    self._tick(timer, new_cycle=interpolator.needs_new_action())
 
                     if cfg.duration > 0 and (time.perf_counter() - start_time) >= cfg.duration:
                         logger.info("Duration limit reached (%.0fs)", cfg.duration)
@@ -578,7 +578,7 @@ class DAggerStrategy(RolloutStrategy):
                     and not events.stop_recording.is_set()
                     and not ctx.runtime.shutdown_event.is_set()
                 ):
-                    timer.tick(new_cycle=interpolator.needs_new_action())
+                    self._tick(timer, new_cycle=interpolator.needs_new_action())
 
                     if cfg.duration > 0 and (time.perf_counter() - start_time) >= cfg.duration:
                         logger.info("Duration limit reached (%.0fs)", cfg.duration)
@@ -764,6 +764,8 @@ class DAggerStrategy(RolloutStrategy):
 
         elif old_phase == DAggerPhase.PAUSED and new_phase == DAggerPhase.CORRECTING:
             logger.info("Entering correction mode - human teleop control")
+            # The policy may have moved the robot: drop targets held from the previous correction.
+            ctx.processors.teleop_action_processor.reset()
             if (
                 self.config.smooth_handover
                 and not teleop_supports_feedback(teleop)

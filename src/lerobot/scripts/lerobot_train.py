@@ -46,7 +46,7 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from tqdm import tqdm
 
-from lerobot.common.trackio_utils import TrackioLogger
+from lerobot.common.trackio_utils import make_trackio_logger
 from lerobot.common.train_utils import (
     get_step_checkpoint_dir,
     get_step_identifier,
@@ -59,17 +59,16 @@ from lerobot.common.train_utils import (
     should_save_checkpoint,
     update_last_checkpoint,
 )
-from lerobot.configs import EvalConfig, JobConfig, parser
-from lerobot.configs.rewards import RewardModelConfig
+from lerobot.configs import EvalConfig, JobConfig, RewardModelConfig, parser
 from lerobot.configs.train import CheckpointFormat, TrainPipelineConfig
 from lerobot.datasets import (
     EpisodeAwareSampler,
     LeRobotDataset,
+    MultiLeRobotDataset,
     StreamingLeRobotDataset,
     compute_sampler_state,
+    make_train_eval_datasets,
 )
-from lerobot.datasets.factory import make_train_eval_datasets
-from lerobot.datasets.multi_dataset import MultiLeRobotDataset
 from lerobot.distributed import (
     ParallelDims,
     finalize_sharded_policy,
@@ -79,11 +78,9 @@ from lerobot.distributed import (
 )
 from lerobot.envs import EnvConfig, close_envs, make_env, make_env_pre_post_processors
 from lerobot.jobs import submit_to_hf
-from lerobot.optim.factory import make_optimizer_and_scheduler
-from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
-from lerobot.policies.factory import ProcessorConfigKwargs
-from lerobot.processor import ImageAugmentationProcessorStep
-from lerobot.processor.rename_processor import rename_batch_keys, rename_stats
+from lerobot.optim import EMA, make_optimizer_and_scheduler
+from lerobot.policies import PreTrainedPolicy, ProcessorConfigKwargs, make_policy, make_pre_post_processors
+from lerobot.processor import ImageAugmentationProcessorStep, rename_batch_keys, rename_stats
 from lerobot.rewards import make_reward_pre_post_processors
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.constants import PRETRAINED_MODEL_DIR, TRAINING_STATE_DIR
@@ -96,13 +93,7 @@ from lerobot.utils.import_utils import (
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
 from lerobot.utils.random_utils import set_seed
 from lerobot.utils.sample_weighting import SampleWeighter
-from lerobot.utils.utils import (
-    cycle,
-    format_big_number,
-    has_method,
-    init_logging,
-    inside_slurm,
-)
+from lerobot.utils.utils import cycle, format_big_number, has_method, init_logging, inside_slurm
 
 if TYPE_CHECKING or _peft_available:
     from peft import PeftModel
@@ -113,27 +104,6 @@ if TYPE_CHECKING or _accelerate_available:
     from accelerate.utils import send_to_device
 
 from .lerobot_eval import eval_policy_all
-
-EMA_STATE_FILENAME = "ema_state.pt"
-
-
-def _ema_parameters(policy: PreTrainedPolicy) -> list[torch.nn.Parameter]:
-    """PEFT shadows only adapters and fully trained modules, never the frozen base."""
-    if hasattr(policy, "peft_config"):
-        return [p for p in policy.parameters() if p.requires_grad]
-    return list(policy.parameters())
-
-
-@contextmanager
-def _ema_weights(ema: Any, policy: PreTrainedPolicy) -> Iterator[None]:
-    """Temporarily swap the EMA shadow weights into `policy`, restoring the live ones on exit."""
-    params = _ema_parameters(policy)
-    ema.store(params)
-    ema.copy_to(params)
-    try:
-        yield
-    finally:
-        ema.restore(params)
 
 
 @contextmanager
@@ -208,6 +178,7 @@ def update_policy(
     lr_scheduler: LRScheduler | None = None,
     lock: AbstractContextManager[Any] | None = None,
     sample_weighter: SampleWeighter | None = None,
+    ema: EMA | None = None,
 ) -> tuple[MetricsTracker, dict | None]:
     """
     Performs a single training step to update the policy's weights.
@@ -218,7 +189,7 @@ def update_policy(
 
     Under `mixed_precision=fp16` accelerate owns a `GradScaler`: it scales the loss in `backward()`,
     unscales before clipping, and skips the optimizer step whenever a gradient overflowed. State that
-    tracks applied updates (the policy's `update()`, and the EMA shadow in the caller) is gated on the
+    tracks applied updates (the policy's `update()` and the EMA) is gated on the
     step having actually landed; the scheduler is not, because it advances per micro-batch by design.
 
     Args:
@@ -236,6 +207,8 @@ def update_policy(
             Defaults to None.
         sample_weighter (SampleWeighter | None, optional): Optional SampleWeighter instance for
             per-sample loss weighting. Defaults to None.
+        ema (EMA | None, optional): The EMA of the policy weights, stepped after every applied
+            optimizer update. Defaults to None.
 
     Returns:
         tuple[MetricsTracker, dict | None]: The updated MetricsTracker with new statistics for this
@@ -266,12 +239,15 @@ def update_policy(
                 # Note: Policies supporting sample weighting must implement forward(batch, reduction="none")
                 per_sample_loss, output_dict = policy(batch, reduction="none")
 
-                # Weighted loss: each sample's contribution is scaled by its weight.
-                # We divide by weight sum (not batch size) so that if some weights are zero,
-                # the remaining samples contribute proportionally more, preserving gradient scale.
-                # Weights are pre-normalized to sum to batch_size for stable training dynamics.
-                epsilon = 1e-6
-                loss = (per_sample_loss * sample_weights).sum() / (sample_weights.sum() + epsilon)
+                if per_sample_loss.ndim != 1 or sample_weights.shape != per_sample_loss.shape:
+                    raise ValueError(
+                        "Expected 1D per-sample losses and sample weights with matching shapes, "
+                        f"got {tuple(per_sample_loss.shape)} and {tuple(sample_weights.shape)}."
+                    )
+                # A mean over the samples, like the unweighted loss, so that ranks and accumulated
+                # micro-batches combine in the same way. Weighters scale their weights with constants
+                # of the dataset, never with statistics of the batch.
+                loss = (per_sample_loss * sample_weights).mean()
 
                 # Log weighting statistics
                 if output_dict is None:
@@ -310,15 +286,15 @@ def update_policy(
         if lr_scheduler is not None:
             lr_scheduler.step()
 
-    # Update internal buffers if policy has update method. These track optimizer updates
-    # (EMA, target networks), not micro-batches: gate on the sync step under accumulation, and
+    # Update internal buffers if policy has update method, and the EMA. These track optimizer updates
+    # (target networks, averages), not micro-batches: gate on the sync step under accumulation, and
     # on the update having actually landed — a skipped fp16 step left the weights untouched.
-    if (
-        accelerator.sync_gradients
-        and not update_was_skipped
-        and has_method(accelerator.unwrap_model(policy, keep_fp32_wrapper=True), "update")
-    ):
-        accelerator.unwrap_model(policy, keep_fp32_wrapper=True).update()
+    if accelerator.sync_gradients and not update_was_skipped:
+        unwrapped_policy = accelerator.unwrap_model(policy, keep_fp32_wrapper=True)
+        if has_method(unwrapped_policy, "update"):
+            unwrapped_policy.update()
+        if ema is not None:
+            ema.step(unwrapped_policy)
 
     train_metrics.loss = loss.item()
     # A skipped step's norm is inf/nan by construction (that is what the scaler detected);
@@ -581,12 +557,7 @@ def train(cfg: TrainPipelineConfig) -> None:
     if is_main_process():
         logging.info(pformat(cfg.to_dict()))
 
-    if cfg.trackio.enable and cfg.trackio.project and is_main_process():
-        trackio_logger = TrackioLogger(cfg)
-    else:
-        trackio_logger = None
-        if is_main_process():
-            logging.info(colored("Logs will be saved locally.", "yellow", attrs=["bold"]))
+    trackio_logger = make_trackio_logger(cfg) if is_main_process() else None
 
     if cfg.seed is not None:
         set_seed(cfg.seed, accelerator=accelerator)
@@ -597,7 +568,9 @@ def train(cfg: TrainPipelineConfig) -> None:
         torch.backends.cudnn.benchmark = False
     else:
         torch.backends.cudnn.benchmark = True
-    torch.backends.cuda.matmul.allow_tf32 = True
+    if cfg.tf32 is not None:
+        torch.backends.cuda.matmul.allow_tf32 = cfg.tf32
+        torch.backends.cudnn.allow_tf32 = cfg.tf32
 
     # --- data (the main process downloads once; peers read the populated cache) ----------------
     if is_main_process():
@@ -635,8 +608,8 @@ def train(cfg: TrainPipelineConfig) -> None:
         )
         if not policy.is_trainable:
             raise ValueError(
-                f"Reward model '{policy.name}' is zero-shot and cannot be trained via lerobot-train. "
-                "Use it directly for inference via compute_reward() (e.g. offline precompute)."
+                f"Reward model '{policy.name}' is zero-shot and can't be trained with lerobot-train: "
+                "use it for inference only, for example to label a dataset offline."
             )
     else:
         if is_main_process():
@@ -747,6 +720,7 @@ def train(cfg: TrainPipelineConfig) -> None:
         step = resume_before_prepare(cfg)  # step + RNG only; sharded state loads after prepare
 
     dataloader, eval_dataloader = make_dataloaders(cfg, dataset, eval_dataset, step, parallel_dims)
+    train_sampler = dataloader.sampler  # accelerator.prepare reuses this sampler object
 
     # --- prepare & resume phase 2 ---------------------------------------------------------------
     # The FSDP wrap-unit class names resolve right before prepare: user override, else the
@@ -768,8 +742,13 @@ def train(cfg: TrainPipelineConfig) -> None:
             policy, optimizer, dataloader, lr_scheduler
         )
     finalize_sharded_policy(policy, parallel_dims)
+    ema = EMA(accelerator.unwrap_model(policy), cfg.ema) if cfg.ema is not None else None
     if cfg.resume:
-        resume_after_prepare(cfg, accelerator, policy, optimizer, lr_scheduler)
+        resume_after_prepare(cfg, accelerator, policy, optimizer, lr_scheduler, ema)
+        if not cfg.dataset.streaming:
+            # The prepared dataloader calls `sampler.set_epoch(iteration)` at the start of every pass and
+            # `iteration` is not checkpointed, so start it at the epoch the sampler was restored to.
+            dataloader.set_epoch(train_sampler.state_dict()["epoch"])
 
     # --- auxiliaries (after the core assembly, per the construction-order contract) -------------
     sample_weighter = None
@@ -778,12 +757,12 @@ def train(cfg: TrainPipelineConfig) -> None:
 
         if is_main_process():
             logging.info(f"Creating sample weighter: {cfg.sample_weighting.type}")
+        # The weighter reads `policy.config`, which a DDP/FSDP wrapper doesn't expose.
         sample_weighter = make_sample_weighter(
             cfg.sample_weighting,
-            policy,
+            accelerator.unwrap_model(policy),
             device,
-            dataset_root=cfg.dataset.root,
-            dataset_repo_id=cfg.dataset.repo_id,
+            dataset=dataset,
         )
 
     # --- banner (main process only; numel() reads metadata — on DTensors it is the GLOBAL shape,
@@ -815,67 +794,6 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     dl_iter = cycle(dataloader)
     policy.train()
-
-    # EMA shadow of the policy weights (Chi et al. 2023, Diffusion Policy, section V.D). The shadow
-    # lives on the main process only, which is safe under DDP where every rank holds identical
-    # weights after each gradient sync. diffusers is imported lazily so the base training path does
-    # not depend on it.
-    ema = None
-    if cfg.ema.enable:
-        if parallel_dims.is_sharded:
-            raise NotImplementedError(
-                "--ema.enable=true is not supported with sharded training (FSDP2/HSDP/CP): the "
-                "parameters are sharded across ranks. Use a replicated (DDP) or single-GPU run."
-            )
-        require_package("diffusers", extra="diffusion")
-        if is_main_process():
-            from diffusers.training_utils import EMAModel  # noqa: PLC0415
-
-            # A constant --ema.decay is expressed through the schedule clamp: with
-            # min_decay == max_decay, the warmup curve is pinned to that value at every step.
-            min_decay = cfg.ema.min_decay if cfg.ema.decay is None else cfg.ema.decay
-            max_decay = cfg.ema.max_decay if cfg.ema.decay is None else cfg.ema.decay
-            ema = EMAModel(
-                _ema_parameters(accelerator.unwrap_model(policy)),
-                decay=max_decay,
-                min_decay=min_decay,
-                update_after_step=cfg.ema.update_after_step,
-                use_ema_warmup=True,
-                inv_gamma=cfg.ema.inv_gamma,
-                power=cfg.ema.power,
-            )
-            if cfg.ema.decay is not None:
-                logging.info(
-                    "EMA enabled: decay=%g (constant), update_after_step=%d, use_for_eval=%s",
-                    cfg.ema.decay,
-                    cfg.ema.update_after_step,
-                    cfg.ema.use_for_eval,
-                )
-            else:
-                logging.info(
-                    "EMA enabled: max_decay=%g, inv_gamma=%g, power=%g, update_after_step=%d, use_for_eval=%s",
-                    cfg.ema.max_decay,
-                    cfg.ema.inv_gamma,
-                    cfg.ema.power,
-                    cfg.ema.update_after_step,
-                    cfg.ema.use_for_eval,
-                )
-            if cfg.checkpoint_path is not None:
-                ema_path = cfg.checkpoint_path / TRAINING_STATE_DIR / EMA_STATE_FILENAME
-                if ema_path.exists():
-                    ema.load_state_dict(torch.load(ema_path, map_location=device, weights_only=True))
-                    logging.info("Resumed EMA shadow from %s", ema_path)
-                else:
-                    if cfg.peft is not None:
-                        raise FileNotFoundError(f"Cannot resume PEFT EMA without its shadow: {ema_path}")
-                    logging.warning(
-                        "Resuming with --ema.enable=true but %s is missing; "
-                        "restarting the shadow from the current weights.",
-                        ema_path,
-                    )
-            # Small EMA updates can round away in BF16/FP16, with or without PEFT.
-            # Cast after loading: load_state_dict replaces the shadow tensors.
-            ema.to(device, dtype=torch.float32)
 
     train_metrics = {
         # Per-rank loss reflects only one shard of the global batch; mean recovers the loss the
@@ -945,15 +863,9 @@ def train(cfg: TrainPipelineConfig) -> None:
             accelerator=accelerator,
             lr_scheduler=lr_scheduler,
             sample_weighter=sample_weighter,
+            ema=ema,
         )
         train_tracker.step_s = time.perf_counter() - step_start
-
-        # Pull one optimizer step of the live weights into the EMA shadow (main process only).
-        # The shadow tracks optimizer updates, not micro-batches: gate on the sync step under
-        # gradient accumulation, and skip the fp16 steps the scaler discarded (the weights are
-        # unchanged there, so stepping the shadow would decay it against a stale target).
-        if ema is not None and accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
-            ema.step(_ema_parameters(accelerator.unwrap_model(policy)))
 
         # Note: eval and checkpoint happens *after* the `step`th training update has completed, so we
         # increment `step` here.
@@ -982,9 +894,9 @@ def train(cfg: TrainPipelineConfig) -> None:
                     if sample_weighter is not None:
                         weighter_stats = sample_weighter.get_stats()
                         metrics_to_log.update({f"sample_weighting/{k}": v for k, v in weighter_stats.items()})
-                    if ema is not None and ema.cur_decay_value is not None:
-                        metrics_to_log["ema/decay"] = ema.cur_decay_value
-                        metrics_to_log["ema/step"] = ema.optimization_step
+                    if ema is not None and ema.decay is not None:
+                        metrics_to_log["ema/decay"] = ema.decay
+                        metrics_to_log["ema/step"] = ema.num_updates
                     trackio_logger.log_dict(metrics_to_log, step)
             train_tracker.reset_averages()
 
@@ -1026,20 +938,9 @@ def train(cfg: TrainPipelineConfig) -> None:
                 preprocessor=preprocessor,
                 postprocessor=postprocessor,
                 accelerator=accelerator,
+                ema=ema,
             )
             if is_main_process():
-                if ema is not None:
-                    # Save the shadow for exact resume, plus a directly loadable copy of the EMA
-                    # weights (lerobot-eval --policy.path=<checkpoint>/pretrained_model_ema).
-                    torch.save(ema.state_dict(), checkpoint_dir / TRAINING_STATE_DIR / EMA_STATE_FILENAME)
-                    unwrapped_policy = accelerator.unwrap_model(policy)
-                    ema_dir = checkpoint_dir / f"{PRETRAINED_MODEL_DIR}_ema"
-                    with _ema_weights(ema, unwrapped_policy):
-                        unwrapped_policy.save_pretrained(ema_dir)
-                        unwrapped_policy.config.save_pretrained(ema_dir)
-                        cfg.save_pretrained(ema_dir)
-                        preprocessor.save_pretrained(ema_dir)
-                        postprocessor.save_pretrained(ema_dir)
                 update_last_checkpoint(checkpoint_dir)
                 if cfg.save_checkpoint_to_hub:
                     if cfg.policy is None or not cfg.policy.repo_id:
@@ -1059,15 +960,11 @@ def train(cfg: TrainPipelineConfig) -> None:
                 step_id = get_step_identifier(step, cfg.steps)
                 logging.info(f"Eval policy at step {step}")
                 eval_policy_model = accelerator.unwrap_model(policy)
-                # Evaluate the EMA weights when enabled: the swap happens only on the main
-                # process (the other ranks wait at the barrier below) and is exactly undone
-                # afterwards, so the live weights stay in sync across ranks.
-                use_ema_for_eval = ema is not None and cfg.ema.use_for_eval
-                if use_ema_for_eval:
-                    logging.info("Evaluating the EMA weights")
-                weights_cm = _ema_weights(ema, eval_policy_model) if use_ema_for_eval else nullcontext()
+                # With EMA, evaluate the EMA weights: the swap happens only on the main process (the
+                # other ranks wait at the barrier below) and is exactly undone afterwards, so the live
+                # weights stay in sync across ranks.
                 with (
-                    weights_cm,
+                    ema.average_parameters(eval_policy_model) if ema is not None else nullcontext(),
                     _make_eval_envs(cfg.env, cfg.eval) as eval_env,
                     torch.no_grad(),
                     accelerator.autocast(),
@@ -1084,6 +981,7 @@ def train(cfg: TrainPipelineConfig) -> None:
                         max_episodes_rendered=4,
                         start_seed=cfg.seed,
                         max_parallel_tasks=cfg.env.max_parallel_tasks,
+                        max_episode_steps=cfg.eval.max_episode_steps,
                     )
                 # overall metrics (suite-agnostic)
                 aggregated = eval_info["overall"]
@@ -1131,26 +1029,8 @@ def train(cfg: TrainPipelineConfig) -> None:
             postprocessor,
             dataset.meta,
             peft_model=unwrapped if peft_model is not None else None,
+            ema=ema,
         )
-
-        # The push above ships the live weights; when EMA is on, the weights that were
-        # evaluated are the shadow, so push those too under a sibling `<repo_id>-ema` repo.
-        # The shadow lives on the main process only, so this is rank-0-only by construction.
-        # Non-fatal: the live model is already up if this fails.
-        if ema is not None:
-            ema_repo_id = f"{active_cfg.repo_id}-ema"
-            orig_repo_id = unwrapped.config.repo_id
-            try:
-                unwrapped.config.repo_id = ema_repo_id
-                with _ema_weights(ema, unwrapped):
-                    unwrapped.push_model_to_hub(cfg, dataset_meta=dataset.meta)
-                preprocessor.push_to_hub(ema_repo_id)
-                postprocessor.push_to_hub(ema_repo_id)
-                logging.info("Pushed EMA weights to %s", ema_repo_id)
-            except Exception as exc:  # noqa: BLE001
-                logging.warning("Failed to push EMA weights to %s: %s", ema_repo_id, exc)
-            finally:
-                unwrapped.config.repo_id = orig_repo_id
 
     if trackio_logger:
         trackio_logger.finish()

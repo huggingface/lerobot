@@ -13,13 +13,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib
 import io
 import os
 import warnings
 from collections import deque
 from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -29,19 +30,20 @@ import datasets
 import numpy as np
 import torch
 
-from lerobot.configs import DEFAULT_DEPTH_UNIT
-from lerobot.streaming.episode_cache import EpisodeByteCache
-from lerobot.streaming.episode_parquet import EpisodeParquetReader
-from lerobot.streaming.episode_pool import ExactCoveragePool, StreamingSamplingStrategy
-from lerobot.streaming.location import StorageLocation
-from lerobot.streaming.manifest import EpisodeVideoManifest
-from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.configs import DEFAULT_DEPTH_UNIT, StreamingSamplingStrategy
+from lerobot.streaming import (
+    EpisodeByteCache,
+    EpisodeParquetReader,
+    EpisodeVideoManifest,
+    ExactCoveragePool,
+    StorageLocation,
+)
+from lerobot.utils.constants import HF_LEROBOT_HOME, LANGUAGE_COLUMNS
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .feature_utils import check_delta_timestamps, get_delta_indices, get_hf_features_from_features
 from .io_utils import hf_transform_to_torch
-from .language import LANGUAGE_COLUMNS
 from .storage import is_bucket_root
 from .streaming_sidecar import (
     ensure_dataset_mp4_sidecar,
@@ -179,7 +181,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
     Example:
         Basic usage:
         ```python
-        from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
+        from lerobot.datasets import StreamingLeRobotDataset
 
         # Create a streaming dataset with delta timestamps
         delta_timestamps = {
@@ -241,6 +243,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         native_http_subranges: int = 1,
         sidecar_lock_timeout_s: float = 30 * 60,
         sampling_strategy: StreamingSamplingStrategy | str = StreamingSamplingStrategy.REMAINING,
+        subfolder: str | None = None,
     ) -> None:
         """Initialize an episode-scoped streaming reader.
 
@@ -319,13 +322,17 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
             sampling_strategy (`StreamingSamplingStrategy | str`, *optional*, defaults to `"remaining"`):
                 Weight episodes by remaining anchors, or draw one anchor per episode each
                 shuffled round. Neither strategy is a global uniform shuffle.
+            subfolder (`str | None`, *optional*):
+                Path of the dataset inside its Hub repository or Storage Bucket, for repositories
+                or buckets that hold several datasets. ``root`` is then the local copy of the
+                repository or local metadata cache and the dataset lives in ``root/subfolder``. A
+                ``data_root`` override points at the dataset itself.
         """
         super().__init__()
-        if is_bucket_root(repo_id, root):
-            # Metadata then uses the regular bucket cache, as with repo_type="bucket".
-            root, repo_type = None, "bucket"
         if repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {repo_type!r}")
+        if is_bucket_root(repo_id, root):
+            root, repo_type = None, "bucket"
         self.repo_id = repo_id
         self.repo_type = repo_type
         self._requested_root = Path(root) if root else None
@@ -335,7 +342,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self.image_transforms = image_transforms
         self.episodes = episodes
         self.tolerance_s = tolerance_s
-        self.revision: str | None = revision if revision else CODEBASE_VERSION
         self.seed = seed
         if rng is not None:
             warnings.warn(
@@ -390,10 +396,11 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self.meta = LeRobotDatasetMetadata(
             self.repo_id,
             self._requested_root,
-            self.revision,
+            revision,
             force_cache_sync=force_cache_sync,
             repo_type=repo_type,
             token=token,
+            subfolder=subfolder,
         )
         self.root = self.meta.root
         self.revision = self.meta.revision
@@ -850,6 +857,9 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         """Build the worker-local video manifest and its bounded byte cache."""
         if self._sidecar_path is None or not episode_indices:
             return None
+        if self._video_backend == "torchcodec":
+            with suppress(ImportError, OSError, RuntimeError):
+                importlib.import_module("torchcodec.decoders")
         range_backend = StorageLocation.parse(self._data_root).range_backend
         manifest = EpisodeVideoManifest.build(
             self.meta,

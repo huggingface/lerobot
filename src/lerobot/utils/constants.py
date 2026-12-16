@@ -18,6 +18,8 @@ from typing import Final
 
 from huggingface_hub.constants import HF_HOME
 
+TRAIN_CONFIG_NAME = "train_config.json"
+
 OBS_STR = "observation"
 OBS_PREFIX = OBS_STR + "."
 OBS_ENV_STATE = OBS_STR + ".environment_state"
@@ -58,6 +60,7 @@ QUERY_TEXT = "query_text"
 # processors do not need to import the optional datasets/pyarrow stack.
 LANGUAGE_PERSISTENT: Final = "language_persistent"
 LANGUAGE_EVENTS: Final = "language_events"
+LANGUAGE_COLUMNS: Final = (LANGUAGE_PERSISTENT, LANGUAGE_EVENTS)
 MESSAGES_RENDERED = "messages_rendered"
 
 ROBOTS = "robots"
@@ -67,6 +70,7 @@ TELEOPERATORS = "teleoperators"
 CHECKPOINTS_DIR = "checkpoints"
 LAST_CHECKPOINT_LINK = "last"
 PRETRAINED_MODEL_DIR = "pretrained_model"
+PRETRAINED_MODEL_EMA_DIR = "pretrained_model_ema"
 TRAINING_STATE_DIR = "training_state"
 ALGORITHM_DIR = "algorithm"
 RNG_STATE = "rng_state.safetensors"
@@ -75,6 +79,8 @@ OPTIMIZER_STATE = "optimizer_state.safetensors"
 OPTIMIZER_PARAM_GROUPS = "optimizer_param_groups.json"
 SCHEDULER_STATE = "scheduler_state.json"
 SCALER_STATE = "scaler_state.json"
+EMA_STATE = "ema_state.safetensors"
+EMA_SHARDED_STATE = "ema_state"
 
 POLICY_PREPROCESSOR_DEFAULT_NAME = "policy_preprocessor"
 POLICY_POSTPROCESSOR_DEFAULT_NAME = "policy_postprocessor"
@@ -96,6 +102,9 @@ HF_LEROBOT_HUB_CACHE = HF_LEROBOT_HOME / "hub"
 # calibration dir
 default_calibration_path = HF_LEROBOT_HOME / "calibration"
 HF_LEROBOT_CALIBRATION = Path(os.getenv("HF_LEROBOT_CALIBRATION", default_calibration_path)).expanduser()
+
+# Hub dataset holding the robot URDF models
+ROBOT_URDFS_REPO_ID = "lerobot/robot-urdfs"
 
 
 # Dataset meta-features (auto-populated by the recording pipeline)

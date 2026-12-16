@@ -1,0 +1,226 @@
+{
+  "defaults": [
+    "--policy.device=cuda",
+    "--policy.push_to_hub=false",
+    "--dataset.episodes=[0]",
+    "--batch_size=1",
+    "--num_workers=0"
+  ],
+  "policies": {
+    "act": {
+      "extra": "",
+      "args": [
+        "--dataset.repo_id=lerobot/pusht"
+      ]
+    },
+    "cosmos3_edge": {
+      "extra": "cosmos3",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "cosmos3_nano": {
+      "extra": "cosmos3",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "diffusion": {
+      "extra": "diffusion",
+      "args": [
+        "--dataset.repo_id=lerobot/pusht"
+      ]
+    },
+    "dm05": {
+      "extra": "dm05",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus",
+        "--compute_missing_quantiles=true"
+      ]
+    },
+    "eo1": {
+      "extra": "eo1",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "evo1": {
+      "extra": "evo1",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "fastwam": {
+      "extra": "fastwam",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "fineart_vla": {
+      "extra": "fineart_vla",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus",
+        "--compute_missing_quantiles=true"
+      ]
+    },
+    "flux3": {
+      "extra": "flux3",
+      "args": [
+        "--dataset.repo_id=lerobot/pusht",
+        "--policy.camera_layout=single"
+      ],
+      "pip_install": [
+        "--no-deps",
+        "natten==0.21.6+torch2110cu128",
+        "--find-links",
+        "https://whl.natten.org"
+      ]
+    },
+    "g05": {
+      "extra": "g05",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "gaussian_actor": {
+      "extra": "",
+      "args": [
+        "--dataset.repo_id=lerobot/pusht"
+      ]
+    },
+    "groot": {
+      "extra": "groot",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "lawam": {
+      "extra": "lawam",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus",
+        "--policy.primary_image_features=[\"observation.images.front\"]",
+        "--policy.wrist_image_features=[\"observation.images.wrist\"]"
+      ]
+    },
+    "lingbot_va": {
+      "extra": "lingbot_va",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus",
+        "--policy.obs_cam_keys=[\"observation.images.front\",\"observation.images.wrist\"]",
+        "--policy.attn_mode=flex"
+      ],
+      "env": {
+        "PROFILE_CPU_THREADS": "16"
+      }
+    },
+    "lingbot_vla_v2": {
+      "extra": "lingbot_vla_v2",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "longwam": {
+      "extra": "longwam",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "molmoact2": {
+      "extra": "molmoact2",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus",
+        "--compute_missing_quantiles=true"
+      ]
+    },
+    "multi_task_dit": {
+      "extra": "multi_task_dit",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus",
+        "--policy.horizon=32",
+        "--policy.n_action_steps=30"
+      ]
+    },
+    "nat_vla": {
+      "extra": "nat_vla",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "pi0": {
+      "extra": "pi",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "pi05": {
+      "extra": "pi",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus",
+        "--compute_missing_quantiles=true"
+      ]
+    },
+    "pi0_fast": {
+      "extra": "pi",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus",
+        "--policy.pretrained_path=lerobot/pi0fast-libero",
+        "--policy.pretrained_revision=840f4b503f4c09110421c33c810a85b6684fd658",
+        "--policy.action_tokenizer_name=jadechoghari/tokenizer-lib-mean",
+        "--policy.chunk_size=10",
+        "--policy.n_action_steps=10",
+        "--policy.empty_cameras=1"
+      ]
+    },
+    "praxis": {
+      "extra": "praxis",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "smolvla": {
+      "extra": "smolvla",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "tdmpc": {
+      "extra": "",
+      "args": [
+        "--dataset.repo_id=lerobot/pusht",
+        "--policy.horizon=3",
+        "--policy.n_action_steps=1"
+      ]
+    },
+    "vla_jepa": {
+      "extra": "vla_jepa",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "vqbet": {
+      "extra": "",
+      "args": [
+        "--dataset.repo_id=lerobot/pusht",
+        "--policy.n_vqvae_training_steps=1"
+      ]
+    },
+    "wall_oss_05": {
+      "extra": "wall_oss_05",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "wall_x": {
+      "extra": "wallx",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    },
+    "xvla": {
+      "extra": "xvla",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus"
+      ]
+    }
+  }
+}

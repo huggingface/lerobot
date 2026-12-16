@@ -1065,6 +1065,7 @@ class FastWAM(torch.nn.Module):
         text_dim: int | None = None,
         proprio_dim: int | None = None,
         device: str = "cpu",
+        text_encoder_device: str | torch.device | None = None,
         torch_dtype: torch.dtype = torch.float32,
         video_train_shift: float = 5.0,
         video_infer_shift: float = 5.0,
@@ -1139,11 +1140,21 @@ class FastWAM(torch.nn.Module):
         self.infer_scheduler = self.infer_video_scheduler
 
         self.device = torch.device(device)
+        # When pinned (e.g. "cpu") the frozen text encoder stays here instead of following the
+        # model onto the GPU: `_apply` skips it and `encode_prompt` runs it on this device, moving
+        # the embeddings back to `self.device`. `None` = follow `self.device`.
+        self._text_encoder_device = (
+            torch.device(text_encoder_device) if text_encoder_device is not None else None
+        )
         self.torch_dtype = torch_dtype
         self.loss_lambda_video = float(loss_lambda_video)
         self.loss_lambda_action = float(loss_lambda_action)
 
         self.to(self.device)
+        # `self.to` above (via `_apply`) skips a pinned text encoder; make sure it really sits on
+        # the pinned device (it was loaded there, but this is a cheap safety net).
+        if self.text_encoder is not None and self._text_encoder_device is not None:
+            self.text_encoder._apply(lambda t: t.to(self._text_encoder_device))
 
     @classmethod
     def from_wan22_pretrained(
@@ -1236,7 +1247,8 @@ class FastWAM(torch.nn.Module):
         # while staying out of `state_dict()` / `parameters()`.
         super()._apply(fn, *args, **kwargs)
         self.vae._apply(fn)
-        if self.text_encoder is not None:
+        # A pinned text encoder (e.g. on CPU) must NOT follow device moves — leave it put.
+        if self.text_encoder is not None and self._text_encoder_device is None:
             self.text_encoder._apply(fn)
         return self
 
@@ -1257,9 +1269,12 @@ class FastWAM(torch.nn.Module):
                 "Prompt encoding requires loaded text encoder/tokenizer. "
                 "Set `load_text_encoder=true` or provide precomputed `context/context_mask`."
             )
+        # Run the encoder on its own device (may be pinned to CPU to save VRAM), then move the
+        # resulting embeddings/mask to the model device for the DiT.
+        te_device = self._text_encoder_device or self.device
         ids, mask = self.tokenizer(prompt, return_mask=True, add_special_tokens=True)
-        ids = ids.to(self.device)
-        mask = mask.to(self.device, dtype=torch.bool)
+        ids = ids.to(te_device)
+        mask = mask.to(te_device, dtype=torch.bool)
         prompt_emb = self.text_encoder(ids, mask)
         seq_lens = mask.gt(0).sum(dim=1).long()
         for i, v in enumerate(seq_lens):
@@ -1267,7 +1282,7 @@ class FastWAM(torch.nn.Module):
         # Match FastWAM/Wan2.2 context semantics: padding embeddings are zeroed,
         # while cross-attention still sees a fixed-length context.
         mask = torch.ones_like(mask)
-        return prompt_emb.to(device=self.device), mask
+        return prompt_emb.to(device=self.device), mask.to(device=self.device)
 
     def _append_proprio_to_context(
         self,
@@ -1325,17 +1340,22 @@ class FastWAM(torch.nn.Module):
             z = z[0].unsqueeze(0)
         return z
 
-    def _decode_latents(self, latents, tiled=False, tile_size=(30, 52), tile_stride=(15, 26)):
+    def _decode_latents_to_uint8(
+        self, latents, tiled=False, tile_size=(30, 52), tile_stride=(15, 26)
+    ) -> torch.Tensor:
+        """Decode latents to uint8 frames `[T, H, W, 3]` on CPU."""
         video_tensor = self.vae.decode(
             latents, device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride
         )
         video_tensor = video_tensor.squeeze(0).detach().float().clamp(-1, 1)
         video_tensor = ((video_tensor + 1.0) * 127.5).to(torch.uint8).cpu()
-        frames = []
-        for t in range(video_tensor.shape[1]):
-            frame = video_tensor[:, t].permute(1, 2, 0).numpy()
-            frames.append(Image.fromarray(frame))
-        return frames
+        return video_tensor.permute(1, 2, 3, 0)
+
+    def _decode_latents(self, latents, tiled=False, tile_size=(30, 52), tile_stride=(15, 26)):
+        frames = self._decode_latents_to_uint8(
+            latents, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride
+        )
+        return [Image.fromarray(frame.numpy()) for frame in frames]
 
     def build_inputs(self, sample, tiled: bool = False):
         video = sample["video"]
@@ -1629,7 +1649,9 @@ class FastWAM(torch.nn.Module):
         pred_action = self.action_expert.post_dit(tokens_out["action"], action_pre)
         return pred_video, pred_action
 
-    def _compute_training_video_loss(self, inputs, pred_video, target_video, timestep_video):
+    def _compute_training_video_loss(
+        self, inputs, pred_video, target_video, timestep_video, reduction: str = "mean"
+    ):
         include_initial_video_step = inputs["first_frame_latents"] is None
         if inputs["first_frame_latents"] is not None:
             pred_video = pred_video[:, :, 1:]
@@ -1644,9 +1666,13 @@ class FastWAM(torch.nn.Module):
             loss_video_per_sample.device,
             dtype=loss_video_per_sample.dtype,
         )
-        return (loss_video_per_sample * video_weight).mean()
+        weighted = loss_video_per_sample * video_weight
+        # reduction="none" returns the per-sample vector (B,) for sample weighting (RA-BC).
+        return weighted if reduction == "none" else weighted.mean()
 
-    def _compute_training_action_loss(self, inputs, pred_action, target_action, timestep_action):
+    def _compute_training_action_loss(
+        self, inputs, pred_action, target_action, timestep_action, reduction: str = "mean"
+    ):
         action_loss_token = functional.mse_loss(
             pred_action.float(), target_action.float(), reduction="none"
         ).mean(dim=2)
@@ -1663,9 +1689,11 @@ class FastWAM(torch.nn.Module):
             action_loss_per_sample.device,
             dtype=action_loss_per_sample.dtype,
         )
-        return (action_loss_per_sample * action_weight).mean()
+        weighted = action_loss_per_sample * action_weight
+        # reduction="none" returns the per-sample vector (B,) for sample weighting (RA-BC).
+        return weighted if reduction == "none" else weighted.mean()
 
-    def training_loss(self, sample, tiled: bool = False):
+    def training_loss(self, sample, tiled: bool = False, reduction: str = "mean"):
         inputs = self.build_inputs(sample, tiled=tiled)
         targets = self._sample_training_targets(inputs)
         pred_video, pred_action = self._run_training_mot(inputs=inputs, targets=targets)
@@ -1674,17 +1702,20 @@ class FastWAM(torch.nn.Module):
             pred_video=pred_video,
             target_video=targets["target_video"],
             timestep_video=targets["timestep_video"],
+            reduction=reduction,
         )
         loss_action = self._compute_training_action_loss(
             inputs=inputs,
             pred_action=pred_action,
             target_action=targets["target_action"],
             timestep_action=targets["timestep_action"],
+            reduction=reduction,
         )
+        # With reduction="none" both terms are (B,), so loss_total is the per-sample loss (B,).
         loss_total = self.loss_lambda_video * loss_video + self.loss_lambda_action * loss_action
         loss_dict = {
-            "loss_video": self.loss_lambda_video * float(loss_video.detach().item()),
-            "loss_action": self.loss_lambda_action * float(loss_action.detach().item()),
+            "loss_video": self.loss_lambda_video * float(loss_video.detach().mean().item()),
+            "loss_action": self.loss_lambda_action * float(loss_action.detach().mean().item()),
         }
         return loss_total, loss_dict
 
@@ -2186,6 +2217,82 @@ class FastWAM(torch.nn.Module):
         return {
             "action": latents_action[0].detach().to(device="cpu", dtype=torch.float32),
         }
+
+    @torch.no_grad()
+    def infer_video(
+        self,
+        prompt: str | None,
+        input_image: torch.Tensor,
+        num_video_frames: int,
+        proprio: torch.Tensor | None = None,
+        context: torch.Tensor | None = None,
+        context_mask: torch.Tensor | None = None,
+        num_inference_steps: int = 20,
+        sigma_shift: float | None = None,
+        seed: int | None = None,
+        rand_device: str = "cpu",
+        tiled: bool = False,
+        action: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Denoise the video stream alone; returns uint8 frames `[T, H, W, 3]` on CPU.
+
+        Video tokens don't attend to action tokens, so this matches `infer_joint`'s video.
+        `action` `[1, T, a_dim]` conditions the video only when the video expert is action-conditioned.
+        The global RNG is left untouched, so enabling this does not change later action samples.
+        """
+        self.eval()
+        input_image, height, width = self._normalize_infer_input_image(input_image, num_video_frames)
+        proprio = self._normalize_infer_proprio(proprio)
+        rng_device = torch.device(rand_device)
+        with torch.random.fork_rng(
+            devices=[] if rng_device.type == "cpu" else [rng_device.index or 0],
+            device_type=rng_device.type,
+        ):
+            latents_video = self._make_video_latents(num_video_frames, height, width, seed, rand_device)
+        if action is not None and getattr(self.video_expert, "action_conditioned", False):
+            action = action.to(device=self.device, dtype=self.torch_dtype)
+        else:
+            action = None
+
+        input_image = input_image.to(device=self.device, dtype=self.torch_dtype)
+        first_frame_latents = self._encode_input_image_latents_tensor(input_image=input_image, tiled=tiled)
+        latents_video[:, :, 0:1] = first_frame_latents.clone()
+        fuse_flag = bool(getattr(self.video_expert, "fuse_vae_embedding_in_latents", False))
+        context, context_mask = self._prepare_infer_context(prompt, context, context_mask, proprio)
+
+        infer_timesteps_video, infer_deltas_video = self.infer_video_scheduler.build_inference_schedule(
+            num_inference_steps=num_inference_steps,
+            device=self.device,
+            dtype=latents_video.dtype,
+            shift_override=sigma_shift,
+        )
+        for step_t_video, step_delta_video in zip(infer_timesteps_video, infer_deltas_video, strict=True):
+            timestep_video = step_t_video.unsqueeze(0).to(dtype=latents_video.dtype, device=self.device)
+            video_pre = self.video_expert.pre_dit(
+                x=latents_video,
+                timestep=timestep_video,
+                context=context,
+                context_mask=context_mask,
+                action=action,
+                fuse_vae_embedding_in_latents=fuse_flag,
+            )
+            video_seq_len = int(video_pre["tokens"].shape[1])
+            video_tokens, _ = self.mot.run_video_prefill(
+                video_tokens=video_pre["tokens"],
+                video_freqs=video_pre["freqs"],
+                video_t_mod=video_pre["t_mod"],
+                video_context_payload={"context": video_pre["context"], "mask": video_pre["context_mask"]},
+                video_attention_mask=self.video_expert.build_video_to_video_mask(
+                    video_seq_len=video_seq_len,
+                    video_tokens_per_frame=int(video_pre["meta"]["tokens_per_frame"]),
+                    device=video_pre["tokens"].device,
+                ),
+            )
+            pred_video = self.video_expert.post_dit(video_tokens, video_pre)
+            latents_video = self.infer_video_scheduler.step(pred_video, step_delta_video, latents_video)
+            latents_video[:, :, 0:1] = first_frame_latents.clone()
+
+        return self._decode_latents_to_uint8(latents_video, tiled=tiled)
 
     @torch.no_grad()
     def infer(

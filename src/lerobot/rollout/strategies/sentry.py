@@ -22,8 +22,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock
 
-from lerobot.datasets import LeRobotDataset
-from lerobot.datasets.utils import DEFAULT_VIDEO_FILE_SIZE_IN_MB
+from lerobot.datasets import DEFAULT_VIDEO_FILE_SIZE_IN_MB, LeRobotDataset
 from lerobot.processor import transition_to_robot_action
 from lerobot.utils.constants import ACTION, OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
@@ -122,7 +121,7 @@ class SentryStrategy(RolloutStrategy):
 
         try:
             while not ctx.runtime.shutdown_event.is_set():
-                timer.tick(new_cycle=interpolator.needs_new_action())
+                self._tick(timer, new_cycle=interpolator.needs_new_action())
 
                 if cfg.duration > 0 and (time.perf_counter() - start_time) >= cfg.duration:
                     logger.info("Duration limit reached (%.0fs)", cfg.duration)

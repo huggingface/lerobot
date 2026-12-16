@@ -88,20 +88,13 @@ from lerobot.configs import parser
 from lerobot.policies import make_policy, make_pre_post_processors
 from lerobot.processor import TransitionKey, policy_output_to_transition, transition_to_policy_action
 from lerobot.robots import so_follower  # noqa: F401
-from lerobot.teleoperators import gamepad, so_leader  # noqa: F401
-from lerobot.teleoperators.utils import TeleopEvents
+from lerobot.teleoperators import TeleopEvents, gamepad, so_leader  # noqa: F401
 from lerobot.utils.device_utils import get_safe_torch_device
 from lerobot.utils.process import ProcessSignalHandler, ensure_multiprocessing_start_method
 from lerobot.utils.random_utils import set_seed
 from lerobot.utils.robot_utils import precise_sleep
-from lerobot.utils.transition import (
-    Transition,
-    move_transition_to_device,
-)
-from lerobot.utils.utils import (
-    TimerManager,
-    init_logging,
-)
+from lerobot.utils.transition import Transition, move_transition_to_device
+from lerobot.utils.utils import TimerManager, init_logging
 
 from .algorithms.base import RLAlgorithm
 from .algorithms.factory import make_algorithm
@@ -264,7 +257,9 @@ def act_with_policy(
     device = get_safe_torch_device(cfg.policy.device, log=True)
 
     torch.backends.cudnn.benchmark = True
-    torch.backends.cuda.matmul.allow_tf32 = True
+    if cfg.tf32 is not None:
+        torch.backends.cuda.matmul.allow_tf32 = cfg.tf32
+        torch.backends.cudnn.allow_tf32 = cfg.tf32
 
     logging.info("make_policy")
 

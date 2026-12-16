@@ -24,17 +24,20 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
 from lerobot.configs import DatasetRecordConfig
-from lerobot.datasets import LeRobotDataset
-from lerobot.datasets.utils import DEFAULT_VIDEO_FILE_SIZE_IN_MB
+from lerobot.datasets import DEFAULT_VIDEO_FILE_SIZE_IN_MB, LeRobotDataset
 from lerobot.inference import InferenceEngine, commit_action, next_interpolated_action
 from lerobot.lerobot_types import EnvTransition, PolicyPrediction, RobotObservation
 from lerobot.processor import create_transition, transition_to_robot_action
+from lerobot.robots import start_episode
 from lerobot.teleoperators import Teleoperator
-from lerobot.utils import OBS_STR, ActionInterpolator
+from lerobot.utils.action_interpolator import ActionInterpolator
+from lerobot.utils.constants import OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame
 from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.visualization_utils import log_visualization_data
+
+from ..status import RolloutStatusReporter
 
 if TYPE_CHECKING:
     from ..configs import RolloutConfig, RolloutStrategyConfig
@@ -45,6 +48,7 @@ if TYPE_CHECKING:
         RolloutContext,
         RuntimeContext,
     )
+    from ..robot_wrapper import ThreadSafeRobot
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +87,7 @@ class RolloutStrategy(abc.ABC):
     def __init__(self, config: RolloutStrategyConfig) -> None:
         self.config = config
         self._engine: InferenceEngine | None = None
+        self._status: RolloutStatusReporter | None = None
         self._interpolator: ActionInterpolator | None = None
         self._warmup_flushed: bool = False
         self._cached_obs_processed: RobotObservation | None = None
@@ -97,11 +102,21 @@ class RolloutStrategy(abc.ABC):
         """
         self._interpolator = ActionInterpolator(multiplier=ctx.runtime.cfg.interpolation_multiplier)
         self._engine = ctx.policy.inference
+        cfg = ctx.runtime.cfg
+        interval = 0.0 if cfg.interactive else cfg.status_interval_s
+        self._engine.latency.configure(interval)
+        self._status = RolloutStatusReporter(self._engine, interval, cfg.device)
         logger.info("Starting inference engine...")
         self.reset_control_state()
         self._engine.start()
         self._warmup_flushed = False
         logger.info("Inference engine started")
+
+    def _tick(self, timer: CycleTimer, *, new_cycle: bool = False) -> None:
+        """Start a control tick and report health, including warmup/paused/correction ticks."""
+        timer.tick(new_cycle=new_cycle)
+        if self._status is not None:
+            self._status.report_if_due(timer)
 
     def _require_engine(self) -> InferenceEngine:
         """The inference engine attached by :meth:`_init_engine`."""
@@ -166,6 +181,19 @@ class RolloutStrategy(abc.ABC):
         if hw.robot_wrapper.supports_hold and hw.robot_wrapper.hardware_failure is None:
             hw.robot_wrapper.hold()
             self._require_engine().acknowledge_hold()
+
+    def _start_episode(self, robot: ThreadSafeRobot, timer: CycleTimer) -> None:
+        """Start a new episode with a fresh policy: no hidden state, no queued actions.
+
+        A sim robot also resets its environment. Call it from the control loop.
+        """
+        engine = self._require_engine()
+        start_episode(robot.inner)
+        engine.reset()
+        self._require_interpolator().reset()
+        # As at start-up, the interpolator needs two inference ticks to refill; don't report them as slow.
+        timer.restart()
+        engine.resume()
 
     @contextlib.contextmanager
     def _pause_for_recording(

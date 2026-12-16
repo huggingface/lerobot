@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 # Root parsing is shared with the streaming primitives, which cannot depend on this package.
-from lerobot.streaming.location import (
+from lerobot.streaming import (
     LocationKind,
     StorageLocation,
     hf_bucket_uri,
@@ -41,7 +41,8 @@ DEFAULT_STORAGE_FORMAT = "lerobot"
 # the keyword arguments ``meta``, ``root``, ``episodes``, ``delta_timestamps``,
 # ``image_transforms``, ``tolerance_s``, ``revision``, ``return_uint8``,
 # ``depth_output_unit`` and ``token``) and a ``localize_root`` hook for
-# object-store roots.
+# object-store roots. Non-empty ``storage_options`` are forwarded to both the
+# reader and the hook when supplied by the caller.
 _DATASET_READER_MODULES: dict[str, str] = {}
 
 
@@ -62,12 +63,19 @@ def is_remote_uri(root: str | Path) -> bool:
 
 
 def dataset_location(
-    repo_id: str, root: str | Path | None = None, repo_type: str = "dataset"
+    repo_id: str,
+    root: str | Path | None = None,
+    repo_type: Literal["dataset", "bucket"] = "dataset",
+    subfolder: str | None = None,
 ) -> StorageLocation:
     """Where a dataset's files live: an explicit ``root``, else its Hub repository or bucket."""
     if root is not None:
         return StorageLocation.parse(root)
-    return StorageLocation.parse(hf_bucket_uri(repo_id) if repo_type == "bucket" else hf_dataset_uri(repo_id))
+    return StorageLocation.parse(
+        hf_bucket_uri(repo_id, subfolder)
+        if repo_type == "bucket"
+        else hf_dataset_uri(repo_id, path=subfolder)
+    )
 
 
 def is_bucket_root(repo_id: str, root: str | Path | None) -> bool:
@@ -84,7 +92,7 @@ def is_bucket_root(repo_id: str, root: str | Path | None) -> bool:
     if location.path_in_repo:
         raise ValueError(
             f"Expected a bucket root of the form {hf_bucket_uri('OWNER/BUCKET')}, got {str(root)!r}. "
-            "Datasets stored under a bucket sub-directory are not supported yet."
+            f"Pass the path inside the bucket as subfolder={location.path_in_repo!r}."
         )
     if location.repo_id != repo_id:
         raise ValueError(f"Bucket root {str(root)!r} does not match repo_id {repo_id!r}.")
@@ -116,18 +124,22 @@ def localize_remote_root(
     revision: str | None = None,
     token: str | bool | None = None,
     force_cache_sync: bool = False,
+    *,
+    storage_options: dict[str, str] | None = None,
 ) -> Path:
     """Materialize ``meta/`` for an object-store dataset and return the local dir holding it.
 
     The format cannot be read from ``meta/info.json`` before ``meta/`` exists
     locally, so each backend is asked in turn to recognize and localize the
     root. Data files are never downloaded — backends read them in place.
+    ``storage_options`` configures the connection used to read remote metadata.
     """
     errors = []
+    options_kwargs = {"storage_options": storage_options} if storage_options else {}
     for storage_format in _DATASET_READER_MODULES:
         try:
             return _reader_module(storage_format).localize_root(
-                repo_id, root, revision, token=token, force_cache_sync=force_cache_sync
+                repo_id, root, revision, token=token, force_cache_sync=force_cache_sync, **options_kwargs
             )
         except (FileNotFoundError, ImportError) as error:
             # ImportError: this format's optional dependencies are missing, which
@@ -147,6 +159,9 @@ def load_dataset_metadata(
     repo_type: Literal["dataset", "bucket"] = "dataset",
     token: str | bool | None = None,
     force_cache_sync: bool = False,
+    *,
+    storage_options: dict[str, str] | None = None,
+    subfolder: str | None = None,
 ) -> LeRobotDatasetMetadata:
     """Load dataset metadata wherever the dataset lives.
 
@@ -156,7 +171,20 @@ def load_dataset_metadata(
     from .dataset_metadata import LeRobotDatasetMetadata  # noqa: PLC0415  (import cycle)
 
     if root is not None and is_remote_uri(root):
-        root = localize_remote_root(repo_id, root, revision, token=token, force_cache_sync=force_cache_sync)
+        if subfolder is not None:
+            raise ValueError(
+                f"subfolder={subfolder!r} cannot be combined with object-store root {str(root)!r}. "
+                "Include the subfolder in root for remote map-style loading, or use StreamingLeRobotDataset "
+                "for default-format buckets."
+            )
+        root = localize_remote_root(
+            repo_id,
+            root,
+            revision,
+            token=token,
+            force_cache_sync=force_cache_sync,
+            storage_options=storage_options,
+        )
         force_cache_sync = False  # the localized meta/ is already fresh
     return LeRobotDatasetMetadata(
         repo_id,
@@ -165,4 +193,5 @@ def load_dataset_metadata(
         repo_type=repo_type,
         token=token,
         force_cache_sync=force_cache_sync,
+        subfolder=subfolder,
     )
