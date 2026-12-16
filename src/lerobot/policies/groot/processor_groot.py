@@ -704,13 +704,13 @@ def _iter_action_state_training_samples(dataset: Any):
                 abs_idx = _as_int(item["index"])
                 query_indices, padding = reader._get_query_indices(abs_idx, ep_idx)
                 action = reader._query_hf_dataset([{ACTION: query_indices[ACTION]}])[0][ACTION]
-                pad_mask = padding.get(f"{ACTION}_is_pad")
+                pad_mask = padding.get(f"pad.time.{ACTION}")
             yield action, state, pad_mask
         return
 
     for idx in range(len(dataset)):
         item = dataset[idx]
-        yield item.get(ACTION), item.get(OBS_STATE), item.get(f"{ACTION}_is_pad")
+        yield item.get(ACTION), item.get(OBS_STATE), item.get(f"pad.time.{ACTION}")
 
 
 def _make_relative_action_training_stats(
@@ -1915,7 +1915,7 @@ class GrootN17PackInputsStep(ProcessorStep):
                 horizon = self.action_horizon
             horizon_valid = torch.zeros(bsz, horizon, dtype=torch.bool, device=action.device)
             horizon_valid[:, :valid_horizon] = True
-            action_is_pad = comp.get(f"{ACTION}_is_pad")
+            action_is_pad = comp.get(f"pad.time.{ACTION}")
             if action_is_pad is None:
                 action_is_pad = comp.get("action_horizon_is_pad")
             if action_is_pad is not None:
