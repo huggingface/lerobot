@@ -593,6 +593,21 @@ color = true
 paths = ["src/lerobot"]
 exclude = ["src/lerobot/policies/molmoact2/molmoact2_hf_model"]
 
+# Test coverage of src/lerobot. Fast Tests runs every tier with `--cov` and its `coverage` job combines them into
+# the job summary. Locally: `pytest tests --cov --cov-report=term-missing`.
+[tool.coverage.run]
+source = ["lerobot"]
+relative_files = true
+omit = ["src/lerobot/policies/molmoact2/molmoact2_hf_model/*"]
+
+[tool.coverage.report]
+skip_empty = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+]
+
 [tool.pytest.ini_options]
 markers = [
     "multigpu: distributed tests needing 2-4 GPUs (CI: docker_publish.yml lane)",
