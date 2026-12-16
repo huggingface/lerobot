@@ -62,7 +62,6 @@ lerobot-train \
     --job_name=pi0_training \
     --policy.pretrained_path=lerobot/pi0_base \
     --policy.repo_id=your_repo_id \
-    --policy.compile_model=true \
     --policy.gradient_checkpointing=true \
     --policy.dtype=float32 \
     --policy.optimizer_fused=true \
@@ -76,7 +75,7 @@ lerobot-train \
 
 ### Key Training Parameters
 
-- **`--policy.compile_model=true`**: Enables model compilation for faster training
+- **`--policy.compile_model=true`**: Enables model compilation for faster training. It is left out of the example above: with float32 weights it ran out of memory at batch 32 on an 80 GB GPU
 - **`--policy.gradient_checkpointing=true`**: Reduces memory usage significantly during training
 - **`--policy.dtype=float32 --accelerator.mixed_precision=bf16`**: Mixed precision training: AdamW updates float32 weights while autocast runs the compute in bfloat16 (see [mixed precision](./torch_accelerators#mixed-precision)). `--policy.dtype=bfloat16` is not mixed precision: it stores the trainable weights themselves in bfloat16 with no float32 copy, so AdamW rounds away every update smaller than 1/512 of a weight ([arXiv:2610.31859](https://arxiv.org/abs/2610.31859)). float32 storage takes 4 bytes per weight instead of 2 for the weights, their gradients and both AdamW states; lower `--batch_size` if you run out of memory. At inference, pass `--policy.dtype=bfloat16` to `lerobot-eval` or `lerobot-rollout`: the checkpoint saves `dtype: float32`, so the policy would otherwise run entirely in float32
 - **`--batch_size=32`**: Batch size for training, adapt this based on your GPU memory
