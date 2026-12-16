@@ -39,10 +39,12 @@ from lerobot.processor import (
     UnnormalizerProcessorStep,
     load_pretrained_policy_processors,
     policy_action_to_transition,
+    to_absolute_actions,
     to_relative_actions,
     transition_to_policy_action,
 )
 from lerobot.utils.constants import (
+    ACTION,
     MESSAGES_RENDERED,
     OBS_LANGUAGE,
     OBS_LANGUAGE_ATTENTION_MASK,
@@ -335,27 +337,124 @@ class OraConversationStep(ProcessorStep):
         return features
 
 
+# An arm's block in an end-effector pose: position, 6D rotation (the first two columns of the rotation matrix),
+# gripper (absolute).
+POSE_POSITION, POSE_ROTATION, POSE_SIZE = slice(0, 3), slice(3, 9), 10
+
+
+def rot6d_to_matrix(rot6d: Tensor) -> Tensor:
+    """Rotation matrices (..., 3, 3) from 6D rotations (..., 6), orthonormalized as upstream (Gram-Schmidt)."""
+    first = torch.nn.functional.normalize(rot6d[..., :3], dim=-1)
+    third = torch.nn.functional.normalize(torch.cross(first, rot6d[..., 3:], dim=-1), dim=-1)
+    second = torch.cross(third, first, dim=-1)
+    return torch.stack([first, second, third], dim=-1)
+
+
+def matrix_to_rot6d(matrix: Tensor) -> Tensor:
+    return torch.cat([matrix[..., :, 0], matrix[..., :, 1]], dim=-1)
+
+
 @ProcessorStepRegistry.register(name="ora_relative_actions_processor")
 @dataclass
 class OraRelativeActionsProcessorStep(RelativeActionsProcessorStep):
-    """Relative actions with one anchor per step of a training window.
+    """Relative actions, with one anchor per step of a training window and end-effector poses composed as poses.
 
     A window's actions (B, K * chunk, D) hold one chunk per step; each chunk becomes relative to its own step's
-    state (B, K, D). A single observation (inference) is handled as `RelativeActionsProcessorStep`.
+    state (B, K, D). The arm blocks starting at `pose_arms` are end-effector poses [x, y, z, 6D rotation,
+    gripper], as in the released checkpoint: the action's position is relative to the state's, its rotation is
+    `R_action @ R_state^T` and its gripper stays absolute. Other dimensions follow `RelativeActionsProcessorStep`.
     """
 
+    pose_arms: list[int] = field(default_factory=list)
+
+    def _additive_mask(self, action_dim: int) -> list[bool]:
+        mask = self._build_mask(action_dim)
+        for start in self.pose_arms:
+            mask[start : start + POSE_SIZE] = [False] * POSE_SIZE
+        return mask
+
+    def _poses(self, actions: Tensor, state: Tensor) -> tuple[Tensor, Tensor]:
+        """The action and state pose blocks, (B, [T,] arms, POSE_SIZE), the state broadcast over time."""
+        state = state.to(device=actions.device, dtype=actions.dtype)
+        index = torch.tensor(
+            [[start + i for i in range(POSE_SIZE)] for start in self.pose_arms], device=actions.device
+        )
+        action_poses, state_poses = actions[..., index], state[..., index]
+        if actions.ndim == 3:
+            state_poses = state_poses.unsqueeze(1)
+        return action_poses, state_poses.expand_as(action_poses)
+
+    def _write_poses(self, actions: Tensor, poses: Tensor) -> Tensor:
+        for arm, start in enumerate(self.pose_arms):
+            actions[..., start : start + POSE_SIZE] = poses[..., arm, :]
+        return actions
+
+    def relative(self, actions: Tensor, state: Tensor) -> Tensor:
+        """Actions relative to `state` (B, D): actions (B, D) or (B, T, D)."""
+        relative = to_relative_actions(actions, state, self._additive_mask(actions.shape[-1]))
+        if not self.pose_arms:
+            return relative
+        target, anchor = self._poses(actions, state)
+        poses = target.clone()
+        poses[..., POSE_POSITION] = target[..., POSE_POSITION] - anchor[..., POSE_POSITION]
+        rotation = (
+            rot6d_to_matrix(target[..., POSE_ROTATION]) @ rot6d_to_matrix(anchor[..., POSE_ROTATION]).mT
+        )
+        poses[..., POSE_ROTATION] = matrix_to_rot6d(rotation)
+        return self._write_poses(relative, poses)
+
+    def absolute(self, actions: Tensor, state: Tensor) -> Tensor:
+        """The inverse of `relative`."""
+        absolute = to_absolute_actions(actions, state, self._additive_mask(actions.shape[-1]))
+        if not self.pose_arms:
+            return absolute
+        delta, anchor = self._poses(actions, state)
+        poses = delta.clone()
+        poses[..., POSE_POSITION] = anchor[..., POSE_POSITION] + delta[..., POSE_POSITION]
+        rotation = rot6d_to_matrix(delta[..., POSE_ROTATION]) @ rot6d_to_matrix(anchor[..., POSE_ROTATION])
+        poses[..., POSE_ROTATION] = matrix_to_rot6d(rotation)
+        return self._write_poses(absolute, poses)
+
     def __call__(self, transition: EnvTransition) -> EnvTransition:
-        state = (transition.get(TransitionKey.OBSERVATION) or {}).get(OBS_STATE)
+        observation = transition.get(TransitionKey.OBSERVATION) or {}
+        state = observation.get(OBS_STATE)
+        if state is not None and not self._chunk_in_flight():
+            self._last_state = state
         action = transition.get(TransitionKey.ACTION)
-        if not self.enabled or state is None or state.ndim != 3 or not isinstance(action, Tensor):
-            return super().__call__(transition)
-        batch_size, window, state_dim = state.shape
-        chunks = action.reshape(batch_size * window, action.shape[1] // window, action.shape[-1])
-        mask = self._build_mask(action.shape[-1])
-        relative = to_relative_actions(chunks, state.reshape(batch_size * window, state_dim), mask)
+        if not self.enabled or state is None or action is None:
+            return transition
+        if not isinstance(action, Tensor):
+            raise ValueError(f"Ora's relative actions need a tensor action, got {type(action)}")
         new_transition = transition.copy()
-        new_transition[TransitionKey.ACTION] = relative.reshape(action.shape)
+        if state.ndim == 3:
+            batch_size, window, state_dim = state.shape
+            chunks = action.reshape(batch_size * window, action.shape[1] // window, action.shape[-1])
+            relative = self.relative(chunks, state.reshape(batch_size * window, state_dim))
+            new_transition[TransitionKey.ACTION] = relative.reshape(action.shape)
+        else:
+            new_transition[TransitionKey.ACTION] = self.relative(action, state)
         return new_transition
+
+    def get_config(self) -> dict[str, Any]:
+        return {**super().get_config(), "pose_arms": self.pose_arms}
+
+
+@ProcessorStepRegistry.register(name="ora_absolute_actions_processor")
+@dataclass
+class OraAbsoluteActionsProcessorStep(AbsoluteActionsProcessorStep):
+    """Absolute actions from the anchor its paired `OraRelativeActionsProcessorStep` cached, poses included."""
+
+    def action(self, action: PolicyAction) -> PolicyAction:
+        if not self.enabled:
+            return action
+        if not isinstance(self.relative_step, OraRelativeActionsProcessorStep):
+            raise RuntimeError(
+                "OraAbsoluteActionsProcessorStep needs its paired OraRelativeActionsProcessorStep."
+            )
+        state = self.relative_step.get_cached_state()
+        if state is None:
+            raise RuntimeError("No anchor state is cached: run the preprocessor before the postprocessor.")
+        return self.relative_step.absolute(action, state)
 
 
 def _conversation_step(config: OraConfig) -> OraConversationStep:
@@ -387,10 +486,16 @@ def make_ora_pre_post_processors(
         from lerobot.datasets import TrainingRecipe  # recipes need the dataset extra
 
         recipe = TrainingRecipe.from_dict(config.recipe)
+    action_dim = config.output_features[ACTION].shape[-1]
+    if any(start < 0 or start + POSE_SIZE > action_dim for start in config.pose_action_arms):
+        raise ValueError(
+            f"pose_action_arms {config.pose_action_arms} must start {POSE_SIZE}-dim blocks in the action."
+        )
     relative_step = OraRelativeActionsProcessorStep(
         enabled=config.use_relative_actions,
         exclude_joints=config.relative_exclude_joints,
         action_names=config.action_feature_names,
+        pose_arms=config.pose_action_arms,
     )
     input_steps = [
         RenameObservationsProcessorStep(rename_map={}),
@@ -410,7 +515,7 @@ def make_ora_pre_post_processors(
         UnnormalizerProcessorStep(
             features=config.output_features, norm_map=config.normalization_mapping, stats=dataset_stats
         ),
-        AbsoluteActionsProcessorStep(enabled=config.use_relative_actions, relative_step=relative_step),
+        OraAbsoluteActionsProcessorStep(enabled=config.use_relative_actions, relative_step=relative_step),
         DeviceProcessorStep(device="cpu"),
     ]
     return (

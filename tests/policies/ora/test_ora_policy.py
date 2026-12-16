@@ -31,7 +31,14 @@ from lerobot.policies.ora import (  # noqa: E402
     modeling_ora,  # noqa: E402
 )
 from lerobot.policies.ora.action_codec_ora import OraActionCodec, save_ora_codec  # noqa: E402
-from lerobot.policies.ora.processor_ora import ORA_ACTION_SLOTS, ORA_LOSS_MASK, ORA_STEP_TOKENS  # noqa: E402
+from lerobot.policies.ora.processor_ora import (  # noqa: E402
+    ORA_ACTION_SLOTS,
+    ORA_LOSS_MASK,
+    ORA_STEP_TOKENS,
+    OraRelativeActionsProcessorStep,
+    matrix_to_rot6d,
+    rot6d_to_matrix,
+)
 from lerobot.processor import PolicyProcessorPipeline  # noqa: E402
 from lerobot.utils.constants import ACTION, MESSAGES_RENDERED, OBS_LANGUAGE_TOKENS, OBS_STATE  # noqa: E402
 
@@ -282,6 +289,33 @@ def test_a_new_instruction_opens_a_kept_reasoning_turn(assets, monkeypatch):
     resent = fed.index(batch[ORA_STEP_TOKENS][0].tolist())
     assert session.kept_length == kept + sum(len(tokens) for tokens in fed[:resent])
     assert not session.done
+
+
+def end_effector_poses(*shape: int, generator: torch.Generator) -> torch.Tensor:
+    """Two arms of [x, y, z, 6D rotation, gripper] with random proper rotations, (*shape, 20)."""
+    q = torch.linalg.qr(torch.randn(*shape, 2, 3, 3, generator=generator)).Q
+    rotations = q * torch.linalg.det(q)[..., None, None]
+    position, gripper = (
+        torch.rand(*shape, 2, 3, generator=generator),
+        torch.rand(*shape, 2, 1, generator=generator),
+    )
+    return torch.cat([position, matrix_to_rot6d(rotations), gripper], -1).flatten(-2)
+
+
+def test_end_effector_poses_are_composed_as_poses():
+    """Released contract: per arm, position = anchor + delta, rotation = R_delta @ R_anchor, gripper absolute."""
+    generator = torch.Generator().manual_seed(0)
+    step = OraRelativeActionsProcessorStep(enabled=True, exclude_joints=[], pose_arms=[0, 10])
+    state, actions = end_effector_poses(2, generator=generator), end_effector_poses(2, 4, generator=generator)
+
+    delta = step.relative(actions, state)
+    torch.testing.assert_close(step.absolute(delta, state), actions)
+    anchor = rot6d_to_matrix(state[:, None, 13:19])
+    torch.testing.assert_close(
+        rot6d_to_matrix(delta[..., 13:19]) @ anchor, rot6d_to_matrix(actions[..., 13:19])
+    )
+    torch.testing.assert_close(delta[..., 10:13], actions[..., 10:13] - state[:, None, 10:13])
+    torch.testing.assert_close(delta[..., [9, 19]], actions[..., [9, 19]])
 
 
 def test_save_reload_and_act_through_the_processors(assets, tmp_path, monkeypatch):

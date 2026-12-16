@@ -43,9 +43,14 @@ The backbone's Gated DeltaNet layers run on PyTorch kernels by default. Install
 ## Checkpoint
 
 `lerobot/ora` is the BF16 release converted to a LeRobot checkpoint: weights, config, processors, tokenizer and
-action codec. It drives the bimanual YAM station of the release: three cameras (`base_0_rgb`, `left_wrist_0_rgb`,
-`right_wrist_0_rgb`), a 20-dimensional end-effector state, and actions that are per-arm position deltas, rotation
-deltas in the 6D representation, and grippers.
+action codec, for the bimanual YAM station of the release: three cameras (`base_0_rgb`, `left_wrist_0_rgb`,
+`right_wrist_0_rgb`) and a 20-dimensional end-effector state, per arm a position, a rotation in the 6D
+representation (the first two columns of its matrix) and a gripper.
+
+The model predicts each arm's pose relative to the state of the step. The postprocessor turns it into an absolute
+end-effector pose in the state's frame (`pose_action_arms=[0, 10]`): the state's position plus the predicted
+offset, the predicted rotation composed with the state's (`R_delta @ R_state`), and the gripper as predicted. The
+robot or simulation receiving these actions solves the inverse kinematics.
 
 Load it with `--policy.path=lerobot/ora` or `OraPolicy.from_pretrained("lerobot/ora")`. The released contract
 predicts frames t+5 to t+9 from the observation at t (`action_start_offset=5`), so that the next step's inference
@@ -74,6 +79,11 @@ Without a recipe, the task is the opening prompt. With a recipe (`--policy.recip
   observation and the action; the recipe's targets are supervised.
 
 At inference, `return_reasoning=true` adds the reasoning of each step to the policy's output.
+
+A new task during an episode, for example `/subtask` in an interactive rollout, opens a turn with the current
+observation and the new instruction, answered with reasoning that stays in the context, as upstream does for an
+operator's message. A new task also resumes an episode the model had ended. `/autosteer` asks for the next subtask,
+which needs a recipe that supervises one.
 `generate_text` answers a rendered query, for example a visual question, in a reasoning turn on the current
 observation.
 
@@ -137,6 +147,7 @@ the Hub with `--push_to_hub=true --hub_repo_id=<repo>` and pass that repository.
 | `policy.n_history_steps`             | `4`     | Steps in a training window                                                                      |
 | `policy.action_history_mask_prob`    | `0.1`   | Probability of masking a past action turn during training                                       |
 | `policy.use_relative_actions`        | `false` | Actions relative to the state, except `relative_exclude_joints`                                 |
+| `policy.pose_action_arms`            | `[]`    | Start of each arm's end-effector pose block, made relative as a pose                            |
 | `policy.recipe_path`                 | `None`  | Recipe for reasoning targets                                                                    |
 | `policy.opening_reasoning`           | `true`  | Opens each episode with a reasoning turn                                                        |
 | `policy.max_text_tokens`             | `512`   | Longest reasoning turn                                                                          |
@@ -156,4 +167,4 @@ training code:
 - One `<|action_mask|>` token replaces each action token of a masked step.
 - Images are resized in floating point; upstream resizes `uint8` images.
 - The JPEG and state-noise augmentations of the YAM release are not applied.
-- After `<|robot_task_done|>`, the policy holds the robot still until the episode is reset.
+- After `<|robot_task_done|>`, the policy holds the robot still until the episode is reset or the task changes.

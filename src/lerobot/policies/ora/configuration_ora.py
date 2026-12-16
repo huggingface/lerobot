@@ -91,9 +91,12 @@ class OraConfig(PreTrainedConfig):
     image_min_pixels: int = 65_536
     image_max_pixels: int = 2_097_152
 
-    # Relative actions (joint-space embodiments): actions minus the step's state, except `relative_exclude_joints`
+    # Relative actions: actions minus the step's state, except `relative_exclude_joints`. End-effector poses
+    # [x, y, z, 6D rotation, gripper] starting at the `pose_action_arms` indices are composed as poses instead
+    # (rotation `R_action @ R_state^T`, gripper absolute), the released checkpoint's contract with [0, 10].
     use_relative_actions: bool = False
     relative_exclude_joints: list[str] = field(default_factory=lambda: ["gripper"])
+    pose_action_arms: list[int] = field(default_factory=list)
     action_feature_names: list[str] | None = None
 
     normalization_mapping: dict[str, NormalizationMode] = field(
@@ -142,6 +145,10 @@ class OraConfig(PreTrainedConfig):
             raise ValueError("Sampling temperatures and top-k must be non-negative")
         if not 0 < self.image_min_pixels <= self.image_max_pixels:
             raise ValueError("image_min_pixels must be positive and at most image_max_pixels")
+        if self.pose_action_arms and not self.use_relative_actions:
+            raise ValueError(
+                "pose_action_arms makes actions relative poses: it needs use_relative_actions=true"
+            )
         if self.recipe_path is not None:
             # Recipes live in the optional `dataset` extra, which building a config must not require.
             from lerobot.datasets import resolve_recipe_override
