@@ -21,6 +21,8 @@
 ARG SIM=libero
 # With SIM=envhub, the image an EnvHub repository builds from its own envhub.Dockerfile, if it has one.
 ARG ENVHUB_IMAGE=
+# Set by BuildKit: the RoboWild stage selects its arm64 variant with it.
+ARG TARGETARCH
 
 # ---------------------------------------------------------------------------- shared base
 # Plain Ubuntu: the NVIDIA container runtime mounts the host driver (EGL, Vulkan, CUDA) into any image. A
@@ -202,6 +204,41 @@ RUN git clone https://github.com/NVlabs/RoboLab.git ~/robolab \
     && git -C ~/robolab lfs install --local && git -C ~/robolab lfs pull \
     && rm -rf ~/robolab/.git \
     && uv pip install --no-cache -e ~/robolab
+
+# ---------------------------------------------------------------------------- RoboWild
+FROM base AS robowild_deps
+# Isaac Sim's Kit renders through X and OpenGL libraries the base lacks; RoboWild's assets are git LFS objects.
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libxt6 libopengl0 libglu1-mesa git-lfs \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+USER user_lerobot
+# Accepts the NVIDIA Isaac Sim EULA. RoboWild reads its assets from ASSETS_DIR.
+ENV ACCEPT_EULA=Y OMNI_KIT_ACCEPT_EULA=YES ASSETS_DIR=/home/user_lerobot/robowild_assets
+# RoboWild's Isaac Sim 6.0.1 and Isaac Lab 3.0 beta 2 stack, as in the RoboLab stage.
+RUN UV_INDEX_STRATEGY=unsafe-best-match uv pip install --no-cache --extra-index-url https://pypi.nvidia.com \
+        "isaaclab[isaacsim]==3.0.0b2.post1" "tinyobjloader==2.0.0rc13"
+# RoboWild's scenes, objects and robots (about 18 GB, Apache 2.0), at a pinned revision.
+# Git LFS fetches its 14,000 files in batches, where per-file Hub requests are rate limited. Git's copy goes with .git.
+ARG ROBOWILD_ASSETS_REVISION=08624522da28a063eb13335112a7d7ec2e1cf993
+RUN GIT_LFS_SKIP_SMUDGE=1 git clone https://huggingface.co/datasets/xlangai/RoboWild ${ASSETS_DIR} \
+    && git -C ${ASSETS_DIR} checkout ${ROBOWILD_ASSETS_REVISION} \
+    && git -C ${ASSETS_DIR} lfs install --local && git -C ${ASSETS_DIR} lfs pull \
+    && rm -rf ${ASSETS_DIR}/.git
+# RoboWild's own dependencies, pinned. topoly (task 28-02's knot check) has no arm64 wheel.
+ARG ROBOWILD_SHA=46ecbc348ae44e5399480493577f460fafdc24a8
+RUN git clone https://github.com/xlang-ai/RoboWild.git ~/robowild \
+    && git -C ~/robowild checkout ${ROBOWILD_SHA} \
+    && rm -rf ~/robowild/.git \
+    && uv pip install --no-cache "pydantic==2.11.10" "psutil==5.9.8" "python-dotenv==1.2.4" "pyyaml==6.0.3" \
+         "topoly==1.1.0; platform_machine == 'x86_64'" \
+    && uv pip install --no-cache --no-deps -e ~/robowild/source/robowild
+
+FROM robowild_deps AS robowild_amd64
+# On arm64, Isaac Sim needs OpenMP loaded first and checks LD_PRELOAD for it.
+FROM robowild_deps AS robowild_arm64
+ENV LD_PRELOAD=/lib/aarch64-linux-gnu/libgomp.so.1
+FROM robowild_${TARGETARCH} AS robowild_native
 
 # ---------------------------------------------------------------------------- RoboMME
 FROM base AS robomme_native
@@ -393,7 +430,7 @@ RUN case "${SIM}" in libero|robocerebra|libero_plus) \
 # The server must import without torch, except in images whose simulator ships its own.
 RUN case "${SIM}" in \
         libero|robocerebra|libero_plus) module=libero ;; \
-        robolab|robomme|robotwin) module= ;; \
+        robolab|robowild|robomme|robotwin) module= ;; \
         *) module=${SIM} ;; \
     esac \
     && if [ -n "$module" ]; then python -c "import sys; sys.modules['torch'] = None; \
@@ -402,6 +439,7 @@ import lerobot.scripts.lerobot_env_server; import lerobot.sim.integrations.$modu
 # no GPU driver, so RoboTwin's planner (CuRobo's motion generator) is only importable at runtime.
 RUN case "${SIM}" in \
         robolab) python -c "import lerobot.env_server.server, lerobot.sim.integrations.robolab, robolab.constants, isaacsim" ;; \
+        robowild) python -c "import lerobot.env_server.server, lerobot.sim.integrations.robowild, robowild.tasks, isaacsim" ;; \
         robomme) python -c "import lerobot.env_server.server, scipy.sparse, trimesh, mani_skill.utils.common" ;; \
         robotwin) python -c "import lerobot.env_server.server, warp, sapien.core, mplib, toppra, open3d, cv2, \
 pytorch3d, trimesh; warp.torch; from curobo.types.math import Pose" ;; \
