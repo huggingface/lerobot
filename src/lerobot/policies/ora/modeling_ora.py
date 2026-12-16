@@ -274,6 +274,7 @@ class OraPolicy(PreTrainedPolicy):
     def reset(self) -> None:
         self._sessions: list[OraSession] = []
         self._action_queue: deque[Tensor] = deque(maxlen=self.config.n_action_steps)
+        self._ahead: deque[tuple[Tensor, list[str] | None]] = deque()  # predicted chunks not played yet
         self._new_reasoning: list[str] | None = None
 
     def chunk_inference_spec(self) -> ChunkPolicySpec:
@@ -539,13 +540,23 @@ class OraPolicy(PreTrainedPolicy):
 
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor | PolicyOutput:
+        """The next action, from chunks predicted `config.chunk_lag` predictions ahead.
+
+        A chunk predicted from the observation at t starts at t + `action_start_offset`, as the released model
+        runs while the previous chunk plays. Synchronously, the chunk played from t was predicted from the
+        observation at t - `action_start_offset`; the first observation of an episode predicts the first
+        `chunk_lag + 1` chunks. Its relative-action step anchors each chunk on the state it was predicted from.
+        """
         self.eval()
         if len(self._action_queue) == 0:
-            actions = self.predict_action_chunk(batch)[:, : self.config.n_action_steps]
+            while len(self._ahead) <= self.config.chunk_lag:
+                actions = self.predict_action_chunk(batch)[:, : self.config.n_action_steps]
+                self._ahead.append((actions, self._new_reasoning))
+            actions, reasoning = self._ahead.popleft()
             self._action_queue.extend(actions.transpose(0, 1))
-            if self.config.return_reasoning and self._new_reasoning is not None:
+            if self.config.return_reasoning and reasoning is not None:
                 action = self._action_queue.popleft()
-                return PolicyOutput(action=action, prediction={"language": {"plan": self._new_reasoning}})
+                return PolicyOutput(action=action, prediction={"language": {"plan": reasoning}})
         return self._action_queue.popleft()
 
     def supports_text_generation(self) -> bool:

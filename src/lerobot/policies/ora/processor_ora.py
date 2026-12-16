@@ -13,6 +13,7 @@
 # limitations under the License.
 """Ora processors: recipe rendering, the conversation of a training window or of one step, and the factories."""
 
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -363,9 +364,15 @@ class OraRelativeActionsProcessorStep(RelativeActionsProcessorStep):
     state (B, K, D). The arm blocks starting at `pose_arms` are end-effector poses [x, y, z, 6D rotation,
     gripper], as in the released checkpoint: the action's position is relative to the state's, its rotation is
     `R_action @ R_state^T` and its gripper stays absolute. Other dimensions follow `RelativeActionsProcessorStep`.
+
+    Bound to the policy's action queue (synchronous rollouts and evaluation), the anchor of the chunk being
+    played is the state cached `anchor_lag` chunks earlier, matching `OraPolicy.select_action`, which plays the
+    chunk predicted `chunk_lag` predictions ago. Unbound (chunk inference), each chunk uses the latest state.
     """
 
     pose_arms: list[int] = field(default_factory=list)
+    anchor_lag: int = 0
+    _anchors: deque[Tensor] = field(default_factory=deque, init=False, repr=False)
 
     def _additive_mask(self, action_dim: int) -> list[bool]:
         mask = self._build_mask(action_dim)
@@ -419,7 +426,11 @@ class OraRelativeActionsProcessorStep(RelativeActionsProcessorStep):
         observation = transition.get(TransitionKey.OBSERVATION) or {}
         state = observation.get(OBS_STATE)
         if state is not None and not self._chunk_in_flight():
-            self._last_state = state
+            lag = self.anchor_lag if self._count_queued_actions is not None else 0
+            self._anchors.append(state)
+            while len(self._anchors) > lag + 1:
+                self._anchors.popleft()
+            self._last_state = self._anchors[0]
         action = transition.get(TransitionKey.ACTION)
         if not self.enabled or state is None or action is None:
             return transition
@@ -435,8 +446,12 @@ class OraRelativeActionsProcessorStep(RelativeActionsProcessorStep):
             new_transition[TransitionKey.ACTION] = self.relative(action, state)
         return new_transition
 
+    def reset(self) -> None:
+        super().reset()
+        self._anchors.clear()
+
     def get_config(self) -> dict[str, Any]:
-        return {**super().get_config(), "pose_arms": self.pose_arms}
+        return {**super().get_config(), "pose_arms": self.pose_arms, "anchor_lag": self.anchor_lag}
 
 
 @ProcessorStepRegistry.register(name="ora_absolute_actions_processor")
@@ -496,6 +511,7 @@ def make_ora_pre_post_processors(
         exclude_joints=config.relative_exclude_joints,
         action_names=config.action_feature_names,
         pose_arms=config.pose_action_arms,
+        anchor_lag=config.chunk_lag,
     )
     input_steps = [
         RenameObservationsProcessorStep(rename_map={}),
@@ -546,11 +562,12 @@ def make_ora_pre_post_processors_from_pretrained(
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
 ]:
-    """Load the checkpoint's pipelines, re-pinning the conversation settings the active config owns.
+    """Load the checkpoint's pipelines, re-pinning the settings the active config owns.
 
-    A fine-tuning run's cameras, action codec and history masking come from its config, not from the saved
-    pipeline. The relative-action settings lerobot-train passes for `relative_actions_processor` go to Ora's
-    relative-action step.
+    A fine-tuning run's cameras, action codec, history masking and relative actions come from its config, not
+    from the saved pipeline: fine-tuning the released checkpoint, whose actions are relative poses, on a
+    joint-space robot must not keep its pose arms. Overrides lerobot-train passes for the generic relative and
+    absolute action steps go to Ora's.
     """
     del dataset_stats, dataset_meta
     codec = config.action_codec_config or {}
@@ -561,16 +578,29 @@ def make_ora_pre_post_processors_from_pretrained(
             "action_history_mask_prob": config.action_history_mask_prob,
             "image_min_pixels": config.image_min_pixels,
             "image_max_pixels": config.image_max_pixels,
-        }
+        },
+        "ora_relative_actions_processor": {
+            "enabled": config.use_relative_actions,
+            "exclude_joints": config.relative_exclude_joints,
+            "action_names": config.action_feature_names,
+            "pose_arms": config.pose_action_arms,
+            "anchor_lag": config.chunk_lag,
+        },
     }
     for step, values in (preprocessor_overrides or {}).items():
         name = "ora_relative_actions_processor" if step == "relative_actions_processor" else step
         overrides[name] = {**overrides.get(name, {}), **values}
+    output_overrides: dict[str, dict[str, Any]] = {
+        "ora_absolute_actions_processor": {"enabled": config.use_relative_actions}
+    }
+    for step, values in (postprocessor_overrides or {}).items():
+        name = "ora_absolute_actions_processor" if step == "absolute_actions_processor" else step
+        output_overrides[name] = {**output_overrides.get(name, {}), **values}
     return load_pretrained_policy_processors(
         pretrained_path,
         revision=revision,
         preprocessor_overrides=overrides,
-        postprocessor_overrides=postprocessor_overrides,
+        postprocessor_overrides=output_overrides,
         preprocessor_config_filename=preprocessor_config_filename,
         postprocessor_config_filename=postprocessor_config_filename,
         trust_remote_code=config.trust_remote_code,

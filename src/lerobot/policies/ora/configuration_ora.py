@@ -134,6 +134,11 @@ class OraConfig(PreTrainedConfig):
             raise ValueError(f"n_action_steps must be between 1 and chunk_size ({self.chunk_size})")
         if self.action_start_offset < 0 or self.n_history_steps < 1:
             raise ValueError("action_start_offset must be >= 0 and n_history_steps >= 1")
+        if self.action_start_offset % self.n_action_steps:
+            raise ValueError(
+                f"action_start_offset ({self.action_start_offset}) must be a multiple of n_action_steps "
+                f"({self.n_action_steps}): a chunk is played once its observation is action_start_offset frames old."
+            )
         if not 0.0 <= self.action_history_mask_prob < 1.0:
             raise ValueError("action_history_mask_prob must be in [0, 1)")
         if (
@@ -198,6 +203,12 @@ class OraConfig(PreTrainedConfig):
     @property
     def observation_delta_indices(self) -> list[int]:
         return self.history_offsets
+
+    @property
+    def chunk_lag(self) -> int:
+        """Chunks predicted ahead of the one being played, as the robot runs `action_start_offset` frames behind
+        the observations: the synchronous `select_action` plays the chunk predicted this many predictions ago."""
+        return self.action_start_offset // self.n_action_steps
 
     @property
     def action_delta_indices(self) -> list[int]:

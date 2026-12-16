@@ -36,10 +36,11 @@ from lerobot.policies.ora.processor_ora import (  # noqa: E402
     ORA_LOSS_MASK,
     ORA_STEP_TOKENS,
     OraRelativeActionsProcessorStep,
+    make_ora_pre_post_processors_from_pretrained,
     matrix_to_rot6d,
     rot6d_to_matrix,
 )
-from lerobot.processor import PolicyProcessorPipeline  # noqa: E402
+from lerobot.processor import PolicyProcessorPipeline, bind_relative_anchor  # noqa: E402
 from lerobot.utils.constants import ACTION, MESSAGES_RENDERED, OBS_LANGUAGE_TOKENS, OBS_STATE  # noqa: E402
 
 pytestmark = pytest.mark.dataset
@@ -316,6 +317,48 @@ def test_end_effector_poses_are_composed_as_poses():
     )
     torch.testing.assert_close(delta[..., 10:13], actions[..., 10:13] - state[:, None, 10:13])
     torch.testing.assert_close(delta[..., [9, 19]], actions[..., [9, 19]])
+
+
+def test_synchronous_actions_run_one_chunk_behind_the_observations(assets, monkeypatch):
+    """Released contract (action_start_offset = n_action_steps = 5): the chunk played from tick t was predicted,
+    and is anchored, at tick t - 5; the first observation predicts the first two chunks."""
+    config = make_config(assets, use_relative_actions=True, relative_exclude_joints=[])
+    policy = OraPolicy(config)
+    preprocessor, postprocessor = make_ora_pre_post_processors(config, dataset_stats=STATS)
+    bind_relative_anchor(policy, preprocessor)
+    predicted_from = []
+
+    def predict(batch):  # chunk k holds the relative action k
+        predicted_from.append(batch["tick"])
+        return torch.full((1, config.chunk_size, ACTION_DIM), float(len(predicted_from) - 1))
+
+    monkeypatch.setattr(policy, "predict_action_chunk", predict)
+    played = []
+    for tick in range(15):
+        observation = {OBS_STATE: torch.full((STATE_DIM,), float(tick) / 100)}
+        batch = preprocessor({**observation, **{key: torch.rand(shape) for key, shape in CAMERAS.items()}})
+        played.append(postprocessor(policy.select_action({**batch, "tick": tick}))[0, 0].item())
+
+    assert predicted_from == [0, 0, 5, 10]
+    expected = [0.0] * 5 + [1.0] * 5 + [2.05] * 5  # chunk 2 was predicted, and anchored, at tick 5
+    torch.testing.assert_close(torch.tensor(played), torch.tensor(expected))
+
+
+def test_relative_actions_follow_the_fine_tuning_config(assets, tmp_path):
+    """A checkpoint saved with pose arms, loaded for a joint-space fine-tune, takes the new config's settings."""
+    released = make_config(assets, use_relative_actions=True, pose_action_arms=[])
+    OraPolicy(released)  # fills in the codec's configuration
+    preprocessor, postprocessor = make_ora_pre_post_processors(released, dataset_stats=STATS)
+    preprocessor.steps[2].pose_arms = [0]  # as a 20-D pose checkpoint would record
+    preprocessor.save_pretrained(tmp_path)
+    postprocessor.save_pretrained(tmp_path)
+
+    fine_tune = make_config(assets, use_relative_actions=False, action_start_offset=0)
+    OraPolicy(fine_tune)
+    preprocessor, postprocessor = make_ora_pre_post_processors_from_pretrained(fine_tune, str(tmp_path))
+    relative = preprocessor.get_step(OraRelativeActionsProcessorStep)
+    assert (relative.enabled, relative.pose_arms, relative.anchor_lag) == (False, [], 0)
+    assert not postprocessor.steps[1].enabled
 
 
 def test_save_reload_and_act_through_the_processors(assets, tmp_path, monkeypatch):
