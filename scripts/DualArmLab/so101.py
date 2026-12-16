@@ -117,6 +117,13 @@ def build_parser() -> argparse.ArgumentParser:
     geometry.add_argument(
         "--pixel", type=float, nargs=2, metavar=("U", "V"), help="主摄原图像素，须给出 --height-mm"
     )
+    geometry.add_argument(
+        "--image-wh",
+        type=int,
+        nargs=2,
+        metavar=("WIDTH", "HEIGHT"),
+        help="主摄原图宽高，非 640×480 的像素和验证批次必填",
+    )
     geometry.add_argument("--height-mm", type=float, help="目标平面沿桌面法向的高度（毫米）")
     geometry.add_argument(
         "--validation", type=Path, help="独立验证 CSV，默认读取版本目录内存在的 validation.csv"

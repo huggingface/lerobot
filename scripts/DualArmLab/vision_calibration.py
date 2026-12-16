@@ -35,6 +35,18 @@ class Intrinsics:
     source: str
     matrix: np.ndarray
     distortion: np.ndarray
+    image_wh: tuple[int, int] = IMAGE_WH
+
+
+def image_size(value: object) -> tuple[int, int]:
+    """Width and height of raw pixels, never the preview or ACT tensor size."""
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or any(type(n) is not int or n < 1 for n in value)
+    ):
+        raise ValueError("image_wh 原图宽高必须为两个正整数")
+    return value[0], value[1]
 
 
 def _camera(directory: Path, role: str) -> tuple[Intrinsics, dict[str, Any]]:
@@ -50,8 +62,12 @@ def _camera(directory: Path, role: str) -> tuple[Intrinsics, dict[str, Any]]:
         raise ValueError(f"{pair} 的 length_unit 必须为 m")
     if intr.get("model") != "opencv_pinhole" or intr.get("pixel_space") != "raw":
         raise ValueError("V1 仅接受 opencv_pinhole 的 raw 原图，勿重复去畸变")
-    if intr.get("image_wh") != list(IMAGE_WH):
-        raise ValueError(f"标定 image_wh 必须与 V1 的 {IMAGE_WH} 一致")
+    wh = image_size(intr.get("image_wh"))
+    # Legacy V1 extrinsics omitted image_wh and only supported 640 x 480.
+    if image_size(extr.get("image_wh", IMAGE_WH)) != wh:
+        raise ValueError("内外参 image_wh 不一致，非默认原图宽高须在两个文件中明确声明")
+    if "fourcc" in extr and extr["fourcc"] != intr.get("fourcc"):
+        raise ValueError("内外参 fourcc 不一致")
     matrix = numbers(intr.get("K"), (3, 3), "K")
     if (
         min(matrix[0, 0], matrix[1, 1]) <= 0
@@ -64,7 +80,7 @@ def _camera(directory: Path, role: str) -> tuple[Intrinsics, dict[str, Any]]:
     if not isinstance(raw_d, list) or len(raw_d) not in (4, 5, 8, 12, 14):
         raise ValueError("D 应为 OpenCV 针孔模型的 4/5/8/12/14 个系数")
     distortion = numbers(raw_d, (len(raw_d),), "D")
-    return Intrinsics(intr["calibration_id"], intr["camera_id"], intr["source"], matrix, distortion), extr
+    return Intrinsics(intr["calibration_id"], intr["camera_id"], intr["source"], matrix, distortion, wh), extr
 
 
 @dataclass(frozen=True)
@@ -105,8 +121,8 @@ class TopCalibration:
 
     def pixel_to_base(self, pixel_uv: object, *, height_mm: float, image_wh: tuple[int, int]) -> np.ndarray:
         """原图像素与已知高度平面求交，返回底座系 XYZ（米）。不估计未知深度。"""
-        if image_wh != IMAGE_WH:
-            raise ValueError(f"原图宽高与标定不符，应为 {IMAGE_WH}")
+        if image_size(image_wh) != self.intrinsics.image_wh:
+            raise ValueError(f"原图宽高与标定不符，应为 {self.intrinsics.image_wh}")
         pixel = numbers(pixel_uv, (2,), "pixel_uv")
         if np.any(pixel < 0) or np.any(pixel >= image_wh):
             raise ValueError("像素超出主摄原图")
