@@ -190,6 +190,57 @@ def test_skip_last_video_follows_the_model_flag_and_a_trace_runs_all_passes(
     assert traced is not None
 
 
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize(("depth", "steps", "shift", "cfg", "cfg_v"), CASES)
+def test_a_plan_makes_the_trunk_calls_of_the_sampler(
+    monkeypatch: pytest.MonkeyPatch,
+    depth: int,
+    steps: int,
+    shift: float,
+    cfg: float,
+    cfg_v: float,
+    skip: bool,
+) -> None:
+    """``plan_window_joint`` then ``finish_window_joint``: the passes and the bits of the sampler.
+
+    The plan makes the trunk calls of ``sample_window_joint`` (the same ``decode``, the same noised
+    video), with and without the last step's video, and the expert sees the same calls.
+    """
+    settings = _settings(steps, shift, cfg, cfg_v)
+    inputs = _inputs(depth)
+    sampled, planned = Calls(), Calls()
+    want_video, want_actions = _model(sampled, monkeypatch).sample_window_joint(
+        seed=7, settings=settings, skip_last_video=skip, **inputs
+    )
+    model = _model(planned, monkeypatch)
+    trunk_inputs = {name: value for name, value in inputs.items() if name != "proprio_all"}
+    plan = model.plan_window_joint(seed=7, settings=settings, skip_last_video=skip, **trunk_inputs)
+    assert not planned.expert  # the plan runs no expert: the proprio is not known yet
+    video, actions = model.finish_window_joint(plan, inputs["proprio_all"])
+    assert torch.equal(actions, want_actions)
+    assert (video is None) == (want_video is None) == skip
+    if video is not None and want_video is not None:
+        assert torch.equal(video, want_video)
+    assert len(planned.trunk) == len(sampled.trunk)
+    for a, b in zip(sampled.trunk, planned.trunk, strict=True):
+        assert a["decode"] is b["decode"] and torch.equal(a["noised"], b["noised"])
+    assert len(planned.expert) == len(sampled.expert)
+    for a, b in zip(sampled.expert, planned.expert, strict=True):
+        assert torch.equal(a["noised_actions"], b["noised_actions"])
+
+
+def test_a_plan_follows_the_model_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``model.skip_last_video`` is the default of the plan's argument, as it is for the sampler."""
+    settings = _settings(2, 12.5, 1.0, 4.0)
+    model = _model(Calls(), monkeypatch)
+    trunk_inputs = {name: value for name, value in _inputs(1).items() if name != "proprio_all"}
+    assert model.plan_window_joint(seed=1, settings=settings, **trunk_inputs).video is not None
+    model.skip_last_video = True
+    assert model.plan_window_joint(seed=1, settings=settings, **trunk_inputs).video is None
+    plan = model.plan_window_joint(seed=1, settings=settings, skip_last_video=False, **trunk_inputs)
+    assert plan.video is not None
+
+
 @pytest.mark.parametrize("return_prediction", [False, True])
 def test_policy_skips_the_last_video_unless_it_returns_the_prediction(
     monkeypatch: pytest.MonkeyPatch, return_prediction: bool

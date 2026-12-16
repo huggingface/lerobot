@@ -36,11 +36,11 @@ import inspect
 import json
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, TypedDict, TypeVar, cast
+from typing import Any, ClassVar, TypedDict, TypeVar, cast, overload
 
 import torch
 from huggingface_hub import hf_hub_download, snapshot_download
@@ -70,6 +70,7 @@ _TRUST_REMOTE_CODE_HINT = (
 # Generic type variables for pipeline input and output.
 TInput = TypeVar("TInput")
 TOutput = TypeVar("TOutput")
+TStep = TypeVar("TStep", bound="ProcessorStep")
 
 
 class ProcessorStepRegistry:
@@ -169,6 +170,10 @@ class ProcessorStep(ABC):
     _current_transition: EnvTransition | None = None
     # Set by `ProcessorStepRegistry.register`; absent on unregistered steps, so read it with `getattr`.
     _registry_name: ClassVar[str]
+
+    # Single-field bases return the transition unchanged when their field is None instead of raising,
+    # e.g. action steps in a preprocessor that also runs at inference. A class attribute, not a dataclass field.
+    skip_if_missing: ClassVar[bool] = False
 
     @property
     def transition(self) -> EnvTransition:
@@ -288,7 +293,7 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
     which are handled by the `to_transition` and `to_output` converters.
 
     Attributes:
-        steps: A sequence of `ProcessorStep` objects that make up the pipeline.
+        steps: The list of `ProcessorStep` objects that make up the pipeline.
         name: A descriptive name for the pipeline.
         to_transition: A function to convert raw input data into the standardized `EnvTransition` format.
         to_output: A function to convert the final `EnvTransition` into the desired output format.
@@ -296,7 +301,7 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
         after_step_hooks: A list of functions to be called after each step is executed.
     """
 
-    steps: Sequence[ProcessorStep] = field(default_factory=list)
+    steps: list[ProcessorStep] = field(default_factory=list)
     name: str = "DataProcessorPipeline"
 
     to_transition: Callable[[TInput], EnvTransition] = field(
@@ -1724,6 +1729,62 @@ class DataProcessorPipeline[TInput, TOutput](HubMixin):
             )
         return self.steps[idx]
 
+    @staticmethod
+    def _step_matches(step: ProcessorStep, step_type: type[ProcessorStep] | str) -> bool:
+        if isinstance(step_type, str):
+            step_cls = type(step)
+            return step_type in (getattr(step_cls, "_registry_name", None), step_cls.__name__)
+        return isinstance(step, step_type)
+
+    @overload
+    def get_steps(self, step_type: type[TStep]) -> list[TStep]: ...
+
+    @overload
+    def get_steps(self, step_type: str) -> list[ProcessorStep]: ...
+
+    def get_steps(self, step_type: type[TStep] | str) -> list[TStep] | list[ProcessorStep]:
+        """Returns every step matching ``step_type``, in pipeline order.
+
+        Args:
+            step_type: A `ProcessorStep` subclass (matched with ``isinstance``, so base
+                classes and mixins work) or a string matched against the step's registry
+                name or class name.
+        """
+        return [step for step in self.steps if self._step_matches(step, step_type)]
+
+    @overload
+    def get_step(self, step_type: type[TStep]) -> TStep | None: ...
+
+    @overload
+    def get_step(self, step_type: str) -> ProcessorStep | None: ...
+
+    def get_step(self, step_type: type[ProcessorStep] | str) -> ProcessorStep | None:
+        """Returns the first step matching ``step_type``, or ``None`` if there is none.
+
+        See `get_steps` for how ``step_type`` is matched.
+        """
+        return next((step for step in self.steps if self._step_matches(step, step_type)), None)
+
+    def has_step(self, step_type: type[ProcessorStep] | str) -> bool:
+        """Returns whether any step in the pipeline matches ``step_type``.
+
+        See `get_steps` for how ``step_type`` is matched.
+        """
+        return self.get_step(step_type) is not None
+
+    def index(self, step_type: type[ProcessorStep] | str) -> int:
+        """Returns the position of the first step matching ``step_type``, like `list.index`.
+
+        See `get_steps` for how ``step_type`` is matched.
+
+        Raises:
+            ValueError: If no step matches.
+        """
+        for position, step in enumerate(self.steps):
+            if self._step_matches(step, step_type):
+                return position
+        raise ValueError(f"No step matching {step_type!r} in the pipeline")
+
     def register_before_step_hook(self, fn: Callable[[int, EnvTransition], None]):
         """Registers a function to be called before each step.
 
@@ -1946,6 +2007,8 @@ class ObservationProcessorStep(ProcessorStep, ABC):
         new_transition = self._current_transition
 
         observation = new_transition.get(TransitionKey.OBSERVATION)
+        if observation is None and self.skip_if_missing:
+            return new_transition
         if observation is None or not isinstance(observation, dict):
             raise ValueError("ObservationProcessorStep requires an observation in the transition.")
 
@@ -1978,6 +2041,8 @@ class ActionProcessorStep(ProcessorStep, ABC):
 
         action = new_transition.get(TransitionKey.ACTION)
         if action is None:
+            if self.skip_if_missing:
+                return new_transition
             raise ValueError("ActionProcessorStep requires an action in the transition.")
 
         processed_action = self.action(action)
@@ -2006,6 +2071,8 @@ class RobotActionProcessorStep(ProcessorStep, ABC):
         new_transition = self._current_transition
 
         action = new_transition.get(TransitionKey.ACTION)
+        if action is None and self.skip_if_missing:
+            return new_transition
         if action is None or not isinstance(action, dict):
             raise ValueError(f"Action should be a RobotAction type (dict), but got {type(action)}")
 
@@ -2015,7 +2082,7 @@ class RobotActionProcessorStep(ProcessorStep, ABC):
 
 
 class PolicyActionProcessorStep(ProcessorStep, ABC):
-    """An abstract `ProcessorStep` for processing a `PolicyAction` (a tensor or dict of tensors)."""
+    """An abstract `ProcessorStep` for processing a `PolicyAction` (a tensor)."""
 
     @abstractmethod
     def action(self, action: PolicyAction) -> PolicyAction:
@@ -2035,6 +2102,8 @@ class PolicyActionProcessorStep(ProcessorStep, ABC):
         new_transition = self._current_transition
 
         action = new_transition.get(TransitionKey.ACTION)
+        if action is None and self.skip_if_missing:
+            return new_transition
         if not isinstance(action, torch.Tensor):
             raise ValueError(f"Action should be a PolicyAction type (tensor), but got {type(action)}")
 
@@ -2065,6 +2134,8 @@ class RewardProcessorStep(ProcessorStep, ABC):
 
         reward = new_transition.get(TransitionKey.REWARD)
         if reward is None:
+            if self.skip_if_missing:
+                return new_transition
             raise ValueError("RewardProcessorStep requires a reward in the transition.")
 
         processed_reward = self.reward(reward)
@@ -2094,6 +2165,8 @@ class DoneProcessorStep(ProcessorStep, ABC):
 
         done = new_transition.get(TransitionKey.DONE)
         if done is None:
+            if self.skip_if_missing:
+                return new_transition
             raise ValueError("DoneProcessorStep requires a done flag in the transition.")
 
         processed_done = self.done(done)
@@ -2123,6 +2196,8 @@ class TruncatedProcessorStep(ProcessorStep, ABC):
 
         truncated = new_transition.get(TransitionKey.TRUNCATED)
         if truncated is None:
+            if self.skip_if_missing:
+                return new_transition
             raise ValueError("TruncatedProcessorStep requires a truncated flag in the transition.")
 
         processed_truncated = self.truncated(truncated)
@@ -2151,6 +2226,8 @@ class InfoProcessorStep(ProcessorStep, ABC):
         new_transition = self._current_transition
 
         info = new_transition.get(TransitionKey.INFO)
+        if info is None and self.skip_if_missing:
+            return new_transition
         if info is None or not isinstance(info, dict):
             raise ValueError("InfoProcessorStep requires an info dictionary in the transition.")
 
@@ -2180,6 +2257,8 @@ class ComplementaryDataProcessorStep(ProcessorStep, ABC):
         new_transition = self._current_transition
 
         complementary_data = new_transition.get(TransitionKey.COMPLEMENTARY_DATA)
+        if complementary_data is None and self.skip_if_missing:
+            return new_transition
         if complementary_data is None or not isinstance(complementary_data, dict):
             raise ValueError("ComplementaryDataProcessorStep requires complementary data in the transition.")
 

@@ -1375,8 +1375,11 @@ class PraxisPolicy(PreTrainedPolicy):
         self, text: Tensor, uncond: Tensor | None, anchor: Tensor, cleans: list[Tensor], seed: int
     ) -> TrunkPlan | Future[TrunkPlan]:
         settings = copy.copy(self.sampler_settings)
+        # Only `return_prediction` reads the video: without it the plan skips the last video step, as
+        # the sampler at refill does.
+        skip = not self.config.return_prediction
         if not anchor.is_cuda:
-            return self.model.plan_window_joint(text, uncond, anchor, cleans, seed, settings)
+            return self.model.plan_window_joint(text, uncond, anchor, cleans, seed, settings, skip)
 
         ready = torch.cuda.Event()
         ready.record(torch.cuda.current_stream(anchor.device))
@@ -1396,7 +1399,7 @@ class PraxisPolicy(PreTrainedPolicy):
                     torch.cuda.stream(stream),
                 ):
                     stream.wait_event(ready)
-                    return self.model.plan_window_joint(text, uncond, anchor, cleans, seed, settings)
+                    return self.model.plan_window_joint(text, uncond, anchor, cleans, seed, settings, skip)
             finally:
                 # The caller consumes the taps on its own stream after the future completes.
                 stream.synchronize()
@@ -1444,6 +1447,7 @@ class PraxisPolicy(PreTrainedPolicy):
                 and text is window.text
                 and plan.seed == seed
                 and plan.settings == self.sampler_settings
+                and (plan.video is not None or not self.config.return_prediction)
             ):
                 video, actions = self.model.finish_window_joint(plan, inputs.proprio_all)
             else:
