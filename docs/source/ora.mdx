@@ -1,0 +1,159 @@
+# Ora
+
+Ora is Amazon FAR's 9B-parameter vision-language-action model. It runs a whole episode as one multi-turn
+conversation in which it decides at each step whether to reason in text or to act. The LeRobot policy runs the
+released weights with the stock `transformers` Qwen3.5 model, trains through `lerobot-train`, and fine-tunes on new
+embodiments with a new action codec.
+
+For model details, see the [project page](https://ora-omni.github.io), the
+[Ora repository](https://github.com/amazon-far/Ora) and the raw
+[Amazon-FAR/Ora-BF16](https://huggingface.co/Amazon-FAR/Ora-BF16) release.
+
+## How Ora works
+
+Ora is a full fine-tune of [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) with 4,098 added tokens: 4,096
+action tokens, `<|robot_task_done|>` and `<|action_mask|>`. A frozen action codec, a small transformer autoencoder
+with a finite scalar quantizer (FSQ), writes each chunk of actions as a few action tokens.
+
+Each control step sends one user turn holding the camera images and the robot state, written as text after
+quantile normalization into 256 bins. The first turn of an episode also holds the task. The model then answers with
+one of three turns:
+
+- an action turn: the chunk's action tokens, decoded by the codec;
+- a reasoning turn: `<think>` text, after which the same observation is sent again and the model acts;
+- `<|robot_task_done|>`, after which the policy holds the robot still.
+
+The first step of an episode always opens with a reasoning turn. Ora's Qwen3.5 backbone mixes linear-attention
+(Gated DeltaNet) layers, which carry the whole episode in a recurrent state, with full-attention layers, whose
+keys and values are cached. Routine action steps are evicted from the full-attention cache, while the opening turn
+and reasoning turns are kept, so the cached context stays bounded over long episodes. Positions of kept and
+current tokens follow Ora's gapped multimodal RoPE.
+
+## Installation
+
+```bash
+pip install -e ".[ora]"                  # inference
+pip install -e ".[training,ora,peft]"    # training with LoRA
+```
+
+The backbone's Gated DeltaNet layers run on PyTorch kernels by default. Install
+[flash-linear-attention](https://github.com/fla-org/flash-linear-attention) for the fused kernels that
+`transformers` uses when it is present.
+
+## Checkpoint
+
+`lerobot/ora` is the BF16 release converted to a LeRobot checkpoint: weights, config, processors, tokenizer and
+action codec. It drives the bimanual YAM station of the release: three cameras (`base_0_rgb`, `left_wrist_0_rgb`,
+`right_wrist_0_rgb`), a 20-dimensional end-effector state, and actions that are per-arm position deltas, rotation
+deltas in the 6D representation, and grippers.
+
+Load it with `--policy.path=lerobot/ora` or `OraPolicy.from_pretrained("lerobot/ora")`. The released contract
+predicts frames t+5 to t+9 from the observation at t (`action_start_offset=5`), so that the next step's inference
+runs while the current chunk plays.
+
+## Dataset contract
+
+Ora trains on standard LeRobot datasets with one or more cameras, `observation.state`, `action` and a task. Each
+camera is named in the prompt by the last component of its feature key: `observation.images.top` appears as
+`top`. Keep the names consistent between training and inference, and use `--rename_map` to align a dataset with a
+checkpoint's cameras.
+
+A training sample is a window of `n_history_steps` steps, `chunk_size` frames apart, ending at the sampled frame.
+Its first step is the opening step and holds the task. Each step contributes its observation and the
+codec tokens of its action chunk. With probability `action_history_mask_prob`, each past action turn is replaced by
+`<|action_mask|>` tokens. The loss is the cross-entropy on the action tokens, their closing `<|im_end|>`, and the
+reasoning targets the recipe selects.
+
+## Language
+
+Without a recipe, the task is the opening prompt. With a recipe (`--policy.recipe_path`, see
+[Language Columns and Recipes](./language_and_recipes)), Ora reads the rendered messages as follows:
+
+- the user messages form the opening prompt;
+- each assistant message becomes a reasoning turn at the last step of the window, followed by the re-sent
+  observation and the action; the recipe's targets are supervised.
+
+At inference, `return_reasoning=true` adds the reasoning of each step to the policy's output.
+`generate_text` answers a rendered query, for example a visual question, in a reasoning turn on the current
+observation.
+
+## Fine-tuning on a new embodiment
+
+A new robot needs its own action codec, because the codec defines what each action token means. Train one with
+`lerobot-train-tokenizer`. For a joint-space arm with relative joints and an absolute gripper, for example the
+6-dimensional `maximellerbach/omx_multicubes`:
+
+```bash
+lerobot-train-tokenizer \
+  --repo_id=maximellerbach/omx_multicubes \
+  --action_horizon=5 \
+  --encoded_dims=0:6 \
+  --use_relative_transform=true \
+  --relative_dims=0,1,2,3,4 \
+  --sample_fraction=1.0 \
+  --tokenizer.type=ora_fsq \
+  --output_dir=outputs/ora_codec
+```
+
+The codec normalizes actions itself: relative dimensions around zero, absolute ones around the middle of their
+range (`--tokenizer.motion_offset=center`), and gripper dimensions, found by name, to [0, 1]. `action_horizon` is
+the policy's `chunk_size`.
+
+Then fine-tune from the release with `--policy.type=ora` and `--policy.pretrained_path`, so that the features and
+state statistics come from the new dataset, and set the new codec:
+
+```bash
+lerobot-train \
+  --dataset.repo_id=maximellerbach/omx_multicubes \
+  --policy.type=ora \
+  --policy.pretrained_path=lerobot/ora \
+  --policy.action_codec=outputs/ora_codec \
+  --policy.action_start_offset=0 \
+  --policy.use_relative_actions=true \
+  --policy.dtype=bfloat16 \
+  --policy.gradient_checkpointing=true \
+  --accelerator.mixed_precision=bf16 \
+  --peft.r=32 --peft.lora_alpha=32 \
+  --policy.repo_id=your_repo_id \
+  --output_dir=outputs/train/ora_omx \
+  --batch_size=4 \
+  --steps=10000
+```
+
+`--policy.action_start_offset=0` trains a synchronous policy, which predicts from the current frame. With
+`--peft.*`, LoRA adapts the language model's projections, its token embedding and its output head, so the action
+tokens can take on the new codec's meaning. The base checkpoint's codec is replaced by the one set with
+`--policy.action_codec`. A LoRA adapter reloads its base and then this codec, so keep the codec reachable: push it to
+the Hub with `--push_to_hub=true --hub_repo_id=<repo>` and pass that repository.
+
+### Key parameters
+
+| Parameter                            | Default | Meaning                                                                                         |
+| ------------------------------------ | ------- | ----------------------------------------------------------------------------------------------- |
+| `policy.action_codec`                | `None`  | Codec folder or Hub repository from `lerobot-train-tokenizer --tokenizer.type=ora_fsq`          |
+| `policy.chunk_size`                  | `5`     | Actions per step; must be the codec's chunk length                                              |
+| `policy.n_action_steps`              | `5`     | Actions executed before the next step                                                           |
+| `policy.action_start_offset`         | `5`     | Frames between the observation and the first predicted action                                   |
+| `policy.n_history_steps`             | `4`     | Steps in a training window                                                                      |
+| `policy.action_history_mask_prob`    | `0.1`   | Probability of masking a past action turn during training                                       |
+| `policy.use_relative_actions`        | `false` | Actions relative to the state, except `relative_exclude_joints`                                 |
+| `policy.recipe_path`                 | `None`  | Recipe for reasoning targets                                                                    |
+| `policy.opening_reasoning`           | `true`  | Opens each episode with a reasoning turn                                                        |
+| `policy.max_text_tokens`             | `512`   | Longest reasoning turn                                                                          |
+| `policy.action_temperature`          | `0.05`  | Sampling temperature of the route and action tokens                                             |
+| `policy.action_top_k`                | `25`    | Top-k of the route and action tokens                                                            |
+| `policy.adaptive_action_temperature` | `true`  | Raises the action temperature by 0.1 when a chunk repeats the previous one, lowers it otherwise |
+| `policy.text_temperature`            | `0.0`   | Sampling temperature of reasoning text (`0` is greedy)                                          |
+
+## Differences from the upstream implementation
+
+The weights and inference protocol follow upstream; training is a reconstruction, since upstream releases no
+training code:
+
+- Training uses windows of `n_history_steps` steps instead of packing whole episodes into one sequence.
+- The codec's training objective is a reconstruction loss in the codec's companded space, and its optimizer settings
+  are LeRobot's; gripper dimensions are found by name for any embodiment.
+- One `<|action_mask|>` token replaces each action token of a masked step.
+- Images are resized in floating point; upstream resizes `uint8` images.
+- The JPEG and state-noise augmentations of the YAM release are not applied.
+- After `<|robot_task_done|>`, the policy holds the robot still until the episode is reset.

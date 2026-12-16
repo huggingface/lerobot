@@ -1,0 +1,600 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Ora is released by Amazon FAR (amazon-far/Ora, Apache-2.0, Copyright Amazon.com, Inc. or its affiliates). The
+# decoding (route, action and text vocabularies, forced opening reasoning, adaptive action temperature) follows
+# its streaming runtime, ora/inference/streaming/trt_backend.py and ora/inference/trtllm/turn_protocol.py; the
+# attention rule of evicted steps follows ora/models/qwen3_5/eviction.py.
+"""Ora: Qwen3.5 writing robot actions as tokens of an FSQ action codec, one episode as one conversation."""
+
+import json
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import torch
+from huggingface_hub import snapshot_download
+from huggingface_hub.constants import CONFIG_NAME
+from safetensors.torch import load_file
+from torch import Tensor
+from torch.nn import functional
+
+from lerobot.lerobot_types import PolicyOutput
+from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+from lerobot.utils.device_utils import resolve_safetensors_device
+from lerobot.utils.import_utils import _transformers_available, require_package
+from lerobot.utils.language import require_single_text_output
+
+from ..checkpoint import SafetensorsCheckpoint
+from ..chunk import ChunkPolicySpec, ExecutionMode
+from ..pretrained import PreTrainedPolicy
+from ..utils import log_model_loading_keys
+from .action_codec_ora import CODEC_CONFIG_NAME, CODEC_WEIGHTS_NAME, OraActionCodec
+from .configuration_ora import ACTION_TOKEN_COUNT, OraConfig
+from .conversation_ora import (
+    MERGE_SIZE,
+    PATCH_SIZE,
+    THINK_CLOSE,
+    load_ora_tokenizer,
+    mrope_positions,
+    protocol_token_ids,
+)
+from .processor_ora import (
+    ORA_ACTION_SLOTS,
+    ORA_IMAGE_STEPS,
+    ORA_LOSS_MASK,
+    ORA_POSITION_IDS,
+    ORA_PRESERVED,
+    ORA_STEP_ATTENTION_MASK,
+    ORA_STEP_IDS,
+    ORA_STEP_TOKENS,
+)
+
+if TYPE_CHECKING or _transformers_available:
+    from transformers import AutoConfig, DynamicCache, Qwen3_5ForConditionalGeneration
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+else:
+    AutoConfig = DynamicCache = Qwen3_5ForConditionalGeneration = Qwen2VLImageProcessor = None
+
+# Upstream's robot client sends the same observation again at most this many times after reasoning turns; the
+# last turn is then made to act.
+MAX_REASONING_TURNS = 8
+ADAPTIVE_TEMPERATURE_STEP = 0.1
+
+
+def downloaded(repository: str, patterns: list[str], revision: str | None) -> Path:
+    """A local folder, or the files of a Hub repository matching `patterns`, downloaded."""
+    folder = Path(repository)
+    if folder.is_dir():
+        return folder
+    return Path(snapshot_download(repository, revision=revision, allow_patterns=patterns))
+
+
+def eviction_mask(step_ids: Tensor, preserved: Tensor, padding: Tensor) -> Tensor:
+    """(B, 1, T, T) boolean attention of the full-attention layers over a training window.
+
+    A token of step S sees, causally, the tokens of its own step and the kept tokens of earlier steps (upstream's
+    `query in step S attends key k iff (k preserved and step(k) <= S) or step(k) == S`). Padding tokens see only
+    themselves, so that no attention row is empty, and no other token sees them.
+    """
+    length = step_ids.shape[1]
+    causal = torch.ones(length, length, dtype=torch.bool, device=step_ids.device).tril()
+    query_step, key_step = step_ids[:, :, None], step_ids[:, None, :]
+    visible = (preserved[:, None, :] & (key_step <= query_step)) | (key_step == query_step)
+    itself = torch.eye(length, dtype=torch.bool, device=step_ids.device)
+    return (causal & ((visible & padding[:, None, :]) | itself)).unsqueeze(1)
+
+
+def sample_token(logits: Tensor, allowed: Tensor, temperature: float, top_k: int) -> int:
+    """One token among `allowed`: the most likely at temperature 0, else sampled among the `top_k` most likely."""
+    scores = logits.float().masked_fill(~allowed, float("-inf"))
+    if temperature == 0 or top_k == 1:
+        return int(scores.argmax())
+    if top_k:
+        scores, indices = scores.topk(min(top_k, int(allowed.sum())))
+    else:
+        indices = None
+    choice = torch.multinomial(torch.softmax(scores / temperature, dim=-1), 1)
+    return int(choice if indices is None else indices[choice])
+
+
+@dataclass
+class OraSession:
+    """One environment's episode: the model's context and the state of its turn protocol."""
+
+    cache: Any
+    action_temperature: float
+    kept_length: int = 0  # tokens the full-attention layers keep
+    preserved_end: int = 0  # position where the next step starts
+    opening: bool = True
+    done: bool = False
+    last_codes: list[int] | None = None
+    last_row: Tensor | None = None
+    reasoning: list[str] = field(default_factory=list)
+
+
+class OraPolicy(PreTrainedPolicy):
+    """Ora (Amazon FAR): Qwen3.5 answering each observation with reasoning, an action chunk or the end of the task.
+
+    Training predicts every token of the window's assistant turns (`OraConversationStep`) under Ora's attention
+    rule. Inference keeps one conversation per environment: each step's observation is prefilled into the
+    conversation's cache, the first sampled token routes the answer, and an action answer leaves the
+    full-attention layers' cache (the Gated DeltaNet layers keep every token in their state).
+    """
+
+    config_class = OraConfig
+    name = "ora"
+
+    def __init__(self, config: OraConfig, **kwargs: Any) -> None:
+        super().__init__(config)
+        config.validate_features()
+        require_package("transformers", extra="ora")
+        self.config = config
+
+        codec_folder = None
+        if config.action_codec is not None and (
+            config.action_codec_config is None
+            or config.action_codec_config.get("source") != config.action_codec
+        ):
+            codec_folder = self._codec_folder()
+            codec_config = json.loads((codec_folder / CODEC_CONFIG_NAME).read_text())
+            config.action_codec_config = {**codec_config, "source": config.action_codec}
+        if config.action_codec_config is None:
+            raise ValueError(
+                "Ora needs an action codec: set --policy.action_codec to a codec trained with "
+                "`lerobot-train-tokenizer --tokenizer.type=ora_fsq`."
+            )
+        codec_config = {key: value for key, value in config.action_codec_config.items() if key != "source"}
+        self.action_codec = OraActionCodec(codec_config)
+        # Whether the codec's weights are loaded; otherwise they come with the checkpoint (see _load_checkpoint).
+        self._codec_loaded = codec_folder is not None
+        if codec_folder is not None:
+            self.action_codec.load_state_dict(load_file(codec_folder / CODEC_WEIGHTS_NAME), strict=True)
+        self.action_codec.requires_grad_(False).eval()
+        self._check_codec()
+
+        starts_from_pretrained = config.vlm_config is None and config.pretrained_path is None
+        if config.token_ids is None:
+            config.token_ids = protocol_token_ids(load_ora_tokenizer(config.vlm, config.vlm_revision))
+        vocab_size = config.token_ids["action_mask"] + 1
+        if starts_from_pretrained:
+            vlm_config = AutoConfig.from_pretrained(config.vlm, revision=config.vlm_revision)
+            vlm_config.text_config.mtp_num_hidden_layers = 0
+            self.vlm = Qwen3_5ForConditionalGeneration.from_pretrained(
+                config.vlm, config=vlm_config, revision=config.vlm_revision, dtype=config.dtype,
+                attn_implementation="sdpa",
+            )  # fmt: skip
+            if self.vlm.config.text_config.vocab_size < vocab_size:
+                self.vlm.resize_token_embeddings(vocab_size)
+            config.vlm_config = self.vlm.config.to_dict()
+        else:
+            if config.vlm_config is None:
+                vlm_config = AutoConfig.from_pretrained(config.vlm, revision=config.vlm_revision)
+                vlm_config.text_config.mtp_num_hidden_layers = 0
+                vlm_config.text_config.vocab_size = max(vlm_config.text_config.vocab_size, vocab_size)
+                config.vlm_config = vlm_config.to_dict()
+            vlm_config = AutoConfig.for_model(**config.vlm_config)
+            self.vlm = Qwen3_5ForConditionalGeneration._from_config(
+                vlm_config, attn_implementation="sdpa", dtype=config.dtype
+            )
+        self._check_vlm(vocab_size)
+
+        if config.freeze_vision_encoder:
+            self.vlm.model.visual.requires_grad_(False)
+        if config.gradient_checkpointing:
+            self.vlm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        self.image_processor = Qwen2VLImageProcessor(
+            min_pixels=config.image_min_pixels,
+            max_pixels=config.image_max_pixels,
+            patch_size=PATCH_SIZE,
+            temporal_patch_size=self.vlm.config.vision_config.temporal_patch_size,
+            merge_size=MERGE_SIZE,
+            image_mean=[0.5, 0.5, 0.5],
+            image_std=[0.5, 0.5, 0.5],
+            do_rescale=False,
+        )
+        token_ids = config.token_ids
+        self.full_attention_layers = [
+            index
+            for index, layer_type in enumerate(self.vlm.config.text_config.layer_types)
+            if layer_type == "full_attention"
+        ]
+        first_action = token_ids["first_action"]
+        vocab = self.vlm.config.text_config.vocab_size
+        allowed = torch.zeros(3, vocab, dtype=torch.bool)
+        allowed[0, first_action : first_action + self.action_codec.codebook_size] = True
+        allowed[1] = allowed[0]
+        allowed[1, [token_ids["think"], token_ids["task_done"]]] = True
+        allowed[2, :first_action] = True
+        allowed[2, token_ids["task_done"]] = True
+        # Vocabularies of an action slot, of a turn's first token and of reasoning text.
+        self.register_buffer("allowed_tokens", allowed, persistent=False)
+        self._tokenizer = None
+        self.reset()
+
+    def _get_default_peft_targets(self) -> dict[str, Any]:
+        """LoRA on the language model's projections, and on the token embedding and LM head: a new codec gives
+        the 4,096 action tokens new meanings, which only those two layers can re-learn."""
+        projections = "q_proj|k_proj|v_proj|o_proj|in_proj_qkv|in_proj_z|out_proj|gate_proj|up_proj|down_proj"
+        return {
+            "target_modules": rf"vlm\.(model\.language_model\.(layers\..*\.({projections})|embed_tokens)|lm_head)",
+            "modules_to_save": [],
+        }
+
+    def _check_codec(self) -> None:
+        codec, config = self.action_codec, self.config
+        action_feature = config.action_feature
+        if action_feature is None:
+            raise ValueError("Ora needs an action feature.")
+        if codec.chunk_length != config.chunk_size:
+            raise ValueError(f"chunk_size must be the action codec's chunk length, {codec.chunk_length}")
+        if codec.action_dim != action_feature.shape[0]:
+            raise ValueError(
+                f"The action codec writes {codec.action_dim}-D actions, the policy's actions have "
+                f"{action_feature.shape[0]} dimensions."
+            )
+        if codec.codebook_size > ACTION_TOKEN_COUNT:
+            raise ValueError(
+                f"Ora has {ACTION_TOKEN_COUNT} action tokens, the codec needs {codec.codebook_size}."
+            )
+
+    def _check_vlm(self, vocab_size: int) -> None:
+        vision = self.vlm.config.vision_config
+        if vision.patch_size != PATCH_SIZE or vision.spatial_merge_size != MERGE_SIZE:
+            raise ValueError(f"Ora expects {PATCH_SIZE}-pixel patches merged {MERGE_SIZE}x{MERGE_SIZE}.")
+        if self.vlm.config.text_config.vocab_size < vocab_size:
+            raise ValueError(f"The VLM's vocabulary is smaller than Ora's tokenizer ({vocab_size}).")
+
+    @property
+    def tokenizer(self):
+        if self._tokenizer is None:
+            self._tokenizer = load_ora_tokenizer(self.config.vlm, self.config.vlm_revision)
+        return self._tokenizer
+
+    def get_optim_params(self) -> list[Tensor]:
+        return [parameter for parameter in self.parameters() if parameter.requires_grad]
+
+    def reset(self) -> None:
+        self._sessions: list[OraSession] = []
+        self._action_queue: deque[Tensor] = deque(maxlen=self.config.n_action_steps)
+        self._new_reasoning: list[str] | None = None
+
+    def chunk_inference_spec(self) -> ChunkPolicySpec:
+        """Chunks of the current observation; the window history is a training-time layout only.
+
+        Ora keeps each environment's conversation between chunks, within one session that `reset()` ends.
+        """
+        return ChunkPolicySpec(
+            prediction_steps=self.config.chunk_size,
+            execution_steps=self.config.n_action_steps,
+            modes=(ExecutionMode.CHUNK,),
+            training_max_delay=0,
+        )
+
+    # Model inputs
+
+    def _image_features(self, images: list[Tensor]) -> tuple[list[Tensor], list[tuple[int, int]]]:
+        """Language-model features of each (C, H, W) image in [0, 1], and its patch grid."""
+        inputs = self.image_processor(images=images, return_tensors="pt", device=images[0].device)
+        grid_thw = inputs["image_grid_thw"].to(images[0].device)
+        outputs = self.vlm.model.get_image_features(inputs["pixel_values"], grid_thw)
+        grids = [(int(h), int(w)) for _, h, w in grid_thw.tolist()]
+        return list(outputs.pooler_output), grids
+
+    def _embed(self, token_ids: Tensor, image_features: list[Tensor]) -> Tensor:
+        embeddings = self.vlm.get_input_embeddings()(token_ids)
+        if not image_features:
+            return embeddings
+        features = torch.cat(image_features).to(embeddings.dtype)
+        image_tokens = (token_ids == self.config.token_ids["image_pad"]).unsqueeze(-1)
+        if int(image_tokens.sum()) != len(features):
+            raise ValueError(f"{int(image_tokens.sum())} image tokens for {len(features)} image features.")
+        return embeddings.masked_scatter(image_tokens, features)
+
+    def _language_model(self, embeddings: Tensor, full_attention: Tensor, padding: Tensor | None, positions: Tensor,
+                        cache: Any = None) -> Tensor:  # fmt: skip
+        return self.vlm.model.language_model(
+            inputs_embeds=embeddings,
+            attention_mask={"full_attention": full_attention, "linear_attention": padding},
+            position_ids=positions,
+            past_key_values=cache,
+            use_cache=cache is not None,
+        ).last_hidden_state
+
+    # Training
+
+    def window_hidden_states(self, batch: dict[str, Tensor], token_ids: Tensor) -> Tensor:
+        """Last hidden states of training windows whose action placeholders `token_ids` fills, (B, T, hidden)."""
+        padding = batch[OBS_LANGUAGE_ATTENTION_MASK].bool()
+        # Each observation turn shows the images of one window step; a step sent twice is encoded once.
+        image_steps = batch[ORA_IMAGE_STEPS].tolist()
+        shown = sorted({(b, step) for b, steps in enumerate(image_steps) for step in steps if step >= 0})
+        images = [batch[key][b, step] for b, step in shown for key in self.config.image_features]
+        features, _ = self._image_features(images)
+        cameras = len(self.config.image_features)
+        index = {item: i * cameras for i, item in enumerate(shown)}
+        ordered = [
+            features[index[(b, step)] + camera]
+            for b, steps in enumerate(image_steps)
+            for step in steps
+            if step >= 0
+            for camera in range(cameras)
+        ]
+        embeddings = self._embed(token_ids, ordered)
+        attention = eviction_mask(batch[ORA_STEP_IDS], batch[ORA_PRESERVED].bool(), padding)
+        positions = batch[ORA_POSITION_IDS].permute(1, 0, 2)
+        return self._language_model(embeddings, attention, padding.to(embeddings.dtype), positions)
+
+    def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict[str, float]]:
+        token_ids = batch[OBS_LANGUAGE_TOKENS]
+        slots = batch[ORA_ACTION_SLOTS]
+        actions = batch[ACTION]
+        codec = self.action_codec
+        codes = codec.encode(actions.reshape(-1, codec.chunk_length, codec.action_dim).float())
+        codes = codes.reshape(len(token_ids), -1) + self.config.token_ids["first_action"]
+        is_slot = slots >= 0
+        token_ids = torch.where(is_slot, codes.gather(1, slots.clamp(min=0)), token_ids)
+        hidden = self.window_hidden_states(batch, token_ids)
+
+        supervised = batch[ORA_LOSS_MASK].bool()[:, 1:]
+        logits = self.vlm.lm_head(hidden[:, :-1][supervised]).float()
+        labels = token_ids[:, 1:][supervised]
+        losses = functional.cross_entropy(logits, labels, reduction="none")
+        is_action = is_slot[:, 1:][supervised]
+        loss = losses.mean()
+        metrics = {"loss": loss.item()}
+        if bool(is_action.any()):
+            metrics["action_loss"] = losses[is_action].mean().item()
+            metrics["action_accuracy"] = (
+                (logits[is_action].argmax(-1) == labels[is_action]).float().mean().item()
+            )
+        if bool((~is_action).any()):
+            metrics["text_loss"] = losses[~is_action].mean().item()
+        return loss, metrics
+
+    # Inference
+
+    def _new_session(self) -> OraSession:
+        return OraSession(
+            cache=DynamicCache(config=self.vlm.config.text_config),
+            action_temperature=self.config.action_temperature,
+        )
+
+    def _feed(self, session: OraSession, token_ids: list[int] | Tensor, tail: list[int],
+              image_features: Sequence[Tensor] = (), grids: Sequence[tuple[int, int]] = ()) -> Tensor:  # fmt: skip
+        """Append tokens to the session's step and return the next-token logits."""
+        device = self.allowed_tokens.device
+        token_ids = torch.as_tensor(token_ids, device=device).reshape(1, -1)
+        positions, end = mrope_positions(
+            token_ids[0].tolist(), grids, session.preserved_end + tail[1], self.config.token_ids["image_pad"]
+        )
+        length = token_ids.shape[1]
+        seen = session.kept_length + tail[0]
+        attention = torch.ones(1, 1, length, seen + length, dtype=torch.bool, device=device)
+        attention[..., seen:] = torch.ones(length, length, dtype=torch.bool, device=device).tril()
+        hidden = self._language_model(
+            self._embed(token_ids, list(image_features)),
+            attention,
+            None,
+            positions.to(device).unsqueeze(1),
+            cache=session.cache,
+        )
+        tail[0] += length
+        tail[1] = end - session.preserved_end
+        return self.vlm.lm_head(hidden[0, -1]).float()
+
+    def _end_step(self, session: OraSession, tail: list[int], keep: bool) -> None:
+        """Keep the step in the full-attention layers' context, or drop it and give its positions back."""
+        if keep:
+            session.kept_length += tail[0]
+            session.preserved_end += tail[1]
+        else:
+            for layer in self.full_attention_layers:
+                session.cache.layers[layer].crop(-tail[0])
+
+    def _reason(
+        self, session: OraSession, logits: Tensor, tail: list[int], first: int
+    ) -> tuple[list[int], bool]:
+        """Decode a reasoning turn after its first token; returns its tokens and whether it ended the task."""
+        token_ids = self.config.token_ids
+        text = [first]
+        if first == token_ids["task_done"]:
+            self._feed(session, [first], tail)
+            return text, True
+        logits = self._feed(session, [first], tail)
+        while True:
+            token = sample_token(
+                logits, self.allowed_tokens[2], self.config.text_temperature, self.config.text_top_k
+            )
+            text.append(token)
+            if token == token_ids["task_done"]:
+                self._feed(session, [token], tail)
+                return text, True
+            if token == token_ids["im_end"] or len(text) >= self.config.max_text_tokens:
+                ending = [token_ids["im_end"]] if token != token_ids["im_end"] else []
+                self._feed(session, [token, *ending, token_ids["newline"]], tail)
+                return text, False
+            logits = self._feed(session, [token], tail)
+
+    def _reasoning_text(self, token_ids: list[int]) -> str:
+        """The text of a reasoning turn's tokens, without its opening and stop tokens."""
+        stops = {self.config.token_ids[name] for name in ("think", "im_end", "task_done")}
+        return self.tokenizer.decode([token for token in token_ids if token not in stops]).strip()
+
+    def _act(self, session: OraSession, opening: Tensor, later: Tensor, image_features: list[Tensor],
+             grids: list[tuple[int, int]]) -> Tensor | None:  # fmt: skip
+        """Run one policy step of the session: the codec ids of its action chunk, or None once the task is done."""
+        config, token_ids = self.config, self.config.token_ids
+        tokens_per_chunk = self.action_codec.tokens_per_chunk
+        for turn in range(MAX_REASONING_TURNS):
+            tail = [0, 0]  # tokens and positions of this step
+            prompt = opening if session.opening else later
+            logits = self._feed(session, prompt, tail, image_features, grids)
+            if session.opening and config.opening_reasoning:
+                route = token_ids["think"]
+            else:
+                allowed = self.allowed_tokens[0 if turn == MAX_REASONING_TURNS - 1 else 1]
+                route = sample_token(logits, allowed, session.action_temperature, config.action_top_k)
+
+            if route in (token_ids["think"], token_ids["task_done"]):
+                text, done = self._reason(session, logits, tail, route)
+                self._end_step(session, tail, keep=True)
+                session.opening = False
+                session.reasoning.append(self._reasoning_text(text))
+                if done:
+                    session.done = True
+                    return None
+                continue
+
+            codes = [route]
+            for _ in range(tokens_per_chunk - 1):
+                logits = self._feed(session, [codes[-1]], tail)
+                codes.append(
+                    sample_token(
+                        logits, self.allowed_tokens[0], session.action_temperature, config.action_top_k
+                    )
+                )
+            self._feed(session, [codes[-1], token_ids["im_end"], token_ids["newline"]], tail)
+            self._end_step(session, tail, keep=session.opening)
+            session.opening = False
+            if config.adaptive_action_temperature:
+                repeated = codes == session.last_codes
+                step = ADAPTIVE_TEMPERATURE_STEP if repeated else -ADAPTIVE_TEMPERATURE_STEP
+                session.action_temperature = min(
+                    max(session.action_temperature + step, config.action_temperature), 1.0
+                )
+            session.last_codes = codes
+            return torch.tensor(codes, device=logits.device) - token_ids["first_action"]
+        raise RuntimeError("Unreachable: the last reasoning turn is made to act.")
+
+    @torch.no_grad()
+    def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:
+        """The next chunk of each environment's conversation, (B, chunk_size, action_dim).
+
+        After the model ends the task, the chunk holds the robot still (`OraActionCodec.hold`).
+        """
+        self.eval()
+        opening, later = batch[OBS_LANGUAGE_TOKENS], batch[ORA_STEP_TOKENS]
+        opening_mask = batch[OBS_LANGUAGE_ATTENTION_MASK].bool()
+        later_mask = batch[ORA_STEP_ATTENTION_MASK].bool()
+        batch_size = len(opening)
+        if len(self._sessions) != batch_size:
+            self._sessions = [self._new_session() for _ in range(batch_size)]
+        cameras = list(self.config.image_features)
+        images = [batch[key][b] for b in range(batch_size) for key in cameras]
+        features, grids = self._image_features(images)
+
+        chunks = []
+        reasoning = []
+        for b, session in enumerate(self._sessions):
+            before = len(session.reasoning)
+            codes = None
+            if not session.done:
+                codes = self._act(
+                    session,
+                    opening[b][opening_mask[b]],
+                    later[b][later_mask[b]],
+                    features[b * len(cameras) : (b + 1) * len(cameras)],
+                    grids[b * len(cameras) : (b + 1) * len(cameras)],
+                )
+            if codes is None:
+                last = session.last_row
+                if last is None:
+                    last = torch.zeros(self.action_codec.action_dim, device=opening.device)
+                chunk = self.action_codec.hold(last[None]).expand(self.config.chunk_size, -1)
+            else:
+                chunk = self.action_codec.decode(codes[None])[0]
+            session.last_row = chunk[-1]
+            chunks.append(chunk)
+            reasoning.append("\n".join(session.reasoning[before:]))
+        self._new_reasoning = reasoning if any(reasoning) else None
+        return torch.stack(chunks).float()
+
+    @torch.no_grad()
+    def select_action(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor | PolicyOutput:
+        self.eval()
+        if len(self._action_queue) == 0:
+            actions = self.predict_action_chunk(batch)[:, : self.config.n_action_steps]
+            self._action_queue.extend(actions.transpose(0, 1))
+            if self.config.return_reasoning and self._new_reasoning is not None:
+                action = self._action_queue.popleft()
+                return PolicyOutput(action=action, prediction={"language": {"plan": self._new_reasoning}})
+        return self._action_queue.popleft()
+
+    def supports_text_generation(self) -> bool:
+        return True
+
+    @torch.no_grad()
+    def generate_text(self, batch: dict[str, Tensor]) -> str:
+        """Answer the rendered query in a reasoning turn opened on the current observation.
+
+        The answer runs in a conversation of its own, so the episode's conversations are unchanged.
+        """
+        self.eval()
+        session = self._new_session()
+        prompt = batch[OBS_LANGUAGE_TOKENS]
+        if len(prompt) != 1:
+            raise ValueError("Ora answers one query at a time.")
+        prompt = prompt[0][batch[OBS_LANGUAGE_ATTENTION_MASK][0].bool()]
+        features, grids = self._image_features([batch[key][0] for key in self.config.image_features])
+        tail = [0, 0]
+        logits = self._feed(session, prompt, tail, features, grids)
+        text, _ = self._reason(session, logits, tail, self.config.token_ids["think"])
+        reasoning, _, content = self._reasoning_text(text).partition(THINK_CLOSE)
+        return require_single_text_output([content.strip() or reasoning.strip()], policy_name="Ora")
+
+    # Loading
+
+    def _codec_folder(self) -> Path:
+        config = self.config
+        if config.action_codec is None:
+            raise ValueError("No action codec is set (--policy.action_codec).")
+        return downloaded(
+            config.action_codec, [CODEC_CONFIG_NAME, CODEC_WEIGHTS_NAME], config.action_codec_revision
+        )
+
+    @classmethod
+    def _load_checkpoint(
+        cls, model: "OraPolicy", checkpoint: SafetensorsCheckpoint, map_location: str, strict: bool
+    ) -> "OraPolicy":
+        """Load the checkpoint; its action codec only if it is the policy's codec.
+
+        A checkpoint saved with another codec is a base for a new embodiment, as when fine-tuning the released
+        checkpoint with `--policy.action_codec` or loading a LoRA adapter over it: the policy's codec then
+        comes from `action_codec`.
+        """
+        saved_config = checkpoint.files[0].parent / CONFIG_NAME
+        saved_codec = (
+            json.loads(saved_config.read_text()).get("action_codec_config") if saved_config.exists() else None
+        )
+        # A codec is identified by its source: the converted release records none, a trained one its folder or repo.
+        same_codec = saved_codec is not None and saved_codec == model.config.action_codec_config
+        if same_codec and not model._codec_loaded:
+            return super()._load_checkpoint(model, checkpoint, map_location, strict)
+        if not model._codec_loaded:
+            folder = model._codec_folder()
+            model.action_codec.load_state_dict(load_file(folder / CODEC_WEIGHTS_NAME), strict=True)
+            model._codec_loaded = True
+        device = resolve_safetensors_device(map_location)
+        state_dict = {
+            key: tensor
+            for key, tensor in checkpoint.tensors(device=device)
+            if not key.startswith("action_codec.")
+        }
+        state_dict.update({f"action_codec.{k}": v for k, v in model.action_codec.state_dict().items()})
+        missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=strict)
+        log_model_loading_keys(missing_keys, unexpected_keys)
+        return model

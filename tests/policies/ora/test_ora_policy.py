@@ -1,0 +1,317 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import os
+
+import pytest
+import torch
+
+pytest.importorskip("transformers")
+
+from safetensors.torch import load_file  # noqa: E402
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers  # noqa: E402
+from transformers import PreTrainedTokenizerFast, Qwen3_5Config, Qwen3_5ForConditionalGeneration  # noqa: E402
+
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig  # noqa: E402
+from lerobot.policies.ora import (  # noqa: E402
+    OraConfig,
+    OraPolicy,
+    make_ora_pre_post_processors,
+    modeling_ora,  # noqa: E402
+)
+from lerobot.policies.ora.action_codec_ora import OraActionCodec, save_ora_codec  # noqa: E402
+from lerobot.policies.ora.processor_ora import ORA_ACTION_SLOTS, ORA_LOSS_MASK  # noqa: E402
+from lerobot.processor import PolicyProcessorPipeline  # noqa: E402
+from lerobot.utils.constants import ACTION, MESSAGES_RENDERED, OBS_LANGUAGE_TOKENS, OBS_STATE  # noqa: E402
+
+pytestmark = pytest.mark.dataset
+
+CAMERAS = {"observation.images.base_0_rgb": (3, 48, 80), "observation.images.wrist_0_rgb": (3, 32, 32)}
+STATE_DIM = ACTION_DIM = 3
+SPECIAL = [
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+]
+
+
+def tiny_vlm(folder):
+    """A byte-level tokenizer with Qwen's control tokens and a 2+2-layer Qwen3.5, saved like a Hub repository."""
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE(vocab={c: i for i, c in enumerate(alphabet)}, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, eos_token="<|endoftext|>", pad_token="<|endoftext|>"
+    )
+    tokenizer.add_special_tokens({"additional_special_tokens": SPECIAL})
+    tokenizer.add_tokens(["<think>", "</think>"])
+    tokenizer.save_pretrained(folder)
+    ids = dict(zip(SPECIAL, tokenizer.convert_tokens_to_ids(SPECIAL), strict=True))
+    config = Qwen3_5Config(
+        text_config={
+            "vocab_size": len(tokenizer),
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 4,
+            "layer_types": ["linear_attention", "full_attention", "linear_attention", "full_attention"],
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 16,
+            "linear_value_head_dim": 16,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [2, 1, 1],
+                "mrope_interleaved": True,
+            },
+        },
+        vision_config={
+            "depth": 1,
+            "hidden_size": 32,
+            "num_heads": 2,
+            "intermediate_size": 64,
+            "out_hidden_size": 64,
+            "num_position_embeddings": 64,
+        },
+        image_token_id=ids["<|image_pad|>"],
+        video_token_id=ids["<|video_pad|>"],
+        vision_start_token_id=ids["<|vision_start|>"],
+        vision_end_token_id=ids["<|vision_end|>"],
+        tie_word_embeddings=False,
+    )
+    torch.manual_seed(0)
+    Qwen3_5ForConditionalGeneration(config).save_pretrained(folder)
+
+
+def tiny_codec(folder, seed=0):
+    torch.manual_seed(seed)
+    codec = OraActionCodec(
+        {
+            "action_dim": ACTION_DIM,
+            "chunk_length": 5,
+            "width": 16,
+            "depth": 1,
+            "decoder_depth": 1,
+            "heads": 2,
+            "latent_positions": 5,
+            "fsq_groups": 1,
+            "fsq_levels": [4, 4],
+            "clip_value": 4.0,
+            "mu_law": 30.0,
+            "action_names": ["joint_0", "joint_1", "gripper"],
+        }
+    )
+    codec.set_statistics(torch.zeros(3), torch.ones(3), torch.tensor([False, False, True]))
+    save_ora_codec(codec, folder)
+
+
+@pytest.fixture(scope="module")
+def assets(tmp_path_factory):
+    root = tmp_path_factory.mktemp("ora")
+    tiny_vlm(root / "vlm")
+    tiny_codec(root / "codec", seed=0)
+    tiny_codec(root / "other_codec", seed=1)
+    return root
+
+
+def make_config(assets, **overrides) -> OraConfig:
+    kwargs = {
+        "vlm": str(assets / "vlm"),
+        "action_codec": str(assets / "codec"),
+        "device": "cpu",
+        "n_history_steps": 3,
+        "image_min_pixels": 1024,
+        "image_max_pixels": 4096,
+        "opening_reasoning": False,
+        "action_temperature": 0.0,
+        "adaptive_action_temperature": False,
+        "action_history_mask_prob": 0.0,
+        "input_features": {
+            **{key: PolicyFeature(type=FeatureType.VISUAL, shape=shape) for key, shape in CAMERAS.items()},
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(STATE_DIM,)),
+        },
+        "output_features": {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(ACTION_DIM,))},
+    }
+    kwargs.update(overrides)
+    return OraConfig(**kwargs)
+
+
+STATS = {OBS_STATE: {"q01": torch.full((STATE_DIM,), -1.0), "q99": torch.full((STATE_DIM,), 1.0)}}
+
+
+def window_batch(config: OraConfig, batch_size: int = 2, seed: int = 0) -> dict:
+    generator = torch.Generator().manual_seed(seed)
+    window = config.n_history_steps
+    batch = {
+        key: torch.rand(batch_size, window, *shape, generator=generator) for key, shape in CAMERAS.items()
+    }
+    batch[OBS_STATE] = torch.rand(batch_size, window, STATE_DIM, generator=generator) * 2 - 1
+    batch[ACTION] = torch.rand(batch_size, window * config.chunk_size, ACTION_DIM, generator=generator) - 0.5
+    batch[f"{OBS_STATE}_is_pad"] = torch.zeros(batch_size, window, dtype=torch.bool)
+    batch["task"] = ["stack the cubes"] * batch_size
+    return batch
+
+
+def step_observation(window: dict, step: int) -> dict:
+    observation = {key: window[key][:1, step] for key in [*CAMERAS, OBS_STATE]}
+    observation["task"] = window["task"][:1]
+    return observation
+
+
+def test_training_reduces_the_loss(assets):
+    config = make_config(assets)
+    policy = OraPolicy(config)
+    preprocessor, _ = make_ora_pre_post_processors(config, dataset_stats=STATS)
+    batch = preprocessor(window_batch(config))
+    optimizer = torch.optim.AdamW(policy.get_optim_params(), lr=3e-3)
+    losses = []
+    for _ in range(15):
+        loss, metrics = policy.forward(batch)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        losses.append(loss.item())
+        assert all(isinstance(value, float) for value in metrics.values())
+    assert losses[-1] < losses[0] * 0.5
+    assert {"loss", "action_loss", "action_accuracy", "text_loss"} <= metrics.keys()
+
+
+def test_episode_session_matches_the_training_window(assets, monkeypatch):
+    """Step-by-step inference with the full-attention cache cropped after each action gives the logits of one
+    pass over the window under the eviction mask (opening kept, step 1 evicted before step 2)."""
+    config = make_config(assets)
+    policy = OraPolicy(config).eval()
+    preprocessor, _ = make_ora_pre_post_processors(config, dataset_stats=STATS)
+    window = window_batch(config, batch_size=1)
+
+    recorded, codes = [], []
+    sample = modeling_ora.sample_token
+
+    def record(logits, *args):
+        recorded.append(logits)
+        codes.append(sample(logits, *args))
+        return codes[-1]
+
+    monkeypatch.setattr(modeling_ora, "sample_token", record)
+    for step in range(config.n_history_steps):
+        policy.predict_action_chunk(preprocessor(step_observation(window, step)))
+
+    batch = preprocessor(window)
+    slots = batch[ORA_ACTION_SLOTS][0]
+    token_ids = batch[OBS_LANGUAGE_TOKENS].clone()
+    token_ids[0, slots >= 0] = torch.tensor(codes)[slots[slots >= 0]]
+    with torch.no_grad():
+        hidden = policy.window_hidden_states(batch, token_ids)[0]
+        expected = policy.vlm.lm_head(hidden[torch.nonzero(slots >= 0)[:, 0] - 1]).float()
+    torch.testing.assert_close(torch.stack(recorded), expected, atol=2e-4, rtol=1e-4)
+
+
+def test_reasoning_targets_are_supervised_and_masked_history_is_not(assets):
+    config = make_config(assets, action_history_mask_prob=0.999)
+    policy = OraPolicy(config)
+    preprocessor, _ = make_ora_pre_post_processors(config, dataset_stats=STATS)
+    sample = window_batch(config, batch_size=1)
+    sample[MESSAGES_RENDERED] = [
+        [{"role": "user", "content": "stack the cubes"}, {"role": "assistant", "content": "red on blue"}]
+    ]
+    sample["target_message_indices"] = [[1]]
+    batch = preprocessor(sample)
+    token_ids, supervised = batch[OBS_LANGUAGE_TOKENS][0], batch[ORA_LOSS_MASK][0]
+    text = preprocessor.steps[-2].tokenizer.decode(token_ids[supervised & (batch[ORA_ACTION_SLOTS][0] < 0)])
+    assert text == "<think>\nred on blue\n</think>\n\n<|im_end|><|im_end|>"
+    # The two past steps are masked, the last one acts after its reasoning turn: 5 supervised action tokens.
+    assert int((batch[ORA_ACTION_SLOTS][0] >= 0).sum()) == policy.action_codec.tokens_per_chunk
+    assert (
+        int((token_ids == config.token_ids["action_mask"]).sum()) == 2 * policy.action_codec.tokens_per_chunk
+    )
+
+
+def test_save_reload_and_act_through_the_processors(assets, tmp_path, monkeypatch):
+    config = make_config(assets)
+    policy = OraPolicy(config)
+    preprocessor, postprocessor = make_ora_pre_post_processors(config, dataset_stats=STATS)
+    policy.save_pretrained(tmp_path / "ckpt")
+    preprocessor.save_pretrained(tmp_path / "ckpt")
+    postprocessor.save_pretrained(tmp_path / "ckpt")
+
+    monkeypatch.chdir(tmp_path)
+    reloaded = OraPolicy.from_pretrained("ckpt")
+    pre = PolicyProcessorPipeline.from_pretrained("ckpt", config_filename="policy_preprocessor.json")
+    for (name, value), reloaded_value in zip(
+        policy.state_dict().items(), reloaded.state_dict().values(), strict=True
+    ):
+        torch.testing.assert_close(value, reloaded_value, msg=name)
+    assert not os.path.isabs(pre.steps[-2].tokenizer_name)
+
+    observation = step_observation(window_batch(config, batch_size=1), 0)
+    expected = policy.select_action(preprocessor(dict(observation)))
+    action = reloaded.select_action(pre(dict(observation)))
+    torch.testing.assert_close(postprocessor(action), postprocessor(expected))
+    assert action.shape == (1, ACTION_DIM)
+
+
+def test_a_new_codec_replaces_the_checkpoints(assets, tmp_path):
+    config = make_config(assets)
+    policy = OraPolicy(config)
+    policy.save_pretrained(tmp_path / "ckpt")
+
+    swapped_config = PreTrainedConfig.from_pretrained(tmp_path / "ckpt")
+    swapped_config.action_codec = str(assets / "other_codec")
+    swapped = OraPolicy.from_pretrained(tmp_path / "ckpt", config=swapped_config)
+
+    expected = load_file(assets / "other_codec" / "model.safetensors")
+    for name, value in swapped.action_codec.state_dict().items():
+        torch.testing.assert_close(value, expected[name])
+    torch.testing.assert_close(swapped.vlm.lm_head.weight, policy.vlm.lm_head.weight)
+    assert swapped.config.action_codec_config["source"] == str(assets / "other_codec")
+    assert swapped.config.normalization_mapping["ACTION"] == NormalizationMode.IDENTITY
+
+
+def test_a_base_with_another_codec_keeps_the_trained_codec(assets, tmp_path):
+    """A LoRA adapter trained on a new codec reloads its base, which still holds the original codec."""
+    OraPolicy(make_config(assets)).save_pretrained(tmp_path / "base")
+    trained = OraPolicy(make_config(assets, action_codec=str(assets / "other_codec")))
+    reloaded = OraPolicy.from_pretrained(tmp_path / "base", config=trained.config)
+
+    expected = load_file(assets / "other_codec" / "model.safetensors")
+    for name, value in reloaded.action_codec.state_dict().items():
+        torch.testing.assert_close(value, expected[name])
+
+
+def test_eviction_mask_follows_the_upstream_rule():
+    steps = torch.tensor([[0, 0, 1, 1, 2, 2, -1]])
+    preserved = torch.tensor([[True, True, False, False, False, False, False]])
+    padding = torch.tensor([[True] * 6 + [False]])
+    mask = modeling_ora.eviction_mask(steps, preserved, padding)[0, 0]
+    expected = torch.tensor(
+        [
+            [1, 0, 0, 0, 0, 0, 0],
+            [1, 1, 0, 0, 0, 0, 0],
+            [1, 1, 1, 0, 0, 0, 0],
+            [1, 1, 1, 1, 0, 0, 0],
+            [1, 1, 0, 0, 1, 0, 0],
+            [1, 1, 0, 0, 1, 1, 0],
+            [0, 0, 0, 0, 0, 0, 1],
+        ],
+        dtype=torch.bool,
+    )
+    assert torch.equal(mask, expected)
