@@ -106,7 +106,8 @@ lerobot-train-tokenizer \
   --relative_dims=0,1,2,3,4 \
   --sample_fraction=1.0 \
   --tokenizer.type=ora_fsq \
-  --output_dir=outputs/ora_codec
+  --push_to_hub=true \
+  --hub_repo_id=your_codec_repo_id
 ```
 
 The codec normalizes actions itself: relative dimensions around zero, absolute ones around the middle of their
@@ -121,7 +122,7 @@ lerobot-train \
   --dataset.repo_id=maximellerbach/omx_multicubes \
   --policy.type=ora \
   --policy.pretrained_path=lerobot/ora \
-  --policy.action_codec=outputs/ora_codec \
+  --policy.action_codec=your_codec_repo_id \
   --policy.action_start_offset=0 \
   --policy.use_relative_actions=true \
   --policy.dtype=bfloat16 \
@@ -137,8 +138,9 @@ lerobot-train \
 `--policy.action_start_offset=0` trains a synchronous policy, which predicts from the current frame. With
 `--peft.*`, LoRA adapts the language model's projections, its token embedding and its output head, so the action
 tokens can take on the new codec's meaning. The base checkpoint's codec is replaced by the one set with
-`--policy.action_codec`. A LoRA adapter reloads its base and then this codec, so keep the codec reachable: push it to
-the Hub with `--push_to_hub=true --hub_repo_id=<repo>` and pass that repository.
+`--policy.action_codec`. A LoRA adapter keeps no codec weights: it reloads its base and then this codec, which is why
+the codec goes to the Hub. A codec in a local folder works too, but loading the adapter from another
+directory or machine then needs `--policy.action_codec=<folder>`.
 
 ### Key parameters
 

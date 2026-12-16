@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from huggingface_hub import snapshot_download
 from huggingface_hub.constants import CONFIG_NAME
+from huggingface_hub.errors import HFValidationError, RepositoryNotFoundError
 from safetensors.torch import load_file
 from torch import Tensor
 from torch.nn import functional
@@ -598,9 +599,16 @@ class OraPolicy(PreTrainedPolicy):
         config = self.config
         if config.action_codec is None:
             raise ValueError("No action codec is set (--policy.action_codec).")
-        return downloaded(
-            config.action_codec, [CODEC_CONFIG_NAME, CODEC_WEIGHTS_NAME], config.action_codec_revision
-        )
+        try:
+            return downloaded(
+                config.action_codec, [CODEC_CONFIG_NAME, CODEC_WEIGHTS_NAME], config.action_codec_revision
+            )
+        except (HFValidationError, RepositoryNotFoundError) as error:
+            # A LoRA adapter keeps no codec weights: it reloads the codec from where it was trained.
+            raise FileNotFoundError(
+                f"Ora's action codec {config.action_codec!r} is neither a folder here nor a Hub repository. "
+                "Pass its location with --policy.action_codec."
+            ) from error
 
     @classmethod
     def _load_checkpoint(

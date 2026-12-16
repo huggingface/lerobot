@@ -453,6 +453,11 @@ def test_a_base_with_another_codec_keeps_the_trained_codec(assets, tmp_path):
     for name, value in reloaded.action_codec.state_dict().items():
         torch.testing.assert_close(value, expected[name])
 
+    moved = OraPolicy(make_config(assets, action_codec=str(assets / "other_codec"))).config
+    moved.action_codec = str(tmp_path / "moved_codec")
+    with pytest.raises(FileNotFoundError, match="--policy.action_codec"):
+        OraPolicy.from_pretrained(tmp_path / "base", config=moved)
+
 
 def test_eviction_mask_follows_the_upstream_rule():
     steps = torch.tensor([[0, 0, 1, 1, 2, 2, -1]])
