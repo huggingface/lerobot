@@ -1,0 +1,109 @@
+# ABC
+
+ABC is the MuJoCo simulation benchmark of **Scalable Behavior Cloning with Open Data, Training, and Evaluation**: a bimanual cell of two **YAM** arms with parallel grippers, a top camera and a camera on each wrist, and tasks scored by evaluators that read the simulator's state. LeRobot runs the **29 tasks of Ora's headless ABC suite** (bottles, mugs, plates, counting, relative placement, clutter, drawers, pouring, sorting, chess, spelling, a conveyor...), each from a seeded randomized scene, with the control loop of Ora's ABC station: end-effector pose targets at 30 Hz, solved by inverse kinematics.
+
+- Paper: [Scalable Behavior Cloning with Open Data, Training, and Evaluation](https://arxiv.org/abs/2606.27375)
+- Project page: [abc.bot](https://abc.bot)
+- Simulator: `abc_sim` in [Tonghe-Zhang/abc-rigor](https://github.com/Tonghe-Zhang/abc-rigor) at `254140d8`, the commit [amazon-far/Ora](https://github.com/amazon-far/Ora) pins
+- Suite and station: [amazon-far/Ora](https://github.com/amazon-far/Ora) (`ora/playground`)
+
+## Requirements and licences
+
+- **Rendering**: MuJoCo simulates on the CPU and renders the cameras with OpenGL through EGL (`MUJOCO_GL=egl`).
+- **Docker**, for the served setup below: [BuildKit (`docker buildx`)](https://docs.docker.com/go/buildx/) to build the image, and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) so that the container can render on the GPU.
+
+| Component                                                                      | Licence    |
+| ------------------------------------------------------------------------------ | ---------- |
+| `abc_sim` (abc-rigor) and Ora's station code ported into LeRobot               | Apache 2.0 |
+| MuJoCo 4.0.1, mink 1.3.0                                                       | Apache 2.0 |
+| daqp 0.12.0 (mink's QP solver)                                                 | MIT        |
+| qpsolvers 4.13.0                                                               | LGPL 3.0   |
+| Simulator assets: RoboCasa objects, Google Scanned Objects, Sketchfab creators | CC BY 4.0  |
+| Simulator assets: freepoly.org tin                                             | CC0        |
+| Simulator assets: LIBERO cabinet, i2rt YAM robot model                         | MIT        |
+| Simulator assets: modelled in-house, and every scene and task MJCF             | Apache 2.0 |
+
+abc-rigor's README lists the object of each asset package and its author; the packages ship their per-object credits. Its `prepare.py --sim` downloads the 37 asset packages (640 MB, 1.7 GB unpacked) from the ABC asset mirror, `abc-data.timehorizons.org`, and checks each against the sha256 the commit's `abc_sim/models/assets_manifest.json` records.
+
+## Run it served (recommended)
+
+`abc_sim` reads its scenes and assets from its own checkout, so it is installed editable from a clone, with MuJoCo 4.0.1, which LeRobot's `libero` extra does not accept (it needs MuJoCo below 3.4). Run it in its own Docker image, behind `lerobot-env-server`, and your policy in your usual LeRobot environment:
+
+```bash
+# Build the image on first use (abc_sim and its assets), then serve every task
+lerobot-env-server --config_path=docker/sim/configs/abc.yaml --docker=true
+
+# In your LeRobot environment
+lerobot-eval \
+  --policy.path=<your YAM end-effector policy> \
+  --env.type=abc \
+  --env.task=put_relative \
+  --env.server.endpoint=tcp/127.0.0.1:7448 \
+  --eval.batch_size=1 \
+  --eval.n_episodes=20 \
+  --seed=0
+```
+
+The server runs any of the 29 tasks: the client opens the one it asks for. Ora's suite scores each task over seeds 0 to 19, which `--seed=0 --eval.n_episodes=20` reproduces.
+
+## Run it locally
+
+With `abc_sim` installed in your LeRobot environment, drop `--env.server.endpoint` and `lerobot-eval` runs ABC in its own process:
+
+```bash
+git clone https://github.com/Tonghe-Zhang/abc-rigor.git
+git -C abc-rigor checkout 254140d84269579b9fda112be17b36b846449931
+uv pip install "mujoco==4.0.1" "mink==1.3.0" "daqp==0.12.0" "qpsolvers==4.13.0" "tyro==1.0.16"
+uv pip install --no-deps -e abc-rigor/abc_sim
+python abc-rigor/prepare.py --sim       # the 37 asset packages, into abc-rigor/abc_sim/models/assets
+export MUJOCO_GL=egl
+```
+
+## Tasks
+
+Each task is its own suite with one task id, so `lerobot-eval` reports a success rate per task and overall. `--env.task` takes a comma-separated list of task names; leave it empty for all 29:
+
+- Bottles and bins: `throw_plastic_bottles_in_bin`, `put_plastic_bottles_in_bin`, `sweep_away_paper_scraps_from_table`
+- Mugs and plates: `turn_mug_right_side_up`, `hang_mug_on_mug_rack`, `load_plates_into_dish_rack`
+- Counting: `count_into_opaque_box`, `count_one_into_opaque_box` … `count_four_into_opaque_box`
+- Language-specified objects: `put_relative`, `grab_specific_object_from_clutter`, `multi_drawer_search`
+- Dexterity: `ball_tray_balancing`, `inhand_transfer_item_to_other_side`, `pouring`, `conveyor_pick`
+- Long tasks: `sort_nuts_and_bolts`, `sort_lego_blocks`, `set_up_chess_pieces_on_board`
+- Spelling with letter blocks: `spell_cat`, `spell_dog`, `spell_fish`, `spell_bair`, `spell_xdof`, `spell_abc`, `spell_yam`, `spell_agi`
+
+The env's task description is the task's instruction, drawn with the scene (e.g. "put the lemon behind the coffee cup"). `multi_drawer_search` asks for its next object once the robot puts the current one in the goal bin; `lerobot-eval` passes the current instruction to the policy at every step.
+
+## Observations and actions
+
+| Feature                                                                         | Shape         | Content                                                                                                                                  |
+| ------------------------------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `observation.images.top`, `observation.images.left`, `observation.images.right` | 450 × 600 × 3 | Top camera, left and right wrist cameras                                                                                                 |
+| `observation.state`                                                             | 20            | Per arm, left then right: `eef.x`, `eef.y`, `eef.z`, `eef.r00`, `eef.r10`, `eef.r20`, `eef.r01`, `eef.r11`, `eef.r21`, `gripper.closure` |
+| `action`                                                                        | 20            | The end-effector pose to reach, with the state's names and frame                                                                         |
+
+An arm's pose is its grasp site's position in meters and the first two columns of its rotation matrix (`r<row><column>`), in the arm's base frame translated to the arm's mount on the station: (0.2525, 0.31, 0.75) for the left arm and (0.2525, -0.31, 0.75) for the right one. The gripper is its closure, 0 open and 1 closed. The action is absolute: holding the state as the action holds the robot still. The names are prefixed `left_` and `right_`, and LeRobot records the robot as `robot_type` `bi_yam_follower`.
+
+## Episodes
+
+Each step is one 30 Hz control period. The env solves inverse kinematics for the target poses (mink, seeded by the previous solution, with a cost on moving away from it), then moves the joint targets linearly from the previous solution to the new one over the period, at MuJoCo's timestep (2 ms, 0.5 ms for `pouring`). The first step after a reset moves on a minimum-jerk profile instead, and takes longer than one period when its target is far from the start pose.
+
+The task's evaluator runs at every physics step. The episode ends **terminated** at its first success, or once the evaluator reports a failure the task can no longer recover from, and **truncated** after Ora's budget: 3840 steps (128 s), or 11520 steps (384 s) for `sort_nuts_and_bolts`, `sort_lego_blocks`, `multi_drawer_search` and `set_up_chess_pieces_on_board`. The reward and `info["metrics"]["task_reward"]` are the evaluator's score, between 0 and 1.
+
+## Sim robot
+
+ABC can also stand in for a real robot in `lerobot-rollout`, `lerobot-record` and the other robot tools (see [Simulation: local or served](./simulation)):
+
+```bash
+lerobot-rollout \
+  --robot.type=sim --robot.env.type=abc --robot.env.task=put_relative --robot.task_id=0 \
+  --robot.env.server.endpoint=tcp/127.0.0.1:7448 \
+  --policy.path=<your policy> --fps=30 ...
+```
+
+## Environment config reference
+
+| Parameter                                 | Default             | Description                          |
+| ----------------------------------------- | ------------------- | ------------------------------------ |
+| `task`                                    | empty: all 29       | Comma-separated task names           |
+| `episode_length`                          | unset: Ora's budget | Steps before an episode is truncated |
+| `observation_height`, `observation_width` | `450`, `600`        | Camera frame size                    |
