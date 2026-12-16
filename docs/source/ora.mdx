@@ -56,7 +56,7 @@ Load it with `--policy.path=lerobot/ora` or `OraPolicy.from_pretrained("lerobot/
 predicts frames t+5 to t+9 from the observation at t (`action_start_offset=5`), so that the next step's inference
 runs while the current chunk plays. In synchronous rollouts and `lerobot-eval`, the policy keeps this timing: the
 chunk it plays from frame t was predicted, and is anchored, at frame t-5, and the first observation of an episode
-predicts the first two chunks. `action_start_offset` must be a multiple of `n_action_steps`.
+predicts the first two chunks. `action_start_offset` must be a multiple of `chunk_size`.
 
 ## Dataset contract
 
@@ -148,7 +148,7 @@ directory or machine then needs `--policy.action_codec=<folder>`.
 | ------------------------------------ | ------- | ----------------------------------------------------------------------------------------------- |
 | `policy.action_codec`                | `None`  | Codec folder or Hub repository from `lerobot-train-tokenizer --tokenizer.type=ora_fsq`          |
 | `policy.chunk_size`                  | `5`     | Actions per step; must be the codec's chunk length                                              |
-| `policy.n_action_steps`              | `5`     | Actions executed before the next step                                                           |
+| `policy.n_action_steps`              | `5`     | Actions executed before the next step, equal to `chunk_size`                                    |
 | `policy.action_start_offset`         | `5`     | Frames between an observation and the first action predicted from it                            |
 | `policy.n_history_steps`             | `4`     | Steps in a training window                                                                      |
 | `policy.action_history_mask_prob`    | `0.1`   | Probability of masking a past action turn during training                                       |

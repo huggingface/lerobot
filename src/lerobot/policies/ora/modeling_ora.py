@@ -22,13 +22,10 @@ import json
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import torch
-from huggingface_hub import snapshot_download
 from huggingface_hub.constants import CONFIG_NAME
-from huggingface_hub.errors import HFValidationError, RepositoryNotFoundError
 from safetensors.torch import load_file
 from torch import Tensor
 from torch.nn import functional
@@ -43,15 +40,15 @@ from ..checkpoint import SafetensorsCheckpoint
 from ..chunk import ChunkPolicySpec, ExecutionMode
 from ..pretrained import PreTrainedPolicy
 from ..utils import log_model_loading_keys
-from .action_codec_ora import CODEC_CONFIG_NAME, CODEC_WEIGHTS_NAME, OraActionCodec
-from .configuration_ora import ACTION_TOKEN_COUNT, OraConfig
+from .action_codec_ora import CODEC_WEIGHTS_NAME, OraActionCodec, codec_folder
+from .configuration_ora import OraConfig
 from .conversation_ora import (
+    ACTION_TOKEN_COUNT,
     MERGE_SIZE,
     PATCH_SIZE,
     THINK_CLOSE,
     load_ora_tokenizer,
     mrope_positions,
-    protocol_token_ids,
 )
 from .processor_ora import (
     ORA_ACTION_SLOTS,
@@ -77,14 +74,6 @@ else:
 # last turn is then made to act.
 MAX_REASONING_TURNS = 8
 ADAPTIVE_TEMPERATURE_STEP = 0.1
-
-
-def downloaded(repository: str, patterns: list[str], revision: str | None) -> Path:
-    """A local folder, or the files of a Hub repository matching `patterns`, downloaded."""
-    folder = Path(repository)
-    if folder.is_dir():
-        return folder
-    return Path(snapshot_download(repository, revision=revision, allow_patterns=patterns))
 
 
 def eviction_mask(step_ids: Tensor, preserved: Tensor, padding: Tensor) -> Tensor:
@@ -146,36 +135,28 @@ class OraPolicy(PreTrainedPolicy):
 
     def __init__(self, config: OraConfig, **kwargs: Any) -> None:
         super().__init__(config)
+        # A new policy starts from the language model's weights; a checkpoint brings its own.
+        starts_from_pretrained = config.vlm_config is None and config.pretrained_path is None
+        # A codec other than the configuration's recorded one (a new embodiment) is loaded from its source.
+        new_codec = config.action_codec is not None and (
+            config.action_codec_config is None
+            or config.action_codec_config.get("source") != config.action_codec
+        )
         config.validate_features()
         require_package("transformers", extra="ora")
         self.config = config
+        codec_config, token_ids, vlm_config_dict = config.assets()
 
-        codec_folder = None
-        if config.action_codec is not None and (
-            config.action_codec_config is None
-            or config.action_codec_config.get("source") != config.action_codec
-        ):
-            codec_folder = self._codec_folder()
-            codec_config = json.loads((codec_folder / CODEC_CONFIG_NAME).read_text())
-            config.action_codec_config = {**codec_config, "source": config.action_codec}
-        if config.action_codec_config is None:
-            raise ValueError(
-                "Ora needs an action codec: set --policy.action_codec to a codec trained with "
-                "`lerobot-train-tokenizer --tokenizer.type=ora_fsq`."
-            )
-        codec_config = {key: value for key, value in config.action_codec_config.items() if key != "source"}
+        codec_config = {key: value for key, value in codec_config.items() if key != "source"}
         self.action_codec = OraActionCodec(codec_config)
         # Whether the codec's weights are loaded; otherwise they come with the checkpoint (see _load_checkpoint).
-        self._codec_loaded = codec_folder is not None
-        if codec_folder is not None:
-            self.action_codec.load_state_dict(load_file(codec_folder / CODEC_WEIGHTS_NAME), strict=True)
+        self._codec_loaded = new_codec
+        if new_codec:
+            self._load_codec_weights()
         self.action_codec.requires_grad_(False).eval()
         self._check_codec()
 
-        starts_from_pretrained = config.vlm_config is None and config.pretrained_path is None
-        if config.token_ids is None:
-            config.token_ids = protocol_token_ids(load_ora_tokenizer(config.vlm, config.vlm_revision))
-        vocab_size = config.token_ids["action_mask"] + 1
+        vocab_size = token_ids["action_mask"] + 1
         if starts_from_pretrained:
             vlm_config = AutoConfig.from_pretrained(config.vlm, revision=config.vlm_revision)
             vlm_config.text_config.mtp_num_hidden_layers = 0
@@ -185,16 +166,9 @@ class OraPolicy(PreTrainedPolicy):
             )  # fmt: skip
             if self.vlm.config.text_config.vocab_size < vocab_size:
                 self.vlm.resize_token_embeddings(vocab_size)
-            config.vlm_config = self.vlm.config.to_dict()
         else:
-            if config.vlm_config is None:
-                vlm_config = AutoConfig.from_pretrained(config.vlm, revision=config.vlm_revision)
-                vlm_config.text_config.mtp_num_hidden_layers = 0
-                vlm_config.text_config.vocab_size = max(vlm_config.text_config.vocab_size, vocab_size)
-                config.vlm_config = vlm_config.to_dict()
-            vlm_config = AutoConfig.for_model(**config.vlm_config)
             self.vlm = Qwen3_5ForConditionalGeneration._from_config(
-                vlm_config, attn_implementation="sdpa", dtype=config.dtype
+                AutoConfig.for_model(**vlm_config_dict), attn_implementation="sdpa", dtype=config.dtype
             )
         self._check_vlm(vocab_size)
 
@@ -212,7 +186,6 @@ class OraPolicy(PreTrainedPolicy):
             image_std=[0.5, 0.5, 0.5],
             do_rescale=False,
         )
-        token_ids = config.token_ids
         self.full_attention_layers = [
             index
             for index, layer_type in enumerate(self.vlm.config.text_config.layer_types)
@@ -256,17 +229,37 @@ class OraPolicy(PreTrainedPolicy):
             raise ValueError(
                 f"Ora has {ACTION_TOKEN_COUNT} action tokens, the codec needs {codec.codebook_size}."
             )
+        codec_relative = (config.action_codec_config or {}).get("relative_action_names")
+        if (
+            codec_relative is None or config.action_feature_names is None
+        ):  # the converted release records none
+            return
+        if config.pose_action_arms:
+            raise ValueError(
+                "lerobot-train-tokenizer makes actions relative by subtraction, so its codecs can't encode the "
+                "composed poses of pose_action_arms."
+            )
+        names = config.action_feature_names
+        relative = self._relative_step().relative_mask(len(names)) if config.use_relative_actions else []
+        policy_relative = [name for name, is_relative in zip(names, relative, strict=False) if is_relative]
+        if sorted(codec_relative) != sorted(policy_relative):
+            raise ValueError(
+                f"The action codec was trained with {codec_relative or 'no'} relative dimensions, the policy makes "
+                f"{policy_relative or 'none'} relative (use_relative_actions, relative_exclude_joints)."
+            )
+
+    def _relative_step(self) -> OraRelativeActionsProcessorStep:
+        return OraRelativeActionsProcessorStep(
+            exclude_joints=self.config.relative_exclude_joints,
+            action_names=self.config.action_feature_names,
+            pose_arms=self.config.pose_action_arms,
+        )
 
     def _hold(self, last_row: Tensor) -> Tensor:
         """The action that keeps the robot where the last action left it, (1, action_dim)."""
         if not self.config.use_relative_actions:
             return last_row[None]
-        step = OraRelativeActionsProcessorStep(
-            exclude_joints=self.config.relative_exclude_joints,
-            action_names=self.config.action_feature_names,
-            pose_arms=self.config.pose_action_arms,
-        )
-        return step.still(last_row[None])
+        return self._relative_step().still(last_row[None])
 
     def _check_vlm(self, vocab_size: int) -> None:
         vision = self.vlm.config.vision_config
@@ -595,20 +588,9 @@ class OraPolicy(PreTrainedPolicy):
 
     # Loading
 
-    def _codec_folder(self) -> Path:
-        config = self.config
-        if config.action_codec is None:
-            raise ValueError("No action codec is set (--policy.action_codec).")
-        try:
-            return downloaded(
-                config.action_codec, [CODEC_CONFIG_NAME, CODEC_WEIGHTS_NAME], config.action_codec_revision
-            )
-        except (HFValidationError, RepositoryNotFoundError) as error:
-            # A LoRA adapter keeps no codec weights: it reloads the codec from where it was trained.
-            raise FileNotFoundError(
-                f"Ora's action codec {config.action_codec!r} is neither a folder here nor a Hub repository. "
-                "Pass its location with --policy.action_codec."
-            ) from error
+    def _load_codec_weights(self) -> None:
+        folder = codec_folder(self.config.action_codec, self.config.action_codec_revision)
+        self.action_codec.load_state_dict(load_file(folder / CODEC_WEIGHTS_NAME), strict=True)
 
     @classmethod
     def _load_checkpoint(
@@ -629,16 +611,27 @@ class OraPolicy(PreTrainedPolicy):
         if same_codec and not model._codec_loaded:
             return super()._load_checkpoint(model, checkpoint, map_location, strict)
         if not model._codec_loaded:
-            folder = model._codec_folder()
-            model.action_codec.load_state_dict(load_file(folder / CODEC_WEIGHTS_NAME), strict=True)
+            model._load_codec_weights()
             model._codec_loaded = True
         device = resolve_safetensors_device(map_location)
-        state_dict = {
-            key: tensor
-            for key, tensor in checkpoint.tensors(device=device)
-            if not key.startswith("action_codec.")
-        }
-        state_dict.update({f"action_codec.{k}": v for k, v in model.action_codec.state_dict().items()})
-        missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=strict)
+        expected = {key for key in model.state_dict() if not key.startswith("action_codec.")}
+        loaded: set[str] = set()
+        unexpected_keys: list[str] = []
+        for file in checkpoint.files:  # one shard at a time, as the base loader
+            shard = {
+                key: tensor
+                for key, tensor in load_file(str(file), device=device).items()
+                if not key.startswith("action_codec.")
+            }
+            unexpected = model.load_state_dict(shard, strict=False).unexpected_keys
+            loaded.update(set(shard) - set(unexpected))
+            unexpected_keys += unexpected
+            del shard
+        missing_keys = sorted(expected - loaded)
+        if strict and (missing_keys or unexpected_keys):
+            raise RuntimeError(
+                f"Error(s) in loading state_dict for {type(model).__name__}: "
+                f"missing keys {missing_keys}, unexpected keys {unexpected_keys}"
+            )
         log_model_loading_keys(missing_keys, unexpected_keys)
         return model

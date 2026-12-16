@@ -98,6 +98,8 @@ def test_lerobot_train_tokenizer_trains_an_ora_codec(tmp_path, empty_lerobot_dat
         start_offset_range=(0, 2),
         sample_fraction=1.0,
         encoded_dims="0:3",
+        use_relative_transform=True,
+        relative_dims="0,1",
         tokenizer=OraFSQTokenizerConfig(
             width=16, depth=1, decoder_depth=1, heads=2, fsq_levels=[4, 4], steps=3
         ),
@@ -108,6 +110,7 @@ def test_lerobot_train_tokenizer_trains_an_ora_codec(tmp_path, empty_lerobot_dat
     codec = load_ora_codec(output)
     assert codec.config["action_names"] == names
     assert codec.gripper_mask.tolist() == [False, False, True]
+    assert codec.config["relative_action_names"] == ["joint_0", "joint_1"]
     metadata = json.loads((output / "metadata.json").read_text())
     assert metadata["tokenizer_type"] == "ora_fsq"
     chunk = torch.zeros(1, 5, 3)

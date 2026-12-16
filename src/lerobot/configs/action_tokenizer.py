@@ -51,9 +51,12 @@ class ActionTokenizerConfig(draccus.ChoiceRegistry, abc.ABC):
         return None
 
     @abc.abstractmethod
-    def train(self, chunks: np.ndarray, action_names: list[str], output_dir: Path) -> dict[str, Any]:
+    def train(
+        self, chunks: np.ndarray, action_names: list[str], relative_names: list[str], output_dir: Path
+    ) -> dict[str, Any]:
         """Train on chunks of shape (N, horizon, action_dim) and save the tokenizer to `output_dir`.
 
-        `action_names` names the chunks' last dimension. Returns metadata about the trained tokenizer (for
+        `action_names` names the chunks' last dimension, `relative_names` those of its dimensions made relative to
+        the state. Returns metadata about the trained tokenizer (for
         instance compression or reconstruction statistics), written with the run's options to `metadata.json`.
         """

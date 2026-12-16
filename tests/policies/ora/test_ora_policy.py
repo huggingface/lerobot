@@ -117,7 +117,7 @@ def tiny_vlm(folder):
     Qwen3_5ForConditionalGeneration(config).save_pretrained(folder)
 
 
-def tiny_codec(folder, seed=0):
+def tiny_codec(folder, seed=0, **recorded):
     torch.manual_seed(seed)
     codec = OraActionCodec(
         {
@@ -133,6 +133,7 @@ def tiny_codec(folder, seed=0):
             "clip_value": 4.0,
             "mu_law": 30.0,
             "action_names": ["joint_0", "joint_1", "gripper"],
+            **recorded,
         }
     )
     codec.set_statistics(torch.zeros(3), torch.ones(3), torch.tensor([False, False, True]))
@@ -457,6 +458,21 @@ def test_a_base_with_another_codec_keeps_the_trained_codec(assets, tmp_path):
     moved.action_codec = str(tmp_path / "moved_codec")
     with pytest.raises(FileNotFoundError, match="--policy.action_codec"):
         OraPolicy.from_pretrained(tmp_path / "base", config=moved)
+
+
+def test_a_codec_trained_on_other_relative_dimensions_is_refused(assets, tmp_path):
+    tiny_codec(tmp_path / "relative_codec", relative_action_names=["joint_0", "joint_1"])
+    names = ["joint_0", "joint_1", "gripper"]
+    relative = make_config(
+        assets,
+        action_codec=str(tmp_path / "relative_codec"),
+        action_feature_names=names,
+        use_relative_actions=True,
+    )
+    OraPolicy(relative)
+    absolute = make_config(assets, action_codec=str(tmp_path / "relative_codec"), action_feature_names=names)
+    with pytest.raises(ValueError, match="relative dimensions"):
+        OraPolicy(absolute)
 
 
 def test_eviction_mask_follows_the_upstream_rule():

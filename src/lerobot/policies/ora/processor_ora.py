@@ -391,7 +391,7 @@ class OraRelativeActionsProcessorStep(RelativeActionsProcessorStep):
     anchor_lag: int = 0
     _anchors: deque[Tensor] = field(default_factory=deque, init=False, repr=False)
 
-    def _additive_mask(self, action_dim: int) -> list[bool]:
+    def relative_mask(self, action_dim: int) -> list[bool]:
         mask = self._build_mask(action_dim)
         for start in self.pose_arms:
             mask[start : start + POSE_SIZE] = [False] * POSE_SIZE
@@ -415,7 +415,7 @@ class OraRelativeActionsProcessorStep(RelativeActionsProcessorStep):
 
     def relative(self, actions: Tensor, state: Tensor) -> Tensor:
         """Actions relative to `state` (B, D): actions (B, D) or (B, T, D)."""
-        relative = to_relative_actions(actions, state, self._additive_mask(actions.shape[-1]))
+        relative = to_relative_actions(actions, state, self.relative_mask(actions.shape[-1]))
         if not self.pose_arms:
             return relative
         target, anchor = self._poses(actions, state)
@@ -430,7 +430,7 @@ class OraRelativeActionsProcessorStep(RelativeActionsProcessorStep):
     def still(self, row: Tensor) -> Tensor:
         """The relative action that holds the anchor: no motion on the relative dimensions (the identity rotation
         on pose arms), `row`'s values on the absolute ones, such as grippers."""
-        still = torch.where(torch.tensor(self._additive_mask(row.shape[-1]), device=row.device), 0.0, row)
+        still = torch.where(torch.tensor(self.relative_mask(row.shape[-1]), device=row.device), 0.0, row)
         for start in self.pose_arms:
             still[..., start + POSE_POSITION.start : start + POSE_POSITION.stop] = 0.0
             still[..., start + POSE_ROTATION.start : start + POSE_ROTATION.stop] = matrix_to_rot6d(
@@ -440,7 +440,7 @@ class OraRelativeActionsProcessorStep(RelativeActionsProcessorStep):
 
     def absolute(self, actions: Tensor, state: Tensor) -> Tensor:
         """The inverse of `relative`."""
-        absolute = to_absolute_actions(actions, state, self._additive_mask(actions.shape[-1]))
+        absolute = to_absolute_actions(actions, state, self.relative_mask(actions.shape[-1]))
         if not self.pose_arms:
             return absolute
         delta, anchor = self._poses(actions, state)
@@ -503,9 +503,8 @@ class OraAbsoluteActionsProcessorStep(AbsoluteActionsProcessorStep):
 
 
 def _conversation_step(config: OraConfig) -> OraConversationStep:
-    if config.action_codec_config is None:
-        raise ValueError("Build the Ora policy first: its processors need the action codec's configuration.")
-    codec = config.action_codec_config
+    config.validate_features()
+    codec, _, _ = config.assets()
     return OraConversationStep(
         tokenizer_name=config.vlm,
         tokenizer_revision=config.vlm_revision,

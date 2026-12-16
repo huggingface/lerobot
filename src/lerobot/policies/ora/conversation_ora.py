@@ -33,14 +33,22 @@ from torch import Tensor
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
 
-from .configuration_ora import ACTION_MASK_TOKEN, ORA_ADDED_TOKENS, TASK_DONE_TOKEN
-
 if TYPE_CHECKING or _transformers_available:
     from transformers import AutoTokenizer
     from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
 else:
     AutoTokenizer = None
     smart_resize = None
+
+# Ora appends 4,096 action tokens, then <|robot_task_done|> and <|action_mask|>, to the Qwen3.5 tokenizer. The
+# codec's local id i is the token `<|action_i|>`.
+ACTION_TOKEN_COUNT = 4_096
+TASK_DONE_TOKEN = "<|robot_task_done|>"  # nosec B105
+ACTION_MASK_TOKEN = "<|action_mask|>"  # nosec B105
+ORA_ADDED_TOKENS = [f"<|action_{i}|>" for i in range(ACTION_TOKEN_COUNT)] + [
+    TASK_DONE_TOKEN,
+    ACTION_MASK_TOKEN,
+]
 
 # Qwen3.5 vision: 16-pixel patches, merged 2x2 into one language-model token.
 PATCH_SIZE = 16

@@ -94,7 +94,9 @@ class FASTTokenizerConfig(ActionTokenizerConfig):
     def default_normalization_mode(self) -> NormalizationMode:
         return NormalizationMode.QUANTILES
 
-    def train(self, chunks: np.ndarray, action_names: list[str], output_dir: Path) -> dict[str, Any]:
+    def train(
+        self, chunks: np.ndarray, action_names: list[str], relative_names: list[str], output_dir: Path
+    ) -> dict[str, Any]:
         tokenizer = train_fast_tokenizer(chunks, vocab_size=self.vocab_size, scale=self.scale)
         compression_stats = compute_compression_stats(tokenizer, chunks)
         tokenizer.save_pretrained(output_dir)
@@ -605,7 +607,11 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
     output_path.mkdir(parents=True, exist_ok=True)
 
     action_names = action_dimension_names(dataset, encoded_dim_indices)
-    tokenizer_metadata = cfg.tokenizer.train(encoded_chunks, action_names, output_path)
+    relative_indices = relative_dim_list if cfg.use_relative_transform and relative_dim_list else []
+    relative_names = [
+        name for i, name in zip(encoded_dim_indices, action_names, strict=True) if i in relative_indices
+    ]
+    tokenizer_metadata = cfg.tokenizer.train(encoded_chunks, action_names, relative_names, output_path)
 
     # save metadata
     metadata = {

@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -22,18 +23,15 @@ import torch
 from lerobot.configs import ActionTokenizerConfig, NormalizationMode, PreTrainedConfig
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.import_utils import _transformers_available, require_package
 
-from .action_codec_ora import save_ora_codec, train_ora_codec
+from .action_codec_ora import CODEC_CONFIG_NAME, codec_folder, save_ora_codec, train_ora_codec
+from .conversation_ora import load_ora_tokenizer, protocol_token_ids
 
-# Ora appends 4,096 action tokens, then <|robot_task_done|> and <|action_mask|>, to the Qwen3.5 tokenizer. The
-# codec's local id i is the token `<|action_i|>`.
-ACTION_TOKEN_COUNT = 4_096
-TASK_DONE_TOKEN = "<|robot_task_done|>"  # nosec B105
-ACTION_MASK_TOKEN = "<|action_mask|>"  # nosec B105
-ORA_ADDED_TOKENS = [f"<|action_{i}|>" for i in range(ACTION_TOKEN_COUNT)] + [
-    TASK_DONE_TOKEN,
-    ACTION_MASK_TOKEN,
-]
+if TYPE_CHECKING or _transformers_available:
+    from transformers import AutoConfig
+else:
+    AutoConfig = None
 
 
 @PreTrainedConfig.register_subclass("ora")
@@ -64,8 +62,8 @@ class OraConfig(PreTrainedConfig):
 
     # Steps: the model predicts `chunk_size` actions starting `action_start_offset` frames after the observation
     # (the released checkpoint predicts frames t+5..t+9, so that inference runs while the previous chunk plays)
-    # and the robot runs `n_action_steps` of them before the next step. Training windows hold `n_history_steps`
-    # steps `chunk_size` frames apart, so that their chunks tile the window.
+    # and the robot runs all of them before the next step (`n_action_steps` equals `chunk_size`: the recurrent
+    # layers learn steps `chunk_size` frames apart). Training windows hold `n_history_steps` such steps.
     chunk_size: int = 5
     n_action_steps: int = 5
     action_start_offset: int = 5
@@ -130,14 +128,16 @@ class OraConfig(PreTrainedConfig):
             raise ValueError(
                 "Ora's action codec normalizes actions itself, so ACTION needs IDENTITY normalization"
             )
-        if not 0 < self.n_action_steps <= self.chunk_size:
-            raise ValueError(f"n_action_steps must be between 1 and chunk_size ({self.chunk_size})")
+        if self.n_action_steps != self.chunk_size:
+            raise ValueError(
+                f"n_action_steps must be chunk_size ({self.chunk_size}): Ora's steps are a chunk apart in training"
+            )
         if self.action_start_offset < 0 or self.n_history_steps < 1:
             raise ValueError("action_start_offset must be >= 0 and n_history_steps >= 1")
-        if self.action_start_offset % self.n_action_steps:
+        if self.action_start_offset % self.chunk_size:
             raise ValueError(
-                f"action_start_offset ({self.action_start_offset}) must be a multiple of n_action_steps "
-                f"({self.n_action_steps}): a chunk is played once its observation is action_start_offset frames old."
+                f"action_start_offset ({self.action_start_offset}) must be a multiple of chunk_size "
+                f"({self.chunk_size}): a chunk is played once its observation is action_start_offset frames old."
             )
         if not 0.0 <= self.action_history_mask_prob < 1.0:
             raise ValueError("action_history_mask_prob must be in [0, 1)")
@@ -177,6 +177,33 @@ class OraConfig(PreTrainedConfig):
             raise ValueError(f"Ora writes the robot state in its prompt, so it needs an '{OBS_STATE}' input.")
         if self.action_feature is None:
             raise ValueError(f"Ora needs an '{ACTION}' output feature.")
+        self.assets()
+
+    def assets(self) -> tuple[dict[str, Any], dict[str, int], dict[str, Any]]:
+        """What the policy is built from: the action codec's configuration, the ids of the protocol's tokens and
+        the language model's configuration. They are recorded here, so that a saved config builds offline."""
+        codec = self.action_codec
+        if codec is not None and (self.action_codec_config or {}).get("source") != codec:
+            folder = codec_folder(codec, self.action_codec_revision)
+            self.action_codec_config = {
+                **json.loads((folder / CODEC_CONFIG_NAME).read_text()),
+                "source": codec,
+            }
+        if self.action_codec_config is None:
+            raise ValueError(
+                "Ora needs an action codec: set --policy.action_codec to a codec trained with "
+                "`lerobot-train-tokenizer --tokenizer.type=ora_fsq`."
+            )
+        if self.token_ids is None:
+            self.token_ids = protocol_token_ids(load_ora_tokenizer(self.vlm, self.vlm_revision))
+        if self.vlm_config is None:
+            require_package("transformers", extra="ora")
+            vlm_config = AutoConfig.from_pretrained(self.vlm, revision=self.vlm_revision)
+            vlm_config.text_config.mtp_num_hidden_layers = 0  # the multi-token-prediction head is not used
+            text = vlm_config.text_config
+            text.vocab_size = max(text.vocab_size, self.token_ids["action_mask"] + 1)
+            self.vlm_config = vlm_config.to_dict()
+        return self.action_codec_config, self.token_ids, self.vlm_config
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(
@@ -208,7 +235,7 @@ class OraConfig(PreTrainedConfig):
     def chunk_lag(self) -> int:
         """Chunks predicted ahead of the one being played, as the robot runs `action_start_offset` frames behind
         the observations: the synchronous `select_action` plays the chunk predicted this many predictions ago."""
-        return self.action_start_offset // self.n_action_steps
+        return self.action_start_offset // self.chunk_size
 
     @property
     def action_delta_indices(self) -> list[int]:
@@ -260,7 +287,9 @@ class OraFSQTokenizerConfig(ActionTokenizerConfig):
     def supported_normalization_modes(self) -> tuple[NormalizationMode, ...]:
         return (NormalizationMode.IDENTITY,)
 
-    def train(self, chunks: np.ndarray, action_names: list[str], output_dir: Path) -> dict[str, Any]:
+    def train(
+        self, chunks: np.ndarray, action_names: list[str], relative_names: list[str], output_dir: Path
+    ) -> dict[str, Any]:
         patterns = [pattern.lower() for pattern in self.gripper_patterns]
         gripper_mask = np.array([any(p in name.lower() for p in patterns) for name in action_names])
         config = {
@@ -277,6 +306,7 @@ class OraFSQTokenizerConfig(ActionTokenizerConfig):
             "mu_law": self.mu_law,
             "motion_offset": self.motion_offset,
             "action_names": list(action_names),
+            "relative_action_names": list(relative_names),
         }
         device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
         codec, metrics = train_ora_codec(

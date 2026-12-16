@@ -27,6 +27,8 @@ from typing import Any
 
 import numpy as np
 import torch
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import HFValidationError, RepositoryNotFoundError
 from safetensors.torch import load_file, save_file
 from torch import Tensor, nn
 
@@ -260,6 +262,21 @@ class OraActionCodec(nn.Module):
         local = token_ids.reshape(len(token_ids), self.latent_positions, self.quantizer.groups)
         prediction = self.decoder(self.quantizer.features_from_ids(local))
         return self.denormalize(self.uncompand(self.bound_output(prediction)))
+
+
+def codec_folder(source: str, revision: str | None = None) -> Path:
+    """The folder of the codec at `source`, a local folder or a Hub repository (downloaded)."""
+    if Path(source).is_dir():
+        return Path(source)
+    try:
+        patterns = [CODEC_CONFIG_NAME, CODEC_WEIGHTS_NAME]
+        return Path(snapshot_download(source, revision=revision, allow_patterns=patterns))
+    except (HFValidationError, RepositoryNotFoundError) as error:
+        # A LoRA adapter keeps no codec weights: it reloads the codec from where it was trained.
+        raise FileNotFoundError(
+            f"Ora's action codec {source!r} is neither a folder here nor a Hub repository. "
+            "Pass its location with --policy.action_codec."
+        ) from error
 
 
 def save_ora_codec(codec: OraActionCodec, folder: str | Path) -> None:
