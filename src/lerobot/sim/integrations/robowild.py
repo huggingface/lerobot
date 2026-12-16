@@ -25,6 +25,7 @@ Benchmark: https://github.com/xlang-ai/RoboWild
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable
 from functools import partial
@@ -32,10 +33,20 @@ from typing import Any
 
 import gymnasium as gym
 import numpy as np
+import torch
 from gymnasium import spaces
 from gymnasium.vector.utils import batch_space
+from isaaclab.app import AppLauncher
+from robowild.bench.env.isaaclab_env import _deactivate_asset_dome_lights
+from robowild.robots import support_height
+from robowild.tasks import list_tasks, load_task, make_env, make_env_cfg, prepare_task
+from robowild.utils.extensions import ROBOWILD_EXTENSION_KIT_ARGS
+from robowild.utils.isaaclab_compat import as_torch
 
 from .utils import canonical_observation
+
+# isaaclab.sim, Isaac Lab's action terms and robowild.envs load USD, which must come after Kit starts (or Kit's
+# PhysX extensions fail to load): the methods that use them import them, as _update_app does omni.kit.app.
 
 __all__ = ["canonical_observation", "sim_settings", "vector_env_fns"]
 
@@ -101,26 +112,18 @@ ROBOTS: dict[str, dict[str, Any]] = {
     },
 }
 
-# The Kit app Isaac Lab runs in: started once per process, before any isaaclab or omni import, and kept for the
-# next task's env.
+# The Kit app Isaac Lab runs in: started once per process, on the first env, and kept for the next task's env.
 _APP: Any = None
 
 
 def _task_ids() -> list[str]:
     """Return RoboWild's task ids, from its task catalog (no Isaac Sim needed)."""
-    from robowild.tasks import list_tasks
-
     return [task.task_id for task in list_tasks(TASK_GROUP)]
 
 
 def _launch_app() -> None:
     global _APP
     if _APP is None:
-        import logging
-
-        from isaaclab.app import AppLauncher
-        from robowild.utils.extensions import ROBOWILD_EXTENSION_KIT_ARGS
-
         root = logging.getLogger()
         levels = {handler: handler.level for handler in root.handlers}
         _APP = AppLauncher(headless=True, enable_cameras=True, kit_args=ROBOWILD_EXTENSION_KIT_ARGS).app
@@ -170,9 +173,6 @@ class RoboWildVectorEnv(gym.vector.VectorEnv):
         episode_length: int = EPISODE_LENGTH,
     ) -> None:
         _launch_app()
-        from robowild.bench.env.isaaclab_env import _deactivate_asset_dome_lights
-        from robowild.tasks import load_task, make_env, make_env_cfg, prepare_task
-
         prepared = prepare_task(load_task(TASK_GROUP, task))
         cfg = make_env_cfg(
             prepared, device="cuda:0", num_envs=num_envs, robot_type=robot, control_mode=CONTROL_MODE
@@ -242,9 +242,7 @@ class RoboWildVectorEnv(gym.vector.VectorEnv):
 
     def _state(self) -> Any:
         """Each action term read back from the robot, in the term's own units: what a command would hold."""
-        import torch
         from robowild.envs.actions import GripperClosureAction, PlanarBasePoseAction
-        from robowild.utils.isaaclab_compat import as_torch
 
         joint_pos = as_torch(self.env.scene["robot"].data.joint_pos)
         parts = []
@@ -261,10 +259,8 @@ class RoboWildVectorEnv(gym.vector.VectorEnv):
 
     def _hold_action(self) -> Any:
         """RoboWild's warmup command under joint_position control: hold the arms, torso, grippers and head."""
-        import torch
         from isaaclab.envs.mdp.actions.joint_actions import JointPositionAction
         from robowild.envs.actions import GripperClosureAction
-        from robowild.utils.isaaclab_compat import as_torch
 
         robot = self.env.scene["robot"]
         joint_pos = as_torch(robot.data.joint_pos)
@@ -285,8 +281,6 @@ class RoboWildVectorEnv(gym.vector.VectorEnv):
 
     def _observation(self, obs: dict[str, Any]) -> dict[str, Any]:
         """Return batched NumPy observations from Isaac Lab's CUDA tensors."""
-        import torch
-
         pixels = {}
         for name in self._cameras:
             images = obs["rgb_camera"][name][..., :3]
@@ -302,8 +296,6 @@ class RoboWildVectorEnv(gym.vector.VectorEnv):
         self, *, seed: int | list[int | None] | None = None, options: dict[str, Any] | None = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Reset every env with its own seed, then settle it as RoboWild's runner does before an episode."""
-        from robowild.robots import support_height
-
         seeds = seed if isinstance(seed, list) else [seed] * self.num_envs
         if self.num_envs == 1:
             self.env.reset(seed=seeds[0])
@@ -333,8 +325,6 @@ class RoboWildVectorEnv(gym.vector.VectorEnv):
         self, actions: np.ndarray
     ) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
         """Step the running envs; finished envs hold their last command and are not evaluated."""
-        import torch
-
         running = np.flatnonzero(~self._done)
         action = torch.as_tensor(actions, dtype=torch.float32, device=self.env.device)
         action = torch.where(

@@ -188,6 +188,8 @@ def robowild(monkeypatch):
                 "PlanarBasePoseAction": PlanarBasePoseAction,
             },
             "robowild.utils.isaaclab_compat": {"as_torch": lambda value, device=None: value},
+            "robowild.utils.extensions": {"ROBOWILD_EXTENSION_KIT_ARGS": ()},
+            "isaaclab.app": {"AppLauncher": None},
             "robowild.robots.support_height": {"height_joint_id": lambda names, root_names: None},
             "isaaclab.envs.mdp.actions.joint_actions": {"JointPositionAction": JointPositionAction},
             "isaaclab.sim": {"SimulationContext": SimpleNamespace(instance=lambda: None)},
@@ -195,6 +197,8 @@ def robowild(monkeypatch):
             "omni.kit.app": {"get_app": lambda: SimpleNamespace(update=lambda: None)},
         },
     )
+    # Import the integration fresh, against these stand-ins, and drop it again after the test.
+    monkeypatch.delitem(sys.modules, "lerobot.sim.integrations.robowild", raising=False)
     integration = importlib.import_module("lerobot.sim.integrations.robowild")
     monkeypatch.setattr(integration, "_launch_app", lambda: None)
     monkeypatch.setattr(integration.RoboWildVectorEnv, "close", lambda self, **kwargs: self.env.close())
