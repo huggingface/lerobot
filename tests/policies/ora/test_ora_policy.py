@@ -361,6 +361,25 @@ def test_relative_actions_follow_the_fine_tuning_config(assets, tmp_path):
     assert not postprocessor.steps[1].enabled
 
 
+def test_a_step_after_the_episode_end_is_trained_to_end_the_task(assets):
+    config = make_config(assets)
+    policy = OraPolicy(config)
+    preprocessor, _ = make_ora_pre_post_processors(config, dataset_stats=STATS)
+    sample = window_batch(config, batch_size=1)
+    action_pad = torch.zeros(1, config.n_history_steps, config.chunk_size, dtype=torch.bool)
+    action_pad[:, -1] = True  # the last step's chunk lies entirely after the episode's end
+    sample[f"{ACTION}_is_pad"] = action_pad.flatten(1)
+    batch = preprocessor(sample)
+    token_ids, supervised = batch[OBS_LANGUAGE_TOKENS][0], batch[ORA_LOSS_MASK][0]
+    is_slot = batch[ORA_ACTION_SLOTS][0] >= 0
+    assert token_ids[supervised & ~is_slot].tolist() == [config.token_ids["im_end"]] * 2 + [
+        config.token_ids["task_done"]
+    ]
+    assert int(is_slot.sum()) == 2 * policy.action_codec.tokens_per_chunk
+    loss, _ = policy.forward(batch)
+    assert torch.isfinite(loss)
+
+
 def test_save_reload_and_act_through_the_processors(assets, tmp_path, monkeypatch):
     config = make_config(assets)
     policy = OraPolicy(config)

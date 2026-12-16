@@ -147,8 +147,10 @@ class OraConversationStep(ProcessorStep):
     reasoning turn of the window's last step, after which the same observation is sent again and answered with
     the action. Action tokens are placeholders the policy fills with the codec's ids of the window's actions
     (`ORA_ACTION_SLOTS`); with probability `action_history_mask_prob` a past step's action tokens are
-    `<|action_mask|>` instead. Outputs the token ids, padding mask, gapped M-RoPE positions, step ids, kept flags,
-    supervised tokens and the window step whose images each observation turn shows.
+    `<|action_mask|>` instead. A step whose whole action chunk lies after the episode's end (`action_is_pad`) is
+    answered with `<|robot_task_done|>` and ends the window. Outputs the token ids, padding mask, gapped M-RoPE
+    positions, step ids, kept flags, supervised tokens and the window step whose images each observation turn
+    shows.
 
     Inference (state of shape (B, D)): the opening user turn (with the task, or the question of a text query) in
     OBS_LANGUAGE_TOKENS and the user turn of a later step in ORA_STEP_TOKENS, both followed by the assistant
@@ -242,6 +244,13 @@ class OraConversationStep(ProcessorStep):
             raise ValueError("Ora's training windows need the window's actions.")
         is_pad = complementary.get(f"{OBS_STATE}_is_pad")
         is_pad = torch.zeros(batch_size, window, dtype=torch.bool) if is_pad is None else is_pad.bool().cpu()
+        # A step whose whole action chunk lies after the episode's last frame ends the task.
+        action_pad = complementary.get(f"{ACTION}_is_pad")
+        ended = (
+            torch.zeros(batch_size, window, dtype=torch.bool)
+            if action_pad is None
+            else action_pad.bool().cpu().reshape(batch_size, window, -1).all(-1)
+        )
         states = state_text(state.reshape(batch_size * window, -1))
         ids = self.token_ids
         action_mask = [ids["action_mask"]] * self.action_tokens_per_step
@@ -255,6 +264,13 @@ class OraConversationStep(ProcessorStep):
             for k in range(first, window):
                 observation_text = states[b * window + k]
                 opening = k == first
+                if bool(ended[b, k]):
+                    step = _Step(preserved=opening, window_step=k)
+                    step.add(self._user_turn(observation_text, prompt if opening else "", image_counts))
+                    step.add(self._header)
+                    step.add([ids["task_done"]], loss=True)
+                    steps.append(step)
+                    break
                 if k == window - 1 and reasoning:
                     # A reasoning turn ends its step; the same observation then opens the acting step.
                     step = _Step(preserved=True, window_step=k)

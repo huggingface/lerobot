@@ -68,8 +68,10 @@ checkpoint's cameras.
 A training sample is a window of `n_history_steps` steps, `chunk_size` frames apart, ending at the sampled frame.
 Its first step is the opening step and holds the task. Each step contributes its observation and the
 codec tokens of its action chunk. With probability `action_history_mask_prob`, each past action turn is replaced by
-`<|action_mask|>` tokens. The loss is the cross-entropy on the action tokens, their closing `<|im_end|>`, and the
-reasoning targets the recipe selects.
+`<|action_mask|>` tokens. A step whose whole action chunk lies after the end of its episode is answered with
+`<|robot_task_done|>` and ends the window, which teaches the model to end the task. The loss is the cross-entropy
+on the action tokens, their closing `<|im_end|>`, the end-of-task token, and the reasoning targets the recipe
+selects.
 
 ## Language
 
