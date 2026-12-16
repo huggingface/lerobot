@@ -612,7 +612,7 @@ class PraxisPolicy(PreTrainedPolicy):
         encoder when merging adapters. Missing model weights always raise an error.
         Set ``strict=True`` to reject unexpected tensors as well.
         """
-        hub_kwargs = {
+        hub_kwargs: dict[str, Any] = {
             "cache_dir": cache_dir,
             "force_download": force_download,
             "token": token,

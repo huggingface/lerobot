@@ -43,6 +43,7 @@ class BufferingEncode:
 
 @pytest.mark.parametrize("context_chunks,action_guidance", [(1, 1.0), (2, 3.0)])
 def test_precompute_matches_queued_actions(context_chunks, action_guidance) -> None:
+    pytest.importorskip("transformers")
     image_shape = (3, *TILE)
     policy = make_tiny_policy(
         image_shape=image_shape, max_context_chunks=context_chunks, cfg_scale=action_guidance
@@ -71,6 +72,7 @@ def test_precompute_skips_the_last_video_unless_it_returns_the_prediction(return
 
     The commands and the predicted frames are those of the policy without the precompute.
     """
+    pytest.importorskip("transformers")
     image_shape = (3, *TILE)
     policy = make_tiny_policy(image_shape=image_shape, return_prediction=return_prediction)
     observations = [fake_observation(tick, image_shape=image_shape) for tick in range(46)]
@@ -109,6 +111,7 @@ def test_precompute_skips_the_last_video_unless_it_returns_the_prediction(return
 
 
 def test_precompute_discards_a_plan_for_a_different_instruction() -> None:
+    pytest.importorskip("transformers")
     image_shape = (3, *TILE)
     policy = make_tiny_policy(image_shape=image_shape)
     observations = [fake_observation(tick, image_shape=image_shape) for tick in range(22)]
@@ -135,6 +138,7 @@ def test_precompute_discards_a_plan_for_a_different_instruction() -> None:
 
 @pytest.mark.parametrize("n_views", [1, 2])
 def test_so101_precompute_matches_queued_outputs(n_views: int) -> None:
+    pytest.importorskip("transformers")
     image_shape = (3, 32, 416)  # A small tile that the SO-101 canvas leaves unchanged.
     policy = make_tiny_so101_policy(n_views=n_views, image_shape=image_shape, return_prediction=True)
     observations = [
