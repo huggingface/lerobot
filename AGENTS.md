@@ -48,6 +48,13 @@ pre-commit run --all-files                           # Lint + format (ruff, typo
 - **`benchmarks/`** — Performance benchmarking scripts.
 - **Root files**: `pyproject.toml` (single source of truth for deps, build, tool config), `Makefile` (E2E test targets), `uv.lock`, `CONTRIBUTING.md` & `README.md` (general information).
 
+## Skills
+
+Task workflows live in [`.ai/skills/`](./.ai/skills/), linked from `.claude/skills` and `.agents/skills` so agents find them. Read the matching one before starting:
+
+- **`model-integration`**: add a new policy, port a model from a paper or a repository, convert released weights.
+- **`simulation-integration`**: add a simulation environment or a benchmark, or publish one on the Hub (EnvHub).
+
 ## Notes
 
 - **Mypy**: one ruleset (`[tool.mypy]` in `pyproject.toml`) checks the paths in its `files` setting, except `lerobot.rl`, the vendored `molmoact2_hf_model` and the generated `*_pb2` modules. Run it with `pre-commit run mypy --all-files`. Add type annotations when modifying code.
