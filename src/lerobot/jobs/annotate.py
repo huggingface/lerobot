@@ -16,7 +16,7 @@
 Same shape as the training submitter in ``hf.py``, with one difference: the
 annotation pipeline serves its own VLM, so the pod starts from the official
 ``vllm/vllm-openai`` image (which has no lerobot) instead of the prebuilt
-``lerobot-gpu`` image, and installs lerobot on top before running.
+``cr.hf.co/lerobot/lerobot-images:latest-gpu`` image, and installs lerobot on top before running.
 
 Because there is no config repo to stage, the pod replays the user's own CLI
 flags — everything except the client-only ``--job.*`` and the host-local
@@ -40,7 +40,7 @@ from .dataset import ensure_dataset_available
 from .hf import _pod_forwarded_args, follow_job, resolve_job_tags
 
 if TYPE_CHECKING:
-    from lerobot.annotations.steerable_pipeline.config import AnnotationPipelineConfig
+    from lerobot.annotations import AnnotationPipelineConfig
 
 LEROBOT_GIT_URL = "https://github.com/huggingface/lerobot.git"
 
@@ -50,7 +50,7 @@ LEROBOT_GIT_URL = "https://github.com/huggingface/lerobot.git"
 # (torch, transformers, ...) pins intact.
 _RUNTIME_REQUIREMENTS = (
     "'datasets>=4.7.0,<6.0.0' 'pyarrow>=21.0.0,<30.0.0' 'av>=15.0.0,<16.0.0' 'draccus==0.10.0' "
-    "'pandas>=2.0.0,<3.0.0' jsonlines gymnasium torchcodec mergedeep pyyaml-include toml typing-inspect "
+    "'pandas>=2.2.3,<3.2.0' jsonlines gymnasium torchcodec mergedeep pyyaml-include toml typing-inspect "
     "openai"
 )
 

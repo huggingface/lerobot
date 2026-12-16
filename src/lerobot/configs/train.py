@@ -28,20 +28,26 @@ from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import HfHubHTTPError
 
 from lerobot import envs
-from lerobot.configs.accelerator import AcceleratorConfig, ActivationCheckpointingMode
-from lerobot.configs.parallelism import ParallelismConfig
-from lerobot.optim import LRSchedulerConfig, OptimizerConfig
-from lerobot.optim.ema import EMAConfig
-from lerobot.utils.constants import PRETRAINED_MODEL_DIR
-from lerobot.utils.hub import HubMixin, find_latest_hub_checkpoint
+from lerobot.optim import EMAConfig, LRSchedulerConfig, OptimizerConfig
+from lerobot.utils.constants import PRETRAINED_MODEL_DIR, TRAIN_CONFIG_NAME as TRAIN_CONFIG_NAME
+from lerobot.utils.hub import HubMixin, find_latest_hub_checkpoint, sanitize_checkpoint_consent
 from lerobot.utils.sample_weighting import SampleWeightingConfig
 
 from . import parser
-from .default import DatasetConfig, EvalConfig, JobConfig, PeftConfig, TrackioConfig
+from .accelerator import (
+    AcceleratorConfig,
+    ActivationCheckpointingMode,
+)
+from .default import (
+    DatasetConfig,
+    EvalConfig,
+    JobConfig,
+    PeftConfig,
+    TrackioConfig,
+)
+from .parallelism import ParallelismConfig
 from .policies import PreTrainedConfig
 from .rewards import RewardModelConfig
-
-TRAIN_CONFIG_NAME = "train_config.json"
 
 
 class CheckpointFormat(str, Enum):
@@ -95,30 +101,43 @@ def _migrate_legacy_rabc_fields(config: dict[str, Any]) -> dict[str, Any] | None
         "rabc_epsilon",
         "rabc_head_mode",
     )
-    if not any(key in config for key in legacy_fields):
+    # RA-BC now reads dataset scores, so a saved progress file and head can't be carried over.
+    progress_file_fields = ("progress_path", "head_mode")
+    saved_sample_weighting = config.get("sample_weighting") or {}
+    has_progress_file_fields = any(key in saved_sample_weighting for key in progress_file_fields)
+    if not any(key in config for key in legacy_fields) and not has_progress_file_fields:
         return None
 
     migrated_config = dict(config)
     use_rabc = bool(migrated_config.pop("use_rabc", False))
-    rabc_progress_path = migrated_config.pop("rabc_progress_path", None)
+    migrated_config.pop("rabc_progress_path", None)
     rabc_kappa = migrated_config.pop("rabc_kappa", None)
     rabc_epsilon = migrated_config.pop("rabc_epsilon", None)
-    rabc_head_mode = migrated_config.pop("rabc_head_mode", None)
+    migrated_config.pop("rabc_head_mode", None)
 
     # New configs may already define sample_weighting explicitly. In that case,
     # legacy fields are ignored after being stripped from the payload.
     if migrated_config.get("sample_weighting") is None and use_rabc:
         sample_weighting: dict[str, Any] = {"type": "rabc"}
-        if rabc_progress_path is not None:
-            sample_weighting["progress_path"] = rabc_progress_path
         if rabc_kappa is not None:
             sample_weighting["kappa"] = rabc_kappa
         if rabc_epsilon is not None:
             sample_weighting["epsilon"] = rabc_epsilon
-        if rabc_head_mode is not None:
-            sample_weighting["head_mode"] = rabc_head_mode
         migrated_config["sample_weighting"] = sample_weighting
+    elif has_progress_file_fields:
+        migrated_config["sample_weighting"] = {
+            key: value for key, value in saved_sample_weighting.items() if key not in progress_file_fields
+        }
 
+    weighting = migrated_config.get("sample_weighting")
+    if weighting and weighting.get("type", "rabc") == "rabc" and not weighting.get("score_name"):
+        logging.warning(
+            "Loaded a %s whose RA-BC read a progress file, which LeRobot no longer reads. "
+            "Score the dataset with `lerobot-score`, then pass `--sample_weighting.score_name` and "
+            "`--sample_weighting.signal_name`, e.g. `--sample_weighting.score_name=sarm "
+            "--sample_weighting.signal_name=sarm.sparse_progress`.",
+            TRAIN_CONFIG_NAME,
+        )
     return migrated_config
 
 
@@ -226,7 +245,9 @@ class TrainPipelineConfig(HubMixin):
         policy_path = parser.get_path_arg("policy")
 
         if reward_model_path:
-            cli_overrides = parser.get_cli_overrides("reward_model")
+            cli_overrides = parser.get_yaml_overrides("reward_model") + (
+                parser.get_cli_overrides("reward_model") or []
+            )
             self.reward_model = RewardModelConfig.from_pretrained(
                 reward_model_path,
                 revision=parser.get_pretrained_revision("reward_model"),
@@ -445,8 +466,10 @@ class TrainPipelineConfig(HubMixin):
         return draccus.encode(self)
 
     def _save_pretrained(self, save_directory: Path) -> None:
-        with open(save_directory / TRAIN_CONFIG_NAME, "w") as f, draccus.config_type("json"):
-            draccus.dump(self, f, indent=4)
+        config = self.to_dict()
+        sanitize_checkpoint_consent(config, remove=True)
+        with open(save_directory / TRAIN_CONFIG_NAME, "w") as f:
+            json.dump(config, f, indent=4)
 
     @classmethod
     def from_pretrained(
@@ -463,6 +486,9 @@ class TrainPipelineConfig(HubMixin):
         **kwargs: Any,
     ) -> "TrainPipelineConfig":
         model_id = str(pretrained_name_or_path)
+        # Explicit recipe files may contain caller consent. Hub/directory loads and
+        # the canonical checkpoint filename must require fresh consent on reload.
+        is_checkpoint = not Path(model_id).is_file() or Path(model_id).name == TRAIN_CONFIG_NAME
         config_file: str | None = None
         if Path(model_id).is_dir():
             if TRAIN_CONFIG_NAME in os.listdir(model_id):
@@ -501,12 +527,16 @@ class TrainPipelineConfig(HubMixin):
         if config_file is not None and config_file.endswith(".json"):
             with open(config_file) as f:
                 config = json.load(f)
-            migrated = False
+            updated = False
+            if is_checkpoint:
+                # Reset before draccus constructs nested configs: their __post_init__
+                # may load custom tokenizer code. Explicit CLI overrides apply below.
+                updated = sanitize_checkpoint_consent(config)
             for migrate in (_migrate_legacy_rabc_fields, _migrate_legacy_wandb_section):
                 migrated_config = migrate(config)
                 if migrated_config is not None:
-                    config, migrated = migrated_config, True
-            if migrated:
+                    config, updated = migrated_config, True
+            if updated:
                 with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".json") as f:
                     json.dump(config, f)
                     config_file = f.name

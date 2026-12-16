@@ -16,11 +16,13 @@
 
 import logging
 from dataclasses import dataclass, field
+from typing import Literal
 
-from lerobot.streaming.episode_pool import StreamingSamplingStrategy
 from lerobot.transforms import ImageTransformsConfig
+from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
+from .types import StreamingSamplingStrategy
 from .video import DEFAULT_DEPTH_UNIT, DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT
 
 logger = logging.getLogger(__name__)
@@ -36,11 +38,15 @@ class DatasetConfig:
     # Hub repository type: "dataset" (default) or "bucket" for an HF Storage Bucket
     # (hf://buckets/). Whether a bucket needs streaming=true depends on the dataset's
     # storage format, so that is checked at load time in the dataset factory.
-    repo_type: str = "dataset"
+    repo_type: Literal["dataset", "bucket"] = "dataset"
     # Root directory for a concrete local dataset tree (e.g. 'dataset/path'). If None, local datasets are
     # looked up under $HF_LEROBOT_HOME/repo_id and Hub downloads use a revision-safe cache under $HF_LEROBOT_HOME/hub.
     # With streaming=true, an 'hf://buckets/OWNER/BUCKET' URI is also accepted and implies repo_type="bucket".
+    # With a subfolder, this is the local copy of the repository or local metadata cache and the dataset lives in root/subfolder.
     root: str | None = None
+    # Path of the dataset inside its Hub repository or Storage Bucket, for repositories or buckets that hold several datasets.
+    # Only this folder is downloaded or synced.
+    subfolder: str | None = None
     episodes: list[int] | None = None
     # Episode indices to drop (e.g. corrupt or heterogeneous ones). Applied on top of `episodes`.
     exclude_episodes: list[int] | None = None
@@ -85,6 +91,7 @@ class DatasetConfig:
     def __post_init__(self) -> None:
         if self.repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {self.repo_type!r}")
+        validate_dataset_subfolder(self.subfolder)
         if self.streaming and self.storage_options is not None:
             raise ValueError("dataset.storage_options is not supported with dataset.streaming=true.")
         if self.storage_options and any(key.lower() == "revision" for key in self.storage_options):
@@ -158,18 +165,21 @@ TRACKIO_RESUME_MODES = frozenset({"allow", "must", "never"})
 class TrackioConfig:
     """Training run tracking with Trackio (https://huggingface.co/docs/trackio).
 
-    Runs are stored in a local SQLite database under `~/.cache/huggingface/trackio` and viewed with
-    `trackio show --project <project>`. Set `space_id` to sync the run to a Hugging Face Space instead.
+    On by default. Runs go to a Hugging Face Space (see `space_id`), or stay local (`trackio show`) with
+    `push_to_hub=false` or when no Space can be used.
     """
 
-    enable: bool = False
+    enable: bool = True
     # Opt in with False to duplicate checkpoint weights in Trackio; Hub uploads are configured separately.
     disable_artifact: bool = True
     project: str = "lerobot"
-    # Hugging Face Space (`user/space`) to log to instead of the local database; created if missing.
-    # Required for remote jobs (--job.target), whose local database vanishes with the pod.
+    # Hugging Face Space (`user/space`) to sync the run to, created if missing. Defaults to
+    # `$TRACKIO_SPACE_ID`, else the private `<user>/lerobot-trackio` when logged in to the Hub.
     space_id: str | None = None
+    # False keeps the run in the local database only, ignoring `$TRACKIO_SPACE_ID`. Remote jobs need True.
+    push_to_hub: bool = True
     # Whether a newly created Space is private. Ignored if the Space already exists.
+    # Defaults to True for the automatically selected <user>/lerobot-trackio Space.
     private: bool | None = None
     # Run name. Defaults to "<job_name>-<short id>", persisted in the checkpoint so resuming reattaches to it.
     run_name: str | None = None
@@ -212,6 +222,10 @@ class EvalConfig:
             raise ValueError("eval.recording_repo_id requires eval.recording=true.")
         if self.max_episode_steps is not None and self.max_episode_steps < 1:
             raise ValueError(f"eval.max_episode_steps must be at least 1, got {self.max_episode_steps}.")
+        if self.n_episodes < 1:
+            raise ValueError(f"eval.n_episodes must be at least 1, got {self.n_episodes}.")
+        if self.batch_size < 0:
+            raise ValueError(f"eval.batch_size must be at least 0, got {self.batch_size}.")
         if self.batch_size == 0:
             self.batch_size = self._auto_batch_size()
         if self.batch_size > self.n_episodes:
@@ -269,7 +283,7 @@ class JobConfig:
     # List available flavors + pricing with `hf jobs hardware` command.
     target: str | None = None
     # Runtime image for the remote job (ignored for local runs).
-    image: str = "huggingface/lerobot-gpu:latest"
+    image: str = "cr.hf.co/lerobot/lerobot-images:latest-gpu"
     # Max wall-clock for the remote job as an HF Jobs duration string (e.g. "2h").
     # Defaults to "2d": We pass an explicit, generous cap instead. Set a smaller
     # value to fail fast, or a larger one for long runs.

@@ -28,7 +28,13 @@ import torchvision.transforms.v2.functional as tv_functional
 from einops import rearrange
 from torchvision.transforms import InterpolationMode
 
-from lerobot.utils.import_utils import _datasets_available, _transformers_available, require_package
+from lerobot.utils.hub import split_hub_reference
+from lerobot.utils.import_utils import (
+    _av_available,
+    _datasets_available,
+    _transformers_available,
+    require_package,
+)
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import (
@@ -45,8 +51,8 @@ else:
     Qwen3VLProcessor = None
     Qwen3VLVideoProcessor = None
 
-if TYPE_CHECKING or _datasets_available:
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+if TYPE_CHECKING or (_datasets_available and _av_available):
+    from lerobot.datasets import LeRobotDataset
 else:
     LeRobotDataset = None
 
@@ -56,6 +62,7 @@ from lerobot.processor import (
     AddBatchDimensionProcessorStep,
     DeviceProcessorStep,
     PolicyAction,
+    PolicyActionProcessorStep,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
@@ -418,15 +425,8 @@ def _apply_groot_step_overrides(
     if not overrides:
         return
 
-    def _step_keys(step: ProcessorStep) -> set[str]:
-        keys = {type(step).__name__}
-        registry_name = getattr(type(step), "_registry_name", None)
-        if registry_name:
-            keys.add(registry_name)
-        return keys
-
     for override_key, step_overrides in overrides.items():
-        matched_steps = [step for step in pipeline.steps if override_key in _step_keys(step)]
+        matched_steps = pipeline.get_steps(override_key)
         if not matched_steps:
             available = [
                 getattr(type(step), "_registry_name", None) or type(step).__name__ for step in pipeline.steps
@@ -520,6 +520,7 @@ def make_groot_pre_post_processors_from_pretrained(
         postprocessor_overrides=postprocessor_overrides,
         preprocessor_config_filename=preprocessor_config_filename,
         postprocessor_config_filename=postprocessor_config_filename,
+        trust_remote_code=config.trust_remote_code,
     )
     _reconnect_groot_n1_7_pack_decode_steps(preprocessor, postprocessor)
     _apply_groot_action_decode_transform(postprocessor, config.action_decode_transform)
@@ -537,15 +538,12 @@ def _reconnect_groot_n1_7_pack_decode_steps(
     decoding reads its reference state from; the link itself is not serialized.
     """
 
-    pack_step = next(
-        (step for step in preprocessor.steps if isinstance(step, GrootN17PackInputsStep)),
-        None,
-    )
+    pack_step = preprocessor.get_step(GrootN17PackInputsStep)
     if pack_step is None:
         return
 
-    for step in postprocessor.steps:
-        if isinstance(step, GrootN17ActionDecodeStep) and step.pack_step is None:
+    for step in postprocessor.get_steps(GrootN17ActionDecodeStep):
+        if step.pack_step is None:
             step.pack_step = pack_step
 
 
@@ -818,6 +816,7 @@ def _make_relative_action_training_stats_from_dataset_meta(
         return None
 
     require_package("datasets", extra="groot")
+    require_package("av", extra="groot")
 
     # Relative stats are computed per chunk timestep at the native N1.7 horizon, so the
     # stats dataset must yield native-length action windows even when config.chunk_size
@@ -1218,6 +1217,7 @@ def make_groot_pre_post_processors(
         pack_step,
         GrootN17VLMEncodeStep(
             model_name=GROOT_N1_7_BACKBONE_MODEL,
+            trust_remote_code=config.trust_remote_code,
             image_crop_size=image_crop_size,
             image_target_size=image_target_size,
             shortest_image_edge=shortest_image_edge,
@@ -1327,11 +1327,20 @@ def _align_video_horizon(video: torch.Tensor, horizon: int | None) -> torch.Tens
     return torch.cat([pad, video], dim=1)
 
 
-def _build_n1_7_processor(model_name: str = GROOT_N1_7_BACKBONE_MODEL) -> ProcessorMixin:
+def _build_n1_7_processor(
+    model_name: str = GROOT_N1_7_BACKBONE_MODEL, *, trust_remote_code: bool = False
+) -> ProcessorMixin:
     require_package("transformers", extra="groot")
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
-    image_processor = Qwen2VLImageProcessor.from_pretrained(model_name, trust_remote_code=True)
-    video_processor = Qwen3VLVideoProcessor.from_pretrained(model_name, trust_remote_code=True)
+    repo_id, revision = split_hub_reference(model_name)
+    tokenizer = AutoTokenizer.from_pretrained(
+        repo_id, trust_remote_code=trust_remote_code, revision=revision, code_revision=revision
+    )
+    image_processor = Qwen2VLImageProcessor.from_pretrained(
+        repo_id, trust_remote_code=trust_remote_code, revision=revision, code_revision=revision
+    )
+    video_processor = Qwen3VLVideoProcessor.from_pretrained(
+        repo_id, trust_remote_code=trust_remote_code, revision=revision, code_revision=revision
+    )
     proc = Qwen3VLProcessor(
         image_processor=image_processor,
         tokenizer=tokenizer,
@@ -2016,6 +2025,7 @@ class GrootN17VLMEncodeStep(ProcessorStep):
     """
 
     model_name: str = GROOT_N1_7_BACKBONE_MODEL
+    trust_remote_code: bool = False
     image_crop_size: list[int] | None = None
     image_target_size: list[int] | None = None
     shortest_image_edge: int | None = None
@@ -2033,7 +2043,7 @@ class GrootN17VLMEncodeStep(ProcessorStep):
     @property
     def proc(self) -> ProcessorMixin:
         if self._proc is None:
-            self._proc = _build_n1_7_processor(self.model_name)
+            self._proc = _build_n1_7_processor(self.model_name, trust_remote_code=self.trust_remote_code)
         return self._proc
 
     def _target_device(self) -> torch.device | None:
@@ -2261,7 +2271,7 @@ def _apply_n1_7_action_decode_transform(
 
 @dataclass
 @ProcessorStepRegistry.register(name="groot_n1_7_action_decode_v1")
-class GrootN17ActionDecodeStep(ProcessorStep):
+class GrootN17ActionDecodeStep(PolicyActionProcessorStep):
     """Decode the full 132-D N1.7 model action back to environment actions.
 
     N1.7 predicts checkpoint-order action groups. This step unnormalizes each
@@ -2282,6 +2292,8 @@ class GrootN17ActionDecodeStep(ProcessorStep):
     and chunk index alongside each queued action through the postprocessor.
     """
 
+    skip_if_missing = True
+
     env_action_dim: int = 0
     raw_stats: dict[str, Any] | None = None
     modality_config: dict[str, Any] | None = None
@@ -2290,20 +2302,17 @@ class GrootN17ActionDecodeStep(ProcessorStep):
     action_decode_transform: str | None = None
     pack_step: GrootN17PackInputsStep | None = field(default=None, repr=False)
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        action = transition.get(TransitionKey.ACTION)
-        if not isinstance(action, torch.Tensor):
-            return transition
+    def action(self, action: PolicyAction) -> PolicyAction:
         if self.raw_stats is None or self.modality_config is None:
-            return transition
+            return action
 
         action_config = self.modality_config.get("action", {})
         if not isinstance(action_config, dict):
-            return transition
+            return action
         action_keys = action_config.get("modality_keys", [])
         action_configs = action_config.get("action_configs", [])
         if not isinstance(action_keys, list) or not isinstance(action_configs, list):
-            return transition
+            return action
 
         action_np = action.detach().cpu().float().numpy()
         if self.use_relative_action and action_np.ndim != 3:
@@ -2384,7 +2393,7 @@ class GrootN17ActionDecodeStep(ProcessorStep):
                     raise ValueError(f"Unsupported relative N1.7 action config for '{key}': {cfg}")
 
         if not decoded_groups:
-            return transition
+            return action
 
         decoded = np.concatenate(
             [decoded_groups[key] for key in action_keys if isinstance(key, str) and key in decoded_groups],
@@ -2400,11 +2409,7 @@ class GrootN17ActionDecodeStep(ProcessorStep):
         )
         if squeeze_horizon:
             decoded = decoded[:, 0]
-        new_transition = transition.copy()
-        new_transition[TransitionKey.ACTION] = torch.as_tensor(
-            decoded, dtype=action.dtype, device=action.device
-        )
-        return new_transition
+        return torch.as_tensor(decoded, dtype=action.dtype, device=action.device)
 
     def transform_features(self, features):
         return features
@@ -2425,7 +2430,9 @@ class GrootN17ActionDecodeStep(ProcessorStep):
 # silently load into it (v1 is stubbed below with the removal guidance).
 @dataclass
 @ProcessorStepRegistry.register(name="groot_action_unpack_unnormalize_v2")
-class GrootActionUnpackUnnormalizeStep(ProcessorStep):
+class GrootActionUnpackUnnormalizeStep(PolicyActionProcessorStep):
+    skip_if_missing = True
+
     env_action_dim: int = 0
     # Apply inverse of min-max normalization if it was used in preprocessor
     normalize_min_max: bool = True
@@ -2434,12 +2441,8 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
     libero_gripper_action: bool = False
     libero_gripper_binarize: bool = True
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        # Expect model outputs to be in TransitionKey.ACTION as (B, T, D_model)
-        action = transition.get(TransitionKey.ACTION)
-        if not isinstance(action, torch.Tensor):
-            return transition
-
+    def action(self, action: PolicyAction) -> PolicyAction:
+        # Model outputs arrive as (B, T, D_model).
         # Slice to env dimension while preserving an optional action horizon.
         # Sync rollout postprocesses selected actions as (B, D); RTC postprocesses
         # chunks as (B, T, D), matching Isaac-GR00T's decode_action contract.
@@ -2481,8 +2484,7 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
             action = action.clone()
             action[..., -1] = gripper
 
-        transition[TransitionKey.ACTION] = action
-        return transition
+        return action
 
     def transform_features(self, features):
         return features
