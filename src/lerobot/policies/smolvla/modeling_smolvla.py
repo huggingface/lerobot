@@ -877,12 +877,11 @@ class VLAFlowMatching(nn.Module):
             position_ids=position_ids,
             past_key_values=past_key_values,
             inputs_embeds=[None, suffix_embs],
-            use_cache=self.config.use_cache,
+            use_cache=True,
         )
-        if past_key_values is not None:
-            # Self-attention layers append suffix K/V in place; restore the prefix for the next step.
-            for layer in past_key_values.layers:
-                layer.crop(prefix_len - layer.get_seq_length())
+        # Self-attention layers append suffix K/V in place; restore the prefix for the next step.
+        for layer in past_key_values.layers:
+            layer.crop(prefix_len - layer.get_seq_length())
         suffix_out = outputs_embeds[1]
         suffix_out = suffix_out[:, -self.config.chunk_size :]
         suffix_out = suffix_out.to(dtype=torch.float32)
