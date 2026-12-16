@@ -53,6 +53,7 @@ from lerobot.utils.constants import (
     OBS_STATE,
     POLICY_POSTPROCESSOR_DEFAULT_NAME,
     POLICY_PREPROCESSOR_DEFAULT_NAME,
+    QUERY_KIND,
 )
 from lerobot.utils.language import semantic_message_content_text
 
@@ -441,7 +442,9 @@ class OraRelativeActionsProcessorStep(RelativeActionsProcessorStep):
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         observation = transition.get(TransitionKey.OBSERVATION) or {}
         state = observation.get(OBS_STATE)
-        if state is not None and not self._chunk_in_flight():
+        # A text query's observation starts no chunk: it must not take an anchor.
+        query = (transition.get(TransitionKey.COMPLEMENTARY_DATA) or {}).get(QUERY_KIND)
+        if state is not None and query is None and not self._chunk_in_flight():
             lag = self.anchor_lag if self._count_queued_actions is not None else 0
             self._anchors.append(state)
             while len(self._anchors) > lag + 1:

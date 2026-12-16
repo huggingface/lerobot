@@ -41,7 +41,14 @@ from lerobot.policies.ora.processor_ora import (  # noqa: E402
     rot6d_to_matrix,
 )
 from lerobot.processor import PolicyProcessorPipeline, bind_relative_anchor  # noqa: E402
-from lerobot.utils.constants import ACTION, MESSAGES_RENDERED, OBS_LANGUAGE_TOKENS, OBS_STATE  # noqa: E402
+from lerobot.utils.constants import (  # noqa: E402
+    ACTION,
+    MESSAGES_RENDERED,
+    OBS_LANGUAGE_TOKENS,
+    OBS_STATE,
+    QUERY_KIND,
+    QUERY_TEXT,
+)
 
 pytestmark = pytest.mark.dataset
 
@@ -338,9 +345,20 @@ def test_synchronous_actions_run_one_chunk_behind_the_observations(assets, monke
         observation = {OBS_STATE: torch.full((STATE_DIM,), float(tick) / 100)}
         batch = preprocessor({**observation, **{key: torch.rand(shape) for key, shape in CAMERAS.items()}})
         played.append(postprocessor(policy.select_action({**batch, "tick": tick}))[0, 0].item())
+        if tick == 7:  # a text query between two actions takes no anchor
+            policy.drop_queued_actions()
+            preprocessor(
+                {
+                    **observation,
+                    QUERY_KIND: "vqa",
+                    QUERY_TEXT: "what is on the table?",
+                    **{key: torch.rand(shape) for key, shape in CAMERAS.items()},
+                }
+            )
 
-    assert predicted_from == [0, 0, 5, 10]
-    expected = [0.0] * 5 + [1.0] * 5 + [2.05] * 5  # chunk 2 was predicted, and anchored, at tick 5
+    # The query at tick 7 dropped the rest of chunk 1: chunk 2 (predicted, and anchored, at tick 5) plays from 8.
+    assert predicted_from == [0, 0, 5, 8, 13]
+    expected = [0.0] * 5 + [1.0] * 3 + [2.05] * 5 + [3.08] * 2
     torch.testing.assert_close(torch.tensor(played), torch.tensor(expected))
 
 

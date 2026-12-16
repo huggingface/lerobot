@@ -546,6 +546,8 @@ class OraPolicy(PreTrainedPolicy):
         runs while the previous chunk plays. Synchronously, the chunk played from t was predicted from the
         observation at t - `action_start_offset`; the first observation of an episode predicts the first
         `chunk_lag + 1` chunks. Its relative-action step anchors each chunk on the state it was predicted from.
+        `drop_queued_actions` (a new instruction, a text query) drops the chunk being played but keeps the chunks
+        predicted ahead, which the robot has committed to as upstream's keep playing.
         """
         self.eval()
         if len(self._action_queue) == 0:
