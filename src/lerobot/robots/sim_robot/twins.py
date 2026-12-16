@@ -1,347 +1,146 @@
-# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 """Run a robot class in a sim env by swapping its transports for twins.
 
-A twin has the interface of one hardware transport (a motor bus, a robot's message channels) and reads the env's
-state and writes its action instead. The robot class keeps its own code: features, unit conversions, limits and
-controllers run as on hardware. The env must declare the robot's type and speak its transport: the same names, units
-and rate.
+A twin has the interface of one hardware transport (a motor bus, a robot's message channels or SDK client) and
+reads the env's state and writes its action instead. The robot class keeps its own code: features, unit
+conversions, limits and controllers run as on hardware. The env must declare the robot's type and speak its
+transport: the same names, units and rate.
+
+The twins of the motor buses robots share are in `motor_twins.py`. A transport that only one robot uses has its twin
+in that robot's package, in a `sim` module that registers it (`register_twin`), in LeRobot or in a plugin. The `sim`
+module of a robot's package is imported when the robot runs in simulation, so that hardware runs never import it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+import importlib
+import importlib.util
+import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
-from types import FunctionType
+from types import FunctionType, ModuleType
 from typing import TYPE_CHECKING, Any
-
-import numpy as np
 
 from ..config import RobotConfig
 from ..robot import Robot
+from .motor_twins import SimDamiaoMotorsBus, SimMotorBridge, SimMotorsBus
 
 if TYPE_CHECKING:
-    from lerobot.motors import Motor
-
     from .sim_robot import SimRobot
+
+
+class _Clock:
+    """Which robot's own clock steps the env, when several robots have one (the arms of a bimanual robot).
+
+    One clock steps the env at a time, so that it doesn't advance once per arm. A clock that stops, such as an arm's
+    control loop when that arm disconnects first, hands over to the next one that runs.
+    """
+
+    def __init__(self) -> None:
+        self.owner: SimPort | None = None
+        self.last = 0.0
 
 
 class SimPort:
     """What the twins of one robot see of the env.
 
     A robot held by another, such as each arm of a bimanual robot, has its names under the prefix its holder gives
-    them: the left arm's `shoulder_pan.pos` is the env's `left_shoulder_pan.pos`. `step` advances the env only for
-    the one robot whose control loop drives it, so that two arms with their own loops don't step it twice.
+    them: the left arm's `shoulder_pan.pos` is the env's `left_shoulder_pan.pos`. Its port reads and writes them
+    without the prefix, so a twin uses the names of its own robot.
     """
 
-    def __init__(self, sim: SimRobot, prefix: str):
-        self._sim = sim
-        self._prefix = prefix
-        self.steps = False
+    def __init__(self, swap: _Swap, prefix: str):
+        self.prefix = prefix
+        self._swap = swap
+
+    @property
+    def fps(self) -> float:
+        """The env's rate, for a twin that runs the robot's own clock."""
+        return self._swap.sim.descriptor.fps
 
     def read_state(self) -> dict[str, float]:
-        state = self._sim.read_state()
+        """The env's latest state, `<name>: value`, in the names and units of the robot's transport."""
+        state = self._swap.sim.read_state()
         return {
-            name.removeprefix(self._prefix): v for name, v in state.items() if name.startswith(self._prefix)
+            name.removeprefix(self.prefix): v for name, v in state.items() if name.startswith(self.prefix)
         }
 
     def write_command(self, values: dict[str, float]) -> None:
-        self._sim.write_command({f"{self._prefix}{name}": value for name, value in values.items()})
+        """Set part of the env's action. It holds until written again, as a motor holds its last command."""
+        self._swap.sim.write_command({f"{self.prefix}{name}": value for name, value in values.items()})
 
     def step(self) -> None:
-        if self.steps:
-            self._sim.step()
+        """Advance the env by one step, from a twin that runs the robot's own clock (its control loop).
 
+        When several robots have a clock (the arms of a bimanual robot), the env advances from one at a time, so
+        that it doesn't step once per arm.
+        """
+        clock, now = self._swap.clock, time.monotonic()
+        if clock.owner is self or now - clock.last > 2 / self.fps:
+            clock.owner, clock.last = self, now
+            self._swap.sim.step()
 
-class SimMotorsBus:
-    """A `SerialMotorsBus` in a sim env: the same motors, in the bus's normalized units, with no calibration.
-
-    Position and velocity reads come from the env's state, goal writes go to its action (`<motor>.pos`,
-    `<motor>.vel`). Other writes configure the servo firmware, which the env models itself, and are ignored.
-    Anything else a hardware bus does (calibration, setup) doesn't exist in simulation and fails.
-    """
-
-    is_calibrated = True
-    # Bus registers and the env component suffix they map to, e.g. `shoulder_pan.pos`.
-    registers = {
-        "Present_Position": "pos",
-        "Goal_Position": "pos",
-        "Present_Velocity": "vel",
-        "Goal_Velocity": "vel",
-    }
-
-    def __init__(self, bus: Any, port: SimPort):
-        self.motors: dict[str, Motor] = bus.motors
-        self._port = port
-        self.is_connected = False
-
-    def connect(self, handshake: bool = True) -> None:
-        self.is_connected = True
-
-    def disconnect(self, disable_torque: bool = True) -> None:
-        self.is_connected = False
-
-    def sync_read(self, data_name: str, motors: str | list[str] | None = None, **_: Any) -> dict[str, float]:
-        state = self._port.read_state()
-        return {motor: state[f"{motor}.{self._register(data_name)}"] for motor in self._names(motors)}
-
-    def read(self, data_name: str, motor: str, **_: Any) -> float:
-        return self.sync_read(data_name, motor)[motor]
-
-    def sync_write(self, data_name: str, values: dict[str, float], **_: Any) -> None:
-        if data_name.startswith("Goal_"):
-            self._port.write_command(
-                {f"{motor}.{self._register(data_name)}": value for motor, value in values.items()}
-            )
-
-    def write(self, data_name: str, motor: str, value: float, **_: Any) -> None:
-        self.sync_write(data_name, {motor: value})
-
-    def enable_torque(self, *_: Any, **__: Any) -> None:
-        pass
-
-    disable_torque = configure_motors = set_operating_mode = enable_torque
-
-    @contextmanager
-    def torque_disabled(self, *_: Any, **__: Any) -> Iterator[None]:
-        yield
-
-    def _names(self, motors: str | list[str] | None) -> list[str]:
-        return list(self.motors) if motors is None else [motors] if isinstance(motors, str) else motors
-
-    def _register(self, data_name: str) -> str:
-        if data_name not in self.registers:
-            raise NotImplementedError(
-                f"{data_name} is not simulated: the env has only {sorted(self.registers)}"
-            )
-        return self.registers[data_name]
-
-
-class SimDamiaoMotorsBus(SimMotorsBus):
-    """A `DamiaoMotorsBus` in a sim env: its motors in MIT mode, in degrees as the bus speaks.
-
-    The state is `<motor>.pos`, `.vel` and `.torque`. Each MIT command sets `<motor>.pos`, `.vel`, `.kp`, `.kd` and
-    `.tau`, the feedforward torque: the env's motor applies `tau + kp * (pos - q) + kd * (vel - dq)` until the next
-    command, as the motor's driver does.
-    """
-
-    registers = {
-        "Present_Position": "pos",
-        "Present_Velocity": "vel",
-        "Present_Torque": "torque",
-    }
-
-    def __init__(self, bus: Any, port: SimPort):
-        super().__init__(bus, port)
-        self._gains: dict[str, dict[str, float]] = {motor: dict(gains) for motor, gains in bus._gains.items()}
-
-    def sync_read_all_states(
-        self, motors: str | list[str] | None = None, **_: Any
-    ) -> dict[str, dict[str, float]]:
-        state = self._port.read_state()
-        return {
-            motor: {
-                key: state[f"{motor}.{suffix}"]
-                for key, suffix in (("position", "pos"), ("velocity", "vel"), ("torque", "torque"))
-            }
-            for motor in self._names(motors)
-        }
-
-    def _mit_control_batch(self, commands: dict[str, tuple[float, float, float, float, float]]) -> None:
-        self._port.write_command(
-            {
-                f"{motor}.{field}": float(value)
-                for motor, command in commands.items()
-                for field, value in zip(("kp", "kd", "pos", "vel", "tau"), command, strict=True)
-            }
-        )
-
-    def sync_write(self, data_name: str, values: dict[str, float], **_: Any) -> None:
-        if data_name in ("Kp", "Kd"):
-            for motor, value in values.items():
-                self._gains[motor][data_name.lower()] = float(value)
-        elif data_name == "Goal_Position":
-            gains = self._gains
-            self._mit_control_batch(
-                {
-                    motor: (gains[motor]["kp"], gains[motor]["kd"], value, 0.0, 0.0)
-                    for motor, value in values.items()
-                }
-            )
-        else:
-            raise NotImplementedError(f"{data_name} is not simulated: the env has MIT commands only")
-
-
-# YAM's I2RT CAN timeout, in register ticks, which the robot requires its motors to have.
-_YAM_CAN_TIMEOUT_TICKS = 8000
-
-
-class SimMitMotorsBus:
-    """YAM's CAN bus (`MitMotorsBus`) in a sim env: motor space, in radians, as the bus speaks.
-
-    Each read of the motor states steps the env, as the arm's control loop polls the motors. The state is
-    `<motor>.pos`, `.vel` and `.torque`. Each MIT command sets `<motor>.pos`, `.vel`, `.kp`, `.kd` and `.tau`, the
-    feedforward torque: the env's motor applies `tau + kp * (pos - q) + kd * (vel - dq)` until the next command, as
-    the motor's driver does. With torque off, the gains and torque are zero.
-    """
-
-    def __init__(self, bus: Any, port: SimPort):
-        self.motor_names: tuple[str, ...] = bus.motor_names
-        self._port = port
-        self.enabled = False
-
-    def connect(self) -> None:
-        self.enabled = False
-
-    def disconnect(self) -> None:
-        self.disable_torque()
-
-    def set_mit_mode(self) -> None:
-        pass
-
-    def can_timeouts(self) -> dict[str, int]:
-        return dict.fromkeys(self.motor_names, _YAM_CAN_TIMEOUT_TICKS)
-
-    def read_states(self) -> Any:
-        from ..yam_follower.mit_control import MotorStates
-
-        self._port.step()
-        state = self._port.read_state()
-        return MotorStates(
-            *(
-                np.asarray([state[f"{motor}.{suffix}"] for motor in self.motor_names], dtype=float)
-                for suffix in ("pos", "vel", "torque")
-            )
-        )
-
-    def enable_torque_at(self, hold: np.ndarray) -> None:
-        self._limp(hold)
-        self.enabled = True
-
-    def send_mit(self, motor: str, command: Any) -> None:
-        self._port.write_command(
-            {
-                f"{motor}.pos": command.position,
-                f"{motor}.vel": command.velocity,
-                f"{motor}.kp": command.kp,
-                f"{motor}.kd": command.kd,
-                f"{motor}.tau": command.torque,
-            }
-        )
-
-    def disable_torque(self) -> None:
-        if self.enabled:
-            self._limp(np.zeros(len(self.motor_names)))
-            self.enabled = False
-
-    def _limp(self, position: np.ndarray) -> None:
-        """Command zero gains and torque, as the bus does around enabling and disabling torque."""
-        from ..yam_follower.mit_control import MitCommand
-
-        for motor, value in zip(self.motor_names, position, strict=True):
-            self.send_mit(motor, MitCommand(float(value), 0.0, 0.0, 0.0, 0.0))
-
-
-# The G1's 29 body motors, in DDS slot order, and its socket bridge's message fields.
-_G1_MOTORS = 29
-_G1_COMMAND = ("q", "dq", "kp", "kd", "tau")
-_G1_MOTOR_STATE = ("q", "dq", "tau_est")
-_G1_IMU = {"quaternion": 4, "gyroscope": 3, "accelerometer": 3}
-
-
-class SimG1Publisher:
-    """The G1's lowcmd channel in a sim env: each command becomes the env's action, `motor_cmd.<slot>.<field>`."""
-
-    def __init__(self, port: SimPort, topic: str, msg_type: type):
-        self._port = port
-
-    def Init(self) -> None:  # noqa: N802
-        pass
-
-    def Write(self, msg: Any) -> None:  # noqa: N802
-        self._port.write_command(
-            {
-                f"motor_cmd.{slot}.{field}": float(getattr(msg.motor_cmd[slot], field))
-                for slot in range(_G1_MOTORS)
-                for field in _G1_COMMAND
-            }
-        )
-
-
-class SimG1Subscriber:
-    """The G1's lowstate channel in a sim env: each read steps the env, as the robot's state loop polls the robot.
-
-    It returns the state after the step, `motor_state.<slot>.<field>` and `imu_state.<field>.<i>`, as the socket
-    bridge's message.
-    """
-
-    def __init__(self, port: SimPort, topic: str, msg_type: type):
-        self._port = port
-
-    def Init(self) -> None:  # noqa: N802
-        pass
-
-    def Read(self) -> Any:  # noqa: N802
-        from ..unitree_g1.unitree_sdk2_socket import LowStateMsg
-
-        self._port.step()
-        state = self._port.read_state()
-        motors = [
-            {field: state[f"motor_state.{slot}.{field}"] for field in _G1_MOTOR_STATE}
-            for slot in range(_G1_MOTORS)
-        ]
-        imu = {
-            field: [state[f"imu_state.{field}.{i}"] for i in range(size)] for field, size in _G1_IMU.items()
-        }
-        return LowStateMsg({"motor_state": motors, "imu_state": imu})
-
-
-def _no_op(*_: Any, **__: Any) -> None:
-    pass
+    def swap(self, robot: Robot) -> None:
+        """Swap the transports of another robot this one reaches, such as the host a client drives, on this port."""
+        self._swap(robot, robot, self.prefix)
 
 
 @dataclass(frozen=True)
 class _Twin:
-    make: Callable[[Any, SimPort], Any]
-    # Whether the env steps once per `send_action`. Otherwise the robot's own control loop steps it, from the twin.
+    make: Callable[[Any, SimPort, Any], Any]
     steps_on_action: bool
+    robot_type: str | None = None
 
 
-# Hardware transports, by qualified name so that no robot SDK is imported, and their twins. A transport is an object
-# (a bus), or the classes and functions a robot builds its channels with.
-_G1_SOCKET = "lerobot.robots.unitree_g1.unitree_sdk2_socket"
-TWINS: dict[str, _Twin] = {
-    "lerobot.motors.motors_bus.SerialMotorsBus": _Twin(SimMotorsBus, steps_on_action=True),
-    "lerobot.motors.damiao.damiao.DamiaoMotorsBus": _Twin(SimDamiaoMotorsBus, steps_on_action=True),
-    "lerobot.robots.yam_follower.yam_follower._YamMotorsBus": _Twin(SimMitMotorsBus, steps_on_action=False),
-    f"{_G1_SOCKET}.ChannelFactoryInitialize": _Twin(lambda _, port: _no_op, steps_on_action=False),
-    f"{_G1_SOCKET}.ChannelPublisher": _Twin(
-        lambda _, port: partial(SimG1Publisher, port), steps_on_action=False
-    ),
-    f"{_G1_SOCKET}.ChannelSubscriber": _Twin(
-        lambda _, port: partial(SimG1Subscriber, port), steps_on_action=False
-    ),
-}
+_TWINS: dict[str, _Twin] = {}
+
+
+def register_twin(
+    transport: str,
+    make: Callable[[Any, SimPort, Any], Any],
+    *,
+    steps_on_action: bool = True,
+    robot_type: str | None = None,
+) -> None:
+    """Simulate a hardware transport with a twin, for every robot class that holds it.
+
+    Args:
+        transport (`str`): The qualified name of the transport: a class (`mybot_sdk.Client`, which also covers its
+            subclasses and their instances), a function or a module the robot holds. For a transport that only means
+            something to one robot, such as the `requests` module it calls its server with, the robot class and the
+            attribute that holds it: `lerobot_robot_mybot.mybot.MyBot._http`.
+        make (`Callable[[Any, SimPort, Any], Any]`): Builds the twin from the transport the robot holds, the robot's
+            `SimPort` and the object that holds the transport. The twin replaces the transport in that object.
+        steps_on_action (`bool`, *optional*, defaults to `True`): Whether the env steps once per `send_action`.
+            Otherwise the robot's own clock (its control loop) steps it, through `SimPort.step`.
+        robot_type (`str | None`, *optional*): The robot type the env simulates, when it isn't the robot's own: a
+            client of another robot.
+    """
+    _TWINS[transport] = _Twin(make, steps_on_action, robot_type)
+
+
+# The motor buses robots share. A robot's own transports are registered by the `sim` module of its package.
+register_twin("lerobot.motors.motors_bus.SerialMotorsBus", lambda bus, port, _: SimMotorsBus(bus, port))
+register_twin(
+    "lerobot.motors.damiao.damiao.DamiaoMotorsBus", lambda bus, port, _: SimDamiaoMotorsBus(bus, port)
+)
+register_twin("motorbridge.core.Controller", lambda _, port, robot: SimMotorBridge(port, robot))
 _MOTORS_BUS = "lerobot.motors.motors_bus.MotorsBusBase"
 
 
 def _qualnames(value: Any) -> list[str]:
+    if isinstance(value, ModuleType):
+        return [value.__name__]
     named = [value] if isinstance(value, (type, FunctionType)) else type(value).__mro__
     return [f"{c.__module__}.{c.__qualname__}" for c in named]
+
+
+def _import_sim_modules(robot: Robot) -> None:
+    """Import the `sim` module of the package of `robot`'s class and of the robot classes it derives from."""
+    for cls in type(robot).__mro__:
+        package = getattr(sys.modules.get(cls.__module__), "__package__", None)
+        if issubclass(cls, Robot) and package and importlib.util.find_spec(f"{package}.sim") is not None:
+            importlib.import_module(f"{package}.sim")
 
 
 def _prefix(holder: Robot, key: Any, robot: Robot) -> str:
@@ -366,53 +165,62 @@ def _prefix(holder: Robot, key: Any, robot: Robot) -> str:
 
 
 class _Swap:
-    """Replace every hardware transport held by a robot, its containers and its LeRobot objects, by its twin.
+    """Replace every hardware transport held by a robot, its containers and its own objects, by its twin.
 
-    One twin per transport, so that every holder of a bus (a robot and its controller) gets the same twin, and one
-    port per robot.
+    One twin per transport and robot, so that every holder of a bus (a robot and its controller) gets the same twin,
+    while robots that open their hardware with the same class or function (two arms) get one each. One port per
+    robot.
     """
 
     def __init__(self, sim: SimRobot):
         self.sim = sim
-        self.twins: dict[int, tuple[Any, _Twin]] = {}
+        self.twins: dict[tuple[int, str], tuple[Any, _Twin]] = {}
         self.ports: dict[str, SimPort] = {}
+        self.clock = _Clock()
         self.seen: set[int] = set()
+        # The top-level packages whose objects are searched for transports: LeRobot's and each robot's.
+        self.packages = {"lerobot"}
 
     def __call__(self, obj: Any, robot: Robot, prefix: str = "") -> None:
         self.seen.add(id(obj))
+        if isinstance(obj, Robot):
+            _import_sim_modules(obj)
+            self.packages.add(type(obj).__module__.split(".")[0])
         if isinstance(obj, dict):
             items = list(obj.items())
         elif isinstance(obj, list):
             items = list(enumerate(obj))
         else:
             items = list(vars(obj).items())
+        holders = [] if isinstance(obj, (dict, list)) else _qualnames(obj)
         for key, value in items:
-            names = _qualnames(value)
-            twin = next((TWINS[name] for name in names if name in TWINS), None)
+            names = _qualnames(value) + [f"{holder}.{key}" for holder in holders]
+            twin = next((_TWINS[name] for name in names if name in _TWINS), None)
             if twin is not None:
-                if id(value) not in self.twins:
-                    self.twins[id(value)] = (twin.make(value, self._port(prefix, twin)), twin)
+                if (id(value), prefix) not in self.twins:
+                    port = self.ports.setdefault(prefix, SimPort(self, prefix))
+                    self.twins[id(value), prefix] = (twin.make(value, port, obj), twin)
                 if isinstance(obj, (dict, list)):
-                    obj[key] = self.twins[id(value)][0]
+                    obj[key] = self.twins[id(value), prefix][0]
                 else:
-                    setattr(obj, key, self.twins[id(value)][0])
+                    setattr(obj, key, self.twins[id(value), prefix][0])
             elif _MOTORS_BUS in names:
-                raise NotImplementedError(f"{type(value).__name__} doesn't run in simulation yet")
-            elif id(value) in self.seen:
+                raise NotImplementedError(f"{type(value).__name__} has no twin")
+            elif id(value) in self.seen or isinstance(value, ModuleType):
                 continue
             elif isinstance(value, Robot):
                 self(value, value, prefix + _prefix(robot, key, value))
             elif isinstance(value, (dict, list)) or (
-                type(value).__module__.startswith("lerobot.") and hasattr(value, "__dict__")
+                type(value).__module__.split(".")[0] in self.packages and hasattr(value, "__dict__")
             ):
                 self(value, robot, prefix)
 
-    def _port(self, prefix: str, twin: _Twin) -> SimPort:
-        port = self.ports.setdefault(prefix, SimPort(self.sim, prefix))
-        # The first robot whose own loop reads the env steps it.
-        if not twin.steps_on_action and not any(p.steps for p in self.ports.values()):
-            port.steps = True
-        return port
+
+def _check_calibration(robot: Robot, name: str) -> None:
+    if not robot.is_calibrated:
+        raise ValueError(
+            f"{name} reads its calibration in simulation too, as on hardware: none at {robot.calibration_fpath}"
+        )
 
 
 def simulate(config: RobotConfig, sim: SimRobot) -> tuple[Robot, bool]:
@@ -424,11 +232,6 @@ def simulate(config: RobotConfig, sim: SimRobot) -> tuple[Robot, bool]:
             f"The env provides the cameras of a simulated {config.type}: leave --robot.cameras empty"
         )
     robot = make_robot_from_config(config)
-    if sim.robot_type != robot.robot_type:
-        raise ValueError(
-            f"The env simulates {sim.robot_type!r}, not {robot.robot_type!r}. An env without a LeRobot robot class "
-            "runs with --robot.type=sim."
-        )
     swap = _Swap(sim)
     try:
         swap(robot, robot)
@@ -436,11 +239,16 @@ def simulate(config: RobotConfig, sim: SimRobot) -> tuple[Robot, bool]:
             raise NotImplementedError("no transport has a twin")
     except NotImplementedError as e:
         raise NotImplementedError(
-            f"{config.type} doesn't run in simulation yet ({e}); use --robot.type=sim"
+            f"{config.type} doesn't run in simulation ({e}). Register a twin for its transport (see "
+            "`register_twin`), or run its env with --robot.type=sim."
         ) from e
-    if not robot.is_calibrated:
+    simulated = next(
+        (twin.robot_type for _, twin in swap.twins.values() if twin.robot_type), robot.robot_type
+    )
+    if sim.robot_type != simulated:
         raise ValueError(
-            f"{config.type} reads its calibration in simulation too, as on hardware: none at "
-            f"{robot.calibration_fpath}"
+            f"The env simulates {sim.robot_type!r}, not {simulated!r}. An env without a LeRobot robot class "
+            "runs with --robot.type=sim."
         )
+    _check_calibration(robot, config.type)
     return robot, all(twin.steps_on_action for _, twin in swap.twins.values())

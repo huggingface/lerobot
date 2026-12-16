@@ -82,6 +82,8 @@ class RebotB601Follower(Robot):
         self._mit_kp = cast(dict[str, float], config.mit_kp)
         self._mit_kd = cast(dict[str, float], config.mit_kd)
         self._pos_vel_velocity = cast(dict[str, float], config.pos_vel_velocity or {})
+        # The CAN controller class, opened in connect(). A sim robot swaps it.
+        self._Controller = MotorBridgeController
         self.bus: MotorBridgeController | None = None
         self.motors: dict = {}
         self.motor_names = list(self._motor_can_ids)
@@ -144,12 +146,12 @@ class RebotB601Follower(Robot):
             f"(family={self.config.motor_family.value}, adapter={self.config.can_adapter})..."
         )
         if self.config.can_adapter == "damiao":
-            self.bus = MotorBridgeController.from_dm_serial(
+            self.bus = self._Controller.from_dm_serial(
                 serial_port=self.config.port,
                 baud=self.config.dm_serial_baud,
             )
         elif self.config.can_adapter == "socketcan":
-            self.bus = MotorBridgeController(channel=self.config.port)
+            self.bus = self._Controller(channel=self.config.port)
         else:
             raise ValueError(
                 f"Unsupported can_adapter '{self.config.can_adapter}'. Use 'damiao' or 'socketcan'."

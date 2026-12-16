@@ -82,6 +82,8 @@ class Asimov(Robot):
         require_package("menlo-sdk", extra="asimov", import_name="menlo")
         super().__init__(config)
         self.config = config
+        # The Menlo SDK's robot client class, opened in connect(). A sim robot swaps it.
+        self._Robot = menlo.Robot
         self._client: menlo.Robot | None = None
         self.cameras = make_cameras_from_configs(config.cameras)
         self._warned_clamping = False
@@ -150,7 +152,7 @@ class Asimov(Robot):
             ),
             livekit=livekit,
         )
-        self._client = menlo.Robot(
+        self._client = self._Robot(
             connection,
             limits=menlo.Limits(
                 vx=self.config.max_linear_velocity,

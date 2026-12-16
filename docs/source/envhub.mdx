@@ -182,7 +182,7 @@ The suites of one run must have the same observations and actions, since one pol
 
 A repository written for LeRobot 0.7 sets the dictionary as a module-level `LEROBOT_SIM` instead. LeRobot still reads it, with a deprecation warning. Define both to also run on older versions; `sim_settings` then takes precedence.
 
-To make an environment a twin of a real robot LeRobot supports, use that robot's names, units and `robot_type`. A teleoperator then drives it as it drives the real follower, datasets recorded in simulation and on hardware match, and a checkpoint trained on one runs on the other. For an SO-101, that is `shoulder_pan.pos` ... `gripper.pos`, in degrees with the gripper from 0 to 100, and `robot_type: "so_follower"`. When LeRobot has no class for your robot, pick a short snake_case `robot_type` (`panda`, `sawyer`).
+To make an environment a twin of a real robot LeRobot supports, use that robot's names, units and `robot_type`. A teleoperator then drives it as it drives the real follower, datasets recorded in simulation and on hardware match, and a checkpoint trained on one runs on the other. When the environment also speaks the robot's transport, the robot's own class runs in it, with `--robot.type=<robot> --robot.env.*` (see [Simulation](./simulation)). For an SO-101, that is `shoulder_pan.pos` ... `gripper.pos`, in degrees with the gripper from 0 to 100, and `robot_type: "so_follower"`. When LeRobot has no class for your robot, pick a short snake_case `robot_type` (`panda`, `sawyer`).
 
 ### A complete example
 

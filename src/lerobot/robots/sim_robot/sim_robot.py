@@ -90,6 +90,8 @@ class SimRobot(Robot):
                 self._env.close()
                 raise
             self.name = self.robot.name
+            # As recorded on hardware: a client's own type, not the type of the robot its env simulates.
+            self.robot_type = self.robot.robot_type
             # Teleoperators read it to prefix an arm's action on a mobile manipulator (LeKiwi's `arm_`).
             if hasattr(self.robot, "arm_action_prefix"):
                 self.arm_action_prefix: str = self.robot.arm_action_prefix
@@ -157,7 +159,7 @@ class SimRobot(Robot):
         try:
             self.start_episode()
             if self.robot is not None:
-                self.robot.connect(calibrate=False)
+                self.robot.connect()
         except BaseException:
             self.disconnect()
             raise
@@ -227,7 +229,7 @@ class SimRobot(Robot):
         with self._lock:
             self._command = {name: state.get(name, 0.0) for name in self.descriptor.action_feature.names}
         if reconnect is not None:
-            reconnect.connect(calibrate=False)
+            reconnect.connect()
 
     @property
     def episode_ended(self) -> bool:

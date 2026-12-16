@@ -399,7 +399,7 @@ lerobot-eval --policy.path=<your_policy> \
 
 The server needs Docker with GPU access, and `lerobot-eval` needs the `remote` extra (`uv sync --locked --extra remote ...`).
 
-A simulated environment can also be used through the robot interface: `lerobot-rollout --robot.type=sim --robot.env.type=libero ...`. See [`docs/source/simulation.mdx`](./docs/source/simulation.mdx) for camera renames, sim robots, and remote inference.
+A simulated environment can also be used through the robot interface: `lerobot-rollout --robot.type=sim --robot.env.type=libero ...`. When it simulates a robot LeRobot has a class for, that class runs in it instead: `--robot.type=<robot> --robot.env.*`. See [`docs/source/simulation.mdx`](./docs/source/simulation.mdx) for camera renames, sim robots, and remote inference.
 
 ### 8.3 Target success rates
 
