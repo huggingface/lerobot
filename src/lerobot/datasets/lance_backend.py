@@ -558,11 +558,10 @@ class LanceDatasetReader(BaseDatasetReader):
         row_pos: dict[int, int],
         prepared: dict[tuple, tuple],
     ) -> list[dict[str, torch.Tensor]]:
-        """Decode all camera frames a batch needs; one decode pass per file.
+        """Decode the camera frames a batch needs.
 
-        TorchCodec decoders are reused across a file's samples, while PyAV opens a
-        container per sample over the same prefetched blob ranges, matching the
-        default reader's per-sample decode on platforms without torchcodec.
+        TorchCodec reuses a decoder across a file's RGB samples. PyAV opens a
+        container per RGB sample over the same prefetched blob ranges.
         """
         requests = self._build_video_requests(plans, columns["timestamp"], row_pos)
         entries = prepared

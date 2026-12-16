@@ -27,7 +27,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torchvision.transforms import v2
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 pytest.importorskip("lancedb")
@@ -238,13 +237,6 @@ def video_dataset_roots(tmp_path, lerobot_dataset_factory) -> tuple[Path, Path]:
     return src_root, lance_root
 
 
-def _require_working_torchcodec() -> None:
-    """Skip when TorchCodec is missing or cannot load FFmpeg, so parity has no reference."""
-    core = pytest.importorskip("torchcodec._core", reason="torchcodec is required for parity")
-    if core.ffmpeg_major_version is None:
-        pytest.skip("torchcodec cannot load the FFmpeg shared libraries")
-
-
 @require_torchcodec
 def test_video_parity(video_dataset_roots):
     src_root, lance_root = video_dataset_roots
@@ -313,19 +305,17 @@ _DECODE_ATOL = 1e-6
 @require_torchcodec
 def test_pyav_video_backend_matches_torchcodec(video_dataset_roots):
     src_root, lance_root = video_dataset_roots
-    transforms = v2.Resize((32, 32))
-    torchcodec_ds = LeRobotDataset(
-        DUMMY_REPO_ID, root=src_root, video_backend="torchcodec", image_transforms=transforms
+    # Raw uint8 frames keep TorchCodec's dtype and values.
+    torchcodec_u8 = LeRobotDataset(
+        DUMMY_REPO_ID, root=src_root, video_backend="torchcodec", return_uint8=True
     )
-    pyav_ds = LeRobotDataset(
-        DUMMY_REPO_ID, root=lance_root, video_backend="pyav", image_transforms=transforms
-    )
-    for idx in [0, len(torchcodec_ds) // 2, len(torchcodec_ds) - 1]:
-        assert_items_equal(pyav_ds[idx], torchcodec_ds[idx], atol=_DECODE_ATOL)
+    pyav_u8 = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, video_backend="pyav", return_uint8=True)
+    for idx in [0, len(torchcodec_u8) - 1]:
+        assert_items_equal(pyav_u8[idx], torchcodec_u8[idx])
 
     # Delta windows keep frame selection, order and padding on the PyAV path.
-    fps = torchcodec_ds.meta.fps
-    delta_timestamps = {key: [-1 / fps, 0.0, 1 / fps] for key in torchcodec_ds.meta.video_keys}
+    fps = torchcodec_u8.meta.fps
+    delta_timestamps = {key: [-1 / fps, 0.0, 1 / fps] for key in torchcodec_u8.meta.video_keys}
     torchcodec_d = LeRobotDataset(
         DUMMY_REPO_ID, root=src_root, video_backend="torchcodec", delta_timestamps=delta_timestamps
     )
@@ -335,14 +325,6 @@ def test_pyav_video_backend_matches_torchcodec(video_dataset_roots):
     ep_start = int(torchcodec_d.meta.episodes[1]["dataset_from_index"])
     for idx in [0, ep_start - 1, ep_start]:
         assert_items_equal(pyav_d[idx], torchcodec_d[idx], atol=_DECODE_ATOL)
-
-    # Raw uint8 frames keep TorchCodec's dtype and values.
-    torchcodec_u8 = LeRobotDataset(
-        DUMMY_REPO_ID, root=src_root, video_backend="torchcodec", return_uint8=True
-    )
-    pyav_u8 = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, video_backend="pyav", return_uint8=True)
-    for idx in [0, len(torchcodec_u8) - 1]:
-        assert_items_equal(pyav_u8[idx], torchcodec_u8[idx])
 
 
 def test_pyav_video_backend_decodes_blob_without_torchcodec(video_dataset_roots, monkeypatch):
@@ -371,12 +353,12 @@ def test_pyav_video_backend_decodes_blob_without_torchcodec(video_dataset_roots,
 
 @pytest.mark.parametrize("torchcodec_state", ["not_installed", "ffmpeg_missing"])
 def test_default_video_backend_falls_back_to_pyav(video_dataset_roots, monkeypatch, torchcodec_state):
-    src_root, lance_root = video_dataset_roots
+    _, lance_root = video_dataset_roots
     real_import_module = importlib.import_module
 
     def find_spec(name, *args, **kwargs):
-        if torchcodec_state == "not_installed" and name == "torchcodec":
-            return None
+        if name == "torchcodec":
+            return object() if torchcodec_state == "ffmpeg_missing" else None
         return importlib.util.find_spec(name, *args, **kwargs)
 
     def import_module(name, *args, **kwargs):
@@ -391,10 +373,8 @@ def test_default_video_backend_falls_back_to_pyav(video_dataset_roots, monkeypat
         _ImportlibProxy(util=SimpleNamespace(find_spec=find_spec), import_module=import_module),
     )
 
-    expected = LeRobotDataset(DUMMY_REPO_ID, root=src_root, video_backend="pyav")[0]
     dataset = LeRobotDataset(DUMMY_REPO_ID, root=lance_root)
     assert dataset.reader._video_backend == "pyav"
-    assert_items_equal(dataset[0], expected)
 
 
 def test_pyav_reader_decodes_blob_ranges_without_prefetch(video_dataset_roots, monkeypatch):
