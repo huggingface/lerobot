@@ -238,7 +238,6 @@ class OraFSQTokenizerConfig(ActionTokenizerConfig):
     decoder_depth: int = 4
     heads: int = 8
     latent_positions: int = 5
-    fsq_groups: int = 1
     fsq_levels: list[int] = field(default_factory=lambda: [8, 8, 8, 8])
     clip_value: float = 4.0
     mu_law: float = 30.0
@@ -272,7 +271,7 @@ class OraFSQTokenizerConfig(ActionTokenizerConfig):
             "decoder_depth": self.decoder_depth,
             "heads": self.heads,
             "latent_positions": self.latent_positions,
-            "fsq_groups": self.fsq_groups,
+            "fsq_groups": 1,
             "fsq_levels": list(self.fsq_levels),
             "clip_value": self.clip_value,
             "mu_law": self.mu_law,

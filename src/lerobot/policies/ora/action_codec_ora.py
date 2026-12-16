@@ -177,6 +177,11 @@ class OraActionCodec(nn.Module):
         width, heads = int(config["width"]), int(config["heads"])
         if width % heads:
             raise ValueError(f"The codec width {width} must be divisible by its {heads} heads.")
+        if int(config["fsq_groups"]) != 1:
+            # Upstream gives each group its own range of action tokens; Ora's policy samples one shared range.
+            raise ValueError(
+                f"Ora's action codec has one FSQ group per token, got fsq_groups={config['fsq_groups']}."
+            )
         self.encoder = TemporalTransformerEncoder(
             width, int(config["depth"]), self.latent_positions, self.chunk_length, heads, self.action_dim
         )
