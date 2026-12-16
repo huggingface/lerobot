@@ -63,6 +63,7 @@ from .processor_ora import (
     ORA_STEP_ATTENTION_MASK,
     ORA_STEP_IDS,
     ORA_STEP_TOKENS,
+    OraRelativeActionsProcessorStep,
 )
 
 if TYPE_CHECKING or _transformers_available:
@@ -254,6 +255,17 @@ class OraPolicy(PreTrainedPolicy):
             raise ValueError(
                 f"Ora has {ACTION_TOKEN_COUNT} action tokens, the codec needs {codec.codebook_size}."
             )
+
+    def _hold(self, last_row: Tensor) -> Tensor:
+        """The action that keeps the robot where the last action left it, (1, action_dim)."""
+        if not self.config.use_relative_actions:
+            return last_row[None]
+        step = OraRelativeActionsProcessorStep(
+            exclude_joints=self.config.relative_exclude_joints,
+            action_names=self.config.action_feature_names,
+            pose_arms=self.config.pose_action_arms,
+        )
+        return step.still(last_row[None])
 
     def _check_vlm(self, vocab_size: int) -> None:
         vision = self.vlm.config.vision_config
@@ -461,10 +473,10 @@ class OraPolicy(PreTrainedPolicy):
                 self._end_step(session, tail, keep=True)
                 session.opening = False
                 session.reasoning.append(self._reasoning_text(text))
-                if done:
+                if done and session.last_codes is not None:
                     session.done = True
                     return None
-                continue
+                continue  # nothing to hold before the first chunk: the episode acts first
 
             codes = [route]
             for _ in range(tokens_per_chunk - 1):
@@ -491,7 +503,7 @@ class OraPolicy(PreTrainedPolicy):
     def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Any) -> Tensor:
         """The next chunk of each environment's conversation, (B, chunk_size, action_dim).
 
-        After the model ends the task, the chunk holds the robot still (`OraActionCodec.hold`).
+        After the model ends the task, the chunk holds the robot still (`_hold`).
         """
         self.eval()
         opening, later = batch[OBS_LANGUAGE_TOKENS], batch[ORA_STEP_TOKENS]
@@ -526,10 +538,7 @@ class OraPolicy(PreTrainedPolicy):
                     grids[b * len(cameras) : (b + 1) * len(cameras)],
                 )
             if codes is None:
-                last = session.last_row
-                if last is None:
-                    last = torch.zeros(self.action_codec.action_dim, device=opening.device)
-                chunk = self.action_codec.hold(last[None]).expand(self.config.chunk_size, -1)
+                chunk = self._hold(session.last_row).expand(self.config.chunk_size, -1)
             else:
                 chunk = self.action_codec.decode(codes[None])[0]
             session.last_row = chunk[-1]

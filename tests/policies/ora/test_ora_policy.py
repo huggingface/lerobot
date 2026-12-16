@@ -324,6 +324,10 @@ def test_end_effector_poses_are_composed_as_poses():
     )
     torch.testing.assert_close(delta[..., 10:13], actions[..., 10:13] - state[:, None, 10:13])
     torch.testing.assert_close(delta[..., [9, 19]], actions[..., [9, 19]])
+    # Holding after the end of the task keeps the anchor pose and the last gripper commands.
+    still = step.absolute(step.still(actions[:, -1]), state)
+    held = torch.cat([state[:, :9], actions[:, -1, 9:10], state[:, 10:19], actions[:, -1, 19:]], -1)
+    torch.testing.assert_close(still, held)
 
 
 def test_synchronous_actions_run_one_chunk_behind_the_observations(assets, monkeypatch):

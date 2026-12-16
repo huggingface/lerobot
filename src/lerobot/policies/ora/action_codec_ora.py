@@ -174,7 +174,6 @@ class OraActionCodec(nn.Module):
         self.latent_positions = int(config["latent_positions"])
         self.clip_value = float(config["clip_value"])
         self.mu_law = float(config["mu_law"])
-        self.relative_motion = config.get("motion_offset", "zero") == "zero"
         width, heads = int(config["width"]), int(config["heads"])
         if width % heads:
             raise ValueError(f"The codec width {width} must be divisible by its {heads} heads.")
@@ -239,13 +238,6 @@ class OraActionCodec(nn.Module):
         """Autoencode companded chunks: the bounded reconstruction (still companded) and the codebook ids."""
         features, token_ids = self.quantizer.quantize(self.encoder(warped).float())
         return self.bound_output(self.decoder(features)), token_ids
-
-    def hold(self, last_row: Tensor) -> Tensor:
-        """The action that keeps the robot still after `last_row` (B, action_dim): the zero motion (`offset`) on
-        the motion dimensions of a relative codec, `last_row` everywhere else."""
-        if not self.relative_motion:
-            return last_row
-        return torch.where(self.gripper_mask, last_row, self.offset.to(last_row.dtype))
 
     def encode(self, actions: Tensor) -> Tensor:
         """Physical chunks (B, chunk_length, action_dim) -> local codebook ids (B, tokens_per_chunk)."""

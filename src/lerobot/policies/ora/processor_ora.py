@@ -427,6 +427,17 @@ class OraRelativeActionsProcessorStep(RelativeActionsProcessorStep):
         poses[..., POSE_ROTATION] = matrix_to_rot6d(rotation)
         return self._write_poses(relative, poses)
 
+    def still(self, row: Tensor) -> Tensor:
+        """The relative action that holds the anchor: no motion on the relative dimensions (the identity rotation
+        on pose arms), `row`'s values on the absolute ones, such as grippers."""
+        still = torch.where(torch.tensor(self._additive_mask(row.shape[-1]), device=row.device), 0.0, row)
+        for start in self.pose_arms:
+            still[..., start + POSE_POSITION.start : start + POSE_POSITION.stop] = 0.0
+            still[..., start + POSE_ROTATION.start : start + POSE_ROTATION.stop] = matrix_to_rot6d(
+                torch.eye(3, dtype=row.dtype, device=row.device)
+            )
+        return still
+
     def absolute(self, actions: Tensor, state: Tensor) -> Tensor:
         """The inverse of `relative`."""
         absolute = to_absolute_actions(actions, state, self._additive_mask(actions.shape[-1]))
