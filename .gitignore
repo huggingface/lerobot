@@ -177,3 +177,21 @@ outputs/
 !/configs/DualArmLab/so101_follower_fk.urdf
 *.xml
 *.part
+
+# Personal C01 measurements and calibration results stay local.
+dualarmlab-calibration/
+**/C01/
+top_intrinsics.yaml
+top_to_base.yaml
+validation.csv
+validation_input.csv
+validation_summary.yaml
+base_points.csv
+wrist_intrinsics.yaml
+wrist_to_tool.yaml
+top_to_board.yaml
+T_camera_board.yaml
+wrist_to_board_snapshot.yaml
+wrist_aim_*.yaml
+camera_ports.yaml
+/图片/

@@ -25,8 +25,8 @@ else:
     from motion_report import report_paths, write_reports
 
 
-def _new_file(source: str = "teleop") -> TextIO:
-    directory = Path.home() / "dualarmlab-logs" / source
+def _new_file(source: str = "teleop", directory: Path | None = None) -> TextIO:
+    directory = directory or Path.home() / "dualarmlab-logs" / source
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d_%H-%M-%S_%f")
     index = 0
@@ -45,10 +45,11 @@ def _new_file(source: str = "teleop") -> TextIO:
 class MotionLog:
     """Queue immutable snapshots without waiting on disk in the control loop."""
 
-    def __init__(self, source: str = "teleop") -> None:
+    def __init__(self, source: str = "teleop", *, directory: Path | None = None) -> None:
         if source not in ("teleop", "replay", "rollout"):
             raise ValueError("未知运动日志来源")
         self.source = source
+        self.directory = directory
         self._queue: Queue[dict[str, object] | None] = Queue(maxsize=512)
         self._started = time.monotonic()
         self._previous: float | None = None
@@ -94,7 +95,7 @@ class MotionLog:
     @contextmanager
     def session(self) -> Iterator["MotionLog"]:
         """Open before connecting, drain only after the caller has released the arms."""
-        stream = _new_file(self.source)
+        stream = _new_file(self.source) if self.directory is None else _new_file(self.source, self.directory)
         try:
             print(f"本机运动日志  {stream.name}", flush=True)
             worker = Thread(target=self._write, args=(stream,), name="motion-log", daemon=True)

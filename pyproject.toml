@@ -474,6 +474,8 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+# Project package name follows the existing DualArmLab namespace.
+"scripts/DualArmLab/calibration/{__init__,__main__}.py" = ["N999"]
 "__init__.py" = ["F401", "F403", "E402", "D104"]
 # N803: Triton kernels name their constexpr arguments in upper case by convention
 "src/lerobot/policies/praxis/praxis_core/kernels/*.py" = ["N803"]
@@ -549,6 +551,7 @@ skips = ["B101", "B311", "B404", "B603", "B615"]
 [tool.typos]
 default.extend-words = { trak = "trak", nd = "nd", dout = "dout" }
 default.extend-ignore-re = [
+    "\\b(?:solvePnP|PnP)\\b",  # OpenCV perspective-n-point calibration terminology.
     "(?Rm)^.*(#|//)\\s*spellchecker:disable-line$",                      # spellchecker:disable-line
     "(?s)(#|//)\\s*spellchecker:off.*?\\n\\s*(#|//)\\s*spellchecker:on", # spellchecker:<on|off>
 ]

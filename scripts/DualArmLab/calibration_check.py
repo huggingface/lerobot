@@ -19,10 +19,10 @@ import numpy as np
 
 if TYPE_CHECKING or __package__:
     from .geometry import BASE, VERSION, fit_board
-    from .vision_calibration import DEFAULT_DIR, IMAGE_WH, TARGETS, TopCalibration, load_wrist
+    from .vision_calibration import DEFAULT_DIR, IMAGE_WH, TARGETS, TopCalibration, image_size, load_wrist
 else:
     from geometry import BASE, VERSION, fit_board
-    from vision_calibration import DEFAULT_DIR, IMAGE_WH, TARGETS, TopCalibration, load_wrist
+    from vision_calibration import DEFAULT_DIR, IMAGE_WH, TARGETS, TopCalibration, image_size, load_wrist
 
 REFERENCE = "vision_vs_reference"
 PAIR = "vision_vs_probe"
@@ -112,7 +112,9 @@ def board_report(path: Path) -> Report:
     }
 
 
-def _measurement(row: dict[str, str], camera: TopCalibration) -> Report:
+def _measurement(row: dict[str, str], camera: TopCalibration, image_wh: tuple[int, int]) -> Report:
+    if "source" in row and _field(row, "source") != camera.intrinsics.source:
+        raise ValueError("独立验证点的实测或合成来源不匹配")
     if _field(row, "calibration_id") != camera.intrinsics.calibration_id:
         raise ValueError("独立验证点的 calibration_id 不匹配")
     group = _field(row, "height_group")
@@ -124,7 +126,11 @@ def _measurement(row: dict[str, str], camera: TopCalibration) -> Report:
     repeat = int(row["repeat"])
     height = _number(row, "plane_height_above_table_mm")
     pixel = [_number(row, "u_px"), _number(row, "v_px")]
-    vision: np.ndarray = camera.pixel_to_base(pixel, height_mm=height, image_wh=IMAGE_WH) * 1000
+    if "image_width" in row or "image_height" in row:
+        raw = [_field(row, key) for key in ("image_width", "image_height")]
+        if not all(n.isdecimal() for n in raw) or (int(raw[0]), int(raw[1])) != image_wh:
+            raise ValueError("验证图宽高与批次声明不一致")
+    vision: np.ndarray = camera.pixel_to_base(pixel, height_mm=height, image_wh=image_wh) * 1000
     errors: dict[str, np.ndarray] = {}
     reference = None
     if _present(row, "reference"):
@@ -190,13 +196,13 @@ def _summary(rows: list[Report]) -> Report:
     }
 
 
-def validate_points(camera: TopCalibration, path: Path) -> Report:
+def validate_points(camera: TopCalibration, path: Path, *, image_wh: tuple[int, int] = IMAGE_WH) -> Report:
     seen: set[tuple[str, str, int]] = set()
     rows: list[Report] = []
     by_group: dict[str, list[Report]] = defaultdict(list)
     for line_no, raw in _rows(path):
         try:
-            row = _measurement(raw, camera)
+            row = _measurement(raw, camera, image_wh)
         except ValueError as exc:
             raise ValueError(f"{path.name} 第 {line_no} 行。{exc}") from exc
         group = row["height_group"]
@@ -219,19 +225,31 @@ def validate_points(camera: TopCalibration, path: Path) -> Report:
 
 
 def camera_report(
-    directory: Path, pixel: list[float] | None, height: float | None, validation: Path | None
+    directory: Path,
+    pixel: list[float] | None,
+    height: float | None,
+    validation: Path | None,
+    *,
+    image_wh: tuple[int, int] | None = None,
 ) -> Report:
     if (height is None) != (pixel is None):
         raise ValueError("--pixel 与 --height-mm 需同时指定")
     directory = directory.expanduser()
     camera = TopCalibration.load(directory)
     intr = camera.intrinsics
+    default = directory / "validation.csv"
+    has_pixels = pixel is not None or validation is not None or default.exists()
+    if has_pixels and image_wh is None and intr.image_wh != IMAGE_WH:
+        raise ValueError("非默认模式的像素或验证批次须提供 --image-wh 宽 高，使用原图尺寸")
+    wh = image_size(image_wh) if image_wh is not None else intr.image_wh
+    if wh != intr.image_wh:
+        raise ValueError(f"原图宽高与标定不符，应为 {intr.image_wh}")
     result: Report = {
         "version": VERSION,
         "calibration_id": intr.calibration_id,
         "camera_id": intr.camera_id,
         "source": intr.source,
-        "image_wh": list(IMAGE_WH),
+        "image_wh": list(intr.image_wh),
         "base_frame": BASE,
         "length_unit": "m",
         "workspace_checked": camera.workspace_xy_m is not None,
@@ -242,11 +260,10 @@ def camera_report(
         wrist, _ = load_wrist(directory, camera)
         result["wrist"] = wrist.camera_id
     if pixel is not None and height is not None:
-        point = camera.pixel_to_base(pixel, height_mm=height, image_wh=IMAGE_WH)
+        point = camera.pixel_to_base(pixel, height_mm=height, image_wh=wh)
         result.update(pixel_uv=pixel, height_mm=height, point_base_m=point.tolist())
-    default = directory / "validation.csv"
     if validation is not None or default.exists():
-        result["validation"] = validate_points(camera, validation or default)
+        result["validation"] = validate_points(camera, validation or default, image_wh=wh)
     return result
 
 
@@ -285,14 +302,22 @@ def run(args: argparse.Namespace) -> None:
     limit = args.max_error_mm
     if limit is not None and (not math.isfinite(limit) or limit <= 0):
         raise ValueError("--max-error-mm 必须为正的有限值")
+    raw_size = getattr(args, "image_wh", None)
+    wh = image_size(raw_size) if raw_size is not None else None
     if args.board_pairs:
-        if args.calibration_dir or args.validation or args.pixel or args.height_mm is not None:
+        if (
+            args.calibration_dir
+            or args.validation
+            or args.pixel
+            or args.height_mm is not None
+            or wh is not None
+        ):
             raise ValueError("--board-pairs 为独立拟合模式，不能同时读取主摄文件或像素")
         result = board_report(args.board_pairs)
         maximum = result["fit"]["max_mm"]
     else:
         directory = (args.calibration_dir or DEFAULT_DIR).expanduser()
-        result = camera_report(directory, args.pixel, args.height_mm, args.validation)
+        result = camera_report(directory, args.pixel, args.height_mm, args.validation, image_wh=wh)
         if limit is not None and not result["validation"]:
             raise ValueError("未提供验证数据，无法检查 --max-error-mm")
         maximum = max(

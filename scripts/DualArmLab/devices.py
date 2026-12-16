@@ -23,11 +23,13 @@ from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, ROBOTS, TELEOPERATORS
 
 if TYPE_CHECKING or __package__:
+    from .calibration.cameras import local_camera_paths
     from .interface import SO101_CONFIG
     from .joints import joint_label, joint_values
     from .motion_log import MotionLog
     from .teleop_guard import MAX_FPS, read_feedback, read_status, reserve_port, run_pair
 else:
+    from calibration.cameras import local_camera_paths
     from interface import SO101_CONFIG
     from joints import joint_label, joint_values
     from motion_log import MotionLog
@@ -98,8 +100,12 @@ def check(cfg: RecordConfig) -> None:
         target = port.resolve() if port.is_char_device() else "未接入"
         print(f"{role}  {arm.device.id}  {port} -> {target}")
         print(f"  校准文件 {'已存在' if file.is_file() else '未生成'}  {file}")
+    ports = local_camera_paths()
     for name, cam in cfg.robot.cameras.items():
-        path = Path(cam.index_or_path)
+        if ports and name not in ports:
+            print(f"{name}  本机单摄配置中未启用")
+            continue
+        path = Path(ports[name] if ports else cam.index_or_path)
         print(f"{name}  {path} -> {path.resolve() if path.is_char_device() else '未接入'}")
         print(f"  请求 {cam.width}x{cam.height} {cam.fourcc} {cam.fps} FPS")
     print(f"试录数据集 {cfg.dataset.repo_id}  任务 {cfg.dataset.single_task}")

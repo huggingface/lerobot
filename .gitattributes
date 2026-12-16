@@ -19,3 +19,6 @@
 *.json !text !filter !merge !diff
 tests/artifacts/cameras/*.png filter=lfs diff=lfs merge=lfs -text
 *.bag filter=lfs diff=lfs merge=lfs -text
+
+# Keep the printable calibration target as an opaque PDF asset.
+docs/DualArmLab/assets/C01_five_rings_aruco_A4.pdf binary

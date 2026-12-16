@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "board_id": "C01_five_rings_aruco_v1",
+  "units": "mm",
+  "origin": "Q03",
+  "axes": {
+    "x": "printed right",
+    "y": "printed up",
+    "z": "out of printed face"
+  },
+  "point_ids": [
+    "Q01",
+    "Q02",
+    "Q03",
+    "Q04",
+    "Q05"
+  ],
+  "points_mm": [
+    [
+      -22.0,
+      38.1051177665153,
+      0.0
+    ],
+    [
+      22.0,
+      38.1051177665153,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      -22.0,
+      -38.1051177665153,
+      0.0
+    ],
+    [
+      22.0,
+      -38.1051177665153,
+      0.0
+    ]
+  ],
+  "ring_centerline_radii_mm": [
+    7,
+    12,
+    17
+  ],
+  "stroke_mm": 2,
+  "cross_span_mm": 8,
+  "cross_stroke_mm": 1,
+  "marker": {
+    "type": "aruco",
+    "dictionary": "DICT_4X4_50",
+    "id": 7,
+    "side_mm": 16.0,
+    "quiet_zone_minimum_mm": 4,
+    "page_top_left_mm": [
+      79.0,
+      5.0
+    ],
+    "center_xy_mm": [
+      -36.5,
+      67.25
+    ],
+    "corners_xy_mm": [
+      [
+        -44.5,
+        75.25
+      ],
+      [
+        -28.5,
+        75.25
+      ],
+      [
+        -28.5,
+        59.25
+      ],
+      [
+        -44.5,
+        59.25
+      ]
+    ],
+    "corner_order": "canonical top-left, top-right, bottom-right, bottom-left",
+    "bits_with_border": [
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        1,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        1,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        1,
+        1,
+        1,
+        1,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        1,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    ],
+    "purpose": "orientation and point-order hints only"
+  },
+  "page_origin_mm": [
+    123.5,
+    80.25
+  ],
+  "page_size_mm": [
+    210,
+    297
+  ]
+}

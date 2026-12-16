@@ -38,8 +38,10 @@ if TYPE_CHECKING or _av_available:
     import av
 
 if TYPE_CHECKING or __package__:
+    from .calibration.cameras import local_camera_paths
     from .interface import SO101_CONFIG
 else:
+    from calibration.cameras import local_camera_paths
     from interface import SO101_CONFIG
 
 if TYPE_CHECKING:
@@ -55,8 +57,13 @@ FRAME_TIMEOUT = 1.0
 
 def camera_specs(path: Path) -> dict[str, OpenCVCameraConfig]:
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))["robot"]["cameras"]
+    ports = local_camera_paths() if path == CONFIG else {}
+    if ports and set(ports) != set(VIEWS):
+        raise ValueError("当前为单摄测试模式，双摄录像需要分别绑定主摄和腕摄")
     specs = {}
     for key, label in VIEWS.items():
+        if ports:
+            raw[key]["index_or_path"] = ports[key]
         spec = draccus.decode(CameraConfig, raw[key])
         if not isinstance(spec, OpenCVCameraConfig) or not isinstance(spec.index_or_path, Path):
             raise ValueError(f"{label} 需要 OpenCV 和固定的 V4L2 设备路径")

@@ -51,6 +51,7 @@ def test_no_launch_on_capture_failure(monkeypatch: pytest.MonkeyPatch, status: l
 
 
 def test_resolve_configured_roles(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(recorder, "local_camera_paths", lambda: {})
     monkeypatch.setattr(Path, "is_char_device", lambda path: True)
     monkeypatch.setattr(
         Path, "resolve", lambda path: Path("/dev/video12" if "Sonix" in path.name else "/dev/video4")
@@ -232,3 +233,18 @@ def test_legacy_video_timing_and_invalid_rows(tmp_path: Path, capsys: pytest.Cap
     timing.write_text(original + "腕摄,2,0.01,\n")
     with pytest.raises(ValueError, match="倒序"):
         video_stats.report(tmp_path)
+
+
+def test_video_local_camera_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    top = "/dev/v4l/by-path/test-top-video-index0"
+    wrist = "/dev/v4l/by-path/test-wrist-video-index0"
+    monkeypatch.setattr(recorder, "local_camera_paths", lambda: {"wrist": wrist})
+    with pytest.raises(ValueError, match="单摄"):
+        recorder.camera_specs(recorder.CONFIG)
+    monkeypatch.setattr(recorder, "local_camera_paths", lambda: {"wrist": wrist, "top": top})
+    monkeypatch.setattr(Path, "is_char_device", lambda path: True)
+    monkeypatch.setattr(
+        Path, "resolve", lambda path: Path({wrist: "/dev/video0", top: "/dev/video2"}[str(path)])
+    )
+    specs = recorder.camera_specs(recorder.CONFIG)
+    assert specs["wrist"].index_or_path == 0 and specs["top"].index_or_path == 2
