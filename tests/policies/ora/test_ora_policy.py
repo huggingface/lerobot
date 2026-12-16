@@ -31,7 +31,7 @@ from lerobot.policies.ora import (  # noqa: E402
     modeling_ora,  # noqa: E402
 )
 from lerobot.policies.ora.action_codec_ora import OraActionCodec, save_ora_codec  # noqa: E402
-from lerobot.policies.ora.processor_ora import ORA_ACTION_SLOTS, ORA_LOSS_MASK  # noqa: E402
+from lerobot.policies.ora.processor_ora import ORA_ACTION_SLOTS, ORA_LOSS_MASK, ORA_STEP_TOKENS  # noqa: E402
 from lerobot.processor import PolicyProcessorPipeline  # noqa: E402
 from lerobot.utils.constants import ACTION, MESSAGES_RENDERED, OBS_LANGUAGE_TOKENS, OBS_STATE  # noqa: E402
 
@@ -243,6 +243,45 @@ def test_reasoning_targets_are_supervised_and_masked_history_is_not(assets):
     assert (
         int((token_ids == config.token_ids["action_mask"]).sum()) == 2 * policy.action_codec.tokens_per_chunk
     )
+
+
+def test_a_new_instruction_opens_a_kept_reasoning_turn(assets, monkeypatch):
+    """A task change mid-episode (`/subtask`) is fed as upstream's operator chat: the observation with the new
+    instruction, a forced reasoning reply kept in context, then the action. It also reopens an ended task."""
+    config = make_config(assets, max_text_tokens=4)
+    policy = OraPolicy(config).eval()
+    preprocessor, _ = make_ora_pre_post_processors(config, dataset_stats=STATS)
+    window = window_batch(config, batch_size=1)
+    fed = []
+    feed = policy._feed
+
+    def record(session, tokens, *args):
+        fed.append(list(tokens))
+        return feed(session, tokens, *args)
+
+    monkeypatch.setattr(policy, "_feed", record)
+
+    def step(index: int, task: str) -> dict:
+        fed.clear()
+        observation = step_observation(window, index)
+        observation["task"] = [task]
+        batch = preprocessor(observation)
+        policy.predict_action_chunk(batch)
+        return batch
+
+    step(0, "stack the cubes")
+    batch = step(1, "stack the cubes")
+    assert fed[0] == batch[ORA_STEP_TOKENS][0].tolist()
+
+    session = policy._sessions[0]
+    session.done, kept = True, session.kept_length
+    batch = step(2, "put the red cube away")
+    assert fed[0] == batch[OBS_LANGUAGE_TOKENS][0].tolist()
+    assert fed[1][0] == config.token_ids["think"]
+    # Everything before the observation is sent again (the instruction turn and its reply) stays in context.
+    resent = fed.index(batch[ORA_STEP_TOKENS][0].tolist())
+    assert session.kept_length == kept + sum(len(tokens) for tokens in fed[:resent])
+    assert not session.done
 
 
 def test_save_reload_and_act_through_the_processors(assets, tmp_path, monkeypatch):

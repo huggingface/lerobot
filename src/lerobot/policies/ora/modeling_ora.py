@@ -58,6 +58,8 @@ from .processor_ora import (
     ORA_LOSS_MASK,
     ORA_POSITION_IDS,
     ORA_PRESERVED,
+    ORA_PROMPT_ATTENTION_MASK,
+    ORA_PROMPT_TOKENS,
     ORA_STEP_ATTENTION_MASK,
     ORA_STEP_IDS,
     ORA_STEP_TOKENS,
@@ -120,6 +122,8 @@ class OraSession:
     kept_length: int = 0  # tokens the full-attention layers keep
     preserved_end: int = 0  # position where the next step starts
     opening: bool = True
+    prompt: list[int] | None = None
+    new_instruction: bool = False  # the prompt changed: the next step opens with the user's new instruction
     done: bool = False
     last_codes: list[int] | None = None
     last_row: Tensor | None = None
@@ -441,9 +445,11 @@ class OraPolicy(PreTrainedPolicy):
         tokens_per_chunk = self.action_codec.tokens_per_chunk
         for turn in range(MAX_REASONING_TURNS):
             tail = [0, 0]  # tokens and positions of this step
-            prompt = opening if session.opening else later
+            instruction = session.new_instruction
+            session.new_instruction = False
+            prompt = opening if session.opening or instruction else later
             logits = self._feed(session, prompt, tail, image_features, grids)
-            if session.opening and config.opening_reasoning:
+            if instruction or (session.opening and config.opening_reasoning):
                 route = token_ids["think"]
             else:
                 allowed = self.allowed_tokens[0 if turn == MAX_REASONING_TURNS - 1 else 1]
@@ -490,6 +496,7 @@ class OraPolicy(PreTrainedPolicy):
         opening, later = batch[OBS_LANGUAGE_TOKENS], batch[ORA_STEP_TOKENS]
         opening_mask = batch[OBS_LANGUAGE_ATTENTION_MASK].bool()
         later_mask = batch[ORA_STEP_ATTENTION_MASK].bool()
+        prompts, prompt_mask = batch[ORA_PROMPT_TOKENS], batch[ORA_PROMPT_ATTENTION_MASK].bool()
         batch_size = len(opening)
         if len(self._sessions) != batch_size:
             self._sessions = [self._new_session() for _ in range(batch_size)]
@@ -501,6 +508,13 @@ class OraPolicy(PreTrainedPolicy):
         reasoning = []
         for b, session in enumerate(self._sessions):
             before = len(session.reasoning)
+            prompt = prompts[b][prompt_mask[b]].tolist()
+            if session.prompt is not None and prompt != session.prompt:
+                # A new instruction mid-episode, as upstream's operator chat: a user turn with the current
+                # observation and the new text, answered with reasoning that stays in context. It can reopen
+                # a task the model had ended.
+                session.new_instruction, session.done = True, False
+            session.prompt = prompt
             codes = None
             if not session.done:
                 codes = self._act(

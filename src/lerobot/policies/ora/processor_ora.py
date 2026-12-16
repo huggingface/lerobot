@@ -78,6 +78,9 @@ ORA_IMAGE_STEPS = f"{OBS_LANGUAGE}.image_steps"
 # Inference: the user turn of a later step, which carries no task (the opening turn is OBS_LANGUAGE_TOKENS).
 ORA_STEP_TOKENS = f"{OBS_LANGUAGE}.step_tokens"
 ORA_STEP_ATTENTION_MASK = f"{OBS_LANGUAGE}.step_attention_mask"
+# Inference: the opening turn's prompt alone, so the policy sees when the instruction changes mid-episode.
+ORA_PROMPT_TOKENS = f"{OBS_LANGUAGE}.prompt_tokens"
+ORA_PROMPT_ATTENTION_MASK = f"{OBS_LANGUAGE}.prompt_attention_mask"
 
 
 @dataclass
@@ -146,7 +149,7 @@ class OraConversationStep(ProcessorStep):
 
     Inference (state of shape (B, D)): the opening user turn (with the task, or the question of a text query) in
     OBS_LANGUAGE_TOKENS and the user turn of a later step in ORA_STEP_TOKENS, both followed by the assistant
-    header.
+    header, and the prompt alone in ORA_PROMPT_TOKENS.
     """
 
     tokenizer_name: str
@@ -212,6 +215,11 @@ class OraConversationStep(ProcessorStep):
             )
             observation[ORA_STEP_TOKENS] = _pad(later, pad, torch.long)
             observation[ORA_STEP_ATTENTION_MASK] = _pad([[True] * len(t) for t in later], False, torch.bool)
+            prompts = [self._encode(conversations[b][0]) for b in range(batch_size)]
+            observation[ORA_PROMPT_TOKENS] = _pad(prompts, pad, torch.long)
+            observation[ORA_PROMPT_ATTENTION_MASK] = _pad(
+                [[True] * len(t) for t in prompts], False, torch.bool
+            )
 
         new_transition = transition.copy()
         new_transition[TransitionKey.OBSERVATION] = observation
