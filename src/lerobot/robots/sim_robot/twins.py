@@ -217,7 +217,7 @@ class SimMitMotorsBus:
         return dict.fromkeys(self.motor_names, _YAM_CAN_TIMEOUT_TICKS)
 
     def read_states(self) -> Any:
-        from lerobot.robots.yam_follower.mit_control import MotorStates
+        from ..yam_follower.mit_control import MotorStates
 
         self._port.step()
         state = self._port.read_state()
@@ -250,7 +250,7 @@ class SimMitMotorsBus:
 
     def _limp(self, position: np.ndarray) -> None:
         """Command zero gains and torque, as the bus does around enabling and disabling torque."""
-        from lerobot.robots.yam_follower.mit_control import MitCommand
+        from ..yam_follower.mit_control import MitCommand
 
         for motor, value in zip(self.motor_names, position, strict=True):
             self.send_mit(motor, MitCommand(float(value), 0.0, 0.0, 0.0, 0.0))
@@ -296,7 +296,7 @@ class SimG1Subscriber:
         pass
 
     def Read(self) -> Any:  # noqa: N802
-        from lerobot.robots.unitree_g1.unitree_sdk2_socket import LowStateMsg
+        from ..unitree_g1.unitree_sdk2_socket import LowStateMsg
 
         self._port.step()
         state = self._port.read_state()

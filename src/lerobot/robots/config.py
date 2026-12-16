@@ -21,7 +21,7 @@ import draccus
 from draccus.choice_types import ChoiceType
 
 if TYPE_CHECKING:
-    from lerobot.envs.configs import EnvConfig
+    from lerobot.envs import EnvConfig
 
 
 def _embeds_robot(config_class: type) -> bool:
@@ -44,7 +44,7 @@ class _SimulatedEnvChoices(ChoiceType):
 
     @classmethod
     def get_known_choices(cls) -> dict[str, Any]:
-        from lerobot.envs.configs import EnvConfig
+        from lerobot.envs import EnvConfig
 
         return {name: c for name, c in EnvConfig.get_known_choices().items() if not _embeds_robot(c)}
 
@@ -54,7 +54,7 @@ class _SimulatedEnvChoices(ChoiceType):
 
     @classmethod
     def get_choice_name(cls, subcls: type) -> str:
-        from lerobot.envs.configs import EnvConfig
+        from lerobot.envs import EnvConfig
 
         return EnvConfig.get_choice_name(subcls)
 

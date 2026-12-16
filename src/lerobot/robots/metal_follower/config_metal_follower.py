@@ -184,6 +184,8 @@ class MetalFollowerRobotConfig(RobotConfig, MetalFollowerConfig):
             Robot identifier.
         calibration_dir (`pathlib.Path | None`, *optional*):
             Unused: Metal has no calibration file.
+        env (`EnvConfig | None`, *optional*):
+            Sim env to run the robot in instead of the hardware (`--robot.env.type=...`).
     """
 
     def __post_init__(self) -> None:

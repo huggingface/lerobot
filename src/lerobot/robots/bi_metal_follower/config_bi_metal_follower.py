@@ -34,6 +34,8 @@ class BiMetalFollowerConfig(RobotConfig):
             Robot identifier; each arm gets it with a `_left` or `_right` suffix.
         calibration_dir (`pathlib.Path | None`, *optional*):
             Unused: Metal has no calibration file.
+        env (`EnvConfig | None`, *optional*):
+            Sim env to run the robot in instead of the hardware (`--robot.env.type=...`).
         left_arm_config (`MetalFollowerConfig`):
             Settings of the left arm.
         right_arm_config (`MetalFollowerConfig`):
