@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 from lerobot.cameras import CameraConfig
 
-from ..config import RobotConfig
+from ..config import RobotConfig, hardware_address
 
 LEFT_DEFAULT_JOINTS_LIMITS: dict[str, tuple[float, float]] = {
     "joint_1": (-75.0, 75.0),
@@ -50,7 +50,7 @@ class OpenArmFollowerConfigBase:
     # CAN interfaces - one per arm
     # arm CAN interface (e.g., "can1")
     # Linux: "can0", "can1", etc.
-    port: str
+    port: str | None = hardware_address()
 
     # side of the arm: "left" or "right". If "None" default values will be used
     side: str | None = None

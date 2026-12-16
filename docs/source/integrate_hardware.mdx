@@ -48,13 +48,13 @@ from dataclasses import dataclass, field
 
 from lerobot.cameras import CameraConfig
 from lerobot.cameras.opencv import OpenCVCameraConfig
-from lerobot.robots import RobotConfig
+from lerobot.robots import RobotConfig, hardware_address
 
 
 @RobotConfig.register_subclass("my_cool_robot")
 @dataclass
 class MyCoolRobotConfig(RobotConfig):
-    port: str
+    port: str | None = hardware_address()
     cameras: dict[str, CameraConfig] = field(
         default_factory=lambda: {
             "cam_1": OpenCVCameraConfig(
@@ -67,6 +67,8 @@ class MyCoolRobotConfig(RobotConfig):
     )
 ```
 <!-- prettier-ignore-end -->
+
+`hardware_address()` declares a setting only the hardware needs, here the port of the motor bus. `make_robot_from_config` refuses to build the real robot while it is unset, and a simulated robot runs without it (see [Run Your Robot in Simulation](#run-your-robot-in-simulation)).
 
 [Cameras tutorial](./cameras) to understand how to detect and add your camera.
 
@@ -349,6 +351,67 @@ Remote rollout checks this driver capability automatically; no additional hold-m
 
 These declarations reflect the driver command contract, not physical validation of every embodiment or controller configuration. The generic `Robot` default remains false. Capability checks do not establish checkpoint compatibility, controller tuning, load support or hardware health.
 
+## Run Your Robot in Simulation
+
+A robot runs in a simulator with `--robot.type=my_cool_robot --robot.env.*` (see [Simulation](./simulation)). LeRobot builds your robot class, then replaces its transport with a simulated twin that reads the simulator's state and writes its action. Your robot's code runs unchanged, with its features, unit conversions and limits. For that, your robot must:
+
+- **Use a transport that has a twin.** LeRobot has twins for these:
+  - `SerialMotorsBus` (Feetech and Dynamixel): `Present_Position` and `Present_Velocity` reads come from the simulator, `Goal_Position` and `Goal_Velocity` writes go to it, as `<motor>.pos` and `<motor>.vel` in the bus's normalized units. Setup calls (`configure_motors`, torque) do nothing and the bus counts as calibrated.
+  - `DamiaoMotorsBus` (MIT mode): the state is `<motor>.pos`, `.vel` and `.torque`, in degrees as the bus speaks. Each MIT command sets `<motor>.pos`, `.vel`, `.kp`, `.kd` and `.tau`, the feedforward torque. The simulator applies them as the motor's driver does.
+  - MotorBridge's `Controller` (CAN motors): the state is `<motor>.pos`, `.vel` and `.torque`, in radians in the motor's frame. `<motor>.mode` is the motor's control mode as MotorBridge numbers it, 0 with torque off. MIT commands set `.pos`, `.vel`, `.kp`, `.kd` and `.tau`, POS_VEL commands `.pos` and `.vlim`, FORCE_POS commands `.pos`, `.vlim` and `.ratio`. The motors take the names of your robot's `motor_names`, in the order you add them.
+
+  Another transport, such as your vendor's SDK client, needs a twin you write (see [Write a twin for your transport](#write-a-twin-for-your-transport)).
+
+- **Hold the transport from `__init__`**, as an attribute of the robot, of a list or dict it holds, or of an object it holds from LeRobot or from your robot's own package. A transport you open in `connect()` is held through what opens it: keep the class, function or module as an attribute in `__init__`, and open the transport with it in `connect()`:
+
+  ```python
+  def __init__(self, config):
+      ...
+      self._Controller = Controller  # the simulated robot swaps it
+
+  def connect(self, calibrate=True):
+      self.bus = self._Controller(channel=self.config.port)
+  ```
+
+- **Declare its hardware addresses with `hardware_address()`**, such as `port: str | None = hardware_address()`. A simulated robot runs without them, so you don't pass a placeholder port.
+- **Leave `cameras` empty in simulation.** The simulator provides the camera frames.
+
+The simulator must declare your robot's `name` as its robot type and use your bus's names and units. A robot that holds other robots, such as a bimanual robot with `left_arm` and `right_arm`, has its names under the prefix it gives each of them: the left arm's `shoulder_pan.pos` is the simulator's `left_shoulder_pan.pos`. A robot that needs a calibration to connect needs one in simulation too: the simulator declares the calibration of the robot it simulates (`calibration` in its [`sim_settings`](./envhub#sim_settings)), otherwise your robot reads its calibration file as on hardware. A robot whose transport has no twin is refused: write one, or run its simulator with `--robot.type=sim` instead.
+
+### Write a twin for your transport
+
+A twin has the interface your robot uses of its transport, and reads and writes the simulator instead. Write it in a `sim.py` module next to the module that defines your robot class, and register it there with `register_twin`. LeRobot imports that module only when your robot runs in simulation, so hardware runs never load it. This works the same for a robot in LeRobot and for a [plugin](#the-4-core-conventions). For a robot that holds its vendor SDK's `Client` class and opens it in `connect()`:
+
+```python
+# my_cool_robot/sim.py
+from lerobot.robots.sim_robot import register_twin
+
+
+class SimClient:
+    """The SDK's client in a simulator: it reads the simulator's state and writes its action."""
+
+    def __init__(self, port, address):
+        self._port = port
+
+    def read(self):
+        return self._port.read_state()
+
+    def write(self, values):
+        self._port.write_command(values)
+
+
+# The twin replaces the `Client` class the robot holds: the robot opens a `SimClient` in `connect()`.
+register_twin("my_sdk.Client", lambda client_class, port, robot: lambda address: SimClient(port, address))
+```
+
+`register_twin` takes:
+
+- **The transport's qualified name:** a class, which covers its subclasses and their instances, a function or a module. For a transport that only means something to your robot, such as the `requests` module it calls its server with, name your robot class and the attribute that holds it: `my_cool_robot.my_cool_robot.MyCoolRobot._http`.
+- **A function that builds the twin** from the transport your robot holds, your robot's port and the object that holds the transport. The twin replaces the transport in that object.
+- **`steps_on_action=False`** when your robot runs its own control loop. The twin then advances the simulator from that loop with `port.step()`, as the loop polls the hardware. Otherwise the simulator steps once per `send_action`.
+
+The port is what the twin sees of the simulator: `read_state()` returns its latest state as `<name>: value`, `write_command(values)` sets part of its action until written again, `step()` advances it by one step, and `fps` is its rate. For a robot held by another, such as one arm of a bimanual robot, the port reads and writes the arm's own names, without its prefix. The twins in LeRobot are examples: those of the shared motor buses are in `lerobot/robots/sim_robot/motor_twins.py`, and the others in the `sim.py` of their robot's package, such as the EarthRover's HTTP calls, Asimov's SDK client, the YAM's CAN bus and the G1's message channels.
+
 ## Adding a Teleoperator
 
 For implementing teleoperation devices, we also provide a [`Teleoperator`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/teleoperators/teleoperator.py) base class. This class is very similar to the `Robot` base class and also doesn't assume anything on form factor.
@@ -395,6 +458,8 @@ The recommended and simplest structure is to place them in separate, clearly nam
 #### 4\. Expose Classes in `__init__.py`
 
 Your package's `__init__.py` file should import and expose both the configuration and the device classes, making them easily accessible.
+
+A robot plugin can also run in simulation. If its transport has no twin in LeRobot, add a `sim.py` that registers one (see [Write a twin for your transport](#write-a-twin-for-your-transport)).
 
 ### Putting It All Together: A Complete Example
 

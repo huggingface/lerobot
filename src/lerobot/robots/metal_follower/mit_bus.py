@@ -92,7 +92,7 @@ class MetalMotorsBus:
     motor_names: tuple[str, ...] = MOTOR_NAMES
 
     def __init__(
-        self, port: str, feedback_timeout_s: float, hold_kp: np.ndarray, hold_kd: np.ndarray
+        self, port: str | None, feedback_timeout_s: float, hold_kp: np.ndarray, hold_kd: np.ndarray
     ) -> None:
         self.port = port
         self.feedback_timeout_s = feedback_timeout_s

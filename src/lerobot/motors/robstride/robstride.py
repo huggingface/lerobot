@@ -109,7 +109,7 @@ class RobstrideMotorsBus(MotorsBusBase):
         """
         require_package("python-can", extra="robstride", import_name="can")
         super().__init__(port, motors, calibration)
-        self.port = port
+        self.port: str = port
         self.can_interface = can_interface
         self.use_can_fd = use_can_fd
         self.bitrate = bitrate

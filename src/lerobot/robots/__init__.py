@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .config import RobotConfig
+from .config import RobotConfig, hardware_address
 from .robot import Robot
 from .utils import check_control_rate, episode_ended, make_robot_from_config, start_episode
 
@@ -27,6 +27,7 @@ __all__ = [
     "Robot",
     "RobotConfig",
     "check_control_rate",
+    "hardware_address",
     "episode_ended",
     "make_robot_from_config",
     "start_episode",

@@ -41,11 +41,6 @@ from .g1_utils import (
 )
 
 if TYPE_CHECKING or _unitree_sdk_available:
-    from unitree_sdk2py.core.channel import (
-        ChannelFactoryInitialize as _SDKChannelFactoryInitialize,
-        ChannelPublisher as _SDKChannelPublisher,
-        ChannelSubscriber as _SDKChannelSubscriber,
-    )
     from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowCmd_
     from unitree_sdk2py.idl.unitree_hg.msg.dds_ import (
         LowCmd_ as hg_LowCmd,
@@ -53,16 +48,10 @@ if TYPE_CHECKING or _unitree_sdk_available:
     )
     from unitree_sdk2py.utils.crc import CRC
 else:
-    _SDKChannelFactoryInitialize = None
-    _SDKChannelPublisher = None
-    _SDKChannelSubscriber = None
     unitree_hg_msg_dds__LowCmd_ = None
     hg_LowCmd = None
     hg_LowState = None
     CRC = None
-
-if TYPE_CHECKING:
-    import gymnasium as gym
 
 logger = logging.getLogger(__name__)
 
@@ -171,25 +160,18 @@ class UnitreeG1(Robot):
         # Initialize cameras config (ZMQ-based) - actual connection in connect()
         self._cameras = make_cameras_from_configs(config.cameras)
 
-        # Import channel classes based on mode
-        if config.is_simulation:
-            self._ChannelFactoryInitialize = _SDKChannelFactoryInitialize
-            self._ChannelPublisher = _SDKChannelPublisher
-            self._ChannelSubscriber = _SDKChannelSubscriber
-        else:
-            from .unitree_sdk2_socket import (
-                ChannelFactoryInitialize,
-                ChannelPublisher,
-                ChannelSubscriber,
-            )
+        # The transport to the robot's ZMQ bridge (run_g1_server.py on the robot). A sim robot swaps these.
+        from .unitree_sdk2_socket import (
+            ChannelFactoryInitialize,
+            ChannelPublisher,
+            ChannelSubscriber,
+        )
 
-            self._ChannelFactoryInitialize = ChannelFactoryInitialize
-            self._ChannelPublisher = ChannelPublisher
-            self._ChannelSubscriber = ChannelSubscriber
+        self._ChannelFactoryInitialize = ChannelFactoryInitialize
+        self._ChannelPublisher = ChannelPublisher
+        self._ChannelSubscriber = ChannelSubscriber
 
         # Initialize state variables
-        self.sim_env = None
-        self._env_wrapper: dict[str, dict[int, gym.vector.VectorEnv]] | None = None
         self._lowstate = None
         self._lowstate_lock = threading.Lock()
         # Guards the shared lowcmd message: the controller thread, send_action(), reset() and
@@ -222,10 +204,6 @@ class UnitreeG1(Robot):
     def _subscribe_lowstate(self):  # polls robot state @ 250Hz
         while not self._shutdown_event.is_set():
             start_time = time.time()
-
-            # Step simulation if in simulation mode
-            if self.config.is_simulation and self.sim_env is not None:
-                self.sim_env.step()
 
             msg = self.lowstate_subscriber.Read()
             if msg is not None:
@@ -381,19 +359,8 @@ class UnitreeG1(Robot):
         pass
 
     def connect(self, calibrate: bool = True) -> None:  # connect to DDS
-        if self.config.is_simulation and not self.embodiment.supports_simulation:
-            raise NotImplementedError(f"Simulation is not implemented for {self.embodiment.name}")
-
-        # Initialize DDS channel and simulation environment
-        if self.config.is_simulation:
-            from lerobot.envs import make_env
-
-            self._ChannelFactoryInitialize(0, "lo")
-            self._env_wrapper = make_env(self.config.sim_env)
-            # Extract the actual gym env from the dict structure
-            self.sim_env = self._env_wrapper["hub_env"][0].envs[0]
-        else:
-            self._ChannelFactoryInitialize(0, config=self.config)
+        self._shutdown_event.clear()
+        self._ChannelFactoryInitialize(0, config=self.config)
 
         # Initialize direct motor control interface
         self.lowcmd_publisher = self._ChannelPublisher(kTopicLowCommand_Debug, hg_LowCmd)
@@ -487,8 +454,7 @@ class UnitreeG1(Robot):
                 logger.warning("Controller thread did not stop cleanly")
 
         # Put robot in passive mode
-        if not self.config.is_simulation:
-            self._send_zero_torque()
+        self._send_zero_torque()
 
         # Wait for subscribe thread to finish
         if self.subscribe_thread is not None:
@@ -496,30 +462,13 @@ class UnitreeG1(Robot):
             if self.subscribe_thread.is_alive():
                 logger.warning("Subscribe thread did not stop cleanly")
 
-        # Close simulation environment
-        if self.config.is_simulation and self.sim_env is not None:
-            try:
-                # Force-kill the image publish subprocess first to avoid long waits
-                if hasattr(self.sim_env, "simulator") and hasattr(self.sim_env.simulator, "sim_env"):
-                    sim_env_inner = self.sim_env.simulator.sim_env
-                    if hasattr(sim_env_inner, "image_publish_process"):
-                        proc = sim_env_inner.image_publish_process
-                        if proc.process and proc.process.is_alive():
-                            logger.info("Force-terminating image publish subprocess...")
-                            proc.stop_event.set()
-                            proc.process.terminate()
-                            proc.process.join(timeout=1)
-                            if proc.process.is_alive():
-                                proc.process.kill()
-                self.sim_env.close()
-            except Exception as e:
-                logger.warning(f"Error closing sim_env: {e}")
-            self.sim_env = None
-            self._env_wrapper = None
-
         # Disconnect cameras
         for cam in self._cameras.values():
             cam.disconnect()
+
+        # Connecting again waits for a fresh state.
+        with self._lowstate_lock:
+            self._lowstate = None
 
     def get_observation(self) -> RobotObservation:
         with self._lowstate_lock:
@@ -620,6 +569,13 @@ class UnitreeG1(Robot):
     def _update_controller_action(self, action: RobotAction) -> None:
         """Forward incoming teleop action values into ``controller_input``; each controller
         reads only the keys it understands."""
+        action = dict(action)
+        # A base velocity, as the keyboard and gamepad base mappings send it (x.vel and y.vel in m/s, theta.vel in
+        # deg/s), adds to the stick command of the locomotion controllers: they walk at (ly, -lx) and turn at -rx.
+        if "x.vel" in action:
+            action["remote.ly"] = action.get("remote.ly", 0.0) + action["x.vel"]
+            action["remote.lx"] = action.get("remote.lx", 0.0) - action["y.vel"]
+            action["remote.rx"] = action.get("remote.rx", 0.0) - np.radians(action["theta.vel"])
         with self._controller_action_lock:
             for key, value in action.items():
                 if isinstance(key, str) and value is not None:
@@ -661,40 +617,34 @@ class UnitreeG1(Robot):
         # Hold control authority for the whole sweep. Otherwise the controller thread keeps
         # publishing its own targets throughout, and the robot is driven by two writers at once.
         with self._control_lock:
-            if self.config.is_simulation and self.sim_env is not None:
-                self.sim_env.reset()
-                self.publish_lowcmd(
-                    {f"{motor.name}.q": float(default_positions[motor.value]) for motor in self.joint_index}
-                )
-            else:
-                total_time = 3.0
-                num_steps = int(total_time / control_dt)
+            total_time = 3.0
+            num_steps = int(total_time / control_dt)
 
-                # get current state
-                obs = self.get_observation()
+            # get current state
+            obs = self.get_observation()
 
-                # record current positions
-                init_dof_pos: np.ndarray = np.zeros(NUM_MOTORS, dtype=np.float32)
+            # record current positions
+            init_dof_pos: np.ndarray = np.zeros(NUM_MOTORS, dtype=np.float32)
+            for motor in self.joint_index:
+                init_dof_pos[motor.value] = obs[f"{motor.name}.q"]
+
+            # Interpolate to default position, ending on it
+            for step in range(num_steps):
+                start_time = time.time()
+
+                alpha = (step + 1) / num_steps
+                action_dict = {}
                 for motor in self.joint_index:
-                    init_dof_pos[motor.value] = obs[f"{motor.name}.q"]
+                    target_pos = default_positions[motor.value]
+                    interp_pos = init_dof_pos[motor.value] * (1 - alpha) + target_pos * alpha
+                    action_dict[f"{motor.name}.q"] = float(interp_pos)
 
-                # Interpolate to default position
-                for step in range(num_steps):
-                    start_time = time.time()
+                self.publish_lowcmd(action_dict)
 
-                    alpha = step / num_steps
-                    action_dict = {}
-                    for motor in self.joint_index:
-                        target_pos = default_positions[motor.value]
-                        interp_pos = init_dof_pos[motor.value] * (1 - alpha) + target_pos * alpha
-                        action_dict[f"{motor.name}.q"] = float(interp_pos)
-
-                    self.publish_lowcmd(action_dict)
-
-                    # Maintain constant control rate
-                    elapsed = time.time() - start_time
-                    sleep_time = max(0, control_dt - elapsed)
-                    time.sleep(sleep_time)
+                # Maintain constant control rate
+                elapsed = time.time() - start_time
+                sleep_time = max(0, control_dt - elapsed)
+                time.sleep(sleep_time)
 
             # Reset controller internal state (gait phase, obs history, etc.) while the thread
             # is still held off, so it cannot half-refill the buffers we are clearing.

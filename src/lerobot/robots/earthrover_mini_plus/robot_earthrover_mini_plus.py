@@ -101,6 +101,8 @@ class EarthRoverMiniPlus(Robot):
         super().__init__(config)
         self.config = config
         self.sdk_base_url = config.sdk_url
+        # The HTTP client of the Frodobots SDK server. A sim robot swaps it.
+        self._http = requests
 
         # Empty cameras dict for compatibility with recording script
         # Cameras are accessed directly via SDK, not through Camera objects
@@ -135,7 +137,7 @@ class EarthRoverMiniPlus(Robot):
 
         # Verify SDK is running and accessible
         try:
-            response = requests.get(f"{self.sdk_base_url}/data", timeout=10.0)
+            response = self._http.get(f"{self.sdk_base_url}/data", timeout=10.0)
             if response.status_code != 200:
                 raise DeviceNotConnectedError(
                     f"Cannot connect to SDK at {self.sdk_base_url}. "
@@ -402,7 +404,7 @@ class EarthRoverMiniPlus(Robot):
 
         # Get front camera
         try:
-            response = requests.get(f"{self.sdk_base_url}/v2/front", timeout=2.0)
+            response = self._http.get(f"{self.sdk_base_url}/v2/front", timeout=2.0)
             if response.status_code == 200:
                 data = response.json()
                 if "front_frame" in data and data["front_frame"]:
@@ -426,7 +428,7 @@ class EarthRoverMiniPlus(Robot):
 
         # Get rear camera
         try:
-            response = requests.get(f"{self.sdk_base_url}/v2/rear", timeout=2.0)
+            response = self._http.get(f"{self.sdk_base_url}/v2/rear", timeout=2.0)
             if response.status_code == 200:
                 data = response.json()
                 if "rear_frame" in data and data["rear_frame"]:
@@ -498,7 +500,7 @@ class EarthRoverMiniPlus(Robot):
             If request fails, returns the last successfully retrieved data (cached).
         """
         try:
-            response = requests.get(f"{self.sdk_base_url}/data", timeout=2.0)
+            response = self._http.get(f"{self.sdk_base_url}/data", timeout=2.0)
             if response.status_code == 200:
                 data = response.json()
                 # Cache the successful data
@@ -551,7 +553,7 @@ class EarthRoverMiniPlus(Robot):
                 }
             }
 
-            response = requests.post(
+            response = self._http.post(
                 f"{self.sdk_base_url}/control",
                 json=payload,
                 timeout=1.0,

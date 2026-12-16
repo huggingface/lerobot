@@ -82,6 +82,8 @@ class Asimov(Robot):
         require_package("menlo-sdk", extra="asimov", import_name="menlo")
         super().__init__(config)
         self.config = config
+        # The Menlo SDK's robot client class, opened in connect(). A sim robot swaps it.
+        self._Robot = menlo.Robot
         self._client: menlo.Robot | None = None
         self.cameras = make_cameras_from_configs(config.cameras)
         self._warned_clamping = False
@@ -132,7 +134,7 @@ class Asimov(Robot):
         if onboard_video:
             livekit = self._onboard_video_credentials()
         state_host = self.config.state_host
-        if state_host is None:
+        if state_host is None and self.config.host is not None:
             state_host = _local_address_for_robot(self.config.host, self.config.command_port)
         logger.info(
             "Asimov telemetry receiver: %s:%s. Set Asimov Manager's udp-state-host to this computer's IP.",
@@ -150,7 +152,7 @@ class Asimov(Robot):
             ),
             livekit=livekit,
         )
-        self._client = menlo.Robot(
+        self._client = self._Robot(
             connection,
             limits=menlo.Limits(
                 vx=self.config.max_linear_velocity,
@@ -188,7 +190,7 @@ class Asimov(Robot):
         if profile.livekit is None:
             raise ValueError("Onboard video requires a Menlo SDK profile with Manager credentials.")
         profile_host = profile.udp.host if profile.udp is not None else None
-        if profile_host is None or not _same_host(profile_host, self.config.host):
+        if profile_host is None or self.config.host is None or not _same_host(profile_host, self.config.host):
             raise ValueError(
                 f"Menlo SDK profile {self.config.sdk_robot!r} is for {profile_host or 'no UDP host'}, "
                 f"not robot.host={self.config.host}: video and control must come from the same robot."

@@ -14,5 +14,6 @@
 
 from .config_sim_robot import SimRobotConfig
 from .sim_robot import SimRobot
+from .twins import SimPort, register_twin
 
-__all__ = ["SimRobot", "SimRobotConfig"]
+__all__ = ["SimPort", "SimRobot", "SimRobotConfig", "register_twin"]

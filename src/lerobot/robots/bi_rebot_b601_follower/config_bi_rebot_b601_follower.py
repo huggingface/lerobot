@@ -27,8 +27,8 @@ from ..rebot_b601_follower import RebotB601FollowerConfig
 class BiRebotB601FollowerConfig(RobotConfig):
     """Configuration class for the bimanual reBot B601 follower robot."""
 
-    left_arm_config: RebotB601FollowerConfig
-    right_arm_config: RebotB601FollowerConfig
+    left_arm_config: RebotB601FollowerConfig = field(default_factory=RebotB601FollowerConfig)
+    right_arm_config: RebotB601FollowerConfig = field(default_factory=RebotB601FollowerConfig)
 
     # Top-level cameras not attached to a specific side. Keys are kept as-is in
     # observations (no `left_`/`right_` prefix). Per-arm cameras (declared on

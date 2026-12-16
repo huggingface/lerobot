@@ -57,7 +57,7 @@ class MotorsBusBase(abc.ABC):
 
     def __init__(
         self,
-        port: str,
+        port: str | None,
         motors: dict[str, Motor],
         calibration: dict[str, MotorCalibration] | None = None,
     ):
@@ -198,7 +198,7 @@ class SerialMotorsBus(MotorsBusBase):
 
     def __init__(
         self,
-        port: str,
+        port: str | None,
         motors: dict[str, Motor],
         calibration: dict[str, MotorCalibration] | None = None,
     ) -> None:
@@ -247,6 +247,8 @@ class SerialMotorsBus(MotorsBusBase):
 
     def _open_bus(self) -> rustypot.Bus:
         """Open rustypot's `Bus` on the port at the default baud rate, with each motor's definition."""
+        if self.port is None:
+            raise OSError("no port is set")
         # LeRobot counts timeouts in milliseconds, rustypot in seconds.
         return rustypot.Bus(self.port, self.default_baudrate, self.default_timeout / 1000, self._definitions)
 

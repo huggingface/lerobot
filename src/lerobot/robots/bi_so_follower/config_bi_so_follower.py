@@ -27,8 +27,8 @@ from ..so_follower import SOFollowerConfig
 class BiSOFollowerConfig(RobotConfig):
     """Configuration class for Bi SO Follower robots."""
 
-    left_arm_config: SOFollowerConfig
-    right_arm_config: SOFollowerConfig
+    left_arm_config: SOFollowerConfig = field(default_factory=SOFollowerConfig)
+    right_arm_config: SOFollowerConfig = field(default_factory=SOFollowerConfig)
 
     # Top-level cameras not attached to a specific side. Keys are kept as-is in
     # observations (no `left_`/`right_` prefix). Per-arm cameras (declared on

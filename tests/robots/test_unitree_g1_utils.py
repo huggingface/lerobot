@@ -28,7 +28,7 @@ import draccus
 import numpy as np
 import pytest
 
-from lerobot.envs.configs import G1EndEffector
+from lerobot.envs.configs import G1EndEffector, UnitreeG1MujocoEnvConfig
 from lerobot.robots import RobotConfig
 from lerobot.robots.unitree_g1.config_unitree_g1 import UnitreeG1Config
 from lerobot.robots.unitree_g1.g1_utils import (
@@ -180,7 +180,7 @@ class TestUnitreeG1Config:
         assert len(cfg.kp) == NUM_MOTORS
         assert len(cfg.kd) == NUM_MOTORS
         assert len(cfg.default_positions) == NUM_MOTORS
-        assert cfg.is_simulation is True
+        assert cfg.env is None  # the real robot
         assert cfg.controller is None
         assert cfg.gravity_compensation is False
 
@@ -206,19 +206,22 @@ class TestUnitreeG1Config:
         cfg = UnitreeG1Config()
         assert cfg.control_dt > 0
 
-    def test_sim_world_is_assembled_from_the_robot_flags(self):
-        cfg = UnitreeG1Config(end_effector="dex3", sim_publish_images=False, sim_camera_port=5600)
-        assert cfg.sim_env.end_effector is G1EndEffector.DEX3
-        assert cfg.sim_env.camera_port == 5600
-        assert cfg.sim_env.publish_images is False
-        assert cfg.sim_env.onscreen is True  # the viewer takes over when nothing is published
+    def test_sim_world_options(self):
+        env = UnitreeG1MujocoEnvConfig(end_effector="dex3", onscreen=True)
+        assert env.end_effector is G1EndEffector.DEX3
+        # The viewer and the offscreen camera renderers can't share the process.
+        assert env.sim_settings()["kwargs"]["make_env_kwargs"] == {
+            "end_effector": "dex3",
+            "onscreen": True,
+            "cameras": [],
+        }
 
     def test_the_robot_still_fits_on_a_command_line(self):
-        """A RobotConfig must not expose an EnvConfig to draccus.
+        """A RobotConfig's env choices must not include an env that embeds a RobotConfig.
 
         The parser builds its whole argument tree up front, descending into every choice of
-        every registry it meets. The `gym_manipulator` env carries a RobotConfig, so an env
-        config reachable from a robot config closes a loop and the walk never ends.
+        every registry it meets. The `gym_manipulator` env carries a RobotConfig, so offering it as
+        `--robot.env` closes a loop and the walk never ends.
         """
 
         @dataclass
@@ -228,7 +231,14 @@ class TestUnitreeG1Config:
         limit = sys.getrecursionlimit()
         sys.setrecursionlimit(300)  # fail in seconds rather than filling memory
         try:
-            cfg = draccus.parse(Wrapper, args=["--robot.type=unitree_g1", "--robot.sim_camera_port=5600"])
+            cfg = draccus.parse(
+                Wrapper,
+                args=[
+                    "--robot.type=unitree_g1",
+                    "--robot.env.type=unitree_g1_mujoco",
+                    "--robot.env.end_effector=dex3",
+                ],
+            )
         finally:
             sys.setrecursionlimit(limit)
-        assert cfg.robot.sim_env.camera_port == 5600
+        assert cfg.robot.env.end_effector is G1EndEffector.DEX3

@@ -43,7 +43,6 @@ def test_g1_29_definition_and_defaults_are_unchanged():
     assert config.kd == [2, 2, 2, 4, 2, 2] * 2 + [5] * 3 + [3, 3, 3, 3, 1.5, 1.5, 1.5] * 2
     assert config.gravity_compensation is False
     assert config.controller is None
-    assert config.is_simulation is True
 
 
 def test_g1_23_sparse_indices_are_not_renumbered():
@@ -133,7 +132,6 @@ def test_g1_23_allows_lower_body_locomotion_controllers(controller):
 def test_embodiment_is_immutable():
     spec = get_g1_embodiment("g1_23")
     assert spec.unsupported_controllers == frozenset({"SonicWholeBodyController"})
-    assert not spec.supports_simulation
     assert not spec.supports_gravity_compensation
     with pytest.raises(dataclasses.FrozenInstanceError):
         spec.name = "g1_29"

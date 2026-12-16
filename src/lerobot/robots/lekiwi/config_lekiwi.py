@@ -18,7 +18,7 @@ from pathlib import Path
 from lerobot.cameras import CameraConfig, Cv2Rotation
 from lerobot.cameras.opencv import OpenCVCameraConfig
 
-from ..config import RobotConfig
+from ..config import RobotConfig, hardware_address
 
 
 def lekiwi_cameras_config() -> dict[str, CameraConfig]:
@@ -86,7 +86,7 @@ class LeKiwiHostConfig:
 @dataclass
 class LeKiwiClientConfig(RobotConfig):
     # Network Configuration
-    remote_ip: str
+    remote_ip: str | None = hardware_address()
     port_zmq_cmd: int = 5555
     port_zmq_observations: int = 5556
 

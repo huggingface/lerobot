@@ -23,6 +23,7 @@ import cv2
 import draccus
 import zmq
 
+from ..utils import make_robot_from_config
 from .config_lekiwi import LeKiwiConfig, LeKiwiHostConfig
 from .lekiwi import LeKiwi
 
@@ -61,10 +62,14 @@ class LeKiwiHost:
 @draccus.wrap()
 def main(cfg: LeKiwiServerConfig) -> None:
     logging.info("Configuring LeKiwi")
-    robot = LeKiwi(cfg.robot)
+    # With `--robot.env.*`, the LeKiwi class runs in that sim env and clients drive it as the real robot.
+    robot = make_robot_from_config(cfg.robot)
 
     logging.info("Connecting LeKiwi")
     robot.connect()
+
+    # Camera images are the observation features with a shape.
+    cam_keys = [key for key, feature in robot.observation_features.items() if isinstance(feature, tuple)]
 
     logging.info("Starting HostAgent")
     host = LeKiwiHost(cfg.host)
@@ -96,14 +101,15 @@ def main(cfg: LeKiwiServerConfig) -> None:
                     f"Command not received for more than {host.watchdog_timeout_ms} milliseconds. Stopping the base."
                 )
                 watchdog_active = True
-                robot.stop_base()
+                # A sim env only moves when an action arrives, so its base has nothing to stop.
+                if isinstance(robot, LeKiwi):
+                    robot.stop_base()
 
             last_observation = robot.get_observation()
 
             # Send one multipart message: a JSON header frame (state + camera
             # order) followed by one raw JPEG frame per camera. Raw JPEG avoids
             # the 33% base64 inflation of embedding binary data in JSON.
-            cam_keys = list(robot.cameras.keys())
             jpeg_frames = []
             for cam_key in cam_keys:
                 ret, jpeg = cv2.imencode(

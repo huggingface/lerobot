@@ -133,7 +133,7 @@ class _YamMotorsBus:
 
     motor_names: tuple[str, ...] = MOTOR_NAMES
 
-    def __init__(self, port: str, feedback_timeout_s: float) -> None:
+    def __init__(self, port: str | None, feedback_timeout_s: float) -> None:
         self.port = port
         self.feedback_timeout_s = feedback_timeout_s
         self.motorbridge_controller: MotorBridgeController | None = None
@@ -428,13 +428,15 @@ class YamFollower(Robot):
 
     @check_if_not_connected
     def prepare_controller(self) -> None:
-        """Load the gravity model and check the initial position, before the controller starts.
+        """Apply the gripper calibration, load the gravity model and check the initial position, before the
+        controller starts.
 
         A bimanual robot calls it for both arms before starting either controller.
 
         Raises:
             ValueError: If a joint is not within `initial_tolerance_deg` of `initial_position_deg`.
         """
+        self.controller.set_gripper_params(_yam_gripper_params(self.config, self.calibration["gripper"]))
         self._load_gravity_model()
         self._check_initial_position(self.controller.read_state().position)
 

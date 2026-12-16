@@ -16,14 +16,14 @@ from dataclasses import dataclass, field
 
 from lerobot.cameras import CameraConfig
 
-from ..config import RobotConfig
+from ..config import RobotConfig, hardware_address
 
 
 @RobotConfig.register_subclass("omx_follower")
 @dataclass
 class OmxFollowerConfig(RobotConfig):
     # Port to connect to the arm
-    port: str
+    port: str | None = hardware_address()
 
     disable_torque_on_disconnect: bool = True
 

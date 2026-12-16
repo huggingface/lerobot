@@ -34,9 +34,11 @@ class BiMetalFollowerConfig(RobotConfig):
             Robot identifier; each arm gets it with a `_left` or `_right` suffix.
         calibration_dir (`pathlib.Path | None`, *optional*):
             Unused: Metal has no calibration file.
-        left_arm_config (`MetalFollowerConfig`):
+        env (`EnvConfig | None`, *optional*):
+            Sim env to run the robot in instead of the hardware (`--robot.env.type=...`).
+        left_arm_config (`MetalFollowerConfig`, *optional*):
             Settings of the left arm.
-        right_arm_config (`MetalFollowerConfig`):
+        right_arm_config (`MetalFollowerConfig`, *optional*):
             Settings of the right arm.
         cameras (`dict[str, CameraConfig]`, *optional*):
             Cameras not attached to an arm. Their keys aren't prefixed, unlike those of per-arm cameras.
@@ -44,11 +46,11 @@ class BiMetalFollowerConfig(RobotConfig):
 
     id: str | None = "bi_metal_follower"
 
-    left_arm_config: MetalFollowerConfig
-    right_arm_config: MetalFollowerConfig
+    left_arm_config: MetalFollowerConfig = field(default_factory=MetalFollowerConfig)
+    right_arm_config: MetalFollowerConfig = field(default_factory=MetalFollowerConfig)
     cameras: dict[str, CameraConfig] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.left_arm_config.port == self.right_arm_config.port:
+        if self.left_arm_config.port is not None and self.left_arm_config.port == self.right_arm_config.port:
             raise ValueError("Metal arms use the same motor IDs and require distinct CAN interfaces")
