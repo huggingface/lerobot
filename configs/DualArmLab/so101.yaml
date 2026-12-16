@@ -1,0 +1,56 @@
+# 用途  DualArmLab 共用的 SO-101 配置，采用本仓库 lerobot-record 的原生字段。
+# 环境  在仓库根目录执行 conda activate dualarmlab
+# 入口  scripts/DualArmLab/so101.py 读取整份配置，torque.py 使用从臂配置。
+# 帮助  python scripts/DualArmLab/so101.py check --help
+# 示例  python scripts/DualArmLab/so101.py check
+# 说明  check 只查看路径和配置，不打开串口或相机。更换设备后核对 port 和 index_or_path。
+# id 决定本机校准文件名，orange 是既有设备标识，与样件颜色无关。port 用控制板序列号区分主从臂。
+teleop:
+  type: so101_leader
+  id: orange_leader
+  port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5CE5121160-if00
+  use_degrees: true
+
+robot:
+  type: so101_follower
+  id: orange_follower
+  port: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5CE5121251-if00
+  use_degrees: true
+  # 原生录制、回放和 ACT 执行时的单步限制，力矩面板也用它检查锁定前的位移。前五轴用度，夹爪用开度百分点。
+  # so101.py 的纯遥操作另读同目录 teleoperate.yaml，不受这里的限步和 dataset.fps 影响。
+  max_relative_target:
+    shoulder_pan: 2.0
+    shoulder_lift: 2.0
+    elbow_flex: 2.0
+    wrist_flex: 2.0
+    wrist_roll: 2.0
+    gripper: 3.0
+  cameras:
+    # 200 万主摄。两台都请求 30 FPS，实际读到的新帧率可能更低。
+    top:
+      type: opencv
+      index_or_path: /dev/v4l/by-id/usb-HD_Camera_Manufacturer_USB_2.0_Camera-video-index0
+      width: 640
+      height: 480
+      fps: 30
+      fourcc: YUYV
+      backend: V4L2
+    # 临时 30 万腕摄。更换后重新核对路径、视角和双路帧率。
+    # 同型号且缺少唯一序列号的相机可按固定插口使用 /dev/v4l/by-path/。
+    wrist:
+      type: opencv
+      index_or_path: /dev/v4l/by-id/usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera-video-index0
+      width: 640
+      height: 480
+      fps: 30
+      fourcc: YUYV
+      backend: V4L2
+
+# 抓取黑色小方块，放入白框内。首轮每集抓放 1 块，视频中的连续 4 块另设批次。
+# 此处的 fps 同时控制原生录制时的动作循环与观测采样，不控制纯遥操作。
+dataset:
+  repo_id: local/pick_black_cube_into_white_bin_trial
+  single_task: "Pick up one small black cube, place it inside the white bin, and withdraw the gripper."
+  fps: 30
+  num_episodes: 1
+  push_to_hub: false

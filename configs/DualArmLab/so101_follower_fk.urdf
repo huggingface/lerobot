@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SO-101 follower. Joint geometry from TheRobotStudio/SO-ARM100, Apache-2.0 (see LICENSE).
+  https://github.com/TheRobotStudio/SO-ARM100/blob/141aea7bcac2744d92998e30268c413202a56f96/Simulation/SO101/so101_new_calib_camera.urdf
+  Adapted from the web-twin follower chain for FK only (m, rad). Fixed tool frame retained.
+  No meshes, inertias, camera or moving jaw. Not a dynamics model or hardware limit table.
+-->
+<robot name="so101_follower_fk">
+  <link name="base_link" />
+  <joint name="shoulder_pan" type="revolute">
+    <parent link="base_link" />
+    <child link="shoulder_link" />
+    <origin xyz="0.0388353 -8.97657e-09 0.0624" rpy="3.14159 4.18253e-17 -3.14159" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.91986" upper="1.91986" velocity="10" effort="10" />
+  </joint>
+  <link name="shoulder_link" />
+  <joint name="shoulder_lift" type="revolute">
+    <parent link="shoulder_link" />
+    <child link="upper_arm_link" />
+    <origin xyz="-0.0303992 -0.0182778 -0.0542" rpy="-1.5708 -1.5708 0" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.74533" upper="1.74533" velocity="10" effort="10" />
+  </joint>
+  <link name="upper_arm_link" />
+  <joint name="elbow_flex" type="revolute">
+    <parent link="upper_arm_link" />
+    <child link="lower_arm_link" />
+    <origin xyz="-0.11257 -0.028 1.73763e-16" rpy="-3.63608e-16 8.74301e-16 1.5708" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.69" upper="1.69" velocity="10" effort="10" />
+  </joint>
+  <link name="lower_arm_link" />
+  <joint name="wrist_flex" type="revolute">
+    <parent link="lower_arm_link" />
+    <child link="wrist_link" />
+    <origin xyz="-0.1349 0.0052 3.62355e-17" rpy="4.02456e-15 8.67362e-16 -1.5708" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.65806" upper="1.65806" velocity="10" effort="10" />
+  </joint>
+  <link name="wrist_link" />
+  <joint name="wrist_roll" type="revolute">
+    <parent link="wrist_link" />
+    <child link="gripper_link" />
+    <origin xyz="5.55112e-17 -0.0611 0.0181" rpy="1.5708 0.0486795 3.14159" />
+    <axis xyz="0 0 1" />
+    <limit lower="-2.74385" upper="2.84121" velocity="10" effort="10" />
+  </joint>
+  <link name="gripper_link" />
+  <joint name="gripper_frame_joint" type="fixed">
+    <parent link="gripper_link" />
+    <child link="gripper_frame_link" />
+    <origin xyz="-0.0079 -0.000218121 -0.0981274" rpy="0 3.14159 0" />
+  </joint>
+  <link name="gripper_frame_link" />
+</robot>

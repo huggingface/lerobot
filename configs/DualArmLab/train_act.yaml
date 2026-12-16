@@ -1,0 +1,19 @@
+# 用途  设置本地 ACT 优化步数、批量、动作块和权重初始化方式。
+# 环境  在仓库根目录执行 conda activate dualarmlab
+# 入口  scripts/DualArmLab/so101.py train 读取本文件。
+# 帮助  python scripts/DualArmLab/so101.py train --help
+# 示例  python scripts/DualArmLab/so101.py train --root ~/data/demo --dry-run
+# 说明  去掉 --dry-run 才训练，训练输出和模型保存在仓库外。
+# 单卡起步值，按实际显存、步速和留出集调整。--root 只指向训练集，验证集和验收集另放。
+device: cuda
+batch_size: 4
+num_workers: 2
+steps: 10000
+save_freq: 2000
+log_freq: 100
+# 每次预测未来 1 秒的 30 个目标，部署时每个策略周期只执行首步并重新观察。
+chunk_size: 30
+n_action_steps: 1
+# 默认离线随机初始化。需要 ImageNet 初始化时改为 ResNet18_Weights.IMAGENET1K_V1，
+# 确保训练机已缓存对应权重或允许 torchvision 下载。
+pretrained_backbone_weights: null

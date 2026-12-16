@@ -1,0 +1,19 @@
+{
+  "name": "web-twin",
+  "version": "1.2.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test.cjs",
+    "test:live": "node test-live.cjs",
+    "build": "python3 build.py"
+  },
+  "keywords": [],
+  "type": "commonjs",
+  "dependencies": {
+    "@mujoco/mujoco": "^4.1.0",
+    "esbuild": "^0.28.2",
+    "playwright": "^1.66.0",
+    "three": "^0.187.0"
+  }
+}
