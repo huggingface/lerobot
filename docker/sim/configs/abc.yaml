@@ -2,9 +2,9 @@
 deployment: abc
 sim:
   type: abc
-  # Empty: the 29 tasks of Ora's ABC suite, one suite each. Clients pick theirs with --env.task.
+  # Empty: every abc_sim task, one suite each. Clients pick theirs with --env.task.
   task: ""
   kwargs:
-    episode_length: null
-    observation_height: 450
-    observation_width: 600
+    episode_length: 3540
+    observation_height: 480
+    observation_width: 640
