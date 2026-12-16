@@ -90,6 +90,9 @@ class SimRobot(Robot):
                 self._env.close()
                 raise
             self.name = self.robot.name
+            # Teleoperators read it to prefix an arm's action on a mobile manipulator (LeKiwi's `arm_`).
+            if hasattr(self.robot, "arm_action_prefix"):
+                self.arm_action_prefix: str = self.robot.arm_action_prefix
         self._camera_names: dict[str, str] = {
             feature.name: feature.name.removeprefix(f"{OBS_IMAGES}.").removeprefix(f"{OBS_STR}.")
             for feature in descriptor.features

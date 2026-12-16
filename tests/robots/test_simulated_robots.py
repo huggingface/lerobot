@@ -14,8 +14,9 @@
 
 """Robot classes run in an env (`--robot.type=<robot> --robot.env.*`), on toy envs that speak their transport."""
 
+import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,9 +24,15 @@ import draccus
 import pytest
 
 from lerobot.envs.configs import HubEnvConfig
+from lerobot.motors import MotorCalibration
 from lerobot.robots import RobotConfig, make_robot_from_config
+from lerobot.robots.bi_so_follower import BiSOFollowerConfig
+from lerobot.robots.lekiwi import LeKiwiConfig
+from lerobot.robots.openarm_follower import OpenArmFollowerConfig
 from lerobot.robots.sim_robot import SimRobot
-from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
+from lerobot.robots.so_follower import SOFollower, SOFollowerConfig, SOFollowerRobotConfig
+from lerobot.robots.yam_follower import YamFollowerConfig
+from lerobot.robots.yam_follower.config_yam_follower import MOTOR_NAMES as YAM_MOTORS
 from tests.mocks.mock_robot import MockRobot, MockRobotConfig
 
 
@@ -214,3 +221,172 @@ def test_unitree_g1_runs_through_its_own_class(tmp_path):
     finally:
         robot.disconnect()
     assert not robot.robot.subscribe_thread.is_alive()
+
+
+# An env that speaks any transport: each step sets every state component to the action component of the same name.
+ECHO_ENV = """
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+
+
+def sim_settings(task, **_):
+    return {"fps": FPS, "state_names": STATE, "action_names": ACTION, "robot_type": ROBOT_TYPE}
+
+
+class Echo(gym.Env):
+    def __init__(self):
+        self.observation_space = spaces.Dict({"agent_pos": spaces.Box(-np.inf, np.inf, (len(STATE),), np.float32)})
+        self.action_space = spaces.Box(-np.inf, np.inf, (len(ACTION),), np.float32)
+        self._max_episode_steps = 10**6
+        self.task = "echo"
+
+    def reset(self, seed=None, **_):
+        self.state = np.array([INIT.get(name, 0.0) for name in STATE])
+        return {"agent_pos": self.state.astype(np.float32)}, {}
+
+    def step(self, action):
+        command = dict(zip(ACTION, np.asarray(action)))
+        self.state = np.array([command.get(name, value) for name, value in zip(STATE, self.state)])
+        return {"agent_pos": self.state.astype(np.float32)}, 0.0, False, False, {}
+
+
+def make_env(n_envs=1, use_async_envs=False, **_):
+    return {"echo": {0: gym.vector.SyncVectorEnv([Echo] * n_envs)}}
+"""
+
+
+def _echo_env(tmp_path, robot_type, state, action, fps=30, init=None) -> HubEnvConfig:
+    header = f"ROBOT_TYPE, STATE, ACTION, FPS, INIT = {robot_type!r}, {state!r}, {action!r}, {fps}, {init or {}!r}\n"
+    path = tmp_path / "env"
+    path.mkdir()
+    (path / "env.py").write_text(header + ECHO_ENV)
+    return HubEnvConfig(hub_path=str(path), trust_remote_code=True)
+
+
+def _names(motors, suffixes, prefix=""):
+    return [f"{prefix}{motor}.{suffix}" for motor in motors for suffix in suffixes]
+
+
+SO_MOTORS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+
+
+def test_each_arm_of_a_bimanual_robot_speaks_its_side_of_the_env(tmp_path):
+    names = _names(SO_MOTORS, ["pos"], "left_") + _names(SO_MOTORS, ["pos"], "right_")
+    config = BiSOFollowerConfig(
+        left_arm_config=SOFollowerConfig(port="unused"),
+        right_arm_config=SOFollowerConfig(port="unused"),
+        calibration_dir=tmp_path,
+        env=_echo_env(tmp_path, "bi_so_follower", names, names),
+    )
+    robot = make_robot_from_config(config)
+    try:
+        robot.connect()
+        action = dict.fromkeys(names, 0.0) | {"left_shoulder_pan.pos": 10.0, "right_elbow_flex.pos": -20.0}
+        robot.send_action(action)
+        observation = robot.get_observation()
+        assert {name: observation[name] for name in names} == pytest.approx(action)
+    finally:
+        robot.disconnect()
+
+
+def test_mobile_base_velocities_go_through_its_wheels(tmp_path):
+    motors = [f"arm_{m}" for m in SO_MOTORS] + ["base_left_wheel", "base_back_wheel", "base_right_wheel"]
+    names = _names(motors, ["pos", "vel"])
+    config = LeKiwiConfig(
+        port="unused", cameras={}, calibration_dir=tmp_path, env=_echo_env(tmp_path, "lekiwi", names, names)
+    )
+    robot = make_robot_from_config(config)
+    try:
+        assert robot.arm_action_prefix == "arm_"
+        robot.connect()
+        action = dict.fromkeys(robot.action_features, 0.0) | {"x.vel": 0.1, "y.vel": 0.05, "theta.vel": 10.0}
+        robot.send_action(action)
+        observation = robot.get_observation()
+        # The robot's own kinematics turn the base velocity into wheel speeds, and the wheel speeds back.
+        assert robot.read_state()["base_left_wheel.vel"] != 0.0
+        assert {k: observation[k] for k in ("x.vel", "y.vel", "theta.vel")} == pytest.approx(
+            {"x.vel": 0.1, "y.vel": 0.05, "theta.vel": 10.0}, abs=0.02
+        )
+    finally:
+        robot.disconnect()
+
+
+def test_mit_motors_receive_the_robot_gains(tmp_path, monkeypatch):
+    monkeypatch.setattr("lerobot.motors.damiao.damiao.require_package", lambda *_, **__: None)
+    motors = list(OpenArmFollowerConfig(port="unused").motor_config)
+    state = _names(motors, ["pos", "vel", "torque"])
+    action = _names(motors, ["pos", "vel", "kp", "kd", "tau"])
+    # The echo env returns the commanded gains as state, so that the test sees what the robot sent.
+    state += _names(motors, ["kp", "kd"])
+    config = OpenArmFollowerConfig(
+        port="unused", calibration_dir=tmp_path, env=_echo_env(tmp_path, "openarm_follower", state, action)
+    )
+    robot = make_robot_from_config(config)
+    try:
+        robot.connect()
+        robot.send_action(dict.fromkeys(robot.action_features, 0.0) | {"joint_1.pos": 3.0})
+        sent = robot.read_state()
+        assert sent["joint_1.pos"] == 3.0
+        assert (sent["joint_1.kp"], sent["joint_1.kd"]) == (config.position_kp[0], config.position_kd[0])
+    finally:
+        robot.disconnect()
+
+
+@pytest.fixture
+def yam(tmp_path, monkeypatch):
+    monkeypatch.setattr("lerobot.robots.yam_follower.yam_follower.require_package", lambda *_, **__: None)
+    gripper = MotorCalibration(id=7, drive_mode=0, homing_offset=0, range_min=6, range_max=350)
+    for robot_id in ("sim_left", "sim_right"):
+        (tmp_path / f"{robot_id}.json").write_text(json.dumps({"gripper": vars(gripper)}))
+    return YamFollowerConfig(port="unused", gravity_compensation=False)
+
+
+def test_two_arms_with_their_own_control_loops_step_the_env_once(tmp_path, yam):
+    from lerobot.robots.bi_yam_follower import BiYamFollowerConfig
+
+    state = _names(YAM_MOTORS, ["pos", "vel", "torque"], "left_") + _names(
+        YAM_MOTORS, ["pos", "vel", "torque"], "right_"
+    )
+    action = _names(YAM_MOTORS, ["pos", "vel", "kp", "kd", "tau"], "left_") + _names(
+        YAM_MOTORS, ["pos", "vel", "kp", "kd", "tau"], "right_"
+    )
+    # Open grippers, within the calibrated stroke.
+    init = {"left_gripper.pos": 0.2, "right_gripper.pos": 0.2}
+    config = BiYamFollowerConfig(
+        left_arm_config=yam,
+        right_arm_config=replace(yam, port="other"),
+        id="sim",
+        calibration_dir=tmp_path,
+        env=_echo_env(tmp_path, "bi_yam_follower", state, action, fps=100, init=init),
+    )
+    robot = make_robot_from_config(config)
+    try:
+        assert not robot.steps_on_action
+        # Each arm's controller reads its own side; the left arm's loop steps the env, the right arm's doesn't.
+        assert (robot.robot.left_arm.bus._port.steps, robot.robot.right_arm.bus._port.steps) == (True, False)
+        robot.connect()
+        action = {name: robot.get_observation()[name] for name in robot.action_features}
+        robot.send_action(action | {"right_joint_1.pos": 2.0})
+        deadline = time.monotonic() + 5
+        while (
+            robot.get_observation()["right_joint_1.pos"] != pytest.approx(2.0) and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert robot.get_observation()["right_joint_1.pos"] == pytest.approx(2.0)
+    finally:
+        robot.disconnect()
+
+
+def test_a_robot_still_needs_its_calibration(tmp_path, yam):
+    from lerobot.robots.yam_follower import YamFollowerRobotConfig
+
+    names = _names(YAM_MOTORS, ["pos", "vel", "torque"])
+    config = YamFollowerRobotConfig(
+        port="unused",
+        id="uncalibrated",
+        calibration_dir=tmp_path,
+        env=_echo_env(tmp_path, "yam_follower", names, names),
+    )
+    with pytest.raises(ValueError, match="calibration in simulation too"):
+        make_robot_from_config(config)
