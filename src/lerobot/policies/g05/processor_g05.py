@@ -19,7 +19,7 @@ import torchvision.transforms.functional as vision_functional
 from huggingface_hub import snapshot_download
 from torch import Tensor
 
-from lerobot.configs.types import FeatureType, NormalizationMode, PipelineFeatureType, PolicyFeature
+from lerobot.configs import FeatureType, NormalizationMode, PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import EnvTransition, RobotObservation, TransitionKey
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
@@ -37,15 +37,13 @@ from lerobot.processor import (
     RenderRuntimeMessagesStep,
     RenderTrainingMessagesStep,
     UnnormalizerProcessorStep,
-    load_pretrained_policy_processors,
-)
-from lerobot.processor.converters import (
     batch_to_transition,
+    load_pretrained_policy_processors,
     policy_action_to_transition,
+    to_relative_actions,
     transition_to_batch,
     transition_to_policy_action,
 )
-from lerobot.processor.relative_action_processor import to_relative_actions
 from lerobot.utils.constants import (
     ACTION,
     MESSAGES_RENDERED,
@@ -77,7 +75,7 @@ from .tokenizer_g05 import (
 )
 
 if TYPE_CHECKING:
-    from lerobot.datasets.recipe import TrainingRecipe
+    from lerobot.datasets import TrainingRecipe
 
 
 def _copy_feature_tree(
@@ -152,28 +150,25 @@ class G05StateFrameTransformStep(_G05JointFrameMixin, ObservationProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="g05_action_frame_transform")
-class G05ActionFrameTransformStep(_G05JointFrameMixin, ProcessorStep):
+class G05ActionFrameTransformStep(_G05JointFrameMixin, PolicyActionProcessorStep):
     """Move actions between the physical-arm frame and the checkpoint frame.
 
     ``inverse=True`` undoes :class:`G05StateFrameTransformStep` on a predicted
     action; ``inverse=False`` applies the same forward transform to a dataset
-    action before the relative-action step differences it.
-
-    Subclasses ``ProcessorStep`` rather than ``ActionProcessorStep``: that base
-    rejects a transition without an action, but the forward instance sits in the
-    preprocessor, where inference transitions legitimately carry none.
+    action before the relative-action step differences it. The forward instance
+    sits in the preprocessor, where inference transitions carry no action, hence
+    ``skip_if_missing``.
     """
+
+    skip_if_missing = True
 
     inverse: bool = True
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    def action(self, action: PolicyAction) -> PolicyAction:
         """Reframe the action between the arm and checkpoint joint conventions."""
-        action = transition.get(TransitionKey.ACTION)
-        if not self.joint_signs or not isinstance(action, torch.Tensor):
-            return transition
-        transition = transition.copy()
-        transition[TransitionKey.ACTION] = self._reframe(action, inverse=self.inverse)
-        return transition
+        if not self.joint_signs:
+            return action
+        return self._reframe(action, inverse=self.inverse)
 
     def get_config(self) -> dict[str, Any]:
         """Return this step's serializable configuration."""
@@ -1023,7 +1018,7 @@ def _training_recipe(config: G05Config) -> TrainingRecipe | None:
     if config.recipe is None:
         return None
     # Imported here: recipes need the dataset extras, the policy does not.
-    from lerobot.datasets.recipe import TrainingRecipe
+    from lerobot.datasets import TrainingRecipe
 
     return TrainingRecipe.from_dict(config.recipe)
 

@@ -36,7 +36,6 @@ Example usage:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -44,7 +43,7 @@ import torch
 
 if TYPE_CHECKING:
     from lerobot.datasets import LeRobotDataset
-    from lerobot.policies.pretrained import PreTrainedPolicy
+    from lerobot.policies import PreTrainedPolicy
 
 
 class SampleWeighter(ABC):
@@ -106,8 +105,6 @@ def make_sample_weighter(
     policy: PreTrainedPolicy,
     device: torch.device,
     dataset: LeRobotDataset | None = None,
-    *,
-    normalization_stats_reducer: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> SampleWeighter | None:
     """
     Factory function to create a SampleWeighter from config.
@@ -119,16 +116,12 @@ def make_sample_weighter(
         policy: The policy being trained (used to extract chunk_size, etc.)
         device: Device to place weight tensors on.
         dataset: Dataset containing the score.
-        normalization_stats_reducer: Optional sum reduction for batch-normalized weighters.
-            It combines additive normalization statistics across data-parallel ranks.
     """
     if config is None:
         return None
 
     if config.type == "rabc":
-        return _make_rabc_weighter(
-            config, policy, device, dataset, normalization_stats_reducer=normalization_stats_reducer
-        )
+        return _make_rabc_weighter(config, policy, device, dataset)
 
     if config.type == "uniform":
         # No-op weighter that returns uniform weights
@@ -142,8 +135,6 @@ def _make_rabc_weighter(
     policy: PreTrainedPolicy,
     device: torch.device,
     dataset: LeRobotDataset | None = None,
-    *,
-    normalization_stats_reducer: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> SampleWeighter:
     """Create RABC weighter with policy-specific initialization.
 
@@ -152,10 +143,9 @@ def _make_rabc_weighter(
         policy: The policy being trained (used to extract chunk_size).
         device: Device to place weight tensors on.
         dataset: Dataset containing the score.
-        normalization_stats_reducer: Optional sum reduction of additive normalization statistics.
     """
     # Import here to avoid circular imports and keep RABC code in SARM module
-    from lerobot.rewards.sarm.rabc import RABCWeights
+    from lerobot.rewards import RABCWeights
 
     # Extract chunk_size from policy config
     chunk_size = getattr(policy.config, "chunk_size", None)
@@ -187,7 +177,6 @@ def _make_rabc_weighter(
         kappa=config.kappa,
         epsilon=config.epsilon,
         device=device,
-        normalization_stats_reducer=normalization_stats_reducer,
         **config.extra_params,
     )
 

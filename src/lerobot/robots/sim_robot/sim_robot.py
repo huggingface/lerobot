@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from lerobot.envs.factory import make_task_env
+from lerobot.envs import make_task_env
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.sim import EnvDescriptor, StepResult
 from lerobot.utils.constants import OBS_IMAGES, OBS_STATE, OBS_STR

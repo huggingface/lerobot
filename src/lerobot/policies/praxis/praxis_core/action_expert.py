@@ -60,7 +60,7 @@ import torch.nn.functional as F  # noqa: N812
 from torch import nn
 from torch.nn.attention.flex_attention import BlockMask, FlexKernelOptions
 
-from lerobot.policies.praxis.praxis_core.layers import (
+from .layers import (
     RotaryEmbedding,
     _compiled_flex_attention_dynamic,
     apply_rope,

@@ -24,11 +24,11 @@ from torch import Tensor
 
 from lerobot.configs import PreTrainedConfig
 from lerobot.lerobot_types import PolicyOutput
-from lerobot.policies.checkpoint import SafetensorsCheckpoint
-from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION, OBS_STATE, PREDICTION
 from lerobot.utils.import_utils import require_package
 
+from ..checkpoint import SafetensorsCheckpoint
+from ..pretrained import PreTrainedPolicy
 from .configuration_fastwam import FastWAMConfig
 from .wan import (
     ActionDiT,

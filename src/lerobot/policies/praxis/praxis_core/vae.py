@@ -37,7 +37,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
-from lerobot.policies.praxis.praxis_core.kernels import vae_encoder_triton as K  # noqa: N812
+from .kernels import vae_encoder_triton as K  # noqa: N812
 
 Z_DIM = 48
 CACHE_T = 2
