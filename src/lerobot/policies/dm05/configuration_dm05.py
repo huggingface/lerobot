@@ -131,7 +131,8 @@ class DM05Config(PreTrainedConfig):
             # placeholders; nothing would provide `empty_camera_*` images and the preprocessor would fail.
             raise ValueError(
                 f"DM05 does not support empty_cameras (got {self.empty_cameras}): it renders exactly the "
-                "configured cameras, so declare the cameras the dataset has instead."
+                "configured cameras. Set it to 0 (in a saved config.json too) and declare the cameras the "
+                "dataset has."
             )
         if self.vlm_gradient_checkpointing is None:
             self.vlm_gradient_checkpointing = True
