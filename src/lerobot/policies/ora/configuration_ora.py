@@ -34,6 +34,29 @@ else:
     AutoConfig = None
 
 
+def _ora_default_recipe() -> dict[str, Any]:
+    """Ora's turns in language-annotation terms, without importing the optional dataset extra.
+
+    Upstream Ora reasons when an episode opens and when its plan moves on, then acts. The opening prompt is the
+    task, and the reasoning target is the subtask that starts at the current frame (`emitted_at` instead of the
+    default `active_at`), so that a window reasons only where a subtask begins. Datasets without subtask
+    annotations train on the task alone.
+    """
+    return {
+        "bindings": {"subtask": "emitted_at(t, style=subtask)"},
+        "messages": [
+            {"role": "user", "content": "${task}", "stream": "high_level"},
+            {
+                "role": "assistant",
+                "content": "${subtask}",
+                "stream": "high_level",
+                "target": True,
+                "if_present": "subtask",
+            },
+        ],
+    }
+
+
 @PreTrainedConfig.register_subclass("ora")
 @dataclass
 class OraConfig(PreTrainedConfig):
@@ -72,8 +95,9 @@ class OraConfig(PreTrainedConfig):
     action_history_mask_prob: float = 0.1
 
     # Language
+    # Recipe of the reasoning targets; recipe_path replaces it with a file, resolved into `recipe` once
     recipe_path: str | None = None
-    recipe: dict[str, Any] | None = None
+    recipe: dict[str, Any] | None = field(default_factory=_ora_default_recipe)
     opening_reasoning: bool = True
     max_text_tokens: int = 512
     return_reasoning: bool = False

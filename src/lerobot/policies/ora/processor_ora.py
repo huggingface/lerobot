@@ -60,6 +60,7 @@ from lerobot.utils.language import semantic_message_content_text
 from .configuration_ora import OraConfig
 from .conversation_ora import (
     ASSISTANT_HEADER,
+    TOKENIZER_FOLDER,
     TURN_END,
     expand_image_pads,
     image_grid,
@@ -346,8 +347,8 @@ class OraConversationStep(ProcessorStep):
 
     def save_artifacts(self, save_directory: Path) -> dict[str, str]:
         """Save the tokenizer so that the checkpoint loads without the Hub."""
-        self.tokenizer.save_pretrained(save_directory / "tokenizer")
-        return {"tokenizer_name": "tokenizer"}
+        self.tokenizer.save_pretrained(save_directory / TOKENIZER_FOLDER)
+        return {"tokenizer_name": TOKENIZER_FOLDER}
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]

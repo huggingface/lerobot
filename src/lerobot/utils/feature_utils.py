@@ -183,6 +183,16 @@ def dataset_to_policy_features(features: dict[str, dict]) -> dict[str, PolicyFea
     return policy_features
 
 
+def feature_dimension_names(names: Any) -> list | None:
+    """A dataset feature's per-dimension names, from its `names` metadata: grouped metadata
+    (`{group: [name, ...]}`) is flattened in order, other metadata is listed as is; None when there is none."""
+    if names is None:
+        return None
+    if isinstance(names, dict) and all(isinstance(group, (list, tuple)) for group in names.values()):
+        return [name for group in names.values() for name in group]
+    return list(names)
+
+
 def combine_feature_dicts(*dicts: dict) -> dict:
     """Merge LeRobot grouped feature dicts.
 

@@ -71,6 +71,7 @@ import lerobot.policies  # noqa: F401  # registers the action tokenizers that po
 from lerobot.configs import ActionTokenizerConfig, NormalizationMode, parser
 from lerobot.datasets import LeRobotDataset
 from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.feature_utils import feature_dimension_names
 from lerobot.utils.import_utils import require_package
 from lerobot.utils.utils import init_logging
 
@@ -436,10 +437,8 @@ def compute_compression_stats(tokenizer, action_chunks: np.ndarray):
 
 def action_dimension_names(dataset: LeRobotDataset, dims: list[int]) -> list[str]:
     """The dataset's names of the encoded action dimensions, or `action_<i>` when it has none."""
-    names = dataset.meta.features[ACTION].get("names")
-    if isinstance(names, dict):
-        names = next(iter(names.values()), None)
-    if not isinstance(names, list) or len(names) <= max(dims):
+    names = feature_dimension_names(dataset.meta.features[ACTION].get("names"))
+    if names is None or len(names) <= max(dims):
         return [f"action_{i}" for i in dims]
     return [str(names[i]) for i in dims]
 

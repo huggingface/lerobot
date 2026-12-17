@@ -43,7 +43,6 @@ from lerobot.policies.ora.processor_ora import (  # noqa: E402
 from lerobot.processor import PolicyProcessorPipeline, bind_relative_anchor  # noqa: E402
 from lerobot.utils.constants import (  # noqa: E402
     ACTION,
-    MESSAGES_RENDERED,
     OBS_LANGUAGE_TOKENS,
     OBS_STATE,
     QUERY_KIND,
@@ -195,8 +194,15 @@ def step_observation(window: dict, step: int) -> dict:
 
 def test_training_reduces_the_loss(assets):
     config = make_config(assets)
-    policy = OraPolicy(config)
+    # Built before the policy, the processors complete the config: the policy still starts from the weights.
     preprocessor, _ = make_ora_pre_post_processors(config, dataset_stats=STATS)
+    policy = OraPolicy(config)
+    vlm = load_file(assets / "vlm" / "model.safetensors")
+    layer = "model.language_model.layers.0.mlp.gate_proj.weight"
+    torch.testing.assert_close(policy.vlm.state_dict()[layer], vlm[layer])
+    codec = load_file(assets / "codec" / "model.safetensors")
+    for name, value in policy.action_codec.state_dict().items():
+        torch.testing.assert_close(value, codec[name])
     batch = preprocessor(window_batch(config))
     optimizer = torch.optim.AdamW(policy.get_optim_params(), lr=3e-3)
     losses = []
@@ -242,15 +248,24 @@ def test_episode_session_matches_the_training_window(assets, monkeypatch):
 
 
 def test_reasoning_targets_are_supervised_and_masked_history_is_not(assets):
+    """The default recipe reasons with the subtask on the frame where it starts, as Ora reasons when its plan moves
+    on, and acts on the task alone later in the subtask."""
     config = make_config(assets, action_history_mask_prob=0.999)
     policy = OraPolicy(config)
     preprocessor, _ = make_ora_pre_post_processors(config, dataset_stats=STATS)
+    subtask = {
+        "role": "assistant",
+        "content": "red on blue",
+        "style": "subtask",
+        "timestamp": 1.0,
+        "camera": None,
+        "tool_calls": None,
+    }
     sample = window_batch(config, batch_size=1)
-    sample[MESSAGES_RENDERED] = [
-        [{"role": "user", "content": "stack the cubes"}, {"role": "assistant", "content": "red on blue"}]
-    ]
-    sample["target_message_indices"] = [[1]]
-    batch = preprocessor(sample)
+    sample.update({"index": torch.tensor([7]), "language_persistent": [[subtask]], "language_events": [[]]})
+    later = preprocessor({**sample, "timestamp": torch.tensor([1.5])})
+    assert config.token_ids["think"] not in later[OBS_LANGUAGE_TOKENS][0]
+    batch = preprocessor({**sample, "timestamp": torch.tensor([1.0])})
     token_ids, supervised = batch[OBS_LANGUAGE_TOKENS][0], batch[ORA_LOSS_MASK][0]
     text = preprocessor.steps[-2].tokenizer.decode(token_ids[supervised & (batch[ORA_ACTION_SLOTS][0] < 0)])
     assert text == "<think>\nred on blue\n</think>\n\n<|im_end|><|im_end|>"
@@ -265,6 +280,8 @@ def test_a_new_instruction_opens_a_kept_reasoning_turn(assets, monkeypatch):
     """A task change mid-episode (`/subtask`) is fed as upstream's operator chat: the observation with the new
     instruction, a forced reasoning reply kept in context, then the action. It also reopens an ended task."""
     config = make_config(assets, max_text_tokens=4)
+    # The greedy route after the re-sent observation depends on the new token rows' random initialization.
+    torch.manual_seed(0)
     policy = OraPolicy(config).eval()
     preprocessor, _ = make_ora_pre_post_processors(config, dataset_stats=STATS)
     window = window_batch(config, batch_size=1)
@@ -419,6 +436,9 @@ def test_save_reload_and_act_through_the_processors(assets, tmp_path, monkeypatc
     ):
         torch.testing.assert_close(value, reloaded_value, msg=name)
     assert not os.path.isabs(pre.steps[-2].tokenizer_name)
+    # Reasoning is decoded with the checkpoint's tokenizer, without the VLM it was built from.
+    reloaded.config.vlm = str(tmp_path / "removed_vlm")
+    assert reloaded.tokenizer.get_vocab() == pre.steps[-2].tokenizer.get_vocab()
 
     observation = step_observation(window_batch(config, batch_size=1), 0)
     expected = policy.select_action(preprocessor(dict(observation)))
@@ -460,7 +480,7 @@ def test_a_base_with_another_codec_keeps_the_trained_codec(assets, tmp_path):
         OraPolicy.from_pretrained(tmp_path / "base", config=moved)
 
 
-def test_a_codec_trained_on_other_relative_dimensions_is_refused(assets, tmp_path):
+def test_a_codec_trained_on_other_dimensions_is_refused(assets, tmp_path):
     tiny_codec(tmp_path / "relative_codec", relative_action_names=["joint_0", "joint_1"])
     names = ["joint_0", "joint_1", "gripper"]
     relative = make_config(
@@ -473,6 +493,14 @@ def test_a_codec_trained_on_other_relative_dimensions_is_refused(assets, tmp_pat
     absolute = make_config(assets, action_codec=str(tmp_path / "relative_codec"), action_feature_names=names)
     with pytest.raises(ValueError, match="relative dimensions"):
         OraPolicy(absolute)
+    reordered = make_config(
+        assets,
+        action_codec=str(tmp_path / "relative_codec"),
+        action_feature_names=["joint_1", "joint_0", "gripper"],
+        use_relative_actions=True,
+    )
+    with pytest.raises(ValueError, match="in this order"):
+        OraPolicy(reordered)
 
 
 def test_eviction_mask_follows_the_upstream_rule():

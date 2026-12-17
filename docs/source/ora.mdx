@@ -75,19 +75,24 @@ selects.
 
 ## Language
 
-Without a recipe, the task is the opening prompt. With a recipe (`--policy.recipe_path`, see
-[Language Columns and Recipes](./language_and_recipes)), Ora reads the rendered messages as follows:
+Ora reads the messages a recipe renders (see [Language Columns and Recipes](./language_and_recipes)) as follows:
 
 - the user messages form the opening prompt;
 - each assistant message becomes a reasoning turn at the last step of the window, followed by the re-sent
   observation and the action; the recipe's targets are supervised.
+
+Upstream Ora reasons when an episode opens and when its plan moves on. The default recipe is the closest match in
+lerobot's annotations: the task is the opening prompt, and the subtask that starts at the window's current frame
+is the reasoning target. Later frames of the same subtask act on the task alone, as do datasets without subtask
+annotations. Upstream's reasoning describes the scene and the next move in free text, so a subtask label is an
+approximation of it. `--policy.recipe_path` replaces the default recipe.
 
 At inference, `return_reasoning=true` adds the reasoning of each step to the policy's output.
 
 A new task during an episode, for example `/subtask` in an interactive rollout, opens a turn with the current
 observation and the new instruction, answered with reasoning that stays in the context, as upstream does for an
 operator's message. A new task also resumes an episode the model had ended. `/autosteer` asks for the next subtask,
-which needs a recipe that supervises one.
+which needs a recipe that supervises one, as the default recipe does.
 `generate_text` answers a rendered query, for example a visual question, in a reasoning turn on the current
 observation.
 
@@ -154,7 +159,7 @@ directory or machine then needs `--policy.action_codec=<folder>`.
 | `policy.action_history_mask_prob`    | `0.1`   | Probability of masking a past action turn during training                                       |
 | `policy.use_relative_actions`        | `false` | Actions relative to the state, except `relative_exclude_joints`                                 |
 | `policy.pose_action_arms`            | `[]`    | Start of each arm's end-effector pose block, made relative as a pose                            |
-| `policy.recipe_path`                 | `None`  | Recipe for reasoning targets                                                                    |
+| `policy.recipe_path`                 | `None`  | Recipe file replacing the default recipe                                                        |
 | `policy.opening_reasoning`           | `true`  | Opens each episode with a reasoning turn                                                        |
 | `policy.max_text_tokens`             | `512`   | Longest reasoning turn                                                                          |
 | `policy.action_temperature`          | `0.05`  | Sampling temperature of the route and action tokens                                             |

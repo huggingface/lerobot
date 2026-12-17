@@ -76,7 +76,8 @@ def test_lerobot_train_tokenizer_trains_an_ora_codec(tmp_path, empty_lerobot_dat
     names = ["joint_0", "joint_1", "gripper"]
     features = {
         "observation.state": {"dtype": "float32", "shape": (3,), "names": names},
-        "action": {"dtype": "float32", "shape": (3,), "names": names},
+        # Grouped names, as robots with a separate gripper record them.
+        "action": {"dtype": "float32", "shape": (3,), "names": {"arm": names[:2], "gripper": names[2:]}},
     }
     dataset = empty_lerobot_dataset_factory(root=tmp_path / "data", features=features, use_videos=False)
     rng = np.random.default_rng(0)

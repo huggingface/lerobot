@@ -47,6 +47,7 @@ from .conversation_ora import (
     MERGE_SIZE,
     PATCH_SIZE,
     THINK_CLOSE,
+    checkpoint_tokenizer,
     load_ora_tokenizer,
     mrope_positions,
 )
@@ -135,13 +136,10 @@ class OraPolicy(PreTrainedPolicy):
 
     def __init__(self, config: OraConfig, **kwargs: Any) -> None:
         super().__init__(config)
-        # A new policy starts from the language model's weights; a checkpoint brings its own.
-        starts_from_pretrained = config.vlm_config is None and config.pretrained_path is None
-        # A codec other than the configuration's recorded one (a new embodiment) is loaded from its source.
-        new_codec = config.action_codec is not None and (
-            config.action_codec_config is None
-            or config.action_codec_config.get("source") != config.action_codec
-        )
+        # A new policy starts from the language model's and the codec's weights; a checkpoint brings its own
+        # (`from_pretrained` and `make_policy` set pretrained_path before building), except a codec other than
+        # its own, which `_load_checkpoint` loads.
+        starts_from_pretrained = config.pretrained_path is None
         config.validate_features()
         require_package("transformers", extra="ora")
         self.config = config
@@ -150,8 +148,8 @@ class OraPolicy(PreTrainedPolicy):
         codec_config = {key: value for key, value in codec_config.items() if key != "source"}
         self.action_codec = OraActionCodec(codec_config)
         # Whether the codec's weights are loaded; otherwise they come with the checkpoint (see _load_checkpoint).
-        self._codec_loaded = new_codec
-        if new_codec:
+        self._codec_loaded = starts_from_pretrained
+        if starts_from_pretrained:
             self._load_codec_weights()
         self.action_codec.requires_grad_(False).eval()
         self._check_codec()
@@ -240,6 +238,12 @@ class OraPolicy(PreTrainedPolicy):
                 "composed poses of pose_action_arms."
             )
         names = config.action_feature_names
+        codec_names = config.action_codec_config.get("action_names")
+        if codec_names is not None and list(codec_names) != list(names):
+            raise ValueError(
+                f"The action codec encodes the actions {codec_names}, in this order; the policy's actions are "
+                f"{names}."
+            )
         relative = self._relative_step().relative_mask(len(names)) if config.use_relative_actions else []
         policy_relative = [name for name, is_relative in zip(names, relative, strict=False) if is_relative]
         if sorted(codec_relative) != sorted(policy_relative):
@@ -270,8 +274,13 @@ class OraPolicy(PreTrainedPolicy):
 
     @property
     def tokenizer(self):
+        """The checkpoint's tokenizer, which its preprocessor saves, or the VLM's for a policy built from it."""
         if self._tokenizer is None:
-            self._tokenizer = load_ora_tokenizer(self.config.vlm, self.config.vlm_revision)
+            saved = checkpoint_tokenizer(self.config.pretrained_path)
+            if saved is not None:
+                self._tokenizer = load_ora_tokenizer(str(saved))
+            else:
+                self._tokenizer = load_ora_tokenizer(self.config.vlm, self.config.vlm_revision)
         return self._tokenizer
 
     def get_optim_params(self) -> list[Tensor]:
