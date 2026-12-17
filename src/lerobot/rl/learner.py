@@ -82,7 +82,7 @@ from lerobot.common.train_utils import (
     update_last_checkpoint,
 )
 from lerobot.configs import parser
-from lerobot.datasets import LeRobotDataset, make_dataset
+from lerobot.datasets import LeRobotDataset, make_train_eval_datasets
 from lerobot.optim import load_optimizer_state
 from lerobot.policies import make_policy, make_pre_post_processors
 from lerobot.robots import so_follower  # noqa: F401
@@ -852,7 +852,7 @@ def initialize_offline_replay_buffer(
     """
     if not cfg.resume:
         logging.info("make_dataset offline buffer")
-        offline_dataset = make_dataset(cfg)
+        offline_dataset, _ = make_train_eval_datasets(cfg)
     else:
         logging.info("load offline dataset")
         dataset_offline_path = os.path.join(cfg.output_dir, "dataset_offline")
