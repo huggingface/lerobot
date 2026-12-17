@@ -93,7 +93,11 @@ class DatasetConfig:
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {self.repo_type!r}")
         validate_dataset_subfolder(self.subfolder)
         if self.streaming and self.storage_options is not None:
-            raise ValueError("dataset.storage_options is not supported with dataset.streaming=true.")
+            is_goosefs_root = self.root is not None and str(self.root).startswith(("gfs://", "goosefs://"))
+            if not is_goosefs_root:
+                raise ValueError(
+                    "dataset.storage_options is only supported with dataset.streaming=true for GooseFS roots."
+                )
         if self.storage_options and any(key.lower() == "revision" for key in self.storage_options):
             raise ValueError(
                 "dataset.storage_options must not contain 'revision'; use dataset.revision instead."

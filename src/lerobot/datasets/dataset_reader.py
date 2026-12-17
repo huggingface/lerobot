@@ -270,7 +270,12 @@ class DatasetReader(BaseDatasetReader):
         if len(self._meta.video_keys) > 0:
             for ep_idx in requested_episodes:
                 for vid_key in self._meta.video_keys:
-                    video_path = self.root / self._meta.get_video_file_path(ep_idx, vid_key)
+                    rel = self._meta.get_video_file_path(ep_idx, vid_key)
+                    video_path = (
+                        Path(self._meta.video_root).expanduser() / rel
+                        if self._meta.is_reference_video_mode and self._meta.video_root
+                        else self.root / rel
+                    )
                     if not video_path.exists():
                         return False
 
@@ -425,6 +430,12 @@ class DatasetReader(BaseDatasetReader):
             for rel in rel_per_item
         ]
 
+    def _resolve_video_path(self, ep_idx_val: int, vid_key: str) -> Path:
+        rel = self._meta.get_video_file_path(ep_idx_val, vid_key)
+        if self._meta.is_reference_video_mode and self._meta.video_root:
+            return Path(self._meta.video_root).expanduser() / rel
+        return self.root / rel
+
     def _query_videos(self, query_timestamps: dict[str, list[float]], ep_idx: int) -> dict[str, torch.Tensor]:
         """Note: When using data workers (e.g. DataLoader with num_workers>0), do not call this function
         in the main process (e.g. by using a second Dataloader with num_workers=0). It will result in a
@@ -434,7 +445,7 @@ class DatasetReader(BaseDatasetReader):
 
         def _decode_single(vid_key: str, query_ts: list[float]) -> tuple[str, torch.Tensor]:
             shifted_query_ts = shift_timestamps(query_ts, ep[f"videos/{vid_key}/from_timestamp"])
-            video_path = self.root / self._meta.get_video_file_path(ep_idx, vid_key)
+            video_path = self._resolve_video_path(ep_idx, vid_key)
             frames = decode_video_frames(
                 video_path,
                 shifted_query_ts,
@@ -459,6 +470,114 @@ class DatasetReader(BaseDatasetReader):
         with ThreadPoolExecutor(max_workers=len(items)) as pool:
             futures = [pool.submit(_decode_single, k, ts) for k, ts in items]
             return dict(f.result() for f in futures)
+
+    def _query_videos_batch(
+        self,
+        query_timestamps_list: list[dict[str, list[float]]],
+        ep_idxs: list[int],
+        *,
+        max_working_set_bytes: int = 64 * 1024 * 1024,
+    ) -> list[dict[str, torch.Tensor]]:
+        """Decode video frames across a batch with per-MP4 timestamp deduplication and camera parallelism.
+
+        Deduplicates overlapping timestamps targeting the same physical MP4 within a bounded
+        ``max_working_set_bytes`` budget (default 64 MiB), and decodes distinct cameras in parallel
+        via ``ThreadPoolExecutor``.
+        """
+        n = len(query_timestamps_list)
+        results: list[dict[str, torch.Tensor]] = [{} for _ in range(n)]
+        video_keys = list(self._meta.video_keys)
+        if not video_keys:
+            return results
+
+        def _estimate_frame_bytes(vid_key: str) -> int:
+            shape = self._meta.features[vid_key].get("shape", (480, 640, 3))
+            elems = 1
+            for dim in shape:
+                elems *= int(dim)
+            bytes_per_elem = 1 if self._return_uint8 else 4
+            return max(1, elems * bytes_per_elem)
+
+        def _decode_camera_batch(vid_key: str) -> tuple[str, dict[int, torch.Tensor]]:
+            is_depth = vid_key in self._meta.depth_keys
+            frame_bytes = _estimate_frame_bytes(vid_key)
+            max_frames_per_chunk = max(1, max_working_set_bytes // frame_bytes)
+
+            # Group item requests by physical video file path so overlapping timestamps decode once.
+            by_path: dict[Path, list[tuple[int, list[float]]]] = {}
+            for item_i, (q_map, ep_idx) in enumerate(zip(query_timestamps_list, ep_idxs, strict=True)):
+                if vid_key not in q_map:
+                    continue
+                ep = self._meta.episodes[ep_idx]
+                shifted = shift_timestamps(q_map[vid_key], ep[f"videos/{vid_key}/from_timestamp"])
+                vpath = self._resolve_video_path(ep_idx, vid_key)
+                by_path.setdefault(vpath, []).append((item_i, shifted))
+
+            per_item: dict[int, torch.Tensor] = {}
+            for vpath, reqs in by_path.items():
+                # Collect unique timestamps in ascending order keyed by microsecond rounding.
+                unique_key_to_ts: dict[int, float] = {}
+                for _, ts_list in reqs:
+                    for ts in ts_list:
+                        k = round(ts * 1_000_000)
+                        if k not in unique_key_to_ts:
+                            unique_key_to_ts[k] = ts
+
+                sorted_keys = sorted(unique_key_to_ts, key=lambda k: unique_key_to_ts[k])
+                # Decode in bounded chunks so peak working set stays within max_working_set_bytes.
+                if len(sorted_keys) <= max_frames_per_chunk:
+                    unique_ts = [unique_key_to_ts[k] for k in sorted_keys]
+                    decoded = decode_video_frames(
+                        vpath,
+                        unique_ts,
+                        self._tolerance_s,
+                        self._video_backend,
+                        return_uint8=self._return_uint8,
+                        is_depth=is_depth,
+                    )
+                    if is_depth:
+                        decoded = dequantize_depth_frames(
+                            decoded, self._depth_encoder_configs[vid_key], self._depth_output_unit
+                        )
+                    key_to_pos = {k: pos for pos, k in enumerate(sorted_keys)}
+                    for item_i, ts_list in reqs:
+                        positions = [key_to_pos[round(ts * 1_000_000)] for ts in ts_list]
+                        if len(positions) == 1:
+                            per_item[item_i] = decoded[positions[0]]
+                        else:
+                            per_item[item_i] = decoded[positions]
+                else:
+                    # Batch exceeds 64 MiB frame budget: decode per item to stay strictly memory-bounded.
+                    for item_i, ts_list in reqs:
+                        decoded = decode_video_frames(
+                            vpath,
+                            ts_list,
+                            self._tolerance_s,
+                            self._video_backend,
+                            return_uint8=self._return_uint8,
+                            is_depth=is_depth,
+                        )
+                        if is_depth:
+                            decoded = dequantize_depth_frames(
+                                decoded, self._depth_encoder_configs[vid_key], self._depth_output_unit
+                            )
+                        per_item[item_i] = decoded.squeeze(0)
+
+            return vid_key, per_item
+
+        if len(video_keys) == 1:
+            vk, mapping = _decode_camera_batch(video_keys[0])
+            for item_i, tensor in mapping.items():
+                results[item_i][vk] = tensor
+        else:
+            with ThreadPoolExecutor(max_workers=len(video_keys)) as pool:
+                futures = [pool.submit(_decode_camera_batch, vk) for vk in video_keys]
+                for fut in futures:
+                    vk, mapping = fut.result()
+                    for item_i, tensor in mapping.items():
+                        results[item_i][vk] = tensor
+
+        return results
 
     def get_item(self, idx: int) -> dict:
         """Return one fully assembled frame dict for a single *relative* index.
@@ -514,13 +633,15 @@ class DatasetReader(BaseDatasetReader):
             for i, tabular in enumerate(self._query_hf_dataset(query_indices_per_item)):
                 items[i].update(tabular)
 
-        # Video frames: decoded one item at a time. We do not group decoding by physical
-        # MP4 across the batch as it competes with the multiple workers of the DataLoader.
         if len(self._meta.video_keys) > 0:
             current_ts = [float(items[i]["timestamp"]) for i in range(n)]
             query_timestamps = self._get_query_timestamps(current_ts, query_indices_per_item)
-            for item, query_ts, ep_idx in zip(items, query_timestamps, ep_idxs, strict=True):
-                item.update(self._query_videos(query_ts, ep_idx))
+            if n == 1:
+                items[0].update(self._query_videos(query_timestamps[0], ep_idxs[0]))
+            else:
+                batch_videos = self._query_videos_batch(query_timestamps, ep_idxs)
+                for item, vid_dict in zip(items, batch_videos, strict=True):
+                    item.update(vid_dict)
 
         for item in items:
             apply_rgb_transforms(item, self._image_transforms, self._meta.camera_keys, self._meta.depth_keys)

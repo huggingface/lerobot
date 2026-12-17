@@ -19,11 +19,17 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import io
 import logging
+import multiprocessing
 import shutil
 import tempfile
+import time
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
+import av
 import datasets
 import numpy as np
 import pandas as pd
@@ -39,13 +45,20 @@ from lerobot.configs import (
     infer_depth_unit,
     rgb_encoder_defaults,
 )
+from lerobot.streaming.mp4 import Mp4Index, fetch_mp4_index, synthesize_mp4
 
-from .compute_stats import compute_episode_stats
+from .compute_stats import compute_episode_stats, get_feature_stats, sample_indices
 from .dataset_metadata import LeRobotDatasetMetadata
 from .feature_utils import (
     get_hf_features_from_features,
     validate_episode_buffer,
     validate_frame,
+)
+from .goosefs_storage import (
+    ExternalVideoReference,
+    RemoteDatasetStore,
+    RemoteShardUploader,
+    create_remote_dataset_store,
 )
 from .image_writer import AsyncImageWriter, write_image
 from .io_utils import (
@@ -54,6 +67,7 @@ from .io_utils import (
     load_episodes,
     write_info,
 )
+from .storage import is_goosefs_uri
 from .utils import (
     DEFAULT_DEPTH_PATH,
     DEFAULT_EPISODES_PATH,
@@ -115,26 +129,12 @@ class DatasetWriter:
         batch_encoding_size: int,
         streaming_encoder: StreamingVideoEncoder | None = None,
         initial_frames: int = 0,
+        *,
+        tolerance_s: float = 1e-4,
+        storage_options: dict[str, str] | None = None,
+        _video_root_store: RemoteDatasetStore | None = None,
     ):
-        """Initialize the writer with metadata, codec, and encoder config.
-
-        Args:
-            meta: Dataset metadata instance (used for feature schema, chunk
-                settings, and episode persistence).
-            root: Local dataset root directory.
-            rgb_encoder: Video encoder settings applied to RGB cameras. When
-                ``None``, :func:`~lerobot.configs.video.rgb_encoder_defaults` is used.
-            depth_encoder: Video encoder settings applied to depth cameras, including
-                the quantization parameters. When ``None``,
-                :func:`~lerobot.configs.video.depth_encoder_defaults` is used.
-            encoder_threads: Number of encoder threads (global). ``None``
-                lets the codec decide.
-            batch_encoding_size: Number of episodes to accumulate before
-                batch-encoding videos.
-            streaming_encoder: Optional pre-built :class:`StreamingVideoEncoder`
-                for real-time encoding. ``None`` disables streaming mode.
-            initial_frames: Starting frame count (non-zero when resuming).
-        """
+        """Initialize the writer with metadata, codec, and encoder config."""
         self._meta = meta
         self._root = root
         self._rgb_encoder = rgb_encoder or rgb_encoder_defaults()
@@ -142,6 +142,8 @@ class DatasetWriter:
         self._encoder_threads = encoder_threads
         self._batch_encoding_size = batch_encoding_size
         self._streaming_encoder = streaming_encoder
+        self._tolerance_s = tolerance_s
+        self._storage_options = dict(storage_options) if storage_options else None
 
         # Writer state
         self.image_writer: AsyncImageWriter | None = None
@@ -152,6 +154,21 @@ class DatasetWriter:
         self._episodes_since_last_encoding: int = 0
         self._recorded_frames: int = initial_frames
         self._finalized = False
+
+        # Remote GooseFS shard upload state
+        self._uploader: RemoteShardUploader | None = (
+            RemoteShardUploader(meta._remote_store, delete_after_upload=not meta._keep_staging)
+            if meta._remote_store is not None
+            else None
+        )
+        self._active_data_file: tuple[Path, str] | None = None
+        self._active_video_files: dict[str, tuple[Path, str]] = {}
+        self._episodes_since_meta_sync: int = 0
+
+        # Reference-mode MP4 index cache and optional remote video_root store
+        self._mp4_index_cache: dict[str, Mp4Index] = {}
+        self._video_root_store: RemoteDatasetStore | None = _video_root_store
+        self._owns_video_root_store: bool = False
 
     def _create_episode_buffer(self, episode_index: int | None = None) -> dict:
         current_ep_idx = self._meta.total_episodes if episode_index is None else episode_index
@@ -215,7 +232,7 @@ class DatasetWriter:
             if isinstance(frame[name], torch.Tensor):
                 frame[name] = frame[name].numpy()
 
-        validate_frame(frame, self._meta.features)
+        validate_frame(frame, self._meta.features, skip_video_keys=self._meta.is_reference_video_mode)
 
         if self.episode_buffer is None:
             self.episode_buffer = self._create_episode_buffer()
@@ -268,15 +285,248 @@ class DatasetWriter:
 
         self.episode_buffer["size"] += 1
 
+    def _on_shard_sealed(
+        self,
+        local_path: Path,
+        rel_path: str,
+        *,
+        overwrite: bool = False,
+        delete_local: bool | None = None,
+    ) -> None:
+        """Enqueue a sealed local shard for background upload when writing to GooseFS."""
+        if self._uploader is None:
+            return
+        self._uploader.submit(
+            local_path, rel_path, overwrite=overwrite, atomic=False, delete_local=delete_local
+        )
+
+    def _get_reference_video_reader(self) -> tuple[Any, Any]:
+        """Return ``(stat_size_fn, read_range_fn)`` for the configured ``video_root``."""
+        video_root = self._meta.video_root
+        if not video_root:
+            raise ValueError("video_mode='reference' requires a non-empty video_root.")
+        if is_goosefs_uri(video_root):
+            if self._video_root_store is None:
+                self._video_root_store = create_remote_dataset_store(
+                    video_root, storage_options=self._storage_options
+                )
+                self._owns_video_root_store = True
+            store = self._video_root_store
+            return store.stat_size, store.read_range
+
+        local_root = Path(video_root).expanduser()
+
+        def _local_stat_size(rel_path: str) -> int:
+            full = local_root / rel_path
+            if not full.is_file():
+                raise FileNotFoundError(f"Reference video not found: {full}")
+            return full.stat().st_size
+
+        def _local_read_range(rel_path: str, offset: int, length: int) -> bytes:
+            full = local_root / rel_path
+            with full.open("rb") as fh:
+                fh.seek(offset)
+                return fh.read(length)
+
+        return _local_stat_size, _local_read_range
+
+    def _validate_and_index_reference_videos(
+        self,
+        video_refs: Mapping[str, ExternalVideoReference],
+        episode_length: int,
+        *,
+        compute_video_stats: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        """Validate all camera ``ExternalVideoReference`` entries via byte-range MP4 index probes."""
+        expected_keys = set(self._meta.video_keys)
+        provided_keys = set(video_refs.keys())
+        if provided_keys != expected_keys:
+            missing = sorted(expected_keys - provided_keys)
+            extra = sorted(provided_keys - expected_keys)
+            raise ValueError(
+                f"video_refs keys must match dataset video_keys exactly. Missing={missing}, extra={extra}."
+            )
+
+        stat_size_fn, read_range_fn = self._get_reference_video_reader()
+        fps = self._meta.fps
+        tol = self._tolerance_s
+        ep_metadata: dict[str, Any] = {}
+        video_stats: dict[str, dict[str, Any]] = {}
+
+        for video_key in self._meta.video_keys:
+            ref = video_refs[video_key]
+            if not isinstance(ref, ExternalVideoReference):
+                raise TypeError(
+                    f"video_refs[{video_key!r}] must be an ExternalVideoReference, got {type(ref).__name__}"
+                )
+
+            index = self._mp4_index_cache.get(ref.source_path)
+            if index is None:
+                file_size = stat_size_fn(ref.source_path)
+                index = fetch_mp4_index(ref.source_path, read_range_fn, file_size=file_size)
+                self._mp4_index_cache[ref.source_path] = index
+
+            pts = np.sort(index.sample_pts)
+            if len(pts) == 0:
+                raise ValueError(f"Reference video {ref.source_path!r} contains no video samples.")
+
+            # Zero-based constant-FPS timeline check
+            expected_pts = np.arange(len(pts), dtype=np.float64) / float(fps)
+            if not np.allclose(pts, expected_pts, atol=tol, rtol=0.0):
+                raise ValueError(
+                    f"Reference video {ref.source_path!r} violates zero-based constant FPS ({fps} fps) requirement."
+                )
+
+            # Resolution check (supports both (H, W, C) and (C, H, W) feature shapes)
+            shape = tuple(self._meta.features[video_key]["shape"])
+            names = self._meta.features[video_key].get("names") or []
+            if len(shape) == 3:
+                if names and "height" in names and "width" in names:
+                    exp_h = int(shape[names.index("height")])
+                    exp_w = int(shape[names.index("width")])
+                elif shape[0] in (1, 3, 4) and shape[2] not in (1, 3, 4):
+                    exp_h, exp_w = int(shape[1]), int(shape[2])
+                else:
+                    exp_h, exp_w = int(shape[0]), int(shape[1])
+                if (index.height, index.width) != (exp_h, exp_w):
+                    raise ValueError(
+                        f"Reference video {ref.source_path!r} resolution ({index.height}x{index.width}) "
+                        f"does not match feature {video_key!r} shape {shape}."
+                    )
+
+            # Timestamp alignment & interval coverage check for [from_timestamp, to_timestamp)
+            video_duration = float(len(pts)) / float(fps)
+            nearest_start_err = float(np.min(np.abs(pts - ref.from_timestamp)))
+            if nearest_start_err > tol:
+                raise ValueError(
+                    f"Reference video {ref.source_path!r} from_timestamp={ref.from_timestamp} is not aligned "
+                    f"to frame timeline (nearest frame error={nearest_start_err:.6f}s > tolerance={tol}s)."
+                )
+            if ref.to_timestamp > video_duration + tol:
+                raise ValueError(
+                    f"Reference video {ref.source_path!r} to_timestamp={ref.to_timestamp} exceeds "
+                    f"video duration {video_duration:.6f}s."
+                )
+            min_span = (episode_length - 1) / float(fps) - tol if episode_length > 1 else 0.0
+            if (ref.to_timestamp - ref.from_timestamp) < min_span:
+                raise ValueError(
+                    f"Reference video {ref.source_path!r} interval [{ref.from_timestamp}, {ref.to_timestamp}) "
+                    f"is too short for episode_length={episode_length} at {fps} fps."
+                )
+
+            if compute_video_stats:
+                video_stats[video_key] = self._compute_reference_video_stats(
+                    index, ref, episode_length, read_range_fn
+                )
+
+            ep_metadata[f"videos/{video_key}/source_path"] = ref.source_path
+            ep_metadata[f"videos/{video_key}/from_timestamp"] = float(ref.from_timestamp)
+            ep_metadata[f"videos/{video_key}/to_timestamp"] = float(ref.to_timestamp)
+
+        return ep_metadata, video_stats
+
+    def _compute_reference_video_stats(
+        self,
+        index: Mp4Index,
+        ref: ExternalVideoReference,
+        episode_length: int,
+        read_range_fn: Any,
+    ) -> dict[str, Any]:
+        """Sample representative frames via byte-range GOP synthesis and compute RGB image stats."""
+        sampled_frame_indices = sample_indices(episode_length)
+        fps = float(self._meta.fps)
+        target_timestamps = [ref.from_timestamp + i / fps for i in sampled_frame_indices]
+
+        decoded_frames: list[np.ndarray] = []
+        for ts in target_timestamps:
+            sample_slice = index.sample_slice(ts, ts)
+            payload = read_range_fn(ref.source_path, sample_slice.byte_offset, sample_slice.byte_length)
+            mp4_bytes = synthesize_mp4(index, sample_slice, payload)
+            with av.open(io.BytesIO(mp4_bytes), mode="r") as container:
+                best_frame: np.ndarray | None = None
+                best_err = float("inf")
+                for frame in container.decode(video=0):
+                    if frame.pts is None or frame.time_base is None:
+                        continue
+                    frame_ts = float(frame.pts * frame.time_base)
+                    err = abs(frame_ts - (ts - sample_slice.source_start_pts))
+                    if err < best_err:
+                        best_err = err
+                        best_frame = frame.to_ndarray(format="rgb24")
+                if best_frame is not None:
+                    decoded_frames.append(best_frame)
+
+        if not decoded_frames:
+            raise RuntimeError(
+                f"Failed to decode any sampled frame from reference video {ref.source_path!r} "
+                f"in [{ref.from_timestamp}, {ref.to_timestamp})."
+            )
+
+        # Normalize to [0, 1] float32 in (N, C, H, W) layout and squeeze batch axis matching compute_episode_stats
+        arr = np.stack(decoded_frames, axis=0).transpose(0, 3, 1, 2).astype(np.float32) / 255.0
+        stats = get_feature_stats(arr, axis=(0, 2, 3), keepdims=True)
+        stats["count"] = np.array([episode_length])
+        return {k: v if k == "count" else np.squeeze(v, axis=0) for k, v in stats.items()}
+
+    def _maybe_checkpoint_remote_metadata(self) -> None:
+        """Optionally flush/roll active Parquet writers and publish a consistent remote metadata checkpoint."""
+        store = self._meta._remote_store
+        if store is None or self._uploader is None:
+            return
+        interval = store.config.meta_sync_interval
+        if interval <= 0:
+            return
+        # Wait until pending batch video encoding finishes so metadata is consistent.
+        if self._episodes_since_last_encoding > 0:
+            return
+        self._episodes_since_meta_sync += 1
+        if self._episodes_since_meta_sync < interval:
+            return
+
+        # Seal current data Parquet file so remote never sees a half-open parquet without footer.
+        if self._pq_writer is not None:
+            self.close_writer()
+            if self._active_data_file is not None:
+                local_path, rel_path = self._active_data_file
+                self._on_shard_sealed(local_path, rel_path)
+                self._active_data_file = None
+            # Force next episode to open a new data shard instead of overwriting this sealed shard.
+            self._force_new_data_shard = True
+
+        # Upload active video shards in place (keeping local copy for further concatenation)
+        for local_vid, rel_vid in self._active_video_files.values():
+            if local_vid.is_file():
+                self._on_shard_sealed(local_vid, rel_vid, overwrite=True, delete_local=False)
+
+        # Close active meta/episodes writer so its Parquet footer is written cleanly before upload.
+        self._meta._close_writer()
+        self._uploader.wait_all(shutdown=False)
+        self._meta.sync_to_remote(publish_info=True, clear_marker=False)
+        self._episodes_since_meta_sync = 0
+
     def save_episode(
         self,
         episode_data: dict | None = None,
         parallel_encoding: bool = True,
+        *,
+        video_refs: Mapping[str, ExternalVideoReference] | None = None,
+        compute_video_stats: bool = True,
     ) -> None:
-        """Save the current episode in self.episode_buffer to disk."""
+        """Save the current episode in self.episode_buffer to disk (and GooseFS when configured)."""
+        is_reference = self._meta.is_reference_video_mode
+        if not is_reference and video_refs is not None:
+            raise ValueError("video_refs can only be provided when video_mode='reference'.")
+        if is_reference and video_refs is None and len(self._meta.video_keys) > 0:
+            raise ValueError("video_mode='reference' requires passing video_refs to save_episode().")
+
         episode_buffer = episode_data if episode_data is not None else self.episode_buffer
 
-        validate_episode_buffer(episode_buffer, self._meta.total_episodes, self._meta.features)
+        validate_episode_buffer(
+            episode_buffer,
+            self._meta.total_episodes,
+            self._meta.features,
+            skip_video_keys=is_reference,
+        )
 
         # size and task are special cases that won't be added to hf_dataset
         episode_length = episode_buffer.pop("size")
@@ -309,10 +559,10 @@ class DatasetWriter:
         self._wait_image_writer()
 
         has_video_keys = len(self._meta.video_keys) > 0
-        streaming_encoder = self._streaming_encoder if has_video_keys else None
-        use_batched_encoding = self._batch_encoding_size > 1
+        streaming_encoder = self._streaming_encoder if (has_video_keys and not is_reference) else None
+        use_batched_encoding = self._batch_encoding_size > 1 and not is_reference
 
-        if streaming_encoder is not None:
+        if is_reference or streaming_encoder is not None:
             non_video_buffer = {
                 k: v
                 for k, v in episode_buffer.items()
@@ -325,7 +575,14 @@ class DatasetWriter:
 
         ep_metadata = self._save_episode_data(episode_buffer)
 
-        if streaming_encoder is not None:
+        if is_reference and has_video_keys:
+            assert video_refs is not None
+            ref_meta, ref_stats = self._validate_and_index_reference_videos(
+                video_refs, episode_length, compute_video_stats=compute_video_stats
+            )
+            ep_metadata.update(ref_meta)
+            ep_stats.update(ref_stats)
+        elif streaming_encoder is not None:
             streaming_results = streaming_encoder.finish_episode()
             for video_key in self._meta.video_keys:
                 normalization_factor = 255.0 if video_key not in self._meta.depth_keys else 1.0
@@ -341,7 +598,10 @@ class DatasetWriter:
         elif has_video_keys and not use_batched_encoding:
             num_cameras = len(self._meta.video_keys)
             if parallel_encoding and num_cameras > 1:
-                with concurrent.futures.ProcessPoolExecutor(max_workers=num_cameras) as executor:
+                pool_kwargs: dict[str, Any] = {"max_workers": num_cameras}
+                if self._uploader is not None:
+                    pool_kwargs["mp_context"] = multiprocessing.get_context("spawn")
+                with concurrent.futures.ProcessPoolExecutor(**pool_kwargs) as executor:
                     future_to_key = {
                         executor.submit(
                             _encode_video_worker,
@@ -385,6 +645,8 @@ class DatasetWriter:
                 self._batch_save_episode_video(start_ep, end_ep)
                 self._episodes_since_last_encoding = 0
 
+        self._maybe_checkpoint_remote_metadata()
+
         if episode_data is None:
             # Post-save cleanup deliberately does not go through clear_episode_buffer():
             # staging frames of video cameras must survive here — the (possibly batched)
@@ -402,40 +664,46 @@ class DatasetWriter:
             f"Batch encoding {self._batch_encoding_size} videos for episodes {start_episode} to {end_episode - 1}"
         )
 
-        chunk_idx = self._meta.episodes[start_episode]["data/chunk_index"]
-        file_idx = self._meta.episodes[start_episode]["data/file_index"]
-        episode_df_path = self._root / DEFAULT_EPISODES_PATH.format(
-            chunk_index=chunk_idx, file_index=file_idx
-        )
+        # Ensure metadata buffer is flushed and loaded before patching episode parquet files.
+        self._meta._close_writer()
+        self._meta.episodes = load_episodes(self._root)
+
+        chunk_idx = self._meta.episodes[start_episode]["meta/episodes/chunk_index"]
+        file_idx = self._meta.episodes[start_episode]["meta/episodes/file_index"]
+        rel_ep_path = DEFAULT_EPISODES_PATH.format(chunk_index=chunk_idx, file_index=file_idx)
+        episode_df_path = self._root / rel_ep_path
         episode_df = pd.read_parquet(episode_df_path)
 
         for ep_idx in range(start_episode, end_episode):
             logger.info(f"Encoding videos for episode {ep_idx}")
 
             if (
-                self._meta.episodes[ep_idx]["data/chunk_index"] != chunk_idx
-                or self._meta.episodes[ep_idx]["data/file_index"] != file_idx
+                self._meta.episodes[ep_idx]["meta/episodes/chunk_index"] != chunk_idx
+                or self._meta.episodes[ep_idx]["meta/episodes/file_index"] != file_idx
             ):
                 episode_df.to_parquet(episode_df_path)
+                self._meta.mark_episode_meta_dirty(rel_ep_path)
                 self._meta.episodes = load_episodes(self._root)
 
-                chunk_idx = self._meta.episodes[ep_idx]["data/chunk_index"]
-                file_idx = self._meta.episodes[ep_idx]["data/file_index"]
-                episode_df_path = self._root / DEFAULT_EPISODES_PATH.format(
-                    chunk_index=chunk_idx, file_index=file_idx
-                )
+                chunk_idx = self._meta.episodes[ep_idx]["meta/episodes/chunk_index"]
+                file_idx = self._meta.episodes[ep_idx]["meta/episodes/file_index"]
+                rel_ep_path = DEFAULT_EPISODES_PATH.format(chunk_index=chunk_idx, file_index=file_idx)
+                episode_df_path = self._root / rel_ep_path
                 episode_df = pd.read_parquet(episode_df_path)
 
             video_ep_metadata = {}
             for video_key in self._meta.video_keys:
                 video_ep_metadata.update(self._save_episode_video(video_key, ep_idx))
             video_ep_metadata.pop("episode_index")
-            video_ep_df = pd.DataFrame(video_ep_metadata, index=[ep_idx]).convert_dtypes(
+            row_matches = episode_df.index[episode_df["episode_index"] == ep_idx]
+            row_idx = row_matches[0] if len(row_matches) > 0 else ep_idx
+            video_ep_df = pd.DataFrame(video_ep_metadata, index=[row_idx]).convert_dtypes(
                 dtype_backend="pyarrow"
             )
 
             episode_df = episode_df.combine_first(video_ep_df)
             episode_df.to_parquet(episode_df_path)
+            self._meta.mark_episode_meta_dirty(rel_ep_path)
             self._meta.episodes = load_episodes(self._root)
 
     def _save_episode_data(self, episode_buffer: dict) -> dict:
@@ -465,24 +733,39 @@ class DatasetWriter:
             file_idx = latest_ep["data/file_index"]
             global_frame_index = latest_ep["index"][-1] + 1
 
-            latest_path = self._root / self._meta.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
-            latest_size_in_mb = get_file_size_in_mb(latest_path)
-
-            frames_in_current_file = global_frame_index - self._current_file_start_frame
-            av_size_per_frame = (
-                latest_size_in_mb / frames_in_current_file if frames_in_current_file > 0 else 0
-            )
-
-            if latest_size_in_mb + av_size_per_frame * ep_num_frames >= self._meta.data_files_size_in_mb:
+            force_rollover = getattr(self, "_force_new_data_shard", False)
+            if force_rollover:
+                self._force_new_data_shard = False
                 chunk_idx, file_idx = update_chunk_file_indices(chunk_idx, file_idx, self._meta.chunks_size)
-                self.close_writer()
                 self._current_file_start_frame = global_frame_index
+            else:
+                latest_rel_path = self._meta.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
+                latest_path = self._root / latest_rel_path
+                latest_size_in_mb = get_file_size_in_mb(latest_path)
+
+                frames_in_current_file = global_frame_index - self._current_file_start_frame
+                av_size_per_frame = (
+                    latest_size_in_mb / frames_in_current_file if frames_in_current_file > 0 else 0
+                )
+
+                if latest_size_in_mb + av_size_per_frame * ep_num_frames >= self._meta.data_files_size_in_mb:
+                    self.close_writer()
+                    if self._active_data_file is not None:
+                        sealed_local, sealed_rel = self._active_data_file
+                        self._on_shard_sealed(sealed_local, sealed_rel)
+                        self._active_data_file = None
+                    chunk_idx, file_idx = update_chunk_file_indices(
+                        chunk_idx, file_idx, self._meta.chunks_size
+                    )
+                    self._current_file_start_frame = global_frame_index
 
         ep_dict["data/chunk_index"] = chunk_idx
         ep_dict["data/file_index"] = file_idx
 
-        path = self._root / self._meta.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
+        rel_path = self._meta.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
+        path = self._root / rel_path
         path.parent.mkdir(parents=True, exist_ok=True)
+        self._active_data_file = (path, rel_path)
 
         table = ep_dataset.with_format("arrow")[:]
         if not self._pq_writer:
@@ -531,42 +814,59 @@ class DatasetWriter:
             or f"videos/{video_key}/chunk_index" not in self._meta.latest_episode
         ):
             chunk_idx, file_idx = 0, 0
-            if self._meta.episodes is not None and len(self._meta.episodes) > 0:
+            if (
+                self._meta.episodes is not None
+                and len(self._meta.episodes) > 0
+                and f"videos/{video_key}/chunk_index" in self._meta.episodes[-1]
+                and self._meta.episodes[-1][f"videos/{video_key}/chunk_index"] is not None
+            ):
                 old_chunk_idx = self._meta.episodes[-1][f"videos/{video_key}/chunk_index"]
                 old_file_idx = self._meta.episodes[-1][f"videos/{video_key}/file_index"]
                 chunk_idx, file_idx = update_chunk_file_indices(
                     old_chunk_idx, old_file_idx, self._meta.chunks_size
                 )
             latest_duration_in_s = 0.0
-            new_path = self._root / video_path_template.format(
+            rel_video_path = video_path_template.format(
                 video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
             )
+            new_path = self._root / rel_video_path
             new_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(ep_path), str(new_path))
+            self._active_video_files[video_key] = (new_path, rel_video_path)
         else:
             latest_ep = self._meta.latest_episode
             chunk_idx = latest_ep[f"videos/{video_key}/chunk_index"][0]
             file_idx = latest_ep[f"videos/{video_key}/file_index"][0]
 
-            latest_path = self._root / video_path_template.format(
+            latest_rel_path = video_path_template.format(
                 video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
             )
+            latest_path = self._root / latest_rel_path
             latest_size_in_mb = get_file_size_in_mb(latest_path)
             latest_duration_in_s = latest_ep[f"videos/{video_key}/to_timestamp"][0]
 
             if latest_size_in_mb + ep_size_in_mb >= self._meta.video_files_size_in_mb:
+                prev_active = self._active_video_files.pop(video_key, None)
+                if prev_active is not None:
+                    self._on_shard_sealed(prev_active[0], prev_active[1])
+                else:
+                    self._on_shard_sealed(latest_path, latest_rel_path)
+
                 chunk_idx, file_idx = update_chunk_file_indices(chunk_idx, file_idx, self._meta.chunks_size)
-                new_path = self._root / video_path_template.format(
+                rel_video_path = video_path_template.format(
                     video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
                 )
+                new_path = self._root / rel_video_path
                 new_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(ep_path), str(new_path))
+                self._active_video_files[video_key] = (new_path, rel_video_path)
                 latest_duration_in_s = 0.0
             else:
                 concatenate_video_files(
                     [latest_path, ep_path],
                     latest_path,
                 )
+                self._active_video_files[video_key] = (latest_path, latest_rel_path)
 
         # Remove temporary directory
         shutil.rmtree(str(ep_path.parent))
@@ -668,6 +968,7 @@ class DatasetWriter:
                 f"from episode {start_ep} to {end_ep - 1}"
             )
             self._batch_save_episode_video(start_ep, end_ep)
+            self._episodes_since_last_encoding = 0
 
     def cancel_pending_videos(self) -> None:
         """Cancel any in-progress streaming encoding without flushing."""
@@ -687,12 +988,24 @@ class DatasetWriter:
                 shutil.rmtree(img_dir)
 
     def finalize(self) -> None:
-        """Flush all pending work and release all resources.
+        """Flush all pending work, upload remaining GooseFS shards, publish metadata, and release resources.
 
         Idempotent — safe to call multiple times.
         """
         if getattr(self, "_finalized", False):
             return
+
+        # If a background shard upload already failed, fail-fast without publishing meta/info.json.
+        if self._uploader is not None and self._uploader.has_error:
+            try:
+                self._uploader.wait_all(shutdown=True)
+            finally:
+                if self.image_writer is not None:
+                    self.image_writer.stop()
+                    self.image_writer = None
+                self.close_writer()
+                self._meta._close_writer()
+
         # 1. Wait for async image writes to complete, then stop
         if self.image_writer is not None:
             self.image_writer.wait_until_done()
@@ -702,12 +1015,62 @@ class DatasetWriter:
         self.flush_pending_videos()
         # 3. Close own parquet writer
         self.close_writer()
-        # 4. Finalize metadata (idempotent)
+
+        # 4. Seal and wait for all remaining data/ and videos/ shards before publishing metadata
+        if self._uploader is not None:
+            if self._active_data_file is not None:
+                local_data, rel_data = self._active_data_file
+                self._active_data_file = None
+                if local_data.is_file():
+                    self._on_shard_sealed(local_data, rel_data)
+            for video_key in list(self._active_video_files.keys()):
+                local_vid, rel_vid = self._active_video_files.pop(video_key)
+                if local_vid.is_file():
+                    # May have been uploaded during an earlier periodic checkpoint; allow overwrite if so.
+                    allow_overwrite = (
+                        self._meta._remote_store is not None
+                        and self._meta._remote_store.config.meta_sync_interval > 0
+                    )
+                    self._on_shard_sealed(local_vid, rel_vid, overwrite=allow_overwrite)
+            # Blocks until all data/video shards finish; raises immediately on failure so
+            # meta/info.json is never published with missing shards.
+            self._uploader.wait_all(shutdown=True)
+
+        if self._owns_video_root_store and self._video_root_store is not None:
+            self._video_root_store.close()
+            self._video_root_store = None
+
+        # 5. Finalize metadata (closes meta pq_writer, uploads meta/*, publishes meta/info.json last)
+        meta_t0 = time.monotonic()
         self._meta.finalize()
+        if self._uploader is not None and self._meta.remote_root is not None:
+            meta_ms = (time.monotonic() - meta_t0) * 1000.0
+            logger.info(
+                "Finalized GooseFS dataset remote_root=%s uploaded_shards=%d uploaded_mb=%.2f meta_publish_ms=%.1f",
+                self._meta.remote_root,
+                self._uploader.total_uploaded_files,
+                self._uploader.total_uploaded_bytes / (1024 * 1024),
+                meta_ms,
+            )
         self._finalized = True
 
     def __del__(self):
-        """Safety net: release resources on garbage collection."""
+        """Safety net: release resources on garbage collection; never auto-publish remote GooseFS metadata."""
         # During interpreter shutdown, referenced objects may already be collected.
         with contextlib.suppress(Exception):
-            self.finalize()
+            if getattr(self, "_uploader", None) is not None:
+                if self.image_writer is not None:
+                    self.image_writer.stop()
+                    self.image_writer = None
+                self.close_writer()
+                self._uploader.cancel_all()
+                if getattr(self, "_owns_video_root_store", False) and self._video_root_store is not None:
+                    self._video_root_store.close()
+                if not getattr(self, "_finalized", False):
+                    logger.warning(
+                        "DatasetWriter for GooseFS target %s was garbage-collected without calling "
+                        "finalize(); remote meta/info.json was NOT published.",
+                        self._meta.remote_root,
+                    )
+            else:
+                self.finalize()

@@ -439,6 +439,7 @@ def record(
                 image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * num_cameras
                 if num_cameras > 0
                 else 0,
+                storage_options=cfg.dataset.storage_options,
             )
             sanity_check_dataset_robot_compatibility(dataset, robot, cfg.dataset.fps, dataset_features)
         else:
@@ -466,6 +467,7 @@ def record(
                 encoder_threads=cfg.dataset.encoder_threads,
                 streaming_encoding=cfg.dataset.streaming_encoding,
                 encoder_queue_maxsize=cfg.dataset.encoder_queue_maxsize,
+                storage_options=cfg.dataset.storage_options,
             )
 
         # Connect the teleoperator before the robot so the robot isn't left idle (and possibly

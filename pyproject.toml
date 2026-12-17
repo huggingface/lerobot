@@ -105,6 +105,14 @@ lancedb-convert = [
     "lerobot[lancedb]",
     "lerobot-lancedb>=0.3.1,<0.4.0",
 ]
+goosefs = [
+    "lerobot[dataset]",
+    "goosefs>=0.2.2,<1.0.0",
+]
+goosefs-opendal = [
+    "lerobot[dataset]",
+    "opendal>=0.45.0,<1.0.0",
+]
 dataset = [
     "datasets>=4.8.0,<6.0.0",
     "pandas>=2.2.3,<3.2.0", # NOTE: Transitive dependency of datasets
@@ -599,6 +607,7 @@ exclude = ["src/lerobot/policies/molmoact2/molmoact2_hf_model"]
 markers = [
     "multigpu: distributed tests needing 2-4 GPUs (CI: docker_publish.yml lane)",
     "multigpu_heavy: 8-GPU sweeps and soak tests; never run in CI",
+    "goosefs: integration tests requiring a live GooseFS Master/Worker cluster",
 ]
 
 [tool.mypy]

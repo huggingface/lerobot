@@ -222,6 +222,11 @@ class DatasetInfo:
     # data access through the storage backend registered for that format.
     storage_format: str | None = None
 
+    # Video storage mode: ``None`` / ``"encode"`` writes MP4 files under ``videos/``;
+    # ``"reference"`` indexes external RGB MP4 files under ``video_root`` in place.
+    video_mode: str | None = None
+    video_root: str | None = None
+
     # Optional metadata
     robot_type: str | None = None
     splits: dict[str, str] = field(default_factory=dict)
@@ -244,13 +249,14 @@ class DatasetInfo:
             raise ValueError(f"data_files_size_in_mb must be positive, got {self.data_files_size_in_mb}")
         if self.video_files_size_in_mb <= 0:
             raise ValueError(f"video_files_size_in_mb must be positive, got {self.video_files_size_in_mb}")
+        if self.video_mode is not None and self.video_mode not in ("encode", "reference"):
+            raise ValueError(f"video_mode must be 'encode', 'reference', or None, got {self.video_mode!r}")
 
     def to_dict(self) -> dict:
         """Return a JSON-serialisable dict.
 
         Converts tuple shapes back to lists so ``json.dump`` can handle them.
-        Drops ``tools`` and ``storage_format`` when unset so existing datasets
-        keep a clean ``info.json``.
+        Drops optional fields when unset so existing datasets keep a clean ``info.json``.
         """
         d = dataclasses.asdict(self)
         for ft in d["features"].values():
@@ -260,6 +266,10 @@ class DatasetInfo:
             d.pop("tools", None)
         if d.get("storage_format") is None:
             d.pop("storage_format", None)
+        if d.get("video_mode") is None:
+            d.pop("video_mode", None)
+        if d.get("video_root") is None:
+            d.pop("video_root", None)
         return d
 
     @classmethod

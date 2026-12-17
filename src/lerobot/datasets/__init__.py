@@ -43,6 +43,17 @@ from .dataset_tools import (
     split_dataset,
 )
 from .factory import make_dataset, make_train_eval_datasets, resolve_delta_timestamps
+from .goosefs_distributed import DistributedJobSpec, EpisodeReceipt, GoosefsDistributedWriter
+from .goosefs_storage import (
+    ExternalVideoReference,
+    GoosefsFsspecFileSystem,
+    GoosefsOpenDalAdapter,
+    GoosefsSdkAdapter,
+    GoosefsStorageConfig,
+    RemoteDatasetStore,
+    RemoteShardUploader,
+    register_goosefs_fsspec,
+)
 from .image_writer import safe_stop_image_writer
 from .io_utils import (
     cast_stats_to_numpy,
@@ -135,7 +146,15 @@ __all__ = [
     "DEFAULT_VIDEO_PATH",
     "DatasetInfo",
     "EVENT_ONLY_STYLES",
+    "DistributedJobSpec",
     "EpisodeAwareSampler",
+    "EpisodeReceipt",
+    "ExternalVideoReference",
+    "GoosefsDistributedWriter",
+    "GoosefsFsspecFileSystem",
+    "GoosefsOpenDalAdapter",
+    "GoosefsSdkAdapter",
+    "GoosefsStorageConfig",
     "INFO_PATH",
     "LEGACY_EPISODES_PATH",
     "LEGACY_EPISODES_STATS_PATH",
@@ -144,6 +163,8 @@ __all__ = [
     "LeRobotDatasetMetadata",
     "MultiLeRobotDataset",
     "PERSISTENT_STYLES",
+    "RemoteDatasetStore",
+    "RemoteShardUploader",
     "RunningQuantileStats",
     "SAY_TOOL_SCHEMA",
     "SCORES_DIR",
@@ -198,6 +219,7 @@ __all__ = [
     "reencode_dataset",
     "reencode_video",
     "register_dataset_reader",
+    "register_goosefs_fsspec",
     "remove_feature",
     "render_message_turns",
     "render_sample",
