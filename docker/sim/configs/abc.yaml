@@ -1,0 +1,10 @@
+# Settings left out (fps, control_mode, semantics, component names) come from the integration's sim_settings().
+deployment: abc
+sim:
+  type: abc
+  # Empty: every abc_sim task, one suite each. Clients pick theirs with --env.task.
+  task: ""
+  kwargs:
+    episode_length: 3540
+    observation_height: 480
+    observation_width: 640

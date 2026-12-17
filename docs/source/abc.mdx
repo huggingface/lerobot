@@ -1,0 +1,94 @@
+# ABC
+
+ABC is the MuJoCo simulation benchmark of **Scalable Behavior Cloning with Open Data, Training, and Evaluation**: a bimanual cell of two **YAM** arms with parallel grippers, a top camera and a camera on each wrist, and tasks scored by evaluators that read the simulator's state. LeRobot runs `abc_sim`'s tasks (bottles, mugs, plates, counting, relative placement, clutter, drawers, pouring, sorting, chess, spelling, a conveyor...) as abc_sim runs them, each from a seeded randomized scene, with joint position control.
+
+- Paper: [Scalable Behavior Cloning with Open Data, Training, and Evaluation](https://arxiv.org/abs/2606.27375)
+- Project page: [abc.bot](https://abc.bot)
+- Simulator: `abc_sim` in [Tonghe-Zhang/abc-rigor](https://github.com/Tonghe-Zhang/abc-rigor) at `254140d8`
+
+## Requirements and licences
+
+- **Rendering**: MuJoCo simulates on the CPU and renders the cameras with OpenGL through EGL (`MUJOCO_GL=egl`).
+- **Docker**, for the served setup below: [BuildKit (`docker buildx`)](https://docs.docker.com/go/buildx/) to build the image, and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) so that the container can render on the GPU.
+
+| Component                                                                      | Licence    |
+| ------------------------------------------------------------------------------ | ---------- |
+| `abc_sim` (abc-rigor), MuJoCo                                                  | Apache 2.0 |
+| Simulator assets: RoboCasa objects, Google Scanned Objects, Sketchfab creators | CC BY 4.0  |
+| Simulator assets: freepoly.org tin                                             | CC0        |
+| Simulator assets: LIBERO cabinet, i2rt YAM robot model                         | MIT        |
+| Simulator assets: modelled in-house, and every scene and task MJCF             | Apache 2.0 |
+
+abc-rigor's README lists the object of each asset package and its author; the packages ship their per-object credits. Its `prepare.py --sim` downloads the 37 asset packages (640 MB, 1.7 GB unpacked) from `abc-data.timehorizons.org` and checks each against the sha256 the commit's `abc_sim/models/assets_manifest.json` records.
+
+## Run it served (recommended)
+
+`abc_sim` reads its scenes and assets from its own checkout, so it is installed editable from a clone, with MuJoCo 3.8, which LeRobot's `libero` extra does not accept (it needs MuJoCo below 3.4). Run it in its own Docker image, behind `lerobot-env-server`, and your policy in your usual LeRobot environment:
+
+```bash
+# Build the image on first use (abc_sim and its assets), then serve
+lerobot-env-server --config_path=docker/sim/configs/abc.yaml --docker=true
+
+# In your LeRobot environment
+lerobot-eval \
+  --policy.path=<your YAM joint-space policy> \
+  --env.type=abc \
+  --env.task=put_plastic_bottles_in_bin \
+  --env.server.endpoint=tcp/127.0.0.1:7448 \
+  --eval.batch_size=1 \
+  --eval.n_episodes=20
+```
+
+The server runs every abc_sim task: the client opens the ones it asks for.
+
+## Run it locally
+
+With `abc_sim` installed in your LeRobot environment, drop `--env.server.endpoint` and `lerobot-eval` runs ABC in its own process:
+
+```bash
+git clone https://github.com/Tonghe-Zhang/abc-rigor.git
+git -C abc-rigor checkout 254140d84269579b9fda112be17b36b846449931
+uv pip install "mujoco~=3.8.0" "tyro==1.0.16"
+uv pip install --no-deps -e abc-rigor/abc_sim
+python abc-rigor/prepare.py --sim       # the 37 asset packages, into abc-rigor/abc_sim/models/assets
+export MUJOCO_GL=egl
+```
+
+## Tasks
+
+Each task is its own suite with one task id, so `lerobot-eval` reports a success rate per task and overall. `--env.task` takes a comma-separated list of abc_sim task names, or none for all of them, for example `throw_plastic_bottles_in_bin`, `turn_mug_right_side_up`, `put_relative`, `multi_drawer_search`, `pouring`, `sort_lego_blocks` or `spell_cat`. `abc_sim.list_task_specs()` lists them all.
+
+The env's task description is the task's instruction, drawn with the scene (e.g. "put the lemon behind the coffee cup"). `multi_drawer_search` asks for its next object once the robot puts the current one in the goal bin; `lerobot-eval` passes the current instruction to the policy at every step.
+
+## Observations and actions
+
+| Feature                                                                         | Shape         | Content                                                              |
+| ------------------------------------------------------------------------------- | ------------- | -------------------------------------------------------------------- |
+| `observation.images.top`, `observation.images.left`, `observation.images.right` | 480 × 640 × 3 | Top camera, left and right wrist cameras                             |
+| `observation.state`                                                             | 14            | Per arm, left then right: `joint1.pos` … `joint6.pos`, `gripper.pos` |
+| `action`                                                                        | 14            | The joint positions to reach, with the state's names                 |
+
+Joint positions are in radians. The gripper is its opening, 0 closed and 1 open. The names are prefixed `left_` and `right_`.
+
+## Episodes
+
+Each step is one abc_sim control period (about 30 Hz). The task's evaluator runs at every physics step. The episode ends **terminated** at its first success, or once the evaluator reports a failure the task can no longer recover from, and **truncated** after `episode_length` steps: 3540 by default, the horizon of ABC's own sim evaluation. The reward and `info["metrics"]["task_reward"]` are the evaluator's score, between 0 and 1.
+
+## Sim robot
+
+ABC can also stand in for a real robot in `lerobot-rollout`, `lerobot-record` and the other robot tools (see [Simulation: local or served](./simulation)):
+
+```bash
+lerobot-rollout \
+  --robot.type=sim --robot.env.type=abc --robot.env.task=put_plastic_bottles_in_bin --robot.task_id=0 \
+  --robot.env.server.endpoint=tcp/127.0.0.1:7448 \
+  --policy.path=<your policy> --fps=30 ...
+```
+
+## Environment config reference
+
+| Parameter                                 | Default                      | Description                          |
+| ----------------------------------------- | ---------------------------- | ------------------------------------ |
+| `task`                                    | `put_plastic_bottles_in_bin` | Comma-separated task names           |
+| `episode_length`                          | `3540`                       | Steps before an episode is truncated |
+| `observation_height`, `observation_width` | `480`, `640`                 | Camera frame size                    |

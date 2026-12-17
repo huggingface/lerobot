@@ -777,3 +777,35 @@ class RoboLabEnvConfig(EnvConfig):
                 "observation_width": self.observation_width,
             },
         }
+
+
+@EnvConfig.register_subclass("abc")
+@dataclass
+class AbcEnvConfig(EnvConfig):
+    """ABC: bimanual YAM manipulation tasks in MuJoCo, as abc_sim runs them.
+
+    Each task is its own suite; `task` is a comma-separated list of abc_sim task names, or empty for all of them.
+    Actions and states are
+    abc_sim's 14 joint positions: per arm six joints in radians and the gripper opening (0 closed, 1 open).
+
+    Requires abc_sim and its assets, best run from the abc_native stage of docker/Dockerfile.sim.
+    Benchmark: https://github.com/Tonghe-Zhang/abc-rigor
+    """
+
+    task: str = "put_plastic_bottles_in_bin"
+    fps: int = 30
+    # Steps before an episode is truncated: ABC's own sim eval horizon (236 chunks of 15 actions).
+    episode_length: int = 3540
+    observation_height: int = 480
+    observation_width: int = 640
+
+    def sim_settings(self) -> dict[str, Any]:
+        return {
+            "type": "abc",
+            "task": self.task,
+            "kwargs": {
+                "episode_length": self.episode_length,
+                "observation_height": self.observation_height,
+                "observation_width": self.observation_width,
+            },
+        }
