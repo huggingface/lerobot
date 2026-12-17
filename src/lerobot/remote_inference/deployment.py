@@ -77,8 +77,14 @@ def _inference_identity(cfg: ServerConfig, policy_cfg: PreTrainedConfig) -> dict
     policy.pop("pretrained_path", None)
     policy.pop("device", None)
     uses_rtc = any(mode != ExecutionMode.CHUNK for mode in cfg.execution.supported_modes)
+    tf32 = {
+        "matmul": torch.backends.cuda.matmul.allow_tf32,
+        "cudnn": torch.backends.cudnn.allow_tf32,
+    }
     return {
         "policy": policy,
+        # Preserve existing pins for the default (both TF32 switches enabled).
+        **({"tf32": tf32} if not all(tf32.values()) else {}),
         "semantics": cfg.semantics,
         "robot_type": cfg.robot_type,
         "features": [asdict(feature) for feature in cfg.features],
