@@ -21,10 +21,10 @@ evaluation/deployment with `lerobot-eval` and `lerobot-rollout`.
 ## Citation
 
 ```bibtex
-@article{marrie2026reki,
-  title   = {{REKI}: Registering Knowledge in {VLAs}},
-  author  = {Marrie, Juliette and Pacaud, Paul and Ramanana Rahary, Adrien and Chen, Shizhe and B{\"o}hle, Moritz},
-  journal = {arXiv:2610.22178},
-  year    = {2026}
+@inproceedings{marrie2027reki,
+  title     = {{REKI}: Registering Knowledge in {VLAs}},
+  author    = {Marrie, Juliette and Pacaud, Paul and Ramanana Rahary, Adrien and Chen, Shizhe and B{\"o}hle, Moritz},
+  booktitle = {Proceedings of the International Conference on Learning Representations (ICLR)},
+  year      = {2027}
 }
 ```
