@@ -94,6 +94,9 @@ def create_empty_dataset_info(
     chunks_size: int | None = None,
     data_files_size_in_mb: int | None = None,
     video_files_size_in_mb: int | None = None,
+    *,
+    video_mode: str | None = None,
+    video_root: str | None = None,
 ) -> DatasetInfo:
     """Create a template ``DatasetInfo`` object for a new dataset's ``meta/info.json``.
 
@@ -106,10 +109,15 @@ def create_empty_dataset_info(
         chunks_size (int | None): Max files per chunk directory. Defaults to ``DEFAULT_CHUNK_SIZE``.
         data_files_size_in_mb (int | None): Max parquet file size in MB. Defaults to ``DEFAULT_DATA_FILE_SIZE_IN_MB``.
         video_files_size_in_mb (int | None): Max video file size in MB. Defaults to ``DEFAULT_VIDEO_FILE_SIZE_IN_MB``.
+        video_mode (str | None): ``None`` / ``"encode"`` or ``"reference"``.
+        video_root (str | None): Optional default prefix for external videos in ``"reference"`` mode.
 
     Returns:
         DatasetInfo: A typed dataset information object with initial metadata.
     """
+    if video_mode not in (None, "encode", "reference"):
+        raise ValueError(f"video_mode must be 'encode', 'reference', or None, got {video_mode!r}")
+    is_reference = video_mode == "reference"
     return DatasetInfo(
         codebase_version=codebase_version,
         fps=fps,
@@ -119,7 +127,9 @@ def create_empty_dataset_info(
         data_files_size_in_mb=data_files_size_in_mb or DEFAULT_DATA_FILE_SIZE_IN_MB,
         video_files_size_in_mb=video_files_size_in_mb or DEFAULT_VIDEO_FILE_SIZE_IN_MB,
         data_path=DEFAULT_DATA_PATH,
-        video_path=DEFAULT_VIDEO_PATH if use_videos else None,
+        video_path=DEFAULT_VIDEO_PATH if (use_videos and not is_reference) else None,
+        video_mode=video_mode if is_reference else None,
+        video_root=video_root if is_reference else None,
     )
 
 
@@ -251,13 +261,22 @@ def get_delta_indices(delta_timestamps: dict[str, list[float]], fps: int) -> dic
     return delta_indices
 
 
-def validate_frame(frame: dict, features: dict) -> None:
+def validate_frame(frame: dict, features: dict, *, skip_video_keys: bool = False) -> None:
     # DEFAULT_FEATURES (timestamp, frame_index, episode_index, index, task_index) are
     # auto-populated by the recording pipeline (add_frame / save_episode) and must not
     # be supplied by the caller. Excluding them here means any frame dict that contains
     # these keys will be rejected as extra features.
-    expected_features = set(features) - set(DEFAULT_FEATURES)
+    video_keys = {k for k, ft in features.items() if ft["dtype"] == "video"} if skip_video_keys else set()
+    expected_features = set(features) - set(DEFAULT_FEATURES) - video_keys
     actual_features = set(frame)
+
+    if skip_video_keys:
+        unexpected_videos = actual_features & video_keys
+        if unexpected_videos:
+            raise ValueError(
+                f"Reference video mode does not accept video frames in add_frame(); "
+                f"got unexpected video keys {sorted(unexpected_videos)}. Pass video_refs to save_episode() instead."
+            )
 
     # task is a special required field that's not part of regular features
     if "task" not in actual_features:
@@ -429,7 +448,13 @@ def validate_feature_language(name: str, value) -> str:
     return ""
 
 
-def validate_episode_buffer(episode_buffer: dict, total_episodes: int, features: dict) -> None:
+def validate_episode_buffer(
+    episode_buffer: dict,
+    total_episodes: int,
+    features: dict,
+    *,
+    skip_video_keys: bool = False,
+) -> None:
     """Validate the episode buffer before it's written to disk.
 
     Ensures the buffer has the required keys, contains at least one frame, and
@@ -439,6 +464,8 @@ def validate_episode_buffer(episode_buffer: dict, total_episodes: int, features:
         episode_buffer (dict): The buffer containing data for a single episode.
         total_episodes (int): The current total number of episodes in the dataset.
         features (dict): The LeRobot features dictionary for the dataset.
+        skip_video_keys (bool): If True (reference video mode), video feature keys
+            may be omitted from ``episode_buffer``.
 
     Raises:
         ValueError: If the buffer is invalid.
@@ -461,9 +488,14 @@ def validate_episode_buffer(episode_buffer: dict, total_episodes: int, features:
         raise ValueError("You must add one or several frames with `add_frame` before calling `add_episode`.")
 
     buffer_keys = set(episode_buffer.keys()) - {"task", "size"}
-    if not buffer_keys == set(features):
+    expected_keys = set(features)
+    if skip_video_keys:
+        video_keys = {k for k, ft in features.items() if ft["dtype"] == "video"}
+        expected_keys -= video_keys
+        buffer_keys -= video_keys
+    if not buffer_keys == expected_keys:
         raise ValueError(
             f"Features from `episode_buffer` don't match the ones in `features`."
-            f"In episode_buffer not in features: {buffer_keys - set(features)}"
-            f"In features not in episode_buffer: {set(features) - buffer_keys}"
+            f"In episode_buffer not in features: {buffer_keys - expected_keys}"
+            f"In features not in episode_buffer: {expected_keys - buffer_keys}"
         )

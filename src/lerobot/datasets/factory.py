@@ -201,6 +201,7 @@ def make_dataset(cfg: "TrainPipelineConfig") -> LeRobotDataset | StreamingLeRobo
                 repeat=True,
                 repo_type=repo_type,
                 subfolder=cfg.dataset.subfolder,
+                storage_options=cfg.dataset.storage_options,
             )
     else:
         raise NotImplementedError("The MultiLeRobotDataset isn't supported for now.")
