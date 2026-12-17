@@ -1,0 +1,215 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from lerobot.robots.bi_maker_follower import BiMakerFollower, BiMakerFollowerConfig
+from lerobot.robots.maker_follower import MakerFollowerConfig
+from tests.mocks.mock_maker import (
+    make_ready,
+    mock_bus,
+    mock_hardware as mock_arm_hardware,
+    without_hardware_packages,
+)
+
+
+def arm_config(port="can0", **kwargs):
+    return MakerFollowerConfig(port=port, gravity_compensation=False, **kwargs)
+
+
+@pytest.fixture
+def robot(tmp_path, monkeypatch):
+    without_hardware_packages(monkeypatch)
+    robot = BiMakerFollower(
+        BiMakerFollowerConfig(
+            id="test",
+            calibration_dir=tmp_path,
+            left_arm_config=arm_config("can0"),
+            right_arm_config=arm_config("can1"),
+        )
+    )
+    yield robot
+    for arm in robot.arms.values():  # so the destructor doesn't disconnect during a later test
+        arm._connected = False
+
+
+def mock_hardware(robot, monkeypatch):
+    for arm in robot.arms.values():
+        mock_arm_hardware(arm, monkeypatch)
+
+
+def ready(robot):
+    for arm in robot.arms.values():
+        make_ready(arm)
+    return dict.fromkeys(robot.action_features, 0.0)
+
+
+def test_arms_need_distinct_interfaces():
+    with pytest.raises(ValueError, match="distinct CAN interfaces"):
+        BiMakerFollowerConfig(left_arm_config=arm_config("can0"), right_arm_config=arm_config("can0"))
+
+
+def test_actions_and_observations_are_prefixed(robot):
+    action = ready(robot)
+    assert {key.split("_", 1)[0] for key in action} == {"left", "right"}
+    sent = robot.send_action(action)
+    assert set(sent) == set(action)
+    assert set(robot.get_observation()) == set(robot.observation_features)
+
+
+def test_top_level_cameras_keep_their_names_with_depth(robot):
+    robot._top_level_cam_keys = {"top"}
+    robot.left_arm.config.cameras = {"top": MagicMock(height=4, width=6, use_rgb=True, use_depth=True)}
+    robot.right_arm.config.cameras = {"wrist": MagicMock(height=4, width=6, use_rgb=True, use_depth=False)}
+    assert set(robot._cameras_ft) == {"top", "top_depth", "right_wrist"}
+    ready(robot)
+    robot.left_arm.get_observation = MagicMock(
+        return_value={"shoulder_pan.pos": 0.0, "top": 1, "top_depth": 2}
+    )
+    robot.right_arm.get_observation = MagicMock(return_value={"wrist": 3})
+    assert robot.get_observation() == {
+        "left_shoulder_pan.pos": 0.0,
+        "top": 1,
+        "top_depth": 2,
+        "right_wrist": 3,
+    }
+
+
+def test_connect_needs_no_calibration(robot, monkeypatch, tmp_path):
+    mock_hardware(robot, monkeypatch)
+    robot.connect()
+    assert robot.is_calibrated and robot.is_connected
+    robot.calibrate()
+    for arm in robot.arms.values():
+        assert arm.controller.active
+        arm.bus.disable_torque.assert_not_called()
+    robot.disconnect()
+    assert not any(tmp_path.iterdir())
+
+
+def test_stale_feedback_on_either_arm_stops_both(robot):
+    action = ready(robot)
+    robot.right_arm.controller._updated_at -= 1
+    with pytest.raises(ConnectionError, match="stale"):
+        robot.send_action(action)
+    with pytest.raises(ConnectionError, match="stopped"):
+        robot.left_arm.controller.latest()
+
+
+def test_a_fault_on_one_arm_leaves_both_holding(robot):
+    for arm in robot.arms.values():
+        make_ready(arm)
+        arm.bus = arm.controller._bus = mock_bus()
+        arm.bus.enabled = True
+    robot.left_arm.bus.read_states.side_effect = ConnectionError("motor 3 reports fault 0x00000001")
+    robot.left_arm.controller._run()
+    robot.right_arm.controller._run()  # sees the shared fault at once
+    assert robot.left_arm.controller._failure is not None and robot.right_arm.controller._failure is None
+    for arm in robot.arms.values():
+        hold = arm.bus.send_confirmed.call_args.args[0]
+        assert hold["shoulder_lift"].kp == 150 and (hold["gripper"].kp, hold["gripper"].kd) == (0.0, 0.0)
+        arm.bus.disable_torque.assert_not_called()
+
+
+def test_a_fault_on_the_first_arm_refuses_torque_on_the_second(robot, monkeypatch):
+    mock_hardware(robot, monkeypatch)
+    start_left = robot.left_arm.controller.start
+
+    def start_then_fault():
+        start_left()
+        robot._fault.set()  # what the left control loop does when it faults
+
+    monkeypatch.setattr(robot.left_arm.controller, "start", start_then_fault)
+    with pytest.raises(ConnectionError):
+        robot.connect()
+    robot.left_arm.bus.enable_torque_at.assert_called_once()
+    robot.right_arm.bus.enable_torque_at.assert_not_called()
+
+
+def test_a_fault_while_the_second_arm_reads_its_state_refuses_its_torque(robot, monkeypatch):
+    mock_hardware(robot, monkeypatch)
+    read = robot.right_arm.controller.read_state
+
+    def read_then_fault():
+        state = read()
+        robot._fault.set()
+        return state
+
+    monkeypatch.setattr(robot.right_arm.controller, "read_state", read_then_fault)
+    with pytest.raises(ConnectionError, match="can't start after a fault"):
+        robot.connect()
+    robot.left_arm.bus.enable_torque_at.assert_called_once()
+    robot.right_arm.bus.enable_torque_at.assert_not_called()
+
+
+def test_both_arms_share_their_fault_event_with_their_bus(robot):
+    for arm in robot.arms.values():
+        assert arm.bus.fault_event is arm.controller.fault_event is robot._fault
+
+
+def test_bad_second_arm_position_never_enables_first(robot, monkeypatch):
+    mock_hardware(robot, monkeypatch)
+    robot.right_arm.bus.read_states.return_value.position[1] = -1
+    with pytest.raises(ValueError, match="initial_position_deg"):
+        robot.connect()
+    for arm in robot.arms.values():
+        arm.bus.enable_torque_at.assert_not_called()
+        arm.bus.disconnect.assert_called_once()
+
+
+def test_failed_second_arm_connection_releases_the_first(robot, monkeypatch):
+    mock_hardware(robot, monkeypatch)
+    robot.right_arm.bus.connect.side_effect = ConnectionError("Handshake failed")
+    with pytest.raises(ConnectionError, match="Handshake"):
+        robot.connect()
+    robot.left_arm.bus.disconnect.assert_called_once()
+    assert not robot.left_arm.is_connected
+    robot.right_arm.bus.connect.side_effect = None
+    robot.connect()  # reconnects after the failure
+    assert robot.is_connected
+    robot.disconnect()
+    robot.connect()  # and after a disconnect
+    robot.disconnect()
+
+
+def test_partial_disconnect_can_be_retried(robot):
+    for arm in robot.arms.values():
+        arm._connected = True
+    robot.left_arm.disconnect = MagicMock(side_effect=RuntimeError("controller did not stop"))
+    robot.right_arm.disconnect = MagicMock(side_effect=lambda: setattr(robot.right_arm, "_connected", False))
+    with pytest.raises(RuntimeError, match="controller did not stop"):
+        robot.disconnect()
+    assert not robot.is_connected
+    robot.left_arm.disconnect.side_effect = lambda: setattr(robot.left_arm, "_connected", False)
+    robot.disconnect()
+    assert robot.left_arm.disconnect.call_count == 2
+    robot.right_arm.disconnect.assert_called_once()
+
+
+def test_installed_optional_dependencies_allow_construction(tmp_path):
+    motorbridge = pytest.importorskip("motorbridge")
+    pytest.importorskip("placo")
+    if not hasattr(motorbridge.Controller, "add_robstride_mit_motor"):
+        pytest.skip("the installed MotorBridge has no RobStride MIT support")
+    bot = BiMakerFollower(
+        BiMakerFollowerConfig(
+            id="imports",
+            calibration_dir=tmp_path,
+            left_arm_config=MakerFollowerConfig(port="can0"),
+            right_arm_config=MakerFollowerConfig(port="can1"),
+        )
+    )
+    assert not bot.is_connected and bot.supports_position_hold
