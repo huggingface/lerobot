@@ -62,6 +62,7 @@ from .pi0_fast.configuration_pi0_fast import PI0FastConfig as PI0FastConfig
 from .pi05.configuration_pi05 import PI05Config as PI05Config
 from .praxis.configuration_praxis import PraxisConfig as PraxisConfig
 from .pretrained import PreTrainedPolicy as PreTrainedPolicy
+from .reki.configuration_reki import RekiConfig as RekiConfig
 from .rtc import (
     ActionQueue,
     QueueSnapshot,
@@ -115,6 +116,7 @@ __all__ = [
     "PI0FastConfig",
     "PI05Config",
     "PraxisConfig",
+    "RekiConfig",
     "SmolVLAConfig",
     "TDMPCConfig",
     "VLAJEPAConfig",
