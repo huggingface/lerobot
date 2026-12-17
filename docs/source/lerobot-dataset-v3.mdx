@@ -505,7 +505,9 @@ A backend is a module exposing two names:
 - `localize_root(repo_id, root, revision, token=..., force_cache_sync=..., storage_options=...)` — materializes
   `meta/` locally for an object-store root and returns the directory holding it. Raise
   `FileNotFoundError` if the root is not yours, or `ImportError` if your optional dependencies
-  are missing. The other formats are then tried. Like the reader, this hook receives
+  are missing. The other formats are then tried. Any other error does not stop the probe either,
+  but if no format recognizes the root, the first such error is raised with the attempts noted on
+  it. Like the reader, this hook receives
   `storage_options` only when nonempty, so give it a default of `None`.
 
 #### Package your backend
