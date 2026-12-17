@@ -45,6 +45,9 @@ def test_missing_metrics_fail(tmp_path):
     "metrics,expected",
     [
         ({"pc_success": 0, "n_episodes": 1}, 0),
+        ({"pc_success": False, "n_episodes": 1}, 1),
+        ({"pc_success": True, "n_episodes": 1}, 1),
+        ({"pc_success": 100, "n_episodes": True}, 1),
         ({"pc_success": float("inf"), "n_episodes": 1}, 1),
         ({"pc_success": 101, "n_episodes": 1}, 1),
         ({"pc_success": 0, "n_episodes": 0}, 1),
