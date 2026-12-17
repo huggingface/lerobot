@@ -2,6 +2,7 @@ import torch
 
 from lerobot.datasets import LeRobotDataset
 from lerobot.rewards import RewardClassifierConfig, make_reward_model, make_reward_pre_post_processors
+from lerobot.utils.feature_utils import dataset_to_policy_features
 
 
 def main():
@@ -16,6 +17,7 @@ def main():
     camera_keys = dataset.meta.camera_keys
 
     config = RewardClassifierConfig(
+        input_features=dataset_to_policy_features({key: dataset.meta.features[key] for key in camera_keys}),
         num_cameras=len(camera_keys),
         device=device,
         # backbone model to extract features from the image frames
