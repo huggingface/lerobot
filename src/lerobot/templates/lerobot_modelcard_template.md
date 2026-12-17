@@ -73,9 +73,6 @@ NAT VLA is a vision-language-action model built on LFM2-VL that writes robot act
 [Cosmos3](https://research.nvidia.com/labs/cosmos-lab/cosmos3/) is a world action model for robot control, built on NVIDIA's Cosmos 3 omnimodal world models. Its Mixture-of-Transformers backbone jointly predicts the future video frames and the next robot action chunk from camera observations and a language instruction, with flow matching over the Wan2.2 VAE latents and the actions.
 {% elif model_name == "reki" %}
 [REKI](https://arxiv.org/abs/2610.22178) is a 2.2B Vision-Language-Action model from Kyutai that pairs a Qwen3.5-2B vision-language backbone with a flow-matching Diffusion Transformer action expert equipped with per-frame register memory, carrying multi-second episode history across chunks without rerunning historical frames through the VLM.
-
-> [!IMPORTANT]
-> Checkpoints fine-tuned from Kyutai's released REKI weights (`kyutai/reki-2b`, `kyutai/reki-2b-*`) inherit the weights' [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) license (non-commercial, share-alike), not Apache-2.0.
 {% else %}
 This is a **{{ model_name }}** policy trained with [LeRobot](https://github.com/huggingface/lerobot).
 {% endif %}
