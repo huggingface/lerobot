@@ -32,10 +32,12 @@ from lerobot.utils.import_utils import get_safe_default_video_backend
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader, DatasetReader
 from .dataset_writer import DatasetWriter
+from .goosefs_storage import ExternalVideoReference, RemoteDatasetStore
 from .storage import (
     DEFAULT_STORAGE_FORMAT,
     LANCE_STORAGE_FORMAT,
     dataset_location,
+    is_goosefs_uri,
     is_remote_uri,
     localize_remote_root,
     make_dataset_reader,
@@ -438,6 +440,13 @@ class LeRobotDataset(torch.utils.data.Dataset):
             raise RuntimeError(
                 "Cannot read from a dataset that is being recorded. Call finalize() first, then access items."
             )
+        if self.meta.is_remote_write and not self.meta._keep_staging:
+            raise RuntimeError(
+                f"Cannot read back locally from GooseFS write instance for {self.meta.remote_root!r} "
+                "because local staging shards were deleted after upload (goosefs_keep_staging=false). "
+                "Read the finalized dataset via StreamingLeRobotDataset(repo_id, root=remote_root), "
+                "or pass storage_options={'goosefs_keep_staging': 'true'} to retain a local copy."
+            )
         if self.reader is None:
             self.meta.ensure_readable()
             self.reader = DatasetReader(
@@ -545,22 +554,26 @@ class LeRobotDataset(torch.utils.data.Dataset):
         """
         self._require_writer("add_frame").add_frame(frame)
 
-    def save_episode(self, episode_data: dict | None = None, parallel_encoding: bool = True) -> None:
-        """Save the current episode buffer to disk.
+    def save_episode(
+        self,
+        episode_data: dict | None = None,
+        parallel_encoding: bool = True,
+        *,
+        video_refs: Mapping[str, ExternalVideoReference] | None = None,
+        compute_video_stats: bool = True,
+    ) -> None:
+        """Save the current episode buffer to disk (and GooseFS when configured).
 
-        Delegates to :meth:`DatasetWriter.save_episode`. Encodes videos, writes
-        parquet data, and updates metadata. The episode buffer is reset afterward.
-
-        Args:
-            episode_data: Optional pre-built episode dict. If ``None``, uses the
-                internal episode buffer populated by :meth:`add_frame`.
-            parallel_encoding: If ``True`` and multiple cameras exist, encode
-                videos in parallel using a process pool.
-
-        Raises:
-            RuntimeError: If the dataset is read-only (no writer).
+        Delegates to :meth:`DatasetWriter.save_episode`. Encodes videos (or
+        validates ``video_refs`` in ``video_mode='reference'``), writes parquet
+        data, and updates metadata. The episode buffer is reset afterward.
         """
-        self._require_writer("save_episode").save_episode(episode_data, parallel_encoding)
+        self._require_writer("save_episode").save_episode(
+            episode_data,
+            parallel_encoding,
+            video_refs=video_refs,
+            compute_video_stats=compute_video_stats,
+        )
 
     def clear_episode_buffer(self, delete_images: bool = True) -> None:
         """Discard the current episode buffer without saving.
@@ -630,7 +643,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 :meth:`finalize` has not been called yet.
         """
         if isinstance(idx, slice):
-            return [self[item_idx] for item_idx in range(*idx.indices(len(self)))]
+            return self.__getitems__(list(range(*idx.indices(len(self)))))
 
         return self._ensure_reader().get_item(idx)
 
@@ -717,6 +730,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
             raise NotImplementedError(
                 f"push_to_hub is not supported for storage_format={self.meta.storage_format!r}: "
                 "the data files are not managed by LeRobotDataset."
+            )
+        if self.meta.is_remote_write and not self.meta._keep_staging:
+            raise RuntimeError(
+                f"push_to_hub() cannot upload from GooseFS write instance {self.meta.remote_root!r} "
+                "because local staging shards were deleted after upload (goosefs_keep_staging=false). "
+                "Set push_to_hub=False or pass storage_options={'goosefs_keep_staging': 'true'}."
             )
         subfolder = self.meta.subfolder
         # Hidden entries under scores/ are unpublished parts of an interrupted scoring run.
@@ -842,54 +861,17 @@ class LeRobotDataset(torch.utils.data.Dataset):
         data_files_size_in_mb: int | None = None,
         *,
         subfolder: str | None = None,
+        storage_options: dict[str, str] | None = None,
+        staging_dir: str | Path | None = None,
+        video_mode: Literal["encode", "reference"] | None = None,
+        video_root: str | None = None,
+        _remote_store: RemoteDatasetStore | None = None,
+        _video_root_store: RemoteDatasetStore | None = None,
     ) -> "LeRobotDataset":
         """Create a new LeRobotDataset from scratch for recording data.
 
-        Returns a write-mode dataset with an active :class:`DatasetWriter`. Use
-        :meth:`add_frame` / :meth:`save_episode` to populate it, then
-        :meth:`finalize` when done.
-
-        Args:
-            repo_id: Repository identifier, typically ``'{hf_user}/{dataset_name}'``.
-            fps: Frames per second used during data collection.
-            features: Feature specification dict mapping feature names to their
-                type/shape metadata.
-            root: Local directory for dataset storage. Defaults to
-                ``$HF_LEROBOT_HOME/{repo_id}``. With a ``subfolder``, this is the
-                local copy of the repository and the dataset lives in
-                ``root/subfolder``.
-            robot_type: Optional robot type string stored in metadata.
-            use_videos: If ``True``, visual modalities are stored as MP4 videos.
-                If ``False``, they are stored as images.
-            tolerance_s: Timestamp synchronization tolerance in seconds.
-            image_writer_processes: Number of subprocesses for async image
-                writing. ``0`` means use threads only.
-            image_writer_threads: Number of threads for async image writing.
-            video_backend: Video decoding backend (used when reading back).
-            batch_encoding_size: Number of episodes to accumulate before
-                batch-encoding videos. ``1`` means encode immediately.
-            rgb_encoder: Video encoder settings for cameras (codec, quality, etc.).
-                When ``None``, :func:`~lerobot.configs.video.rgb_encoder_defaults` is used.
-            depth_encoder: Video encoder settings for depth cameras (codec, quality, etc.).
-                When ``None``, :func:`~lerobot.configs.video.depth_encoder_defaults` is used.
-            encoder_threads: Number of encoder threads (global). ``None``
-                lets the codec decide.
-            metadata_buffer_size: Number of episode metadata records to buffer
-                before flushing to parquet.
-            streaming_encoding: If ``True``, encode video frames in real-time
-                during capture instead of writing images first.
-            encoder_queue_maxsize: Max buffered frames per camera when using
-                streaming encoding.
-            encoder_drop_on_full: When ``True`` (default), streaming encoding
-                drops frames rather than blocking once a camera's queue is full,
-                so a slow encoder cannot stall a live capture loop. Set to
-                ``False`` for offline conversion, where waiting is harmless but a
-                dropped frame silently shortens the video.
-            subfolder: Path of the dataset inside its Hub repository, for
-                repositories that hold several datasets.
-
-        Returns:
-            A new :class:`LeRobotDataset` in write mode.
+        Supports local POSIX paths as well as GooseFS URIs (``gfs://...`` / ``goosefs://...``)
+        and ``video_mode="reference"`` for in-place MP4 indexing.
         """
         obj = cls.__new__(cls)
         obj.meta = LeRobotDatasetMetadata.create(
@@ -903,6 +885,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
             video_files_size_in_mb=video_files_size_in_mb,
             data_files_size_in_mb=data_files_size_in_mb,
             subfolder=subfolder,
+            storage_options=storage_options,
+            staging_dir=staging_dir,
+            video_mode=video_mode,
+            video_root=video_root,
+            _remote_store=_remote_store,
         )
         obj.repo_id = obj.meta.repo_id
         obj._requested_root = obj.meta._requested_root
@@ -917,13 +904,13 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._depth_output_unit = DEFAULT_DEPTH_UNIT
         obj._batch_encoding_size = batch_encoding_size
         obj._encoder_threads = encoder_threads
-        obj._storage_root = None
+        obj._storage_root = obj.meta.remote_root
 
         # Reader is lazily created on first access (write-only mode)
         obj.reader = None
 
         streaming_enc = None
-        if streaming_encoding and len(obj.meta.video_keys) > 0:
+        if streaming_encoding and len(obj.meta.video_keys) > 0 and not obj.meta.is_reference_video_mode:
             streaming_enc = cls._build_streaming_encoder(
                 fps,
                 rgb_encoder,
@@ -940,6 +927,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
             encoder_threads=encoder_threads,
             batch_encoding_size=batch_encoding_size,
             streaming_encoder=streaming_enc,
+            tolerance_s=tolerance_s,
+            storage_options=storage_options,
+            _video_root_store=_video_root_store,
         )
 
         if image_writer_processes or image_writer_threads:
@@ -970,62 +960,22 @@ class LeRobotDataset(torch.utils.data.Dataset):
         *,
         token: str | bool | None = None,
         subfolder: str | None = None,
+        storage_options: dict[str, str] | None = None,
+        staging_dir: str | Path | None = None,
+        _remote_store: RemoteDatasetStore | None = None,
+        _video_root_store: RemoteDatasetStore | None = None,
     ) -> "LeRobotDataset":
-        """Resume recording on an existing dataset.
-
-        Loads metadata from an existing dataset (local or Hub) and creates a
-        :class:`DatasetWriter` for appending new episodes. The underlying HF
-        dataset is not loaded until :meth:`finalize` is called and data is
-        subsequently read.
-
-        Args:
-            repo_id: Repository identifier of the existing dataset.
-            root: Local directory of the dataset. When provided, Hub downloads
-                are materialized directly into this directory. When omitted,
-                Hub downloads use a revision-safe snapshot cache under
-                ``$HF_LEROBOT_HOME/hub``. With a ``subfolder``, this is the
-                local copy of the repository and the dataset lives in
-                ``root/subfolder``.
-            tolerance_s: Timestamp synchronization tolerance in seconds.
-            revision: Git revision (branch, tag, or commit hash). Defaults to
-                current codebase version tag.
-            force_cache_sync: If ``True``, re-download metadata from the Hub even
-                if a local cache exists.
-            video_backend: Video decoding backend for reading back data.
-            batch_encoding_size: Number of episodes to accumulate before
-                batch-encoding videos.
-            rgb_encoder: Video encoder settings for cameras (codec, quality, etc.).
-                When ``None``, :func:`~lerobot.configs.video.rgb_encoder_defaults` is used.
-            depth_encoder: Video encoder settings for depth cameras (codec, quality, etc.).
-                When ``None``, :func:`~lerobot.configs.video.depth_encoder_defaults` is used.
-            encoder_threads: Number of encoder threads (global). ``None``
-                lets the codec decide.
-            image_writer_processes: Subprocesses for async image writing.
-            image_writer_threads: Threads for async image writing.
-            streaming_encoding: If ``True``, encode video in real-time during
-                capture.
-            encoder_queue_maxsize: Max buffered frames per camera for streaming.
-            encoder_drop_on_full: When ``True`` (default), streaming encoding drops
-                frames rather than blocking once a camera's queue is full. Set to
-                ``False`` for offline conversion, where a dropped frame silently
-                shortens the video.
-            token: Authentication token used if metadata must be downloaded
-                from the Hub. The token is not retained on the dataset instance.
-            subfolder: Path of the dataset inside its Hub repository, for
-                repositories that hold several datasets.
-
-        Returns:
-            A :class:`LeRobotDataset` in write mode, ready to append episodes.
-        """
+        """Resume recording on an existing local or GooseFS dataset."""
         if not root:
             raise ValueError(
                 "resume() requires an explicit 'root' directory because it creates a DatasetWriter. "
                 "Writing into the revision-safe Hub snapshot cache (used when root=None) would corrupt "
-                "the shared cache. Please provide a local directory path."
+                "the shared cache. Please provide a local directory path or GooseFS URI."
             )
         obj = cls.__new__(cls)
         obj.repo_id = repo_id
-        obj._requested_root = Path(root)
+        is_gfs = is_goosefs_uri(root)
+        obj._requested_root = None if is_gfs else Path(root)
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
         obj.delta_timestamps = None
@@ -1035,18 +985,22 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._depth_output_unit = DEFAULT_DEPTH_UNIT
         obj._batch_encoding_size = batch_encoding_size
 
-        # Load metadata (revision-safe when root is not provided)
+        # Load metadata (pulls lightweight meta/ only for GooseFS URIs)
         obj.meta = LeRobotDatasetMetadata(
             obj.repo_id,
-            obj._requested_root,
+            root if is_gfs else obj._requested_root,
             revision,
             force_cache_sync=force_cache_sync,
             token=token,
             subfolder=subfolder,
+            storage_options=storage_options,
+            staging_dir=staging_dir,
+            for_write=is_gfs,
+            _remote_store=_remote_store,
         )
 
         obj._encoder_threads = encoder_threads
-        obj._storage_root = None
+        obj._storage_root = obj.meta.remote_root
         obj.root = obj.meta.root
         obj.revision = obj.meta.revision
 
@@ -1054,7 +1008,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.reader = None
 
         streaming_enc = None
-        if streaming_encoding and len(obj.meta.video_keys) > 0:
+        if streaming_encoding and len(obj.meta.video_keys) > 0 and not obj.meta.is_reference_video_mode:
             streaming_enc = cls._build_streaming_encoder(
                 obj.meta.fps,
                 rgb_encoder,
@@ -1072,6 +1026,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
             batch_encoding_size=batch_encoding_size,
             streaming_encoder=streaming_enc,
             initial_frames=obj.meta.total_frames,
+            tolerance_s=tolerance_s,
+            storage_options=storage_options,
+            _video_root_store=_video_root_store,
         )
 
         if image_writer_processes or image_writer_threads:

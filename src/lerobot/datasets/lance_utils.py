@@ -271,6 +271,8 @@ _METADATA_ROUTING_OPTIONS = {
     "tos_region",
     "cos_endpoint",
     "cos_region",
+    "goosefs_master_addr",
+    "goosefs_root",
 }
 
 

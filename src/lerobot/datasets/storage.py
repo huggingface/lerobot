@@ -119,8 +119,13 @@ def _discover_plugin_readers() -> None:
 
 
 def is_remote_uri(root: str | Path) -> bool:
-    """True for object-store style roots (``hf://…``, ``file://…``, …)."""
+    """True for object-store style roots (``hf://…``, ``gfs://…``, ``goosefs://…``, ``file://…``, …)."""
     return StorageLocation.parse(root).is_remote
+
+
+def is_goosefs_uri(root: str | Path) -> bool:
+    """True for GooseFS URI roots (``gfs://…`` or ``goosefs://…``)."""
+    return StorageLocation.parse(root).is_goosefs
 
 
 def dataset_location(
@@ -194,6 +199,39 @@ def make_dataset_reader(storage_format: str, **kwargs) -> BaseDatasetReader:
     return _reader_module(storage_format).DATASET_READER(**kwargs)
 
 
+def localize_goosefs_metadata(
+    root: str | Path,
+    *,
+    force_cache_sync: bool = False,
+    storage_options: dict[str, str] | None = None,
+) -> Path:
+    """Materialize ``meta/`` from a GooseFS default-format dataset into a local cache directory."""
+    import hashlib
+    import shutil
+
+    from lerobot.utils.constants import HF_LEROBOT_HOME
+
+    from .goosefs_storage import INFO_REL_PATH, create_remote_dataset_store  # noqa: PLC0415
+
+    store = create_remote_dataset_store(root, storage_options=storage_options)
+    try:
+        if not store.exists(INFO_REL_PATH):
+            raise FileNotFoundError(f"GooseFS dataset metadata not found at {store.root_uri}/{INFO_REL_PATH}")
+        digest = hashlib.sha256(f"{store.config.master_addr}:{store.config.base_path}".encode()).hexdigest()[
+            :16
+        ]
+        local_dir = HF_LEROBOT_HOME / "cache" / "goosefs" / digest
+        info_local = local_dir / INFO_REL_PATH
+        if force_cache_sync or not info_local.is_file():
+            meta_dir = local_dir / "meta"
+            if meta_dir.exists():
+                shutil.rmtree(meta_dir)
+            store.pull_directory("meta", meta_dir)
+        return local_dir
+    finally:
+        store.close()
+
+
 def localize_remote_root(
     repo_id: str | None,
     root: str | Path,
@@ -224,6 +262,15 @@ def localize_remote_root(
             errors.append(f"{storage_format}: {error}")
             if failure is None and not isinstance(error, (FileNotFoundError, ImportError)):
                 failure = error
+    if is_goosefs_uri(root):
+        try:
+            return localize_goosefs_metadata(
+                root,
+                force_cache_sync=force_cache_sync,
+                storage_options=storage_options,
+            )
+        except (FileNotFoundError, ImportError) as error:
+            errors.append(f"goosefs: {error}")
     for storage_format in _AMBIGUOUS_READER_PROVIDERS:
         errors.append(f"not probed: {_ambiguous_format_error(storage_format)}")
     tried = "".join(f"\n- {error}" for error in errors)

@@ -66,6 +66,9 @@ def streaming_data_root(
         return meta.url_root
     subfolder = meta.subfolder
     if requested_root is not None:
+        requested_str = str(requested_root)
+        if "://" in requested_str:
+            return StorageLocation.parse(requested_str.rstrip("/")).pinned(token=token).uri
         return str(Path(requested_root).expanduser() / (subfolder or ""))
     revision = meta.revision
     metadata_root = meta.root
@@ -78,7 +81,11 @@ def streaming_data_root(
 
 
 def make_sidecar_spec(
-    meta: LeRobotDatasetMetadata, data_root: str, *, token: str | bool | None = None
+    meta: LeRobotDatasetMetadata,
+    data_root: str,
+    *,
+    token: str | bool | None = None,
+    storage_options: dict[str, str] | None = None,
 ) -> SidecarSpec:
     """Describe the full dataset's video sources and their revision or object identities.
 
@@ -121,7 +128,8 @@ def make_sidecar_spec(
             (path, f"{stats[path].st_mtime_ns}:{stats[path].st_ctime_ns}") for path in relative_paths
         )
     elif location.kind is not LocationKind.HF_DATASET:
-        filesystem, fs_root = fsspec.core.url_to_fs(data_root, skip_instance_cache=True)
+        fs_opts = location.storage_options(token, extra_storage_options=storage_options)
+        filesystem, fs_root = fsspec.core.url_to_fs(data_root, skip_instance_cache=True, **fs_opts)
         infos = {path: filesystem.info(f"{fs_root.rstrip('/')}/{path}") for path in relative_paths}
         source_files = tuple((path, int(infos[path]["size"])) for path in relative_paths)
         fingerprints = tuple(
@@ -158,23 +166,9 @@ def build_mp4_sidecar(
     range_backend: str = "native-http",
     max_probe_bytes: int = 64 * 1024 * 1024,
     token: str | bool | None = None,
+    storage_options: dict[str, str] | None = None,
 ) -> None:
-    """Index the specified videos into a local sidecar without publishing it.
-
-    Args:
-        destination (`str | Path`):
-            Local NPZ output path. The caller owns locking and atomic installation.
-        spec (`SidecarSpec`):
-            Source files and dataset identity to record in the sidecar.
-        workers (`int`, *optional*, defaults to `8`):
-            Concurrent source-indexing workers.
-        range_backend (`str`, *optional*, defaults to `"native-http"`):
-            Range reader: native-http for Hub sources, or fsspec for other roots.
-        max_probe_bytes (`int`, *optional*):
-            Maximum header or tail probe size; defaults to 64 MiB.
-        token (`str | bool | None`, *optional*):
-            Authentication for source reads, never stored in the sidecar.
-    """
+    """Index the specified videos into a local sidecar without publishing it."""
     EpisodeVideoManifest.write_file_sidecar(
         destination,
         [path for path, _size in spec.source_files],
@@ -184,6 +178,7 @@ def build_mp4_sidecar(
         workers=workers,
         max_probe_bytes=max_probe_bytes,
         token=token,
+        storage_options=storage_options,
     )
 
 
@@ -232,36 +227,13 @@ def ensure_dataset_mp4_sidecar(
     range_backend: str = "native-http",
     lock_timeout_s: float = 30 * 60,
     token: str | bool | None = None,
+    storage_options: dict[str, str] | None = None,
 ) -> Path | None:
-    """Reuse or safely build a validated local video index.
-
-    Check the local cache, try a published sidecar, then build locally if necessary. A process
-    lock serializes installation, and atomic replacement preserves the previous valid file on
-    failure. This function never uploads an index.
-
-    Args:
-        meta (`LeRobotDatasetMetadata`):
-            Full dataset metadata, not a rank-local episode subset.
-        data_root (`str`):
-            Payload root containing the indexed source videos.
-        cache_root (`str | Path`, *optional*):
-            Local sidecar cache; defaults to streaming-sidecars under HF_LEROBOT_HOME.
-        workers (`int`, *optional*, defaults to `8`):
-            Concurrent workers used only when a new index must be built.
-        range_backend (`str`, *optional*, defaults to `"native-http"`):
-            Range reader used during index construction.
-        lock_timeout_s (`float`, *optional*):
-            Maximum time to wait for another builder; defaults to 30 minutes.
-        token (`str | bool | None`, *optional*):
-            Hub authentication for metadata, sidecar and source reads.
-
-    Returns:
-        `Path | None`: Validated local sidecar path, or None for datasets without video.
-    """
+    """Reuse or safely build a validated local video index."""
     if not meta.video_keys:
         return None
 
-    spec = make_sidecar_spec(meta, data_root, token=token)
+    spec = make_sidecar_spec(meta, data_root, token=token, storage_options=storage_options)
     logging.info(
         "Resolving training-time MP4 sidecar for %s@%s (%d files)",
         spec.repo_id,
@@ -277,6 +249,7 @@ def ensure_dataset_mp4_sidecar(
             workers=workers,
             range_backend=range_backend,
             token=token,
+            storage_options=storage_options,
         ),
         download=lambda path, target_spec: download_published_sidecar(
             path,

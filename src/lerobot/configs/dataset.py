@@ -74,6 +74,20 @@ class DatasetRecordConfig:
     # Skip appending the date-time tag to repo_id, keeping the user-provided name as-is
     # (e.g. self-managed versioned names intended for a later `lerobot-edit-dataset merge`).
     no_stamp: bool = False
+    # Storage connection/write options (lowercase string keys/values) for GooseFS URIs.
+    storage_options: dict[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.root is not None and str(self.root).startswith(("gfs://", "goosefs://")):
+            keep_staging = self.storage_options is not None and str(
+                self.storage_options.get("goosefs_keep_staging", "")
+            ).strip().lower() in ("1", "true", "yes", "on")
+            if self.push_to_hub and not keep_staging:
+                raise ValueError(
+                    "push_to_hub=True is incompatible with GooseFS root unless "
+                    "storage_options['goosefs_keep_staging']='true' (local staging shards are removed "
+                    "after upload). Pass --dataset.push_to_hub=false when recording to GooseFS."
+                )
 
     def stamp_repo_id(self) -> None:
         """Append a date-time tag to ``repo_id`` so each recording session gets a unique name.

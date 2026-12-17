@@ -14,7 +14,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import contextlib
+import json
 import logging
+import os
+import posixpath
+import shutil
+import socket
+import time
+import uuid
 from collections.abc import Callable, Iterable
 from copy import deepcopy
 from pathlib import Path
@@ -38,6 +45,14 @@ from lerobot.utils.utils import flatten_dict
 from .compute_stats import aggregate_stats
 from .depth_utils import MM_PER_METRE
 from .feature_utils import canonicalize_depth_marker, create_empty_dataset_info
+from .goosefs_storage import (
+    INFO_BAK_REL_PATH,
+    INFO_REL_PATH,
+    TMP_PREFIX,
+    WRITING_MARKER_REL_PATH,
+    RemoteDatasetStore,
+    create_remote_dataset_store,
+)
 from .io_utils import (
     get_file_size_in_mb,
     load_episodes,
@@ -49,9 +64,11 @@ from .io_utils import (
     write_tasks,
 )
 from .language import DEFAULT_TOOLS
-from .storage import DEFAULT_STORAGE_FORMAT, dataset_location
+from .storage import DEFAULT_STORAGE_FORMAT, dataset_location, is_goosefs_uri
 from .utils import (
     DEFAULT_EPISODES_PATH,
+    DEFAULT_TASKS_PATH,
+    INFO_PATH,
     MissingVersionTagError,
     check_version_compatibility,
     get_safe_version,
@@ -64,6 +81,7 @@ from .video_utils import get_video_info
 logger = logging.getLogger(__name__)
 
 CODEBASE_VERSION = "v3.0"
+STATS_REL_PATH = "meta/stats.json"
 
 
 class LeRobotDatasetMetadata:
@@ -85,39 +103,16 @@ class LeRobotDatasetMetadata:
         repo_type: Literal["dataset", "bucket"] = "dataset",
         token: str | bool | None = None,
         subfolder: str | None = None,
+        storage_options: dict[str, str] | None = None,
+        staging_dir: str | Path | None = None,
+        for_write: bool = False,
+        _remote_store: RemoteDatasetStore | None = None,
     ) -> None:
         """Load or download metadata for an existing LeRobot dataset.
 
         Attempts to load metadata from local disk. If files are missing or
         ``force_cache_sync`` is ``True``, downloads the ``meta/`` directory from
-        the Hub.
-
-        Args:
-            repo_id: Repository identifier (e.g. ``'lerobot/aloha_sim'``).
-            root: Local directory for the dataset. When provided, Hub downloads
-                are materialized directly into this directory. When omitted,
-                existing local datasets are still looked up under
-                ``$HF_LEROBOT_HOME/{repo_id}``, but Hub downloads use a
-                revision-safe snapshot cache under
-                ``$HF_LEROBOT_HOME/hub``. With a ``subfolder``, this is the
-                local copy of the repository and the dataset lives in
-                ``root/subfolder``.
-            revision: Git revision (branch, tag, or commit hash). Defaults to
-                the current codebase version, falling back to the default Hub
-                branch when the repository has no version tags.
-            force_cache_sync: If ``True``, re-download metadata from the Hub
-                even when local files exist.
-            metadata_buffer_size: Number of episode metadata records to buffer
-                in memory before flushing to parquet.
-            repo_type: Repository type: "dataset" (default) or "bucket" for an
-                HF Storage Bucket streamed over hf://buckets/.
-            token: Authentication token used for Hub requests. Pass a string
-                token, ``True`` to require the locally stored token, ``False``
-                to disable authentication, or ``None`` to use the Hugging Face
-                Hub default.
-            subfolder: Path of the dataset inside its Hub repository or Storage
-                Bucket, for repositories or buckets that hold several datasets.
-                Only this folder is downloaded or synced.
+        the Hub (or from GooseFS when ``root`` is a ``gfs://`` / ``goosefs://`` URI).
         """
         if repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {repo_type!r}")
@@ -128,6 +123,73 @@ class LeRobotDatasetMetadata:
         self.repo_type = repo_type
         self._requested_revision: str | None = revision or None
         self.revision: str | None = self._requested_revision or CODEBASE_VERSION
+        self._pq_writer: pq.ParquetWriter | None = None
+        self.latest_episode: dict | None = None
+        self._metadata_buffer: list[dict] = []
+        self._metadata_buffer_size = metadata_buffer_size
+        self._finalized = False
+        self._remote_store: RemoteDatasetStore | None = None
+        self._dirty_episode_meta_files: set[str] = set()
+        self._uploaded_episode_meta_files: set[str] = set()
+        self._keep_staging: bool = True
+        self._staging_managed: bool = False
+        self._writing_session_id: str | None = None
+
+        if root is not None and is_goosefs_uri(root):
+            if subfolder is not None:
+                raise ValueError(
+                    f"subfolder={subfolder!r} cannot be combined with GooseFS root {str(root)!r}. "
+                    "Include the subfolder directly in the GooseFS URI path."
+                )
+            store = (
+                _remote_store
+                if _remote_store is not None
+                else create_remote_dataset_store(
+                    root, storage_options=storage_options, staging_dir=staging_dir
+                )
+            )
+            staging_root = self._prepare_staging_root(store, allow_existing=not for_write)
+            self._requested_root = None
+            self.root = staging_root
+            self._keep_staging = store.config.keep_staging
+            self._staging_managed = for_write
+
+            if not store.exists(INFO_REL_PATH):
+                if store.exists(INFO_BAK_REL_PATH):
+                    raise FileNotFoundError(
+                        f"GooseFS dataset at {store.root_uri} is missing {INFO_REL_PATH}, but "
+                        f"{INFO_BAK_REL_PATH} exists (previous finalize likely crashed mid-swap). "
+                        f"Inspect and restore {INFO_BAK_REL_PATH} to {INFO_REL_PATH} before resuming."
+                    )
+                raise FileNotFoundError(
+                    f"GooseFS dataset metadata not found at {store.root_uri}/{INFO_REL_PATH}"
+                )
+
+            had_writing_marker = for_write and store.exists(WRITING_MARKER_REL_PATH)
+            if had_writing_marker:
+                logger.warning(
+                    "Detected stale %s marker at %s; previous recording may not have finalized cleanly. "
+                    "Cleaning residual temporary metadata files and uncommitted orphan shards.",
+                    WRITING_MARKER_REL_PATH,
+                    store.root_uri,
+                )
+                self._cleanup_remote_temp_meta(store)
+
+            meta_local = self.root / "meta"
+            if meta_local.exists():
+                shutil.rmtree(meta_local)
+            store.pull_directory("meta", meta_local)
+            self._load_metadata()
+
+            if for_write:
+                self._remote_store = store
+                if had_writing_marker:
+                    self._cleanup_uncommitted_remote_orphans()
+                self._write_remote_writing_marker()
+            else:
+                store.close()
+            return
+
         self._requested_root = Path(root) if root is not None else None
         if self._requested_root is not None:
             repo_root = self._requested_root
@@ -136,11 +198,6 @@ class LeRobotDatasetMetadata:
         else:
             repo_root = HF_LEROBOT_HOME / repo_id
         self.root = repo_root / (self.subfolder or "")
-        self._pq_writer: pq.ParquetWriter | None = None
-        self.latest_episode: dict | None = None
-        self._metadata_buffer: list[dict] = []
-        self._metadata_buffer_size = metadata_buffer_size
-        self._finalized = False
 
         metadata_lock = contextlib.nullcontext()
         if self.repo_type == "bucket":
@@ -160,6 +217,130 @@ class LeRobotDatasetMetadata:
                 meta_pattern = f"{self.subfolder}/meta/" if self.subfolder else "meta/"
                 self._pull_from_repo(allow_patterns=meta_pattern, token=token)
                 self._load_metadata()
+
+    @staticmethod
+    def _prepare_staging_root(store: RemoteDatasetStore, *, allow_existing: bool = False) -> Path:
+        staging_root = store.config.default_staging_root()
+        if staging_root.exists() and not allow_existing and any(staging_root.iterdir()):
+            # Ensure a clean workspace for each write session if a previous run with the same PID exited.
+            staging_root = staging_root.parent / f"{staging_root.name}-{uuid.uuid4().hex[:8]}"
+        staging_root.mkdir(parents=True, exist_ok=True)
+        target_info = {
+            "remote_root": store.root_uri,
+            "base_path": store.config.base_path,
+            "pid": os.getpid(),
+            "created_at": time.time(),
+        }
+        (staging_root / ".goosefs_target.json").write_text(
+            json.dumps(target_info, indent=2), encoding="utf-8"
+        )
+        return staging_root
+
+    @staticmethod
+    def _cleanup_remote_temp_meta(store: RemoteDatasetStore) -> None:
+        meta_files = store.list_files("meta", recursive=True)
+        stale_tmps = [rel for rel in meta_files if posixpath.basename(rel).startswith(TMP_PREFIX)]
+        if stale_tmps:
+            logger.info(
+                "Removing %d stale temporary metadata file(s) from %s", len(stale_tmps), store.root_uri
+            )
+            store.batch_delete(stale_tmps)
+
+    def _committed_remote_files(self) -> set[str]:
+        """Build the authoritative set of shard paths referenced by committed ``self.episodes``."""
+        committed: set[str] = set()
+        if self.episodes is None or len(self.episodes) == 0:
+            return committed
+        for idx in range(len(self.episodes)):
+            ep = self.episodes[idx]
+            committed.add(
+                self.data_path.format(
+                    chunk_index=int(ep["data/chunk_index"]),
+                    file_index=int(ep["data/file_index"]),
+                )
+            )
+            committed.add(
+                DEFAULT_EPISODES_PATH.format(
+                    chunk_index=int(ep["meta/episodes/chunk_index"]),
+                    file_index=int(ep["meta/episodes/file_index"]),
+                )
+            )
+            if not self.is_reference_video_mode and self.video_path is not None:
+                for vid_key in self.video_keys:
+                    c_key = f"videos/{vid_key}/chunk_index"
+                    f_key = f"videos/{vid_key}/file_index"
+                    if c_key in ep and f_key in ep and ep[c_key] is not None and ep[f_key] is not None:
+                        committed.add(
+                            self.video_path.format(
+                                video_key=vid_key,
+                                chunk_index=int(ep[c_key]),
+                                file_index=int(ep[f_key]),
+                            )
+                        )
+        return committed
+
+    def _cleanup_uncommitted_remote_orphans(self) -> list[str]:
+        """Delete remote shard files under data/, videos/, meta/episodes/ not referenced by committed episodes."""
+        if self._remote_store is None:
+            return []
+        committed = self._committed_remote_files()
+        orphans: list[str] = []
+        for prefix in ("data", "videos", "meta/episodes"):
+            for rel in self._remote_store.list_files(prefix, recursive=True):
+                if rel not in committed:
+                    orphans.append(rel)
+        if orphans:
+            logger.warning(
+                "Deleting %d uncommitted orphan shard(s) at %s before resuming: %s",
+                len(orphans),
+                self._remote_store.root_uri,
+                orphans[:10],
+            )
+            self._remote_store.batch_delete(orphans)
+        return orphans
+
+    def _write_remote_writing_marker(self) -> None:
+        if self._remote_store is None:
+            return
+        self._writing_session_id = uuid.uuid4().hex
+        payload = json.dumps(
+            {
+                "session_id": self._writing_session_id,
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+                "started_at": time.time(),
+            }
+        ).encode("utf-8")
+        self._remote_store.put_bytes(payload, WRITING_MARKER_REL_PATH, overwrite=True, atomic=False)
+
+    @property
+    def remote_root(self) -> str | None:
+        """Normalized remote GooseFS URI when writing to GooseFS, else ``None``."""
+        return self._remote_store.root_uri if self._remote_store is not None else None
+
+    @property
+    def is_remote_write(self) -> bool:
+        """True when this metadata instance is bound to a remote GooseFS write session."""
+        return self._remote_store is not None
+
+    @property
+    def video_mode(self) -> str:
+        """Video storage mode: ``'encode'`` (default) or ``'reference'``."""
+        return self.info.video_mode or "encode"
+
+    @property
+    def video_root(self) -> str | None:
+        """Default prefix for external videos in ``'reference'`` mode, else ``None``."""
+        return self.info.video_root
+
+    @property
+    def is_reference_video_mode(self) -> bool:
+        """True when videos are referenced in place rather than encoded under ``videos/``."""
+        return self.video_mode == "reference"
+
+    def mark_episode_meta_dirty(self, rel_path: str) -> None:
+        """Mark a local ``meta/episodes/`` parquet file as needing upload to remote GooseFS."""
+        self._dirty_episode_meta_files.add(rel_path)
 
     def _flush_metadata_buffer(self) -> None:
         """Write all buffered episode metadata to parquet file."""
@@ -181,9 +362,10 @@ class LeRobotDatasetMetadata:
         file_idx = first_ep["meta/episodes/file_index"][0]
 
         table = pa.Table.from_pydict(combined_dict)
+        rel_path = DEFAULT_EPISODES_PATH.format(chunk_index=chunk_idx, file_index=file_idx)
 
         if not self._pq_writer:
-            path = Path(self.root / DEFAULT_EPISODES_PATH.format(chunk_index=chunk_idx, file_index=file_idx))
+            path = Path(self.root / rel_path)
             path.parent.mkdir(parents=True, exist_ok=True)
             self._pq_writer = pq.ParquetWriter(
                 path, schema=table.schema, compression="snappy", use_dictionary=True
@@ -196,6 +378,7 @@ class LeRobotDatasetMetadata:
             table = table.select(self._pq_writer.schema.names)
 
         self._pq_writer.write_table(table)
+        self._dirty_episode_meta_files.add(rel_path)
 
         self.latest_episode = self._metadata_buffer[-1]
         self._metadata_buffer.clear()
@@ -209,21 +392,93 @@ class LeRobotDatasetMetadata:
             writer.close()
             self._pq_writer = None
 
+    def sync_to_remote(self, *, publish_info: bool = True, clear_marker: bool = False) -> None:
+        """Publish local metadata artifacts to the bound GooseFS store in strict dependency order.
+
+        Order:
+          1. Dirty ``meta/episodes/chunk-XXX/file-YYY.parquet`` shards
+          2. ``meta/tasks.parquet`` (if present locally)
+          3. ``meta/stats.json`` (if present locally)
+          4. ``meta/info.json`` last (logical commit watermark)
+          5. Remove ``.lerobot_writing`` marker (best-effort, on final commit)
+        """
+        store = self._remote_store
+        if store is None:
+            return
+
+        # 1. Episode metadata parquet shards (never deleted locally until staging cleanup)
+        for rel_path in sorted(self._dirty_episode_meta_files):
+            local_file = self.root / rel_path
+            if not local_file.is_file():
+                continue
+            overwrite = rel_path in self._uploaded_episode_meta_files
+            store.put_file(local_file, rel_path, overwrite=overwrite, atomic=False)
+            self._uploaded_episode_meta_files.add(rel_path)
+        self._dirty_episode_meta_files.clear()
+
+        # 2. Tasks table (skip on empty total_episodes == 0 dataset)
+        tasks_local = self.root / DEFAULT_TASKS_PATH
+        if tasks_local.is_file():
+            store.put_file(tasks_local, DEFAULT_TASKS_PATH, overwrite=True, atomic=True)
+
+        # 3. Aggregated stats (skip on empty total_episodes == 0 dataset)
+        stats_local = self.root / STATS_REL_PATH
+        if stats_local.is_file():
+            store.put_file(stats_local, STATS_REL_PATH, overwrite=True, atomic=True)
+
+        # 4. Publish meta/info.json last as commit watermark
+        if publish_info:
+            info_local = self.root / INFO_PATH
+            if info_local.is_file():
+                store.put_file(info_local, INFO_REL_PATH, overwrite=True, atomic=True)
+
+        # 5. Clear writing marker best-effort
+        if clear_marker:
+            with contextlib.suppress(Exception):
+                store.delete(WRITING_MARKER_REL_PATH)
+
+    def cleanup_staging(self) -> None:
+        """Remove local staging workspace after a successful remote finalize when configured."""
+        if (
+            self._remote_store is not None
+            and self._staging_managed
+            and not self._keep_staging
+            and self.root.exists()
+        ):
+            shutil.rmtree(self.root, ignore_errors=True)
+
     def finalize(self) -> None:
-        """Flush metadata buffer and close the parquet writer.
+        """Flush metadata buffer, close the parquet writer, and publish remote metadata if bound.
 
         Idempotent — safe to call multiple times.
         """
         if getattr(self, "_finalized", False):
             return
         self._close_writer()
-        self._finalized = True
+        if self._remote_store is not None:
+            self.sync_to_remote(publish_info=True, clear_marker=True)
+            self._finalized = True
+            self.cleanup_staging()
+            self._remote_store.close()
+        else:
+            self._finalized = True
 
     def __del__(self):
-        """Safety net: flush and close parquet writer on garbage collection."""
+        """Safety net: close local parquet writer on GC; never auto-publish remote metadata."""
         # During interpreter shutdown, referenced objects may already be collected.
         with contextlib.suppress(Exception):
-            self.finalize()
+            if getattr(self, "_remote_store", None) is not None:
+                # Never auto-commit meta/info.json to GooseFS during GC.
+                self._close_writer()
+                if not getattr(self, "_finalized", False):
+                    logger.warning(
+                        "LeRobotDatasetMetadata for GooseFS target %s was garbage-collected without "
+                        "finalize(); remote meta/info.json was NOT published.",
+                        self.remote_root,
+                    )
+                self._remote_store.close()
+            else:
+                self.finalize()
 
     def _load_metadata(self):
         self.info = load_info(self.root)
@@ -382,6 +637,11 @@ class LeRobotDatasetMetadata:
                 f"Episode index {ep_index} out of range. Episodes: {len(self.episodes) if self.episodes else 0}"
             )
         ep = self.episodes[ep_index]
+        if self.is_reference_video_mode:
+            source_key = f"videos/{vid_key}/source_path"
+            if source_key not in ep or ep[source_key] is None:
+                raise ValueError(f"Episode {ep_index} is missing reference video path column {source_key!r}.")
+            return Path(str(ep[source_key]))
         chunk_idx = ep[f"videos/{vid_key}/chunk_index"]
         file_idx = ep[f"videos/{vid_key}/file_index"]
         video_path_template = self.video_path
@@ -643,16 +903,23 @@ class LeRobotDatasetMetadata:
             )
 
             if Path(latest_path).exists():
-                latest_size_in_mb = get_file_size_in_mb(Path(latest_path))
-                latest_num_frames = self.latest_episode["episode_index"][0]
-
-                av_size_per_frame = latest_size_in_mb / latest_num_frames if latest_num_frames > 0 else 0.0
-
-                if latest_size_in_mb + av_size_per_frame * num_frames >= self.data_files_size_in_mb:
-                    # Size limit is reached, flush buffer and prepare new parquet file
-                    self._flush_metadata_buffer()
+                if self._pq_writer is None:
+                    # Previous episode metadata file was already closed/sealed (e.g. after batch video
+                    # backfill or a periodic remote checkpoint); roll to a new shard instead of overwriting.
                     chunk_idx, file_idx = update_chunk_file_indices(chunk_idx, file_idx, self.chunks_size)
-                    self._close_writer()
+                else:
+                    latest_size_in_mb = get_file_size_in_mb(Path(latest_path))
+                    latest_num_frames = self.latest_episode["episode_index"][0]
+
+                    av_size_per_frame = (
+                        latest_size_in_mb / latest_num_frames if latest_num_frames > 0 else 0.0
+                    )
+
+                    if latest_size_in_mb + av_size_per_frame * num_frames >= self.data_files_size_in_mb:
+                        # Size limit is reached, flush buffer and prepare new parquet file
+                        self._flush_metadata_buffer()
+                        chunk_idx, file_idx = update_chunk_file_indices(chunk_idx, file_idx, self.chunks_size)
+                        self._close_writer()
 
             # Update the existing pandas dataframe with new row
             episode_dict["meta/episodes/chunk_index"] = [chunk_idx]
@@ -836,50 +1103,73 @@ class LeRobotDatasetMetadata:
         video_files_size_in_mb: int | None = None,
         *,
         subfolder: str | None = None,
+        storage_options: dict[str, str] | None = None,
+        staging_dir: str | Path | None = None,
+        video_mode: Literal["encode", "reference"] | None = None,
+        video_root: str | None = None,
+        _remote_store: RemoteDatasetStore | None = None,
     ) -> "LeRobotDatasetMetadata":
         """Create metadata for a new LeRobot dataset from scratch.
 
-        Initializes the ``info.json`` file on disk with the provided feature
-        schema and dataset settings. No episode data is written yet.
-
-        Args:
-            repo_id: Repository identifier (e.g. ``'user/my_dataset'``).
-            fps: Frames per second used during data collection.
-            features: Feature specification dict mapping feature names to their
-                type/shape metadata.
-            robot_type: Optional robot type string stored in metadata.
-            root: Local directory for the dataset. Defaults to
-                ``$HF_LEROBOT_HOME/{repo_id}``. With a ``subfolder``, this is the
-                local copy of the repository and the dataset lives in
-                ``root/subfolder``. The dataset directory must not already exist.
-            use_videos: If ``True``, visual modalities are encoded as MP4 videos.
-            metadata_buffer_size: Number of episode metadata records to buffer
-                before flushing to parquet.
-            chunks_size: Max number of files per chunk directory. ``None`` uses
-                the default.
-            data_files_size_in_mb: Max parquet file size in MB. ``None`` uses the
-                default.
-            video_files_size_in_mb: Max video file size in MB. ``None`` uses the
-                default.
-            subfolder: Path of the dataset inside its Hub repository, for
-                repositories that hold several datasets.
-
-        Returns:
-            A new :class:`LeRobotDatasetMetadata` instance.
+        Initializes ``meta/info.json`` locally (or in a local staging workspace backed
+        by GooseFS when ``root`` is a ``gfs://`` / ``goosefs://`` URI).
         """
         validate_dataset_subfolder(subfolder)
+        if video_mode not in (None, "encode", "reference"):
+            raise ValueError(f"video_mode must be 'encode', 'reference', or None, got {video_mode!r}")
+
         obj = cls.__new__(cls)
         obj.repo_id = repo_id
         obj.repo_type = "dataset"
         obj.subfolder = subfolder
-        obj._requested_root = Path(root) if root is not None else None
-        repo_root = obj._requested_root if obj._requested_root is not None else HF_LEROBOT_HOME / repo_id
-        obj.root = repo_root / (obj.subfolder or "")
+        obj._remote_store = None
+        obj._dirty_episode_meta_files = set()
+        obj._uploaded_episode_meta_files = set()
+        obj._keep_staging = True
+        obj._staging_managed = False
+        obj._writing_session_id = None
 
-        obj.root.mkdir(parents=True, exist_ok=False)
+        features_copy = {**deepcopy(features), **DEFAULT_FEATURES}
+        _validate_feature_names(features_copy)
 
-        features = {**deepcopy(features), **DEFAULT_FEATURES}
-        _validate_feature_names(features)
+        if video_mode == "reference":
+            if not use_videos:
+                raise ValueError("video_mode='reference' requires use_videos=True.")
+            depth_vid_keys = [
+                k for k, ft in features_copy.items() if ft["dtype"] == "video" and is_depth_map(ft)
+            ]
+            if depth_vid_keys:
+                raise NotImplementedError(
+                    f"video_mode='reference' does not support depth video keys yet: {depth_vid_keys}"
+                )
+
+        if root is not None and is_goosefs_uri(root):
+            if subfolder is not None:
+                raise ValueError(
+                    f"subfolder={subfolder!r} cannot be combined with GooseFS root {str(root)!r}. "
+                    "Include the subfolder directly in the GooseFS URI path."
+                )
+            store = (
+                _remote_store
+                if _remote_store is not None
+                else create_remote_dataset_store(
+                    root, storage_options=storage_options, staging_dir=staging_dir
+                )
+            )
+            if store.exists(INFO_REL_PATH) or store.exists(INFO_BAK_REL_PATH):
+                raise FileExistsError(f"Dataset already exists at {store.root_uri}")
+            store.mkdir("", recursive=True)
+            obj._requested_root = None
+            obj.root = cls._prepare_staging_root(store, allow_existing=False)
+            obj._remote_store = store
+            obj._keep_staging = store.config.keep_staging
+            obj._staging_managed = True
+            obj._write_remote_writing_marker()
+        else:
+            obj._requested_root = Path(root) if root is not None else None
+            repo_root = obj._requested_root if obj._requested_root is not None else HF_LEROBOT_HOME / repo_id
+            obj.root = repo_root / (obj.subfolder or "")
+            obj.root.mkdir(parents=True, exist_ok=False)
 
         obj.tasks = None
         obj.episodes = None
@@ -887,12 +1177,14 @@ class LeRobotDatasetMetadata:
         obj.info = create_empty_dataset_info(
             CODEBASE_VERSION,
             fps,
-            features,
+            features_copy,
             use_videos,
             robot_type,
             chunks_size,
             data_files_size_in_mb,
             video_files_size_in_mb,
+            video_mode=video_mode,
+            video_root=video_root,
         )
         if len(obj.video_keys) > 0 and not use_videos:
             raise ValueError(
