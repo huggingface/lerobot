@@ -1,0 +1,221 @@
+# Unified KV cache
+
+A VLA's prefix — the image tokens, the prompt, the state — is the expensive part of a decision, and
+it is not specific to the action head. Ask the same checkpoint a question about the same frame
+("where is the bowl?", "did the grasp succeed?") and the status quo is to build that prefix a second
+time, because a text consumer has no way to reach the one the action head just built.
+
+Unified KV cache builds it once per frame and shares it. The action head stays at top priority: text
+runs in the gaps between decisions, and an action arriving mid-answer waits for the remainder of one
+token rather than the remainder of the answer.
+
+It is an inference-time wrapper, not a policy, and it is **off unless you ask for it**. With no text
+submitted it does nothing but forward calls. It changes nothing about training, checkpoints or the
+processor pipeline.
+
+Currently supported: [π₀.₅](./pi05). Other policies need one adapter method — see
+[Supporting another policy](#supporting-another-policy).
+
+## Quick start
+
+```python
+from lerobot.policies.pi05.modeling_pi05 import PI05Policy
+from lerobot.policies.unified_cache import UnifiedCachePolicy
+
+policy = PI05Policy.from_pretrained("lerobot/pi05_libero")
+policy = UnifiedCachePolicy(policy)
+
+action = policy.select_action(batch)  # publishes this frame's prefix
+request = policy.submit_text(prompt_ids, max_new_tokens=32)  # reads that same prefix
+
+while not request.done:
+    policy.select_action(batch)  # the action head keeps running at full rate
+    policy.tick()  # and text advances in the gap
+
+print(request.tokens)
+```
+
+`UnifiedCachePolicy` forwards every attribute it does not define to the wrapped policy, so it can
+stand in for one in an existing control loop. `prompt_ids` are token ids for the policy's own text
+tokenizer, shaped `(1, n)` or `(n,)`.
+
+<Tip warning={true}>
+
+`submit_text` raises if no prefix has been published yet: there is nothing to share before the first
+decision, and prefilling for the request would be the duplicate this feature exists to remove. Ask
+questions about frames the robot has actually seen.
+
+</Tip>
+
+## The schedule
+
+`tick()` runs every pending action, then at most `text_token_budget` (default 8) text tokens
+round-robin across the live requests, re-checking the action queue after **every token**. There are
+two ways to drive it:
+
+| Mode                 | Who ticks       | What it is for                                                                                                                   |
+| -------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| inline (default)     | the caller      | deterministic; text advances only where your loop calls `tick()`, in the gap between decisions                                   |
+| threaded (`start()`) | a worker thread | text fills the gaps by itself, and an action can arrive _mid-token_ — the only state in which the preemption bound is observable |
+
+```python
+with policy:  # start() / stop(): a worker thread ticks for you
+    request = policy.submit_text(prompt_ids, max_new_tokens=64)
+    for batch in frames:
+        action = policy.select_action(batch)  # queue-jumps whatever text is in flight
+```
+
+Both modes run everything on one worker, never two streams. Priority needs a single point of
+admission: two threads submitting to one accelerator queue is precisely the interleaving that makes
+an action wait behind whatever text went in first.
+
+`policy.stats.summary()` reports `actions`, `tokens`, `preemptions` and the action wait
+(`action_wait_ms_p50` / `_p95`, submit → start), so "text does not delay actions" is a number you
+can read rather than a claim you have to take.
+
+## What is shared, and what is not
+
+Shared: the frame's prefix KV, read-only. The attention layers never append to it — each request
+carries its **own** KV block for its own tokens, and the two are joined per step into a fresh cache.
+Without that, a decode would leave its text tokens inside the prefix and the next action call on the
+same frame would attend over them.
+
+Not shared: anything between requests. Two questions about one frame cannot see each other.
+
+A request is bound to the frame it was submitted on, and holds that prefix until it finishes even as
+newer frames arrive. That is correctness, not caching: a question asked about frame _N_ answered
+against frame _N+3_ is a confident answer about a scene nobody asked about. The store is
+reference-counted, so a version stops being retained the moment its last reader is done.
+
+<Tip>
+
+Sharing a prefix does not change what the text consumer says — the arithmetic is identical to
+prefilling privately, and is tested that way, bit-exactly, against the real checkpoint. Expect the
+same caveat as anywhere else on an accelerator: under `torch.use_deterministic_algorithms(True)` two
+builds of one prefix are byte-equal, and without it they differ at the backend's noise floor, which
+greedy decoding can occasionally amplify into a different token.
+
+</Tip>
+
+## Measured on π₀.₅
+
+Setup: `lerobot/pi05_libero_finetuned_v044` (bf16, 10 flow-matching steps, 968-token prefix),
+LeRobot v0.7.0, `lerobot/libero_10_image` episode 0 from frame 154 (mid-manipulation, every frame
+genuinely new), 1 × Intel Arc Pro B60 (XPU), `torch 2.9.1+xpu`, eager. 20 consecutive decisions per
+arm, 16-token answers, `text_token_budget=8`. Both arms decode the identical token budget on the
+identical schedule, so the _only_ difference between them is the duplicated prefill. The isolated
+arm is run before and after each unified arm and the speedup is quoted as the range across both,
+because this machine's own drift is the same size as the smaller effects; two repetitions of the
+whole sweep.
+
+| Text rate            | Prefills, isolated → unified | Decision rate | Total FLOPs saved |
+| -------------------- | ---------------------------- | ------------- | ----------------- |
+| 1 question / 10 dec. | 22 → 20                      | 1.03–1.05×    | 8.4%              |
+| 1 question / 5 dec.  | 24 → 20                      | 1.04×         | 15.5%             |
+| 1 question / 2 dec.  | 30 → 20                      | 1.07–1.09×    | 31.3%             |
+
+Every answer was **token-identical** between the two arms, and every action was **bit-identical** to
+the unwrapped policy, at all three rates and in both repetitions.
+
+And the latency the schedule exists for — an action arriving while a 32-token answer is already in
+flight:
+
+|                                           | Action's wait                                              |
+| ----------------------------------------- | ---------------------------------------------------------- |
+| isolated: one thread, no preemption point | the device is held for the whole answer, **1273–1295 ms**  |
+| unified: worker, actions at top priority  | **p50 35 ms, p95 36 ms** (8 preemptions in 8 trials, both) |
+
+Read this honestly:
+
+- **FLOPs is the robust number; the time saved is smaller.** Each text request costs a full extra
+  prefill when isolated — ~4.7 TFLOPs on this checkpoint — and nothing when shared. But on π₀.₅ the
+  action expert is ~70% of a decision's latency and ~8% of its arithmetic, so removing prefix work
+  moves wall-clock much less than it moves FLOPs. The unified arm's total was flat at ~100 TFLOPs
+  across all three rates: added text consumers were effectively free.
+- **The decision-rate gain scales with how text-heavy the workload is**, and at one question per ten
+  decisions it is close to this machine's measurement floor. If you ask questions rarely, take the
+  latency row rather than the throughput table as the reason to use this.
+- **The ~35× wait reduction is the headline, and it is a bound rather than an average.** The worker
+  re-checks the action queue after every token, so an action waits out the remainder of one token
+  (~35 ms measured here) whatever the answer's length. Isolated, the wait grows with the answer.
+- **The answers on this checkpoint are not meaningful text.** `pi05_libero_finetuned_v044` is an
+  action fine-tune; its `lm_head` was never trained to generate. The claim measured here is that
+  sharing a prefix produces _identical_ tokens to prefilling privately, which is independent of
+  whether those tokens are any good.
+
+## Episode boundaries
+
+```python
+policy.reset()  # abandons live text, drops every prefix, forwards to the wrapped policy
+```
+
+As with any chunked policy, call it between episodes. It abandons pending requests rather than
+answering them: they are questions about a scene that no longer exists. An abandoned request is
+marked `done` with `pending` tokens still owed, so a caller holding one can tell it was dropped and
+not answered.
+
+## Limitations
+
+- **Batch-1 serving.** The prefix KV is one tensor for the whole batch, and a text request decodes
+  one stream against it.
+- **One text tokenizer, the policy's own.** This decodes with the checkpoint's language model and
+  `lm_head`; it is not a route to querying a _different_ VLM about the frame.
+- **Greedy decoding only.** `decode_one` takes the argmax. Sampling, beams and stop sequences are
+  the caller's business, and are deliberately not in this module.
+- **No batching across requests.** Two live requests decode one token each in turn rather than as a
+  batch of two. Round-robin bounds the wait of a short request behind a long one, which matters more
+  at these lengths than the throughput a batched decode would add.
+- The underlying adapter's own limits apply: no observation history, no
+  [real-time chunking](./rtc), no `compile_model=True`. See
+  [Inter-frame KV cache reuse](./kv_reuse#limitations).
+
+## Relationship to inter-frame KV reuse
+
+The two optimisations are independent and compose. Hand `UnifiedCachePolicy` a
+[`KVReusePolicy`](./kv_reuse) and it delegates the decision, then publishes whichever prefix that
+call actually used — a replayed one included, which is recognised as a replay and not counted as a
+new prefill:
+
+```python
+from lerobot.policies.kv_reuse import KVReuseConfig, KVReusePolicy
+
+policy = UnifiedCachePolicy(KVReusePolicy(policy, KVReuseConfig(reuse_mode="exact")))
+```
+
+Expect much less than the product of the two speedups: both remove prefix work, and once one of them
+has removed it the other has nothing left to take. They are worth stacking because they cover
+different situations — inter-frame reuse pays off when the camera is slower than the control loop,
+unified caching when something other than the action head wants the frame — not because they add up.
+
+## Supporting another policy
+
+A policy that already has a [`KVReuseAdapter`](./kv_reuse#supporting-another-policy) needs exactly
+one more method, `text_step`, to be shareable: four of the five stages are the same ones inter-frame
+reuse needs. There is one adapter and one registry for both features.
+
+```python
+class MyPolicyAdapter:
+    ...  # the KVReuseAdapter stages
+
+    def text_step(self, prefix, text_kv, token_ids):
+        """One decode step over a prefix somebody else built.
+
+        Returns (logits for the last position, this request's extended KV block).
+        """
+```
+
+Three things to get right, each a silent wrong answer rather than an error if missed:
+
+1. **Never hand the shared prefix KV to the model.** A `DynamicCache` is appended to in place. Join
+   the prefix and the request's own block into a fresh cache per step, and return only the block.
+2. **Continue positions past the prefix's _real_ tokens**, not its padded length — otherwise the
+   first text token lands several positions into the future whenever a camera is padded.
+3. **Build the mask.** Text attends over every real prefix token, over its own earlier tokens, and
+   causally within the block being fed.
+
+[`PI05KVReuseAdapter.text_step`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/policies/kv_reuse/adapters/pi05.py)
+is the worked example, assembled from the pieces the policy's own `denoise_step` uses.
+
+## License
+
+Apache 2.0, consistent with the LeRobot project.

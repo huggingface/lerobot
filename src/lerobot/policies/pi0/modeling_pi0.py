@@ -17,6 +17,7 @@
 import builtins
 import logging
 from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Unpack, cast
 
@@ -289,7 +290,12 @@ class PaliGemmaWithExpertModel(
         # optimizer state to protect, so run the matmuls on tensor cores while the stored weights
         # stay float32. Autocast accumulates in float32, which lands closer to the float32 result
         # than casting the weights would.
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self._vision_autocast(image)):
+        vision_autocast = (
+            torch.autocast(image.device.type, dtype=torch.bfloat16)
+            if self._vision_autocast(image)
+            else nullcontext()
+        )
+        with vision_autocast:
             image_outputs = self.paligemma.model.get_image_features(image)
         features = image_outputs.pooler_output
         if features.dtype != out_dtype:
@@ -297,8 +303,20 @@ class PaliGemmaWithExpertModel(
         return features
 
     def _vision_autocast(self, image: torch.Tensor) -> bool:
-        """Whether to run the vision tower in bfloat16 for this call."""
-        return not self.training and self.precision == torch.bfloat16 and image.device.type == "cuda"
+        """Whether to run the vision tower in bfloat16 for this call.
+
+        Keyed on whether the tensor's own device supports autocast rather than on CUDA
+        specifically, so every accelerator backend gets the tensor cores instead of silently
+        falling back to float32. CPU is excluded because its bfloat16 autocast is emulated, so it
+        would trade accuracy for no speed.
+        """
+        device_type = image.device.type
+        return (
+            not self.training
+            and self.precision == torch.bfloat16
+            and device_type != "cpu"
+            and torch.amp.is_autocast_available(device_type)
+        )
 
     def embed_language_tokens(self, tokens: torch.Tensor):
         return self.paligemma.model.language_model.get_input_embeddings()(tokens)
