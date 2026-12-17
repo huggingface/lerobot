@@ -37,6 +37,15 @@ The script:
 4. **Saves** clean model + processor pipelines
 5. **Pushes** to Hub with automatic PR creation
 
+#### Diffusion PushT Hub revisions
+
+For `lerobot/diffusion_pusht`, check the exact Hub revision if loading fails with a missing `policy_preprocessor.json` or `policy_postprocessor.json`.
+
+- [Pre-migration revision `84a7c231`](https://huggingface.co/lerobot/diffusion_pusht/tree/84a7c23178445c6bbf7e1a884ff497017910f653) does not include either processor configuration.
+- [Migrated revision `046fc281`](https://huggingface.co/lerobot/diffusion_pusht/tree/046fc281b07dcb97b191aaf3d48b457347f3dabe) includes both processor configurations and separate normalization state files.
+
+If you switch to the migrated revision, update and record the checkpoint pin. Use the processor files from the same revision as the weights.
+
 ### Using migrated models
 
 ```python
