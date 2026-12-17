@@ -405,6 +405,16 @@ class RekiConfig(PreTrainedConfig):
             raise ValueError(f"num_inference_steps must be >= 1, got {self.num_inference_steps}.")
         if self.prompt_verbosity not in (0, 1):
             raise ValueError(f"prompt_verbosity must be 0 or 1, got {self.prompt_verbosity}.")
+        if self.use_relative_actions and (
+            self.history_k > 1
+            or self.state_slice is not None
+            or bool(self.state_euler_blocks)
+            or bool(self.action_euler_blocks)
+        ):
+            raise ValueError(
+                "use_relative_actions=True is not supported together with history_k > 1, "
+                "state_slice, or state/action Euler rotation transforms."
+            )
 
     @property
     def history_stride_steps(self) -> int:

@@ -288,7 +288,13 @@ class RekiFlowModel(nn.Module):
         if state_cond is not None:
             time_emb = time_emb + state_cond.to(time_emb.dtype)
         time_emb = time_emb.repeat_interleave(cs_per_sample, dim=0)
-        return action_emb.to(self.dtype), time_emb.to(self.dtype)
+        expert_dtype = self._expert_dtype
+        return action_emb.to(expert_dtype), time_emb.to(expert_dtype)
+
+    @property
+    def _expert_dtype(self) -> torch.dtype:
+        """Current compute dtype of the action expert (tracks `.to(dtype)` calls dynamically)."""
+        return self.vlm_with_expert.action_expert.registers.dtype
 
     def forward(
         self,
@@ -389,7 +395,7 @@ class RekiFlowModel(nn.Module):
     def _action_embs(self, x_t: Tensor) -> Tensor:
         with torch.autocast(device_type=x_t.device.type, enabled=False):
             proj = _proj_fp32(self.action_in_proj, x_t.reshape(-1, x_t.shape[-1]).float())
-        return proj.to(self.dtype)
+        return proj.to(self._expert_dtype)
 
     def _velocity(self, expert_out: Tensor, batch_size: int, horizon: int) -> Tensor:
         tail = expert_out[-batch_size * horizon :]
@@ -404,7 +410,7 @@ class RekiFlowModel(nn.Module):
             cond = self._time_mlp(self._time_sinusoid(times.float()))
         if state_cond is not None:
             cond = cond + state_cond.to(cond.dtype)
-        mods = self.vlm_with_expert.expert_modulations(cond.to(self.dtype))
+        mods = self.vlm_with_expert.expert_modulations(cond.to(self._expert_dtype))
         return mods, torch.full((), dt, dtype=torch.float32, device=device)
 
     def _expert_first_step(
@@ -499,6 +505,13 @@ class RekiPolicy(PreTrainedPolicy):
         require_package("transformers", extra="reki")
         load_vlm_weights = bool(kwargs.pop("_load_vlm_weights", True))
         available_banks: dict[str, int] | None = kwargs.pop("_available_state_banks", None)
+        dataset_meta = kwargs.pop("dataset_meta", None) or getattr(config, "_runtime_dataset_meta", None)
+
+        if dataset_meta is not None:
+            if config.fps is None and getattr(dataset_meta, "fps", None) is not None:
+                config.fps = float(dataset_meta.fps)
+            if config.robot_type == "unknown" and getattr(dataset_meta, "robot_type", None):
+                config.robot_type = str(dataset_meta.robot_type)
 
         config.validate_features()
         self.config: RekiConfig = config
@@ -833,7 +846,9 @@ class RekiPolicy(PreTrainedPolicy):
     def _unpack_vision_inputs(batch: dict[str, Any]) -> tuple[list[dict[str, Any]], Tensor]:
         """Reconstruct per-segment `vision_inputs` dicts from flat processor tensors."""
         if "vision_inputs" in batch:
-            seq_lens = batch.get(REKI_SEQ_LENS) or batch.get("seq_lens")
+            seq_lens = batch.get(REKI_SEQ_LENS)
+            if seq_lens is None:
+                seq_lens = batch.get("seq_lens")
             if seq_lens is None:
                 tokens = batch[OBS_LANGUAGE_TOKENS]
                 length = tokens.shape[-1]
@@ -918,25 +933,30 @@ class RekiPolicy(PreTrainedPolicy):
                 pad_k = pad_2d[f_idx] if pad_2d is not None else None
                 non_contig_pad: Tensor | None = None
 
+                all_padded = False
                 if pad_k is not None:
                     if bool(pad_k.all().item()):
-                        continue
-                    is_contig_suffix = not bool((pad_k[1:].int() < pad_k[:-1].int()).any().item())
-                    if is_contig_suffix:
-                        n_valid = int((~pad_k).sum().item())
-                        chunk = chunk[:n_valid]
+                        all_padded = True
+                        chunk = chunk[:1] * 0.0
                     else:
-                        chunk = chunk.masked_fill(pad_k.unsqueeze(-1), 0.0)
-                        non_contig_pad = pad_k
+                        is_contig_suffix = not bool((pad_k[1:].int() < pad_k[:-1].int()).any().item())
+                        if is_contig_suffix:
+                            n_valid = int((~pad_k).sum().item())
+                            chunk = chunk[:n_valid]
+                        else:
+                            chunk = chunk.masked_fill(pad_k.unsqueeze(-1), 0.0)
+                            non_contig_pad = pad_k
 
                 if chunk.shape[0] == 0:
-                    continue
+                    all_padded = True
+                    chunk = torch.zeros((1, act_3d.shape[-1]), dtype=torch.float32, device=device)
 
                 valid_dim = chunk.shape[-1]
                 mask = torch.zeros((chunk.shape[0], target_dim), dtype=torch.bool, device=device)
-                mask[:, :valid_dim] = True
-                if non_contig_pad is not None:
-                    mask = mask & ~non_contig_pad.unsqueeze(-1)
+                if not all_padded:
+                    mask[:, :valid_dim] = True
+                    if non_contig_pad is not None:
+                        mask = mask & ~non_contig_pad.unsqueeze(-1)
                 loss_mask = mask.clone()
 
                 seg_chunks.append(F.pad(chunk, (0, target_dim - valid_dim)))
@@ -1096,7 +1116,8 @@ class RekiPolicy(PreTrainedPolicy):
     @torch.no_grad()
     def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs: Unpack[ActionSelectKwargs]) -> Tensor:
         """Predict an action chunk `[B, chunk_size, action_dim]` while updating register memory."""
-        if self._expert_compiled and torch.is_inference_mode_enabled():
+        will_compile = self._expert_compiled or (self.config.compile and next(self.parameters()).is_cuda)
+        if will_compile and torch.is_inference_mode_enabled():
             with torch.inference_mode(False), torch.no_grad():
                 return self.predict_action_chunk(batch, **kwargs)
 

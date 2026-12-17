@@ -15,7 +15,7 @@ VLM.
   [`kyutai/reki-2b-robotwin-cleanrand`](https://huggingface.co/kyutai/reki-2b-robotwin-cleanrand),
   [`kyutai/reki-2b-robocasa365`](https://huggingface.co/kyutai/reki-2b-robocasa365)
 
-See [`docs/source/reki.mdx`](./reki.mdx) for installation, fine-tuning with `lerobot-train`, and
+See the [REKI documentation](https://huggingface.co/docs/lerobot/reki) (`docs/source/reki.mdx`) for installation, fine-tuning with `lerobot-train`, and
 evaluation/deployment with `lerobot-eval` and `lerobot-rollout`.
 
 ## Citation

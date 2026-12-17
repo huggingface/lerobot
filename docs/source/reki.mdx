@@ -75,6 +75,7 @@ stride automatically match `chunk_size` unless overridden.
 ```bash
 lerobot-train \
   --policy.path=kyutai/reki-2b \
+  --policy.push_to_hub=false \
   --dataset.repo_id=${HF_USER}/my_robot_dataset \
   --accelerator.mixed_precision=bf16 \
   --policy.chunk_size=30 \
@@ -107,6 +108,7 @@ with `backbone_lr_scale=0.3`, WSD schedule, and 0.999 EMA):
 ```bash
 lerobot-train \
   --policy.path=kyutai/reki-2b \
+  --policy.push_to_hub=false \
   --dataset.repo_id=HuggingFaceVLA/libero \
   --dataset.return_uint8=true \
   --accelerator.mixed_precision=bf16 \
@@ -142,6 +144,7 @@ the DiT action expert and flow/proprioception projections trainable:
 ```bash
 lerobot-train \
   --policy.path=kyutai/reki-2b \
+  --policy.push_to_hub=false \
   --dataset.repo_id=${HF_USER}/my_robot_dataset \
   --accelerator.mixed_precision=bf16 \
   --policy.chunk_size=30 \

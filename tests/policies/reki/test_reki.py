@@ -971,3 +971,83 @@ def test_default_peft_lora_targets(tiny_vlm_bundle: tuple[Path, dict[str, Any]])
     assert any("lora_" in n for n in trainable_names)
     assert any("action_expert" in n for n in trainable_names)
     assert any("action_out_proj" in n for n in trainable_names)
+
+
+def test_runtime_dataset_meta_and_policy_init_resolution(
+    tiny_vlm_bundle: tuple[Path, dict[str, Any]],
+) -> None:
+    """`RekiPolicy` and `make_reki_pre_post_processors` resolve fps/robot_type via `_runtime_dataset_meta`."""
+    from types import SimpleNamespace
+
+    cfg = _make_tiny_reki_config(
+        tiny_vlm_bundle,
+        fps=None,
+        robot_type="unknown",
+        embodiment=None,
+        state_mlp_embodiments={"franka": 8, "ur5e": 7},
+    )
+    fake_meta = SimpleNamespace(fps=15.0, robot_type="franka", root=None, episodes=None)
+    cfg._runtime_dataset_meta = fake_meta  # type: ignore[attr-defined]
+
+    policy = RekiPolicy(cfg)
+    assert policy.config.fps == 15.0
+    assert policy.config.robot_type == "franka"
+    assert policy._active_embodiment == "franka"
+
+    pre, _ = make_reki_pre_post_processors(cfg, dataset_stats=_identity_stats())
+    reki_steps = [s for s in pre.steps if isinstance(s, RekiPreprocessorStep)]
+    assert len(reki_steps) == 1 and reki_steps[0].fps == 15.0 and reki_steps[0].robot_type == "franka"
+
+
+def test_relative_actions_incompatible_config_rejected(
+    tiny_vlm_bundle: tuple[Path, dict[str, Any]],
+) -> None:
+    """`use_relative_actions=True` raises cleanly with `history_k > 1`, `state_slice`, or Euler blocks."""
+    with pytest.raises(ValueError, match="use_relative_actions=True"):
+        _make_tiny_reki_config(tiny_vlm_bundle, history_k=3, use_relative_actions=True)
+    with pytest.raises(ValueError, match="use_relative_actions=True"):
+        _make_tiny_reki_config(tiny_vlm_bundle, history_k=1, state_slice=[0, 1, 2], use_relative_actions=True)
+
+
+def test_all_padded_chunk_in_window_and_dtype_cast_and_unpack(
+    tiny_vlm_bundle: tuple[Path, dict[str, Any]],
+) -> None:
+    """All-padded chunks inside `k_eff > 1`, `.to(float32)`, and Tensor `reki_seq_lens` unpacking work."""
+    cfg = _make_tiny_reki_config(tiny_vlm_bundle, history_k=3, chunk_size=4, n_action_steps=4)
+    policy = RekiPolicy(cfg)
+    policy.to(torch.float32)
+    pre, _ = make_reki_pre_post_processors(cfg, dataset_stats=_identity_stats())
+
+    raw = _sample_raw_batch(batch_size=1, state_dim=8, action_dim=7, training=True, history_k=3, chunk_size=4)
+    # Mark the middle chunk completely padded while keeping surrounding chunks valid.
+    pad = torch.zeros((1, 12), dtype=torch.bool)
+    pad[0, 4:8] = True
+    raw["action_is_pad"] = pad
+    batch = pre(raw)
+    loss, loss_dict = policy.forward(batch)
+    assert torch.isfinite(loss) and loss_dict["flow_loss"] >= 0.0
+
+    # `_unpack_vision_inputs` with pre-built `vision_inputs` + multi-element Tensor `reki_seq_lens`.
+    vis_in, seq_lens = RekiPolicy._unpack_vision_inputs(
+        {"vision_inputs": [{}], "reki_seq_lens": torch.tensor([5, 6], dtype=torch.int32)}
+    )
+    assert vis_in == [{}] and seq_lens.tolist() == [5, 6]
+
+
+def test_batch_size_gt1_register_cache_isolation(
+    tiny_vlm_bundle: tuple[Path, dict[str, Any]],
+) -> None:
+    """`predict_action_chunk` with `batch_size=2` maintains independent `RegisterCache` entries."""
+    cfg = _make_tiny_reki_config(tiny_vlm_bundle, history_k=3, chunk_size=4, n_action_steps=4)
+    policy = RekiPolicy(cfg)
+    policy.eval()
+    pre, _ = make_reki_pre_post_processors(cfg, dataset_stats=_identity_stats())
+
+    raw_b2 = _sample_raw_batch(batch_size=2, state_dim=8, action_dim=7, training=False, seed=11)
+    noise = torch.zeros((2, 4, cfg.max_action_dim), dtype=torch.float32)
+    out0 = policy.predict_action_chunk(pre(raw_b2), noise=noise)
+    out1 = policy.predict_action_chunk(pre(raw_b2), noise=noise)
+    assert out0.shape == (2, 4, 7) and out1.shape == (2, 4, 7)
+    assert len(policy._register_caches) == 2
+    assert all(c.n_frames == 2 for c in policy._register_caches)
+    assert torch.isfinite(out1).all()

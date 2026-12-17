@@ -1224,6 +1224,7 @@ def make_reki_pre_post_processors(
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
 ]:
     """Construct the pre-processor and post-processor pipelines for `RekiPolicy`."""
+    dataset_meta = dataset_meta or getattr(config, "_runtime_dataset_meta", None)
     if dataset_meta is not None:
         if config.fps is None and getattr(dataset_meta, "fps", None) is not None:
             config.fps = float(dataset_meta.fps)
@@ -1309,6 +1310,7 @@ def make_reki_pre_post_processors_from_pretrained(
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
 ]:
     """Load or synthesize REKI pre/post-processors from a native or Kyutai Hub checkpoint."""
+    dataset_meta = dataset_meta or getattr(config, "_runtime_dataset_meta", None)
     apply_legacy_reki_inference_spec(config, pretrained_path, revision=revision)
 
     pre_cfg_file = load_optional_hub_or_local_file(
@@ -1328,22 +1330,62 @@ def make_reki_pre_post_processors_from_pretrained(
         pre_overrides = dict(preprocessor_overrides or {})
         post_overrides = dict(postprocessor_overrides or {})
 
-        # When fine-tuning on a new dataset, refresh stats, prompt settings, and transform steps.
-        if dataset_meta is not None:
-            if config.fps is None and getattr(dataset_meta, "fps", None) is not None:
-                config.fps = float(dataset_meta.fps)
-            if config.robot_type == "unknown" and getattr(dataset_meta, "robot_type", None):
-                config.robot_type = str(dataset_meta.robot_type)
+        # When fine-tuning on a new dataset (dataset_stats provided), refresh stats, prompt settings,
+        # and transform steps; leave saved checkpoint pipelines untouched during --resume=true.
+        if dataset_stats is not None:
+            if dataset_meta is not None:
+                if config.fps is None and getattr(dataset_meta, "fps", None) is not None:
+                    config.fps = float(dataset_meta.fps)
+                if config.robot_type == "unknown" and getattr(dataset_meta, "robot_type", None):
+                    config.robot_type = str(dataset_meta.robot_type)
             pre_overrides[PROCESSOR_STEP_NAME] = _preprocessor_runtime_settings(
                 config, dataset_meta
             ) | pre_overrides.get(PROCESSOR_STEP_NAME, {})
-            if dataset_stats is not None:
-                refreshed = _compute_transformed_quantile_stats(
-                    config, dataset_meta, _prepare_reki_stats(dataset_stats)
-                )
-                if refreshed is not None:
-                    pre_overrides.setdefault("normalizer_processor", {})["stats"] = refreshed
-                    post_overrides.setdefault("unnormalizer_processor", {})["stats"] = refreshed
+            pre_overrides.setdefault(
+                "reki_state_action_transform_processor",
+                {
+                    "state_slice": config.state_slice,
+                    "state_euler_blocks": config.state_euler_blocks,
+                    "state_recenter_roll": config.state_recenter_roll,
+                    "action_euler_blocks": config.action_euler_blocks,
+                },
+            )
+            pre_overrides.setdefault(
+                "reki_clamp_and_gripper_processor",
+                {
+                    "gripper_flip_state": config.gripper_flip_state,
+                    "gripper_flip_action": config.gripper_flip_action,
+                },
+            )
+            post_overrides.setdefault(
+                "reki_action_decode_processor",
+                {
+                    "gripper_flip_action": config.gripper_flip_action,
+                },
+            )
+            post_overrides.setdefault(
+                "reki_euler_to_axisangle_processor",
+                {
+                    "action_euler_blocks": config.action_euler_blocks,
+                },
+            )
+            refreshed = _compute_transformed_quantile_stats(
+                config, dataset_meta, _prepare_reki_stats(dataset_stats)
+            )
+            if refreshed is not None:
+                pre_overrides.setdefault("normalizer_processor", {})["stats"] = refreshed
+                post_overrides.setdefault("unnormalizer_processor", {})["stats"] = refreshed
+            if (
+                config.state_slice is not None
+                and "normalizer_processor" in pre_overrides
+                and "features" in pre_overrides["normalizer_processor"]
+            ):
+                norm_feats = dict(pre_overrides["normalizer_processor"]["features"])
+                if OBS_STATE in norm_feats:
+                    norm_feats[OBS_STATE] = PolicyFeature(
+                        type=FeatureType.STATE, shape=(len(config.state_slice),)
+                    )
+                pre_overrides["normalizer_processor"]["features"] = norm_feats
 
         return load_pretrained_policy_processors(
             pretrained_path,
