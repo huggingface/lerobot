@@ -179,6 +179,8 @@ def robowild(monkeypatch):
                     terminations=SimpleNamespace(time_out=object()),
                     recorders=object(),
                     robot_root_pose_joint_names=(),
+                    sim=SimpleNamespace(dt=1 / 240),
+                    decimation=48,
                 ),
                 "make_env": make_env,
             },
@@ -227,6 +229,8 @@ def test_robowild_tasks_run_as_lerobot_vector_envs(robowild):
         descriptor = env.descriptor
         assert descriptor.tasks == {"34-01": [0]}
         assert (descriptor.fps, descriptor.control_mode, descriptor.robot_type) == (5, "position", "Aloha")
+        assert sys.modules["lerobot.sim.integrations.robowild"].sim_settings("03-01")["fps"] == 2.5
+        assert descriptor.config["setup_timeout_s"] == 300
         assert {f.name: f.shape for f in descriptor.features} == {
             **{f"observation.images.{name}": (4, 6, 3) for name in CAMERAS},
             "observation.state": (17,),

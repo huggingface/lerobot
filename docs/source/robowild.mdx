@@ -73,11 +73,11 @@ The state has the action's names and units: each action dimension read back from
 | `Aloha`         | `mid_cam`, `wrist_cam_fl`, `wrist_cam_fr` (480 × 640)       | 17: `fl_joint1.pos` … `fl_joint6.pos`, `gripper_left.pos`, `fr_joint1.pos` … `fr_joint6.pos`, `gripper_right.pos`, `base.x`, `base.y`, `base.yaw`                                                            |
 | `franka_mobile` | `left_cam`, `right_cam`, `wrist_cam` (480 × 640)            | 12: `panda_joint1.pos` … `panda_joint7.pos`, `gripper.pos`, `joint_torso_height.pos` (meters), `base.x`, `base.y`, `base.yaw`                                                                                |
 
-Cameras appear as `observation.images.<camera>`. Joints are absolute positions in radians (meters for a prismatic joint); a gripper is its closure, 0 open and 1 closed. `base.x`, `base.y` (meters) and `base.yaw` (radians) are the base's pose in a frame that starts at the base's pose at the episode's start; the action is the pose to drive to. Every robot runs at 5 Hz (physics at 240 Hz, 48 physics steps per action), and RoboWild ramps the arm targets across each action's physics steps. LeRobot records the robot as `robot_type` `Dexmate`, `Aloha` or `franka_mobile`.
+Cameras appear as `observation.images.<camera>`. Joints are absolute positions in radians (meters for a prismatic joint); a gripper is its closure, 0 open and 1 closed. `base.x`, `base.y` (meters) and `base.yaw` (radians) are the base's pose in a frame that starts at the base's pose at the episode's start; the action is the pose to drive to. Every robot runs at 5 Hz (physics at 240 Hz, 48 physics steps per action), except in tasks 03-01 to 03-11, which run physics at 120 Hz and so act at 2.5 Hz. RoboWild ramps the arm targets across each action's physics steps. LeRobot records the robot as `robot_type` `Dexmate`, `Aloha` or `franka_mobile`.
 
 ## Episodes
 
-An episode follows RoboWild's own low-level runner. After a reset, the robot holds still for a few steps while it settles, and the task's evaluator starts. The episode ends **terminated** once the evaluator has reported success for 10 consecutive steps, and **truncated** after 600 steps (two minutes at 5 Hz), where its success is the evaluator's result at that step.
+An episode follows RoboWild's own low-level runner. After a reset, the robot holds still for a few steps while it settles, and the task's evaluator starts. The episode ends **terminated** once the evaluator has reported success for 10 consecutive steps, and **truncated** after 600 steps, where its success is the evaluator's result at that step.
 
 ## Sim robot
 

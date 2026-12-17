@@ -786,15 +786,14 @@ class RoboWildEnvConfig(EnvConfig):
 
     Each task is its own suite; `task` is a comma-separated list of task ids (e.g. `01-01`), or empty for all 239.
     The envs of a task share one Isaac Lab world on the GPU. Actions are absolute joint-position targets, plus the
-    mobile base's planar pose; Dexmate runs at 5 Hz.
+    mobile base's planar pose. The control rate comes from the task (5 Hz, 2.5 Hz in tasks 03-01 to 03-11).
 
     Requires Isaac Sim and RoboWild, best run from the robowild_native stage of docker/Dockerfile.sim.
     Benchmark: https://github.com/xlang-ai/RoboWild
     """
 
     task: str | None = None
-    fps: int = 5
-    # Dexmate (every task), Aloha or franka_mobile (the 34 cross-embodiment setups).
+    # Dexmate, Aloha or franka_mobile.
     robot: str = "Dexmate"
     # Comma-separated camera names of the robot, or empty for all of them.
     cameras: str = ""

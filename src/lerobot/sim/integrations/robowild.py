@@ -58,14 +58,19 @@ SUCCESS_STEPS = 10
 # Warmup steps after a reset, for robots without a settling base (RoboWild's IsaacLabEnvWrapper).
 WARMUP_STEPS = 5
 WARMUP_RENDERS = 10
+SETUP_TIMEOUT_S = 300
 
-# Each robot's control rate, cameras (native height and width) and action layout under joint_position control, in
+# Physics runs at 240 Hz, with 48 physics steps per action (5 Hz). The pinned tasks 03-01 to 03-11 set a 120 Hz
+# physics step and keep the 48 steps, so they act at 2.5 Hz.
+PHYSICS_DT = 1 / 240
+DECIMATION = 48
+PHYSICS_120HZ_TASKS = frozenset(f"03-{i:02d}" for i in range(1, 12))
+
+# Each robot's cameras (native height and width) and action layout under joint_position control, in
 # Isaac Lab's action-term order. The state has the same names: each action term read back from the robot, in the
 # term's own units.
 ROBOTS: dict[str, dict[str, Any]] = {
     "Dexmate": {
-        # Physics at 240 Hz, 48 physics steps per action.
-        "fps": 5,
         "cameras": {"head_cam": (400, 640), "wrist_cam_left": (400, 640), "wrist_cam_right": (400, 640)},
         "names": (
             *(f"L_arm_j{i}.pos" for i in range(1, 8)),
@@ -84,8 +89,6 @@ ROBOTS: dict[str, dict[str, Any]] = {
         ),
     },
     "Aloha": {
-        # Physics at 240 Hz, 48 physics steps per action.
-        "fps": 5,
         "cameras": {"mid_cam": (480, 640), "wrist_cam_fl": (480, 640), "wrist_cam_fr": (480, 640)},
         "names": (
             *(f"fl_joint{i}.pos" for i in range(1, 7)),
@@ -98,8 +101,6 @@ ROBOTS: dict[str, dict[str, Any]] = {
         ),
     },
     "franka_mobile": {
-        # Physics at 240 Hz, 48 physics steps per action.
-        "fps": 5,
         "cameras": {"left_cam": (480, 640), "right_cam": (480, 640), "wrist_cam": (480, 640)},
         "names": (
             *(f"panda_joint{i}.pos" for i in range(1, 8)),
@@ -189,7 +190,7 @@ class RoboWildVectorEnv(gym.vector.VectorEnv):
         self.num_envs = num_envs
         self.metadata = {
             "autoreset_mode": gym.vector.AutoresetMode.DISABLED,
-            "render_fps": ROBOTS[robot]["fps"],
+            "render_fps": 1 / (cfg.sim.dt * cfg.decimation),
         }
         self._max_episode_steps = episode_length
         self._terms = [
@@ -386,7 +387,7 @@ def vector_env_fns(
     Args:
         task: Comma-separated task ids (e.g. ``"01-01"``), or empty for all 239.
         n_envs: Envs per task, all in one Isaac Lab world.
-        robot: ``Dexmate`` (every task), ``Aloha`` or ``franka_mobile`` (the 34 cross-embodiment setups).
+        robot: ``Dexmate``, ``Aloha`` or ``franka_mobile``.
         cameras: Comma-separated camera names of the robot, or empty for all of them.
         observation_height, observation_width: Resize camera frames on the GPU to this size; native if unset.
         episode_length: Steps before an episode is truncated.
@@ -414,6 +415,12 @@ def vector_env_fns(
     return {name: {0: partial(make, name)} for name in names}
 
 
+def _control_fps(task: str) -> float:
+    """Return the task's control rate, without reading RoboWild (which a client describing it may not have)."""
+    dt = 1 / 120 if task in PHYSICS_120HZ_TASKS else PHYSICS_DT
+    return 1 / (dt * DECIMATION)
+
+
 def sim_settings(
     task: str,
     robot: str = "Dexmate",
@@ -430,10 +437,12 @@ def sim_settings(
         f"observation.images.{name}": (*(resize or ROBOTS[robot]["cameras"][name]), 3) for name in selected
     }
     return {
-        "fps": ROBOTS[robot]["fps"],
+        "fps": _control_fps(task),
         "control_mode": "position",
         "state_names": names,
         "action_names": names,
         "robot_type": robot,
         "features": {**features, "observation.state": (len(names),), "action": (len(names),)},
+        # Isaac Sim's start and RoboWild's scene build take minutes when a session first opens a task.
+        "setup_timeout_s": SETUP_TIMEOUT_S,
     }
