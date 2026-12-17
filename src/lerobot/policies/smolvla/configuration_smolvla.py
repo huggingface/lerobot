@@ -88,6 +88,7 @@ class SmolVLAConfig(PreTrainedConfig):
     add_image_special_tokens: bool = False  # Whether to use special image tokens around image features.
 
     attention_mode: str = "cross_attn"
+    attention_implementation: str = "eager"  # "eager" or "sdpa"
 
     prefix_length: int = -1
 

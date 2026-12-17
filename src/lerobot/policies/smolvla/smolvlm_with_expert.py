@@ -80,6 +80,7 @@ class SmolVLMWithExpertModel(nn.Module):
         train_expert_only: bool = True,
         freeze_vision_encoder: bool = False,
         attention_mode: str = "self_attn",
+        attention_implementation: str = "eager",
         num_expert_layers: int = -1,
         num_vlm_layers: int = -1,
         self_attn_every_n_layers: int = -1,
@@ -146,7 +147,13 @@ class SmolVLMWithExpertModel(nn.Module):
 
         self.freeze_vision_encoder = freeze_vision_encoder
         self.train_expert_only = train_expert_only
+        if attention_implementation not in ("eager", "sdpa"):
+            raise ValueError(
+                f"Unsupported attention_implementation: {attention_implementation!r}. "
+                "Expected one of ('eager', 'sdpa')."
+            )
         self.attention_mode = attention_mode
+        self.attention_implementation = attention_implementation
         self.expert_hidden_size = lm_expert_config.hidden_size
         self.set_requires_grad()
 
@@ -523,8 +530,61 @@ class SmolVLMWithExpertModel(nn.Module):
         return outputs_embeds, past_key_values
 
     def get_attention_interface(self):
-        attention_interface = self.eager_attention_forward
-        return attention_interface
+        if self.attention_implementation == "sdpa":
+            return self.sdpa_attention_forward
+        return self.eager_attention_forward
+
+    def sdpa_attention_forward(
+        self, attention_mask, batch_size, head_dim, query_states, key_states, value_states
+    ):
+        num_att_heads = self.num_attention_heads
+        num_key_value_heads = self.num_key_value_heads
+        num_key_value_groups = num_att_heads // num_key_value_heads
+
+        sequence_length = key_states.shape[1]
+
+        key_states = key_states[:, :, :, None, :].expand(
+            batch_size, sequence_length, num_key_value_heads, num_key_value_groups, head_dim
+        )
+        key_states = key_states.reshape(
+            batch_size, sequence_length, num_key_value_heads * num_key_value_groups, head_dim
+        )
+
+        value_states = value_states[:, :, :, None, :].expand(
+            batch_size, sequence_length, num_key_value_heads, num_key_value_groups, head_dim
+        )
+        value_states = value_states.reshape(
+            batch_size, sequence_length, num_key_value_heads * num_key_value_groups, head_dim
+        )
+
+        out_dtype = value_states.dtype
+
+        # Upcast Q/K/V to float32 to match eager_attention_forward precision and keep SDPA dtypes uniform.
+        query_states = query_states.to(dtype=torch.float32).transpose(1, 2)
+        key_states = key_states.to(dtype=torch.float32).transpose(1, 2)
+        value_states = value_states.to(dtype=torch.float32).transpose(1, 2)
+
+        mask_4d = attention_mask[:, None, :, :]
+        if mask_4d.dtype == torch.bool:
+            # Use finfo.min rather than -inf so all-masked padding rows do not produce NaN,
+            # and pass an additive float mask for clean ONNX opset-23 Attention export.
+            big_neg = torch.finfo(torch.float32).min
+            attn_mask = torch.where(
+                mask_4d,
+                query_states.new_zeros(()),
+                query_states.new_full((), big_neg),
+            )
+        else:
+            attn_mask = mask_4d.to(dtype=torch.float32, device=query_states.device)
+
+        att_output = nn.functional.scaled_dot_product_attention(
+            query_states, key_states, value_states, attn_mask=attn_mask
+        )
+
+        att_output = att_output.transpose(1, 2).reshape(
+            batch_size, -1, num_key_value_heads * num_key_value_groups * head_dim
+        )
+        return att_output.to(dtype=out_dtype)
 
     def eager_attention_forward(
         self, attention_mask, batch_size, head_dim, query_states, key_states, value_states
