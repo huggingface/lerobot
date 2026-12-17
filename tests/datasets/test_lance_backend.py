@@ -42,7 +42,7 @@ from lerobot.configs.train import TrainPipelineConfig
 from lerobot.datasets import lance_backend, lance_utils
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.dataset_reader import DatasetReader
-from lerobot.datasets.factory import make_dataset, make_train_eval_datasets
+from lerobot.datasets.factory import make_train_eval_datasets
 from lerobot.datasets.lance_backend import LanceDatasetReader, _EpisodeSubsetIndexMapping, lance_mp_context
 from lerobot.datasets.language import (
     LANGUAGE_COLUMNS,
@@ -632,7 +632,8 @@ def test_storage_format_routing(video_dataset_roots):
             dataset=DatasetConfig(repo_id=DUMMY_REPO_ID, root=str(root)),
             policy=make_policy_config("act"),
         )
-        return make_dataset(cfg)
+        dataset, _ = make_train_eval_datasets(cfg)
+        return dataset
 
     # storage_format in meta/info.json routes to the backend; both are the same public class
     lance_ds = make(lance_root)
@@ -698,7 +699,7 @@ def test_repo_type_bucket_matrix(dataset_roots, monkeypatch):
         policy=make_policy_config("act"),
     )
     with pytest.raises(ValueError, match="streaming-only"):
-        make_dataset(cfg)
+        make_train_eval_datasets(cfg)
 
 
 def test_force_cache_sync_refreshes_remote_meta(video_dataset_roots):
@@ -815,7 +816,6 @@ def test_storage_options_remote_reads(dataset_roots, tmp_path, monkeypatch, entr
             ),
             policy=make_policy_config("act"),
         )
-        # This also exercises make_dataset before rebuilding the train and eval readers.
         datasets = list(make_train_eval_datasets(cfg))
 
     storage_options["aws_region"] = "changed-after-construction"

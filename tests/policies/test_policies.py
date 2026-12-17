@@ -31,7 +31,7 @@ from safetensors.torch import load_file
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
-from lerobot.datasets import make_dataset
+from lerobot.datasets import make_train_eval_datasets
 from lerobot.envs.factory import make_env, make_env_config
 from lerobot.envs.utils import close_envs, prepare_canonical_observation
 from lerobot.optim.factory import make_optimizer_and_scheduler
@@ -179,7 +179,7 @@ def test_policy(ds_repo_id, env_name, env_kwargs, policy_name, policy_kwargs):
     train_cfg.validate()
 
     # Check that we can make the policy object.
-    dataset = make_dataset(train_cfg)
+    dataset, _ = make_train_eval_datasets(train_cfg)
     preprocessor, _ = make_pre_post_processors(train_cfg.policy, None)
     policy = make_policy(train_cfg.policy, ds_meta=dataset.meta)
     assert isinstance(policy, PreTrainedPolicy)
@@ -264,7 +264,7 @@ def test_act_backbone_lr():
     assert cfg.policy.optimizer_lr == 0.01
     assert cfg.policy.optimizer_lr_backbone == 0.001
 
-    dataset = make_dataset(cfg)
+    dataset, _ = make_train_eval_datasets(cfg)
     preprocessor, _ = make_pre_post_processors(cfg.policy, None)
     policy = make_policy(cfg.policy, ds_meta=dataset.meta)
     optimizer, _ = make_optimizer_and_scheduler(cfg, policy)

@@ -42,7 +42,7 @@ from .dataset_tools import (
     remove_feature,
     split_dataset,
 )
-from .factory import make_dataset, make_train_eval_datasets, resolve_delta_timestamps
+from .factory import make_train_eval_datasets, resolve_delta_timestamps
 from .image_writer import safe_stop_image_writer
 from .io_utils import (
     cast_stats_to_numpy,
@@ -185,7 +185,6 @@ __all__ = [
     "load_scores",
     "load_scores_info",
     "load_tasks",
-    "make_dataset",
     "make_sidecar_spec",
     "make_train_eval_datasets",
     "merge_datasets",
