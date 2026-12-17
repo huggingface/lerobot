@@ -85,7 +85,6 @@ def test_factory_wires_production_streaming_settings(
         trainable_config=object(),
         seed=123,
         num_workers=0,
-        tolerance_s=1e-4,
         rename_map={},
     )
 
@@ -130,7 +129,6 @@ def _streaming_cfg(root: Path | None, seed: int | None) -> SimpleNamespace:
         trainable_config=object(),
         seed=seed,
         num_workers=0,
-        tolerance_s=1e-4,
         rename_map={},
     )
 

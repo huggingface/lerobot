@@ -60,6 +60,9 @@ class DatasetConfig:
     # Physical unit depth maps are dequantized to at load time: "mm" (millimeters) or "m" (metres).
     # Has no effect on datasets without depth cameras.
     depth_output_unit: str = DEFAULT_DEPTH_UNIT
+    # Tolerance in seconds to check that timestamps, decoded video frames and `delta_timestamps`
+    # are in sync with the fps of the dataset.
+    tolerance_s: float = 1e-4
     streaming: bool = False
     # Complete episodes mixed by the exact-coverage sampler of each DataLoader worker. None mixes
     # 32 episodes for the rank and gives each of the N workers 32/N; a larger pool mixes more
