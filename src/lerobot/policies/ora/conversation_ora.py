@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from huggingface_hub import snapshot_download
-from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError, RepositoryNotFoundError
 from torch import Tensor
 
 from lerobot.utils.hub import split_hub_reference
@@ -82,23 +81,22 @@ PROTOCOL_TOKENS = {
 TOKENIZER_FOLDER = "tokenizer"
 
 
-def checkpoint_tokenizer(checkpoint: str | PathLike | None) -> Path | None:
-    """The tokenizer folder saved in the checkpoint at `checkpoint` (a folder, or a Hub repository whose folder is
-    downloaded), or None when there is none, as for a policy built from the VLM."""
-    if checkpoint is None:
-        return None
+def checkpoint_tokenizer(checkpoint: str | PathLike) -> Path:
+    """The tokenizer folder that the preprocessor saved in the checkpoint at `checkpoint`, a folder or a Hub
+    repository (only that folder is downloaded)."""
     if Path(checkpoint).is_dir():
         folder = Path(checkpoint) / TOKENIZER_FOLDER
-        return folder if folder.is_dir() else None
-    repo_id, revision = split_hub_reference(str(checkpoint))
-    try:
+    else:
+        repo_id, revision = split_hub_reference(str(checkpoint))
         snapshot = snapshot_download(
             str(repo_id), revision=revision, allow_patterns=[f"{TOKENIZER_FOLDER}/*"]
         )
-    except (HFValidationError, RepositoryNotFoundError, LocalEntryNotFoundError):
-        return None
-    folder = Path(snapshot) / TOKENIZER_FOLDER
-    return folder if folder.is_dir() else None
+        folder = Path(snapshot) / TOKENIZER_FOLDER
+    if not folder.is_dir():
+        raise FileNotFoundError(
+            f"The checkpoint {checkpoint} has no '{TOKENIZER_FOLDER}' folder: save the policy with its preprocessor."
+        )
+    return folder
 
 
 def load_ora_tokenizer(name: str, revision: str | None = None):

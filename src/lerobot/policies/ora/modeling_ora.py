@@ -274,13 +274,12 @@ class OraPolicy(PreTrainedPolicy):
 
     @property
     def tokenizer(self):
-        """The checkpoint's tokenizer, which its preprocessor saves, or the VLM's for a policy built from it."""
+        """The checkpoint's tokenizer, which its preprocessor saves, or the VLM's for a new policy."""
         if self._tokenizer is None:
-            saved = checkpoint_tokenizer(self.config.pretrained_path)
-            if saved is not None:
-                self._tokenizer = load_ora_tokenizer(str(saved))
-            else:
+            if self.config.pretrained_path is None:
                 self._tokenizer = load_ora_tokenizer(self.config.vlm, self.config.vlm_revision)
+            else:
+                self._tokenizer = load_ora_tokenizer(str(checkpoint_tokenizer(self.config.pretrained_path)))
         return self._tokenizer
 
     def get_optim_params(self) -> list[Tensor]:

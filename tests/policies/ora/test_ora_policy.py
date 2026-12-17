@@ -461,6 +461,8 @@ def test_a_new_codec_replaces_the_checkpoints(assets, tmp_path):
         torch.testing.assert_close(value, expected[name])
     torch.testing.assert_close(swapped.vlm.lm_head.weight, policy.vlm.lm_head.weight)
     assert swapped.config.action_codec_config["source"] == str(assets / "other_codec")
+    with pytest.raises(FileNotFoundError, match="with its preprocessor"):
+        _ = swapped.tokenizer  # saved without its preprocessor, the checkpoint has no tokenizer
     assert swapped.config.normalization_mapping["ACTION"] == NormalizationMode.IDENTITY
 
 
