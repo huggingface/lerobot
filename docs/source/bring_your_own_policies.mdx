@@ -380,7 +380,7 @@ The fastest way to ship a policy: package it as a standalone Python distribution
 
 ### Package structure
 
-Create a package with the prefix `lerobot_policy_` (IMPORTANT!) followed by your policy name:
+Create a package whose import name has the prefix `lerobot_policy_` (IMPORTANT!) followed by your policy name. The distribution name may use hyphens instead (`lerobot-policy-my-policy`), and `lerobot-info` lists the plugins LeRobot finds:
 
 ```bash
 lerobot_policy_my_policy/

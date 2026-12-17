@@ -69,6 +69,7 @@ from lerobot.teleoperators import (  # noqa: F401
     rebot_102_leader,
     so_leader,
 )
+from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.robot_utils import precise_sleep
 
 
@@ -221,6 +222,7 @@ def find_joint_and_ee_bounds(cfg: FindJointLimitsConfig) -> None:
 
 
 def main():
+    register_third_party_plugins()
     find_joint_and_ee_bounds()
 
 

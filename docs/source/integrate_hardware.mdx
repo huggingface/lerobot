@@ -367,14 +367,14 @@ To ensure your custom device is discoverable, you must adhere to the following f
 
 #### 1\. Create an Installable Package with a Specific Prefix
 
-Your project must be a standard, installable Python package. Crucially, the name of your package (as defined in `pyproject.toml` or `setup.py`) must begin with one of these prefixes:
+Your project must be a standard, installable Python package. Crucially, the import name of your package (the folder that holds its `__init__.py`) must begin with one of these prefixes:
 
 - `lerobot_robot_` for a robot.
 - `lerobot_camera_` for a camera.
 - `lerobot_teleoperator_` for a teleoperation device.
 - `lerobot_strategy_` for a `lerobot-rollout` strategy (see [Bring your own strategy](./inference#bring-your-own-strategy)).
 
-This prefix system is how `lerobot` automatically finds your plugin in the Python environment.
+This prefix system is how `lerobot` automatically finds your plugin in the Python environment. The distribution name in `pyproject.toml` may be spelled with hyphens (`lerobot-robot-my-arm`) or underscores (`lerobot_robot_my_arm`): both install the package `lerobot_robot_my_arm`. Run `lerobot-info` to check that your plugin is found: it lists every installed plugin under "Third-party plugins".
 
 #### 2\. Follow the `SomethingConfig`/`Something` Naming Pattern
 
