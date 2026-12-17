@@ -320,7 +320,7 @@ Use checkpoint-facing names. To map a robot camera named `scene` to the checkpoi
 
 Supported policies use saved processors and direct chunk prediction from a current observation. History-dependent policies, latent-controller outputs and preparation available only through `select_action()` need additional integration. Successful synchronous inference or warmup alone does not prove remote task quality or language/RTC support.
 
-For a supported chunk-only checkpoint, server `--execution.n_action_steps=30` shortens its execution slice without editing the checkpoint. It cannot exceed the prediction horizon and is rejected for RTC deployments. Optional client `--inference.expected_artifact=...` pins the model/processor contents and effective inference settings; a deployment name alone is not a checkpoint identity.
+For a supported chunk-only checkpoint, server `--execution.n_action_steps=30` shortens its execution slice without editing the checkpoint. It cannot exceed the prediction horizon and is rejected for RTC deployments. Set server `--execution.seed=42` to seed model loading and sampling. Each session admission and full reset restarts the seeded random stream; motion invalidation does not. This supports repeated runs with identical inputs and call order on the same software and hardware, but does not guarantee deterministic kernels or matching results across devices. Optional client `--inference.expected_artifact=...` pins the model/processor contents and effective inference settings; a deployment name alone is not a checkpoint identity.
 
 </details>
 

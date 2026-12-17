@@ -191,3 +191,23 @@ def test_native_loader_cannot_silently_replace_requested_slice(deployment, monke
         serving.load_deployment(
             replace(deployment, execution=replace(deployment.execution, n_action_steps=2))
         )
+
+
+@pytest.mark.parametrize("seed", [-1, 2**32, True])
+def test_invalid_server_seed_rejected(deployment, seed):
+    with pytest.raises(ValueError, match="execution.seed"):
+        replace(deployment, execution=replace(deployment.execution, seed=seed))
+
+
+def test_server_seed_pins_effective_sampling(deployment, monkeypatch):
+    seeds = []
+    monkeypatch.setattr(serving, "set_seed", seeds.append)
+    _, default_identity = serving.load_deployment(deployment)
+    _, first_identity = serving.load_deployment(
+        replace(deployment, execution=replace(deployment.execution, seed=0))
+    )
+    _, other_identity = serving.load_deployment(
+        replace(deployment, execution=replace(deployment.execution, seed=42))
+    )
+    assert seeds == [0, 42]
+    assert len({default_identity, first_identity, other_identity}) == 3
