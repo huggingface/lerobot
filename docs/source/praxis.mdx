@@ -173,7 +173,10 @@ execution. Praxis encodes observed frames as queued actions play. Once the
 window is complete, a worker runs the video backbone and saves the encoder
 features. At refill, the action expert reads the current pose and those
 features. The first chunk and any window that differs from the planned
-frames or instruction use a fresh sample.
+frames or instruction use a fresh sample. The worker makes the passes of
+the sampler, so it skips the last video step unless `return_prediction` is
+set. On one H100 in a 15 Hz loop, a refill of `praxis-1-droid` takes 360 ms
+with the option and 445 ms without it.
 The option is off by default.
 
 ## Convert the checkpoint
@@ -480,6 +483,9 @@ imperative sentence, as in the serve preset.
 
 `lerobot-rollout` calls the policy in its control loop, so the arm holds while a chunk is sampled,
 once every 24 ticks. The praxis server's real-time chunking, which removes this stop, is not ported.
+`--policy.precompute_context=true` (see "Precompute the next context window") works on this rig and
+gives the same joint targets, bit for bit. It moves the encode of the frames and one tick of the
+video backbone out of the stop: on one H100 at 15 Hz the stop went from 1.26 s to 1.19 s.
 
 Parity: on the tiny model, the LeRobot policy and the praxis `Session` with its `So101ServeSession`
 give bitwise equal joint targets through the saved pipelines, with one and with two cameras, and on

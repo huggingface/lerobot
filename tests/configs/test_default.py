@@ -94,11 +94,18 @@ def test_dataset_config_bucket_ok():
 
 def test_bucket_streaming_cli_and_round_trip() -> None:
     config = draccus.parse(
-        DatasetConfig, args=["--repo_id=owner/bucket", "--repo_type=bucket", "--streaming=true"]
+        DatasetConfig,
+        args=[
+            "--repo_id=owner/bucket",
+            "--repo_type=bucket",
+            "--subfolder=datasets/dataset-a",
+            "--streaming=true",
+        ],
     )
     restored = draccus.decode(DatasetConfig, draccus.encode(config))
     assert restored.repo_id == "owner/bucket"
     assert restored.repo_type == "bucket"
+    assert restored.subfolder == "datasets/dataset-a"
     assert restored.streaming is True
 
 

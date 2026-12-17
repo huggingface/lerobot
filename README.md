@@ -116,6 +116,22 @@ Similarly to the hardware, you can easily implement your own policy & leverage L
 
 For detailed policy setup guides, see the [Policy Documentation](https://huggingface.co/docs/lerobot/bring_your_own_policies). For GPU/RAM requirements and expected training time per policy, see the [Compute Hardware Guide](https://huggingface.co/docs/lerobot/hardware_guide).
 
+### Third-Party Policies
+
+Beyond the natively supported policies, the community maintains plugins for other policies, such as ACTSmooth, OpenVLA-OFT, TurboVLA, DiTFlow and SeGo-WAM.
+
+Plugins are auto-discovered by package name: LeRobot imports any installed package prefixed with `lerobot_policy_`. Install one and use the `type` it registers straight from the CLI:
+
+```bash
+pip install lerobot_policy_<name>
+
+lerobot-train \
+  --policy.type=<policy_name> \
+  --dataset.repo_id=${HF_USER}/my-dataset
+```
+
+Browse the full list in the [Third-Party Policies](https://huggingface.co/docs/lerobot/main/third_party_policies) documentation.
+
 ## Inference & Evaluation
 
 Evaluate your policies in simulation with `lerobot-eval`. LeRobot supports standard benchmarks like **LIBERO**, **MetaWorld** and more to come. To run a trained policy on a real robot, use `lerobot-rollout` (see the [Policy Deployment Documentation](https://huggingface.co/docs/lerobot/inference)).
