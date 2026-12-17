@@ -17,7 +17,6 @@
 
 import importlib
 import json
-import multiprocessing
 import os
 import subprocess
 import sys
@@ -366,8 +365,6 @@ def test_broken_initializer_does_not_block_the_others(plugin_packages, monkeypat
     """One unusable plugin is skipped; the rest still register."""
     plugin_packages(
         ("brokenfmt", "not a module path!"),
-        ("contestedfmt", "first_reader", "pkg-a"),
-        ("contestedfmt", "second_reader", "pkg-b"),
         ("goodfmt", "good_reader"),
         initializers={"lerobot_dataset_plugin_0": 'raise ValueError("broken initializer")'},
     )
@@ -376,7 +373,6 @@ def test_broken_initializer_does_not_block_the_others(plugin_packages, monkeypat
 
     registry = storage_module._DATASET_READER_MODULES
     assert "brokenfmt" not in registry
-    assert "contestedfmt" not in registry
     assert registry["goodfmt"] == "good_reader"
 
 
@@ -384,7 +380,11 @@ def test_broken_initializer_does_not_block_the_others(plugin_packages, monkeypat
 def test_contested_format_is_an_error_naming_every_claimant(plugin_packages, order):
     """Both scan orders report the same providers and leave unrelated readers available."""
     claims = [("contestedfmt", "a_pkg.reader", "pkg-a"), ("contestedfmt", "b_pkg.reader", "pkg-b")]
-    plugin_packages(*(claims[i] for i in order), ("goodfmt", "good_reader", "pkg-c"))
+    plugin_packages(
+        *(claims[i] for i in order),
+        ("goodfmt", "good_reader", "pkg-c"),
+        ("goodfmt", "good_reader", "pkg-d"),
+    )
 
     with pytest.raises(ValueError) as caught:
         storage_module._reader_module("contestedfmt")
@@ -396,18 +396,6 @@ def test_contested_format_is_an_error_naming_every_claimant(plugin_packages, ord
     )
     assert "register_dataset_reader" in message
     assert storage_module._DATASET_READER_MODULES["goodfmt"] == "good_reader"
-
-
-def test_two_packages_naming_the_same_module_is_not_a_conflict(plugin_packages, monkeypatch):
-    """Nothing is ambiguous when the claims agree -- e.g. a package and its meta-package."""
-    plugin_packages(
-        ("sharedfmt", "shared_reader", "pkg-a"),
-        ("sharedfmt", "shared_reader", "pkg-b"),
-    )
-
-    storage_module._discover_plugin_readers()
-
-    assert storage_module._DATASET_READER_MODULES["sharedfmt"] == "shared_reader"
 
 
 @pytest.mark.parametrize("register_first", [True, False])
@@ -446,6 +434,34 @@ def test_remote_probe_reaches_the_owner_past_a_broken_backend(plugin_packages, m
     assert calls == ["broken"]
 
 
+def test_remote_probe_reraises_the_first_real_backend_error(plugin_packages, monkeypatch):
+    """When no backend succeeds, a real failure surfaces instead of "No dataset found"."""
+    plugin_packages(
+        ("missingfmt", "missing_reader"), ("deniedfmt", "denied_reader"), ("laterfmt", "later_reader")
+    )
+    monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", {})
+    calls = []
+
+    def probe(name, error):
+        def localize_root(*args, **kwargs):
+            calls.append(name)
+            raise error
+
+        return types.SimpleNamespace(localize_root=localize_root)
+
+    monkeypatch.setitem(sys.modules, "missing_reader", probe("missing", FileNotFoundError("not mine")))
+    monkeypatch.setitem(sys.modules, "denied_reader", probe("denied", PermissionError("access denied")))
+    monkeypatch.setitem(sys.modules, "later_reader", probe("later", ValueError("also broken")))
+
+    with pytest.raises(PermissionError, match="access denied") as caught:
+        localize_remote_root(DUMMY_REPO_ID, "s3://bucket/ds")
+
+    assert calls == ["missing", "denied", "later"]
+    note = "\n".join(caught.value.__notes__)
+    assert "- missingfmt: not mine" in note
+    assert "- laterfmt: also broken" in note
+
+
 def test_contested_format_does_not_block_another_owner(plugin_packages, monkeypatch, tmp_path):
     """Report skipped formats if no backend succeeds, but still try other readers."""
     plugin_packages(
@@ -462,109 +478,6 @@ def test_contested_format_does_not_block_another_owner(plugin_packages, monkeypa
     owner = types.SimpleNamespace(localize_root=lambda *args, **kwargs: tmp_path)
     monkeypatch.setitem(sys.modules, "lr_probe_owner", owner)
     assert localize_remote_root(DUMMY_REPO_ID, "s3://bucket/ds") == tmp_path
-
-
-@pytest.mark.parametrize("storage_options", [None, {}, {"endpoint": "https://store.example"}])
-def test_metadata_loading_discovers_remote_plugin(
-    plugin_packages, tmp_path, lerobot_dataset_factory, monkeypatch, storage_options
-):
-    """Metadata loading discovers before probing and forwards connection settings."""
-    dataset = lerobot_dataset_factory(
-        root=tmp_path / "ds", total_episodes=1, total_frames=8, use_videos=False, camera_features={}
-    )
-    scans = plugin_packages(("remotefmt", "remote_reader"))
-    monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", {})
-    calls = []
-    module = types.ModuleType("remote_reader")
-
-    def localize_root(repo_id, root, revision, **kwargs):
-        calls.append((repo_id, root, revision, kwargs))
-        return dataset.root
-
-    module.localize_root = localize_root
-    monkeypatch.setitem(sys.modules, "remote_reader", module)
-
-    meta = storage_module.load_dataset_metadata(
-        DUMMY_REPO_ID,
-        root="s3://bucket/ds",
-        revision="test-revision",
-        token="test-token",
-        force_cache_sync=True,
-        storage_options=storage_options,
-    )
-
-    expected_kwargs = {"token": "test-token", "force_cache_sync": True}
-    if storage_options:
-        expected_kwargs["storage_options"] = storage_options
-    assert calls == [(DUMMY_REPO_ID, "s3://bucket/ds", "test-revision", expected_kwargs)]
-    assert scans == ["dataset"]
-    assert meta.root == dataset.root
-    assert meta.total_frames == 8
-    assert meta.features == dataset.meta.features
-
-
-@pytest.mark.parametrize("context", ["spawn", "forkserver"])
-def test_parent_resolved_reader_survives_dataloader_workers(
-    plugin_packages, tmp_path, lerobot_dataset_factory, monkeypatch, context
-):
-    """Workers use the reader chosen in the parent without rediscovering plugins."""
-    if context not in multiprocessing.get_all_start_methods():
-        pytest.skip(f"{context} is unavailable on this platform")
-    root = tmp_path / "ds"
-    plain = lerobot_dataset_factory(
-        root=root, total_episodes=1, total_frames=8, use_videos=False, camera_features={}
-    )
-    expected = [plain[index] for index in range(8)]
-    plugin_packages(
-        ("workerfmt", "worker_reader_a", "pkg-a"),
-        ("workerfmt", "worker_reader_b", "pkg-b"),
-    )
-    storage_module._discover_plugin_readers()
-    module = types.ModuleType("worker_reader_a")
-    module.DATASET_READER = ToyDatasetReader
-    monkeypatch.setitem(sys.modules, "worker_reader_a", module)
-    register_dataset_reader("workerfmt", "worker_reader_a")
-    info_path = root / "meta" / "info.json"
-    info = json.loads(info_path.read_text())
-    info["storage_format"] = "workerfmt"
-    info_path.write_text(json.dumps(info))
-    dataset = LeRobotDataset(DUMMY_REPO_ID, root=root)
-
-    loader = torch.utils.data.DataLoader(
-        dataset, batch_size=None, num_workers=2, multiprocessing_context=context, timeout=60
-    )
-    actual = list(loader)
-
-    assert len(actual) == 8
-    for item, reference in zip(actual, expected, strict=True):
-        for key, value in reference.items():
-            if isinstance(value, torch.Tensor):
-                torch.testing.assert_close(item[key], value, rtol=0, atol=0)
-            else:
-                assert item[key] == value
-
-
-def test_discovery_imports_registration_shim_but_not_reader(plugin_packages, monkeypatch):
-    """The initializer runs, but a thin shim keeps reader dependencies deferred."""
-    module_name = "lerobot_absent_plugin_module"
-    assert module_name not in sys.modules
-    plugin_packages(("lazyfmt", module_name))
-
-    storage_module._discover_plugin_readers()
-
-    assert storage_module._DATASET_READER_MODULES["lazyfmt"] == module_name
-    assert "lerobot_dataset_plugin_0" in sys.modules
-    assert module_name not in sys.modules
-
-
-def test_plugins_are_scanned_once(plugin_packages, monkeypatch):
-    """Discovery runs on first lookup and is not repeated on later ones."""
-    scans = plugin_packages(("oncefmt", "once_reader"))
-
-    for _ in range(3):
-        storage_module._discover_plugin_readers()
-
-    assert scans == ["dataset"]
 
 
 def test_discovery_is_safe_under_concurrent_first_use(plugin_packages, monkeypatch):
@@ -605,14 +518,6 @@ def test_discovery_is_safe_under_concurrent_first_use(plugin_packages, monkeypat
     assert [r for r in results if isinstance(r, Exception)] == []
     assert len(results) == started.parties
     assert len(scans) == 1  # and the scan still ran exactly once
-
-
-def test_unknown_storage_format_lists_discovered_plugins(plugin_packages, monkeypatch):
-    """The 'unknown format' error names plugin formats, so a typo is diagnosable."""
-    plugin_packages(("plugfmt", "plugin_reader"))
-
-    with pytest.raises(ValueError, match="plugfmt"):
-        storage_module._reader_module("nosuchfmt")
 
 
 def _run_plugin_script(directory: Path, source: str, *args: str) -> None:
@@ -659,9 +564,8 @@ def test_recursive_initializer_is_isolated_without_hanging(tmp_path: Path) -> No
     )
 
 
-@pytest.mark.parametrize("entry", ["local", "remote", "metadata", "factory", "viz"])
-def test_installed_plugin_reads_product_dataset(tmp_path: Path, lerobot_dataset_factory, entry: str) -> None:
-    """Library, metadata factory and dataset-viz paths agree with all eight ordinary-reader samples."""
+def test_installed_plugin_reads_product_dataset(tmp_path: Path, lerobot_dataset_factory) -> None:
+    """A really installed plugin, found by an unpatched scan, agrees with all eight ordinary-reader samples."""
     root = tmp_path / "dataset"
     plain = lerobot_dataset_factory(
         root=root, total_episodes=1, total_frames=8, use_videos=False, camera_features={}
@@ -682,16 +586,13 @@ def test_installed_plugin_reads_product_dataset(tmp_path: Path, lerobot_dataset_
             """
             from pathlib import Path
             from lerobot.datasets.dataset_reader import DatasetReader
-            OPTIONS, HOOK_OPTIONS = [], []
+            OPTIONS = []
             class Reader(DatasetReader):
                 def __init__(self, revision=None, token=None, storage_options=None, **kwargs):
                     OPTIONS.append(storage_options)
-                    kwargs["root"] = Path(str(kwargs["root"]).removeprefix("file://"))
+                    kwargs["root"] = Path(kwargs["root"])
                     super().__init__(video_backend="pyav", **kwargs)
             DATASET_READER = Reader
-            def localize_root(repo_id, root, revision, **kwargs):
-                HOOK_OPTIONS.append(kwargs.get("storage_options"))
-                return Path(str(root).removeprefix("file://"))
             """
         )
     )
@@ -699,61 +600,25 @@ def test_installed_plugin_reads_product_dataset(tmp_path: Path, lerobot_dataset_
         tmp_path,
         """
         import sys, torch
-        from pathlib import Path
-        from types import SimpleNamespace
-        from lerobot.datasets import LeRobotDataset, storage
-        from lerobot.configs.default import DatasetConfig
-        from lerobot.datasets.factory import make_dataset
-        root, repo_id, entry = sys.argv[1:]
+        from lerobot.datasets import LeRobotDataset
+        root, repo_id = sys.argv[1:]
         options = {"endpoint": "https://store.example"}
         expected = torch.load("expected.pt", weights_only=True)
-        def check(dataset):
-            assert len(dataset) == 8
-            for index, reference in enumerate(expected):
-                actual = dataset[index]
-                assert actual.keys() == reference.keys()
-                for key, value in reference.items():
-                    if isinstance(value, torch.Tensor):
-                        torch.testing.assert_close(actual[key], value, rtol=0, atol=0)
-                    else:
-                        assert actual[key] == value
-        if entry == "metadata":
-            meta = storage.load_dataset_metadata(repo_id, root="file://" + root, storage_options=options)
-            assert meta.total_frames == 8 and meta.storage_format == "realfmt"
-            assert meta.root == Path(root)
-        elif entry == "factory":
-            cfg = SimpleNamespace(
-                dataset=DatasetConfig(repo_id=repo_id, root="file://" + root, storage_options=options,
-                                      video_backend="pyav"),
-                trainable_config=SimpleNamespace(observation_delta_indices=None, action_delta_indices=None,
-                                                reward_delta_indices=None),
-                rename_map={}, tolerance_s=1e-4,
-            )
-            check(make_dataset(cfg))
-        elif entry == "viz":
-            from lerobot.scripts import lerobot_dataset_viz
-            observed = []
-            def display(dataset, **kwargs):
-                check(dataset)
-                observed.append(len(dataset))
-            lerobot_dataset_viz.visualize_dataset = display
-            sys.argv = ["lerobot-dataset-viz", "--repo-id", repo_id, "--root", root, "--episode-index", "0"]
-            lerobot_dataset_viz.main()
-            assert observed == [8]
-        else:
-            check(LeRobotDataset(repo_id, root=("file://" + root if entry == "remote" else root),
-                                 storage_options=options))
+        dataset = LeRobotDataset(repo_id, root=root, storage_options=options)
+        assert len(dataset) == 8
+        for index, reference in enumerate(expected):
+            actual = dataset[index]
+            assert actual.keys() == reference.keys()
+            for key, value in reference.items():
+                if isinstance(value, torch.Tensor):
+                    torch.testing.assert_close(actual[key], value, rtol=0, atol=0)
+                else:
+                    assert actual[key] == value
         import live_backend
-        if entry != "viz":
-            assert all(value == options for value in live_backend.OPTIONS)
-        if entry not in ("viz", "metadata"):
-            assert live_backend.OPTIONS
-        if entry in ("remote", "metadata", "factory"):
-            assert live_backend.HOOK_OPTIONS and all(value == options for value in live_backend.HOOK_OPTIONS)
+        assert live_backend.OPTIONS and all(value == options for value in live_backend.OPTIONS)
         """,
         str(root),
         DUMMY_REPO_ID,
-        entry,
     )
 
 

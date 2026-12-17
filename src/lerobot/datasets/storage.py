@@ -93,8 +93,8 @@ def _discover_plugin_readers() -> None:
             _CURRENT_PLUGIN_CLAIMS = declared
             try:
                 importlib.import_module(name)
-            except Exception as error:
-                logger.warning("Skipping dataset plugin %s: %s", name, type(error).__name__)
+            except Exception:
+                logger.exception("Could not import dataset plugin: %s", name)
                 continue
             finally:
                 _CURRENT_PLUGIN_CLAIMS = None
@@ -210,6 +210,7 @@ def localize_remote_root(
     """
     _discover_plugin_readers()
     errors = []
+    failure: Exception | None = None
     options_kwargs = {"storage_options": storage_options} if storage_options else {}
     for storage_format in list(_DATASET_READER_MODULES):
         try:
@@ -219,10 +220,16 @@ def localize_remote_root(
         except Exception as error:
             # A broken backend must not prevent another from recognizing the root.
             errors.append(f"{storage_format}: {error}")
+            if failure is None and not isinstance(error, (FileNotFoundError, ImportError)):
+                failure = error
     for storage_format in _AMBIGUOUS_READER_PROVIDERS:
         errors.append(f"not probed: {_ambiguous_format_error(storage_format)}")
+    tried = "".join(f"\n- {error}" for error in errors)
+    if failure is not None:
+        failure.add_note(f"No storage backend recognized {str(root)!r}. Tried:{tried}")
+        raise failure
     raise FileNotFoundError(
-        f"No dataset found at {str(root)!r}. Tried {errors}. "
+        f"No dataset found at {str(root)!r}. Tried:{tried}\n"
         f"For {DEFAULT_STORAGE_FORMAT!r} datasets on an HF Storage Bucket, use "
         "repo_type='bucket' with dataset.streaming=true."
     )
