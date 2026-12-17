@@ -239,10 +239,10 @@ class Cosmos3Policy(PreTrainedPolicy):
         return pad_vector(batch[ACTION], self.config.max_action_dim)
 
     def prepare_loss_mask(self, batch: dict[str, Tensor]) -> Tensor:
-        """Samples whose clip and action chunk lie inside their episode `[batch]`, from the `*_is_pad` flags."""
+        """Samples whose clip and action chunk lie inside their episode `[batch]`, from the `pad.time.*` flags."""
         in_episode = torch.ones(batch[ACTION].shape[0], dtype=torch.bool, device=batch[ACTION].device)
         for key, value in batch.items():
-            if key.endswith("_is_pad"):
+            if key.startswith("pad.time."):
                 in_episode &= ~value.any(dim=-1)
         return in_episode
 
