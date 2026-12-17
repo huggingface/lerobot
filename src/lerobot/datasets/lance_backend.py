@@ -42,6 +42,7 @@ import torch
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
 from lerobot.streaming import hf_dataset_uri
+from lerobot.utils.constants import PAD_TIME
 from lerobot.utils.import_utils import _lancedb_available, is_torchcodec_available, require_package
 
 if TYPE_CHECKING or _lancedb_available:
@@ -493,7 +494,7 @@ class LanceDatasetReader(BaseDatasetReader):
                     window = [min(max(abs_idx + delta, start), end - 1) for delta in deltas]
                     plan["windows"][key] = window
                     plan["rows"].update(window)
-                    plan["padding"][f"{key}_is_pad"] = torch.BoolTensor(
+                    plan["padding"][f"{PAD_TIME}.{key}"] = torch.BoolTensor(
                         [not (start <= abs_idx + delta < end) for delta in deltas]
                     )
             plans.append(plan)

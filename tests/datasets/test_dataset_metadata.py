@@ -16,13 +16,18 @@
 """Contract tests for LeRobotDatasetMetadata."""
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
+import lerobot.datasets.dataset_metadata as dataset_metadata_module
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+from lerobot.datasets.feature_utils import create_empty_dataset_info
+from lerobot.datasets.io_utils import write_info
+from lerobot.datasets.storage import dataset_location
 from lerobot.datasets.utils import INFO_PATH
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_ROBOT_TYPE
 
@@ -84,7 +89,8 @@ def _make_dummy_stats(features: dict) -> dict:
 # ── Construction contracts ───────────────────────────────────────────
 
 
-def test_create_produces_valid_info_on_disk(tmp_path):
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
+def test_create_produces_valid_info_on_disk(tmp_path, subfolder):
     """create() writes info.json and the returned object reflects the provided settings."""
     root = tmp_path / "new_ds"
     meta = LeRobotDatasetMetadata.create(
@@ -94,18 +100,65 @@ def test_create_produces_valid_info_on_disk(tmp_path):
         robot_type=DUMMY_ROBOT_TYPE,
         root=root,
         use_videos=False,
+        subfolder=subfolder,
     )
 
     # info.json was written to disk
-    assert (root / INFO_PATH).exists()
-    with open(root / INFO_PATH) as f:
+    dataset_root = root / (subfolder or "")
+    assert (dataset_root / INFO_PATH).exists()
+    with open(dataset_root / INFO_PATH) as f:
         info_on_disk = json.load(f)
 
+    suffix = f"/{subfolder}" if subfolder else ""
+    assert meta.repo_type == "dataset"
+    assert meta.url_root == f"hf://datasets/test/meta{suffix}"
     assert meta.fps == DEFAULT_FPS
     assert meta.robot_type == DUMMY_ROBOT_TYPE
     assert "state" in meta.features
     assert "action" in meta.features
     assert info_on_disk["fps"] == DEFAULT_FPS
+
+
+@pytest.mark.parametrize("subfolder", [None, "datasets/dataset-a"])
+@pytest.mark.parametrize("use_custom_root", [False, True])
+def test_bucket_metadata_syncs_subfolder_and_sets_url_root(tmp_path, monkeypatch, subfolder, use_custom_root):
+    repo_id = "my-org/my-bucket"
+    hub_cache = tmp_path / "hub"
+    custom_root = tmp_path / "custom" if use_custom_root else None
+    monkeypatch.setattr(dataset_metadata_module, "HF_LEROBOT_HUB_CACHE", hub_cache)
+    synced = {}
+
+    def fake_sync_bucket(source, dest, **kwargs):
+        synced["source"] = source
+        synced["dest"] = dest
+        synced["kwargs"] = kwargs
+        dataset_root = Path(dest).parent
+        info = create_empty_dataset_info(
+            dataset_metadata_module.CODEBASE_VERSION,
+            DEFAULT_FPS,
+            SIMPLE_FEATURES,
+            use_videos=False,
+        )
+        write_info(info, dataset_root)
+
+    monkeypatch.setattr(dataset_metadata_module, "sync_bucket", fake_sync_bucket)
+
+    meta = LeRobotDatasetMetadata(
+        repo_id, root=custom_root, repo_type="bucket", token="tok", subfolder=subfolder
+    )
+
+    suffix = f"/{subfolder}" if subfolder else ""
+    expected_base = custom_root if custom_root is not None else hub_cache / "buckets--my-org--my-bucket"
+    expected_root = expected_base / (subfolder or "")
+    expected_url = f"hf://buckets/{repo_id}{suffix}"
+    assert meta.root == expected_root
+    assert meta.url_root == expected_url
+    assert dataset_location(repo_id, repo_type="bucket", subfolder=subfolder).uri == expected_url
+    assert synced == {
+        "source": f"{expected_url}/meta",
+        "dest": str(expected_root / "meta"),
+        "kwargs": {"delete": True, "quiet": True, "token": "tok"},
+    }
 
 
 def test_create_starts_with_zero_counts(tmp_path):

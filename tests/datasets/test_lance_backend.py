@@ -166,7 +166,7 @@ def test_tabular_parity(dataset_roots):
     for idx in [ep_start, ep_start + 5, ep_end - 1]:
         expected = upstream_d[idx]
         actual = lance_d[idx]
-        assert actual["state_is_pad"].any() == expected["state_is_pad"].any()
+        assert actual["pad.time.state"].any() == expected["pad.time.state"].any()
         assert_items_equal(actual, expected)
 
     # batched fetch must equal singles (duplicates included)
@@ -265,7 +265,7 @@ def test_video_parity(video_dataset_roots):
     for idx in [0, ep_start - 1, ep_start]:
         expected = upstream_d[idx]
         actual = lance_d[idx]
-        assert actual[f"{video_key}_is_pad"].tolist() == expected[f"{video_key}_is_pad"].tolist()
+        assert actual[f"pad.time.{video_key}"].tolist() == expected[f"pad.time.{video_key}"].tolist()
         assert_items_equal(actual, expected)
 
     # Batched depth windows share a PyAV open/seek but must remain identical to
