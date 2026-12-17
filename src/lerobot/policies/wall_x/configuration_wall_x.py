@@ -15,10 +15,13 @@
 from dataclasses import asdict, dataclass, field
 
 from lerobot.configs import (
+    Deltas,
     FeatureType,
+    FrameSampler,
     NormalizationMode,
     PolicyFeature,
     PreTrainedConfig,
+    TrainingSampler,
 )
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
@@ -220,13 +223,9 @@ class WallXConfig(PreTrainedConfig):
         )
 
     @property
-    def observation_delta_indices(self) -> None:
-        return None
+    def training_sampler(self) -> TrainingSampler:
+        return FrameSampler(Deltas(action=range(self.chunk_size)))
 
     @property
-    def action_delta_indices(self) -> list:
-        return list(range(self.chunk_size))
-
-    @property
-    def reward_delta_indices(self) -> None:
-        return None
+    def inference_deltas(self) -> Deltas:
+        return Deltas()

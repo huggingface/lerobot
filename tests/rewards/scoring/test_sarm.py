@@ -85,7 +85,7 @@ class _FakeModel:
             image_key=IMAGE_KEY,
             state_key=STATE_KEY,
             n_obs_steps=4,
-            observation_delta_indices=DELTAS,
+            frame_offsets=DELTAS,
             uses_dual_heads=dual_heads,
             head_mode=head_mode,
             stride=stride,
