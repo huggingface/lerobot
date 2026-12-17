@@ -19,8 +19,10 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.datasets import factory
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import is_bucket_root
 from lerobot.datasets.streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
+from lerobot.transforms import ImageTransformsConfig
 from tests.fixtures.constants import DUMMY_REPO_ID
 
 pytestmark = pytest.mark.dataset
@@ -88,9 +90,10 @@ def test_factory_wires_production_streaming_settings(
         rename_map={},
     )
 
-    dataset = factory.make_dataset(cfg)
+    dataset, eval_dataset = factory.make_train_eval_datasets(cfg)
 
     assert isinstance(dataset, DummyStreamingDataset)
+    assert eval_dataset is None
     assert captured["args"] == ("owner/dataset",)
     assert captured["kwargs"]["repo_type"] == expected_repo_type
     assert captured["kwargs"]["root"] == expected_root
@@ -158,8 +161,9 @@ def test_factory_passes_train_seed_to_streaming_dataset(
     monkeypatch.setattr(factory, "resolve_delta_timestamps", lambda *args, **kwargs: None)
     monkeypatch.setattr(factory, "StreamingLeRobotDataset", DummyStreamingDataset)
 
-    factory.make_dataset(_streaming_cfg(None, cfg_seed))
+    _, eval_dataset = factory.make_train_eval_datasets(_streaming_cfg(None, cfg_seed))
 
+    assert eval_dataset is None
     assert captured["kwargs"]["seed"] == expected_seed
 
 
@@ -174,7 +178,9 @@ def test_make_dataset_streaming_order_follows_train_seed(
     monkeypatch.setattr(factory, "resolve_delta_timestamps", lambda *args, **kwargs: None)
 
     def order(seed: int | None) -> list[int]:
-        return _anchor_order(factory.make_dataset(_streaming_cfg(root, seed)), 60)
+        dataset, eval_dataset = factory.make_train_eval_datasets(_streaming_cfg(root, seed))
+        assert eval_dataset is None
+        return _anchor_order(dataset, 60)
 
     assert order(1) == order(1)
     assert order(1) != order(2)
@@ -192,8 +198,9 @@ def test_make_dataset_streaming_resume_continues_same_seed_order(
     monkeypatch.setattr(factory, "resolve_delta_timestamps", lambda *args, **kwargs: None)
     offset = 25
 
-    full = _anchor_order(factory.make_dataset(_streaming_cfg(root, 5)), 60)
-    resumed_dataset = factory.make_dataset(_streaming_cfg(root, 5))
+    full_dataset, _ = factory.make_train_eval_datasets(_streaming_cfg(root, 5))
+    full = _anchor_order(full_dataset, 60)
+    resumed_dataset, _ = factory.make_train_eval_datasets(_streaming_cfg(root, 5))
     resumed_dataset.load_state_dict({"epoch": 0, "offset": offset, "batch_size": 1})
 
     assert _anchor_order(resumed_dataset, 60 - offset) == full[offset:]
@@ -207,3 +214,52 @@ def test_is_bucket_root() -> None:
         is_bucket_root("owner/data", "hf://buckets/owner/data/a/b")
     with pytest.raises(ValueError, match="does not match repo_id"):
         is_bucket_root("owner/data", "hf://buckets/owner/other")
+
+
+def test_make_train_eval_datasets_splits_without_building_full_dataset(
+    tmp_path: Path, lerobot_dataset_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "dataset"
+    lerobot_dataset_factory(
+        root=root,
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=6,
+        total_frames=120,
+        total_tasks=1,
+        use_videos=False,
+    )
+    monkeypatch.setattr(factory, "resolve_delta_timestamps", lambda *args, **kwargs: None)
+
+    calls = 0
+    real_cls = LeRobotDataset
+
+    def spy_dataset(*args: Any, **kwargs: Any) -> LeRobotDataset:
+        nonlocal calls
+        calls += 1
+        return real_cls(*args, **kwargs)
+
+    monkeypatch.setattr(factory, "LeRobotDataset", spy_dataset)
+
+    cfg = SimpleNamespace(
+        dataset=DatasetConfig(
+            repo_id=DUMMY_REPO_ID,
+            root=str(root),
+            exclude_episodes=[0],
+            eval_split=0.3,
+            image_transforms=ImageTransformsConfig(enable=True),
+        ),
+        trainable_config=object(),
+        seed=0,
+        num_workers=0,
+        rename_map={},
+    )
+
+    train_dataset, eval_dataset = factory.make_train_eval_datasets(cfg)
+
+    assert calls == 2
+    assert isinstance(train_dataset, LeRobotDataset)
+    assert isinstance(eval_dataset, LeRobotDataset)
+    assert train_dataset.episodes == [1, 2, 3]
+    assert eval_dataset.episodes == [4, 5]
+    assert train_dataset.image_transforms is not None
+    assert eval_dataset.image_transforms is None
