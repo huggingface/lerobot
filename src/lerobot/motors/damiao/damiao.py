@@ -200,6 +200,16 @@ class DamiaoMotorsBus(MotorsBusBase):
             self._is_connected = False
             raise ConnectionError(f"Failed to connect to CAN bus: {e}") from e
 
+    def _make_frame(self, arbitration_id: int, data: list[int]) -> can.Message:
+        # OpenArm uses bitrate switching to send the data phase at the configured CAN FD data rate.
+        return can.Message(
+            arbitration_id=arbitration_id,
+            data=data,
+            is_extended_id=False,
+            is_fd=self.use_can_fd,
+            bitrate_switch=self.use_can_fd,
+        )
+
     def _handshake(self) -> None:
         """
         Verify all motors are present and populate initial state cache.
@@ -221,7 +231,7 @@ class DamiaoMotorsBus(MotorsBusBase):
 
             # Send enable command
             data = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, CAN_CMD_ENABLE]
-            msg = can.Message(arbitration_id=motor_id, data=data, is_extended_id=False, is_fd=self.use_can_fd)
+            msg = self._make_frame(motor_id, data)
             self.canbus.send(msg)
 
             # Wait for response with longer timeout
@@ -281,7 +291,7 @@ class DamiaoMotorsBus(MotorsBusBase):
         motor_name = self._get_motor_name(motor)
         recv_id = self._get_motor_recv_id(motor)
         data = [0xFF] * 7 + [command_byte]
-        msg = can.Message(arbitration_id=motor_id, data=data, is_extended_id=False, is_fd=self.use_can_fd)
+        msg = self._make_frame(motor_id, data)
 
         if self.canbus is None:
             raise RuntimeError("CAN bus is not initialized.")
@@ -343,7 +353,7 @@ class DamiaoMotorsBus(MotorsBusBase):
         motor_id = self._get_motor_id(motor)
         recv_id = self._get_motor_recv_id(motor)
         data = [motor_id & 0xFF, (motor_id >> 8) & 0xFF, CAN_CMD_REFRESH, 0, 0, 0, 0, 0]
-        msg = can.Message(arbitration_id=CAN_PARAM_ID, data=data, is_extended_id=False, is_fd=self.use_can_fd)
+        msg = self._make_frame(CAN_PARAM_ID, data)
 
         if self.canbus is None:
             raise RuntimeError("CAN bus is not initialized.")
@@ -479,7 +489,7 @@ class DamiaoMotorsBus(MotorsBusBase):
             raise RuntimeError("CAN bus is not initialized.")
 
         data = self._encode_mit_packet(motor_type, kp, kd, position_degrees, velocity_deg_per_sec, torque)
-        msg = can.Message(arbitration_id=motor_id, data=data, is_extended_id=False, is_fd=self.use_can_fd)
+        msg = self._make_frame(motor_id, data)
         self.canbus.send(msg)
 
         recv_id = self._get_motor_recv_id(motor)
@@ -515,7 +525,7 @@ class DamiaoMotorsBus(MotorsBusBase):
             motor_type = self._motor_types[motor_name]
 
             data = self._encode_mit_packet(motor_type, kp, kd, position_degrees, velocity_deg_per_sec, torque)
-            msg = can.Message(arbitration_id=motor_id, data=data, is_extended_id=False, is_fd=self.use_can_fd)
+            msg = self._make_frame(motor_id, data)
             self.canbus.send(msg)
 
             recv_id_to_motor[self._get_motor_recv_id(motor)] = motor_name
@@ -682,9 +692,7 @@ class DamiaoMotorsBus(MotorsBusBase):
         for motor in motors:
             motor_id = self._get_motor_id(motor)
             data = [motor_id & 0xFF, (motor_id >> 8) & 0xFF, CAN_CMD_REFRESH, 0, 0, 0, 0, 0]
-            msg = can.Message(
-                arbitration_id=CAN_PARAM_ID, data=data, is_extended_id=False, is_fd=self.use_can_fd
-            )
+            msg = self._make_frame(CAN_PARAM_ID, data)
             self.canbus.send(msg)
 
         # Collect responses
@@ -725,9 +733,7 @@ class DamiaoMotorsBus(MotorsBusBase):
                 kd = self._gains[motor]["kd"]
 
                 data = self._encode_mit_packet(motor_type, kp, kd, float(value_degrees), 0.0, 0.0)
-                msg = can.Message(
-                    arbitration_id=motor_id, data=data, is_extended_id=False, is_fd=self.use_can_fd
-                )
+                msg = self._make_frame(motor_id, data)
                 self.canbus.send(msg)
                 precise_sleep(PRECISE_TIMEOUT_SEC)
 
