@@ -203,6 +203,29 @@ def test_lerobot_eo1_forward_pass(monkeypatch):
     assert metrics["loss"] == pytest.approx(loss.item())
 
 
+def test_lerobot_eo1_default_leaves_padded_actions_out_of_the_loss(monkeypatch):
+    """Steps past the episode end (`action_is_pad`) repeat the last action; as upstream EO-1, the
+    default config does not supervise them."""
+    monkeypatch.setattr(
+        "lerobot.policies.eo1.modeling_eo1.Qwen2_5_VLForConditionalGeneration.from_pretrained",
+        lambda *args, **kwargs: DummyVLMBackbone(HIDDEN_SIZE),
+    )
+    torch.manual_seed(0)
+    policy = EO1Policy(make_eo1_config()).train()
+    torch.manual_seed(1)
+    batch = make_policy_batch(include_action=True)
+    batch[ACTION][0, 2] = batch[ACTION][0, 1]
+    batch["action_is_pad"] = torch.tensor([[False, False, True]])
+
+    def flow_loss(policy_batch):
+        torch.manual_seed(2)  # same time and noise draws
+        return policy.forward(policy_batch)[1]["flow_loss"]
+
+    changed = {key: value.clone() if torch.is_tensor(value) else value for key, value in batch.items()}
+    changed[ACTION][0, 2] += 5.0  # only the padded step
+    assert flow_loss(changed) == pytest.approx(flow_loss(batch))
+
+
 def test_lerobot_eo1_inference(monkeypatch):
     monkeypatch.setattr(
         "lerobot.policies.eo1.modeling_eo1.Qwen2_5_VLForConditionalGeneration.from_pretrained",
