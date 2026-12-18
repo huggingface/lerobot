@@ -776,6 +776,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
         second_per_grid_ts: torch.Tensor | None = None,
         dof_mask: torch.FloatTensor | None = None,
         agent_pos_mask: torch.FloatTensor | None = None,
+        action_is_pad: torch.BoolTensor | None = None,  # [B, T]: steps past the episode end
         **kwargs: Any,
     ) -> tuple | Qwen2_5_VLACausalLMOutputWithPast:
         """
@@ -1015,7 +1016,17 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                 _flow_loss = self.action_preprocessor.flow_loss(action_hidden_states, flow, active_dof_mask)
                 if not isinstance(_flow_loss, torch.Tensor):
                     raise TypeError("ActionHead.flow_loss must return a tensor.")
-                flow_loss = _flow_loss.mean()
+                if action_is_pad is not None:
+                    # Steps past the episode end repeat the last action: keep them out of the loss.
+                    step = (
+                        ~action_is_pad.to(device=_flow_loss.device, dtype=torch.bool)[action_rows]
+                    ).reshape(-1)
+                    step = step.to(_flow_loss.dtype)
+                    flow_loss = (_flow_loss * step[:, None]).sum() / (
+                        step.sum() * _flow_loss.shape[-1]
+                    ).clamp_min(1)
+                else:
+                    flow_loss = _flow_loss.mean()
                 if loss is not None:
                     loss = loss + self.flow_loss_weight * flow_loss.to(torch.float32)
                 else:
@@ -1904,10 +1915,11 @@ class WallXPolicy(PreTrainedPolicy):
             tuple: (loss, loss_dict)
         """
         recipe_supervision = MESSAGES_RENDERED in batch
+        action_is_pad = batch.get(f"{ACTION}_is_pad")
         batch = self._pretokenized_inputs(batch, compute_position_ids=True)
 
-        # Call the underlying model's forward with mode="train"
-        outputs = self.model(**batch, mode="train")
+        # Call the underlying model's forward with mode="train"; padded steps stay out of the flow loss.
+        outputs = self.model(**batch, action_is_pad=action_is_pad, mode="train")
 
         flow_loss = outputs.flow_loss
         text_loss = outputs.cross_entropy_loss
