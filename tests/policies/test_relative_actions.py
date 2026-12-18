@@ -15,7 +15,7 @@ import torch
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
-from lerobot.datasets.compute_stats import get_feature_stats
+from lerobot.datasets.compute_stats import compute_relative_action_stats, get_feature_stats
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.processor import (
     DataProcessorPipeline,
@@ -124,6 +124,50 @@ def test_exclude_joints_supports_partial_name_matching():
     ]
     step = RelativeActionsProcessorStep(enabled=True, exclude_joints=["gripper"], action_names=names)
     assert step._build_mask(len(names)) == [True, False, True, False]
+
+
+# The state lists the joints in another order, and each feature has dims the other lacks.
+ACTION_NAMES = ["j1", "j2", "gripper", "base_vx"]
+STATE_NAMES = ["gripper", "j1", "j2", "ee_x"]
+
+
+def test_action_dims_anchor_on_the_state_dim_of_the_same_name():
+    relative_step = RelativeActionsProcessorStep(
+        enabled=True,
+        exclude_joints=["gripper", "base_vx"],
+        action_names=ACTION_NAMES,
+        state_names=STATE_NAMES,
+    )
+    absolute_step = AbsoluteActionsProcessorStep(enabled=True, relative_step=relative_step)
+    actions, state = torch.randn(4, CHUNK_SIZE, 4), torch.randn(4, 4)
+
+    transition = create_transition(observation={OBS_STATE: state}, action=actions)
+    relative = relative_step(transition)[TransitionKey.ACTION]
+    absolute = absolute_step(create_transition(action=relative))[TransitionKey.ACTION]
+    torch.testing.assert_close(relative[..., :2], actions[..., :2] - state[:, None, 1:3])
+    torch.testing.assert_close(relative[..., 2:], actions[..., 2:])
+    torch.testing.assert_close(absolute, actions)
+
+    relative_step.exclude_joints = ["gripper"]
+    with pytest.raises(ValueError, match=r"has no \['base_vx'\]"):
+        relative_step(transition)
+    with pytest.raises(ValueError, match=r"Action dims \[3\]"):  # without names, dims pair by index
+        to_relative_actions(actions, state[:, :3], [True] * 4)
+
+
+def test_relative_action_stats_pair_dims_by_name():
+    actions, state = torch.randn(20, 4), torch.randn(20, 4)
+    hf_dataset = {ACTION: actions.numpy(), OBS_STATE: state.numpy(), "episode_index": np.zeros(20)}
+    features = {ACTION: {"shape": (4,), "names": ACTION_NAMES}, OBS_STATE: {"names": STATE_NAMES}}
+
+    stats = compute_relative_action_stats(
+        hf_dataset, features, CHUNK_SIZE, exclude_joints=["gripper", "base_vx"]
+    )
+
+    chunks = actions[torch.arange(20 - CHUNK_SIZE + 1)[:, None] + torch.arange(CHUNK_SIZE)]
+    expected = chunks.clone()
+    expected[..., :2] -= state[: len(chunks), None, 1:3]
+    np.testing.assert_allclose(stats["mean"], expected.reshape(-1, 4).mean(0).numpy(), rtol=1e-5, atol=1e-6)
 
 
 # Chunk-level relative stats test
@@ -385,7 +429,7 @@ def test_cached_anchor_and_queue_binding_not_in_config():
     step(create_transition(observation={OBS_STATE: torch.tensor([[1.0, 2.0, 3.0, 4.0]])}))
     step.bind_action_queue(lambda: 0)
     assert step.get_cached_state() is not None
-    assert set(step.get_config()) == {"enabled", "exclude_joints", "action_names"}
+    assert set(step.get_config()) == {"enabled", "exclude_joints", "action_names", "state_names"}
 
 
 # --------------------------------------------------------------------------------------

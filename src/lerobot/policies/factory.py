@@ -42,6 +42,7 @@ from lerobot.processor import (
 )
 from lerobot.utils.constants import (
     ACTION,
+    OBS_STATE,
     POLICY_POSTPROCESSOR_DEFAULT_NAME,
     POLICY_PREPROCESSOR_DEFAULT_NAME,
 )
@@ -348,24 +349,25 @@ def make_policy(
     if not cfg.input_features:
         cfg.input_features = {key: ft for key, ft in features.items() if key not in cfg.output_features}
 
-    # Store action feature names for relative_exclude_joints support
-    if ds_meta is not None and hasattr(cfg, "action_feature_names"):
-        raw_action_feature = next(
+    # Store the action and state feature names, for relative actions (excluded joints, and the
+    # state dim each action dim is anchored on).
+    for key, attr in ((ACTION, "action_feature_names"), (OBS_STATE, "state_feature_names")):
+        if ds_meta is None or not hasattr(cfg, attr):
+            continue
+        raw_feature = next(
             (
                 feature
                 for raw_key, feature in ds_meta.features.items()
-                if (rename_map or {}).get(raw_key, raw_key) == ACTION
+                if (rename_map or {}).get(raw_key, raw_key) == key
             ),
             None,
         )
-        action_names = raw_action_feature.get("names") if raw_action_feature is not None else None
-        if action_names is not None:
+        names = raw_feature.get("names") if raw_feature is not None else None
+        if names is not None:
             # Grouped metadata stores dimension names in the values, not the group keys.
-            if isinstance(action_names, dict) and all(
-                isinstance(group, (list, tuple)) for group in action_names.values()
-            ):
-                action_names = [name for group in action_names.values() for name in group]
-            cfg.action_feature_names = list(action_names)
+            if isinstance(names, dict) and all(isinstance(group, (list, tuple)) for group in names.values()):
+                names = [name for group in names.values() for name in group]
+            setattr(cfg, attr, list(names))
     if ds_meta is not None:
         set_dataset_feature_metadata = getattr(cfg, "set_dataset_feature_metadata", None)
         if callable(set_dataset_feature_metadata):

@@ -367,6 +367,7 @@ def make_dm05_pre_post_processors(
         enabled=config.use_relative_actions,
         exclude_joints=config.relative_exclude_joints,
         action_names=config.action_feature_names,
+        state_names=config.state_feature_names,
     )
     processor_source = config.processor_name_or_path or config.pretrained_name_or_path
     if not processor_source:

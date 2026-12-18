@@ -363,6 +363,7 @@ def make_lingbot_vla_v2_pre_post_processors(
         enabled=config.use_relative_actions,
         exclude_joints=config.relative_exclude_joints,
         action_names=config.action_feature_names,
+        state_names=config.state_feature_names,
     )
     steps = make_default_policy_processor_steps(config, dataset_stats)
     cameras = [key.removeprefix(f"{OBS_IMAGES}.") for key in config.image_features]
