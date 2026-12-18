@@ -7,7 +7,7 @@ The Maker Arm v1 from MakerMods is a 6-DOF arm with a gripper. In LeRobot, `make
 Each arm has seven RobStride motors with IDs 1 to 7 (RS02 for `shoulder_lift` and `elbow_flex`, RS00 for the rest), running RobStride's MIT protocol on classic CAN at 1 Mbit/s, driven through [MotorBridge](https://github.com/motorbridge/motorbridge). You need Linux and one SocketCAN interface per arm. The first connection downloads the gravity model from the [`lerobot/robot-urdfs`](https://huggingface.co/datasets/lerobot/robot-urdfs) dataset; `urdf_path` uses a local copy instead.
 
 > [!WARNING]
-> The motors have no brakes and no CAN timeout: if the computer or the CAN link is lost, they keep their last command until power is cut (with `idle_mode=float` that command has no stiffness, so the arm can fall). Disconnecting returns the joints to the pose they started from, at 30°/s, then turns torque off only if new readings from every motor show the arm still within 5° of the folded zero pose. Otherwise the arm is held stiff: at its start pose it keeps holding; if it didn't get there, LeRobot asks you to support it and type `RELEASE`, or cut motor power. After <kbd>Ctrl</kbd>+<kbd>C</kbd> during the return it holds and closes without asking; if a motor doesn't confirm the hold, LeRobot keeps CAN open and says which. Use an emergency stop that cuts motor power.
+> The motors have no brakes and no CAN timeout: if the computer or the CAN link is lost, they keep their last command until power is cut (with `idle_mode=float` that command has no stiffness, so the arm can fall). Disconnecting returns the joints to the pose they started from, at 30°/s, then turns torque off only if new readings from every motor show the arm within 5° of the folded zero pose and not moving: no joint may move more than 0.3° over 0.3 s (the motors' velocity readings are too noisy to tell). Otherwise the arm is held stiff: at its start pose it keeps holding; if it didn't get there, LeRobot asks you to support it and type `RELEASE`, or cut motor power. An arm left holding makes the disconnect fail with `still holding ... with torque on`, after CAN is closed: support it and cut motor power, because nothing watches it any more and its motors heat up. After <kbd>Ctrl</kbd>+<kbd>C</kbd> during the return it holds and closes without asking; if a motor doesn't confirm the hold, LeRobot keeps CAN open and says which. Use an emergency stop that cuts motor power.
 
 ## Install LeRobot 🤗
 
@@ -33,6 +33,19 @@ then use `--robot.port=can0`. A serial SLCAN adapter becomes a SocketCAN interfa
 sudo slcand -o -c -s8 /dev/ttyACM0 can0 && sudo ip link set can0 up
 ```
 
+## Arms with older motor firmware
+
+Stock Maker Arm v1 units run motor firmware older than RS00 0.0.3.27 and RS02 0.2.3.32. Their two RS02 motors (`shoulder_lift` and `elbow_flex`) map position over ±12.5 rad up to firmware 0.2.2.11, and over ±12.57 rad after, and the MIT protocol has no way to ask a motor for its firmware version. LeRobot therefore refuses to connect to such an arm (`is an RS02 on firmware older than 0.2.3.32`) until you say which range its RS02 motors use:
+
+```bash
+--robot.rs02_position_range_rad=12.5    # RS02 firmware up to 0.2.2.11
+--robot.rs02_position_range_rad=12.57   # RS02 firmware after 0.2.2.11 and before 0.2.3.32
+```
+
+A stock v1 arm always needs one of the two. Read the RS02 firmware version in RobStride's tool to know which. The wrong value scales both joints' angles by 0.56 %, which is 0.5° at 90° from the zero pose. Motors on firmware 0.2.3.32 or later report themselves and ignore the option. With two arms, set it under `left_arm_config` and `right_arm_config`.
+
+Connecting to such an arm takes about two seconds longer, the time LeRobot waits for each motor's run mode. See [Troubleshooting](#troubleshooting) for what else this firmware can't report.
+
 ## Device types
 
 | Type                | Device            |
@@ -44,11 +57,11 @@ With two arms, set each arm's options with `--robot.left_arm_config.<option>` an
 
 ## Calibration
 
-There is none: the motors store their zero, at the zero pose (the arm folded against the base with the gripper fully closed), and it survives power cycles. Set it again with the maker-arm SDK (`maker-arm zero --all`). Fold the arm before connecting: LeRobot checks that every joint is within 11.5° of zero.
+There is none: the motors store their zero, at the zero pose (the arm folded against the base with the gripper fully closed), and it survives power cycles. Set it again with the maker-arm SDK (`maker-arm zero --all`). Fold the arm before connecting: LeRobot checks that every joint is within 5° of zero, the same distance within which disconnecting turns torque off.
 
 ## Observations and actions
 
-One arm has `shoulder_pan.pos`, `shoulder_lift.pos`, `elbow_flex.pos`, `wrist_flex.pos`, `wrist_yaw.pos`, `wrist_roll.pos` and `gripper.pos`. Joints are motor angles from the zero pose in degrees, and the gripper goes from 0 (closed) to 100 (open); `use_degrees=false` gives radians and 0 to 1. `use_velocity_and_torque=true` adds `.vel` and `.torque` observations. Actions are absolute targets, clipped to the joint limits. Two arms add `left_` and `right_` prefixes.
+One arm has `shoulder_pan.pos`, `shoulder_lift.pos`, `elbow_flex.pos`, `wrist_flex.pos`, `wrist_yaw.pos`, `wrist_roll.pos` and `gripper.pos`. Joints are motor angles from the zero pose in degrees, and the gripper goes from 0 (closed) to 100 (open); `use_degrees=false` gives radians and 0 to 1. `use_velocity_and_torque=true` adds `.vel` and `.torque` observations. Actions are absolute targets, clipped to the joint limits. The zero pose lies just past the limits of `shoulder_lift` (-3.2°) and `elbow_flex` (2.8°), where both rest on their stops, so their range reaches 0°: an action of zeros keeps a folded arm where it is. Two arms add `left_` and `right_` prefixes.
 
 ## Teleoperate with a Star Arm 102 leader
 
@@ -56,7 +69,7 @@ Calibrate the leader in the same zero pose, then pass the Maker Arm's mapping:
 
 ```bash
 lerobot-teleoperate \
-  --robot.type=maker_follower --robot.port=can0 \
+  --robot.type=maker_follower --robot.port=can0 --robot.rs02_position_range_rad=12.5 \
   --teleop.type=rebot_102_leader --teleop.port=/dev/ttyUSB0 --teleop.id=star \
   --teleop.joint_directions='{"shoulder_pan": 1.446501, "shoulder_lift": -0.859866, "elbow_flex": -0.857332, "wrist_flex": -0.85871, "wrist_yaw": -1.322941, "wrist_roll": 0.954213, "gripper": 2.066264}' \
   --teleop.joint_ranges='{"shoulder_pan": [-158, 156], "shoulder_lift": [-175, -3], "elbow_flex": [2, 236], "wrist_flex": [-65, 104], "wrist_yaw": [-97, 78], "wrist_roll": [-153, 152], "gripper": [0, 100]}'
@@ -66,7 +79,7 @@ For two arms, use `bi_rebot_102_leader` with the same options under `left_arm_co
 
 ## Run a policy
 
-Put the arm in its zero pose before connecting: LeRobot checks every joint is within 11.5° of it, then holds the measured pose until the first action, which it approaches at most at 90°/s.
+Put the arm in its zero pose before connecting: LeRobot checks every joint is within 5° of it, then holds the measured pose until the first action, which it approaches at most at 90°/s.
 
 ```bash
 lerobot-rollout \
@@ -85,6 +98,7 @@ A motor fault or stale feedback stops control: every joint with fresh feedback t
 | `max_joint_speed_deg_s`   | `90.0`    | Maximum joint speed                                                              |
 | `idle_mode`               | `hold`    | `hold` the position or `float` when no action arrives                            |
 | `initial_position_deg`    | all zeros | Required initial position; `None` skips the check                                |
+| `initial_tolerance_deg`   | `5.0`     | Allowed distance from it; an arm started over 5° from zero is left holding       |
 | `gripper_torque_limit_nm` | `1.0`     | Cap on the gripper's closing torque when each command is sent                    |
 | `gripper_hold_torque_nm`  | `0.5`     | Gripper motor torque once blocked on an object                                   |
 | `return_speed_deg_s`      | `30.0`    | Speed of the return to rest on disconnect; `None` skips the return               |
@@ -95,15 +109,16 @@ A motor fault or stale feedback stops control: every joint with fresh feedback t
 
 ## Troubleshooting
 
-| Problem                                                    | Check                                                                                                                                                                                                              |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `did not answer` or `missing or stale motor feedback`      | Motor power, CAN wiring and termination, motor IDs 1 to 7, 1 Mbit/s, and that `port` is this arm's interface.                                                                                                      |
-| `reports a fault`                                          | Fix the cause (power, heat, a blocked joint), then reconnect.                                                                                                                                                      |
-| `not within initial_tolerance_deg`                         | Fold the arm into its zero pose. If it is there, a joint lost its zero (a replaced motor, or a reading a whole turn off): set it again with `maker-arm zero --all`.                                                |
-| `already has torque on`                                    | A previous session left the arm holding: support it and cut motor power.                                                                                                                                           |
-| Old motor firmware (before RS00 0.0.3.27 or RS02 0.2.3.32) | It works, but reports neither run mode nor torque state: LeRobot can't detect an arm left holding by another program, and reports its torque off as unknown.                                                       |
-| `needs a MotorBridge with RobStride MIT motors`            | The installed MotorBridge is 0.6.1 or older: install a release that has `Controller.add_robstride_mit_motor`.                                                                                                      |
-| `is an RS02 on firmware older than 0.2.3.32`               | That firmware can't report its version, and up to 0.2.2.11 it maps position over ±12.5 rad instead of ±12.57. Read the version in RobStride's tool and set `--robot.rs02_position_range_rad` to `12.5` or `12.57`. |
-| `did not answer the run mode read, but its other replies`  | The motor's parameter replies were lost: check the CAN wiring and termination, and that no other program sends on the interface.                                                                                   |
-| `(gripper) reports a warning` or `(gripper) is at ... °C`  | The gripper motor stops at 55 °C or on a warning, and gets torque only below 45 °C: let it cool down.                                                                                                              |
-| A teleoperated joint moves the wrong way                   | Check the leader's `joint_directions`, and that both arms were zeroed in the same pose.                                                                                                                            |
+| Problem                                                    | Check                                                                                                                                                                                                                                                            |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `did not answer` or `missing or stale motor feedback`      | Motor power, CAN wiring and termination, motor IDs 1 to 7, 1 Mbit/s, and that `port` is this arm's interface.                                                                                                                                                    |
+| `reports a fault`                                          | Fix the cause (power, heat, a blocked joint), then reconnect.                                                                                                                                                                                                    |
+| `not within initial_tolerance_deg`                         | Fold the arm into its zero pose. If it is there, a joint lost its zero (a replaced motor, or a reading a whole turn off): set it again with `maker-arm zero --all`.                                                                                              |
+| `still holding ... with torque on` when disconnecting      | The arm wasn't verified at rest within 5° of its zero pose, so torque stayed on and CAN is closed. Support the arm and cut motor power, then check that it was folded and zeroed there.                                                                          |
+| `already has torque on`                                    | A previous session left the arm holding: support it and cut motor power.                                                                                                                                                                                         |
+| Old motor firmware (before RS00 0.0.3.27 or RS02 0.2.3.32) | It works, but reports neither run mode nor torque state: LeRobot can't detect an arm left holding by another program, and reports its torque off as unknown.                                                                                                     |
+| `needs a MotorBridge with RobStride MIT motors`            | The installed MotorBridge is 0.6.1 or older: install a release that has `Controller.add_robstride_mit_motor`.                                                                                                                                                    |
+| `is an RS02 on firmware older than 0.2.3.32`               | That firmware can't report its version, and up to 0.2.2.11 it maps position over ±12.5 rad instead of ±12.57. Every stock v1 arm needs `--robot.rs02_position_range_rad=12.5` or `12.57`; see [Arms with older motor firmware](#arms-with-older-motor-firmware). |
+| `did not answer the run mode read, but its other replies`  | The motor's parameter replies were lost: check the CAN wiring and termination, and that no other program sends on the interface.                                                                                                                                 |
+| `(gripper) reports a warning` or `(gripper) is at ... °C`  | The gripper motor stops at 55 °C or on a warning, and gets torque only below 45 °C: let it cool down.                                                                                                                                                            |
+| A teleoperated joint moves the wrong way                   | Check the leader's `joint_directions`, and that both arms were zeroed in the same pose.                                                                                                                                                                          |
