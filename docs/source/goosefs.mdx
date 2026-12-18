@@ -1,0 +1,126 @@
+# GooseFS datasets
+
+[GooseFS](https://github.com/Tencent/GooseFS) is a distributed cache filesystem in front of object storage. A cluster keeps hot file blocks in memory and on local disk, and serves them to every node through one namespace (`gfs://` or `goosefs://`). LeRobot uses that namespace for dataset recording, crash-safe resume, training reads, and multi-worker production.
+
+Local paths and Hugging Face Hub datasets are unchanged. GooseFS is an optional extra.
+
+## What it speeds up
+
+Robot datasets are read many more times than they are written. A training run walks the same episodes for every epoch, and several GPUs or jobs often read them at once. Pulling each pass from object storage spends the run on bandwidth and request latency. GooseFS keeps the ranges that were just read in the cluster cache, so the next epoch and the next node reuse them.
+
+LeRobot is built around that pattern:
+
+- **Training reads stay small.** `StreamingLeRobotDataset` fetches the Parquet rows and MP4 byte ranges a batch needs, not the whole dataset. After the first pass, those ranges are served from the GooseFS cache next to the GPUs.
+- **Recording stays local.** Frames are encoded on the machine that is controlling the robot. Sealed Parquet and MP4 shards upload in the background through the native SDK. The control loop does not wait on object storage, and it does not go through a FUSE mount. FUSE random writes fail on `movflags=faststart`, run out of write handles, and copy small blocks through JNI.
+- **Videos can stay where they already are.** `video_mode="reference"` indexes existing MP4s under `video_root` instead of re-encoding them into the dataset. If those files are already on GooseFS, training seeks into them in place.
+- **Many workers can write at once.** `GoosefsDistributedWriter` lets workers publish episodes without a shared lock. In `preallocated` mode the driver commits metadata only, and does not rewrite the Parquet shards.
+
+## Install
+
+```bash
+pip install "lerobot[goosefs]"
+```
+
+The default backend is the GooseFS Python SDK. An OpenDAL backend is available with `lerobot[goosefs-opendal]` and `storage_options={"goosefs_backend": "opendal"}`.
+
+A dataset URI names the master and the dataset directory. The default master port is `9200`. Several masters are comma-separated (`gfs://h1:9200,h2:9200/datasets/my_dataset`).
+
+## Record
+
+```bash
+lerobot-record \
+  --robot.type=so101_follower \
+  --robot.port=/dev/tty.usbmodem585A0076841 \
+  --robot.id=follower \
+  --teleop.type=so101_leader \
+  --teleop.port=/dev/tty.usbmodem58760431551 \
+  --teleop.id=leader \
+  --dataset.repo_id=${HF_USER}/record-test \
+  --dataset.root=gfs://master.example:9200/datasets/record-test \
+  --dataset.num_episodes=5 \
+  --dataset.single_task="Grab the black cube" \
+  --dataset.push_to_hub=false
+```
+
+The same root works from Python:
+
+```python
+from lerobot.datasets import LeRobotDataset
+
+dataset = LeRobotDataset.create(
+    repo_id="user/record-test",
+    fps=30,
+    features=features,
+    root="gfs://master.example:9200/datasets/record-test",
+)
+```
+
+`create` stages files on local disk and uploads each sealed shard. `meta/info.json` is published last, so a reader never sees a dataset whose metadata claims shards that are not there yet. `LeRobotDataset.resume(repo_id, root=...)` continues after a crash: it drops orphan shards that no committed episode references, and rolls back episode rows past `total_episodes`.
+
+Metadata replacement keeps a sibling `.bak` and restores it when a rename does not land. That recovery is not an atomic overwrite. A crash between the delete and the rename can still leave a gap; `meta/info.json.bak` is the file to inspect in that case.
+
+## Train
+
+```bash
+lerobot-train \
+  --dataset.repo_id=user/record-test \
+  --dataset.root=gfs://master.example:9200/datasets/record-test \
+  --dataset.streaming=true \
+  --policy.type=act \
+  --output_dir=outputs/train/act_goosefs
+```
+
+Streaming reads the dataset in place. See [Training Dataset Streaming](./training_dataset_streaming) for workers, shards, and the MP4 sidecar. The first run builds that sidecar; later runs reuse it. Set `LEROBOT_GOOSEFS_TRACING_LEVEL` to log SDK calls while checking cache behavior.
+
+## Reference videos
+
+Point `video_root` at MP4s that already exist, including MP4s already stored on GooseFS. The dataset records `source_path` and a time interval instead of a new encode:
+
+```python
+from lerobot.datasets import ExternalVideoReference, LeRobotDataset
+
+dataset = LeRobotDataset.create(
+    repo_id="user/ref-test",
+    fps=30,
+    features=features,
+    root="gfs://master.example:9200/datasets/ref-test",
+    video_mode="reference",
+    video_root="gfs://master.example:9200/raw-videos",
+)
+for frame in frames:  # state and action only; camera images are not encoded
+    dataset.add_frame(frame)
+dataset.save_episode(
+    video_refs={
+        "observation.images.front": ExternalVideoReference(
+            source_path="front/episode_000000.mp4",
+            from_timestamp=0.0,
+            to_timestamp=2.0,
+        )
+    }
+)
+```
+
+The source must be a zero-based constant-FPS video whose frames cover `[from_timestamp, to_timestamp)`. `from_timestamp` has to land on a frame within `tolerance_s`. Depth video keys are not supported in this mode.
+
+## Distributed production
+
+One driver creates the job. Workers call `write_episode` for the indexes they own. The driver calls `commit` once.
+
+```python
+from lerobot.datasets import GoosefsDistributedWriter
+
+root = "gfs://master.example:9200/datasets/parallel"
+writer = GoosefsDistributedWriter(root, job_id="job-001")
+writer.init_job(
+    repo_id="user/parallel",
+    fps=30,
+    features=features,
+    mode="preallocated",
+    tasks=["Grab the black cube"],
+    episode_lengths=[100, 100, 100],
+)
+writer.write_episode(0, frames)
+writer.commit()
+```
+
+`preallocated` is the zero-rewrite path: episode indexes and the task list are fixed before workers start, and commit only publishes `meta/`. `dynamic` lets workers finish in any order; commit remaps `episode_index`, `index`, and `task_index` into the final Parquet files. Receipts under `_staging/<job_id>/receipts/` make a restarted worker skip episodes that already completed.
