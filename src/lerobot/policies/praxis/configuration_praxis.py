@@ -37,7 +37,7 @@ PRAXIS_POSE_DIM = 8
 # The command the policy emits: the praxis wire pose ``[x, y, z, rotation matrix (9, row-major)]`` and
 # the gripper (the command processor step converts it back to the 7 values).
 PRAXIS_COMMAND_DIM = 13
-ATTENTION_BACKENDS: tuple[str, ...] = ("auto", "flash", "triton", "eager")
+ATTENTION_BACKENDS: tuple[str, ...] = ("auto", "flash", "triton", "eager", "sdpa", "flex_attention")
 #: The arms of each rig (``embodiment`` of the checkpoint config). A bimanual rig stacks the two
 #: arms (left, then right): 14 state and action values, 16 pose values, 26 command values.
 EMBODIMENT_ARMS: dict[str, int] = {"single_arm": 1, "bimanual": 2, "so101": 1}
@@ -113,11 +113,8 @@ class PraxisConfig(PreTrainedConfig):
             samples with ``seed + seed_stride * s + k``. The scene seed comes from
             ``observation.scene_seed`` when the environment provides it, else 0.
         seed_stride: See ``seed``.
-        attention_backend: ``flash`` (flex attention with the FlashAttention-4 CuTe
-            kernel, needs ``flash-attn-4``; not on compute capability 12.x, where it has
-            no block-sparse forward), ``triton`` (the Triton flex-attention kernel),
-            ``eager`` (uncompiled flex attention, for CPU) or ``auto`` (``flash`` where it
-            runs and ``flash-attn-4`` is installed, else ``triton``).
+        attention_backend: Transformers attention implementation. "auto" uses Flex Attention on
+            CUDA and SDPA elsewhere. Legacy "flash" and "triton" requests follow "auto".
         return_prediction: Also return the model's predicted camera frames as a
             ``PolicyOutput`` prediction (for ``--display_data``). Costs one VAE
             decode per call, and the video decoder of the last Euler step, which the
@@ -195,6 +192,7 @@ class PraxisConfig(PreTrainedConfig):
     moe_balance_speed: float = 1e-3
     moe_seq_balance_coef: float = 1e-4
     action_guard: float = 5.0
+    # Accepted for existing LeRobot checkpoints. Transformers manages expert dispatch.
     train_moe_dispatch_chunk_size: int = 65536
     # Recompute every transformer block in the backward pass (the praxis recipe; it fits a full
     # fine-tune on 4 x 80 GB with FSDP).
@@ -388,7 +386,6 @@ class PraxisConfig(PreTrainedConfig):
             moe_balance_speed=self.moe_balance_speed,
             moe_seq_balance_coef=self.moe_seq_balance_coef,
             action_guard=self.action_guard,
-            moe_dispatch_chunk_size=self.train_moe_dispatch_chunk_size,
         )
 
     @property

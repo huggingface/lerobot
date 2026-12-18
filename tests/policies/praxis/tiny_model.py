@@ -32,11 +32,10 @@ import torch
 
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.praxis.configuration_praxis import PRAXIS_ACTION_DIM, PraxisConfig
-from lerobot.policies.praxis.praxis_core.backbone import TEXT, VIDEO
 from lerobot.policies.praxis.praxis_core.checkpoint import EXPERT_TRUNK_ROPE, LAYOUT_STAMP_CHUNK_CAUSAL
-from lerobot.policies.praxis.praxis_core.model import PraxisModel
 from lerobot.utils.constants import ACTION, OBS_STATE
 
+TEXT, VIDEO = "TextEncodingTensor", "VideoTensor"
 TEXT_DIM = 32
 LATENT_CHANNELS = 192
 TILE = (32, 64)  # one tile (h, w); the canvas is two tiles side by side -> latent grid 1 x 4
@@ -150,16 +149,16 @@ def tiny_lerobot_config(image_shape: tuple[int, int, int] = (3, 36, 64), **overr
     return PraxisConfig(**kwargs)
 
 
-def randomize_(model: PraxisModel, seed: int = 0) -> PraxisModel:
+def randomize_(model: torch.nn.Module, seed: int = 0) -> torch.nn.Module:
     """Give ``model`` random bf16 weights. The routing biases stay float32."""
     generator = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for p in model.parameters():
             p.copy_(torch.randn(p.shape, generator=generator, dtype=torch.float32) * 0.05)
         for name, buf in model.named_buffers():
-            if name.endswith("expert_bias"):
+            if name.endswith("e_score_correction_bias"):
                 buf.copy_(torch.randn(buf.shape, generator=generator) * 0.01)
-            elif name.endswith(("freqs", "phases")):
+            elif name.endswith(("frequencies", "phases")):
                 buf.copy_(torch.rand(buf.shape, generator=generator) * 2 - 1)
     return model
 
@@ -423,3 +422,10 @@ def make_tiny_so101_policy(seed: int = 0, n_views: int = 2, **overrides) -> Prax
     policy.vae = FakeAutoencoder()
     policy.text_encoder = FakeTextEncoder()
     return policy.eval()
+
+
+def runway_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """Write the original fused Runway layout used by the conversion scripts."""
+    from transformers.core_model_loading import revert_weight_conversion
+
+    return revert_weight_conversion(model, model.state_dict())

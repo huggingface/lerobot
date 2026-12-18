@@ -26,7 +26,6 @@ import torch
 
 from lerobot.optim.optimizers import PraxisAdamWConfig
 from lerobot.optim.schedulers import CosineDecayWithWarmupSchedulerConfig
-from lerobot.policies.praxis.praxis_core.layers import MoEFeedForward
 from lerobot.policies.praxis.praxis_core.robot_io import contiguous_chunk_geometry, pose8_to_10d
 from lerobot.policies.praxis.praxis_core.single_arm import tile_clip
 from lerobot.policies.praxis.praxis_core.train.data import (
@@ -227,6 +226,7 @@ def test_backward_runs_under_the_praxis_numerics_whatever_the_host_tf32() -> Non
 
 def test_backward_trains_the_weights_and_update_moves_the_router_biases() -> None:
     policy = make_tiny_policy(seed=7, moe_balance_speed=0.01, activation_checkpointing=False)
+    assert set(policy._fsdp_wrap_modules) <= {type(m).__name__ for m in policy.model.modules()}
     params = policy.get_optim_params()
     assert len(params) == len(list(policy.model.parameters())) and all(p.requires_grad for p in params)
     # fetching the optimizer parameters does not change the model: frozen weights stay frozen
@@ -238,17 +238,18 @@ def test_backward_trains_the_weights_and_update_moves_the_router_biases() -> Non
     loss, _ = policy.forward(training_batch(policy, seed=8))
     loss.backward()
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.model.action_expert.parameters())
-    layers = [m for m in policy.model.modules() if isinstance(m, MoEFeedForward)]
+    layers = [m for m in policy.model.modules() if hasattr(m, "e_score_correction_bias")]
     assert layers
-    before = [layer.expert_bias.clone() for layer in layers]
+    before = [layer.e_score_correction_bias.clone() for layer in layers]
     policy.update()
-    moved = [(layer.expert_bias - b) for layer, b in zip(layers, before, strict=True)]
+    moved = [(layer.e_score_correction_bias - b) for layer, b in zip(layers, before, strict=True)]
     assert any(bool((m != 0).any()) for m in moved)
     for m in moved:
         assert torch.all((m == 0) | ((m.abs() - 0.01).abs() < 1e-6))
     policy.update()  # no step in between: counts are empty, the biases stay
     assert all(
-        torch.equal(layer.expert_bias, b + m) for layer, b, m in zip(layers, before, moved, strict=True)
+        torch.equal(layer.e_score_correction_bias, b + m)
+        for layer, b, m in zip(layers, before, moved, strict=True)
     )
 
 

@@ -1,8 +1,5 @@
-# Vendored from runwayml/praxis-1-oss at commit afef2e1 (the so101 rig), original path praxis/checkpoint.py,
-# without the cudnn attention backend; the init_heads pointers name examples/praxis. Import paths are
-# rewritten to the LeRobot package; the class PraxisPolicy of praxis.model is PraxisModel here. Keep the
-# file in sync with the upstream file.
-"""Load praxis weights from a directory of safetensors shards.
+# Adapted from runwayml/praxis-1-oss at commit afef2e1 (the so101 rig), original path praxis/checkpoint.py
+"""Validate Runway checkpoint metadata and package safetensors shards.
 
 A checkpoint directory contains these files:
 
@@ -80,12 +77,11 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
-from torch import nn
 
 __all__ = [
     "BASE_EMBODIMENT",
@@ -97,12 +93,9 @@ __all__ = [
     "ModelVariant",
     "expected_dtype",
     "load_base_config",
-    "load_checkpoint",
     "load_config",
-    "load_state_dict_from_dir",
     "model_variant",
     "save_checkpoint",
-    "strict_load",
     "validate_base_config",
     "validate_config",
     "verify_checksums",
@@ -122,12 +115,6 @@ _MAX_LISTED = 20
 
 class CheckpointError(RuntimeError):
     """A checkpoint does not agree with its own files or with a module."""
-
-
-def _listing(title: str, names: list[str]) -> str:
-    head = ", ".join(names[:_MAX_LISTED])
-    more = f" (+{len(names) - _MAX_LISTED} more)" if len(names) > _MAX_LISTED else ""
-    return f"{title} [{len(names)}]: {head}{more}"
 
 
 def load_config(path: str | Path) -> dict[str, object]:
@@ -413,17 +400,6 @@ _TEXT_KEYS = frozenset(
 )
 
 
-class ExpertVariantKwargs(TypedDict, total=False):
-    """The ``ActionExpert`` keyword arguments of the variant fields."""
-
-    rope: dict[str, int | float | str]
-    global_order: tuple[str, ...]
-    attention: str
-    flex_kernel_options: dict[str, int]
-    head_plus_zero: bool
-    layout_stamp: int
-
-
 @dataclass(frozen=True)
 class ModelVariant:
     """The resolved variant fields of a checkpoint config (see the module doc)."""
@@ -447,20 +423,6 @@ class ModelVariant:
     text_uncond: str
     blank_caption: str
     pose_frame: str
-
-    def expert_kwargs(self) -> ExpertVariantKwargs:
-        """The ``ActionExpert`` keyword arguments of the variant fields."""
-        out: ExpertVariantKwargs = {
-            "rope": dict(self.expert_rope),
-            "global_order": self.global_order,
-            "attention": self.expert_attention,
-        }
-        if self.flex_kernel_options is not None:
-            out["flex_kernel_options"] = dict(self.flex_kernel_options)
-        out["head_plus_zero"] = self.head_plus_zero
-        if self.layout_stamp is not None:
-            out["layout_stamp"] = self.layout_stamp
-        return out
 
 
 def _section(config: Mapping[str, object], name: str) -> Mapping[str, object]:
@@ -834,110 +796,6 @@ def weight_map(path: str | Path) -> dict[str, str]:
         with safe_open(str(single), framework="pt") as f:
             return dict.fromkeys(f.keys(), SINGLE_NAME)
     raise CheckpointError(f"{root} has no {INDEX_NAME} and no {SINGLE_NAME}")
-
-
-def load_state_dict_from_dir(
-    path: str | Path,
-    *,
-    prefix: str = "",
-    strip_prefix: bool = True,
-    device: str | torch.device = "cpu",
-) -> dict[str, torch.Tensor]:
-    """Load the tensors whose names start with ``prefix``.
-
-    The function reads only the shards that hold such tensors. Each tensor
-    keeps its stored dtype. With ``strip_prefix``, the returned names do not
-    include ``prefix``. The function raises ``CheckpointError`` when a shard
-    and the index do not list the same tensors.
-    """
-    root = Path(path)
-    files: dict[str, list[str]] = {}
-    for name, file in weight_map(root).items():
-        files.setdefault(file, []).append(name)
-    out: dict[str, torch.Tensor] = {}
-    cut = len(prefix) if strip_prefix else 0
-    for file, names in sorted(files.items()):
-        wanted = [n for n in names if n.startswith(prefix)]
-        if not wanted:
-            continue
-        with safe_open(str(root / file), framework="pt", device=str(device)) as f:
-            stored = set(f.keys())
-            if stored != set(names):
-                raise CheckpointError(
-                    f"{file} does not hold the tensors that the index lists: "
-                    f"{len(stored - set(names))} extra, "
-                    f"{len(set(names) - stored)} missing"
-                )
-            for name in wanted:
-                out[name[cut:]] = f.get_tensor(name)
-    if not out:
-        raise CheckpointError(f"{root} has no tensor with the prefix {prefix!r}")
-    return out
-
-
-def strict_load(
-    module: nn.Module,
-    state_dict: Mapping[str, torch.Tensor],
-    *,
-    prefix: str = "",
-    assign: bool = False,
-) -> None:
-    """Load ``state_dict`` into ``module`` and require an exact name match.
-
-    ``prefix`` selects the entries for ``module`` and removes the prefix from
-    their names. The function raises ``CheckpointError`` when a name is missing
-    or unexpected, or when a shape is different. With ``assign=False`` the
-    function copies into the tensors of the module. It then also raises on a
-    dtype mismatch, because a silent cast rounds the float32 routing biases.
-    With ``assign=True`` the module takes the loaded tensors, with their dtype
-    and device. Use ``assign=True`` for a module on the meta device.
-    """
-    if prefix:
-        state_dict = {k[len(prefix) :]: v for k, v in state_dict.items() if k.startswith(prefix)}
-    expected = module.state_dict(keep_vars=True)
-    missing = sorted(set(expected) - set(state_dict))
-    unexpected = sorted(set(state_dict) - set(expected))
-    problems: list[str] = []
-    if missing:
-        problems.append(_listing("missing", missing))
-    if unexpected:
-        problems.append(_listing("unexpected", unexpected))
-    shape: list[str] = []
-    dtype: list[str] = []
-    meta: list[str] = []
-    for name in sorted(set(expected) & set(state_dict)):
-        have, new = expected[name], state_dict[name]
-        if tuple(have.shape) != tuple(new.shape):
-            shape.append(f"{name} {tuple(have.shape)} != {tuple(new.shape)}")
-        if not assign and have.dtype != new.dtype:
-            dtype.append(f"{name} {have.dtype} != {new.dtype}")
-        if not assign and have.is_meta:
-            meta.append(name)
-    if shape:
-        problems.append(_listing("shape mismatch", shape))
-    if dtype:
-        problems.append(_listing("dtype mismatch", dtype))
-    if meta:
-        problems.append(_listing("meta tensors (use assign=True)", meta))
-    if problems:
-        raise CheckpointError(f"cannot load into {type(module).__name__}: " + "; ".join(problems))
-    module.load_state_dict(dict(state_dict), strict=True, assign=assign)
-
-
-def load_checkpoint(
-    module: nn.Module,
-    path: str | Path,
-    *,
-    prefix: str = "",
-    device: str | torch.device = "cpu",
-    assign: bool = False,
-) -> None:
-    """Read the tensors under ``prefix`` from ``path`` into ``module``.
-
-    The function calls ``load_state_dict_from_dir`` and then ``strict_load``.
-    """
-    state_dict = load_state_dict_from_dir(path, prefix=prefix, device=device)
-    strict_load(module, state_dict, assign=assign)
 
 
 def _sha256(path: Path) -> str:

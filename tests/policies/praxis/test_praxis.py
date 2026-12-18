@@ -47,6 +47,7 @@ from .tiny_model import (
     FakeTextEncoder,
     fake_observation,
     make_tiny_policy,
+    runway_state_dict,
     tiny_lerobot_config,
     tiny_praxis_config,
 )
@@ -80,39 +81,34 @@ def _praxis_session_cls():
     return pipeline.Session
 
 
-#: Options of the praxis repository's own sampler that its newer ``Session`` passes to
-#: ``sample_window_joint`` (a context cache, the expert passes on a side stream, paired guidance
-#: passes). Each gives the same bits there; the vendored sampler does not have them. The parity tests
-#: compare the glue around one model (the LeRobot one), so the reference model drops them.
-REFERENCE_ONLY_SAMPLER_OPTIONS = ("ctx_cache", "overlap_expert", "pair_cfg")
-
-
 class _ReferenceModel:
-    """The LeRobot model as the reference ``Session`` calls it."""
+    """Expose the same Transformers sampler to Runway's reference session."""
 
-    def __init__(self, model: torch.nn.Module) -> None:
-        self._model = model
-
-    def __getattr__(self, name: str):  # noqa: ANN204
-        return getattr(self._model, name)
+    def __init__(self, policy: PraxisPolicy) -> None:
+        self.config = policy.config.model_config
+        self.sampler = policy.sampler
 
     def sample_window_joint(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
-        for name in REFERENCE_ONLY_SAMPLER_OPTIONS:
+        # The reference session passes its own execution options. The policy
+        # already initialized the shared sampler with these settings.
+        for name in ("settings", "ctx_cache", "overlap_expert", "pair_cfg"):
             kwargs.pop(name, None)
-        return self._model.sample_window_joint(*args, **kwargs)
+        return self.sampler.sample_window_joint(*args, **kwargs)
 
 
 class _ReferencePipeline:
     """What the praxis repository's ``PraxisPipeline`` exposes to a ``Session``, with the same parts."""
 
     def __init__(self, policy: PraxisPolicy) -> None:
-        self.policy = _ReferenceModel(policy.model)
+        from praxis.model import SamplerSettings
+
+        self.policy = _ReferenceModel(policy)
         self.vae = FakeAutoencoder()
         self.text = FakeTextEncoder()
         self.device = torch.device("cpu")
         self.stats = policy.stats
         self.variant = policy.variant
-        self.sampler = policy.sampler_settings
+        self.sampler = SamplerSettings(**vars(policy.sampler_settings))
         self.embodiment = "single_arm"
         self._cache: dict[str, torch.Tensor] = {}
 
@@ -176,7 +172,7 @@ def test_config_round_trip_keeps_the_praxis_config(tmp_path: Path) -> None:
 
 def test_config_rejects_bad_values() -> None:
     with pytest.raises(ValueError, match="attention_backend"):
-        tiny_lerobot_config(attention_backend="sdpa")
+        tiny_lerobot_config(attention_backend="unknown")
     with pytest.raises(ValueError, match="n_action_steps"):
         tiny_lerobot_config(n_action_steps=25)
     with pytest.raises(ValueError, match="max_context_chunks"):
@@ -420,7 +416,7 @@ def test_convert_and_load_pretrained(tmp_path: Path) -> None:
 
     policy = make_tiny_policy(seed=8)
     src = tmp_path / "praxis"
-    save_checkpoint(src, policy.model.state_dict(), policy.config.model_config)
+    save_checkpoint(src, runway_state_dict(policy.model), policy.config.model_config)
     assert (src / "config.json").is_file()
     out = convert(
         src,
@@ -578,7 +574,7 @@ def test_from_pretrained_applies_the_requested_dtype_to_the_weights_only(tmp_pat
 
     policy = make_tiny_policy(seed=12)
     src = tmp_path / "praxis"
-    save_checkpoint(src, policy.model.state_dict(), policy.config.model_config)
+    save_checkpoint(src, runway_state_dict(policy.model), policy.config.model_config)
     out = convert(
         src,
         tmp_path / "lerobot",
@@ -593,8 +589,9 @@ def test_from_pretrained_applies_the_requested_dtype_to_the_weights_only(tmp_pat
         with torch.device("meta"):
             loaded = PraxisPolicy(config)
         PraxisPolicy._load_weights(loaded, PraxisPolicy._resolve_weight_files(str(out)), torch.device("cpu"))
-        assert {p.dtype for p in loaded.model.parameters()} == {dtype}
-        biases = [b for n, b in loaded.model.named_buffers() if n.endswith("expert_bias")]
+        for name, param in loaded.model.named_parameters():
+            assert param.dtype == (torch.float32 if name.endswith("gate.weight") else dtype)
+        biases = [b for n, b in loaded.model.named_buffers() if n.endswith("e_score_correction_bias")]
         assert biases and all(b.dtype == torch.float32 for b in biases)
         for (name, p), (_, q) in zip(
             policy.model.state_dict().items(), loaded.model.state_dict().items(), strict=True
@@ -620,15 +617,13 @@ def test_frozen_parts_use_the_loading_options(monkeypatch: pytest.MonkeyPatch) -
     assert calls == [("file", "org/vae", "weights.pth", options), ("dir", "org/text", options)]
 
 
-def test_kernels_import_without_triton() -> None:
-    """The kernel modules import on hosts without Triton (macOS, CPU CI); the fast paths stay off."""
+def test_text_encoder_imports_without_triton() -> None:
+    """Qwen can encode instructions without the optional Triton kernels."""
     import subprocess
     import sys
 
     code = (
         "import sys; sys.modules['triton'] = None; sys.modules['triton.language'] = None; "
-        "from lerobot.policies.praxis.praxis_core.kernels import layers_triton as l, vae_encoder_triton as v; "
-        "assert not l.HAS_TRITON and not v.HAS_TRITON; "
         "from lerobot.policies.praxis.praxis_core.text_encoder import pin_fla_kernels; "
         "assert pin_fla_kernels() == {}; print('ok')"
     )
@@ -762,81 +757,18 @@ def test_config_rejects_bad_seeds_and_time_grid() -> None:
         tiny_lerobot_config(t_shift=0.0)
 
 
-@pytest.mark.parametrize(
-    ("backend", "capability", "block", "want"),
-    [
-        ("flash", (10, 3), 128, 256),  # GB300
-        ("flash", (10, 0), 128, 256),  # B200
-        ("flash", (10, 0), 512, 512),
-        ("flash", (11, 0), 128, 256),  # Jetson Thor
-        ("flash", (9, 0), 128, 128),  # H100
-        ("flash", (12, 0), 128, 128),  # RTX Blackwell
-        ("triton", (10, 3), 128, 128),
-    ],
-)
-def test_flash_masks_take_256_token_blocks_on_datacenter_blackwell(
-    monkeypatch: pytest.MonkeyPatch, backend: str, capability: tuple[int, int], block: int, want: int
-) -> None:
-    """FlashAttention-4 refuses block-sparse masks of 128-token blocks on SM100, SM103 and SM110."""
-    from lerobot.policies.praxis.modeling_praxis import mask_block_size
+@pytest.mark.parametrize("backend", ["auto", "triton", "flash"])
+def test_legacy_backend_uses_transformers_attention(backend: str) -> None:
+    from lerobot.policies.praxis.modeling_praxis import resolve_attention_backend
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
-    assert mask_block_size(block, backend, torch.device("cuda")) == want
-    assert mask_block_size(block, backend, torch.device("cpu")) == block
-
-
-@pytest.mark.parametrize(
-    ("capability", "flash_installed", "want"),
-    [
-        ((9, 0), True, "flash"),  # H100
-        ((10, 0), True, "flash"),  # B200
-        ((10, 3), True, "flash"),  # GB300
-        ((11, 0), True, "flash"),  # Jetson Thor
-        ((12, 0), True, "triton"),  # RTX PRO 6000 Blackwell
-        ((12, 1), True, "triton"),  # GB10
-        ((10, 0), False, "triton"),
-    ],
-)
-def test_auto_backend_follows_the_block_masks_flash_attention_takes(
-    monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int], flash_installed: bool, want: str
-) -> None:
-    """FlashAttention-4 has no block-sparse forward on compute capability 12.x: `auto` takes `triton`."""
-    from lerobot.policies.praxis import modeling_praxis
-
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
-    monkeypatch.setattr(modeling_praxis, "flash_backend_available", lambda: flash_installed)
-    cuda = torch.device("cuda")
-    assert modeling_praxis.resolve_attention_backend("auto", cuda) == (want, True)
-    assert modeling_praxis.resolve_attention_backend("triton", cuda) == ("triton", True)
-    assert modeling_praxis.resolve_attention_backend("auto", torch.device("cpu")) == ("triton", False)
-    if capability[0] == 12:
-        with pytest.raises(ValueError, match="no block-sparse forward"):
-            modeling_praxis.resolve_attention_backend("flash", cuda)
-    else:
-        assert modeling_praxis.resolve_attention_backend("flash", cuda) == ("flash", True)
+    assert resolve_attention_backend(backend, torch.device("cuda")) == "flex_attention"
+    assert resolve_attention_backend(backend, torch.device("cpu")) == "sdpa"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_to_another_device_selects_its_attention_kernels() -> None:
-    """A policy built for the CPU (dense flex attention, SDPA expert) takes the GPU kernels of the
-    checkpoint when moved to a GPU, and the CPU ones again when moved back."""
-    from lerobot.policies.praxis.modeling_praxis import mask_block_size
-    from lerobot.policies.praxis.praxis_core import layers
-
-    policy = make_tiny_policy(seed=8)
-    towers = (policy.model.backbone.encoder, policy.model.backbone.decoder)
-    block = policy.config.model_config["backbone"]["attention"]["flex_block_size"]
-    assert policy.attention_backend == "triton" and policy.model.action_expert.attention == "sdpa"
-    policy.to("cuda")
-    assert policy.attention_backend in ("flash", "triton") and policy.model.device.type == "cuda"
-    if torch.cuda.get_device_capability()[0] == 12:
-        assert policy.attention_backend == "triton"
-    attention = [m for m in policy.model.modules() if isinstance(m, layers.Attention)]
-    assert attention and all(m.backend == policy.attention_backend for m in attention)
-    assert policy.model.action_expert.attention == policy.config.model_config["action_expert"]["attention"]
-    gpu_block = mask_block_size(block, policy.attention_backend, policy.model.device)
-    assert all(t._tf_masks.block_size == gpu_block for t in towers)
-    policy.to("cpu")
-    assert policy.attention_backend == "triton" and policy.model.action_expert.attention == "sdpa"
-    assert all(m.backend == "triton" and m._kernel_options is None for m in attention)
-    assert all(t._tf_masks.block_size == block for t in towers)
+    policy = make_tiny_policy(attention_backend="auto")
+    for device, expected in (("cuda", "flex_attention"), ("cpu", "sdpa")):
+        policy.to(device)
+        for tower in (policy.model.model.encoder, policy.model.model.decoder, policy.model.action_expert):
+            assert tower.config._attn_implementation == expected

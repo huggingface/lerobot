@@ -43,6 +43,7 @@ class BufferingEncode:
 
 @pytest.mark.parametrize("context_chunks,action_guidance", [(1, 1.0), (2, 3.0)])
 def test_precompute_matches_queued_actions(context_chunks, action_guidance) -> None:
+    pytest.importorskip("transformers")
     image_shape = (3, *TILE)
     policy = make_tiny_policy(
         image_shape=image_shape, max_context_chunks=context_chunks, cfg_scale=action_guidance
@@ -56,7 +57,9 @@ def test_precompute_matches_queued_actions(context_chunks, action_guidance) -> N
         patch.object(
             policy.vae, "stream_encode", side_effect=lambda: BufferingEncode(policy.vae), create=True
         ),
-        patch.object(policy.model, "finish_window_joint", wraps=policy.model.finish_window_joint) as finish,
+        patch.object(
+            policy.sampler, "finish_window_joint", wraps=policy.sampler.finish_window_joint
+        ) as finish,
     ):
         actual = [policy.select_action(obs) for obs in observations]
     assert finish.call_count == 3
@@ -69,6 +72,7 @@ def test_precompute_skips_the_last_video_unless_it_returns_the_prediction(return
 
     The commands and the predicted frames are those of the policy without the precompute.
     """
+    pytest.importorskip("transformers")
     image_shape = (3, *TILE)
     policy = make_tiny_policy(image_shape=image_shape, return_prediction=return_prediction)
     observations = [fake_observation(tick, image_shape=image_shape) for tick in range(46)]
@@ -77,7 +81,7 @@ def test_precompute_skips_the_last_video_unless_it_returns_the_prediction(return
     policy.reset()
     policy.config.precompute_context = True
     skips: list[bool | None] = []
-    plan = policy.model.plan_window_joint
+    plan = policy.sampler.plan_window_joint
 
     def spy(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         out = plan(*args, **kwargs)
@@ -88,8 +92,10 @@ def test_precompute_skips_the_last_video_unless_it_returns_the_prediction(return
         patch.object(
             policy.vae, "stream_encode", side_effect=lambda: BufferingEncode(policy.vae), create=True
         ),
-        patch.object(policy.model, "plan_window_joint", side_effect=spy),
-        patch.object(policy.model, "finish_window_joint", wraps=policy.model.finish_window_joint) as finish,
+        patch.object(policy.sampler, "plan_window_joint", side_effect=spy),
+        patch.object(
+            policy.sampler, "finish_window_joint", wraps=policy.sampler.finish_window_joint
+        ) as finish,
     ):
         actual = [policy.select_action(obs) for obs in observations]
     assert finish.call_count == 2
@@ -105,6 +111,7 @@ def test_precompute_skips_the_last_video_unless_it_returns_the_prediction(return
 
 
 def test_precompute_discards_a_plan_for_a_different_instruction() -> None:
+    pytest.importorskip("transformers")
     image_shape = (3, *TILE)
     policy = make_tiny_policy(image_shape=image_shape)
     observations = [fake_observation(tick, image_shape=image_shape) for tick in range(22)]
@@ -117,7 +124,9 @@ def test_precompute_discards_a_plan_for_a_different_instruction() -> None:
         patch.object(
             policy.vae, "stream_encode", side_effect=lambda: BufferingEncode(policy.vae), create=True
         ),
-        patch.object(policy.model, "finish_window_joint", wraps=policy.model.finish_window_joint) as finish,
+        patch.object(
+            policy.sampler, "finish_window_joint", wraps=policy.sampler.finish_window_joint
+        ) as finish,
     ):
         for obs in observations[:-1]:
             policy.select_action(obs)
@@ -129,6 +138,7 @@ def test_precompute_discards_a_plan_for_a_different_instruction() -> None:
 
 @pytest.mark.parametrize("n_views", [1, 2])
 def test_so101_precompute_matches_queued_outputs(n_views: int) -> None:
+    pytest.importorskip("transformers")
     image_shape = (3, 32, 416)  # A small tile that the SO-101 canvas leaves unchanged.
     policy = make_tiny_so101_policy(n_views=n_views, image_shape=image_shape, return_prediction=True)
     observations = [
@@ -142,9 +152,39 @@ def test_so101_precompute_matches_queued_outputs(n_views: int) -> None:
         patch.object(
             policy.vae, "stream_encode", side_effect=lambda: BufferingEncode(policy.vae), create=True
         ),
-        patch.object(policy.model, "finish_window_joint", wraps=policy.model.finish_window_joint) as finish,
+        patch.object(
+            policy.sampler, "finish_window_joint", wraps=policy.sampler.finish_window_joint
+        ) as finish,
     ):
         actual = [policy.select_action(obs) for obs in observations]
 
     finish.assert_called_once()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_wan_streams_keep_independent_camera_history() -> None:
+    """Two interleaved streams must match independent whole-window VAE calls."""
+    from lerobot.policies.praxis.praxis_core.vae import Autoencoder
+
+    wan = pytest.importorskip("diffusers").AutoencoderKLWan(
+        base_dim=8,
+        decoder_base_dim=8,
+        z_dim=4,
+        in_channels=12,
+        out_channels=12,
+        is_residual=True,
+        patch_size=2,
+        scale_factor_spatial=16,
+        latents_mean=[0.1] * 4,
+        latents_std=[0.5] * 4,
+    )
+    vae = Autoencoder(wan.eval())
+    frames = torch.randint(0, 256, (2, 1, 3, 9, 32, 64), dtype=torch.uint8)
+    streams = [vae.stream_encode(), vae.stream_encode()]
+    for chunk in frames.split(3, dim=3):
+        for stream, clip in zip(streams, chunk, strict=True):
+            stream.add(clip)
+    for stream, clip in zip(streams, frames, strict=True):
+        expected = vae.encode(clip)
+        torch.testing.assert_close(stream.latent(), expected)
+        assert vae.decode(expected).shape == (9, 3, 32, 64)

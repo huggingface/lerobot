@@ -1,1 +1,1 @@
-"""Vendored praxis core: the single-arm video-action model, its codec and its sampler."""
+"""Praxis camera windows, rig conversions, sampling and training utilities."""

@@ -281,11 +281,8 @@ lawam = [
     "lerobot[diffusers-dep]",
 ]
 cosmos3 = ["lerobot[transformers-dep]", "lerobot[diffusers-dep]"]
-# praxis (Runway Praxis-1): Qwen3.5 text encoder via transformers; the Wan2.2 VAE and the
-# model are in-tree.
-# The optional kernels of the checkpoint's validation setup (flash-attn-4, causal-conv1d,
-# flash-linear-attention) are documented in docs/source/praxis.mdx; they are not an extra.
-praxis = ["lerobot[transformers-dep]"]
+# Praxis-1 uses Transformers for the model and Qwen3.5, Diffusers for the Wan2.2 VAE.
+praxis = ["lerobot[transformers-dep]", "lerobot[diffusers-dep]", "lerobot[accelerate-dep]"]
 
 # Features
 # Remote inference transport and serialization.
@@ -479,8 +476,6 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401", "F403", "E402", "D104"]
-# N803: Triton kernels name their constexpr arguments in upper case by convention
-"src/lerobot/policies/praxis/praxis_core/kernels/*.py" = ["N803"]
 # E402: conditional-import guards (TYPE_CHECKING / is_package_available) must precede the imports they protect
 "src/lerobot/scripts/convert_dataset_v21_to_v30.py" = ["E402"]
 
