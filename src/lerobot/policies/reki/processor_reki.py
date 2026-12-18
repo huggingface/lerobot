@@ -82,7 +82,6 @@ REKI_GROUP_INDEX = "reki_group_index"
 REKI_FRAME_POS = "reki_frame_pos"
 REKI_K_EFF = "reki_k_eff"
 
-CROP_ELIGIBLE_ROLES: frozenset[str] = frozenset({"overhead", "side"})
 PROCESSOR_STEP_NAME = "reki_preprocessor"
 PROCESSOR_ALLOW_PATTERNS: list[str] = [
     "tokenizer*",
@@ -396,60 +395,6 @@ def resolve_camera_keys_and_roles(
     return ordered, roles
 
 
-def _augment_group_frames(
-    per_cam_frames: list[list[Tensor]],
-    cam_roles: list[str | None],
-    k_eff: int,
-    color_jitter: float | None,
-    random_crop: float | None,
-    random_scale: bool,
-) -> list[list[Tensor]]:
-    """Apply REKI's camera-consistent random crop and frame-consistent color jitter on uint8 frames."""
-    cam_boxes: list[tuple[int, int, int, int] | None] = []
-    for cam_idx, frames in enumerate(per_cam_frames):
-        if cam_roles[cam_idx] not in CROP_ELIGIBLE_ROLES or random_crop is None:
-            cam_boxes.append(None)
-            continue
-        if random_scale:
-            _, h_cam, w_cam = frames[0].shape
-            frac = random.uniform(random_crop, 1.0)
-            ch, cw = max(1, int(h_cam * frac)), max(1, int(w_cam * frac))
-            cam_boxes.append((random.randint(0, h_cam - ch), random.randint(0, w_cam - cw), ch, cw))
-        else:
-            cam_boxes.append(None)
-
-    per_frame_imgs: list[list[Tensor]] = []
-    for frame_idx in range(k_eff):
-        jitter: tuple[float, float, float] | None = None
-        if color_jitter is not None and color_jitter > 0.0:
-            m = color_jitter
-            jitter = (
-                random.uniform(max(0.0, 1.0 - m), 1.0 + m),
-                random.uniform(max(0.0, 1.0 - m), 1.0 + m),
-                random.uniform(max(0.0, 1.0 - m), 1.0 + m),
-            )
-        frame_cams: list[Tensor] = []
-        for cam_idx, frames in enumerate(per_cam_frames):
-            img = frames[frame_idx]
-            box = cam_boxes[cam_idx]
-            if box is not None:
-                top, left, ch, cw = box
-                img = img[:, top : top + ch, left : left + cw]
-            elif random_crop is not None and cam_roles[cam_idx] in CROP_ELIGIBLE_ROLES:
-                _, h_cam, w_cam = img.shape
-                ch, cw = max(1, int(h_cam * random_crop)), max(1, int(w_cam * random_crop))
-                top, left = random.randint(0, h_cam - ch), random.randint(0, w_cam - cw)
-                img = img[:, top : top + ch, left : left + cw]
-            if jitter is not None:
-                b_j, c_j, s_j = jitter
-                img = tvf.adjust_brightness(img, b_j)
-                img = tvf.adjust_contrast(img, c_j)
-                img = tvf.adjust_saturation(img, s_j)
-            frame_cams.append(img)
-        per_frame_imgs.append(frame_cams)
-    return per_frame_imgs
-
-
 @dataclass
 @ProcessorStepRegistry.register(name="reki_state_action_transform_processor")
 class RekiStateActionTransformStep(ProcessorStep):
@@ -627,9 +572,6 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
     speed_dropout_prob: float = 0.0
     speed_bin: int | None = None
     episode_speed_bins: dict[str, int] | None = None
-    aug_color_jitter: float | None = None
-    aug_random_crop: float | None = None
-    aug_random_scale: bool = False
 
     _processor: Any = field(default=None, init=False, repr=False)
     _fast_img: FastQwenImageProcessor = field(init=False, repr=False)
@@ -880,16 +822,11 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
             )
             k_eff_per_sample.append(k_eff)
 
-            sel_keys, sel_roles, role_ids = self._select_group_cameras(apply_stochastic_aug)
+            sel_keys, _, role_ids = self._select_group_cameras(apply_stochastic_aug)
             # Filter to cameras actually present in this observation dict.
-            valid_triples = [
-                (k, r, rid)
-                for k, r, rid in zip(sel_keys, sel_roles, role_ids, strict=True)
-                if k in observation
-            ]
-            sel_keys = [t[0] for t in valid_triples]
-            sel_roles = [t[1] for t in valid_triples]
-            role_ids = [t[2] for t in valid_triples]
+            valid_pairs = [(k, rid) for k, rid in zip(sel_keys, role_ids, strict=True) if k in observation]
+            sel_keys = [t[0] for t in valid_pairs]
+            role_ids = [t[1] for t in valid_pairs]
 
             per_cam_frames: list[list[Tensor]] = []
             for cam_key in sel_keys:
@@ -900,19 +837,7 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
                 else:
                     per_cam_frames.append([to_uint8_chw(cam_t)])
 
-            if apply_stochastic_aug and (
-                self.aug_color_jitter is not None or self.aug_random_crop is not None
-            ):
-                per_frame_imgs = _augment_group_frames(
-                    per_cam_frames,
-                    sel_roles,
-                    k_eff,
-                    self.aug_color_jitter,
-                    self.aug_random_crop,
-                    self.aug_random_scale,
-                )
-            else:
-                per_frame_imgs = [[per_cam_frames[c][f] for c in range(len(sel_keys))] for f in range(k_eff)]
+            per_frame_imgs = [[per_cam_frames[c][f] for c in range(len(sel_keys))] for f in range(k_eff)]
 
             for f_pos in range(k_eff):
                 frame_imgs = per_frame_imgs[f_pos]
@@ -974,9 +899,6 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
             "speed_dropout_prob": self.speed_dropout_prob,
             "speed_bin": self.speed_bin,
             "episode_speed_bins": self.episode_speed_bins,
-            "aug_color_jitter": self.aug_color_jitter,
-            "aug_random_crop": self.aug_random_crop,
-            "aug_random_scale": self.aug_random_scale,
         }
 
     def save_artifacts(self, save_directory: Path) -> dict[str, str]:
@@ -1176,7 +1098,7 @@ def _compute_episode_speed_bins(dataset_meta: Any, bin_width: int) -> dict[str, 
 
 
 def _preprocessor_runtime_settings(config: RekiConfig, dataset_meta: Any = None) -> dict[str, Any]:
-    """Build runtime prompt, camera, and augmentation kwargs from `config`."""
+    """Build runtime prompt and camera kwargs from `config`."""
     cam_keys, cam_roles = resolve_camera_keys_and_roles(
         list(config.image_features.keys()),
         camera_map=config.camera_map,
@@ -1207,9 +1129,6 @@ def _preprocessor_runtime_settings(config: RekiConfig, dataset_meta: Any = None)
         "speed_dropout_prob": config.speed_dropout_prob,
         "speed_bin": config.speed_bin,
         "episode_speed_bins": speed_bins,
-        "aug_color_jitter": config.aug_color_jitter,
-        "aug_random_crop": config.aug_random_crop,
-        "aug_random_scale": config.aug_random_scale,
     }
 
 

@@ -77,6 +77,9 @@ lerobot-train \
   --policy.path=kyutai/reki-2b \
   --policy.push_to_hub=false \
   --dataset.repo_id=${HF_USER}/my_robot_dataset \
+  --dataset.image_transforms.enable=true \
+  --dataset.image_transforms.backend=gpu \
+  --dataset.image_transforms.tfs='{"jitter": {"type": "ColorJitter", "kwargs": {"brightness": 0.2, "contrast": 0.2, "saturation": 0.2}}}' \
   --accelerator.mixed_precision=bf16 \
   --policy.chunk_size=30 \
   --policy.fps=30 \
@@ -111,6 +114,9 @@ lerobot-train \
   --policy.push_to_hub=false \
   --dataset.repo_id=HuggingFaceVLA/libero \
   --dataset.return_uint8=true \
+  --dataset.image_transforms.enable=true \
+  --dataset.image_transforms.backend=gpu \
+  --dataset.image_transforms.tfs='{"jitter": {"type": "ColorJitter", "kwargs": {"brightness": 0.2, "contrast": 0.2, "saturation": 0.2}}}' \
   --accelerator.mixed_precision=bf16 \
   --tolerance_s=0.01 \
   --policy.chunk_size=10 \
@@ -125,8 +131,6 @@ lerobot-train \
   --policy.state_recenter_roll=true \
   --policy.action_euler_blocks="[[3, 6]]" \
   --policy.gripper_flip_action="[6]" \
-  --policy.aug_random_crop=0.95 \
-  --policy.aug_random_scale=true \
   --ema.type=warmup \
   --ema.inv_gamma=10.0 \
   --ema.power=1.0 \

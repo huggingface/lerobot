@@ -241,12 +241,6 @@ class RekiConfig(PreTrainedConfig):
             Probability of omitting the `speed:` line from structured training prompts.
         speed_bin (`int` or `None`, *optional*, defaults to `None`):
             Optional fixed `speed: <N>` prompt line inserted at inference time (`None` omits it).
-        aug_color_jitter (`float` or `None`, *optional*, defaults to `0.2`):
-            Symmetric brightness/contrast/saturation jitter range during training (`None` disables).
-        aug_random_crop (`float` or `None`, *optional*, defaults to `None`):
-            Crop scale fraction applied to non-wrist cameras during training (`None` disables).
-        aug_random_scale (`bool`, *optional*, defaults to `False`):
-            Whether `aug_random_crop` samples scale uniformly in `[aug_random_crop, 1.0]`.
         normalization_mapping (`dict[str, NormalizationMode]`, *optional*):
             Feature-type normalization mapping; defaults to `IDENTITY` for visuals and `QUANTILES`
             (`q01`/`q99` mapped to `[-1, 1]`) for state and actions.
@@ -344,9 +338,6 @@ class RekiConfig(PreTrainedConfig):
     speed_bin_width: int = 100
     speed_dropout_prob: float = 0.2
     speed_bin: int | None = None
-    aug_color_jitter: float | None = 0.2
-    aug_random_crop: float | None = None
-    aug_random_scale: bool = False
 
     normalization_mapping: dict[str, NormalizationMode] = field(
         default_factory=lambda: {

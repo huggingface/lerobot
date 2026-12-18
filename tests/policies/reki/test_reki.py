@@ -300,8 +300,6 @@ def _make_tiny_reki_config(
         "shuffle_cameras": False,
         "embodiment_dropout_prob": 0.0,
         "fps_dropout_prob": 0.0,
-        "aug_color_jitter": None,
-        "aug_random_crop": None,
         "input_features": in_feats,
         "output_features": out_feats,
     }
