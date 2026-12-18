@@ -15,19 +15,32 @@
 # limitations under the License.
 """Contract tests for DatasetReader."""
 
+import importlib
 import json
+import os
+import subprocess
 import sys
+import textwrap
+import threading
+import time
 import types
+from collections.abc import Callable, Iterator
+from importlib.metadata import Distribution
+from pathlib import Path
 
 import pytest
 import torch
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
-from lerobot.datasets import LeRobotDataset, register_dataset_reader
+from lerobot.datasets import LeRobotDataset, register_dataset_reader, storage as storage_module
 from lerobot.datasets.dataset_reader import DatasetReader
 from lerobot.datasets.io_utils import hf_transform_to_torch
-from lerobot.datasets.storage import _DATASET_READER_MODULES, DEFAULT_STORAGE_FORMAT, localize_remote_root
+from lerobot.datasets.storage import (
+    _DATASET_READER_MODULES,
+    DEFAULT_STORAGE_FORMAT,
+    localize_remote_root,
+)
 from lerobot.utils.constants import LANGUAGE_EVENTS
 from lerobot.utils.import_utils import get_safe_default_video_backend
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_REPO_ID
@@ -204,8 +217,8 @@ def test_get_episodes_file_paths_includes_video_paths(tmp_path, lerobot_dataset_
 
 
 class ToyDatasetReader(DatasetReader):
-    def __init__(self, revision=None, token=None, video_backend="pyav", **kwargs):
-        super().__init__(video_backend=video_backend, **kwargs)
+    def __init__(self, revision=None, token=None, **kwargs):
+        super().__init__(video_backend="pyav", **kwargs)
 
 
 def test_register_dataset_reader(tmp_path, lerobot_dataset_factory, monkeypatch):
@@ -253,6 +266,360 @@ def test_register_dataset_reader(tmp_path, lerobot_dataset_factory, monkeypatch)
         assert localize_remote_root(DUMMY_REPO_ID, "s3://bucket/ds") == root
     finally:
         _DATASET_READER_MODULES.pop("toyfmt", None)
+
+
+# ── Reader registry: installed plugin discovery ──────────────────────
+
+
+def _install(directory: Path, name: str, source: str) -> None:
+    """Write an importable package with genuine installed-distribution metadata."""
+    package = directory / name
+    package.mkdir()
+    (package / "__init__.py").write_text(textwrap.dedent(source))
+    metadata = directory / f"{name}-1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n")
+
+
+@pytest.fixture
+def plugin_packages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., list[str]]]:
+    """Install real prefixed packages and metadata on an isolated import path."""
+    real_distributions = importlib.metadata.distributions
+    written: set[str] = set()
+
+    def install(*entries: tuple[str, ...], initializers: dict[str, str] | None = None) -> list[str]:
+        directory = tmp_path / "installed"
+        directory.mkdir()
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        for index, (storage_format, module, *provider) in enumerate(entries):
+            suffix = provider[0].replace("-", "_") if provider else f"plugin_{index}"
+            name = f"lerobot_dataset_{suffix}"
+            grouped.setdefault(name, []).append((storage_format, module))
+        for name, claims in grouped.items():
+            body = "from lerobot.datasets.storage import register_dataset_reader\n"
+            for storage_format, module in claims:
+                body += f"register_dataset_reader({storage_format!r}, {module!r})\n"
+            _install(directory, name, (initializers or {}).get(name, body))
+            written.add(name)
+            monkeypatch.delitem(sys.modules, name, raising=False)
+        monkeypatch.syspath_prepend(str(directory))
+        importlib.invalidate_caches()
+        scans: list[str] = []
+
+        def distributions() -> list[Distribution]:
+            scans.append("dataset")
+            order = {name: index for index, name in enumerate(grouped)}
+            return sorted(real_distributions(path=[str(directory)]), key=lambda dist: order[dist.name])
+
+        monkeypatch.setattr(storage_module, "distributions", distributions)
+        monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", dict(_DATASET_READER_MODULES))
+        monkeypatch.setattr(storage_module, "_AMBIGUOUS_READER_PROVIDERS", {})
+        monkeypatch.setattr(storage_module, "_PLUGINS_DISCOVERED", False)
+        return scans
+
+    yield install
+    for name in written:
+        sys.modules.pop(name, None)
+
+
+def test_installed_plugin_serves_a_dataset(plugin_packages, tmp_path, lerobot_dataset_factory, monkeypatch):
+    """An installed package's storage format loads without the caller importing it."""
+    root = tmp_path / "src"
+    lerobot_dataset_factory(
+        root=root, total_episodes=2, total_frames=60, use_videos=False, camera_features={}
+    )
+    plain_item = LeRobotDataset(DUMMY_REPO_ID, root=root)[0]
+
+    module = types.ModuleType("plugin_reader")
+    module.DATASET_READER = ToyDatasetReader
+    monkeypatch.setitem(sys.modules, "plugin_reader", module)
+    plugin_packages(("plugfmt", "plugin_reader"))
+
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["storage_format"] = "plugfmt"
+    info_path.write_text(json.dumps(info))
+
+    # Note there is no register_dataset_reader() call and no import of the
+    # plugin anywhere in this test: installing its package is the whole setup.
+    ds = LeRobotDataset(DUMMY_REPO_ID, root=root)
+
+    assert isinstance(ds.reader, ToyDatasetReader)
+    item = ds[0]
+    for key, expected in plain_item.items():
+        if isinstance(expected, torch.Tensor):
+            torch.testing.assert_close(item[key], expected, rtol=0, atol=0)
+
+
+def test_plugins_cannot_shadow_builtin_formats(plugin_packages, monkeypatch):
+    """Installing a package cannot change how built-in formats are read."""
+    plugin_packages(("lerobot", "hijack_reader"), ("lance", "hijack_reader"))
+
+    storage_module._discover_plugin_readers()
+
+    assert DEFAULT_STORAGE_FORMAT not in storage_module._DATASET_READER_MODULES
+    assert storage_module._DATASET_READER_MODULES["lance"] == "lerobot.datasets.lance_backend"
+
+
+def test_broken_initializer_does_not_block_the_others(plugin_packages, monkeypatch):
+    """One unusable plugin is skipped; the rest still register."""
+    plugin_packages(
+        ("brokenfmt", "not a module path!"),
+        ("goodfmt", "good_reader"),
+        initializers={"lerobot_dataset_plugin_0": 'raise ValueError("broken initializer")'},
+    )
+
+    storage_module._discover_plugin_readers()
+
+    registry = storage_module._DATASET_READER_MODULES
+    assert "brokenfmt" not in registry
+    assert registry["goodfmt"] == "good_reader"
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_contested_format_is_an_error_naming_every_claimant(plugin_packages, order):
+    """Both scan orders report the same providers and leave unrelated readers available."""
+    claims = [("contestedfmt", "a_pkg.reader", "pkg-a"), ("contestedfmt", "b_pkg.reader", "pkg-b")]
+    plugin_packages(
+        *(claims[i] for i in order),
+        ("goodfmt", "good_reader", "pkg-c"),
+        ("goodfmt", "good_reader", "pkg-d"),
+    )
+
+    with pytest.raises(ValueError) as caught:
+        storage_module._reader_module("contestedfmt")
+
+    message = str(caught.value)
+    assert "contestedfmt" in message
+    assert message.index("lerobot_dataset_pkg_a 1.0 -> a_pkg.reader") < message.index(
+        "lerobot_dataset_pkg_b 1.0 -> b_pkg.reader"
+    )
+    assert "register_dataset_reader" in message
+    assert storage_module._DATASET_READER_MODULES["goodfmt"] == "good_reader"
+
+
+@pytest.mark.parametrize("register_first", [True, False])
+def test_explicit_registration_settles_a_contested_format(plugin_packages, monkeypatch, register_first):
+    """The documented way out of a conflict works whichever side of discovery it lands on."""
+    scans = plugin_packages(
+        ("contestedfmt", "a_pkg.reader", "pkg-a"),
+        ("contestedfmt", "b_pkg.reader", "pkg-b"),
+    )
+    if not register_first:
+        storage_module._discover_plugin_readers()  # conflict recorded first
+
+    register_dataset_reader("contestedfmt", "a_pkg.reader")
+    storage_module._discover_plugin_readers()  # the scan itself, when registration came first
+
+    assert scans == ["dataset"]
+    assert storage_module._DATASET_READER_MODULES["contestedfmt"] == "a_pkg.reader"
+    assert "contestedfmt" not in storage_module._AMBIGUOUS_READER_PROVIDERS
+
+
+def test_remote_probe_reaches_the_owner_past_a_broken_backend(plugin_packages, monkeypatch, tmp_path):
+    """A failing probe does not prevent a later backend from localizing the root."""
+    plugin_packages(("brokenfmt", "broken_reader"), ("ownerfmt", "owner_reader"))
+    monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", {})
+    calls = []
+
+    def broken(*args, **kwargs):
+        calls.append("broken")
+        raise ValueError("bad backend")
+
+    monkeypatch.setitem(sys.modules, "broken_reader", types.SimpleNamespace(localize_root=broken))
+    monkeypatch.setitem(
+        sys.modules, "owner_reader", types.SimpleNamespace(localize_root=lambda *a, **kw: tmp_path)
+    )
+    assert localize_remote_root(DUMMY_REPO_ID, "s3://bucket/ds") == tmp_path
+    assert calls == ["broken"]
+
+
+def test_remote_probe_reraises_the_first_real_backend_error(plugin_packages, monkeypatch):
+    """When no backend succeeds, a real failure surfaces instead of "No dataset found"."""
+    plugin_packages(
+        ("missingfmt", "missing_reader"), ("deniedfmt", "denied_reader"), ("laterfmt", "later_reader")
+    )
+    monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", {})
+    calls = []
+
+    def probe(name, error):
+        def localize_root(*args, **kwargs):
+            calls.append(name)
+            raise error
+
+        return types.SimpleNamespace(localize_root=localize_root)
+
+    monkeypatch.setitem(sys.modules, "missing_reader", probe("missing", FileNotFoundError("not mine")))
+    monkeypatch.setitem(sys.modules, "denied_reader", probe("denied", PermissionError("access denied")))
+    monkeypatch.setitem(sys.modules, "later_reader", probe("later", ValueError("also broken")))
+
+    with pytest.raises(PermissionError, match="access denied") as caught:
+        localize_remote_root(DUMMY_REPO_ID, "s3://bucket/ds")
+
+    assert calls == ["missing", "denied", "later"]
+    note = "\n".join(caught.value.__notes__)
+    assert "- missingfmt: not mine" in note
+    assert "- laterfmt: also broken" in note
+
+
+def test_contested_format_does_not_block_another_owner(plugin_packages, monkeypatch, tmp_path):
+    """Report skipped formats if no backend succeeds, but still try other readers."""
+    plugin_packages(
+        ("contestedfmt", "a_pkg.reader", "pkg-a"),
+        ("contestedfmt", "b_pkg.reader", "pkg-b"),
+        ("ownerfmt", "lr_probe_owner", "pkg-owner"),
+    )
+    monkeypatch.setattr(storage_module, "_DATASET_READER_MODULES", {})
+    monkeypatch.setitem(sys.modules, "lr_probe_owner", None)
+    with pytest.raises(FileNotFoundError, match="not probed.*contestedfmt") as caught:
+        localize_remote_root(DUMMY_REPO_ID, "s3://bucket/ds")
+    assert "register_dataset_reader" in str(caught.value)
+
+    owner = types.SimpleNamespace(localize_root=lambda *args, **kwargs: tmp_path)
+    monkeypatch.setitem(sys.modules, "lr_probe_owner", owner)
+    assert localize_remote_root(DUMMY_REPO_ID, "s3://bucket/ds") == tmp_path
+
+
+def test_discovery_is_safe_under_concurrent_first_use(plugin_packages, monkeypatch):
+    """Threads opening datasets at once all see a fully built registry.
+
+    Discovery is triggered by first use, so two threads reach it together. The
+    scan has to finish before either reads the registry -- otherwise the thread
+    that did not run it gets "Unknown storage_format" for a format that is in
+    the middle of being registered.
+    """
+    scans = plugin_packages(("racefmt", "race_reader"))
+    scanning = storage_module.distributions
+
+    def slow_distributions():
+        points = scanning()
+        time.sleep(0.05)  # widen the window a correct implementation has to close
+        return points
+
+    monkeypatch.setattr(storage_module, "distributions", slow_distributions)
+    monkeypatch.setitem(sys.modules, "race_reader", types.ModuleType("race_reader"))
+
+    started = threading.Barrier(8)
+    results = []
+
+    def open_dataset():
+        started.wait()
+        try:
+            results.append(storage_module._reader_module("racefmt"))
+        except Exception as error:  # noqa: BLE001 -- the failure is the assertion
+            results.append(error)
+
+    threads = [threading.Thread(target=open_dataset) for _ in range(started.parties)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert [r for r in results if isinstance(r, Exception)] == []
+    assert len(results) == started.parties
+    assert len(scans) == 1  # and the scan still ran exactly once
+
+
+def _run_plugin_script(directory: Path, source: str, *args: str) -> None:
+    """Execute the real discovery path with no inherited module/registry state."""
+    repository = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(directory), str(repository / "src"), str(repository)])
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(source), *args],
+        cwd=directory,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_recursive_initializer_is_isolated_without_hanging(tmp_path: Path) -> None:
+    """Opening a dataset inside an initializer fails safely, rather than deadlocking the scan."""
+    _install(
+        tmp_path,
+        "lerobot_dataset_recursive",
+        """
+        from lerobot.datasets import storage
+        storage.register_dataset_reader("reentrantfmt", "missing_backend")
+        storage._reader_module("reentrantfmt")
+        """,
+    )
+    _install(
+        tmp_path,
+        "lerobot_dataset_good",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("healthyfmt", "good_backend")\n',
+    )
+    (tmp_path / "good_backend.py").write_text("ANSWER = 42\n")
+    _run_plugin_script(
+        tmp_path,
+        """
+        from lerobot.datasets import storage
+        assert storage._reader_module("healthyfmt").ANSWER == 42
+        assert "reentrantfmt" not in storage._DATASET_READER_MODULES
+        """,
+    )
+
+
+def test_installed_plugin_reads_product_dataset(tmp_path: Path, lerobot_dataset_factory) -> None:
+    """A really installed plugin, found by an unpatched scan, agrees with all eight ordinary-reader samples."""
+    root = tmp_path / "dataset"
+    plain = lerobot_dataset_factory(
+        root=root, total_episodes=1, total_frames=8, use_videos=False, camera_features={}
+    )
+    torch.save([plain[index] for index in range(8)], tmp_path / "expected.pt")
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["storage_format"] = "realfmt"
+    info_path.write_text(json.dumps(info))
+    _install(
+        tmp_path,
+        "lerobot_dataset_live",
+        "from lerobot.datasets.storage import register_dataset_reader\n"
+        'register_dataset_reader("realfmt", "live_backend")\n',
+    )
+    (tmp_path / "live_backend.py").write_text(
+        textwrap.dedent(
+            """
+            from pathlib import Path
+            from lerobot.datasets.dataset_reader import DatasetReader
+            OPTIONS = []
+            class Reader(DatasetReader):
+                def __init__(self, revision=None, token=None, storage_options=None, **kwargs):
+                    OPTIONS.append(storage_options)
+                    kwargs["root"] = Path(kwargs["root"])
+                    super().__init__(video_backend="pyav", **kwargs)
+            DATASET_READER = Reader
+            """
+        )
+    )
+    _run_plugin_script(
+        tmp_path,
+        """
+        import sys, torch
+        from lerobot.datasets import LeRobotDataset
+        root, repo_id = sys.argv[1:]
+        options = {"endpoint": "https://store.example"}
+        expected = torch.load("expected.pt", weights_only=True)
+        dataset = LeRobotDataset(repo_id, root=root, storage_options=options)
+        assert len(dataset) == 8
+        for index, reference in enumerate(expected):
+            actual = dataset[index]
+            assert actual.keys() == reference.keys()
+            for key, value in reference.items():
+                if isinstance(value, torch.Tensor):
+                    torch.testing.assert_close(actual[key], value, rtol=0, atol=0)
+                else:
+                    assert actual[key] == value
+        import live_backend
+        assert live_backend.OPTIONS and all(value == options for value in live_backend.OPTIONS)
+        """,
+        str(root),
+        DUMMY_REPO_ID,
+    )
 
 
 # ── Delta queries ────────────────────────────────────────────────────
