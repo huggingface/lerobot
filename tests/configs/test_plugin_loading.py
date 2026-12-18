@@ -39,8 +39,8 @@ class TestPluginConfig:
 
 
 @pytest.fixture
-def plugin_dir(tmp_path: Path) -> Generator[Path, None, None]:
-    """Creates a temporary plugin package structure."""
+def plugin_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[Path, None, None]:
+    """Creates a temporary plugin package structure and isolates its registrations."""
     plugin_pkg = tmp_path / "test_plugin"
     plugin_pkg.mkdir()
     (plugin_pkg / "__init__.py").touch()
@@ -48,10 +48,13 @@ def plugin_dir(tmp_path: Path) -> Generator[Path, None, None]:
     with open(plugin_pkg / "my_plugin.py", "w") as f:
         f.write(create_plugin_code())
 
-    # Add tmp_path to Python path so we can import from it
-    sys.path.insert(0, str(tmp_path))
-    yield plugin_pkg
-    sys.path.pop(0)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(EnvConfig, "_choice_registry", EnvConfig.get_known_choices().copy())
+    try:
+        yield plugin_pkg
+    finally:
+        for name in [n for n in sys.modules if n.split(".")[0] == "test_plugin"]:
+            del sys.modules[name]
 
 
 def test_parse_plugin_args():
@@ -65,6 +68,25 @@ def test_parse_plugin_args():
         "model.discover_packages_path": "some.package",
         "env.discover_packages_path": "other.package",
     }
+
+
+@pytest.mark.parametrize("separator", ["=", " "])
+@pytest.mark.parametrize(
+    "key, matches",
+    [
+        ("discover_packages_path", True),
+        ("env.discover_packages_path", True),
+        ("robot.discover_packages_path", True),
+        ("a.b.discover_packages_path", True),
+        ("not_discover_packages_path", False),
+        ("env.my_discover_packages_path", False),
+        ("discover_packages_path_extra", False),
+    ],
+)
+def test_parse_plugin_args_matches_suffix(key: str, matches: bool, separator: str) -> None:
+    cli_args = f"--{key}{separator}some.package".split()
+    plugin_args = parse_plugin_args("discover_packages_path", cli_args)
+    assert plugin_args == ({key: "some.package"} if matches else {})
 
 
 def test_load_plugin_success(plugin_dir: Path):
@@ -103,6 +125,42 @@ def test_wrap_with_plugin(plugin_dir: Path):
     assert isinstance(cfg, Config)
     assert isinstance(cfg.env, EnvConfig.get_choice_class("test_env"))
     assert cfg.env.value == 42
+
+
+@pytest.mark.parametrize("separator", ["=", " "])
+def test_wrap_preserves_plugin_like_config_fields(
+    plugin_dir: Path, monkeypatch: pytest.MonkeyPatch, separator: str
+) -> None:
+    @dataclass
+    class Config:
+        env: EnvConfig
+        not_discover_packages_path: str = ""
+        discover_packages_path_extra: str = ""
+
+    @wrap()
+    def parse(cfg: Config) -> Config:
+        return cfg
+
+    values = [
+        ("env.discover_packages_path", "test_plugin"),
+        ("env.type", "test_env"),
+        ("not_discover_packages_path", "ordinary_directory"),
+        ("discover_packages_path_extra", "another_directory"),
+    ]
+    argv = ["test"]
+    for key, value in values:
+        argv.extend([f"--{key}={value}"] if separator == "=" else [f"--{key}", value])
+    monkeypatch.setattr(sys, "argv", argv)
+
+    cfg = parse()
+    assert cfg.not_discover_packages_path == "ordinary_directory"
+    assert cfg.discover_packages_path_extra == "another_directory"
+    assert isinstance(cfg.env, EnvConfig.get_choice_class("test_env"))
+    assert cfg.env.value == 42
+    assert (
+        Path(sys.modules["test_plugin.my_plugin"].__file__).resolve()
+        == (plugin_dir / "my_plugin.py").resolve()
+    )
 
 
 @pytest.fixture
