@@ -235,8 +235,17 @@ class VLAJEPAModel(nn.Module):
         n_tokens, hidden = embeddings.shape[1], embeddings.shape[2]
         return embeddings.reshape(b, v, n_tokens, hidden).permute(0, 2, 1, 3).reshape(b, n_tokens, v * hidden)
 
-    def _world_model_loss(self, videos: Tensor, action_tokens: Tensor, reduction: str = "mean") -> Tensor:
+    def _world_model_loss(
+        self,
+        videos: Tensor,
+        action_tokens: Tensor,
+        reduction: str = "mean",
+        video_is_pad: Tensor | None = None,
+    ) -> Tensor:
         """JEPA encode + predictor L1 loss. `videos` is [B, V, T, C, H, W] float in [0, 1].
+
+        `video_is_pad` ([B, V, T] bool, optional) flags frames past the episode end (repeats of the
+        last frame); target positions whose tubelet contains one are left out of the loss.
 
         `reduction="none"` returns a per-sample loss (B,) for sample weighting (RA-BC);
         "mean" returns the scalar loss.
@@ -248,8 +257,12 @@ class VLAJEPAModel(nn.Module):
         if videos.shape[1] < num_views:
             missing = num_views - videos.shape[1]
             videos = torch.cat([videos, videos[:, :1].repeat(1, missing, 1, 1, 1, 1)], dim=1)
+            if video_is_pad is not None:
+                video_is_pad = torch.cat([video_is_pad, video_is_pad[:, :1].repeat(1, missing, 1)], dim=1)
         elif videos.shape[1] > num_views:
             videos = videos[:, :num_views]
+            if video_is_pad is not None:
+                video_is_pad = video_is_pad[:, :num_views]
 
         b, v, t_frames, c, h_img, w_img = videos.shape
         flat = videos.reshape(b * v, t_frames, c, h_img, w_img)
@@ -294,6 +307,18 @@ class VLAJEPAModel(nn.Module):
         predicted_states = self.video_predictor(
             input_states.float(), action_tokens[:, :expected_actions].float()
         )
+        if video_is_pad is not None and video_is_pad.shape[-1] >= t_enc_total * tubelet_size:
+            # Target position p covers raw frames [p * tubelet, (p + 1) * tubelet); drop it if any of
+            # them (in any view) is padding.
+            frame_pad = video_is_pad[:, :, : t_enc_total * tubelet_size].to(gt_states.device).bool()
+            position_pad = frame_pad.reshape(b, v, t_enc_total, tubelet_size).any(dim=(1, 3))[:, 1:]
+            weight = (~position_pad).repeat_interleave(tokens_per_frame, dim=1).unsqueeze(-1).float()
+            elementwise = F.l1_loss(predicted_states, gt_states.float(), reduction="none") * weight
+            denom = weight.expand_as(elementwise)
+            if reduction == "none":
+                dims = tuple(range(1, elementwise.ndim))
+                return elementwise.sum(dim=dims) / denom.sum(dim=dims).clamp_min(1.0)
+            return elementwise.sum() / denom.sum().clamp_min(1.0)
         if reduction == "none":
             # Per-sample loss (B,): mean over all non-batch dims (tokens, feature).
             elementwise = F.l1_loss(predicted_states, gt_states.float(), reduction="none")
@@ -337,6 +362,7 @@ class VLAJEPAModel(nn.Module):
         state: Tensor | None = None,
         action_is_pad: Tensor | None = None,
         reduction: str = "mean",
+        video_is_pad: Tensor | None = None,
     ) -> dict[str, Tensor]:
         """Native forward: Qwen encode → optional world-model loss → optional action-head loss.
 
@@ -348,7 +374,9 @@ class VLAJEPAModel(nn.Module):
         )
 
         if self.config.enable_world_model and videos is not None:
-            wm_loss = self._world_model_loss(videos, action_tokens, reduction=reduction)
+            wm_loss = self._world_model_loss(
+                videos, action_tokens, reduction=reduction, video_is_pad=video_is_pad
+            )
         else:
             zero_shape = (embodied_action_tokens.shape[0],) if reduction == "none" else ()
             wm_loss = torch.zeros(zero_shape, device=embodied_action_tokens.device)
@@ -515,6 +543,17 @@ class VLAJEPAPolicy(PreTrainedPolicy):
                     ).reshape(b, t, c, target_hw[0], target_hw[1])
                 resized.append(v)
             inputs["videos"] = self.model.qwen.to_pixel_values(torch.stack(resized, dim=1))
+            # Frames past the episode end are flagged in `<key>_is_pad` ([B, T]); views without a
+            # flag (single frame, or no delta timestamps) count as unpadded.
+            if any(f"{k}_is_pad" in batch for k in image_keys):
+                num_frames = inputs["videos"].shape[2]
+                pads = []
+                for k, v in zip(image_keys, resized, strict=True):
+                    pad = batch.get(f"{k}_is_pad")
+                    if pad is None or pad.ndim != 2 or pad.shape[1] != v.shape[1]:
+                        pad = torch.zeros(batch_size, num_frames, dtype=torch.bool, device=v.device)
+                    pads.append(pad.bool())
+                inputs["video_is_pad"] = torch.stack(pads, dim=1)  # [B, V, T]
 
         actions = batch.get(ACTION)
         if actions is not None:
