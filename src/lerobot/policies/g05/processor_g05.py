@@ -424,8 +424,8 @@ class G05EmbodimentProjectionStep(ProcessorStep):
             action_mask[..., list(self.mapping["action"])] = False
             complementary = dict(transition.get(TransitionKey.COMPLEMENTARY_DATA) or {})
             complementary.setdefault("action_dim_is_pad", action_mask)
-            if "action_is_pad" not in complementary:
-                complementary["action_is_pad"] = torch.zeros(
+            if "pad.time.action" not in complementary:
+                complementary["pad.time.action"] = torch.zeros(
                     *action.shape[:-1], dtype=torch.bool, device=action.device
                 )
             transition[TransitionKey.COMPLEMENTARY_DATA] = complementary
