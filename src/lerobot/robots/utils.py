@@ -137,17 +137,31 @@ def episode_ended(robot: Robot) -> bool:
     return isinstance(robot, SimRobot) and robot.episode_ended
 
 
+def _validate_relative_limit(limit: float, joint: str | None = None) -> None:
+    if not math.isfinite(limit) or limit < 0:
+        target = "max_relative_target" if joint is None else f"max_relative_target[{joint!r}]"
+        raise ValueError(f"{target} must be finite and non-negative, got {limit!r}.")
+
+
 # TODO(pepijn): Move to pipeline step to make sure we don't have to do this in the robot code and send action to robot is clean for use in dataset
 def ensure_safe_goal_position(
     goal_present_pos: dict[str, tuple[float, float]], max_relative_target: float | dict[str, float]
 ) -> dict[str, float]:
-    """Caps relative action target magnitude for safety."""
+    """Cap each goal's distance from its present position.
+
+    Raises:
+        ValueError: If keys differ, a position or limit is non-finite, or a limit is negative.
+        TypeError: If `max_relative_target` is neither a float nor a dictionary.
+    """
 
     if isinstance(max_relative_target, float):
+        _validate_relative_limit(max_relative_target)
         diff_cap = dict.fromkeys(goal_present_pos, max_relative_target)
     elif isinstance(max_relative_target, dict):
         if not set(goal_present_pos) == set(max_relative_target):
             raise ValueError("max_relative_target keys must match those of goal_present_pos.")
+        for key, limit in max_relative_target.items():
+            _validate_relative_limit(limit, key)
         diff_cap = max_relative_target
     else:
         raise TypeError(max_relative_target)
@@ -155,6 +169,11 @@ def ensure_safe_goal_position(
     warnings_dict = {}
     safe_goal_positions = {}
     for key, (goal_pos, present_pos) in goal_present_pos.items():
+        if not math.isfinite(goal_pos):
+            raise ValueError(f"goal_pos for {key!r} must be finite, got {goal_pos!r}.")
+        if not math.isfinite(present_pos):
+            raise ValueError(f"present_pos for {key!r} must be finite, got {present_pos!r}.")
+
         diff = goal_pos - present_pos
         max_diff = diff_cap[key]
         safe_diff = min(diff, max_diff)
