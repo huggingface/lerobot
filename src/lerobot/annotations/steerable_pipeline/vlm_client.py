@@ -344,6 +344,21 @@ def _bind_serve_port(cmd: str, port: int) -> str:
     return cmd
 
 
+def _default_vllm_serve_command(config: VlmConfig) -> str:
+    """Default ``vllm serve`` command for the auto-spawned replicas.
+
+    vLLM listens on all interfaces unless ``--host`` is given, but the client
+    only ever talks to it through ``localhost``, so keep it on loopback.
+    """
+    return (
+        f"vllm serve {shlex.quote(config.model_id)} "
+        f"--host 127.0.0.1 "
+        f"--tensor-parallel-size 1 "
+        f"--max-model-len {config.max_model_len or 32768} "
+        f"--uvicorn-log-level warning"
+    )
+
+
 def _spawn_parallel_inference_servers(config: VlmConfig) -> list[str]:
     """Spawn ``config.parallel_servers`` independent vllm replicas.
 
@@ -373,12 +388,7 @@ def _spawn_parallel_inference_servers(config: VlmConfig) -> list[str]:
     # different servers don't interleave and tear UTF-8 sequences.
     print_lock = threading.Lock()
 
-    base_cmd = config.serve_command or (
-        f"vllm serve {shlex.quote(config.model_id)} "
-        f"--tensor-parallel-size 1 "
-        f"--max-model-len {config.max_model_len or 32768} "
-        f"--uvicorn-log-level warning"
-    )
+    base_cmd = config.serve_command or _default_vllm_serve_command(config)
 
     num_gpus = config.num_gpus if config.num_gpus > 0 else n
     for i in range(n):
