@@ -184,6 +184,11 @@ class MakerController(MitController):
         self.hold_gravity = hold_gravity
         self._holding = False
 
+    @property
+    def faulted(self) -> bool:
+        """Whether a fault is latched: this arm's own, or one signalled through the shared `fault_event`."""
+        return self._failure is not None or self.fault_event.is_set()
+
     def _require_no_fault(self) -> None:
         if self.fault_event.is_set():
             raise ConnectionError(f"{self.name} controller can't start after a fault; reconnect first")
@@ -241,12 +246,7 @@ class MakerController(MitController):
         if release:
             super().stop(timeout_s)
             return
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout_s)
-            if self._thread.is_alive():
-                raise RuntimeError(f"{self.name} controller did not stop; support the arm or cut motor power")
-            self._thread = None
+        self.stop_thread(timeout_s)
         if self._bus.enabled and not self._holding:
             unverified = self.hold_measured_pose()
             if unverified:
@@ -254,6 +254,24 @@ class MakerController(MitController):
                     f"{self.name}: {', '.join(unverified)} have no confirmed hold; support the arm, then cut motor "
                     "power"
                 )
+
+    def stop_thread(self, timeout_s: float = 2.0) -> None:
+        """Stop the control thread without a torque off or a hold: the motors keep their last command, or the
+        hold the thread sent after a fault.
+
+        Args:
+            timeout_s (`float`, *optional*, defaults to `2.0`):
+                Maximum time to wait for the control thread.
+
+        Raises:
+            RuntimeError: If the control thread does not stop before the timeout.
+        """
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout_s)
+            if self._thread.is_alive():
+                raise RuntimeError(f"{self.name} controller did not stop; support the arm or cut motor power")
+            self._thread = None
 
     def hold_measured_pose(self) -> list[str]:
         """Hold every motor that answers without a fault at its freshly measured pose: the arm gains with full
@@ -446,7 +464,8 @@ class MakerFollower(Robot):
         if np.any(np.abs(np.degrees(self._start_position[:6])) > REST_TOLERANCE_DEG):
             logger.warning(
                 f"{self} got torque further than {REST_TOLERANCE_DEG:g} degrees from its zero pose: disconnecting "
-                "will leave it holding there with torque on, until motor power is cut."
+                f"turns torque off only if every joint is then measured still within {REST_TOLERANCE_DEG:g} degrees "
+                "of the zero pose; otherwise the arm stays holding with torque on, until motor power is cut."
             )
 
     @check_if_already_connected
@@ -543,8 +562,8 @@ class MakerFollower(Robot):
 
     @check_if_not_connected
     def disconnect(self) -> None:
-        """Return to the start pose, turn torque off if the arm is verified still at the folded zero pose, and
-        release all hardware resources.
+        """Return to the start pose, turn torque off if the arm is verified still at the folded zero pose and no
+        fault is latched once its control thread has stopped, and release all hardware resources.
 
         Otherwise, with `HOLD_WHEN_UNSAFE`, the arm is held stiff at its measured pose and keeps holding after CAN
         closes: at its start pose without asking, elsewhere unless the operator types RELEASE at the prompt.
@@ -554,7 +573,9 @@ class MakerFollower(Robot):
         """
         try:
             reached = self._return_to_start()
-            released = not self.bus.enabled or (reached and self._verified_at_rest())
+            released = not self.bus.enabled or (
+                reached and self._verified_at_rest() and self._stopped_without_fault()
+            )
         except BaseException:
             self._close(release=not HOLD_WHEN_UNSAFE)
             raise
@@ -665,10 +686,13 @@ class MakerFollower(Robot):
         return True
 
     def _verified_at_rest(self) -> bool:
-        """Whether the arm stays at the folded zero pose: consecutive snapshots, each after a new reply from
-        every arm joint, that show the joints fresh and within `REST_TOLERANCE_DEG` of it, at least
-        `_SETTLED_SAMPLES` of them over at least `_SETTLED_WINDOW_S`, between which no joint moved further than
-        `_SETTLED_TRAVEL_RAD`.
+        """Whether the arm stays at the folded zero pose while no fault is latched.
+
+        The arm is polled every `_RETURN_PERIOD_S`. A poll that doesn't show every arm joint fresh and within
+        `REST_TOLERANCE_DEG` of the zero pose empties the window, and no joint may move further than
+        `_SETTLED_TRAVEL_RAD` between any two polls in it, whichever joints replied in between. The window is
+        complete with `_SETTLED_SAMPLES` polls that each follow a new reply from every arm joint, over at least
+        `_SETTLED_WINDOW_S`.
 
         The motors have no brakes, so torque may only go off where the arm stays on its own. The gripper isn't
         checked: its light jaws don't move the arm when its torque goes off.
@@ -676,30 +700,50 @@ class MakerFollower(Robot):
         joints = self.bus.motor_names[:6]
         _, _, counts = self.bus.sample()
         deadline = time.monotonic() + _SETTLE_TIMEOUT_S
-        window: list[tuple[float, np.ndarray]] = []
-        while len(window) < _SETTLED_SAMPLES or window[-1][0] - window[0][0] < _SETTLED_WINDOW_S:
+        window: list[tuple[float, np.ndarray, bool]] = []
+        while True:
+            if self.controller.faulted:
+                logger.warning(f"{self} got a fault while it was verified at its folded zero pose")
+                return False
+            all_replied_at = [at for at, _, all_replied in window if all_replied]
+            if (
+                len(all_replied_at) >= _SETTLED_SAMPLES
+                and all_replied_at[-1] - all_replied_at[0] >= _SETTLED_WINDOW_S
+            ):
+                return True
             if time.monotonic() > deadline:
                 logger.warning(f"{self} is not verified still at its folded zero pose")
                 return False
             time.sleep(_RETURN_PERIOD_S)
             states, fresh, latest = self.bus.sample()
-            if any(latest[name] <= counts[name] for name in joints):
-                continue
-            counts = latest
             now, position = time.monotonic(), states.position[:6].copy()
             # Written so that a NaN position isn't at rest.
-            at_rest = fresh[:6].all() and np.all(np.abs(np.degrees(position)) <= REST_TOLERANCE_DEG)
-            # After a gap longer than the control loop tolerates, the earlier samples no longer show where the
-            # arm has been.
-            if not at_rest or (window and now - window[-1][0] > self.config.feedback_timeout_s):
+            if not (fresh[:6].all() and np.all(np.abs(np.degrees(position)) <= REST_TOLERANCE_DEG)):
                 window = []
-            if not at_rest:
                 continue
-            window.append((now, position))
-            # Drop the oldest samples until the rest lie within the travel allowed, so a drifting joint never
+            all_replied = all(latest[name] > counts[name] for name in joints)
+            if all_replied:
+                counts = latest
+                # After a gap longer than the control loop tolerates, the earlier polls no longer show where
+                # the arm has been.
+                if all_replied_at and now - all_replied_at[-1] > self.config.feedback_timeout_s:
+                    window = []
+            window.append((now, position, all_replied))
+            # Drop the oldest polls until the rest lie within the travel allowed, so a drifting joint never
             # fills the window.
-            while np.any(np.ptp([sample for _, sample in window], axis=0) > _SETTLED_TRAVEL_RAD):
+            while np.any(np.ptp([sample for _, sample, _ in window], axis=0) > _SETTLED_TRAVEL_RAD):
                 window.pop(0)
+
+    def _stopped_without_fault(self) -> bool:
+        """Stop the control thread, then tell whether no fault is latched.
+
+        A fault can arrive after the last settle poll, from the other arm of a bimanual robot too, and the
+        thread answers it with a hold. Only once the thread has stopped can no later fault start one.
+        """
+        self.controller.stop_thread()
+        if self.controller.faulted:
+            logger.warning(f"{self} got a fault after it was verified at its folded zero pose")
+            return False
         return True
 
     def _operator_releases(self) -> bool:

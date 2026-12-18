@@ -98,7 +98,7 @@ A motor fault or stale feedback stops control: every joint with fresh feedback t
 | `max_joint_speed_deg_s`   | `90.0`    | Maximum joint speed                                                              |
 | `idle_mode`               | `hold`    | `hold` the position or `float` when no action arrives                            |
 | `initial_position_deg`    | all zeros | Required initial position; `None` skips the check                                |
-| `initial_tolerance_deg`   | `5.0`     | Allowed distance from it; an arm started over 5° from zero is left holding       |
+| `initial_tolerance_deg`   | `5.0`     | Allowed distance from it; torque goes off only if measured within 5° of zero     |
 | `gripper_torque_limit_nm` | `1.0`     | Cap on the gripper's closing torque when each command is sent                    |
 | `gripper_hold_torque_nm`  | `0.5`     | Gripper motor torque once blocked on an object                                   |
 | `return_speed_deg_s`      | `30.0`    | Speed of the return to rest on disconnect; `None` skips the return               |

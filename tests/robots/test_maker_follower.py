@@ -326,7 +326,9 @@ def test_a_start_outside_the_release_tolerance_warns(tmp_path, monkeypatch, capl
     states.position[2] = math.radians(elbow_deg)
     robot.bus.read_states.return_value = states
     robot.connect()
-    assert ("disconnecting will leave it holding" in caplog.text) == warns
+    assert (
+        "disconnecting turns torque off only if every joint is then measured still" in caplog.text
+    ) == warns
 
 
 class FakeClock:
@@ -556,6 +558,17 @@ def test_an_arm_held_outside_the_rest_tolerance_is_not_released(robot, monkeypat
     assert_held(robot, bus, caplog, "not verified still")
 
 
+def test_an_arm_started_outside_the_rest_tolerance_is_released_once_it_rests_within_it(tmp_path, monkeypatch):
+    """The start check is widened: the arm starts 6 degrees from zero and comes to rest at 4, within the return
+    tolerance of its start pose."""
+    robot = make_robot(tmp_path, initial_tolerance_deg=11.5)
+    bus = energized(robot, [0, 0, math.radians(6), 0, 0, 0, 0])
+    robot.controller.state = state_at([0, 0, math.radians(4), 0, 0, 0, 0])
+    returning_controller(robot, monkeypatch, follows=False)
+    robot.disconnect()
+    bus.disconnect.assert_called_once_with(release=True)
+
+
 HOVER = [0, -0.26, 0.41, 0, 0, 0, 0]
 
 
@@ -638,6 +651,70 @@ def test_settling_needs_a_new_reply_from_every_motor(robot, monkeypatch, caplog)
     )  # cached only
     disconnect_held(robot, "at its start pose ")
     assert_held(robot, bus, caplog, "not verified still")
+
+
+@pytest.mark.parametrize("flaw", ["moved", "stale", "nan"])
+def test_a_flaw_while_another_joint_has_not_replied_restarts_the_settle_window(robot, monkeypatch, flaw):
+    """shoulder_pan skips a few replies, for less than the feedback timeout. Meanwhile elbow_flex moves a degree
+    and returns, or has no usable reading: the polls from before don't count toward the release."""
+    bus = energized(robot)
+    returning_controller(robot, monkeypatch)
+    clock, sample = robot_module.time, bus.sample.side_effect
+    paused_from, paused_until = 0.2, 0.26
+    assert paused_until - paused_from < robot.config.feedback_timeout_s
+    last = {}
+
+    def lagging_sample():
+        states, fresh, counts = sample()
+        if not paused_from <= clock.now < paused_until:
+            last["shoulder_pan"] = counts["shoulder_pan"]
+            return states, fresh, counts
+        counts["shoulder_pan"] = last["shoulder_pan"]
+        if flaw == "moved":
+            states.position[2] = math.radians(1.0)
+        elif flaw == "stale":
+            fresh[2] = False
+        else:
+            states.position[2] = float("nan")
+        return states, fresh, counts
+
+    bus.sample.side_effect = lagging_sample
+    bus.disconnect.side_effect = lambda release: setattr(clock, "released_at", clock.now)
+    robot.disconnect()
+    bus.disconnect.assert_called_once_with(release=True)
+    assert clock.released_at >= paused_until + robot_module._SETTLED_WINDOW_S - 0.03
+
+
+def test_a_fault_on_the_last_settle_sample_keeps_holding(robot, monkeypatch, caplog):
+    """The other arm of a bimanual robot faults while this arm's own readings stay good."""
+    bus = energized(robot)
+    returning_controller(robot, monkeypatch)
+    clock, sample = robot_module.time, bus.sample.side_effect
+    first = {}
+
+    def sample_with_a_late_fault():
+        result = sample()
+        if clock.now - first.setdefault("at", clock.now) >= robot_module._SETTLED_WINDOW_S:
+            robot.controller.fault_event.set()
+        return result
+
+    bus.sample.side_effect = sample_with_a_late_fault
+    disconnect_held(robot, "at its start pose ")
+    assert_held(robot, bus, caplog, "got a fault while it was verified")
+
+
+def test_a_fault_while_the_controller_stops_keeps_holding(robot, monkeypatch, caplog):
+    bus = energized(robot)
+    returning_controller(robot, monkeypatch)
+    stop_thread = robot.controller.stop_thread
+
+    def fault_then_stop(*args, **kwargs):
+        robot.controller.fault_event.set()
+        stop_thread(*args, **kwargs)
+
+    robot.controller.stop_thread = fault_then_stop
+    disconnect_held(robot, "at its start pose ")
+    assert_held(robot, bus, caplog, "got a fault after it was verified")
 
 
 @pytest.mark.parametrize(("measured", "released"), [(REST, True), ([0, 0, 1.0, 0, 0, 0, 0], False)])
@@ -1855,6 +1932,22 @@ def test_a_still_arm_with_noisy_velocity_feedback_is_released(tmp_path, monkeypa
     robot.disconnect()
     assert not any(fake.enabled()) and fake.closed
     assert "not verified" not in caplog.text
+
+
+def test_a_fault_the_control_loop_sees_while_it_stops_leaves_its_hold(tmp_path, monkeypatch, caplog):
+    """The arm is verified at rest, then the other arm faults before this arm's control thread has stopped."""
+    robot, fake = connected_robot(tmp_path, monkeypatch)
+    stop_thread = robot.controller.stop_thread
+
+    def fault_then_stop(*args, **kwargs):
+        robot.controller.fault_event.set()
+        stop_thread(*args, **kwargs)
+
+    robot.controller.stop_thread = fault_then_stop
+    disconnect_held(robot, "at its start pose ")
+    assert all(fake.enabled()[:6]) and fake.closed and not robot.is_connected
+    assert fake.last_mit("shoulder_lift").kp == 150
+    assert "got a fault after it was verified" in caplog.text
 
 
 def test_an_arm_that_drifts_on_the_control_loop_is_left_holding(tmp_path, monkeypatch, caplog):
