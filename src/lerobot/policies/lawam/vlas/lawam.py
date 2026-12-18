@@ -696,6 +696,8 @@ class LatentWorldPolicyBackend(nn.Module):
             actions_mask_rep = prepared_batch["actions_mask"].repeat(
                 repeat_steps, *([1] * (prepared_batch["actions_mask"].ndim - 1))
             )
+            action_is_pad = prepared_batch.get("action_is_pad")
+            action_is_pad_rep = None if action_is_pad is None else action_is_pad.repeat(repeat_steps, 1)
             action_hz_rep = prepared_batch["action_hz"].repeat(repeat_steps)
             embodiment_rep = prepared_batch["embodiment_id"].repeat(repeat_steps)
             attn_rep = attn_flow.repeat(repeat_steps, *([1] * (attn_flow.ndim - 1)))
@@ -711,6 +713,7 @@ class LatentWorldPolicyBackend(nn.Module):
                 state_mask=state_mask_rep,
                 actions_mask=actions_mask_rep,
                 attention_mask=attn_rep,
+                action_is_pad=action_is_pad_rep,
             )
 
             loss_total = (

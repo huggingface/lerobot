@@ -340,3 +340,29 @@ def test_sparse_moe_matches_per_token_reference():
 
     actual = experts._sparse_forward(weights, selected, hidden)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+
+def test_padded_actions_are_left_out_of_the_loss(tiny_backbone):
+    """Steps past the episode end (`action_is_pad`) go through the preprocessor and are left out of the
+    flow loss, which averages the valid joints of the valid steps."""
+    cfg = _tiny_config(tiny_backbone, **_slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]))
+    meta = _ds_meta(7)
+    policy = make_policy(cfg, ds_meta=meta)
+    preprocessor, _ = make_pre_post_processors(cfg, dataset_stats=meta.stats)
+    raw = _raw_batch(7)
+    raw[f"{ACTION}_is_pad"] = torch.tensor([[False, False, True, True], [False] * CHUNK])
+    batch = preprocessor(raw)
+
+    captured = {}
+    model_forward = policy.model.forward
+
+    def capture(*args, **kwargs):
+        outputs = model_forward(*args, **kwargs)
+        captured["losses"] = outputs[0].detach()  # (B, chunk, max_action_dim)
+        return outputs
+
+    policy.model.forward = capture
+    _, logs = policy.forward(batch)
+    mask = batch["joint_mask"] * ~batch[f"{ACTION}_is_pad"][..., None]
+    expected = (captured["losses"] * mask).sum() / mask.sum()
+    assert logs["l1_loss" if cfg.loss_type == "L1_fm" else "l2_loss"] == pytest.approx(expected.item())

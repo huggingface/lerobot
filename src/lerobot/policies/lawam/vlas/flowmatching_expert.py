@@ -352,6 +352,7 @@ class ConditionalFlowMatchingHead(nn.Module):
         state_mask: torch.Tensor,  # [B, D]
         actions_mask: torch.Tensor,  # [B, T, K]
         attention_mask: torch.Tensor | None = None,
+        action_is_pad: torch.Tensor | None = None,  # [B, T'] with T' <= T, steps left out of the loss
     ) -> torch.Tensor:
         model_dtype = self._compute_dtype()
         h_t = self._cast_if_needed(h_t, model_dtype)
@@ -526,6 +527,11 @@ class ConditionalFlowMatchingHead(nn.Module):
         pred_velocity = pred_velocity_all[:, -actions.shape[1] :, :]
         loss_elem = functional.mse_loss(pred_velocity, velocity_target, reduction="none")
         valid = actions_mask_f
+        if action_is_pad is not None:
+            # Steps past the episode end repeat the last action: keep them out of the loss.
+            is_pad = action_is_pad.to(device=device, dtype=torch.bool)
+            is_pad = functional.pad(is_pad, (0, valid.shape[1] - is_pad.shape[1]))
+            valid = valid * ~is_pad[..., None]
         robot_valid = (embodiment_id.to(device=device, dtype=torch.long) != 0).to(dtype=model_dtype)
         valid = valid * robot_valid.view(-1, 1, 1)
         denom = valid.sum().clamp_min(1.0)
