@@ -32,7 +32,7 @@ An upstream repository contains the model (its modules, weights and losses) and 
 - **Frame history, action chunks:** `observation_delta_indices` and `action_delta_indices` on the config.
 - **Optimizer and schedule:** `get_optimizer_preset` and `get_scheduler_preset` on the config.
 - **Chunk execution, eval protocol, caches:** the `select_action` queue, `chunk_inference_spec`, `drop_queued_actions`, and `lerobot-eval`.
-- **Benchmark environments:** an in-tree `lerobot.sim` integration or an EnvHub environment (see the `simulation-integration` skill).
+- **Benchmark environments:** an in-tree `lerobot.sim` integration or an EnvHub environment (see [`simulation-integration`](../simulation-integration/SKILL.md)).
 - **Licence of the weights:** the config's `license` field and a callout in the model card.
 
 Upstream usually had a good reason for its own version (fast in its dataloader workers, required by its serving stack). Use the LeRobot feature. When it falls short for this model, describe the gap in the PR, so that the maintainers can address it in the core, rather than working around it inside the policy.

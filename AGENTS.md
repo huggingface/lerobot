@@ -50,11 +50,11 @@ pre-commit run --all-files                           # Lint + format (ruff, typo
 
 ## Skills
 
-Task workflows live in [`.ai/skills/`](./.ai/skills/), linked from `.claude/skills` and `.agents/skills` so agents find them. Read the matching one before starting:
+Task workflows live in [`.ai/skills/`](./.ai/skills/). Read the matching one before starting:
 
-- **`model-integration`**: add a new policy, port a model from a paper or a repository, convert released weights.
-- **`simulation-integration`**: add a simulation environment or a benchmark, or publish one on the Hub (EnvHub).
-- **`policy-training`**: train or fine-tune a policy on a dataset, on your GPU or on Hugging Face Jobs, and check that it works.
+- [`.ai/skills/model-integration/SKILL.md`](./.ai/skills/model-integration/SKILL.md): add a new policy, port a model from a paper or a repository, convert released weights.
+- [`.ai/skills/simulation-integration/SKILL.md`](./.ai/skills/simulation-integration/SKILL.md): add a simulation environment or a benchmark, or publish one on the Hub (EnvHub).
+- [`.ai/skills/policy-training/SKILL.md`](./.ai/skills/policy-training/SKILL.md): train or fine-tune a policy on a dataset, on your GPU or on Hugging Face Jobs, and check that it works.
 
 ## Notes
 
