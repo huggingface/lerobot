@@ -48,6 +48,7 @@ from lerobot.utils.import_utils import (
 )
 
 from ..checkpoint import SafetensorsCheckpoint
+from ..common.flow_matching import FlowConvention, make_flow_matching_inputs
 from ..common.vla_utils import make_att_2d_masks
 from ..pi05.modeling_pi05 import (
     PI05Policy,
@@ -138,9 +139,7 @@ class FineARTVLAPytorch(PI05Pytorch):  # see openpi `PI0Pytorch`
                 states=states,
                 state_masks=state_masks,
             )
-        time_expanded = time[:, None, None]
-        x_t = time_expanded * noise + (1 - time_expanded) * actions
-        u_t = noise - actions
+        x_t, u_t, _ = make_flow_matching_inputs(actions, noise, time, convention=FlowConvention.NOISE_AT_ONE)
 
         # The prefix has no gradient path to a flow-only loss under KI.
         suppress_prefix = bool(getattr(self.config, "knowledge_insulation", False))
@@ -1014,9 +1013,7 @@ class FineARTVLAPolicy(PI05Policy):
 
         noise = self.model.sample_noise(actions.shape, actions.device)
         time = self.model.sample_time(actions.shape[0], actions.device)
-        time_expanded = time[:, None, None]
-        x_t = time_expanded * noise + (1 - time_expanded) * actions
-        u_t = noise - actions
+        x_t, u_t, _ = make_flow_matching_inputs(actions, noise, time, convention=FlowConvention.NOISE_AT_ONE)
 
         # ---- suffix: noisy actions ----------------------------------
         suffix_embs, suffix_pad, suffix_att, adarms_cond = self.model.embed_suffix(x_t, time)
@@ -1115,9 +1112,10 @@ class FineARTVLAPolicy(PI05Policy):
         noise = model.sample_noise((k * batch_size, *actions.shape[1:]), actions.device)
         time = model.sample_time(k * batch_size, actions.device)
         actions_rep = actions.repeat(k, 1, 1)  # (k*B, chunk, motor_dim)
-        time_expanded = time[:, None, None]
-        x_t = time_expanded * noise + (1 - time_expanded) * actions_rep
-        u_t = (noise - actions_rep).view(k, batch_size, chunk, -1).transpose(0, 1)  # (B, k, chunk, motor)
+        x_t, u_t_flat, _ = make_flow_matching_inputs(
+            actions_rep, noise, time, convention=FlowConvention.NOISE_AT_ONE
+        )
+        u_t = u_t_flat.view(k, batch_size, chunk, -1).transpose(0, 1)  # (B, k, chunk, motor)
         s_embs, suffix_pad, suffix_att, adarms = model.embed_suffix(x_t, time)
         if use_bf16:
             s_embs = s_embs.to(dtype=torch.bfloat16)
