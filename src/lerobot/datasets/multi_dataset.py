@@ -201,11 +201,11 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         """Return the frame at global index ``idx``, tagged with its ``dataset_index``.
 
-        Delegates to :meth:`__getitems__` so single and batched access share one code path and
-        return identical items, as :meth:`~.dataset_reader.DatasetReader.get_item` delegates to
+        Single and batched access share :meth:`_get_items`, so they return identical items, as
+        :meth:`~.dataset_reader.DatasetReader.get_item` delegates to
         :meth:`~.dataset_reader.DatasetReader.get_items`.
         """
-        return self.__getitems__([idx])[0]
+        return self._get_items([idx])[0]
 
     def __getitems__(self, indices: list[int]) -> list[dict[str, torch.Tensor]]:
         """Return the frames at ``indices``, fetched with one batched read per source dataset.
@@ -214,7 +214,11 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
         (``batch_size`` is not ``None``), so a batch spanning several sub-datasets costs one
         ``__getitems__`` call per sub-dataset present in it (which in turn batches its tabular
         reads, see :class:`~.dataset_reader.DatasetReader`) instead of one single-frame read per
-        sample. Each global index is located in the cumulative frame counts with a bisection (as
+        sample. The result is always ``[self[idx] for idx in indices]``: a subclass that overrides
+        ``__getitem__`` but not ``__getitems__`` keeps its per-item behaviour, read one item at a
+        time.
+
+        Each global index is located in the cumulative frame counts with a bisection (as
         ``torch.utils.data.ConcatDataset`` does), the local indices are grouped by source, and the
         fetched items are put back in the requested order. A duplicated index yields independent
         items. Negative indices count from the end of the concatenation, as in the sub-datasets;
@@ -225,6 +229,12 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
         in source-grouped order rather than batch order, so a random transform consumes the RNG in
         a different order than a sequence of single-item reads would.
         """
+        if type(self).__getitem__ is not MultiLeRobotDataset.__getitem__:
+            return [self[idx] for idx in indices]
+        return self._get_items(indices)
+
+    def _get_items(self, indices: list[int]) -> list[dict[str, torch.Tensor]]:
+        """Source-grouped batched read behind :meth:`__getitem__` and :meth:`__getitems__`."""
         offsets = [0]
         for dataset in self._datasets:
             offsets.append(offsets[-1] + dataset.num_frames)

@@ -520,15 +520,20 @@ def test_multilerobot_dataset_getitems_matches_getitem(tmp_path, lerobot_dataset
     # Out of order, crossing every dataset boundary, with a duplicate (first index of b).
     first_b, first_c = size_a, size_a + size_b
     indices = [0, len(dataset) - 1, first_b - 1, first_b, first_c, 5, first_b, first_c + 1, 45, first_c - 1]
+    expected_sources = [0, 2, 0, 1, 2, 0, 1, 2, 0, 1]
     items = dataset.__getitems__(indices)
 
-    assert [int(item["dataset_index"]) for item in items] == [0, 2, 0, 1, 2, 0, 1, 2, 0, 1]
+    assert [int(item["dataset_index"]) for item in items] == expected_sources
     assert items[3] is not items[6]
-    for idx, item in zip(indices, items, strict=True):
-        expected = dataset[idx]
-        assert item.keys() == expected.keys()
-        assert "wrist" not in item
+    offsets = [0, first_b, first_c]
+    for idx, source, item in zip(indices, expected_sources, items, strict=True):
+        # The oracle is the child's own read at the expected local position, independent of the
+        # multi-dataset index mapping.
+        expected = dataset._datasets[source][idx - offsets[source]]
+        assert set(item) == (set(expected) - dataset.disabled_features) | {"dataset_index"}
         for key, value in expected.items():
+            if key in dataset.disabled_features:
+                continue
             if isinstance(value, str):
                 assert item[key] == value, key
             else:

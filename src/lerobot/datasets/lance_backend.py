@@ -28,6 +28,7 @@ the public entry point is ``LeRobotDataset`` (see :mod:`lerobot.datasets.storage
 from __future__ import annotations
 
 import contextlib
+import copy
 import importlib
 import json
 from collections import OrderedDict, defaultdict
@@ -917,7 +918,8 @@ class LanceDatasetReader(BaseDatasetReader):
             data = columns[key]
             shape = self._feature_shapes[key]
             if key in self._language_keys:
-                item[key] = data[base]
+                # Rows are fetched once per batch; a duplicated index must not share its messages.
+                item[key] = copy.deepcopy(data[base])
             elif key in self._string_keys:
                 value = data[base]
                 item[key] = value if isinstance(value, str) or value is None else str(value)
