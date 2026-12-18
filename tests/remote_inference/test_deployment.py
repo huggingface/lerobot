@@ -193,15 +193,19 @@ def test_native_loader_cannot_silently_replace_requested_slice(deployment, monke
         )
 
 
-@pytest.mark.parametrize("override,expected", [(None, True), (False, False), (True, True)])
-def test_server_compile_override_applied_before_model_load(deployment, monkeypatch, override, expected):
+@pytest.mark.parametrize(
+    "saved_value,override,expected", [(True, None, True), (True, False, False), (False, True, True)]
+)
+def test_compile_override_applies_before_load_and_preserves_pin(
+    deployment, monkeypatch, saved_value, override, expected
+):
     from lerobot.policies.pi05.configuration_pi05 import PI05Config
 
     act = tiny_config()
     saved = PI05Config(
         input_features=act.input_features,
         output_features=act.output_features,
-        compile_model=True,
+        compile_model=saved_value,
         chunk_size=8,
         n_action_steps=3,
         device="cpu",
@@ -222,10 +226,14 @@ def test_server_compile_override_applied_before_model_load(deployment, monkeypat
     requested = replace(deployment, model=replace(deployment.model, compile_model=override))
     runner, identity = serving.load_deployment(requested)
     assert runner.policy.config.compile_model is expected
-    assert saved.compile_model is True
+    assert saved.compile_model is saved_value
     _, default_identity = serving.load_deployment(deployment)
-    assert (identity == default_identity) is expected
-    assert loaded == [expected, True]
+    assert identity == default_identity
+    assert loaded == [expected, saved_value]
+
+    shorter = replace(requested, execution=replace(requested.execution, n_action_steps=2))
+    _, shorter_identity = serving.load_deployment(shorter)
+    assert shorter_identity != identity
 
 
 def test_compile_override_rejected_for_unsupported_checkpoint(deployment, monkeypatch):

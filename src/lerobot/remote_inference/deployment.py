@@ -137,6 +137,7 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
         # Re-run the policy's own config validation without modifying saved files.
         overrides: dict[str, Any] = {"n_action_steps": execution_steps}
         policy_cfg = replace(policy_cfg, **overrides)
+    saved_compile_model = getattr(policy_cfg, "compile_model", None)
     if cfg.model.compile_model is not None:
         if "compile_model" not in {field.name for field in fields(policy_cfg)}:
             raise ValueError("This checkpoint config has no configurable compile_model setting")
@@ -187,7 +188,11 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
     )
     if execution_steps is not None and runner.capabilities.execution_steps != execution_steps:
         raise ValueError("Loaded policy does not honor the requested execution.n_action_steps slice")
-    identity = artifact_identity(artifacts, _inference_identity(cfg, policy_cfg))
+    effective = _inference_identity(cfg, policy_cfg)
+    if cfg.model.compile_model is not None:
+        # Keep existing pins portable by hashing the checkpoint's original compile setting.
+        effective["policy"]["compile_model"] = saved_compile_model
+    identity = artifact_identity(artifacts, effective)
     warmup = ObservationSnapshot(
         {feature.name: np.zeros(feature.shape, dtype=feature.dtype) for feature in cfg.features},
         0.0,
