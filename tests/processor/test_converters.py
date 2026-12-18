@@ -244,16 +244,17 @@ def test_batch_to_transition_with_index_fields():
     assert comp_data["task"] == batch["task"]
 
 
-@pytest.mark.parametrize("frame_index", [0, torch.tensor(0), torch.tensor([0, 9])])
-def test_frame_index_survives_batch_transition_round_trip(frame_index: int | torch.Tensor) -> None:
-    batch = {OBS_STATE: torch.zeros(2, 7), "frame_index": frame_index}
+@pytest.mark.parametrize("key", ["frame_index", "dataset_index"])
+@pytest.mark.parametrize("value", [0, torch.tensor(0), torch.tensor([1, 0, 1])])
+def test_index_survives_batch_transition_round_trip(key: str, value: int | torch.Tensor) -> None:
+    batch = {OBS_STATE: torch.zeros(3, 7), key: value}
 
     transition = batch_to_transition(batch)
 
     complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA)
     assert isinstance(complementary_data, dict)
-    assert complementary_data["frame_index"] is frame_index
-    assert transition_to_batch(transition)["frame_index"] is frame_index
+    assert complementary_data[key] is value
+    assert transition_to_batch(transition)[key] is value
 
 
 def testtransition_to_batch_with_index_fields():
@@ -303,6 +304,7 @@ def test_batch_to_transition_without_index_fields():
     assert "index" not in comp_data
     assert "task_index" not in comp_data
     assert "frame_index" not in comp_data
+    assert "dataset_index" not in comp_data
 
 
 def test_transition_to_batch_without_index_fields():
@@ -322,3 +324,4 @@ def test_transition_to_batch_without_index_fields():
     assert "index" not in batch
     assert "task_index" not in batch
     assert "frame_index" not in batch
+    assert "dataset_index" not in batch

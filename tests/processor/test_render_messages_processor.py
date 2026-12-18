@@ -307,6 +307,7 @@ def test_training_filter_keeps_messages_observations_and_actions_aligned():
         observation={"observation.state": torch.tensor([[10.0], [20.0]])},
         action=torch.tensor([[1.0], [2.0]]),
         complementary_data={
+            "dataset_index": torch.tensor([0, 1]),
             "language_persistent": [
                 [],
                 [{"role": "assistant", "content": "keep me", "style": "subtask", "timestamp": 0.0}],
@@ -318,6 +319,7 @@ def test_training_filter_keeps_messages_observations_and_actions_aligned():
     output = RenderTrainingMessagesStep(recipe)(transition)
     torch.testing.assert_close(output[TransitionKey.OBSERVATION]["observation.state"], torch.tensor([[20.0]]))
     torch.testing.assert_close(output[TransitionKey.ACTION], torch.tensor([[2.0]]))
+    torch.testing.assert_close(output[TransitionKey.COMPLEMENTARY_DATA]["dataset_index"], torch.tensor([1]))
     assert output[TransitionKey.COMPLEMENTARY_DATA]["messages_rendered"] == [
         [{"role": "assistant", "content": "keep me"}]
     ]
