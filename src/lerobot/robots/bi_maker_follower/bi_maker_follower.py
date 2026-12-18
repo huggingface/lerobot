@@ -26,7 +26,7 @@ from lerobot.utils.bimanual import BimanualMixin
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
 
-from ..maker_follower import MakerFollower, MakerFollowerConfig, MakerFollowerRobotConfig
+from ..maker_follower import MakerFollower, MakerFollowerConfig, MakerFollowerRobotConfig, disconnect_arms
 from ..robot import Robot
 from .config_bi_maker_follower import BiMakerFollowerConfig
 
@@ -147,21 +147,25 @@ class BiMakerFollower(BimanualMixin, Robot):
         return {f"{side}_{name}": value for side, values in sent.items() for name, value in values.items()}
 
     def disconnect(self) -> None:
-        """Return each arm to its start pose and stop it, even if only one is connected or the first fails."""
-        if not any(arm.is_connected for arm in self.arms.values()):
+        """Return both arms to their start poses, stop both control threads, then turn torque off on each arm
+        that may be released; an arm that isn't connected or fails doesn't keep the other from disconnecting.
+
+        Raises:
+            DeviceNotConnectedError: If neither arm is connected.
+            BaseException: The first error of an arm, such as the `RuntimeError` of one left holding.
+        """
+        connected = {side: arm for side, arm in self.arms.items() if arm.is_connected}
+        if not connected:
             raise DeviceNotConnectedError("BiMakerFollower is not connected. Run `.connect()` first.")
-        first_error: BaseException | None = None
-        for side, arm in self.arms.items():
-            if not arm.is_connected:
-                continue
-            try:
-                arm.disconnect()
-            except BaseException as exc:
-                logger.exception("Failed to disconnect the %s Maker Arm", side)
-                if first_error is None:
-                    first_error = exc
-        if first_error is not None:
-            raise first_error
+        errors = {
+            side: error
+            for side, error in zip(connected, disconnect_arms(list(connected.values())), strict=True)
+            if error is not None
+        }
+        for side, error in errors.items():
+            logger.error("Failed to disconnect the %s Maker Arm", side, exc_info=error)
+        if errors:
+            raise next(iter(errors.values()))
 
     def _arm_robot_config(
         self, side: str, arm_config: MakerFollowerConfig, cameras: dict[str, CameraConfig]

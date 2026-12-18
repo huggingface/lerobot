@@ -201,8 +201,8 @@ class FakeClock:
         self.now += seconds
 
 
-def test_an_arm_left_holding_does_not_stop_the_other_from_disconnecting(robot, monkeypatch):
-    """The left arm can't be released and says so; the right arm still returns, turns torque off and closes."""
+def energized_at_rest(robot, monkeypatch):
+    """Both arms ready on mocked buses with torque on, each with new replies that show it at rest."""
     monkeypatch.setattr(maker_module, "time", FakeClock())
     ready(robot)
     for arm in robot.arms.values():
@@ -214,12 +214,88 @@ def test_an_arm_left_holding_does_not_stop_the_other_from_disconnecting(robot, m
             np.ones(7, dtype=bool),
             dict.fromkeys(MOTOR_NAMES, next(counts)),
         )
+
+
+def test_both_arms_at_rest_are_released_after_both_control_threads_stopped(robot, monkeypatch):
+    energized_at_rest(robot, monkeypatch)
+    events = []
+    for side, arm in robot.arms.items():
+        stop_thread = arm.controller.stop_thread
+        arm.controller.stop_thread = lambda *args, side=side, stop_thread=stop_thread, **kwargs: (
+            events.append(("stopped", side)),
+            stop_thread(*args, **kwargs),
+        )
+        arm.bus.disconnect.side_effect = lambda release, side=side: events.append(("closed", side, release))
+    robot.disconnect()
+    assert events[:2] == [("stopped", "left"), ("stopped", "right")]
+    assert [event for event in events if event[0] == "closed"] == [
+        ("closed", "left", True),
+        ("closed", "right", True),
+    ]
+    assert not robot.is_connected
+
+
+def test_an_arm_left_holding_does_not_stop_the_other_from_disconnecting(robot, monkeypatch):
+    """The left arm can't be released and says so; the right arm still returns, turns torque off and closes."""
+    energized_at_rest(robot, monkeypatch)
     robot.left_arm.bus.sample.side_effect = None  # no new replies from the left arm: not verified at rest
     with pytest.raises(RuntimeError, match="test_left MakerFollower is disconnected but still holding"):
         robot.disconnect()
     robot.left_arm.bus.disconnect.assert_called_once_with(release=False)
     robot.right_arm.bus.disconnect.assert_called_once_with(release=True)
     assert not robot.is_connected and not any(arm.is_connected for arm in robot.arms.values())
+
+
+def test_a_fault_of_the_second_arm_while_its_control_stops_leaves_both_holding(robot, monkeypatch, caplog):
+    """Both arms are verified at rest, then the right control loop latches the shared fault in its last cycle.
+    The left arm's torque must not have gone off by then."""
+    energized_at_rest(robot, monkeypatch)
+    stop_thread = robot.right_arm.controller.stop_thread
+
+    def fault_then_stop(*args, **kwargs):
+        if not robot._fault.is_set():
+            robot.left_arm.bus.disconnect.assert_not_called()
+            robot._fault.set()
+        stop_thread(*args, **kwargs)
+
+    robot.right_arm.controller.stop_thread = fault_then_stop
+    with pytest.raises(RuntimeError, match="test_left MakerFollower is disconnected but still holding"):
+        robot.disconnect()
+    for side, arm in robot.arms.items():
+        assert f"test_{side} MakerFollower got a fault after it was verified" in caplog.text
+        arm.bus.read_each.assert_called()  # a stiff hold at the measured pose
+        arm.bus.disable_torque.assert_not_called()
+        arm.bus.disconnect.assert_called_once_with(release=False)
+        assert not arm.is_connected
+
+
+def test_a_control_thread_that_does_not_stop_leaves_the_other_arm_holding(robot, monkeypatch, caplog):
+    """The right control thread may still latch the shared fault, so the left arm isn't released. The right arm
+    stays connected, with CAN open for a retry."""
+    energized_at_rest(robot, monkeypatch)
+    robot.right_arm.controller.stop_thread = MagicMock(side_effect=RuntimeError("controller did not stop"))
+    with pytest.raises(RuntimeError, match="test_left MakerFollower is disconnected but still holding"):
+        robot.disconnect()
+    assert (
+        "test_left MakerFollower keeps holding: the control thread of another arm did not stop" in caplog.text
+    )
+    assert "Failed to disconnect the right Maker Arm" in caplog.text
+    robot.left_arm.bus.disconnect.assert_called_once_with(release=False)
+    robot.right_arm.bus.disconnect.assert_not_called()
+    for arm in robot.arms.values():
+        arm.bus.disable_torque.assert_not_called()
+    assert not robot.left_arm.is_connected and robot.right_arm.is_connected
+
+
+def test_an_interrupted_return_of_the_first_arm_still_disconnects_the_second(robot, monkeypatch):
+    energized_at_rest(robot, monkeypatch)
+    robot.left_arm.controller.set_target = MagicMock(side_effect=KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        robot.disconnect()
+    robot.left_arm.bus.send_confirmed.assert_called()
+    robot.left_arm.bus.disconnect.assert_called_once_with(release=False)
+    robot.right_arm.bus.disconnect.assert_called_once_with(release=True)
+    assert not any(arm.is_connected for arm in robot.arms.values())
 
 
 def test_both_arms_left_holding_report_the_first(robot, monkeypatch, caplog):
@@ -238,17 +314,20 @@ def test_both_arms_left_holding_report_the_first(robot, monkeypatch, caplog):
 
 
 def test_partial_disconnect_can_be_retried(robot):
+    ready(robot)
     for arm in robot.arms.values():
-        arm._connected = True
-    robot.left_arm.disconnect = MagicMock(side_effect=RuntimeError("controller did not stop"))
-    robot.right_arm.disconnect = MagicMock(side_effect=lambda: setattr(robot.right_arm, "_connected", False))
+        arm.bus = arm.controller._bus = mock_bus()
+    stop_left = robot.left_arm.controller.stop
+    robot.left_arm.controller.stop = MagicMock(side_effect=RuntimeError("controller did not stop"))
     with pytest.raises(RuntimeError, match="controller did not stop"):
         robot.disconnect()
     assert not robot.is_connected
-    robot.left_arm.disconnect.side_effect = lambda: setattr(robot.left_arm, "_connected", False)
+    assert robot.left_arm.is_connected and not robot.right_arm.is_connected
+    robot.left_arm.controller.stop = stop_left
     robot.disconnect()
-    assert robot.left_arm.disconnect.call_count == 2
-    robot.right_arm.disconnect.assert_called_once()
+    robot.left_arm.bus.disconnect.assert_called_once()
+    robot.right_arm.bus.disconnect.assert_called_once()
+    assert not robot.left_arm.is_connected
 
 
 def test_installed_optional_dependencies_allow_construction(tmp_path):

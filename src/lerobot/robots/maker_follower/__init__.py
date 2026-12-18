@@ -13,6 +13,6 @@
 # limitations under the License.
 
 from .config_maker_follower import MakerFollowerConfig, MakerFollowerRobotConfig
-from .maker_follower import MakerFollower
+from .maker_follower import MakerFollower, disconnect_arms
 
-__all__ = ["MakerFollower", "MakerFollowerConfig", "MakerFollowerRobotConfig"]
+__all__ = ["MakerFollower", "MakerFollowerConfig", "MakerFollowerRobotConfig", "disconnect_arms"]

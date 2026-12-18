@@ -19,7 +19,7 @@ import math
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import cached_property
 from typing import Any, cast
 
@@ -571,14 +571,13 @@ class MakerFollower(Robot):
         Raises:
             RuntimeError: If the arm is left holding with torque on; CAN and the cameras are closed first.
         """
-        try:
-            reached = self._return_to_start()
-            released = not self.bus.enabled or (
-                reached and self._verified_at_rest() and self._stopped_without_fault()
-            )
-        except BaseException:
-            self._close(release=not HOLD_WHEN_UNSAFE)
-            raise
+        error = disconnect_arms([self])[0]
+        if error is not None:
+            raise error
+
+    def _finish_disconnect(self, reached: bool, released: bool) -> None:
+        """Turn torque off if `released`, else hold as `disconnect` describes, and release all hardware
+        resources."""
         if not released and HOLD_WHEN_UNSAFE:
             self.controller.stop(release=False)
             if reached or not self._operator_releases():
@@ -590,6 +589,18 @@ class MakerFollower(Robot):
                 )
         self._close()
         logger.info(f"{self} disconnected.")
+
+    def _close_after(self, error: BaseException) -> BaseException:
+        """Close an arm whose disconnect was cut short by `error`, holding it with `HOLD_WHEN_UNSAFE`.
+
+        Returns:
+            `BaseException`: `error`, or what kept the arm from closing.
+        """
+        try:
+            self._close(release=not HOLD_WHEN_UNSAFE)
+        except BaseException as close_error:
+            return close_error
+        return error
 
     def _load_gravity_model(self) -> None:
         if not self.config.gravity_compensation or self.gravity_model is not None:
@@ -685,67 +696,6 @@ class MakerFollower(Robot):
             position = self.controller.latest().position
         return True
 
-    def _verified_at_rest(self) -> bool:
-        """Whether the arm stays at the folded zero pose while no fault is latched.
-
-        The arm is polled every `_RETURN_PERIOD_S`. A poll that doesn't show every arm joint fresh and within
-        `REST_TOLERANCE_DEG` of the zero pose empties the window, and no joint may move further than
-        `_SETTLED_TRAVEL_RAD` between any two polls in it, whichever joints replied in between. The window is
-        complete with `_SETTLED_SAMPLES` polls that each follow a new reply from every arm joint, over at least
-        `_SETTLED_WINDOW_S`.
-
-        The motors have no brakes, so torque may only go off where the arm stays on its own. The gripper isn't
-        checked: its light jaws don't move the arm when its torque goes off.
-        """
-        joints = self.bus.motor_names[:6]
-        _, _, counts = self.bus.sample()
-        deadline = time.monotonic() + _SETTLE_TIMEOUT_S
-        window: list[tuple[float, np.ndarray, bool]] = []
-        while True:
-            if self.controller.faulted:
-                logger.warning(f"{self} got a fault while it was verified at its folded zero pose")
-                return False
-            all_replied_at = [at for at, _, all_replied in window if all_replied]
-            if (
-                len(all_replied_at) >= _SETTLED_SAMPLES
-                and all_replied_at[-1] - all_replied_at[0] >= _SETTLED_WINDOW_S
-            ):
-                return True
-            if time.monotonic() > deadline:
-                logger.warning(f"{self} is not verified still at its folded zero pose")
-                return False
-            time.sleep(_RETURN_PERIOD_S)
-            states, fresh, latest = self.bus.sample()
-            now, position = time.monotonic(), states.position[:6].copy()
-            # Written so that a NaN position isn't at rest.
-            if not (fresh[:6].all() and np.all(np.abs(np.degrees(position)) <= REST_TOLERANCE_DEG)):
-                window = []
-                continue
-            all_replied = all(latest[name] > counts[name] for name in joints)
-            if all_replied:
-                counts = latest
-                # After a gap longer than the control loop tolerates, the earlier polls no longer show where
-                # the arm has been.
-                if all_replied_at and now - all_replied_at[-1] > self.config.feedback_timeout_s:
-                    window = []
-            window.append((now, position, all_replied))
-            # Drop the oldest polls until the rest lie within the travel allowed, so a drifting joint never
-            # fills the window.
-            while np.any(np.ptp([sample for _, sample, _ in window], axis=0) > _SETTLED_TRAVEL_RAD):
-                window.pop(0)
-
-    def _stopped_without_fault(self) -> bool:
-        """Stop the control thread, then tell whether no fault is latched.
-
-        A fault can arrive after the last settle poll, from the other arm of a bimanual robot too, and the
-        thread answers it with a hold. Only once the thread has stopped can no later fault start one.
-        """
-        self.controller.stop_thread()
-        if self.controller.faulted:
-            logger.warning(f"{self} got a fault after it was verified at its folded zero pose")
-            return False
-        return True
-
     def _operator_releases(self) -> bool:
         """Ask, in an interactive terminal, whether to turn torque off where the arm is."""
         if not sys.stdin.isatty():
@@ -789,3 +739,161 @@ class MakerFollower(Robot):
             finally:
                 self._start_position = None
                 self._connected = False
+
+
+class _RestWatch:
+    """Polls of an arm that show it staying at the folded zero pose.
+
+    A poll that doesn't show every arm joint fresh and within `REST_TOLERANCE_DEG` of the zero pose empties the
+    window, and no joint may move further than `_SETTLED_TRAVEL_RAD` between any two polls in it, whichever
+    joints replied in between. The arm is settled with `_SETTLED_SAMPLES` polls that each follow a new reply
+    from every arm joint, over at least `_SETTLED_WINDOW_S`.
+
+    The motors have no brakes, so torque may only go off where the arm stays on its own. The gripper isn't
+    checked: its light jaws don't move the arm when its torque goes off.
+    """
+
+    def __init__(self, arm: MakerFollower) -> None:
+        self.arm = arm
+        _, _, self._counts = arm.bus.sample()
+        self._window: list[tuple[float, np.ndarray, bool]] = []
+
+    @property
+    def settled(self) -> bool:
+        all_replied_at = [at for at, _, all_replied in self._window if all_replied]
+        return (
+            len(all_replied_at) >= _SETTLED_SAMPLES
+            and all_replied_at[-1] - all_replied_at[0] >= _SETTLED_WINDOW_S
+        )
+
+    def poll(self) -> None:
+        states, fresh, latest = self.arm.bus.sample()
+        now, position = time.monotonic(), states.position[:6].copy()
+        if not (fresh[:6].all() and _at_rest(position)):
+            self._window = []
+            return
+        all_replied = all(latest[name] > self._counts[name] for name in self.arm.bus.motor_names[:6])
+        if all_replied:
+            self._counts = latest
+            # After a gap longer than the control loop tolerates, the earlier polls no longer show where
+            # the arm has been.
+            all_replied_at = [at for at, _, replied in self._window if replied]
+            if all_replied_at and now - all_replied_at[-1] > self.arm.config.feedback_timeout_s:
+                self._window = []
+        self._window.append((now, position, all_replied))
+        # Drop the oldest polls until the rest lie within the travel allowed, so a drifting joint never
+        # fills the window.
+        while self._travel_exceeded([sample for _, sample, _ in self._window]):
+            self._window.pop(0)
+
+    def still_at_rest_once_stopped(self) -> bool:
+        """Whether the arm's last feedback, read after its control thread has stopped, still belongs to the
+        window: the thread's last cycle can run after the last poll, and see the arm move or command it."""
+        arm = self.arm
+        if arm.controller.faulted:
+            logger.warning(f"{arm} got a fault after it was verified at its folded zero pose")
+            return False
+        states, fresh, _ = arm.bus.sample()
+        position = states.position[:6]
+        if not (
+            self._window
+            and time.monotonic() - self._window[-1][0] <= arm.config.feedback_timeout_s
+            and fresh[:6].all()
+            and _at_rest(position)
+            and not self._travel_exceeded([*(sample for _, sample, _ in self._window), position])
+        ):
+            logger.warning(f"{arm} did not stay verified at its folded zero pose while its control stopped")
+            return False
+        return True
+
+    @staticmethod
+    def _travel_exceeded(positions: list[np.ndarray]) -> bool:
+        # Written so that a NaN position exceeds it.
+        return not np.all(np.ptp(positions, axis=0) <= _SETTLED_TRAVEL_RAD)
+
+
+def _at_rest(position: np.ndarray) -> bool:
+    # Written so that a NaN position isn't at rest.
+    return bool(np.all(np.abs(np.degrees(position)) <= REST_TOLERANCE_DEG))
+
+
+def _settled_watches(arms: Sequence[MakerFollower]) -> list[_RestWatch]:
+    """Poll the arms together every `_RETURN_PERIOD_S` until each is settled or has a fault latched, for
+    `_SETTLE_TIMEOUT_S` at most.
+
+    An arm that settles first is polled on while the others settle, so no arm goes unwatched before torque off.
+
+    Returns:
+        `list[_RestWatch]`: The watches of the arms settled at the last poll, without a fault.
+    """
+    watches = [_RestWatch(arm) for arm in arms]
+    deadline = time.monotonic() + _SETTLE_TIMEOUT_S
+    while True:
+        for watch in [watch for watch in watches if watch.arm.controller.faulted]:
+            logger.warning(f"{watch.arm} got a fault while it was verified at its folded zero pose")
+            watches.remove(watch)
+        if all(watch.settled for watch in watches):
+            return watches
+        if time.monotonic() > deadline:
+            for watch in [watch for watch in watches if not watch.settled]:
+                logger.warning(f"{watch.arm} is not verified still at its folded zero pose")
+                watches.remove(watch)
+            return watches
+        time.sleep(_RETURN_PERIOD_S)
+        for watch in watches:
+            watch.poll()
+
+
+def disconnect_arms(arms: Sequence[MakerFollower]) -> list[BaseException | None]:
+    """Disconnect connected Maker Arms as `MakerFollower.disconnect` describes, turning torque off only once
+    the control thread of every arm with torque on has stopped.
+
+    Arms that share a fault event answer each other's faults with a hold. While any of their threads runs, it
+    can latch a fault after another arm was found without one, so every arm returns to its start pose and is
+    verified at rest first, then all threads stop, and only then is each arm checked a last time and released.
+    If a thread doesn't stop, no arm is released. An arm that fails doesn't keep the others from disconnecting.
+
+    Args:
+        arms (`Sequence[MakerFollower]`):
+            The connected arms.
+
+    Returns:
+        `list[BaseException | None]`: For each arm, the error its `disconnect` raises, if any.
+    """
+    errors: list[BaseException | None] = [None] * len(arms)
+    reached = [False] * len(arms)
+    released = [False] * len(arms)
+    for i, arm in enumerate(arms):
+        try:
+            reached[i] = arm._return_to_start()
+        except BaseException as error:
+            errors[i] = arm._close_after(error)
+    pending = [i for i in range(len(arms)) if errors[i] is None]
+    try:
+        watches = _settled_watches([arms[i] for i in pending if arms[i].bus.enabled and reached[i]])
+        all_stopped = True
+        for i in pending:
+            if not arms[i].bus.enabled:
+                continue
+            try:
+                arms[i].controller.stop_thread()
+            except Exception as error:
+                all_stopped = False
+                errors[i] = arms[i]._close_after(error)
+        pending = [i for i in pending if errors[i] is None]
+        settled = [watch.arm for watch in watches if all_stopped and watch.still_at_rest_once_stopped()]
+        for i in pending:
+            released[i] = not arms[i].bus.enabled or any(arm is arms[i] for arm in settled)
+            if not all_stopped and not released[i]:
+                logger.warning(f"{arms[i]} keeps holding: the control thread of another arm did not stop")
+    except BaseException as error:
+        for i in pending:
+            if errors[i] is None:
+                errors[i] = arms[i]._close_after(error)
+        return errors
+    for i in pending:
+        try:
+            arms[i]._finish_disconnect(reached[i], released[i])
+        except BaseException as error:
+            errors[i] = error
+    return errors
