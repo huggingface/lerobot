@@ -26,6 +26,7 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 pytest.importorskip("deepdiff", reason="deepdiff is required (install lerobot[hardware])")
 
 from lerobot.configs.dataset import DatasetRecordConfig
+from lerobot.datasets import LeRobotDataset
 from lerobot.processor import make_default_processors, make_default_teleop_action_processor
 from lerobot.processor.keyboard_base_processor import KeyboardToBaseActionProcessorStep
 from lerobot.robots import Robot, make_robot_from_config
@@ -34,7 +35,7 @@ from lerobot.scripts.lerobot_calibrate import CalibrateConfig, calibrate
 from lerobot.scripts.lerobot_record import RecordConfig, record, record_loop
 from lerobot.scripts.lerobot_replay import DatasetReplayConfig, ReplayConfig, replay
 from lerobot.scripts.lerobot_teleoperate import TeleoperateConfig, teleoperate
-from lerobot.teleoperators import Teleoperator
+from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
 from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
 from lerobot.teleoperators.so_leader import SO100Leader
@@ -438,3 +439,87 @@ def test_record_loop_can_record_clamped_robot_actions(record_sent_action: bool, 
     )
     dataset.add_frame.assert_called_once()
     assert dataset.add_frame.call_args.args[0]["action"].tolist() == [expected]
+
+
+def test_record_disconnects_devices_when_finalize_raises(tmp_path):
+    robot_cfg = MockRobotConfig()
+    teleop_cfg = MockTeleopConfig()
+    robot = make_robot_from_config(robot_cfg)
+    teleop = make_teleoperator_from_config(teleop_cfg)
+    listener = Mock()
+    events = {"exit_early": False, "rerecord_episode": False, "stop_recording": False}
+
+    cfg = RecordConfig(
+        robot=robot_cfg,
+        teleop=teleop_cfg,
+        dataset=DatasetRecordConfig(
+            repo_id=DUMMY_REPO_ID,
+            single_task="Dummy task",
+            root=tmp_path / "record_finalize_err",
+            num_episodes=1,
+            episode_time_s=0.1,
+            reset_time_s=0,
+            push_to_hub=True,
+        ),
+        play_sounds=False,
+    )
+
+    with (
+        patch("lerobot.scripts.lerobot_record.make_robot_from_config", return_value=robot),
+        patch("lerobot.scripts.lerobot_record.make_teleoperator_from_config", return_value=teleop),
+        patch("lerobot.scripts.lerobot_record.init_keyboard_listener", return_value=(listener, events)),
+        patch.object(LeRobotDataset, "finalize", side_effect=RuntimeError("disk full")),
+        patch.object(LeRobotDataset, "push_to_hub") as mock_push,
+    ):
+        with pytest.raises(RuntimeError, match="disk full"):
+            record(cfg)
+
+    assert not robot.is_connected
+    assert not teleop.is_connected
+    listener.stop.assert_called_once()
+    mock_push.assert_not_called()
+
+
+def test_record_finalizes_empty_dataset_when_connect_fails(tmp_path):
+    robot_cfg = MockRobotConfig()
+    teleop_cfg = MockTeleopConfig()
+    robot = make_robot_from_config(robot_cfg)
+    teleop = make_teleoperator_from_config(teleop_cfg)
+
+    created: list[LeRobotDataset] = []
+    orig_create = LeRobotDataset.create
+
+    def _capture_create(*args, **kwargs):
+        ds = orig_create(*args, **kwargs)
+        created.append(ds)
+        return ds
+
+    cfg = RecordConfig(
+        robot=robot_cfg,
+        teleop=teleop_cfg,
+        dataset=DatasetRecordConfig(
+            repo_id=DUMMY_REPO_ID,
+            single_task="Dummy task",
+            root=tmp_path / "record_empty_err",
+            num_episodes=1,
+            episode_time_s=0.1,
+            reset_time_s=0,
+            push_to_hub=False,
+        ),
+        play_sounds=False,
+    )
+
+    with (
+        patch("lerobot.scripts.lerobot_record.make_robot_from_config", return_value=robot),
+        patch("lerobot.scripts.lerobot_record.make_teleoperator_from_config", return_value=teleop),
+        patch.object(robot, "connect", side_effect=RuntimeError("connect failed")),
+        patch.object(LeRobotDataset, "create", side_effect=_capture_create),
+    ):
+        with pytest.raises(RuntimeError, match="connect failed"):
+            record(cfg)
+
+    assert len(created) == 1
+    assert len(created[0]) == 0
+    assert created[0]._is_finalized
+    assert not robot.is_connected
+    assert not teleop.is_connected
