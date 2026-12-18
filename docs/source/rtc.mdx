@@ -1,5 +1,7 @@
 # Real-Time Chunking (RTC)
 
+Use Real-Time Chunking (RTC) when a large policy, such as π₀, π₀.₅ or SmolVLA, makes the robot pause or jerk between chunks of actions: add `--inference.type=rtc` to your `lerobot-rollout` command.
+
 Real-Time Chunking (RTC) allows large, flow-matching based robotic policies, such as [Pi0](./pi0), [Pi0.5](./pi05), and [SmolVLA](./smolvla), to produce smooth, continuous, and reactive motion despite having high inference latency. LeRobot provides the original inference-time guided mode and, for compatible Pi05 checkpoints, training-time action conditioning with cheap hard-prefix inference.
 
 These policies generate chunks of future actions (e.g., 50 steps at a time) instead of single actions.
