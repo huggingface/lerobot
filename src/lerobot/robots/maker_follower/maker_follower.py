@@ -54,6 +54,7 @@ from .config_maker_follower import (
     JOINT_NAMES,
     MAKER_FEATURE_NAMES,
     MOTOR_NAMES,
+    REST_TOLERANCE_DEG,
     MakerFollowerConfig,
     MakerFollowerRobotConfig,
 )
@@ -67,11 +68,11 @@ _GRAVITY_MODEL_REMOTE_PATH = "maker/v1/maker_arm.urdf"
 _GRAVITY_LIMITS_NM = np.array([0.5, 15.0, 7.5, 2.0, 0.5, 0.5])
 _GRAVITY_RAMP_S = 0.5
 _GRAVITY_RAMP_STEP_S = 0.05  # the most one cycle advances the ease-in, so a pause never skips it
-_JOINT_LIMITS = np.radians(JOINT_LIMITS_DEG)
-# The controller also accepts the zero pose, just past three limits, so it holds a freshly connected arm
-# where it is; actions stay within the limits.
-_CONTROL_LIMITS = np.column_stack(
-    [np.minimum(_JOINT_LIMITS[:, 0], 0.0), np.maximum(_JOINT_LIMITS[:, 1], 0.0)]
+# The zero pose, where the arm rests on the stops of shoulder_lift and elbow_flex, lies just past their limits.
+# The range of the controller and of actions reaches it, so a connected arm is held where it is and an action
+# of zeros keeps it there instead of stepping both joints off their stops.
+_JOINT_LIMITS = np.column_stack(
+    [np.minimum(np.radians(JOINT_LIMITS_DEG)[:, 0], 0.0), np.maximum(np.radians(JOINT_LIMITS_DEG)[:, 1], 0.0)]
 )
 _GRIPPER_CLOSED, _GRIPPER_OPEN = math.radians(GRIPPER_CLOSED_DEG), math.radians(GRIPPER_OPEN_DEG)
 _GRIPPER_ACTION_MIN = GRIPPER_LIMIT_DEG / GRIPPER_OPEN_DEG  # the opening at the closing limit
@@ -81,15 +82,15 @@ _GRIPPER_FINGER_STROKE_M = 2 * 0.0524125
 _RETURN_TOLERANCE_RAD = math.radians(5.0)
 _RETURN_MARGIN_S = 2.0
 _RETURN_PERIOD_S = 0.02
-# Torque goes off on disconnect only after this many consecutive fresh, still samples at the folded zero pose,
-# within this time.
+# Torque goes off on disconnect only after consecutive fresh samples at the folded zero pose, at least this many
+# over at least this long, between which no joint moved further than this, all within the timeout. Stillness is
+# judged from the positions: the motors' 12-bit velocity feedback reads up to 12 degrees per second on an arm
+# that doesn't move, while their position feedback is steady to 0.02 degrees.
 _SETTLED_SAMPLES = 5
-_SETTLED_SPEED_RAD_S = math.radians(2.0)
+_SETTLED_WINDOW_S = 0.3
+_SETTLED_TRAVEL_RAD = math.radians(0.3)
 _SETTLE_TIMEOUT_S = 2.0
 _HOLD_ATTEMPTS = 3
-# How close to the zero pose, the folded rest, the arm must be for torque to go off. A shoulder released further
-# up can tip back past its balance point.
-_REST_TOLERANCE_DEG = 5.0
 # Whether the Maker Arm keeps holding when torque can't be turned off safely: after a fault, and when
 # disconnecting can't verify the return to the start pose (unless the operator types RELEASE). `False` turns
 # torque off instead, and the arm drops.
@@ -107,7 +108,7 @@ def maker_arm_params(config: MakerFollowerConfig) -> MitArmParams:
         `MitArmParams`: Joint settings in radians.
     """
     return MitArmParams(
-        joint_limits=_CONTROL_LIMITS,
+        joint_limits=_JOINT_LIMITS,
         kp=np.asarray(config.kp, dtype=float),
         kd=np.asarray(config.kd, dtype=float),
         max_joint_speed=math.radians(config.max_joint_speed_deg_s),
@@ -442,6 +443,11 @@ class MakerFollower(Robot):
         self._gravity_level, self._gravity_at = 0.0, None
         self.controller.start()
         self._start_position = self.controller.latest().position
+        if np.any(np.abs(np.degrees(self._start_position[:6])) > REST_TOLERANCE_DEG):
+            logger.warning(
+                f"{self} got torque further than {REST_TOLERANCE_DEG:g} degrees from its zero pose: disconnecting "
+                "will leave it holding there with torque on, until motor power is cut."
+            )
 
     @check_if_already_connected
     def connect_bus(self) -> None:
@@ -542,6 +548,9 @@ class MakerFollower(Robot):
 
         Otherwise, with `HOLD_WHEN_UNSAFE`, the arm is held stiff at its measured pose and keeps holding after CAN
         closes: at its start pose without asking, elsewhere unless the operator types RELEASE at the prompt.
+
+        Raises:
+            RuntimeError: If the arm is left holding with torque on; CAN and the cameras are closed first.
         """
         try:
             reached = self._return_to_start()
@@ -554,10 +563,10 @@ class MakerFollower(Robot):
             if reached or not self._operator_releases():
                 self._close(release=False)
                 where = "at its start pose " if reached else ""
-                logger.error(
-                    f"{self} is still holding {where}with torque on. Support it, then cut motor power."
+                raise RuntimeError(
+                    f"{self} is disconnected but still holding {where}with torque on, and its motors have no "
+                    "timeout. Support it, then cut motor power."
                 )
-                return
         self._close()
         logger.info(f"{self} disconnected.")
 
@@ -656,16 +665,19 @@ class MakerFollower(Robot):
         return True
 
     def _verified_at_rest(self) -> bool:
-        """Whether `_SETTLED_SAMPLES` snapshots, each after a new reply from every arm joint, show the joints fresh,
-        still and within `_REST_TOLERANCE_DEG` of the folded zero pose.
+        """Whether the arm stays at the folded zero pose: consecutive snapshots, each after a new reply from
+        every arm joint, that show the joints fresh and within `REST_TOLERANCE_DEG` of it, at least
+        `_SETTLED_SAMPLES` of them over at least `_SETTLED_WINDOW_S`, between which no joint moved further than
+        `_SETTLED_TRAVEL_RAD`.
 
         The motors have no brakes, so torque may only go off where the arm stays on its own. The gripper isn't
         checked: its light jaws don't move the arm when its torque goes off.
         """
         joints = self.bus.motor_names[:6]
         _, _, counts = self.bus.sample()
-        good, deadline = 0, time.monotonic() + _SETTLE_TIMEOUT_S
-        while good < _SETTLED_SAMPLES:
+        deadline = time.monotonic() + _SETTLE_TIMEOUT_S
+        window: list[tuple[float, np.ndarray]] = []
+        while len(window) < _SETTLED_SAMPLES or window[-1][0] - window[0][0] < _SETTLED_WINDOW_S:
             if time.monotonic() > deadline:
                 logger.warning(f"{self} is not verified still at its folded zero pose")
                 return False
@@ -674,9 +686,20 @@ class MakerFollower(Robot):
             if any(latest[name] <= counts[name] for name in joints):
                 continue
             counts = latest
-            still = np.all(np.abs(states.velocity[:6]) <= _SETTLED_SPEED_RAD_S)
-            near = np.all(np.abs(np.degrees(states.position[:6])) <= _REST_TOLERANCE_DEG)
-            good = good + 1 if fresh[:6].all() and still and near else 0
+            now, position = time.monotonic(), states.position[:6].copy()
+            # Written so that a NaN position isn't at rest.
+            at_rest = fresh[:6].all() and np.all(np.abs(np.degrees(position)) <= REST_TOLERANCE_DEG)
+            # After a gap longer than the control loop tolerates, the earlier samples no longer show where the
+            # arm has been.
+            if not at_rest or (window and now - window[-1][0] > self.config.feedback_timeout_s):
+                window = []
+            if not at_rest:
+                continue
+            window.append((now, position))
+            # Drop the oldest samples until the rest lie within the travel allowed, so a drifting joint never
+            # fills the window.
+            while np.any(np.ptp([sample for _, sample in window], axis=0) > _SETTLED_TRAVEL_RAD):
+                window.pop(0)
         return True
 
     def _operator_releases(self) -> bool:

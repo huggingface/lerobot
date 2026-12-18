@@ -188,7 +188,8 @@ class MakerMotorsBus:
         with self._lock:
             self.has_parameters = {}
             try:
-                # Which firmware each RS02 runs, and so its model, is only known once it has answered.
+                # Which firmware each RS02 runs, and so its model, is only known once it has answered. The second
+                # pass doesn't wait again for the run mode of the motors that didn't report it in the first.
                 for _ in range(2):
                     models = self._models()
                     self._open(models)
@@ -231,7 +232,10 @@ class MakerMotorsBus:
             self.motors[name] = self.motorbridge_controller.add_robstride_mit_motor(motor_id, HOST_ID, model)
 
     def _check_motors(self) -> None:
-        run_modes = {name: self._read_run_mode(name) for name in self.motor_names}
+        run_modes = {
+            name: None if self.has_parameters.get(name) is False else self._read_run_mode(name)
+            for name in self.motor_names
+        }
         self.has_parameters = {name: mode is not None for name, mode in run_modes.items()}
         for name, motor_id in self.motor_ids.items():
             if run_modes[name] not in (None, _RUN_MODE_MIT):

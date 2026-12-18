@@ -41,6 +41,9 @@ JOINT_LIMITS_DEG = (
 GRIPPER_CLOSED_DEG = 0.0
 GRIPPER_LIMIT_DEG = -2.5
 GRIPPER_OPEN_DEG = -96.0
+# How close to the zero pose, the folded rest, the arm must be for torque to go off on disconnect. A shoulder
+# released further up can tip back past its balance point.
+REST_TOLERANCE_DEG = 5.0
 # Position ranges, in radians, an RS02 motor's firmware may map: ±12.5 up to firmware 0.2.2.11, ±12.57 after.
 RS02_POSITION_RANGES_RAD = (12.5, 12.57)
 
@@ -51,7 +54,7 @@ class MakerFollowerConfig:
 
     port: str
     initial_position_deg: list[float] | None = field(default_factory=lambda: [0.0] * 6)
-    initial_tolerance_deg: float = 11.5
+    initial_tolerance_deg: float = REST_TOLERANCE_DEG
     kp: list[float] = field(default_factory=lambda: [60.0, 150.0, 90.0, 30.0, 30.0, 30.0])
     kd: list[float] = field(default_factory=lambda: [4.0, 4.5, 3.0, 2.0, 2.0, 2.0])
     gripper_kp: float = 20.0
@@ -148,8 +151,9 @@ class MakerFollowerRobotConfig(RobotConfig, MakerFollowerConfig):
             Position, in degrees, the arm must be in before torque is enabled; the arm isn't moved there.
             Zeros are the zero pose, folded against the base; `None` skips this check. Disconnecting turns torque
             off on its own only after a start within 5 degrees of the zero pose, whatever this is.
-        initial_tolerance_deg (`float`, *optional*, defaults to 11.5):
-            Allowed distance from `initial_position_deg`, in degrees.
+        initial_tolerance_deg (`float`, *optional*, defaults to 5.0):
+            Allowed distance from `initial_position_deg`, in degrees. The default is the distance from the zero
+            pose within which disconnecting turns torque off; an arm started further away is left holding.
         kp (`list[float]`, *optional*):
             MIT position gains of the six arm joints, from the maker-arm SDK.
         kd (`list[float]`, *optional*):

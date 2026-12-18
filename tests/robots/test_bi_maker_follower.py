@@ -14,14 +14,17 @@
 
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 from lerobot.robots.bi_maker_follower import BiMakerFollower, BiMakerFollowerConfig
-from lerobot.robots.maker_follower import MakerFollowerConfig
+from lerobot.robots.maker_follower import MakerFollowerConfig, maker_follower as maker_module
+from lerobot.robots.maker_follower.config_maker_follower import MOTOR_NAMES
 from tests.mocks.mock_maker import (
     make_ready,
     mock_bus,
     mock_hardware as mock_arm_hardware,
+    raw_states,
     without_hardware_packages,
 )
 
@@ -183,6 +186,55 @@ def test_failed_second_arm_connection_releases_the_first(robot, monkeypatch):
     robot.disconnect()
     robot.connect()  # and after a disconnect
     robot.disconnect()
+
+
+class FakeClock:
+    """Stands in for `time` in the follower, so that waiting for an arm to settle takes no real time and the
+    other arm's mocked controller state doesn't go stale."""
+
+    now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def test_an_arm_left_holding_does_not_stop_the_other_from_disconnecting(robot, monkeypatch):
+    """The left arm can't be released and says so; the right arm still returns, turns torque off and closes."""
+    monkeypatch.setattr(maker_module, "time", FakeClock())
+    ready(robot)
+    for arm in robot.arms.values():
+        arm.bus = arm.controller._bus = mock_bus()
+        arm.bus.enabled = True
+        counts = iter(range(1, 10_000))
+        arm.bus.sample.side_effect = lambda counts=counts: (
+            raw_states(),
+            np.ones(7, dtype=bool),
+            dict.fromkeys(MOTOR_NAMES, next(counts)),
+        )
+    robot.left_arm.bus.sample.side_effect = None  # no new replies from the left arm: not verified at rest
+    with pytest.raises(RuntimeError, match="test_left MakerFollower is disconnected but still holding"):
+        robot.disconnect()
+    robot.left_arm.bus.disconnect.assert_called_once_with(release=False)
+    robot.right_arm.bus.disconnect.assert_called_once_with(release=True)
+    assert not robot.is_connected and not any(arm.is_connected for arm in robot.arms.values())
+
+
+def test_both_arms_left_holding_report_the_first(robot, monkeypatch, caplog):
+    monkeypatch.setattr(maker_module, "time", FakeClock())
+    ready(robot)
+    for arm in robot.arms.values():
+        arm.bus = arm.controller._bus = mock_bus()
+        arm.bus.enabled = True
+    with pytest.raises(RuntimeError, match="test_left MakerFollower is disconnected but still holding"):
+        robot.disconnect()
+    assert "Failed to disconnect the right Maker Arm" in caplog.text
+    assert "test_right MakerFollower is disconnected but still holding at its start pose" in caplog.text
+    for arm in robot.arms.values():
+        arm.bus.disconnect.assert_called_once_with(release=False)
+        assert not arm.is_connected
 
 
 def test_partial_disconnect_can_be_retried(robot):

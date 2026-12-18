@@ -14,6 +14,7 @@
 
 import logging
 import math
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -106,7 +107,7 @@ def test_arm_params_come_from_the_sdk_profile(robot):
     arm = robot_module.maker_arm_params(robot.config)
     np.testing.assert_allclose(arm.kp, [60, 150, 90, 30, 30, 30])
     np.testing.assert_allclose(arm.kd, [4, 4.5, 3, 2, 2, 2])
-    # The controller accepts the zero pose, just past these limits, so it holds a freshly zeroed arm there.
+    # The range reaches the zero pose, just past these limits, so a freshly zeroed arm is held there.
     np.testing.assert_allclose(np.degrees(arm.joint_limits[1:3]), [[-175.3, 0], [0, 236.1]])
     assert arm.coulomb_friction.tolist() == [0.0] * 6  # friction compensation is off by default
 
@@ -183,11 +184,23 @@ def test_actions_are_converted_and_clipped_to_the_limits(robot, use_degrees):
     action["shoulder_pan.pos"] = math.degrees(0.2) if use_degrees else 0.2
     action["wrist_flex.pos"] = 1000.0
     sent = robot.send_action(action)
-    lift, elbow, wrist = math.radians(-3.2), math.radians(2.8), math.radians(104.0)  # zero is past two limits
+    wrist = math.radians(104.0)
     gripper = 2.5 / 96  # the gripper's closing limit
-    np.testing.assert_allclose(robot.controller._target, [0.2, lift, elbow, wrist, 0, 0, gripper])
+    # shoulder_lift and elbow_flex keep the zero pose, just past their limits.
+    np.testing.assert_allclose(robot.controller._target, [0.2, 0, 0, wrist, 0, 0, gripper])
     assert sent["gripper.pos"] == pytest.approx(gripper * 100 if use_degrees else gripper)
-    assert sent["shoulder_lift.pos"] == pytest.approx(-3.2 if use_degrees else lift)
+    assert sent["wrist_flex.pos"] == pytest.approx(104.0 if use_degrees else wrist)
+    assert (sent["shoulder_lift.pos"], sent["elbow_flex.pos"]) == (0.0, 0.0)
+
+
+def test_actions_past_the_zero_pose_are_clipped_to_it(robot):
+    action = ready(robot)
+    action["shoulder_lift.pos"], action["elbow_flex.pos"] = 4.0, -4.0
+    sent = robot.send_action(action)
+    assert (sent["shoulder_lift.pos"], sent["elbow_flex.pos"]) == (0.0, 0.0)
+    action["shoulder_lift.pos"], action["elbow_flex.pos"] = -200.0, 300.0
+    sent = robot.send_action(action)
+    assert (sent["shoulder_lift.pos"], sent["elbow_flex.pos"]) == pytest.approx((-175.3, 236.1))
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
@@ -293,6 +306,29 @@ def test_initial_position_check_names_the_far_joints(robot, monkeypatch):
     robot.bus.disconnect.assert_called_once()
 
 
+def test_default_start_tolerance_is_the_release_tolerance(robot, monkeypatch):
+    """An arm that connects with the defaults is close enough to its zero pose for disconnect to release it."""
+    assert robot.config.initial_tolerance_deg == robot_module.REST_TOLERANCE_DEG == 5.0
+    mock_hardware(robot, monkeypatch)
+    states = raw_states()
+    states.position[2] = math.radians(6.0)
+    robot.bus.read_states.return_value = states
+    with pytest.raises(ValueError, match=r"elbow_flex at 6.0"):
+        robot.connect()
+    robot.bus.enable_torque_at.assert_not_called()
+
+
+@pytest.mark.parametrize(("elbow_deg", "warns"), [(4.0, False), (10.7, True)])
+def test_a_start_outside_the_release_tolerance_warns(tmp_path, monkeypatch, caplog, elbow_deg, warns):
+    robot = make_robot(tmp_path, initial_tolerance_deg=11.5)
+    mock_hardware(robot, monkeypatch)
+    states = raw_states()
+    states.position[2] = math.radians(elbow_deg)
+    robot.bus.read_states.return_value = states
+    robot.connect()
+    assert ("disconnecting will leave it holding" in caplog.text) == warns
+
+
 class FakeClock:
     now = 0.0
 
@@ -303,13 +339,21 @@ class FakeClock:
         self.now += seconds
 
 
-def returning_controller(robot, monkeypatch, *, follows=True, velocity=0.0):
+# Standard deviation of each arm joint's velocity feedback, in degrees per second, measured on a Maker Arm that
+# didn't move; the RS02 joints read up to 12.
+VELOCITY_NOISE_DEG_S = (1.98, 4.43, 5.58, 1.84, 2.16, 1.91)
+POSITION_NOISE_DEG = 0.02
+
+
+def returning_controller(robot, monkeypatch, *, follows=True, drift_deg_s=0.0, noisy=False):
     """Make the running controller's measured position jump to each target, or stay put; return the targets.
 
     The return runs on a fake clock, while the controller's own health check sees no time pass. Every state read
-    is a fresh measurement, with joint speed `velocity`.
+    is a fresh measurement. Once at rest, elbow_flex drifts at `drift_deg_s`; `noisy` adds the feedback noise of a
+    real arm that doesn't move.
     """
     targets, reads = [], iter(range(1, 10_000))
+    clock, rng = FakeClock(), np.random.default_rng(0)
 
     def set_target(target):
         targets.append(target.copy())
@@ -318,13 +362,19 @@ def returning_controller(robot, monkeypatch, *, follows=True, velocity=0.0):
 
     def sample():
         state = robot.controller.state
-        states = mit_control.MotorStates(state.position.copy(), np.full(7, velocity), state.torque.copy())
+        position, velocity = state.position.copy(), np.zeros(7)
+        position[2] += math.radians(drift_deg_s) * clock.now
+        velocity[2] = math.radians(drift_deg_s)
+        if noisy:
+            position[:6] += np.radians(rng.uniform(-POSITION_NOISE_DEG, POSITION_NOISE_DEG, 6))
+            velocity[:6] += np.radians(rng.normal(0.0, VELOCITY_NOISE_DEG_S))
+        states = mit_control.MotorStates(position, velocity, state.torque.copy())
         return states, np.ones(7, dtype=bool), dict.fromkeys(MOTOR_NAMES, next(reads))
 
     robot.controller.set_target = set_target
     if isinstance(robot.bus, MagicMock):
         robot.bus.sample.side_effect = sample
-    monkeypatch.setattr(robot_module, "time", FakeClock())
+    monkeypatch.setattr(robot_module, "time", clock)
     return targets
 
 
@@ -369,8 +419,15 @@ def test_return_is_speed_limited(robot, monkeypatch):
     assert targets[-1] == 0.0
 
 
+def disconnect_held(robot, where=""):
+    """Disconnect an arm that can't be released: it reports that it is left holding."""
+    with pytest.raises(RuntimeError, match=f"still holding {where}with torque on") as error:
+        robot.disconnect()
+    assert "cut motor power" in str(error.value)
+
+
 def assert_held(robot, bus, caplog, reason):
-    assert reason in caplog.text and "still holding" in caplog.text
+    assert reason in caplog.text
     bus.read_each.assert_called()  # a stiff hold at the measured pose
     bus.disconnect.assert_called_once_with(release=False)
     bus.disable_torque.assert_not_called()
@@ -381,7 +438,7 @@ def test_blocked_return_keeps_holding(robot, monkeypatch, caplog):
     bus = energized(robot)
     robot.controller.state = state_at([0, 0, 1.0, 0, 0, 0, 0])
     returning_controller(robot, monkeypatch, follows=False)
-    robot.disconnect()
+    disconnect_held(robot)
     assert_held(robot, bus, caplog, "did not reach its start pose")
 
 
@@ -389,16 +446,114 @@ def test_arm_blocked_6_degrees_from_zero_keeps_holding(robot, monkeypatch, caplo
     bus = energized(robot)
     robot.controller.state = state_at([0, 0, math.radians(6), 0, 0, 0, 0])
     returning_controller(robot, monkeypatch, follows=False)
-    robot.disconnect()
+    disconnect_held(robot)
     assert_held(robot, bus, caplog, "did not reach its start pose")
 
 
-def test_moving_arm_keeps_holding_at_its_start(robot, monkeypatch, caplog):
-    bus = energized(robot)
-    returning_controller(robot, monkeypatch, velocity=math.radians(30))  # crossing the zero pose
+@pytest.mark.parametrize("seed", range(20))
+def test_velocity_feedback_noise_on_a_still_arm_does_not_block_torque_off(robot, monkeypatch, caplog, seed):
+    bus = energized(robot, REST)
+    returning_controller(robot, monkeypatch, noisy=True)
+    noise = np.random.default_rng(seed)
+    sample = bus.sample.side_effect
+
+    def noisy_sample():
+        states, fresh, counts = sample()
+        states.velocity[:6] = np.radians(noise.normal(0.0, VELOCITY_NOISE_DEG_S))
+        states.velocity[2] = math.radians(noise.choice([-12.0, 12.0]))  # elbow_flex at its 95th percentile
+        return states, fresh, counts
+
+    bus.sample.side_effect = noisy_sample
     robot.disconnect()
+    bus.disconnect.assert_called_once_with(release=True)
+    assert "not verified" not in caplog.text and not robot.is_connected
+
+
+def test_torque_goes_off_only_after_the_settle_window(robot, monkeypatch):
+    bus = energized(robot)
+    returning_controller(robot, monkeypatch)
+    clock = robot_module.time
+    bus.disconnect.side_effect = lambda release: setattr(clock, "released_at", clock.now)
+    robot.disconnect()
+    assert bus.sample.call_count >= robot_module._SETTLED_SAMPLES
+    # The return is done after one period; the arm is then watched for the whole window.
+    assert clock.released_at >= robot_module._SETTLED_WINDOW_S
+    assert clock.released_at < robot_module._SETTLE_TIMEOUT_S
+
+
+@pytest.mark.parametrize("drift_deg_s", [1.5, -1.5, 5.0, 30.0, -30.0])
+@pytest.mark.parametrize("noisy", [False, True])
+def test_moving_arm_keeps_holding_at_its_start(robot, monkeypatch, caplog, drift_deg_s, noisy):
+    """A joint that moves near the zero pose, even slower than the velocity feedback can show, isn't released."""
+    bus = energized(robot)
+    returning_controller(robot, monkeypatch, drift_deg_s=drift_deg_s, noisy=noisy)
+    disconnect_held(robot, "at its start pose ")
     assert_held(robot, bus, caplog, "not verified still")
-    assert "holding at its start pose" in caplog.text
+
+
+def test_an_arm_that_comes_to_rest_is_released(robot, monkeypatch):
+    bus = energized(robot)
+    returning_controller(robot, monkeypatch)
+    clock, sample = robot_module.time, bus.sample.side_effect
+    stops_at = 0.8
+
+    def settling_sample():
+        states, fresh, counts = sample()
+        states.position[2] = math.radians(3.0 * max(0.0, 1 - clock.now / stops_at))
+        return states, fresh, counts
+
+    bus.sample.side_effect = settling_sample
+    bus.disconnect.side_effect = lambda release: setattr(clock, "released_at", clock.now)
+    robot.disconnect()
+    bus.disconnect.assert_called_once_with(release=True)
+    assert clock.released_at >= stops_at + robot_module._SETTLED_WINDOW_S - 0.1
+
+
+def test_a_gap_in_the_replies_restarts_the_settle_window(robot, monkeypatch, caplog):
+    """Samples from before a gap longer than the feedback timeout don't count: the arm may have moved since."""
+    bus = energized(robot)
+    returning_controller(robot, monkeypatch)
+    clock, sample = robot_module.time, bus.sample.side_effect
+    last = {}
+
+    def gappy_sample():
+        # Replies arrive for 0.2 s, stop for 0.4 s, and so on: never for a whole window.
+        if clock.now % 0.6 < 0.2 or not last:
+            last["sample"] = sample()
+        return last["sample"]
+
+    bus.sample.side_effect = gappy_sample
+    disconnect_held(robot, "at its start pose ")
+    assert_held(robot, bus, caplog, "not verified still")
+
+
+@pytest.mark.parametrize("flaw", ["stale", "nan"])
+def test_a_joint_without_a_usable_reading_is_not_released(robot, monkeypatch, caplog, flaw):
+    bus = energized(robot)
+    returning_controller(robot, monkeypatch)
+    sample = bus.sample.side_effect
+
+    def flawed_sample():
+        states, fresh, counts = sample()
+        if flaw == "stale":
+            fresh[3] = False  # too old, faulted or without torque
+        else:
+            states.position[3] = float("nan")
+        return states, fresh, counts
+
+    bus.sample.side_effect = flawed_sample
+    disconnect_held(robot, "at its start pose ")
+    assert_held(robot, bus, caplog, "not verified still")
+
+
+def test_an_arm_held_outside_the_rest_tolerance_is_not_released(robot, monkeypatch, caplog):
+    """Still, and within the return tolerance of its start pose, but further than 5 degrees from zero."""
+    bus = energized(robot, REST)
+    robot.controller.state = state_at([0, 0, math.radians(5.5), 0, 0, 0, 0])
+    returning_controller(robot, monkeypatch, follows=False)
+    robot.config.return_speed_deg_s = None
+    disconnect_held(robot, "at its start pose ")
+    assert_held(robot, bus, caplog, "not verified still")
 
 
 HOVER = [0, -0.26, 0.41, 0, 0, 0, 0]
@@ -414,10 +569,9 @@ def test_arm_not_started_at_rest_returns_there_and_holds(tmp_path, monkeypatch, 
     bus = energized(robot, start)
     robot.controller.state = state_at([0.2, -0.4, 0.6, 0, 0, 0, 0])
     targets = returning_controller(robot, monkeypatch)
-    robot.disconnect()
+    disconnect_held(robot, "at its start pose ")
     np.testing.assert_allclose(targets[-1][:6], start[:6])
     assert_held(robot, bus, caplog, "not verified still at its folded zero pose")
-    assert "holding at its start pose" in caplog.text
 
 
 def test_the_arm_is_held_before_the_release_prompt(robot, monkeypatch):
@@ -451,7 +605,7 @@ def test_interrupted_return_holds_and_closes_can(robot, monkeypatch):
 def test_faulted_controller_keeps_holding(robot, caplog):
     bus = energized(robot)
     robot.controller.fault_event.set()
-    robot.disconnect()
+    disconnect_held(robot)
     assert "control stopped" in caplog.text
     bus.disconnect.assert_called_once_with(release=False)
 
@@ -482,7 +636,7 @@ def test_settling_needs_a_new_reply_from_every_motor(robot, monkeypatch, caplog)
         np.ones(7, dtype=bool),
         dict.fromkeys(MOTOR_NAMES, 7),
     )  # cached only
-    robot.disconnect()
+    disconnect_held(robot, "at its start pose ")
     assert_held(robot, bus, caplog, "not verified still")
 
 
@@ -492,7 +646,10 @@ def test_without_a_return_torque_goes_off_only_at_rest(tmp_path, monkeypatch, me
     bus = energized(robot, REST)
     robot.controller.state = state_at(measured)
     targets = returning_controller(robot, monkeypatch)
-    robot.disconnect()
+    if released:
+        robot.disconnect()
+    else:
+        disconnect_held(robot)
     assert targets == []
     bus.disconnect.assert_called_once_with(release=released)
 
@@ -821,6 +978,45 @@ def test_legacy_rs02_firmware_is_opened_with_the_model_of_its_position_range(
     assert not fake.frames(kind="mit") and not fake.frames(kind="enable")
     bus.enable_torque_at(np.zeros(7))
     assert all(fake.enabled())
+
+
+def test_a_legacy_arm_waits_for_each_run_mode_once(monkeypatch):
+    """The bus reopens with the ±12.5 rad model; the motors that didn't report their run mode aren't asked again,
+    and are still checked for the replies of firmware that can't."""
+    fake = FakeMotorBridge()
+    for name in MOTOR_NAMES:
+        fake.make_legacy(name)
+    use_fake_bridge(monkeypatch, fake)
+    bus = new_bus(rs02_position_range_rad=12.5)
+    bus.connect()
+    assert len(fake.added) == 14
+    assert [len(fake.frames(name, "run_mode")) for name in MOTOR_NAMES] == [2] * 7
+    assert [len(fake.frames(name, "fault_query")) for name in MOTOR_NAMES] == [2] * 7
+    assert bus.legacy_motors == list(MOTOR_NAMES)
+    fake.sent.clear()
+    bus.connect()  # a new connection asks again
+    assert [len(fake.frames(name, "run_mode")) for name in MOTOR_NAMES] == [2] * 7
+
+
+def test_a_motor_that_stops_answering_like_legacy_firmware_is_refused_after_the_reopen(monkeypatch):
+    fake = use_fake_bridge(monkeypatch)
+    fake.make_legacy("elbow_flex")
+    bus = new_bus(rs02_position_range_rad=12.5)
+    opens = []
+    check = bus._check_motors
+
+    def check_motors():
+        opens.append(len(fake.added))
+        if len(opens) == 2:
+            fake.legacy_fault_format.discard("elbow_flex")
+        check()
+
+    monkeypatch.setattr(bus, "_check_motors", check_motors)
+    with pytest.raises(
+        ConnectionError, match="motor 3 did not answer the run mode read, but its other replies"
+    ):
+        bus.connect()
+    assert fake.closed and not fake.frames(kind="enable")
 
 
 def test_legacy_rs02_firmware_needs_its_position_range(monkeypatch):
@@ -1565,9 +1761,8 @@ def test_a_fault_leaves_a_stiff_hold_at_the_measured_pose_and_a_free_gripper(tmp
         robot.disconnect()
     assert all(fake.enabled()) and not fake.closed and robot.is_connected
     fake.fault_words.clear()
-    robot.disconnect()  # every motor now confirms the hold: closes CAN, still holding
-    assert all(fake.enabled()) and fake.closed
-    assert "still holding" in caplog.text
+    disconnect_held(robot)  # every motor now confirms the hold: closes CAN, still holding
+    assert all(fake.enabled()) and fake.closed and not robot.is_connected
 
 
 def test_the_hold_carries_gravity(tmp_path, monkeypatch):
@@ -1579,7 +1774,7 @@ def test_the_hold_carries_gravity(tmp_path, monkeypatch):
     time.sleep(0.6)  # past the gravity ease-in
     fault_and_wait(robot, lambda: robot.controller.fault_event.set())
     assert fake.last_mit("shoulder_lift").torque == pytest.approx(4.0)
-    robot.disconnect()
+    disconnect_held(robot)
 
 
 def test_stale_joints_get_no_stiff_hold(tmp_path, monkeypatch, caplog):
@@ -1601,7 +1796,7 @@ def test_fault_on_the_other_arm_also_leaves_a_hold(tmp_path, monkeypatch, caplog
     gripper = fake.last_mit("gripper")
     assert fake.last_mit("shoulder_lift").kp == 150 and (gripper.kp, gripper.kd) == (0.0, 0.0)
     assert "got no confirmed hold" not in caplog.text
-    robot.disconnect()
+    disconnect_held(robot)
 
 
 def test_fault_turns_torque_off_when_holding_is_switched_off(tmp_path, monkeypatch):
@@ -1637,7 +1832,7 @@ def test_a_gripper_warning_stops_the_arm_and_frees_the_gripper(tmp_path, monkeyp
     assert (gripper.kp, gripper.kd) == (0.0, 0.0)
     assert fake.last_mit("shoulder_lift").kp == 150 and all(fake.enabled())
     assert "got no confirmed hold" not in caplog.text
-    robot.disconnect()
+    disconnect_held(robot)
 
 
 def test_a_legacy_arm_connects_and_reports_unconfirmed_torque_off(tmp_path, monkeypatch, caplog):
@@ -1650,6 +1845,36 @@ def test_a_legacy_arm_connects_and_reports_unconfirmed_torque_off(tmp_path, monk
     robot.disconnect()
     assert not any(fake.enabled()) and fake.closed
     assert "whose firmware can't confirm it" in caplog.text
+
+
+def test_a_still_arm_with_noisy_velocity_feedback_is_released(tmp_path, monkeypatch, caplog):
+    """On the control loop: the motors of an arm that doesn't move report up to 12 degrees per second."""
+    robot, fake = connected_robot(tmp_path, monkeypatch)
+    for name, speed in zip(MOTOR_NAMES[:6], (3.9, -8.9, 11.7, -3.2, 4.2, 4.2), strict=True):
+        fake.motors[name]["velocity"] = math.radians(speed)
+    robot.disconnect()
+    assert not any(fake.enabled()) and fake.closed
+    assert "not verified" not in caplog.text
+
+
+def test_an_arm_that_drifts_on_the_control_loop_is_left_holding(tmp_path, monkeypatch, caplog):
+    robot, fake = connected_robot(tmp_path, monkeypatch)
+    stop = threading.Event()
+
+    def drift():
+        while not stop.wait(0.005):
+            fake.motors["wrist_flex"]["position"] += math.radians(0.02)  # 4 degrees per second
+
+    thread = threading.Thread(target=drift)
+    thread.start()
+    try:
+        fake.motors["wrist_flex"]["position"] = math.radians(-4.5)
+        disconnect_held(robot, "at its start pose ")
+    finally:
+        stop.set()
+        thread.join()
+    assert all(fake.enabled()[:6]) and fake.closed and not robot.is_connected
+    assert "not verified still" in caplog.text
 
 
 @pytest.mark.parametrize("start", [None, [0, -0.26, 0.41, 0, 0, 0, 0]], ids=["at rest", "at hover"])
