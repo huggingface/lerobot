@@ -16,14 +16,10 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import torch
-from huggingface_hub import hf_hub_download
-from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
 
 from lerobot.configs import NormalizationMode, PreTrainedConfig
 from lerobot.optim import PraxisAdamWConfig, WarmupStableDecaySchedulerConfig
@@ -74,9 +70,6 @@ CANONICAL_CAMERA_ROLES: dict[str, str | None] = {
     "camera_depth": None,
 }
 
-LEGACY_INFERENCE_SPEC_FILENAME = "reki_inference.json"
-LEGACY_STATS_FILENAME = "reki_stats.safetensors"
-
 
 @PreTrainedConfig.register_subclass("reki")
 @dataclass
@@ -105,8 +98,10 @@ class RekiConfig(PreTrainedConfig):
             Number of future action steps predicted per action chunk (typically 1.0 s of control,
             e.g. `10` at 10 Hz, `15` at 15 Hz, `20` at 20 Hz, `50` at 50 Hz).
         n_action_steps (`int` or `None`, *optional*, defaults to `None`):
-            Number of predicted actions executed before re-running inference. Defaults to
-            `chunk_size` when `None`, keeping inference cadence aligned with `history_stride_s`.
+            Number of predicted actions executed before re-running inference. When `history_k > 1`,
+            defaults to and must equal `round(history_stride_s * fps)` so the register memory
+            advances by one `history_stride_s` step per prediction; when `history_k == 1`, defaults
+            to `chunk_size`.
         max_action_dim (`int`, *optional*, defaults to `32`):
             Fixed action projection width of the pretrained flow heads; shorter robot action
             vectors are zero-padded up to `max_action_dim`.
@@ -118,8 +113,8 @@ class RekiConfig(PreTrainedConfig):
         fps (`float` or `None`, *optional*, defaults to `None`):
             Control frequency in Hz used for structured prompts and for converting
             `history_stride_s` into dataset frame strides (`round(history_stride_s * fps)`).
-            When `None`, `chunk_size` is used as the 1-second stride fallback until resolved
-            from dataset metadata.
+            Required when `history_k > 1` so dataset `delta_timestamps` and inference cadence are
+            locked to `history_stride_s`; optional when `history_k == 1`.
         action_expert_hidden_size (`int`, *optional*, defaults to `768`):
             Hidden dimension of the DiT action expert.
         action_expert_intermediate_size (`int`, *optional*, defaults to `3072`):
@@ -199,12 +194,6 @@ class RekiConfig(PreTrainedConfig):
             Action dimension names excluded from relative-action offsetting (e.g. `["gripper"]`).
         action_feature_names (`list[str]` or `None`, *optional*, defaults to `None`):
             Action dimension names populated automatically from dataset metadata when available.
-        state_names (`list[str]` or `None`, *optional*, defaults to `None`):
-            Optional state dimension names retained for compatibility with exported REKI Hub configs.
-        action_names (`list[str]` or `None`, *optional*, defaults to `None`):
-            Optional action dimension names retained for compatibility with exported REKI Hub configs.
-        stats_key (`str` or `None`, *optional*, defaults to `None`):
-            Optional per-task statistics key for multi-stats exported REKI Hub checkpoints.
         compile (`bool`, *optional*, defaults to `False`):
             Whether to compile the action expert with `torch.compile` during CUDA inference.
         train_vision_blocks (`int`, *optional*, defaults to `4`):
@@ -315,11 +304,6 @@ class RekiConfig(PreTrainedConfig):
     use_relative_actions: bool = False
     relative_exclude_joints: list[str] = field(default_factory=list)
     action_feature_names: list[str] | None = None
-
-    # Compatibility fields present in Kyutai's Hub-exported REKI checkpoints.
-    state_names: list[str] | None = None
-    action_names: list[str] | None = None
-    stats_key: str | None = None
     compile: bool = False
 
     train_vision_blocks: int = 4
@@ -367,18 +351,44 @@ class RekiConfig(PreTrainedConfig):
             )
         if self.chunk_size < 1:
             raise ValueError(f"chunk_size must be >= 1, got {self.chunk_size}.")
-        if self.n_action_steps is None:
-            self.n_action_steps = self.chunk_size
-        if not 1 <= self.n_action_steps <= self.chunk_size:
-            raise ValueError(
-                f"n_action_steps ({self.n_action_steps}) must be between 1 and chunk_size ({self.chunk_size})."
-            )
         if self.max_action_dim < 1:
             raise ValueError(f"max_action_dim must be >= 1, got {self.max_action_dim}.")
         if self.history_k < 1:
             raise ValueError(f"history_k must be >= 1, got {self.history_k}.")
         if self.history_stride_s <= 0.0:
             raise ValueError(f"history_stride_s must be > 0, got {self.history_stride_s}.")
+        if self.fps is not None and self.fps <= 0.0:
+            raise ValueError(f"fps must be > 0, got {self.fps}.")
+
+        if self.history_k > 1:
+            if self.fps is None:
+                raise ValueError(
+                    f"RekiConfig with history_k={self.history_k} > 1 requires `fps` to be set "
+                    "(e.g. `--policy.fps=30`) so training dataset delta_timestamps and inference "
+                    "register-memory cadence match `history_stride_s`."
+                )
+            stride_steps = self.history_stride_steps
+            if stride_steps > self.chunk_size:
+                raise ValueError(
+                    f"Register-memory stride ({stride_steps} steps = round(history_stride_s="
+                    f"{self.history_stride_s} * fps={self.fps})) exceeds chunk_size ({self.chunk_size}). "
+                    "Increase `chunk_size` or lower `history_stride_s`."
+                )
+            if self.n_action_steps is None:
+                self.n_action_steps = stride_steps
+            elif self.n_action_steps != stride_steps:
+                raise ValueError(
+                    f"RekiConfig with history_k={self.history_k} > 1 requires n_action_steps "
+                    f"({self.n_action_steps}) == round(fps * history_stride_s) ({stride_steps}), "
+                    "because register memory advances once per predicted chunk."
+                )
+        else:
+            if self.n_action_steps is None:
+                self.n_action_steps = self.chunk_size
+            if not 1 <= self.n_action_steps <= self.chunk_size:
+                raise ValueError(
+                    f"n_action_steps ({self.n_action_steps}) must be between 1 and chunk_size ({self.chunk_size})."
+                )
         if self.action_expert_num_registers < 1:
             raise ValueError(
                 f"action_expert_num_registers must be >= 1, got {self.action_expert_num_registers}."
@@ -433,6 +443,23 @@ class RekiConfig(PreTrainedConfig):
     def reward_delta_indices(self) -> None:
         """REKI does not consume reward targets."""
         return None
+
+    def sync_with_dataset_meta(self, dataset_meta: Any) -> None:
+        """Resolve `fps` (when `history_k == 1`) and `robot_type` from `dataset_meta`, verifying stride parity."""
+        if dataset_meta is None:
+            return
+        meta_fps = getattr(dataset_meta, "fps", None)
+        if meta_fps is not None:
+            ds_fps = float(meta_fps)
+            if self.fps is None:
+                self.fps = ds_fps
+            elif self.history_k > 1 and round(self.fps) != round(ds_fps):
+                raise ValueError(
+                    f"RekiConfig.fps ({self.fps}) does not match dataset fps ({ds_fps}). "
+                    f"Pass `--policy.fps={ds_fps}` so dataset delta_timestamps match the register-memory stride."
+                )
+        if self.robot_type == "unknown" and getattr(dataset_meta, "robot_type", None):
+            self.robot_type = str(dataset_meta.robot_type)
 
     def validate_features(self) -> None:
         """Validate visual, proprioceptive, and action features on the configuration."""
@@ -531,103 +558,3 @@ class RekiConfig(PreTrainedConfig):
             decay_type="cosine",
             min_lr_ratio=min_lr_ratio,
         )
-
-
-def load_optional_hub_or_local_file(
-    pretrained_name_or_path: str | Path,
-    filename: str,
-    *,
-    revision: str | None = None,
-    cache_dir: str | Path | None = None,
-    force_download: bool = False,
-    token: str | bool | None = None,
-    local_files_only: bool = False,
-) -> Path | None:
-    """Resolve an optional sidecar file from a local checkpoint directory or a Hub repository."""
-    path = Path(pretrained_name_or_path)
-    if path.is_dir():
-        candidate = path / filename
-        return candidate if candidate.is_file() else None
-    # Treat path-like strings that do not exist locally as missing rather than Hub IDs.
-    raw = str(pretrained_name_or_path)
-    if raw.startswith(("/", ".", "~")) or raw.count("/") != 1:
-        return None
-    try:
-        downloaded = hf_hub_download(
-            repo_id=raw,
-            filename=filename,
-            revision=revision,
-            cache_dir=cache_dir,
-            force_download=force_download,
-            token=token,
-            local_files_only=local_files_only,
-        )
-        return Path(downloaded)
-    except (EntryNotFoundError, HfHubHTTPError, OSError):
-        return None
-
-
-def apply_legacy_reki_inference_spec(
-    config: RekiConfig,
-    pretrained_name_or_path: str | Path,
-    *,
-    revision: str | None = None,
-    cache_dir: str | Path | None = None,
-    force_download: bool = False,
-    token: str | bool | None = None,
-    local_files_only: bool = False,
-) -> dict[str, Any] | None:
-    """Populate `config` from a Kyutai Hub `reki_inference.json` sidecar when present.
-
-    Kyutai's released Hub checkpoints (`kyutai/reki-2b-libero`, `kyutai/reki-2b-robotwin-*`,
-    `kyutai/reki-2b-robocasa365`) store embodiment, prompt, slicing, and Euler-rotation metadata
-    in `reki_inference.json`. Native LeRobot checkpoints store all fields directly in
-    `config.json` and have no `reki_inference.json`.
-    """
-    spec_path = load_optional_hub_or_local_file(
-        pretrained_name_or_path,
-        LEGACY_INFERENCE_SPEC_FILENAME,
-        revision=revision,
-        cache_dir=cache_dir,
-        force_download=force_download,
-        token=token,
-        local_files_only=local_files_only,
-    )
-    if spec_path is None:
-        return None
-
-    spec: dict[str, Any] = json.loads(spec_path.read_text())
-    if "chunk_size" in spec and spec["chunk_size"] is not None:
-        config.chunk_size = int(spec["chunk_size"])
-    if "n_action_steps" in spec and spec["n_action_steps"] is not None:
-        config.n_action_steps = int(spec["n_action_steps"])
-    elif config.n_action_steps is not None and config.n_action_steps > config.chunk_size:
-        config.n_action_steps = config.chunk_size
-    if config.embodiment is None and spec.get("embodiment"):
-        config.embodiment = str(spec["embodiment"])
-    if config.robot_type == "unknown" and spec.get("robot_type"):
-        config.robot_type = str(spec["robot_type"])
-    if not config.control_mode and spec.get("control_mode"):
-        config.control_mode = str(spec["control_mode"])
-    if config.fps is None and spec.get("prompt_fps") is not None:
-        config.fps = float(spec["prompt_fps"])
-    if config.state_slice is None and spec.get("state_slice") is not None:
-        config.state_slice = list(spec["state_slice"])
-    if config.state_euler_blocks is None and spec.get("state_euler_blocks"):
-        config.state_euler_blocks = [list(b) for b in spec["state_euler_blocks"]]
-    if not config.state_recenter_roll and spec.get("state_recenter_roll"):
-        config.state_recenter_roll = bool(spec["state_recenter_roll"])
-    if config.action_euler_blocks is None and spec.get("euler_rot_dims") is not None:
-        rot = spec["euler_rot_dims"]
-        config.action_euler_blocks = [[int(rot[0]), int(rot[1])]]
-    if config.gripper_flip_action is None and spec.get("dataset") == "libero":
-        config.gripper_flip_action = [6]
-
-    # Preserve the canonical camera order from `spec["camera_keys"]` when `camera_map` is set.
-    if config.camera_order is None and config.camera_map and spec.get("camera_keys"):
-        inv_map = {canon: raw_key for raw_key, canon in config.camera_map.items()}
-        ordered = [inv_map[c] for c in spec["camera_keys"] if c in inv_map]
-        if ordered:
-            config.camera_order = ordered
-
-    return spec

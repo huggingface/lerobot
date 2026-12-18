@@ -24,14 +24,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import safetensors.torch
 import torch
-import torchvision.transforms.v2.functional as tvf
-from huggingface_hub import snapshot_download
-from PIL import Image
+from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
 from torch import Tensor
 
-from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
+from lerobot.configs import FeatureType, NormalizationMode, PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import EnvTransition, PolicyAction, TransitionKey
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
@@ -46,32 +44,27 @@ from lerobot.processor import (
     make_policy_processor_pipelines,
 )
 from lerobot.utils.constants import (
-    ACTION,
     OBS_LANGUAGE_TOKENS,
     OBS_STATE,
     POLICY_POSTPROCESSOR_DEFAULT_NAME,
     POLICY_PREPROCESSOR_DEFAULT_NAME,
 )
-from lerobot.utils.import_utils import _pyarrow_available, _transformers_available, require_package
+from lerobot.utils.import_utils import _transformers_available, require_package
 from lerobot.utils.rotation import Rotation
 
 from .configuration_reki import (
     CAMERA_ROLE_TOKEN_IDS,
     CANONICAL_CAMERA_RANKING,
     CANONICAL_CAMERA_ROLES,
-    LEGACY_STATS_FILENAME,
     RekiConfig,
-    apply_legacy_reki_inference_spec,
-    load_optional_hub_or_local_file,
 )
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import AutoProcessor
+    from transformers.image_utils import SizeDict
 else:
     AutoProcessor = None
-
-OPENAI_CLIP_MEAN: tuple[float, float, float] = (0.48145466, 0.4578275, 0.40821073)
-OPENAI_CLIP_STD: tuple[float, float, float] = (0.26862954, 0.26130258, 0.27577711)
+    SizeDict = None
 
 REKI_SEQ_LENS = "reki_seq_lens"
 REKI_PIXEL_VALUES = "reki_pixel_values"
@@ -140,15 +133,6 @@ def euler_xyz_to_rotvec_np(euler: np.ndarray) -> np.ndarray:
 def gather_with_pad_tensor(x: Tensor, slice_spec: list[int | None]) -> Tensor:
     """Gather indices along the last axis of `x`, filling `None` entries with zeros."""
     out = x.new_zeros(*x.shape[:-1], len(slice_spec))
-    for dst_idx, src_idx in enumerate(slice_spec):
-        if src_idx is not None:
-            out[..., dst_idx] = x[..., src_idx]
-    return out
-
-
-def gather_with_pad_np(x: np.ndarray, slice_spec: list[int | None]) -> np.ndarray:
-    """NumPy counterpart of `gather_with_pad_tensor`."""
-    out = np.zeros((*x.shape[:-1], len(slice_spec)), dtype=x.dtype)
     for dst_idx, src_idx in enumerate(slice_spec):
         if src_idx is not None:
             out[..., dst_idx] = x[..., src_idx]
@@ -229,102 +213,6 @@ def structured_prompt(
     if control_mode:
         lines.append(f"control mode: {control_mode}")
     return "\n".join(lines) + "\n"
-
-
-def smart_resize(h: int, w: int, factor: int, min_pixels: int, max_pixels: int) -> tuple[int, int]:
-    """Compute Qwen3.5 aspect-ratio-preserving `(height, width)` aligned to `factor`."""
-    h_bar = max(factor, round(h / factor) * factor)
-    w_bar = max(factor, round(w / factor) * factor)
-    if h_bar * w_bar > max_pixels:
-        beta = math.sqrt((h * w) / max_pixels)
-        h_bar = max(factor, math.floor(h / beta / factor) * factor)
-        w_bar = max(factor, math.floor(w / beta / factor) * factor)
-    elif h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (h * w))
-        h_bar = math.ceil(h * beta / factor) * factor
-        w_bar = math.ceil(w * beta / factor) * factor
-    return h_bar, w_bar
-
-
-def to_uint8_chw(img: Tensor | Image.Image) -> Tensor:
-    """Convert a PIL image or `[C, H, W]` float `[0, 1]` / uint8 tensor into CPU uint8 `[C, H, W]`."""
-    if isinstance(img, Image.Image):
-        rgb = img if img.mode == "RGB" else img.convert("RGB")
-        return tvf.pil_to_tensor(rgb)
-    t = img.detach().cpu()
-    if t.dtype == torch.uint8:
-        return t
-    return (t.to(torch.float32).clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
-
-
-class FastQwenImageProcessor:
-    """Tensor-native Qwen3.5 image processor emitting single-frame patches (`temporal_patch_size=1`)."""
-
-    def __init__(
-        self,
-        min_pixels: int,
-        max_pixels: int,
-        patch_size: int = 16,
-        temporal_patch_size: int = 1,
-        merge_size: int = 2,
-        mean: tuple[float, float, float] = OPENAI_CLIP_MEAN,
-        std: tuple[float, float, float] = OPENAI_CLIP_STD,
-    ) -> None:
-        self.min_pixels = min_pixels
-        self.max_pixels = max_pixels
-        self.patch_size = patch_size
-        self.temporal_patch_size = temporal_patch_size
-        self.merge_size = merge_size
-        self._mean = torch.tensor(mean, dtype=torch.float32)[:, None, None]
-        self._std = torch.tensor(std, dtype=torch.float32)[:, None, None]
-
-    @classmethod
-    def from_hf_processor(
-        cls, processor: Any, max_pixels_override: int | None = None
-    ) -> FastQwenImageProcessor:
-        """Construct from an `AutoProcessor`'s `image_processor` config."""
-        ip = processor.image_processor
-        size_dict = getattr(ip, "size", None) or {}
-        min_px = int(size_dict.get("shortest_edge", getattr(ip, "min_pixels", 56 * 56)))
-        default_max = int(size_dict.get("longest_edge", getattr(ip, "max_pixels", 448 * 448)))
-        max_px = max_pixels_override if max_pixels_override is not None else default_max
-        mean = tuple(float(v) for v in getattr(ip, "image_mean", OPENAI_CLIP_MEAN))
-        std = tuple(float(v) for v in getattr(ip, "image_std", OPENAI_CLIP_STD))
-        return cls(
-            min_pixels=min_px,
-            max_pixels=max_px,
-            patch_size=int(getattr(ip, "patch_size", 16)),
-            temporal_patch_size=1,
-            merge_size=int(getattr(ip, "merge_size", 2)),
-            mean=(mean[0], mean[1], mean[2]),
-            std=(std[0], std[1], std[2]),
-        )
-
-    def __call__(self, images: list[Tensor]) -> tuple[Tensor, Tensor]:
-        """Resize, normalize, and patchify `images` into `(pixel_values, image_grid_thw)`."""
-        p, m, t = self.patch_size, self.merge_size, self.temporal_patch_size
-        factor = p * m
-        flat_patches: list[Tensor] = []
-        grids: list[list[int]] = []
-        for raw_img in images:
-            img = to_uint8_chw(raw_img)
-            _, h, w = img.shape
-            rh, rw = smart_resize(h, w, factor, self.min_pixels, self.max_pixels)
-            resized = tvf.resize(
-                img,
-                [rh, rw],
-                interpolation=tvf.InterpolationMode.BICUBIC,
-                antialias=True,
-            )
-            normed = (resized.to(torch.float32) * (1.0 / 255.0) - self._mean) / self._std
-            channels = normed.shape[0]
-            gh, gw = rh // p, rw // p
-            expanded = normed.unsqueeze(0).expand(t, channels, rh, rw).contiguous()
-            viewed = expanded.view(1, 1, t, channels, gh // m, m, p, gw // m, m, p)
-            permuted = viewed.permute(0, 1, 4, 7, 5, 8, 3, 2, 6, 9).contiguous()
-            flat_patches.append(permuted.reshape(gh * gw, channels * t * p * p))
-            grids.append([1, gh, gw])
-        return torch.cat(flat_patches, dim=0), torch.tensor(grids, dtype=torch.long)
 
 
 def resolve_camera_keys_and_roles(
@@ -574,7 +462,6 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
     episode_speed_bins: dict[str, int] | None = None
 
     _processor: Any = field(default=None, init=False, repr=False)
-    _fast_img: FastQwenImageProcessor = field(init=False, repr=False)
     _image_pad_id: int = field(default=0, init=False, repr=False)
     _video_pad_id: int = field(default=0, init=False, repr=False)
     _vision_start_id: int = field(default=0, init=False, repr=False)
@@ -585,9 +472,21 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
         require_package("transformers", extra="reki")
         max_pixels = self.image_size * self.image_size
         self._processor = AutoProcessor.from_pretrained(self.processor_dir, max_pixels=max_pixels)
-        self._fast_img = FastQwenImageProcessor.from_hf_processor(
-            self._processor, max_pixels_override=max_pixels
-        )
+        ip = self._processor.image_processor
+        ip.temporal_patch_size = 1
+        size_obj = getattr(ip, "size", None)
+        cur_min: Any = getattr(size_obj, "shortest_edge", None) if size_obj is not None else None
+        if cur_min is None and isinstance(size_obj, dict):
+            cur_min = size_obj.get("shortest_edge")
+        if cur_min is None:
+            cur_min = getattr(ip, "min_pixels", None)
+        min_pixels = min(int(cur_min) if cur_min is not None else 56 * 56, max_pixels)
+        if SizeDict is not None:
+            ip.size = SizeDict(shortest_edge=min_pixels, longest_edge=max_pixels)
+        if hasattr(ip, "min_pixels"):
+            ip.min_pixels = min_pixels
+        if hasattr(ip, "max_pixels"):
+            ip.max_pixels = max_pixels
         tok = self._processor.tokenizer
         if self.use_camera_role_tokens and min(CAMERA_ROLE_TOKEN_IDS.values()) < len(tok):
             raise ValueError(
@@ -740,7 +639,7 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
         rendered = self._processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
         rendered = rendered.replace("<think>\n\n</think>\n\n", "")
 
-        merge_len = self._fast_img.merge_size**2
+        merge_len = int(self._processor.image_processor.merge_size) ** 2
         parts = rendered.split("<|image_pad|>")
         if len(parts) - 1 != n_imgs:
             raise ValueError(
@@ -806,13 +705,13 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
 
         all_token_ids: list[Tensor] = []
         all_mm_ids: list[Tensor] = []
-        all_px: list[Tensor] = []
-        all_grids: list[Tensor] = []
         seq_lens: list[int] = []
         imgs_per_seg: list[int] = []
         group_indices: list[int] = []
         frame_positions: list[int] = []
         k_eff_per_sample: list[int] = []
+        flat_images: list[Any] = []
+        segment_specs: list[tuple[int, int, int, list[int | None]]] = []
 
         for b_idx in range(batch_size):
             k_eff = (
@@ -828,39 +727,61 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
             sel_keys = [t[0] for t in valid_pairs]
             role_ids = [t[1] for t in valid_pairs]
 
-            per_cam_frames: list[list[Tensor]] = []
-            for cam_key in sel_keys:
-                cam_t = observation[cam_key][b_idx]
-                if has_time_dim:
-                    sliced = cam_t[-k_eff:]
-                    per_cam_frames.append([to_uint8_chw(sliced[f]) for f in range(k_eff)])
-                else:
-                    per_cam_frames.append([to_uint8_chw(cam_t)])
-
-            per_frame_imgs = [[per_cam_frames[c][f] for c in range(len(sel_keys))] for f in range(k_eff)]
-
+            cam_slices = [
+                observation[cam_key][b_idx][-k_eff:]
+                if has_time_dim
+                else observation[cam_key][b_idx].unsqueeze(0)
+                for cam_key in sel_keys
+            ]
             for f_pos in range(k_eff):
-                frame_imgs = per_frame_imgs[f_pos]
-                px, grid_thw = self._fast_img(frame_imgs)
-                sp_bin = self._resolve_speed_bin(
-                    b_idx, is_training_batch, apply_stochastic_aug, complementary_data
-                )
-                prompt = self._format_task_prompt(tasks[b_idx], apply_stochastic_aug, speed_bin=sp_bin)
-                tok_ids = self._build_token_ids(
-                    prompt, grid_thw, role_ids, use_cache=not apply_stochastic_aug
-                )
-                mm_ids = torch.zeros_like(tok_ids, dtype=torch.int32)
-                mm_ids[tok_ids == self._image_pad_id] = 1
-                mm_ids[tok_ids == self._video_pad_id] = 2
+                for cam_seq in cam_slices:
+                    flat_images.append(cam_seq[f_pos])
+                segment_specs.append((b_idx, f_pos, len(sel_keys), role_ids))
 
-                all_token_ids.append(tok_ids)
-                all_mm_ids.append(mm_ids)
-                all_px.append(px)
-                all_grids.append(grid_thw)
-                seq_lens.append(int(tok_ids.shape[0]))
-                imgs_per_seg.append(len(frame_imgs))
-                group_indices.append(b_idx)
-                frame_positions.append(f_pos)
+        all_floating = all(isinstance(im, Tensor) and torch.is_floating_point(im) for im in flat_images)
+        all_uint8_or_pil = all(not isinstance(im, Tensor) or im.dtype == torch.uint8 for im in flat_images)
+        if all_floating:
+            proc_images = [im.clamp(0.0, 1.0) for im in flat_images]
+            do_rescale = False
+        elif all_uint8_or_pil:
+            proc_images = flat_images
+            do_rescale = True
+        else:
+            proc_images = [
+                im.clamp(0.0, 1.0)
+                if (isinstance(im, Tensor) and torch.is_floating_point(im))
+                else (im.to(torch.float32) * (1.0 / 255.0) if isinstance(im, Tensor) else im)
+                for im in flat_images
+            ]
+            do_rescale = not all(isinstance(im, Tensor) for im in proc_images)
+
+        img_out = self._processor.image_processor(
+            images=proc_images,
+            do_rescale=do_rescale,
+            return_tensors="pt",
+        )
+        all_pixel_values: Tensor = img_out["pixel_values"]
+        all_image_grids: Tensor = img_out["image_grid_thw"]
+
+        img_cursor = 0
+        for b_idx, f_pos, n_imgs, role_ids in segment_specs:
+            grid_thw = all_image_grids[img_cursor : img_cursor + n_imgs]
+            img_cursor += n_imgs
+            sp_bin = self._resolve_speed_bin(
+                b_idx, is_training_batch, apply_stochastic_aug, complementary_data
+            )
+            prompt = self._format_task_prompt(tasks[b_idx], apply_stochastic_aug, speed_bin=sp_bin)
+            tok_ids = self._build_token_ids(prompt, grid_thw, role_ids, use_cache=not apply_stochastic_aug)
+            mm_ids = torch.zeros_like(tok_ids, dtype=torch.int32)
+            mm_ids[tok_ids == self._image_pad_id] = 1
+            mm_ids[tok_ids == self._video_pad_id] = 2
+
+            all_token_ids.append(tok_ids)
+            all_mm_ids.append(mm_ids)
+            seq_lens.append(int(tok_ids.shape[0]))
+            imgs_per_seg.append(n_imgs)
+            group_indices.append(b_idx)
+            frame_positions.append(f_pos)
 
         new_comp = dict(complementary_data)
         new_comp[OBS_LANGUAGE_TOKENS] = torch.cat(all_token_ids, dim=0).to(
@@ -869,8 +790,8 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
         new_comp[REKI_MM_TOKEN_TYPE_IDS] = torch.cat(all_mm_ids, dim=0).to(
             device=ref_device, dtype=torch.int32
         )
-        new_comp[REKI_PIXEL_VALUES] = torch.cat(all_px, dim=0).to(device=ref_device, dtype=torch.float32)
-        new_comp[REKI_IMAGE_GRIDS] = torch.cat(all_grids, dim=0).to(device=ref_device, dtype=torch.long)
+        new_comp[REKI_PIXEL_VALUES] = all_pixel_values.to(device=ref_device, dtype=torch.float32)
+        new_comp[REKI_IMAGE_GRIDS] = all_image_grids.to(device=ref_device, dtype=torch.long)
         new_comp[REKI_SEQ_LENS] = torch.tensor(seq_lens, device=ref_device, dtype=torch.int32)
         new_comp[REKI_IMAGES_PER_SEG] = torch.tensor(imgs_per_seg, device=ref_device, dtype=torch.int32)
         new_comp[REKI_GROUP_INDEX] = torch.tensor(group_indices, device=ref_device, dtype=torch.long)
@@ -937,8 +858,11 @@ def _download_processor_folder(model_id: str, revision: str | None) -> Path:
 
 def _prepare_reki_stats(
     dataset_stats: dict[str, dict[str, Any]] | None,
+    *,
+    state_slice: list[int | None] | None = None,
+    slice_state_stats: bool = True,
 ) -> dict[str, dict[str, Tensor]] | None:
-    """Copy `qk*` keys onto `q*` so `NormalizerProcessorStep` (`QUANTILES`) uses REKI's bands."""
+    """Copy `qk*` keys onto `q*` and optionally slice raw `observation.state` stats by `state_slice`."""
     if dataset_stats is None:
         return None
     out: dict[str, dict[str, Tensor]] = {}
@@ -949,127 +873,64 @@ def _prepare_reki_stats(
         for q in ("01", "10", "50", "90", "99"):
             if f"qk{q}" in copied:
                 copied[f"q{q}"] = copied[f"qk{q}"]
+        if feat_key == OBS_STATE and state_slice is not None and slice_state_stats:
+            copied = {
+                stat_k: stat_v if stat_v.numel() <= 1 else gather_with_pad_tensor(stat_v, state_slice)
+                for stat_k, stat_v in copied.items()
+            }
         out[feat_key] = copied
     return out
 
 
-def _compute_transformed_quantile_stats(
+def _validate_reki_quantile_stats(
     config: RekiConfig,
-    dataset_meta: Any,
-    base_stats: dict[str, dict[str, Tensor]] | None,
-) -> dict[str, dict[str, Tensor]] | None:
-    """Recompute exact global `[q01, q99]` bands from dataset parquet files.
+    prepared_stats: dict[str, dict[str, Tensor]],
+) -> None:
+    """Ensure every active `QUANTILES` / `QUANTILE10` feature has required quantile tensors."""
+    all_features: dict[str, PolicyFeature] = {}
+    if config.input_features:
+        all_features.update(config.input_features)
+    if config.output_features:
+        all_features.update(config.output_features)
 
-    LeRobot's `meta/stats.json` stores the mean of per-episode quantiles rather than
-    true global quantiles across all frames, which can over-clip absolute-control
-    datasets (e.g. joint positions or binary grippers). Recomputing from Parquet also
-    applies any pre-normalization `state_slice` / Euler rotation transforms.
-    """
-    needs_state_recompute = config.robot_state_feature is not None
-    needs_action_recompute = config.action_feature is not None
-    if not (needs_state_recompute or needs_action_recompute) or dataset_meta is None:
-        return base_stats
-
-    root = getattr(dataset_meta, "root", None)
-    if root is None or not _pyarrow_available:
-        return base_stats
-    data_dir = Path(root) / "data"
-    if not data_dir.is_dir():
-        return base_stats
-    parquet_files = sorted(data_dir.glob("**/*.parquet"))
-    if not parquet_files:
-        return base_stats
-
-    import pyarrow.parquet as pq
-
-    cols: list[str] = []
-    if needs_state_recompute and config.robot_state_feature is not None:
-        cols.append(OBS_STATE)
-    if needs_action_recompute and config.action_feature is not None:
-        cols.append(ACTION)
-    if not cols:
-        return base_stats
-
-    schema_names = set(pq.read_schema(parquet_files[0]).names)
-    cols = [c for c in cols if c in schema_names]
-    if not cols:
-        return base_stats
-
-    tbl = pq.read_table(parquet_files, columns=cols)
-    updated: dict[str, dict[str, Tensor]] = dict(base_stats or {})
-
-    if OBS_STATE in cols:
-        arr = np.asarray(tbl[OBS_STATE].to_pylist(), dtype=np.float64)
-        if config.state_slice is not None:
-            arr = gather_with_pad_np(arr, config.state_slice)
-        if config.state_euler_blocks:
-            for lo, hi in config.state_euler_blocks:
-                arr[..., lo:hi] = rotvec_to_euler_xyz_np(arr[..., lo:hi])
-            if config.state_recenter_roll:
-                recenter_euler_roll_inplace(arr, config.state_euler_blocks)
-        q01, q99 = np.quantile(arr, [0.01, 0.99], axis=0)
-        st_block = dict(updated.get(OBS_STATE, {}))
-        st_block["q01"] = torch.as_tensor(q01, dtype=torch.float32)
-        st_block["q99"] = torch.as_tensor(q99, dtype=torch.float32)
-        st_block["min"] = torch.as_tensor(arr.min(axis=0), dtype=torch.float32)
-        st_block["max"] = torch.as_tensor(arr.max(axis=0), dtype=torch.float32)
-        st_block["mean"] = torch.as_tensor(arr.mean(axis=0), dtype=torch.float32)
-        st_block["std"] = torch.as_tensor(arr.std(axis=0), dtype=torch.float32)
-        updated[OBS_STATE] = st_block
-
-    if ACTION in cols:
-        arr_a = np.asarray(tbl[ACTION].to_pylist(), dtype=np.float64)
-        if config.action_euler_blocks:
-            for lo, hi in config.action_euler_blocks:
-                arr_a[..., lo:hi] = rotvec_to_euler_xyz_np(arr_a[..., lo:hi])
-        q01_a, q99_a = np.quantile(arr_a, [0.01, 0.99], axis=0)
-        act_block = dict(updated.get(ACTION, {}))
-        act_block["q01"] = torch.as_tensor(q01_a, dtype=torch.float32)
-        act_block["q99"] = torch.as_tensor(q99_a, dtype=torch.float32)
-        act_block["min"] = torch.as_tensor(arr_a.min(axis=0), dtype=torch.float32)
-        act_block["max"] = torch.as_tensor(arr_a.max(axis=0), dtype=torch.float32)
-        act_block["mean"] = torch.as_tensor(arr_a.mean(axis=0), dtype=torch.float32)
-        act_block["std"] = torch.as_tensor(arr_a.std(axis=0), dtype=torch.float32)
-        updated[ACTION] = act_block
-
-    return updated
+    for feat_key, feat in all_features.items():
+        if feat_key == OBS_STATE and config.state_encoding == "none":
+            continue
+        mode = config.normalization_mapping.get(feat.type.value)
+        if mode == NormalizationMode.QUANTILES:
+            required = ("q01", "q99")
+        elif mode == NormalizationMode.QUANTILE10:
+            required = ("q10", "q90")
+        else:
+            continue
+        block = prepared_stats.get(feat_key)
+        if block is None or any(req not in block for req in required):
+            present = sorted(block.keys()) if block is not None else None
+            raise ValueError(
+                f"REKI {mode.value} normalization requires {required} statistics for {feat_key!r}, "
+                f"but dataset_stats provided {present}. Recompute quantile statistics offline with "
+                "`lerobot-edit-dataset --repo_id <dataset> --operation.type recompute_stats`."
+            )
 
 
-def _load_legacy_reki_stats(
+def _has_processor_config_file(
     pretrained_path: str | Path,
-    stats_key: str | None = None,
+    filename: str,
     *,
     revision: str | None = None,
-) -> dict[str, dict[str, Tensor]] | None:
-    """Convert Kyutai's `reki_stats.safetensors` sidecar into LeRobot feature-stats format."""
-    stats_file = load_optional_hub_or_local_file(pretrained_path, LEGACY_STATS_FILENAME, revision=revision)
-    if stats_file is None:
-        return None
-    flat = safetensors.torch.load_file(str(stats_file))
-    prefixes = sorted({k.split("/", 1)[0] for k in flat if "/" in k})
-    chosen = stats_key or ("shared" if "shared" in prefixes else (prefixes[0] if prefixes else None))
-    if chosen is None:
-        return None
-
-    state_block: dict[str, Tensor] = {}
-    action_block: dict[str, Tensor] = {}
-    for full_key, tensor in flat.items():
-        parts = full_key.split("/")
-        if len(parts) != 3 or parts[0] != chosen:
-            continue
-        _, kind, stat_name = parts
-        norm_name = stat_name.replace("qk", "q")
-        if kind == "state":
-            state_block[norm_name] = tensor.to(torch.float32)
-        elif kind == "action":
-            action_block[norm_name] = tensor.to(torch.float32)
-
-    out: dict[str, dict[str, Tensor]] = {}
-    if state_block:
-        out[OBS_STATE] = state_block
-    if action_block:
-        out[ACTION] = action_block
-    return out
+) -> bool:
+    """Return `True` if `filename` exists inside local directory or Hub repository `pretrained_path`."""
+    path = Path(pretrained_path)
+    if path.is_dir():
+        return (path / filename).is_file()
+    raw = str(pretrained_path)
+    if raw.startswith(("/", ".", "~")) or raw.count("/") != 1:
+        return False
+    try:
+        hf_hub_download(repo_id=raw, filename=filename, revision=revision)
+        return True
+    except (EntryNotFoundError, HfHubHTTPError, OSError):
+        return False
 
 
 def _compute_episode_speed_bins(dataset_meta: Any, bin_width: int) -> dict[str, int] | None:
@@ -1144,15 +1005,15 @@ def make_reki_pre_post_processors(
 ]:
     """Construct the pre-processor and post-processor pipelines for `RekiPolicy`."""
     dataset_meta = dataset_meta or getattr(config, "_runtime_dataset_meta", None)
-    if dataset_meta is not None:
-        if config.fps is None and getattr(dataset_meta, "fps", None) is not None:
-            config.fps = float(dataset_meta.fps)
-        if config.robot_type == "unknown" and getattr(dataset_meta, "robot_type", None):
-            config.robot_type = str(dataset_meta.robot_type)
+    config.sync_with_dataset_meta(dataset_meta)
 
-    prepared_stats = _prepare_reki_stats(dataset_stats)
-    if not stats_already_transformed:
-        prepared_stats = _compute_transformed_quantile_stats(config, dataset_meta, prepared_stats)
+    prepared_stats = _prepare_reki_stats(
+        dataset_stats,
+        state_slice=config.state_slice,
+        slice_state_stats=not stats_already_transformed,
+    )
+    if prepared_stats is not None:
+        _validate_reki_quantile_stats(config, prepared_stats)
 
     # Ensure NormalizerProcessorStep sees the post-slice state feature width when state_slice is set.
     norm_config = config
@@ -1200,7 +1061,6 @@ def make_reki_pre_post_processors(
             gripper_flip_action=config.gripper_flip_action,
         ),
         reki_step,
-        DeviceProcessorStep(device=steps.to_device.device),
     ]
 
     output_steps: list[ProcessorStep] = [
@@ -1228,35 +1088,21 @@ def make_reki_pre_post_processors_from_pretrained(
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
 ]:
-    """Load or synthesize REKI pre/post-processors from a native or Kyutai Hub checkpoint."""
+    """Load saved REKI pre/post-processors or build fresh ones when fine-tuning a base checkpoint."""
     dataset_meta = dataset_meta or getattr(config, "_runtime_dataset_meta", None)
-    apply_legacy_reki_inference_spec(config, pretrained_path, revision=revision)
 
-    pre_cfg_file = load_optional_hub_or_local_file(
-        pretrained_path, preprocessor_config_filename, revision=revision
-    )
-    has_native_reki_pipeline = False
-    saved_rename_map: dict[str, str] = {}
-    if pre_cfg_file is not None:
-        raw_pre = json.loads(pre_cfg_file.read_text())
-        step_names = {s.get("registry_name") for s in raw_pre.get("steps", [])}
-        has_native_reki_pipeline = PROCESSOR_STEP_NAME in step_names
-        for step_entry in raw_pre.get("steps", []):
-            if step_entry.get("registry_name") == "rename_observations_processor":
-                saved_rename_map = dict(step_entry.get("config", {}).get("rename_map", {}))
-
-    if has_native_reki_pipeline:
+    if _has_processor_config_file(pretrained_path, preprocessor_config_filename, revision=revision):
         pre_overrides = dict(preprocessor_overrides or {})
         post_overrides = dict(postprocessor_overrides or {})
 
         # When fine-tuning on a new dataset (dataset_stats provided), refresh stats, prompt settings,
         # and transform steps; leave saved checkpoint pipelines untouched during --resume=true.
         if dataset_stats is not None:
-            if dataset_meta is not None:
-                if config.fps is None and getattr(dataset_meta, "fps", None) is not None:
-                    config.fps = float(dataset_meta.fps)
-                if config.robot_type == "unknown" and getattr(dataset_meta, "robot_type", None):
-                    config.robot_type = str(dataset_meta.robot_type)
+            config.sync_with_dataset_meta(dataset_meta)
+            refreshed = _prepare_reki_stats(dataset_stats, state_slice=config.state_slice)
+            assert refreshed is not None
+            _validate_reki_quantile_stats(config, refreshed)
+
             pre_overrides[PROCESSOR_STEP_NAME] = _preprocessor_runtime_settings(
                 config, dataset_meta
             ) | pre_overrides.get(PROCESSOR_STEP_NAME, {})
@@ -1288,12 +1134,8 @@ def make_reki_pre_post_processors_from_pretrained(
                     "action_euler_blocks": config.action_euler_blocks,
                 },
             )
-            refreshed = _compute_transformed_quantile_stats(
-                config, dataset_meta, _prepare_reki_stats(dataset_stats)
-            )
-            if refreshed is not None:
-                pre_overrides.setdefault("normalizer_processor", {})["stats"] = refreshed
-                post_overrides.setdefault("unnormalizer_processor", {})["stats"] = refreshed
+            pre_overrides.setdefault("normalizer_processor", {})["stats"] = refreshed
+            post_overrides.setdefault("unnormalizer_processor", {})["stats"] = refreshed
             if (
                 config.state_slice is not None
                 and "normalizer_processor" in pre_overrides
@@ -1316,26 +1158,34 @@ def make_reki_pre_post_processors_from_pretrained(
             trust_remote_code=config.trust_remote_code,
         )
 
-    # Kyutai Hub base checkpoint (`kyutai/reki-2b`) or `lerobot_plugin`-exported checkpoint
-    # (`kyutai/reki-2b-libero`, `kyutai/reki-2b-robotwin-*`, `kyutai/reki-2b-robocasa365`).
-    using_dataset_stats = dataset_stats is not None
-    stats = dataset_stats
-    if stats is None:
-        stats = _load_legacy_reki_stats(pretrained_path, stats_key=config.stats_key, revision=revision)
+    # Cross-embodiment base checkpoint (`lerobot/reki-2b`) has no saved processor pipeline:
+    # fine-tuning must provide `dataset_stats` (never silently run unnormalized at inference).
+    if dataset_stats is None:
+        raise ValueError(
+            f"Checkpoint {str(pretrained_path)!r} has no saved `{preprocessor_config_filename}` and "
+            "`dataset_stats` was not provided. Use a fine-tuned REKI checkpoint for inference or "
+            "pass `dataset_stats` when fine-tuning the base checkpoint."
+        )
+
+    local_vlm = Path(pretrained_path) / "vlm"
+    if local_vlm.is_dir():
+        from copy import copy
+
+        config = copy(config)
+        config.vlm_model_id = str(local_vlm)
+
     pre, post = make_reki_pre_post_processors(
         config,
-        dataset_stats=stats,
+        dataset_stats=dataset_stats,
         dataset_meta=dataset_meta,
-        stats_already_transformed=not using_dataset_stats,
     )
     rename_override = (
         (preprocessor_overrides or {}).get("rename_observations_processor", {}).get("rename_map")
     )
-    effective_rename = rename_override if rename_override is not None else saved_rename_map
-    if effective_rename:
+    if rename_override:
         for step in pre.steps:
             if hasattr(step, "rename_map"):
-                step.rename_map = dict(effective_rename)
+                step.rename_map = dict(rename_override)
     device_override = (preprocessor_overrides or {}).get("device_processor", {}).get("device")
     if device_override is not None:
         for step in pre.steps:

@@ -21,13 +21,13 @@ REKI combines two components:
 
 ### Released Checkpoints
 
-| Model ID | Description | License |
-| --- | --- | --- |
-| [`kyutai/reki-2b`](https://huggingface.co/kyutai/reki-2b) | Cross-embodiment pretrained base model (for fine-tuning) | CC BY-NC-SA 4.0 |
-| [`kyutai/reki-2b-libero`](https://huggingface.co/kyutai/reki-2b-libero) | Fine-tuned on LIBERO (10 Hz, 10-step chunks) | CC BY-NC-SA 4.0 |
-| [`kyutai/reki-2b-robotwin-clean`](https://huggingface.co/kyutai/reki-2b-robotwin-clean) | Fine-tuned on RoboTwin 2.0 clean (15 Hz, 15-step chunks) | CC BY-NC-SA 4.0 |
-| [`kyutai/reki-2b-robotwin-cleanrand`](https://huggingface.co/kyutai/reki-2b-robotwin-cleanrand) | Fine-tuned on RoboTwin 2.0 clean + domain-randomized | CC BY-NC-SA 4.0 |
-| [`kyutai/reki-2b-robocasa365`](https://huggingface.co/kyutai/reki-2b-robocasa365) | Fine-tuned on RoboCasa365 (20 Hz, 20-step chunks) | CC BY-NC-SA 4.0 |
+| Model ID | Upstream Source | Description | License |
+| --- | --- | --- | --- |
+| [`lerobot/reki-2b`](https://huggingface.co/lerobot/reki-2b) | [`kyutai/reki-2b`](https://huggingface.co/kyutai/reki-2b) | Cross-embodiment pretrained base model (for fine-tuning) | CC BY-NC-SA 4.0 |
+| [`lerobot/reki-2b-libero`](https://huggingface.co/lerobot/reki-2b-libero) | [`kyutai/reki-2b-libero`](https://huggingface.co/kyutai/reki-2b-libero) | Fine-tuned on LIBERO (10 Hz, 10-step chunks) | CC BY-NC-SA 4.0 |
+| [`lerobot/reki-2b-robotwin-clean`](https://huggingface.co/lerobot/reki-2b-robotwin-clean) | [`kyutai/reki-2b-robotwin-clean`](https://huggingface.co/kyutai/reki-2b-robotwin-clean) | Fine-tuned on RoboTwin 2.0 clean (15 Hz, 15-step chunks) | CC BY-NC-SA 4.0 |
+| [`lerobot/reki-2b-robotwin-cleanrand`](https://huggingface.co/lerobot/reki-2b-robotwin-cleanrand) | [`kyutai/reki-2b-robotwin-cleanrand`](https://huggingface.co/kyutai/reki-2b-robotwin-cleanrand) | Fine-tuned on RoboTwin 2.0 clean + domain-randomized | CC BY-NC-SA 4.0 |
+| [`lerobot/reki-2b-robocasa365`](https://huggingface.co/lerobot/reki-2b-robocasa365) | [`kyutai/reki-2b-robocasa365`](https://huggingface.co/kyutai/reki-2b-robocasa365) | Fine-tuned on RoboCasa365 (20 Hz, 20-step chunks) | CC BY-NC-SA 4.0 |
 
 ## Installation
 
@@ -49,12 +49,11 @@ uv pip install flash-linear-attention
 
 ## Evaluating Pretrained Checkpoints
 
-Kyutai's Hub checkpoints load directly in `lerobot-eval` with no offline conversion required. For
-example, to evaluate `kyutai/reki-2b-libero` on LIBERO (installing `lerobot[libero]` first):
+To evaluate `lerobot/reki-2b-libero` on LIBERO (installing `lerobot[libero]` first):
 
 ```bash
 lerobot-eval \
-  --policy.path=kyutai/reki-2b-libero \
+  --policy.path=lerobot/reki-2b-libero \
   --env.type=libero \
   --env.task=libero_spatial,libero_object,libero_goal,libero_10 \
   --env.observation_height=256 \
@@ -65,16 +64,17 @@ lerobot-eval \
 
 ## Fine-Tuning on Your Dataset
 
-Fine-tune from the cross-embodiment base checkpoint `kyutai/reki-2b` with `lerobot-train`. Set
-`--policy.chunk_size` to ~1 second of actions at your dataset's FPS (e.g. `10` at 10 Hz, `15` at
-15 Hz, `30` at 30 Hz, `50` at 50 Hz); `n_action_steps` and the 1-second register-memory frame
-stride automatically match `chunk_size` unless overridden.
+Fine-tune from the cross-embodiment base checkpoint `lerobot/reki-2b` with `lerobot-train`. Pass
+`--policy.fps` matching your dataset's control frequency and set `--policy.chunk_size` to at least
+one register-memory stride (`round(history_stride_s * fps)`, typically 1 second of actions: `10` at
+10 Hz, `15` at 15 Hz, `30` at 30 Hz, `50` at 50 Hz); when `history_k > 1`, `n_action_steps`
+automatically defaults to and must equal `round(history_stride_s * fps)`.
 
 ### Fine-Tuning on a Custom Robot Dataset
 
 ```bash
 lerobot-train \
-  --policy.path=kyutai/reki-2b \
+  --policy.path=lerobot/reki-2b \
   --policy.push_to_hub=false \
   --dataset.repo_id=${HF_USER}/my_robot_dataset \
   --dataset.image_transforms.enable=true \
@@ -95,9 +95,10 @@ lerobot-train \
 ```
 
 If your robot's state dimensionality differs from the 14 pretrained embodiment banks in
-`kyutai/reki-2b`, `RekiPolicy` automatically initializes a fresh state-MLP bank for your robot while
-preserving all pretrained VLM, action-expert, and zero-initialized AdaLN weights. Missing `[q01, q99]`
-quantile statistics are also computed automatically from the dataset's Parquet files when needed.
+`lerobot/reki-2b`, `RekiPolicy` automatically initializes a fresh state-MLP bank for your robot while
+preserving all pretrained VLM, action-expert, and zero-initialized AdaLN weights. If your dataset
+predates LeRobot v3.0 and lacks `[q01, q99]` quantile statistics in `meta/stats.json`, recompute
+them offline first with `lerobot-edit-dataset --repo_id <dataset> --operation.type recompute_stats`.
 When training with `--ema.type=warmup --ema.inv_gamma=10.0 --ema.power=1.0 --ema.max_decay=0.999`,
 pass the EMA checkpoint directory (`outputs/train/reki_so101/checkpoints/015000/pretrained_model_ema`)
 to `lerobot-eval` or `lerobot-rollout`.
@@ -110,7 +111,7 @@ with `backbone_lr_scale=0.3`, WSD schedule, and 0.999 EMA):
 
 ```bash
 lerobot-train \
-  --policy.path=kyutai/reki-2b \
+  --policy.path=lerobot/reki-2b \
   --policy.push_to_hub=false \
   --dataset.repo_id=HuggingFaceVLA/libero \
   --dataset.return_uint8=true \
@@ -147,11 +148,12 @@ the DiT action expert and flow/proprioception projections trainable:
 
 ```bash
 lerobot-train \
-  --policy.path=kyutai/reki-2b \
+  --policy.path=lerobot/reki-2b \
   --policy.push_to_hub=false \
   --dataset.repo_id=${HF_USER}/my_robot_dataset \
   --accelerator.mixed_precision=bf16 \
   --policy.chunk_size=30 \
+  --policy.fps=30 \
   --peft.method_type=LORA \
   --peft.r=16 \
   --batch_size=8 \

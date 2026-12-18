@@ -26,7 +26,6 @@ import numpy as np
 import pytest
 import torch
 from huggingface_hub import save_torch_state_dict
-from safetensors.torch import save_file
 
 pytest.importorskip("transformers")
 
@@ -52,11 +51,7 @@ from lerobot.policies.reki import (  # noqa: E402
     RekiPolicy,
     make_reki_pre_post_processors,
 )
-from lerobot.policies.reki.configuration_reki import (  # noqa: E402
-    CAMERA_ROLE_TOKEN_IDS,
-    LEGACY_INFERENCE_SPEC_FILENAME,
-    LEGACY_STATS_FILENAME,
-)
+from lerobot.policies.reki.configuration_reki import CAMERA_ROLE_TOKEN_IDS  # noqa: E402
 from lerobot.policies.reki.processor_reki import (  # noqa: E402
     REKI_K_EFF,
     RekiPreprocessorStep,
@@ -69,7 +64,7 @@ from lerobot.policies.reki.processor_reki import (  # noqa: E402
 from lerobot.policies.reki.qwen3_5_with_expert import RegisterAdaRMSNorm, RegisterCache  # noqa: E402
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_TOKENS, OBS_STATE  # noqa: E402
 from lerobot.utils.feature_spec import FeatureSpec  # noqa: E402
-from lerobot.utils.import_utils import _peft_available, _pyarrow_available  # noqa: E402
+from lerobot.utils.import_utils import _peft_available  # noqa: E402
 
 TINY_VOCAB_SIZE = 256
 TINY_EXPERT_HIDDEN = 32
@@ -278,10 +273,10 @@ def _make_tiny_reki_config(
         "vlm_model_id": str(vlm_dir),
         "vlm_config": vlm_cfg_dict,
         "chunk_size": TINY_CHUNK_SIZE,
-        "n_action_steps": TINY_CHUNK_SIZE,
+        "n_action_steps": None,
         "max_action_dim": TINY_MAX_ACTION_DIM,
         "history_k": 3,
-        "history_stride_s": 1.0,
+        "history_stride_s": 0.3,
         "fps": 20.0,
         "image_size": TINY_IMAGE_SIZE,
         "action_expert_hidden_size": TINY_EXPERT_HIDDEN,
@@ -339,31 +334,43 @@ def _sample_raw_batch(
 
 def test_factory_registration_and_config_validation(tiny_vlm_bundle: tuple[Path, dict[str, Any]]) -> None:
     assert get_policy_class("reki") is RekiPolicy
-    cfg = make_policy_config("reki", device="cpu")
+    with pytest.raises(ValueError, match="requires `fps`"):
+        make_policy_config("reki", device="cpu")
+    cfg = make_policy_config("reki", device="cpu", fps=50.0)
     assert isinstance(cfg, RekiConfig)
     assert cfg.dtype is torch.bfloat16
-    assert cfg.n_action_steps == cfg.chunk_size
+    assert cfg.n_action_steps == 50
 
-    # Delta indices with history_k=3 vs history_k=1.
+    # Delta indices with history_k=3 (chunk_size=25 > stride=20 defaults n_action_steps to stride=20) vs history_k=1.
     cfg_k3 = _make_tiny_reki_config(
-        tiny_vlm_bundle, history_k=3, fps=20.0, history_stride_s=1.0, chunk_size=6
+        tiny_vlm_bundle, history_k=3, fps=20.0, history_stride_s=1.0, chunk_size=25
     )
+    assert cfg_k3.n_action_steps == 20
     assert cfg_k3.observation_delta_indices == [-40, -20, 0]
     assert cfg_k3.action_delta_indices == [
-        *range(-40, -34),
-        *range(-20, -14),
-        *range(0, 6),
+        *range(-40, -15),
+        *range(-20, 5),
+        *range(0, 25),
     ]
     assert cfg_k3.reward_delta_indices is None
 
-    cfg_k1 = _make_tiny_reki_config(tiny_vlm_bundle, history_k=1, chunk_size=6)
+    cfg_k1 = _make_tiny_reki_config(tiny_vlm_bundle, history_k=1, fps=None, chunk_size=6, n_action_steps=4)
+    assert cfg_k1.n_action_steps == 4
     assert cfg_k1.observation_delta_indices is None
     assert cfg_k1.action_delta_indices == [0, 1, 2, 3, 4, 5]
 
+    with pytest.raises(ValueError, match="requires `fps`"):
+        _make_tiny_reki_config(tiny_vlm_bundle, history_k=3, fps=None)
+    with pytest.raises(ValueError, match="exceeds chunk_size"):
+        _make_tiny_reki_config(tiny_vlm_bundle, history_k=3, fps=20.0, history_stride_s=1.0, chunk_size=10)
+    with pytest.raises(ValueError, match="n_action_steps"):
+        _make_tiny_reki_config(
+            tiny_vlm_bundle, history_k=3, fps=10.0, history_stride_s=1.0, chunk_size=50, n_action_steps=50
+        )
     with pytest.raises(ValueError, match="n_obs_steps=1"):
         _make_tiny_reki_config(tiny_vlm_bundle, n_obs_steps=2)
     with pytest.raises(ValueError, match="n_action_steps"):
-        _make_tiny_reki_config(tiny_vlm_bundle, chunk_size=6, n_action_steps=8)
+        _make_tiny_reki_config(tiny_vlm_bundle, history_k=1, chunk_size=6, n_action_steps=8)
     with pytest.raises(ValueError, match="divisible"):
         _make_tiny_reki_config(tiny_vlm_bundle, action_expert_hidden_size=30, action_expert_num_heads=4)
     with pytest.raises(ValueError, match="state_encoding"):
@@ -394,7 +401,7 @@ def test_embodiment_resolution(tiny_vlm_bundle: tuple[Path, dict[str, Any]]) -> 
 
 
 def test_rotation_helpers_and_pre_post_processor_transforms(
-    tiny_vlm_bundle: tuple[Path, dict[str, Any]], tmp_path: Path
+    tiny_vlm_bundle: tuple[Path, dict[str, Any]],
 ) -> None:
     rng = np.random.default_rng(42)
     rotvecs = rng.uniform(-0.8, 0.8, size=(12, 3))
@@ -457,36 +464,32 @@ def test_rotation_helpers_and_pre_post_processor_transforms(
     assert unnorm_act.device.type == "cpu" and unnorm_act.dtype == torch.float32
     torch.testing.assert_close(unnorm_act, raw_act, atol=1e-5, rtol=1e-5)
 
-    # Parquet quantile recomputation test when pyarrow is available.
-    if _pyarrow_available:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
-        ds_root = tmp_path / "synthetic_ds"
-        data_dir = ds_root / "data" / "chunk-000"
-        data_dir.mkdir(parents=True)
-        n_rows = 40
-        raw_states_np = rng.uniform(-0.5, 0.5, size=(n_rows, 9)).astype(np.float32)
-        raw_actions_np = rng.uniform(-0.4, 0.4, size=(n_rows, 7)).astype(np.float32)
-        table = pa.table(
-            {
-                OBS_STATE: [row.tolist() for row in raw_states_np],
-                ACTION: [row.tolist() for row in raw_actions_np],
-            }
-        )
-        pq.write_table(table, data_dir / "file-000.parquet")
-        fake_meta = SimpleNamespace(root=ds_root, fps=20.0, robot_type="franka")
-        raw_untransformed_stats = {
-            OBS_STATE: {"q01": -torch.ones(9), "q99": torch.ones(9)},
-            ACTION: {"q01": -torch.ones(7), "q99": torch.ones(7)},
-        }
-        pre_pq, post_pq = make_reki_pre_post_processors(
-            cfg, dataset_stats=raw_untransformed_stats, dataset_meta=fake_meta
-        )
-        inf_out = pre_pq(_sample_raw_batch(batch_size=1, state_dim=9, action_dim=7, training=False))
-        assert inf_out[OBS_STATE].shape == (1, 8)
-        decoded = post_pq(torch.zeros(1, TINY_CHUNK_SIZE, 7))
-        assert decoded.shape == (1, TINY_CHUNK_SIZE, 7)
+    # Raw 9D trainer dataset_stats are sliced in memory to 8D without overwriting sentinel quantiles.
+    raw_trainer_stats = {
+        OBS_STATE: {
+            "q01": torch.full((9,), -123.0, dtype=torch.float32),
+            "q99": torch.full((9,), 123.0, dtype=torch.float32),
+        },
+        ACTION: {
+            "q01": torch.full((7,), -45.0, dtype=torch.float32),
+            "q99": torch.full((7,), 45.0, dtype=torch.float32),
+        },
+    }
+    pre_raw, post_raw = make_reki_pre_post_processors(cfg, dataset_stats=raw_trainer_stats)
+    norm_step = next(s for s in pre_raw.steps if hasattr(s, "_tensor_stats"))
+    assert norm_step._tensor_stats[OBS_STATE]["q01"].shape == (8,)
+    torch.testing.assert_close(
+        norm_step._tensor_stats[OBS_STATE]["q01"],
+        torch.tensor([-123.0] * 7 + [0.0], dtype=torch.float32),
+    )
+    torch.testing.assert_close(
+        norm_step._tensor_stats[ACTION]["q01"],
+        torch.full((7,), -45.0, dtype=torch.float32),
+    )
+    inf_out = pre_raw(_sample_raw_batch(batch_size=1, state_dim=9, action_dim=7, training=False))
+    assert inf_out[OBS_STATE].shape == (1, 8)
+    decoded = post_raw(torch.zeros(1, TINY_CHUNK_SIZE, 7))
+    assert decoded.shape == (1, TINY_CHUNK_SIZE, 7)
 
 
 def test_camera_role_tokens_and_structured_prompt(tmp_path: Path) -> None:
@@ -738,7 +741,9 @@ def test_register_memory_causality_and_streaming_cache_equivalence(
 def test_inference_queue_reset_drop_and_chunk_contracts(
     tiny_vlm_bundle: tuple[Path, dict[str, Any]],
 ) -> None:
-    cfg = _make_tiny_reki_config(tiny_vlm_bundle, chunk_size=6, n_action_steps=4, history_k=3)
+    cfg = _make_tiny_reki_config(
+        tiny_vlm_bundle, chunk_size=6, n_action_steps=4, history_k=3, fps=20.0, history_stride_s=0.2
+    )
     policy = RekiPolicy(cfg)
     with torch.no_grad():
         for mod in policy.model.vlm_with_expert.action_expert.modules():
@@ -896,60 +901,26 @@ def test_offline_checkpoint_roundtrip_sharded_multi_embodiment_and_legacy_hub(
     assert list(so101_policy.model.vlm_with_expert.state_mlps.keys()) == ["so101_6d"]
     assert so101_policy.model.vlm_with_expert.state_mlps["so101_6d"][0].in_features == 6
 
-    # 3. Legacy Kyutai Hub checkpoint format (`reki_inference.json` + `reki_stats.safetensors`).
-    legacy_dir = tmp_path / "kyutai_legacy_libero"
-    policy.save_pretrained(legacy_dir)
-    legacy_cfg = json.loads((legacy_dir / "config.json").read_text())
-    legacy_cfg.update(
-        {
-            "vlm_model_id": str(tiny_vlm_bundle[0]),
-            "camera_map": {
-                "observation.images.top": "camera_top",
-                "observation.images.wrist": "camera_wrist_left",
-            },
-            "embodiment": None,
-            "robot_type": "unknown",
-            "control_mode": "",
-        }
-    )
-    # Simulate raw 9D LIBERO input_features in config.json while state MLP in weights is 8D (`franka`).
-    legacy_cfg["input_features"][OBS_STATE]["shape"] = [9]
-    (legacy_dir / "config.json").write_text(json.dumps(legacy_cfg))
-    (legacy_dir / LEGACY_INFERENCE_SPEC_FILENAME).write_text(
-        json.dumps(
-            {
-                "dataset": "libero",
-                "embodiment": "franka",
-                "robot_type": "franka",
-                "control_mode": "delta end-effector",
-                "prompt_fps": 20.0,
-                "chunk_size": TINY_CHUNK_SIZE,
-                "camera_keys": ["camera_top", "camera_wrist_left"],
-                "state_slice": [0, 1, 2, 3, 4, 5, 6, None],
-                "state_euler_blocks": [[3, 6]],
-                "state_recenter_roll": True,
-                "euler_rot_dims": [3, 6],
-            }
-        )
-    )
-    save_file(
-        {
-            "shared/state/qk01": torch.full((8,), -3.5),
-            "shared/state/qk99": torch.full((8,), 3.5),
-            "shared/action/qk01": torch.full((7,), -1.0),
-            "shared/action/qk99": torch.full((7,), 1.0),
-        },
-        legacy_dir / LEGACY_STATS_FILENAME,
-    )
+    # 3. Base checkpoint fine-tuning (no `policy_preprocessor.json`) & strict missing-stats validation.
+    with pytest.raises(ValueError, match="has no saved `policy_preprocessor.json`"):
+        make_pre_post_processors(so101_policy.config, pretrained_path=sharded_dir)
 
-    legacy_policy = RekiPolicy.from_pretrained(legacy_dir)
-    assert legacy_policy.config.embodiment == "franka"
-    assert legacy_policy.config.gripper_flip_action == [6]
-    assert legacy_policy.config.action_euler_blocks == [[3, 6]]
-    leg_pre, leg_post = make_pre_post_processors(legacy_policy.config, pretrained_path=legacy_dir)
-    raw_libero_obs = _sample_raw_batch(batch_size=1, state_dim=9, action_dim=7, training=False, seed=88)
-    act_step = leg_post(legacy_policy.select_action(leg_pre(raw_libero_obs), noise=noise))
-    assert act_step.shape == (1, 7) and torch.isfinite(act_step).all()
+    ft_pre, ft_post = make_pre_post_processors(
+        so101_policy.config,
+        pretrained_path=sharded_dir,
+        dataset_stats=_identity_stats(state_dim=6, action_dim=6),
+    )
+    raw_so101_obs = _sample_raw_batch(batch_size=1, state_dim=6, action_dim=6, training=False, seed=88)
+    act_step = ft_post(so101_policy.select_action(ft_pre(raw_so101_obs), noise=noise))
+    assert act_step.shape == (1, 6) and torch.isfinite(act_step).all()
+
+    # Missing quantile keys (`q01` / `q99`) must fail loudly rather than silently skipping normalization.
+    bad_stats = {
+        OBS_STATE: {"mean": torch.zeros(6), "std": torch.ones(6)},
+        ACTION: {"q01": -torch.ones(6), "q99": torch.ones(6)},
+    }
+    with pytest.raises(ValueError, match="QUANTILES normalization requires"):
+        make_pre_post_processors(so101_policy.config, dataset_stats=bad_stats)
 
 
 @pytest.mark.skipif(not _peft_available, reason="peft is not installed")
@@ -958,6 +929,8 @@ def test_default_peft_lora_targets(tiny_vlm_bundle: tuple[Path, dict[str, Any]])
 
     policy = RekiPolicy(_make_tiny_reki_config(tiny_vlm_bundle))
     targets = policy._get_default_peft_targets()
+    assert "state_mlps" not in targets["modules_to_save"]
+    assert "state_mlps.franka" in targets["modules_to_save"]
     peft_cfg = LoraConfig(
         r=4,
         lora_alpha=8,
@@ -968,17 +941,102 @@ def test_default_peft_lora_targets(tiny_vlm_bundle: tuple[Path, dict[str, Any]])
     trainable_names = [n for n, p in wrapped.named_parameters() if p.requires_grad]
     assert any("lora_" in n for n in trainable_names)
     assert any("action_expert" in n for n in trainable_names)
+    assert any("state_mlps.franka" in n for n in trainable_names)
     assert any("action_out_proj" in n for n in trainable_names)
+
+    # Verify forward + backward + inference actually execute through PEFT wrappers.
+    pre, _ = make_pre_post_processors(policy.config, dataset_stats=_identity_stats())
+    train_batch = pre(_sample_raw_batch(batch_size=2, history_k=2, seed=71))
+    loss, _ = wrapped.forward(train_batch)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert any(
+        p.grad is not None and p.grad.abs().sum() > 0
+        for n, p in wrapped.named_parameters()
+        if p.requires_grad and ("lora_" in n or "action_expert" in n)
+    )
+
+    # Also verify `state_encoding='none'` omits `state_mlps.*` and `state_adaln_proj`.
+    no_state_policy = RekiPolicy(_make_tiny_reki_config(tiny_vlm_bundle, state_encoding="none"))
+    no_state_targets = no_state_policy._get_default_peft_targets()
+    assert not any(m.startswith("state_mlps") for m in no_state_targets["modules_to_save"])
+    assert "state_adaln_proj" not in no_state_targets["modules_to_save"]
+    get_peft_model(
+        no_state_policy,
+        LoraConfig(
+            r=4,
+            lora_alpha=8,
+            target_modules=no_state_targets["target_modules"],
+            modules_to_save=no_state_targets["modules_to_save"],
+        ),
+    )
+
+
+def test_fsdp2_fully_shard_forward_backward_and_inference(
+    tiny_vlm_bundle: tuple[Path, dict[str, Any]],
+) -> None:
+    """FSDP2 `fully_shard` over `RekiPolicy._fsdp_wrap_modules` runs train (with checkpointing) and inference."""
+    import socket
+
+    import torch.distributed as dist
+    from torch.distributed.fsdp import fully_shard, register_fsdp_forward_method
+    from torch.distributed.tensor import DTensor
+
+    if dist.is_initialized():
+        pytest.skip("torch.distributed already initialized")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=0,
+        world_size=1,
+    )
+    try:
+        cfg = _make_tiny_reki_config(tiny_vlm_bundle, gradient_checkpointing=True)
+        policy = RekiPolicy(cfg)
+        pre, _ = make_pre_post_processors(policy.config, dataset_stats=_identity_stats())
+
+        wrap_names = set(policy._fsdp_wrap_modules)
+        wrapped_counts = dict.fromkeys(wrap_names, 0)
+        for module in list(policy.modules()):
+            cls_name = type(module).__name__
+            if module is not policy and cls_name in wrap_names:
+                fully_shard(module)
+                wrapped_counts[cls_name] += 1
+        fully_shard(policy)
+        for method_name in policy._fsdp_forward_methods:
+            register_fsdp_forward_method(policy, method_name)
+
+        assert all(count > 0 for count in wrapped_counts.values()), wrapped_counts
+        assert wrapped_counts["ActionExpertLayer"] == TINY_EXPERT_LAYERS
+        assert isinstance(policy.model.vlm_with_expert.expert_layer(0).self_attn.q_proj.weight, DTensor)
+
+        train_batch = pre(_sample_raw_batch(batch_size=2, history_k=2, seed=91))
+        loss, _ = policy(train_batch)
+        loss.backward()
+        assert torch.isfinite(loss)
+        assert policy.model.vlm_with_expert.expert_layer(0).self_attn.q_proj.weight.grad is not None
+
+        obs_batch = pre(_sample_raw_batch(batch_size=1, training=False, seed=92))
+        chunk = policy.predict_action_chunk(obs_batch)
+        assert chunk.shape == (1, TINY_CHUNK_SIZE, ACTION_DIM) and torch.isfinite(chunk).all()
+    finally:
+        dist.destroy_process_group()
 
 
 def test_runtime_dataset_meta_and_policy_init_resolution(
     tiny_vlm_bundle: tuple[Path, dict[str, Any]],
 ) -> None:
-    """`RekiPolicy` and `make_reki_pre_post_processors` resolve fps/robot_type via `_runtime_dataset_meta`."""
+    """`RekiPolicy` and `make_reki_pre_post_processors` resolve fps (`history_k=1`) & `robot_type`, and reject fps mismatch (`history_k>1`)."""
     from types import SimpleNamespace
 
     cfg = _make_tiny_reki_config(
         tiny_vlm_bundle,
+        history_k=1,
         fps=None,
         robot_type="unknown",
         embodiment=None,
@@ -996,6 +1054,10 @@ def test_runtime_dataset_meta_and_policy_init_resolution(
     reki_steps = [s for s in pre.steps if isinstance(s, RekiPreprocessorStep)]
     assert len(reki_steps) == 1 and reki_steps[0].fps == 15.0 and reki_steps[0].robot_type == "franka"
 
+    cfg_mismatch = _make_tiny_reki_config(tiny_vlm_bundle, history_k=3, fps=20.0)
+    with pytest.raises(ValueError, match="does not match dataset fps"):
+        RekiPolicy(cfg_mismatch, dataset_meta=fake_meta)
+
 
 def test_relative_actions_incompatible_config_rejected(
     tiny_vlm_bundle: tuple[Path, dict[str, Any]],
@@ -1011,7 +1073,9 @@ def test_all_padded_chunk_in_window_and_dtype_cast_and_unpack(
     tiny_vlm_bundle: tuple[Path, dict[str, Any]],
 ) -> None:
     """All-padded chunks inside `k_eff > 1`, `.to(float32)`, and Tensor `reki_seq_lens` unpacking work."""
-    cfg = _make_tiny_reki_config(tiny_vlm_bundle, history_k=3, chunk_size=4, n_action_steps=4)
+    cfg = _make_tiny_reki_config(
+        tiny_vlm_bundle, history_k=3, chunk_size=4, n_action_steps=4, fps=20.0, history_stride_s=0.2
+    )
     policy = RekiPolicy(cfg)
     policy.to(torch.float32)
     pre, _ = make_reki_pre_post_processors(cfg, dataset_stats=_identity_stats())
@@ -1036,7 +1100,9 @@ def test_batch_size_gt1_register_cache_isolation(
     tiny_vlm_bundle: tuple[Path, dict[str, Any]],
 ) -> None:
     """`predict_action_chunk` with `batch_size=2` maintains independent `RegisterCache` entries."""
-    cfg = _make_tiny_reki_config(tiny_vlm_bundle, history_k=3, chunk_size=4, n_action_steps=4)
+    cfg = _make_tiny_reki_config(
+        tiny_vlm_bundle, history_k=3, chunk_size=4, n_action_steps=4, fps=20.0, history_stride_s=0.2
+    )
     policy = RekiPolicy(cfg)
     policy.eval()
     pre, _ = make_reki_pre_post_processors(cfg, dataset_stats=_identity_stats())

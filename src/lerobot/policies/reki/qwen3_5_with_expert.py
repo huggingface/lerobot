@@ -625,6 +625,44 @@ class ActionExpertCrossAttention(nn.Module):
         self.o_proj = nn.Linear(expert_hidden, expert_hidden, bias=False)
 
 
+def _rope1(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    """Apply rotary position embeddings `(cos, sin)` to a single `[..., M, H, D]` tensor."""
+    cos_u, sin_u = cos.unsqueeze(-2), sin.unsqueeze(-2)
+    rotary_dim = cos_u.shape[-1]
+    x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
+    x_embed = (x_rot * cos_u) + (rotate_half(x_rot) * sin_u)
+    return torch.cat([x_embed, x_pass], dim=-1)
+
+
+def _cached_cross_attn(
+    c_attn: ActionExpertCrossAttention,
+    q_ca_hidden: Tensor,
+    cos_ca: Tensor,
+    sin_ca: Tensor,
+    k_ca: Tensor,
+    v_ca: Tensor,
+    cu_q: Tensor,
+    cu_k: Tensor,
+    head_dim: int,
+    n_rows: int,
+) -> Tensor:
+    """Evaluate single-sample cross-attention against precomputed VLM source `k_ca`/`v_ca`."""
+    q_ca = c_attn.q_norm(c_attn.q_proj(q_ca_hidden).view(n_rows, c_attn.n_q_heads, head_dim))
+    q_ca = _rope1(q_ca, cos_ca, sin_ca)
+    y_ca = varlen_attention(q_ca, k_ca, v_ca, cu_q, cu_k, n_rows, k_ca.shape[0]).view(n_rows, -1)
+    return c_attn.o_proj(y_ca)
+
+
+class _RegisterAttentionIndex(NamedTuple):
+    """Cached gather and `cu_seqlens` indices for training-time register-memory self-attention."""
+
+    kv_idx: Tensor
+    cu_q: Tensor
+    cu_kv: Tensor
+    max_q: int
+    max_kv: int
+
+
 class ActionExpertLayer(nn.Module):
     """One DiT block of the REKI action expert: self-attention, cross-attention, SwiGLU MLP."""
 
@@ -642,6 +680,252 @@ class ActionExpertLayer(nn.Module):
         self.input_layernorm: nn.Module = Qwen3_5RMSNorm(expert_hidden, eps=eps)
         self.cross_attn_layernorm: nn.Module = Qwen3_5RMSNorm(expert_hidden, eps=eps)
         self.post_attention_layernorm: nn.Module = Qwen3_5RMSNorm(expert_hidden, eps=eps)
+
+    def forward(self, hidden: Tensor, *, mode: str = "train", **kwargs: Any) -> Any:
+        """Execute one DiT expert block so FSDP2 forward hooks unshard/reshard cleanly."""
+        if mode == "train":
+            return self._forward_train(
+                hidden,
+                adarms_cond=kwargs["adarms_cond"],
+                is_register=kwargs["is_register"],
+                sa_cos=kwargs["sa_cos"],
+                sa_sin=kwargs["sa_sin"],
+                reg_attn=kwargs["reg_attn"],
+                src=kwargs["src"],
+                cu_q_ca=kwargs["cu_q_ca"],
+                cu_src=kwargs["cu_src"],
+                max_q_ca=kwargs["max_q_ca"],
+                max_src=kwargs["max_src"],
+                a_cos=kwargs["a_cos"],
+                a_sin=kwargs["a_sin"],
+                s_cos=kwargs["s_cos"],
+                s_sin=kwargs["s_sin"],
+            )
+        if mode == "build_ca_kv":
+            return self._forward_build_ca_kv(hidden, kwargs["s_cos"], kwargs["s_sin"])
+        if mode == "modulations":
+            return self._forward_modulations(hidden)
+        if mode == "denoise_first":
+            return self._forward_denoise_first(
+                hidden,
+                mod_triple=kwargs["mod_triple"],
+                is_register=kwargs["is_register"],
+                n_reg=kwargs["n_reg"],
+                n_act=kwargs["n_act"],
+                n_mem=kwargs["n_mem"],
+                cos=kwargs["cos"],
+                sin=kwargs["sin"],
+                cos_ca=kwargs["cos_ca"],
+                sin_ca=kwargs["sin_ca"],
+                prev_rot_layer=kwargs["prev_rot_layer"],
+                prev_v_layer=kwargs["prev_v_layer"],
+                cu_q=kwargs["cu_q"],
+                cu_kv=kwargs["cu_kv"],
+                cu_rows=kwargs["cu_rows"],
+                cu_src=kwargs["cu_src"],
+                k_ca=kwargs["k_ca"],
+                v_ca=kwargs["v_ca"],
+            )
+        if mode == "denoise_step":
+            return self._forward_denoise_step(
+                hidden,
+                mod_triple=kwargs["mod_triple"],
+                a_cos=kwargs["a_cos"],
+                a_sin=kwargs["a_sin"],
+                cos_ca=kwargs["cos_ca"],
+                sin_ca=kwargs["sin_ca"],
+                mem_k=kwargs["mem_k"],
+                mem_v=kwargs["mem_v"],
+                cu_a=kwargs["cu_a"],
+                cu_kv=kwargs["cu_kv"],
+                cu_src=kwargs["cu_src"],
+                k_ca=kwargs["k_ca"],
+                v_ca=kwargs["v_ca"],
+            )
+        raise ValueError(f"Unknown ActionExpertLayer forward mode: {mode!r}.")
+
+    def _forward_train(
+        self,
+        hidden: Tensor,
+        *,
+        adarms_cond: Tensor,
+        is_register: Tensor,
+        sa_cos: Tensor,
+        sa_sin: Tensor,
+        reg_attn: _RegisterAttentionIndex,
+        src: Tensor,
+        cu_q_ca: Tensor,
+        cu_src: Tensor,
+        max_q_ca: int,
+        max_src: int,
+        a_cos: Tensor,
+        a_sin: Tensor,
+        s_cos: Tensor,
+        s_sin: Tensor,
+    ) -> Tensor:
+        total_rows = hidden.shape[0]
+        e_attn = self.self_attn
+        head_dim = e_attn.head_dim
+
+        e_norm, e_gate = cast(RegisterAdaRMSNorm, self.input_layernorm)(
+            hidden, cond=adarms_cond, is_register=is_register
+        )
+        q_e = e_attn.q_norm(e_attn.q_proj(e_norm).view(total_rows, e_attn.n_q_heads, head_dim))
+        k_e = e_attn.k_norm(e_attn.k_proj(e_norm).view(total_rows, e_attn.n_kv_heads, head_dim))
+        v_e = e_attn.v_proj(e_norm).view(total_rows, e_attn.n_kv_heads, head_dim)
+        q_e, k_e = apply_rotary_pos_emb(q_e, k_e, sa_cos, sa_sin, unsqueeze_dim=1)
+        idx, cu_q, cu_kv, max_q_seg, max_kv = reg_attn
+        y_sa = varlen_attention(q_e, k_e[idx], v_e[idx], cu_q, cu_kv, max_q_seg, max_kv)
+        out_sa = e_attn.o_proj(y_sa.reshape(total_rows, -1))
+        h = gated_residual(hidden, out_sa, e_gate)
+
+        ca_norm, ca_gate = cast(RegisterAdaRMSNorm, self.cross_attn_layernorm)(
+            h, cond=adarms_cond, is_register=is_register
+        )
+        c_attn = self.cross_attn
+        q_ca = c_attn.q_norm(c_attn.q_proj(ca_norm).view(total_rows, c_attn.n_q_heads, head_dim))
+        q_ca, _ = apply_rotary_pos_emb(q_ca, torch.empty_like(q_ca[:, :1]), a_cos, a_sin, unsqueeze_dim=1)
+        src_rows = src.shape[0]
+        k_ca = c_attn.k_norm(c_attn.k_proj(src).view(src_rows, c_attn.n_kv_heads, head_dim))
+        _, k_ca = apply_rotary_pos_emb(torch.empty_like(k_ca[:, :1]), k_ca, s_cos, s_sin, unsqueeze_dim=1)
+        v_ca = c_attn.v_proj(src).view(src_rows, c_attn.n_kv_heads, head_dim)
+        y_ca = varlen_attention(q_ca, k_ca, v_ca, cu_q_ca, cu_src, max_q_ca, max_src).view(total_rows, -1)
+        h = gated_residual(h, c_attn.o_proj(y_ca), ca_gate)
+
+        h_norm2, gate2 = cast(RegisterAdaRMSNorm, self.post_attention_layernorm)(
+            h, cond=adarms_cond, is_register=is_register
+        )
+        return gated_residual(h, self.mlp(h_norm2), gate2)
+
+    def _forward_build_ca_kv(self, src: Tensor, s_cos: Tensor, s_sin: Tensor) -> tuple[Tensor, Tensor]:
+        c_attn = self.cross_attn
+        src_len = src.shape[0]
+        head_dim = c_attn.head_dim
+        k_ca = c_attn.k_norm(c_attn.k_proj(src).view(src_len, c_attn.n_kv_heads, head_dim))
+        k_ca = _rope1(k_ca, s_cos, s_sin)
+        v_ca = c_attn.v_proj(src).view(src_len, c_attn.n_kv_heads, head_dim)
+        return k_ca, v_ca
+
+    def _forward_modulations(self, cond: Tensor) -> Tensor:
+        parts = [
+            cast(RegisterAdaRMSNorm, norm).dense(cond)
+            for norm in (self.input_layernorm, self.cross_attn_layernorm, self.post_attention_layernorm)
+            if cast(RegisterAdaRMSNorm, norm).dense is not None
+        ]
+        return torch.cat(parts, dim=-1)
+
+    def _forward_denoise_first(
+        self,
+        hidden: Tensor,
+        *,
+        mod_triple: tuple[Tensor, Tensor, Tensor],
+        is_register: Tensor,
+        n_reg: int,
+        n_act: int,
+        n_mem: int,
+        cos: Tensor,
+        sin: Tensor,
+        cos_ca: Tensor,
+        sin_ca: Tensor,
+        prev_rot_layer: Tensor,
+        prev_v_layer: Tensor,
+        cu_q: Tensor,
+        cu_kv: Tensor,
+        cu_rows: Tensor,
+        cu_src: Tensor,
+        k_ca: Tensor,
+        v_ca: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        n_rows = n_reg + n_act
+        e_attn = self.self_attn
+        head_dim = e_attn.head_dim
+        mod_sa, mod_ca, mod_mlp = mod_triple
+        e_norm, e_gate = modulated_norm(
+            cast(PiGemmaRMSNorm, self.input_layernorm), hidden, mod_sa, is_register
+        )
+        q = e_attn.q_norm(e_attn.q_proj(e_norm).view(n_rows, e_attn.n_q_heads, head_dim))
+        k = e_attn.k_norm(e_attn.k_proj(e_norm).view(n_rows, e_attn.n_kv_heads, head_dim))
+        v = e_attn.v_proj(e_norm).view(n_rows, e_attn.n_kv_heads, head_dim)
+        cur_k_i, cur_v_i = k[:n_reg], v[:n_reg]
+        q, k_rot = apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1)
+        mem_k = torch.cat([prev_rot_layer, k_rot[:n_reg]], dim=0)
+        mem_v = torch.cat([prev_v_layer, v[:n_reg]], dim=0)
+
+        y_sa = varlen_attention(
+            q,
+            torch.cat([mem_k, mem_k, k_rot[n_reg:]], dim=0),
+            torch.cat([mem_v, mem_v, v[n_reg:]], dim=0),
+            cu_q,
+            cu_kv,
+            max(n_reg, n_act),
+            n_mem + n_act,
+        ).view(n_rows, -1)
+        h = gated_residual(hidden, e_attn.o_proj(y_sa), e_gate)
+
+        ca_norm, ca_gate = modulated_norm(
+            cast(PiGemmaRMSNorm, self.cross_attn_layernorm), h, mod_ca, is_register
+        )
+        out_ca = _cached_cross_attn(
+            self.cross_attn, ca_norm, cos_ca, sin_ca, k_ca, v_ca, cu_rows, cu_src, head_dim, n_rows
+        )
+        h = gated_residual(h, out_ca, ca_gate)
+
+        h_norm2, gate2 = modulated_norm(
+            cast(PiGemmaRMSNorm, self.post_attention_layernorm), h, mod_mlp, is_register
+        )
+        next_hidden = gated_residual(h, self.mlp(h_norm2), gate2)
+        return next_hidden, cur_k_i, cur_v_i, mem_k, mem_v
+
+    def _forward_denoise_step(
+        self,
+        action_hidden: Tensor,
+        *,
+        mod_triple: tuple[Tensor, Tensor, Tensor],
+        a_cos: Tensor,
+        a_sin: Tensor,
+        cos_ca: Tensor,
+        sin_ca: Tensor,
+        mem_k: Tensor,
+        mem_v: Tensor,
+        cu_a: Tensor,
+        cu_kv: Tensor,
+        cu_src: Tensor,
+        k_ca: Tensor,
+        v_ca: Tensor,
+    ) -> Tensor:
+        cs = action_hidden.shape[0]
+        e_attn = self.self_attn
+        head_dim = e_attn.head_dim
+        mod_sa, mod_ca, mod_mlp = mod_triple
+        a_norm, a_gate = modulated_norm(cast(PiGemmaRMSNorm, self.input_layernorm), action_hidden, mod_sa)
+        qa = e_attn.q_norm(e_attn.q_proj(a_norm).view(cs, e_attn.n_q_heads, head_dim))
+        ka = e_attn.k_norm(e_attn.k_proj(a_norm).view(cs, e_attn.n_kv_heads, head_dim))
+        va = e_attn.v_proj(a_norm).view(cs, e_attn.n_kv_heads, head_dim)
+        qa, ka = apply_rotary_pos_emb(qa, ka, a_cos, a_sin, unsqueeze_dim=1)
+
+        y_sa = (
+            varlen_attention(
+                qa,
+                torch.cat([mem_k, ka], dim=0),
+                torch.cat([mem_v, va], dim=0),
+                cu_a,
+                cu_kv,
+                cs,
+                mem_k.shape[0] + cs,
+            )
+            .to(action_hidden.dtype)
+            .view(cs, -1)
+        )
+        h = gated_residual(action_hidden, e_attn.o_proj(y_sa), a_gate)
+
+        ca_norm, ca_gate = modulated_norm(cast(PiGemmaRMSNorm, self.cross_attn_layernorm), h, mod_ca)
+        out_ca = _cached_cross_attn(
+            self.cross_attn, ca_norm, cos_ca, sin_ca, k_ca, v_ca, cu_a, cu_src, head_dim, cs
+        )
+        h = gated_residual(h, out_ca, ca_gate)
+
+        h_norm2, gate2 = modulated_norm(cast(PiGemmaRMSNorm, self.post_attention_layernorm), h, mod_mlp)
+        return gated_residual(h, self.mlp(h_norm2), gate2)
 
 
 class Qwen3_5ActionExpert(nn.Module):  # noqa: N801
@@ -686,44 +970,6 @@ class CrossAttnCache:
         self.ca_start: Tensor | None = None
         self.cross_attn_kv: list[tuple[Tensor, Tensor]] | None = None
         self.register_step: dict[str, Any] | None = None
-
-
-def _rope1(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-    """Apply rotary position embeddings `(cos, sin)` to a single `[..., M, H, D]` tensor."""
-    cos_u, sin_u = cos.unsqueeze(-2), sin.unsqueeze(-2)
-    rotary_dim = cos_u.shape[-1]
-    x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
-    x_embed = (x_rot * cos_u) + (rotate_half(x_rot) * sin_u)
-    return torch.cat([x_embed, x_pass], dim=-1)
-
-
-def _cached_cross_attn(
-    c_attn: ActionExpertCrossAttention,
-    q_ca_hidden: Tensor,
-    cos_ca: Tensor,
-    sin_ca: Tensor,
-    k_ca: Tensor,
-    v_ca: Tensor,
-    cu_q: Tensor,
-    cu_k: Tensor,
-    head_dim: int,
-    n_rows: int,
-) -> Tensor:
-    """Evaluate single-sample cross-attention against precomputed VLM source `k_ca`/`v_ca`."""
-    q_ca = c_attn.q_norm(c_attn.q_proj(q_ca_hidden).view(n_rows, c_attn.n_q_heads, head_dim))
-    q_ca = _rope1(q_ca, cos_ca, sin_ca)
-    y_ca = varlen_attention(q_ca, k_ca, v_ca, cu_q, cu_k, n_rows, k_ca.shape[0]).view(n_rows, -1)
-    return c_attn.o_proj(y_ca)
-
-
-class _RegisterAttentionIndex(NamedTuple):
-    """Cached gather and `cu_seqlens` indices for training-time register-memory self-attention."""
-
-    kv_idx: Tensor
-    cu_q: Tensor
-    cu_kv: Tensor
-    max_q: int
-    max_kv: int
 
 
 class _CrossAttnIndex(NamedTuple):
@@ -808,15 +1054,10 @@ class Qwen3_5ExpertInference:  # noqa: N801
         assert src is not None and src_pos is not None
         s_cos, s_sin = self.text_backbone.rotary_emb(src, src_pos)
         s_cos, s_sin = s_cos.squeeze(0), s_sin.squeeze(0)
-        src_len = src.shape[0]
-        src_kv: list[tuple[Tensor, Tensor]] = []
-        for layer_idx in range(len(self.action_expert.layers)):
-            c_attn = self.expert_layer(layer_idx).cross_attn
-            head_dim = c_attn.head_dim
-            k_ca = c_attn.k_norm(c_attn.k_proj(src).view(src_len, c_attn.n_kv_heads, head_dim))
-            k_ca = _rope1(k_ca, s_cos, s_sin)
-            v_ca = c_attn.v_proj(src).view(src_len, c_attn.n_kv_heads, head_dim)
-            src_kv.append((k_ca, v_ca))
+        src_kv: list[tuple[Tensor, Tensor]] = [
+            self.expert_layer(layer_idx)(src, mode="build_ca_kv", s_cos=s_cos, s_sin=s_sin)
+            for layer_idx in range(len(self.action_expert.layers))
+        ]
         past.cross_attn_kv = src_kv
         return src_kv
 
@@ -876,9 +1117,14 @@ class Qwen3_5ExpertInference:  # noqa: N801
 
     def expert_modulations(self, cond: Tensor) -> Tensor:
         """Compute concatenated AdaRMS modulations `[num_steps, sum(3 * hidden)]` for all steps."""
-        return torch.cat(
-            [norm.dense(cond) for norm in self._modulation_norms() if norm.dense is not None], -1
-        )
+        parts = [
+            self.expert_layer(layer_idx)(cond, mode="modulations")
+            for layer_idx in range(len(self.action_expert.layers))
+        ]
+        final_norm = cast(RegisterAdaRMSNorm, self.action_expert.norm)
+        if final_norm.dense is not None:
+            parts.append(final_norm.dense(cond))
+        return torch.cat(parts, -1)
 
     def split_modulation(self, row: Tensor) -> ExpertModulation:
         """Split a single Euler step's modulation row into per-layer `(SA, CA, MLP)` + final norm."""
@@ -918,47 +1164,31 @@ class Qwen3_5ExpertInference:  # noqa: N801
         cur_v: list[Tensor] = []
         mem_kv: list[tuple[Tensor, Tensor]] = []
         for layer_idx in range(len(self.action_expert.layers)):
-            e_layer = self.expert_layer(layer_idx)
-            e_attn = e_layer.self_attn
-            head_dim = e_attn.head_dim
-            mod_sa, mod_ca, mod_mlp = mods[0][layer_idx]
-            e_norm, e_gate = modulated_norm(
-                cast(PiGemmaRMSNorm, e_layer.input_layernorm), hidden, mod_sa, is_register
-            )
-            q = e_attn.q_norm(e_attn.q_proj(e_norm).view(n_rows, e_attn.n_q_heads, head_dim))
-            k = e_attn.k_norm(e_attn.k_proj(e_norm).view(n_rows, e_attn.n_kv_heads, head_dim))
-            v = e_attn.v_proj(e_norm).view(n_rows, e_attn.n_kv_heads, head_dim)
-            cur_k.append(k[:n_reg])
-            cur_v.append(v[:n_reg])
-            q, k_rot = apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1)
-            mem_k = torch.cat([prev_rot[layer_idx], k_rot[:n_reg]], dim=0)
-            mem_v = torch.cat([prev_v[layer_idx], v[:n_reg]], dim=0)
-            mem_kv.append((mem_k, mem_v))
-
-            y_sa = varlen_attention(
-                q,
-                torch.cat([mem_k, mem_k, k_rot[n_reg:]], dim=0),
-                torch.cat([mem_v, mem_v, v[n_reg:]], dim=0),
-                cu_q,
-                cu_kv,
-                max(n_reg, n_act),
-                n_mem + n_act,
-            ).view(n_rows, -1)
-            h = gated_residual(hidden, e_attn.o_proj(y_sa), e_gate)
-
             k_ca, v_ca = src_kv[layer_idx]
-            ca_norm, ca_gate = modulated_norm(
-                cast(PiGemmaRMSNorm, e_layer.cross_attn_layernorm), h, mod_ca, is_register
+            hidden, cur_k_i, cur_v_i, mem_k, mem_v = self.expert_layer(layer_idx)(
+                hidden,
+                mode="denoise_first",
+                mod_triple=mods[0][layer_idx],
+                is_register=is_register,
+                n_reg=n_reg,
+                n_act=n_act,
+                n_mem=n_mem,
+                cos=cos,
+                sin=sin,
+                cos_ca=cos_ca,
+                sin_ca=sin_ca,
+                prev_rot_layer=prev_rot[layer_idx],
+                prev_v_layer=prev_v[layer_idx],
+                cu_q=cu_q,
+                cu_kv=cu_kv,
+                cu_rows=cu_rows,
+                cu_src=cu_src,
+                k_ca=k_ca,
+                v_ca=v_ca,
             )
-            out_ca = _cached_cross_attn(
-                e_layer.cross_attn, ca_norm, cos_ca, sin_ca, k_ca, v_ca, cu_rows, cu_src, head_dim, n_rows
-            )
-            h = gated_residual(h, out_ca, ca_gate)
-
-            h_norm2, gate2 = modulated_norm(
-                cast(PiGemmaRMSNorm, e_layer.post_attention_layernorm), h, mod_mlp, is_register
-            )
-            hidden = gated_residual(h, e_layer.mlp(h_norm2), gate2)
+            cur_k.append(cur_k_i)
+            cur_v.append(cur_v_i)
+            mem_kv.append((mem_k, mem_v))
 
         final_norm = cast(PiGemmaRMSNorm, self.action_expert.norm)
         out, _ = modulated_norm(final_norm, hidden[n_reg:], mods[1])
@@ -970,52 +1200,30 @@ class Qwen3_5ExpertInference:  # noqa: N801
         """Run Euler steps `2..N` on action rows attending cached register memory + own actions."""
         src_kv, step = past.cross_attn_kv, past.register_step
         assert src_kv is not None and step is not None
-        cs = expert_hidden.shape[0]
         a_cos, a_sin = step["sa_pe"]
         cos_ca, sin_ca = step["ca_pe"]
         cu_a, cu_kv, cu_src = step["cu_act"], step["cu_kv"], step["cu_src"]
 
         action_hidden = expert_hidden
         for layer_idx in range(len(self.action_expert.layers)):
-            e_layer = self.expert_layer(layer_idx)
-            e_attn = e_layer.self_attn
-            head_dim = e_attn.head_dim
-            mod_sa, mod_ca, mod_mlp = mods[0][layer_idx]
-            a_norm, a_gate = modulated_norm(
-                cast(PiGemmaRMSNorm, e_layer.input_layernorm), action_hidden, mod_sa
-            )
-            qa = e_attn.q_norm(e_attn.q_proj(a_norm).view(cs, e_attn.n_q_heads, head_dim))
-            ka = e_attn.k_norm(e_attn.k_proj(a_norm).view(cs, e_attn.n_kv_heads, head_dim))
-            va = e_attn.v_proj(a_norm).view(cs, e_attn.n_kv_heads, head_dim)
-            qa, ka = apply_rotary_pos_emb(qa, ka, a_cos, a_sin, unsqueeze_dim=1)
-
             mem_k, mem_v = step["mem_kv"][layer_idx]
-            y_sa = (
-                varlen_attention(
-                    qa,
-                    torch.cat([mem_k, ka], dim=0),
-                    torch.cat([mem_v, va], dim=0),
-                    cu_a,
-                    cu_kv,
-                    cs,
-                    mem_k.shape[0] + cs,
-                )
-                .to(action_hidden.dtype)
-                .view(cs, -1)
-            )
-            h = gated_residual(action_hidden, e_attn.o_proj(y_sa), a_gate)
-
             k_ca, v_ca = src_kv[layer_idx]
-            ca_norm, ca_gate = modulated_norm(cast(PiGemmaRMSNorm, e_layer.cross_attn_layernorm), h, mod_ca)
-            out_ca = _cached_cross_attn(
-                e_layer.cross_attn, ca_norm, cos_ca, sin_ca, k_ca, v_ca, cu_a, cu_src, head_dim, cs
+            action_hidden = self.expert_layer(layer_idx)(
+                action_hidden,
+                mode="denoise_step",
+                mod_triple=mods[0][layer_idx],
+                a_cos=a_cos,
+                a_sin=a_sin,
+                cos_ca=cos_ca,
+                sin_ca=sin_ca,
+                mem_k=mem_k,
+                mem_v=mem_v,
+                cu_a=cu_a,
+                cu_kv=cu_kv,
+                cu_src=cu_src,
+                k_ca=k_ca,
+                v_ca=v_ca,
             )
-            h = gated_residual(h, out_ca, ca_gate)
-
-            h_norm2, gate2 = modulated_norm(
-                cast(PiGemmaRMSNorm, e_layer.post_attention_layernorm), h, mod_mlp
-            )
-            action_hidden = gated_residual(h, e_layer.mlp(h_norm2), gate2)
 
         final_norm = cast(PiGemmaRMSNorm, self.action_expert.norm)
         return modulated_norm(final_norm, action_hidden, mods[1])[0]
@@ -1391,21 +1599,13 @@ class Qwen3_5VLMWithExpert(Qwen3_5ExpertInference, nn.Module):  # noqa: N801
         mrope_positions = torch.stack([frame, slot, slot], dim=0).unsqueeze(1)
         return cast(tuple[Tensor, Tensor], self.text_backbone.rotary_emb(reference_hidden, mrope_positions))
 
-    def register_memory_attention(
-        self,
-        e_attn: ActionExpertSelfAttention,
-        q_e: Tensor,
-        k_e: Tensor,
-        v_e: Tensor,
-        total_rows: int,
-    ) -> Tensor:
-        """Run causal register-memory self-attention across packed `[R registers || draws]` blocks."""
+    def _get_register_attention_index(self, dev: torch.device) -> _RegisterAttentionIndex:
+        """Build and cache causal register-memory self-attention indices across packed blocks."""
         fw = self.fwd
         if fw.register_attention is None:
             assert fw.cs_per_sample is not None and fw.reg_kv_counts is not None
             assert fw.reg_kv_flat_idx is not None
             n_reg = self.num_registers
-            dev = q_e.device
             cs_e = fw.cs_per_sample.long().to(dev)
             n_blocks = cs_e.shape[0]
             n_draws = fw.flow_draws
@@ -1438,9 +1638,7 @@ class Qwen3_5VLMWithExpert(Qwen3_5ExpertInference, nn.Module):  # noqa: N801
                 max_q=max_q_seg,
                 max_kv=max_kv,
             )
-        idx, cu_q, cu_kv, max_q_seg, max_kv = fw.register_attention
-        y = varlen_attention(q_e, k_e[idx], v_e[idx], cu_q, cu_kv, max_q_seg, max_kv)
-        return e_attn.o_proj(y.reshape(total_rows, -1))
+        return fw.register_attention
 
     def _cross_attn_source(
         self,
@@ -1487,13 +1685,14 @@ class Qwen3_5VLMWithExpert(Qwen3_5ExpertInference, nn.Module):  # noqa: N801
         """Run all training-time blocks of the DiT action expert over packed rows."""
         assert self.fwd.cs_per_sample is not None and self.fwd.expert_is_register is not None
         cs_per_sample = self.fwd.cs_per_sample.to(action_hidden.device)
-        total_rows = action_hidden.shape[0]
         n_owners = robot_indices.shape[0]
         n_draws_q = cs_per_sample.shape[0] // n_owners
         is_register = self.fwd.expert_is_register
 
         src, cu_src, _, max_src, s_cos, s_sin = self._cross_attn_source(vlm_out, seq_lens, robot_indices)
         a_cos, a_sin = action_pe[0].squeeze(0), action_pe[1].squeeze(0)
+        sa_cos, sa_sin = sa_pe[0].squeeze(0), sa_pe[1].squeeze(0)
+        reg_attn = self._get_register_attention_index(action_hidden.device)
 
         cu_q_ca = cu_seqlens(cs_per_sample.to(torch.int32))
         max_q_ca = int(cs_per_sample.max().item())
@@ -1503,52 +1702,34 @@ class Qwen3_5VLMWithExpert(Qwen3_5ExpertInference, nn.Module):  # noqa: N801
             max_q_ca = int(per_owner_q.max().item())
 
         use_ckpt = self.gradient_checkpointing and self.training
-
-        def _layer_step(hidden: Tensor, layer_idx: int) -> Tensor:
-            e_layer = self.expert_layer(layer_idx)
-            e_attn = e_layer.self_attn
-            head_dim = e_attn.head_dim
-
-            e_norm, e_gate = cast(RegisterAdaRMSNorm, e_layer.input_layernorm)(
-                hidden, cond=adarms_cond, is_register=is_register
-            )
-            q_e = e_attn.q_norm(e_attn.q_proj(e_norm).view(total_rows, e_attn.n_q_heads, head_dim))
-            k_e = e_attn.k_norm(e_attn.k_proj(e_norm).view(total_rows, e_attn.n_kv_heads, head_dim))
-            v_e = e_attn.v_proj(e_norm).view(total_rows, e_attn.n_kv_heads, head_dim)
-            q_e, k_e = apply_rotary_pos_emb(
-                q_e, k_e, sa_pe[0].squeeze(0), sa_pe[1].squeeze(0), unsqueeze_dim=1
-            )
-            out_sa = self.register_memory_attention(e_attn, q_e, k_e, v_e, total_rows)
-            h = gated_residual(hidden, out_sa, e_gate)
-
-            ca_norm, ca_gate = cast(RegisterAdaRMSNorm, e_layer.cross_attn_layernorm)(
-                h, cond=adarms_cond, is_register=is_register
-            )
-            c_attn = e_layer.cross_attn
-            q_ca = c_attn.q_norm(c_attn.q_proj(ca_norm).view(total_rows, c_attn.n_q_heads, head_dim))
-            q_ca, _ = apply_rotary_pos_emb(q_ca, torch.empty_like(q_ca[:, :1]), a_cos, a_sin, unsqueeze_dim=1)
-            src_rows = src.shape[0]
-            k_ca = c_attn.k_norm(c_attn.k_proj(src).view(src_rows, c_attn.n_kv_heads, head_dim))
-            _, k_ca = apply_rotary_pos_emb(torch.empty_like(k_ca[:, :1]), k_ca, s_cos, s_sin, unsqueeze_dim=1)
-            v_ca = c_attn.v_proj(src).view(src_rows, c_attn.n_kv_heads, head_dim)
-            y_ca = varlen_attention(q_ca, k_ca, v_ca, cu_q_ca, cu_src, max_q_ca, max_src).view(total_rows, -1)
-            h = gated_residual(h, c_attn.o_proj(y_ca), ca_gate)
-
-            h_norm2, gate2 = cast(RegisterAdaRMSNorm, e_layer.post_attention_layernorm)(
-                h, cond=adarms_cond, is_register=is_register
-            )
-            return gated_residual(h, e_layer.mlp(h_norm2), gate2)
+        layer_kwargs: dict[str, Any] = {
+            "adarms_cond": adarms_cond,
+            "is_register": is_register,
+            "sa_cos": sa_cos,
+            "sa_sin": sa_sin,
+            "reg_attn": reg_attn,
+            "src": src,
+            "cu_q_ca": cu_q_ca,
+            "cu_src": cu_src,
+            "max_q_ca": max_q_ca,
+            "max_src": max_src,
+            "a_cos": a_cos,
+            "a_sin": a_sin,
+            "s_cos": s_cos,
+            "s_sin": s_sin,
+        }
 
         for layer_idx in range(len(self.action_expert.layers)):
+            e_layer = self.expert_layer(layer_idx)
             if use_ckpt:
                 action_hidden = cast(
                     Tensor,
                     torch.utils.checkpoint.checkpoint(
-                        _layer_step, action_hidden, layer_idx, use_reentrant=False
+                        e_layer, action_hidden, use_reentrant=False, **layer_kwargs
                     ),
                 )
             else:
-                action_hidden = _layer_step(action_hidden, layer_idx)
+                action_hidden = e_layer(action_hidden, **layer_kwargs)
         return action_hidden
 
     def forward(

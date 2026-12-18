@@ -9,11 +9,11 @@ VLM.
 
 - **Paper:** [REKI: Registering Knowledge in VLAs](https://arxiv.org/abs/2610.22178)
 - **Original repository:** https://github.com/kyutai-labs/reki
-- **Released weights:** [`kyutai/reki-2b`](https://huggingface.co/kyutai/reki-2b) (pretrained base),
-  [`kyutai/reki-2b-libero`](https://huggingface.co/kyutai/reki-2b-libero),
-  [`kyutai/reki-2b-robotwin-clean`](https://huggingface.co/kyutai/reki-2b-robotwin-clean),
-  [`kyutai/reki-2b-robotwin-cleanrand`](https://huggingface.co/kyutai/reki-2b-robotwin-cleanrand),
-  [`kyutai/reki-2b-robocasa365`](https://huggingface.co/kyutai/reki-2b-robocasa365)
+- **Released weights:** [`lerobot/reki-2b`](https://huggingface.co/lerobot/reki-2b) (pretrained base),
+  [`lerobot/reki-2b-libero`](https://huggingface.co/lerobot/reki-2b-libero),
+  [`lerobot/reki-2b-robotwin-clean`](https://huggingface.co/lerobot/reki-2b-robotwin-clean),
+  [`lerobot/reki-2b-robotwin-cleanrand`](https://huggingface.co/lerobot/reki-2b-robotwin-cleanrand),
+  [`lerobot/reki-2b-robocasa365`](https://huggingface.co/lerobot/reki-2b-robocasa365) (converted from [`kyutai/reki-2b*`](https://huggingface.co/kyutai))
 
 See the [REKI documentation](https://huggingface.co/docs/lerobot/reki) (`docs/source/reki.mdx`) for installation, fine-tuning with `lerobot-train`, and
 evaluation/deployment with `lerobot-eval` and `lerobot-rollout`.

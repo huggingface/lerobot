@@ -42,11 +42,7 @@ from ..common.flow_matching import sample_beta, sample_noise
 from ..common.vla_utils import create_sinusoidal_pos_embedding
 from ..pretrained import ActionSelectKwargs, PreTrainedPolicy, _missing_keys
 from ..utils import log_model_loading_keys
-from .configuration_reki import (
-    CAMERA_ROLE_TOKEN_IDS,
-    RekiConfig,
-    apply_legacy_reki_inference_spec,
-)
+from .configuration_reki import CAMERA_ROLE_TOKEN_IDS, RekiConfig
 from .processor_reki import (
     REKI_FRAME_POS,
     REKI_GROUP_INDEX,
@@ -494,7 +490,6 @@ class RekiPolicy(PreTrainedPolicy):
 
     _fsdp_wrap_modules: ClassVar[list[str] | None] = [
         "_PackedQwen3_5DecoderLayer",
-        "Qwen3_5DecoderLayer",
         "Qwen3_5VisionBlock",
         "ActionExpertLayer",
     ]
@@ -506,12 +501,7 @@ class RekiPolicy(PreTrainedPolicy):
         load_vlm_weights = bool(kwargs.pop("_load_vlm_weights", True))
         available_banks: dict[str, int] | None = kwargs.pop("_available_state_banks", None)
         dataset_meta = kwargs.pop("dataset_meta", None) or getattr(config, "_runtime_dataset_meta", None)
-
-        if dataset_meta is not None:
-            if config.fps is None and getattr(dataset_meta, "fps", None) is not None:
-                config.fps = float(dataset_meta.fps)
-            if config.robot_type == "unknown" and getattr(dataset_meta, "robot_type", None):
-                config.robot_type = str(dataset_meta.robot_type)
+        config.sync_with_dataset_meta(dataset_meta)
 
         config.validate_features()
         self.config: RekiConfig = config
@@ -608,16 +598,6 @@ class RekiPolicy(PreTrainedPolicy):
             raise TypeError(f"Expected RekiConfig, got {type(config).__name__}.")
 
         model_id = str(pretrained_name_or_path)
-        apply_legacy_reki_inference_spec(
-            config,
-            model_id,
-            revision=revision,
-            cache_dir=cache_dir,
-            force_download=force_download,
-            token=token,
-            local_files_only=local_files_only,
-        )
-
         weight_files = cls._resolve_weight_files(
             model_id,
             revision=revision,
@@ -709,17 +689,21 @@ class RekiPolicy(PreTrainedPolicy):
 
     def _get_default_peft_targets(self) -> dict[str, Any]:
         """Default LoRA target projections and trainable action/proprio heads for `--peft.*`."""
+        modules_to_save = [
+            "action_expert",
+            "action_in_proj",
+            "action_out_proj",
+            "time_mlp_in",
+            "time_mlp_out",
+        ]
+        vwe = self.model.vlm_with_expert
+        if vwe.state_mlps is not None:
+            modules_to_save.extend(f"state_mlps.{name}" for name in vwe.state_mlps)
+        if self.model.state_adaln_proj is not None:
+            modules_to_save.append("state_adaln_proj")
         return {
             "target_modules": r"model\.vlm_with_expert\.vlm\.model\.language_model\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|linear_attn\.(in_proj_qkv|in_proj_z|out_proj)|mlp\.(gate|up|down)_proj)",
-            "modules_to_save": [
-                "action_expert",
-                "state_mlps",
-                "action_in_proj",
-                "action_out_proj",
-                "time_mlp_in",
-                "time_mlp_out",
-                "state_adaln_proj",
-            ],
+            "modules_to_save": modules_to_save,
         }
 
     def get_optim_params(self) -> OptimizerParams:
