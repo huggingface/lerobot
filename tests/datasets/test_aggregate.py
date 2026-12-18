@@ -16,6 +16,7 @@
 
 import json
 import logging
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -320,6 +321,69 @@ def test_depth_marker_legacy_names(legacy_info, legacy_video_info):
     assert merged[key]["info"]["is_depth_map"] is True
     assert "video.is_depth_map" not in merged[key]["info"]
     assert "video_info" not in merged[key]
+
+
+def test_merge_features_legacy_layout():
+    """Older hub datasets (e.g. lerobot/pusht) keep a per-feature fps and a separate video_info
+    without the frame geometry; they stay mergeable with datasets created now, and the merged
+    features use the current layout whichever dataset comes first."""
+    legacy = {
+        "observation.image": {
+            "dtype": "video",
+            "shape": (96, 96, 3),
+            "names": ["height", "width", "channel"],
+            "video_info": {
+                "video.fps": 10.0,
+                "video.codec": "av1",
+                "video.pix_fmt": "yuv420p",
+                "video.is_depth_map": False,
+                "has_audio": False,
+            },
+        },
+        "timestamp": {"dtype": "float32", "shape": (1,), "names": None, "fps": 10.0},
+    }
+    current = {
+        "observation.image": {
+            "dtype": "video",
+            "shape": (96, 96, 3),
+            "names": ["height", "width", "channel"],
+            "info": {
+                "video.height": 96,
+                "video.width": 96,
+                "video.codec": "av1",
+                "video.pix_fmt": "yuv420p",
+                "video.fps": 10,
+                "video.channels": 3,
+                "has_audio": False,
+                "video.g": 2,
+                "video.crf": 30,
+                "is_depth_map": False,
+            },
+        },
+        "timestamp": {"dtype": "float32", "shape": (1,), "names": None},
+    }
+    assert features_equal_for_merge(legacy, current)
+
+    other_codec = deepcopy(current)
+    other_codec["observation.image"]["info"]["video.codec"] = "h264"
+    assert not features_equal_for_merge(legacy, other_codec)
+
+    sources = [SimpleNamespace(features=legacy), SimpleNamespace(features=current)]
+    for metas in (sources, sources[::-1]):
+        merged = merge_video_feature_info_for_aggregate(metas)
+        assert merged["timestamp"] == current["timestamp"]
+        image = merged["observation.image"]
+        assert image.keys() == current["observation.image"].keys()
+        for info_key, value in current["observation.image"]["info"].items():
+            # Encoder settings the legacy dataset doesn't record are set to null, as before.
+            expected = None if info_key in VIDEO_ENCODER_INFO_KEYS else value
+            assert image["info"][info_key] == expected, info_key
+        assert "video.is_depth_map" not in image["info"]
+
+    merged = merge_video_feature_info_for_aggregate([sources[0], sources[0]])
+    assert "fps" not in merged["timestamp"]
+    assert "video_info" not in merged["observation.image"]
+    assert merged["observation.image"]["info"]["video.codec"] == "av1"
 
 
 def test_aggregate_datasets(tmp_path, lerobot_dataset_factory):
@@ -970,3 +1034,46 @@ def test_aggregate_updates_per_episode_stats(tmp_path):
             else:
                 expected = base
             assert np.allclose(got, expected), f"ep{ep} {col}: {got} != {expected}"
+
+
+def test_aggregate_legacy_bool_stats(tmp_path):
+    """Older datasets store per-episode min/max of bool features as bool, current ones as float64;
+    merging the two used to fail with ``ArrowInvalid: Cannot mix NumPy dtypes bool and float64``."""
+    features = {
+        "observation.state": {"dtype": "float32", "shape": (2,), "names": None},
+        "next.done": {"dtype": "bool", "shape": (1,), "names": None},
+    }
+
+    def _make_dataset(suffix):
+        ds = LeRobotDataset.create(
+            f"{DUMMY_REPO_ID}_{suffix}", fps=10, features=features, root=tmp_path / suffix
+        )
+        for _ in range(2):
+            for i in range(4):
+                ds.add_frame(
+                    {"observation.state": torch.randn(2), "next.done": np.array([i == 3]), "task": "t"}
+                )
+            ds.save_episode()
+        ds.finalize()
+        return ds
+
+    legacy, current = _make_dataset("legacy"), _make_dataset("current")
+    for shard in (legacy.root / EPISODES_DIR).rglob("*.parquet"):
+        df = pd.read_parquet(shard)
+        for col in ("stats/next.done/min", "stats/next.done/max"):
+            df[col] = df[col].map(lambda v: np.asarray(v).astype(bool))
+        df.to_parquet(shard, index=False)
+
+    aggr_root = tmp_path / "aggr"
+    aggregate_datasets(
+        repo_ids=[legacy.repo_id, current.repo_id],
+        roots=[legacy.root, current.root],
+        aggr_repo_id=f"{DUMMY_REPO_ID}_aggr",
+        aggr_root=aggr_root,
+    )
+
+    merged = pd.concat([pd.read_parquet(s) for s in sorted((aggr_root / EPISODES_DIR).rglob("*.parquet"))])
+    assert len(merged) == 4
+    for col, expected in (("stats/next.done/min", 0.0), ("stats/next.done/max", 1.0)):
+        for v in merged[col]:
+            assert np.asarray(v).tolist() == [expected]

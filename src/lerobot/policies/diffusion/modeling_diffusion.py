@@ -362,11 +362,11 @@ class DiffusionModel(nn.Module):
             "observation.environment_state": (B, n_obs_steps, environment_dim)
 
             "action": (B, horizon, action_dim)
-            "action_is_pad": (B, horizon)
+            "pad.time.action": (B, horizon)
         }
         """
         # Input validation.
-        assert set(batch).issuperset({OBS_STATE, ACTION, "action_is_pad"})
+        assert set(batch).issuperset({OBS_STATE, ACTION, "pad.time.action"})
         assert OBS_IMAGES in batch or OBS_ENV_STATE in batch
         n_obs_steps = batch[OBS_STATE].shape[1]
         horizon = batch[ACTION].shape[1]
@@ -406,12 +406,12 @@ class DiffusionModel(nn.Module):
 
         # Mask loss wherever the action is padded with copies (edges of the dataset trajectory).
         if self.config.do_mask_loss_for_padding:
-            if "action_is_pad" not in batch:
+            if "pad.time.action" not in batch:
                 raise ValueError(
-                    "You need to provide 'action_is_pad' in the batch when "
+                    "You need to provide 'pad.time.action' in the batch when "
                     f"{self.config.do_mask_loss_for_padding=}."
                 )
-            in_episode_bound = ~batch["action_is_pad"]
+            in_episode_bound = ~batch["pad.time.action"]
             mask = in_episode_bound.unsqueeze(-1)
             num_valid = mask.sum() * loss.shape[-1]
             return (loss * mask).sum() / num_valid.clamp_min(1)

@@ -94,17 +94,26 @@ def test_dataset_config_bucket_ok():
 
 def test_bucket_streaming_cli_and_round_trip() -> None:
     config = draccus.parse(
-        DatasetConfig, args=["--repo_id=owner/bucket", "--repo_type=bucket", "--streaming=true"]
+        DatasetConfig,
+        args=[
+            "--repo_id=owner/bucket",
+            "--repo_type=bucket",
+            "--subfolder=datasets/dataset-a",
+            "--streaming=true",
+        ],
     )
     restored = draccus.decode(DatasetConfig, draccus.encode(config))
     assert restored.repo_id == "owner/bucket"
     assert restored.repo_type == "bucket"
+    assert restored.subfolder == "datasets/dataset-a"
     assert restored.streaming is True
 
 
 def test_dataset_config_invalid_repo_type():
     with pytest.raises(ValueError, match="repo_type"):
         DatasetConfig(repo_id="user/repo", repo_type="model")
+    with pytest.raises(ValueError, match="relative POSIX path"):
+        DatasetConfig(repo_id="user/repo", subfolder="../bad")
 
 
 def test_dataset_config_eval_split():
