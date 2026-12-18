@@ -248,7 +248,7 @@ def test_episode_session_matches_the_training_window(assets, monkeypatch):
 
 
 def test_reasoning_targets_are_supervised_and_masked_history_is_not(assets):
-    """The default recipe reasons with a chain of thought written at the frame, or with the subtask on the frame
+    """The default recipe reasons with a chain of thought written at the frame, or else with the subtask on the frame
     where it starts, as Ora reasons when its plan moves on, and acts on the task alone later in the subtask."""
     config = make_config(assets, action_history_mask_prob=0.999)
     policy = OraPolicy(config)
@@ -281,9 +281,8 @@ def test_reasoning_targets_are_supervised_and_masked_history_is_not(assets):
         "camera": None,
         "tool_calls": None,
     }
-    batch = preprocessor(
-        {**sample, "language_persistent": [[]], "language_events": [[cot]], "timestamp": torch.tensor([1.5])}
-    )
+    # A chain of thought on the frame replaces the subtask starting there.
+    batch = preprocessor({**sample, "language_events": [[cot]], "timestamp": torch.tensor([1.0])})
     token_ids, supervised = batch[OBS_LANGUAGE_TOKENS][0], batch[ORA_LOSS_MASK][0]
     text = preprocessor.steps[-2].tokenizer.decode(token_ids[supervised & (batch[ORA_ACTION_SLOTS][0] < 0)])
     assert text == "<think>\nthe red cube is left\n</think>\n\n<|im_end|><|im_end|>"

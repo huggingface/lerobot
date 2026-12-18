@@ -38,9 +38,9 @@ def _ora_default_recipe() -> dict[str, Any]:
     """Ora's turns in language-annotation terms, without importing the optional dataset extra.
 
     Upstream Ora reasons in free text when an episode opens and when its plan moves on, then acts. The opening
-    prompt is the task. The reasoning targets are the chain of thought (`cot`) written at the current frame and the
-    subtask that starts at it (`emitted_at` instead of the default `active_at`), so that a window reasons only where
-    one is annotated. Datasets with neither train on the task alone.
+    prompt is the task. The reasoning target is the chain of thought (`cot`) written at the current frame, or, where
+    there is none, the subtask that starts at it (`emitted_at` instead of the default `active_at`), so that a window
+    reasons only where one is annotated. Datasets with neither train on the task alone.
     """
     return {
         "bindings": {"subtask": "emitted_at(t, style=subtask)"},
@@ -59,6 +59,7 @@ def _ora_default_recipe() -> dict[str, Any]:
                 "stream": "high_level",
                 "target": True,
                 "if_present": "subtask",
+                "if_absent": "cot",
             },
         ],
     }

@@ -77,6 +77,27 @@ messages:
   - { role: assistant, content: "${subtask}", stream: low_level, target: true }
 ```
 
+`if_present: <binding>` skips a turn when that binding resolves to nothing, and `if_absent: <binding>` skips it
+when the binding resolves to a row, so one turn can stand in for another:
+
+```yaml
+messages:
+  - role: user
+    content: "${task}"
+    stream: high_level
+  - role: assistant
+    content: "${cot}"
+    stream: high_level
+    target: true
+    if_present: cot
+  - role: assistant
+    content: "${subtask}"
+    stream: high_level
+    target: true
+    if_present: subtask
+    if_absent: cot
+```
+
 A recipe can also branch into a weighted **blend** of sub-recipes. At sample
 time, exactly one branch is selected deterministically from the sample index,
 so different frames train different objectives (e.g. memory updates vs.

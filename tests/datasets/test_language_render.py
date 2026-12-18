@@ -91,6 +91,35 @@ def test_nth_prev_and_next():
     assert nth_next(0.0, persistent=PERSISTENT, style="subtask", offset=1)["content"] == "subtask 1"
 
 
+def test_if_absent_turn_stands_in_for_a_missing_binding():
+    recipe = TrainingRecipe(
+        messages=[
+            MessageTurn(role="user", content="${task}", stream="high_level"),
+            MessageTurn(
+                role="assistant", content="${cot}", stream="high_level", target=True, if_present="cot"
+            ),
+            MessageTurn(
+                role="assistant",
+                content="${subtask}",
+                stream="high_level",
+                target=True,
+                if_present="subtask",
+                if_absent="cot",
+            ),
+        ]
+    )
+    cot = event_row("assistant", "the cup is left of the plate", "cot")
+
+    def assistant_texts(events):
+        rendered = render_sample(
+            recipe=recipe, persistent=PERSISTENT, events=events, t=1.0, sample_idx=0, task="clean kitchen"
+        )
+        return [m["content"] for m in rendered["messages_rendered"] if m["role"] == "assistant"]
+
+    assert assistant_texts([cot]) == ["the cup is left of the plate"]
+    assert assistant_texts([]) == ["subtask 1"]
+
+
 def test_substitution_if_present_multimodal_and_tool_calls():
     recipe = TrainingRecipe(
         messages=[

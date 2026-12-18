@@ -58,8 +58,9 @@ class MessageTurn:
     ``content`` may be a plain string, a list of HF-style multimodal blocks, or
     ``None`` when ``tool_calls_from`` supplies tool-call payloads instead.
     ``stream`` tags the turn for downstream filtering, ``target`` flags it as a
-    training target, and ``if_present`` skips the turn when the named binding
-    resolves to ``None``.
+    training target, ``if_present`` skips the turn when the named binding
+    resolves to ``None``, and ``if_absent`` skips it when the named binding
+    resolves to a value (a fallback for another turn's binding).
     """
 
     role: MessageRole
@@ -67,6 +68,7 @@ class MessageTurn:
     stream: MessageStream | None = None
     target: bool = False
     if_present: str | None = None
+    if_absent: str | None = None
     tool_calls_from: str | None = None
 
     def __post_init__(self) -> None:
@@ -244,6 +246,8 @@ class TrainingRecipe:
         names: set[str] = set()
         if turn.if_present is not None:
             names.add(turn.if_present)
+        if turn.if_absent is not None:
+            names.add(turn.if_absent)
         if turn.tool_calls_from is not None:
             names.add(turn.tool_calls_from)
         names.update(_placeholders_in_content(turn.content))
@@ -276,6 +280,8 @@ def render_message_turns(
 
     for turn in turns:
         if turn.if_present is not None and bindings.get(turn.if_present) is None:
+            continue
+        if turn.if_absent is not None and bindings.get(turn.if_absent) is not None:
             continue
 
         message = {"role": turn.role}
