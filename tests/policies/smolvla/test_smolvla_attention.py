@@ -56,6 +56,8 @@ def test_config_default_and_dispatch():
 
 def test_invalid_attention_implementation_raises():
     with pytest.raises(ValueError, match="Unsupported attention_implementation"):
+        SmolVLAConfig(attention_implementation="flash_v99")
+    with pytest.raises(ValueError, match="Unsupported attention_implementation"):
         SmolVLMWithExpertModel(load_vlm_weights=False, attention_implementation="flash_v99")
 
 
@@ -102,6 +104,42 @@ def test_sdpa_all_masked_row_no_nan(device):
 
     eager_out = model.eager_attention_forward(mask, batch_size, head_dim, q, k, v)
     sdpa_out = model.sdpa_attention_forward(mask, batch_size, head_dim, q, k, v)
+
+    assert not torch.isnan(sdpa_out).any()
+    assert not torch.isinf(sdpa_out).any()
+    torch.testing.assert_close(sdpa_out, eager_out, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "device,autocast_dtype",
+    [
+        ("cpu", torch.bfloat16),
+        pytest.param(
+            "cuda",
+            torch.float16,
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available"),
+        ),
+        pytest.param(
+            "cuda",
+            torch.bfloat16,
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available"),
+        ),
+    ],
+)
+def test_sdpa_all_masked_row_under_autocast(device, autocast_dtype):
+    torch.manual_seed(0)
+    batch_size, q_len, kv_len, head_dim = 2, 4, 8, 16
+    model = _make_stub_expert(num_attention_heads=8, num_key_value_heads=4, attention_implementation="sdpa")
+
+    q = torch.randn(batch_size, q_len, 8, head_dim, device=device)
+    k = torch.randn(batch_size, kv_len, 4, head_dim, device=device)
+    v = torch.randn(batch_size, kv_len, 4, head_dim, device=device)
+    mask = torch.ones(batch_size, q_len, kv_len, dtype=torch.bool, device=device)
+    mask[0, 2, :] = False
+
+    eager_out = model.eager_attention_forward(mask, batch_size, head_dim, q, k, v)
+    with torch.amp.autocast(device_type=device, dtype=autocast_dtype):
+        sdpa_out = model.sdpa_attention_forward(mask, batch_size, head_dim, q, k, v)
 
     assert not torch.isnan(sdpa_out).any()
     assert not torch.isinf(sdpa_out).any()

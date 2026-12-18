@@ -88,6 +88,11 @@ class SmolVLMWithExpertModel(nn.Module):
         device: str = "auto",
     ):
         super().__init__()
+        if attention_implementation not in ("eager", "sdpa"):
+            raise ValueError(
+                f"Unsupported attention_implementation: {attention_implementation!r}. "
+                "Expected one of ('eager', 'sdpa')."
+            )
         require_package("transformers", extra="smolvla")
         repo_id, revision = split_hub_reference(model_id)
         if load_vlm_weights:
@@ -147,11 +152,6 @@ class SmolVLMWithExpertModel(nn.Module):
 
         self.freeze_vision_encoder = freeze_vision_encoder
         self.train_expert_only = train_expert_only
-        if attention_implementation not in ("eager", "sdpa"):
-            raise ValueError(
-                f"Unsupported attention_implementation: {attention_implementation!r}. "
-                "Expected one of ('eager', 'sdpa')."
-            )
         self.attention_mode = attention_mode
         self.attention_implementation = attention_implementation
         self.expert_hidden_size = lm_expert_config.hidden_size
@@ -564,22 +564,23 @@ class SmolVLMWithExpertModel(nn.Module):
         key_states = key_states.to(dtype=torch.float32).transpose(1, 2)
         value_states = value_states.to(dtype=torch.float32).transpose(1, 2)
 
-        mask_4d = attention_mask[:, None, :, :]
-        if mask_4d.dtype == torch.bool:
-            # Use finfo.min rather than -inf so all-masked padding rows do not produce NaN,
-            # and pass an additive float mask for clean ONNX opset-23 Attention export.
-            big_neg = torch.finfo(torch.float32).min
-            attn_mask = torch.where(
-                mask_4d,
-                query_states.new_zeros(()),
-                query_states.new_full((), big_neg),
-            )
-        else:
-            attn_mask = mask_4d.to(dtype=torch.float32, device=query_states.device)
+        with torch.amp.autocast(device_type=query_states.device.type, enabled=False):
+            mask_4d = attention_mask[:, None, :, :]
+            if mask_4d.dtype == torch.bool:
+                # Use finfo.min rather than -inf so all-masked padding rows do not produce NaN,
+                # and pass an additive float mask for clean ONNX opset-23 Attention export.
+                big_neg = torch.finfo(torch.float32).min
+                attn_mask = torch.where(
+                    mask_4d,
+                    query_states.new_zeros(()),
+                    query_states.new_full((), big_neg),
+                )
+            else:
+                attn_mask = mask_4d.to(dtype=torch.float32, device=query_states.device)
 
-        att_output = nn.functional.scaled_dot_product_attention(
-            query_states, key_states, value_states, attn_mask=attn_mask
-        )
+            att_output = nn.functional.scaled_dot_product_attention(
+                query_states, key_states, value_states, attn_mask=attn_mask
+            )
 
         att_output = att_output.transpose(1, 2).reshape(
             batch_size, -1, num_key_value_heads * num_key_value_groups * head_dim
