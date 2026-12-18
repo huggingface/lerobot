@@ -1,6 +1,6 @@
 # GooseFS datasets
 
-[GooseFS](https://github.com/Tencent/GooseFS) is a distributed cache filesystem in front of object storage. A cluster keeps hot file blocks in memory and on local disk, and serves them to every node through one namespace (`gfs://` or `goosefs://`). LeRobot uses that namespace for dataset recording, crash-safe resume, training reads, and multi-worker production.
+[腾讯云 GooseFS](https://cloud.tencent.com/product/goosefs) is a distributed cache filesystem in front of object storage. A cluster keeps hot file blocks in memory and on local disk, and serves them to every node through one namespace (`gfs://` or `goosefs://`). LeRobot uses that namespace for dataset recording, crash-safe resume, training reads, and multi-worker production.
 
 Local paths and Hugging Face Hub datasets are unchanged. GooseFS is an optional extra.
 
