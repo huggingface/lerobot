@@ -126,3 +126,57 @@ def test_training_step_reduces_loss_tiny_flex() -> None:
     loss.backward()
     assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in policy.get_optim_params())
     opt.step()
+
+
+def test_training_actions_lead_into_their_latent_frame() -> None:
+    """Latent frame 0 is the conditioning frame and latent frame k >= 1 holds the actions leading into
+    it, as upstream's ``_action_post_process``: inference drops slot 0 on the first chunk, so slot 1
+    must start with action 0. Padded steps past the episode end are left out of the action loss."""
+    import types
+
+    from lerobot.configs.types import FeatureType, PolicyFeature
+    from lerobot.policies.lingbot_va.configuration_lingbot_va import LingBotVAConfig
+    from lerobot.policies.lingbot_va.modeling_lingbot_va import LingBotVAPolicy
+    from lerobot.utils.constants import ACTION, OBS_IMAGES
+
+    cfg = LingBotVAConfig(
+        dtype=torch.float32,
+        in_channels=16,
+        out_channels=16,
+        action_dim=8,
+        text_dim=16,
+        freq_dim=16,
+        ffn_dim=32,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        num_layers=1,
+        frame_chunk_size=4,
+        action_per_frame=4,
+        used_action_channel_ids=[0, 1],
+        obs_cam_keys=[f"{OBS_IMAGES}.image"],
+        device="cpu",
+    )
+    cfg.input_features = {f"{OBS_IMAGES}.image": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 64, 64))}
+    cfg.output_features = {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(2,))}
+    policy = LingBotVAPolicy(cfg)
+    # The frozen text and video encoders are not what is tested here.
+    policy._get_t5_prompt_embeds = types.MethodType(
+        lambda self, prompts, n: torch.zeros(len(prompts), 4, 16), policy
+    )
+    policy._encode_training_latents = types.MethodType(
+        lambda self, batch: torch.zeros(1, 16, 4, 4, 4), policy
+    )
+
+    steps = cfg.chunk_size
+    action = torch.arange(steps, dtype=torch.float32)[None, :, None].repeat(1, 1, 2)  # action[t] = t
+    is_pad = torch.arange(steps)[None] >= 10  # the episode ends after action 9
+    batch = {ACTION: action, f"{ACTION}_is_pad": is_pad, "task": ["x"]}
+
+    _, actions, actions_mask, _, actions_loss_mask = policy._build_training_streams(batch)
+
+    slots = actions[0, 0, :, :, 0]  # [latent frame, step]
+    assert slots.tolist() == [[0, 0, 0, 0], [0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]]
+    assert (actions_mask[0, :, :, :, 0].sum(dim=0) == 2).all()  # noise mask: the used channels, every step
+    valid = actions_loss_mask[0, 0, :, :, 0]
+    assert valid.tolist() == [[1, 1, 1, 1], [1, 1, 1, 1], [1, 1, 1, 1], [1, 1, 0, 0]]
+    assert (actions_loss_mask[0, 2:] == 0).all()  # unused channels
