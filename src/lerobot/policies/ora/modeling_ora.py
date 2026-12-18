@@ -569,7 +569,7 @@ class OraPolicy(PreTrainedPolicy):
             self._action_queue.extend(actions.transpose(0, 1))
             if self.config.return_reasoning and reasoning is not None:
                 action = self._action_queue.popleft()
-                return PolicyOutput(action=action, prediction={"language": {"plan": reasoning}})
+                return PolicyOutput(action=action, prediction={"language": {"cot": reasoning}})
         return self._action_queue.popleft()
 
     def supports_text_generation(self) -> bool:

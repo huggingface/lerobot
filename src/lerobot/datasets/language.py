@@ -35,6 +35,7 @@ CORE_STYLES = {
     "vqa",
     "trace",
     "task_aug",
+    "cot",
 }
 # Project-local styles can be registered at import time by appending to
 # ``EXTENDED_STYLES`` before ``column_for_style`` is called. Anything added
@@ -46,7 +47,7 @@ EXTENDED_STYLES: set[str] = set()
 STYLE_REGISTRY = CORE_STYLES | EXTENDED_STYLES
 
 PERSISTENT_STYLES = {"subtask", "plan", "memory", "motion", "task_aug"}
-EVENT_ONLY_STYLES = {"interjection", "vqa", "trace"}
+EVENT_ONLY_STYLES = {"interjection", "vqa", "trace", "cot"}
 
 # Styles whose ``content`` is grounded in a specific camera view. Rows of these
 # styles MUST carry a non-null ``camera`` referencing an ``observation.images.*``

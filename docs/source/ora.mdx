@@ -81,13 +81,15 @@ Ora reads the messages a recipe renders (see [Language Columns and Recipes](./la
 - each assistant message becomes a reasoning turn at the last step of the window, followed by the re-sent
   observation and the action; the recipe's targets are supervised.
 
-Upstream Ora reasons when an episode opens and when its plan moves on. The default recipe is the closest match in
-lerobot's annotations: the task is the opening prompt, and the subtask that starts at the window's current frame
-is the reasoning target. Later frames of the same subtask act on the task alone, as do datasets without subtask
-annotations. Upstream's reasoning describes the scene and the next move in free text, so a subtask label is an
-approximation of it. `--policy.recipe_path` replaces the default recipe.
+Upstream Ora reasons in free text when an episode opens and when its plan moves on: it describes the scene and the
+next move. lerobot annotates such text with the `cot` style (a chain of thought), an event row on the frame where
+the reasoning is written. The default recipe makes the task the opening prompt. Its reasoning targets are the
+`cot` text written at the window's current frame and the subtask that starts at that frame, which approximates free
+text; a frame annotated with both gets both reasoning turns. Later frames act on the task alone, as do datasets
+with neither. `--policy.recipe_path` replaces the default recipe.
 
-At inference, `return_reasoning=true` adds the reasoning of each step to the policy's output.
+At inference, `return_reasoning=true` adds the reasoning of each step to the policy's output, as the `cot` language
+prediction.
 
 A new task during an episode, for example `/subtask` in an interactive rollout, opens a turn with the current
 observation and the new instruction, answered with reasoning that stays in the context, as upstream does for an
