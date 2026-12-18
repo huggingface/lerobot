@@ -575,12 +575,12 @@ class MakerFollower(Robot):
         if error is not None:
             raise error
 
-    def _finish_disconnect(self, reached: bool, released: bool) -> None:
+    def _finish_disconnect(self, reached: bool, released: bool, allow_operator_release: bool = True) -> None:
         """Turn torque off if `released`, else hold as `disconnect` describes, and release all hardware
-        resources."""
+        resources. Without `allow_operator_release` the operator isn't asked, and the arm keeps holding."""
         if not released and HOLD_WHEN_UNSAFE:
             self.controller.stop(release=False)
-            if reached or not self._operator_releases():
+            if reached or not allow_operator_release or not self._operator_releases():
                 self._close(release=False)
                 where = "at its start pose " if reached else ""
                 raise RuntimeError(
@@ -850,8 +850,10 @@ def disconnect_arms(arms: Sequence[MakerFollower]) -> list[BaseException | None]
 
     Arms that share a fault event answer each other's faults with a hold. While any of their threads runs, it
     can latch a fault after another arm was found without one, so every arm returns to its start pose and is
-    verified at rest first, then all threads stop, and only then is each arm checked a last time and released.
-    If a thread doesn't stop, no arm is released. An arm that fails doesn't keep the others from disconnecting.
+    verified at rest first, then all threads stop, and only then is each arm checked a last time, right before
+    its own release. The arms verified at rest go first, so none waits on another arm's operator prompt. If a
+    thread doesn't stop, no arm is released and the operator isn't asked. An arm that fails doesn't keep the
+    others from disconnecting.
 
     Args:
         arms (`Sequence[MakerFollower]`):
@@ -862,7 +864,6 @@ def disconnect_arms(arms: Sequence[MakerFollower]) -> list[BaseException | None]
     """
     errors: list[BaseException | None] = [None] * len(arms)
     reached = [False] * len(arms)
-    released = [False] * len(arms)
     for i, arm in enumerate(arms):
         try:
             reached[i] = arm._return_to_start()
@@ -870,30 +871,39 @@ def disconnect_arms(arms: Sequence[MakerFollower]) -> list[BaseException | None]
             errors[i] = arm._close_after(error)
     pending = [i for i in range(len(arms)) if errors[i] is None]
     try:
-        watches = _settled_watches([arms[i] for i in pending if arms[i].bus.enabled and reached[i]])
-        all_stopped = True
+        settled = _settled_watches([arms[i] for i in pending if arms[i].bus.enabled and reached[i]])
+        watches = {i: watch for watch in settled for i in pending if watch.arm is arms[i]}
+        stop_failed = False
         for i in pending:
             if not arms[i].bus.enabled:
                 continue
             try:
                 arms[i].controller.stop_thread()
             except Exception as error:
-                all_stopped = False
+                stop_failed = True
                 errors[i] = arms[i]._close_after(error)
         pending = [i for i in pending if errors[i] is None]
-        settled = [watch.arm for watch in watches if all_stopped and watch.still_at_rest_once_stopped()]
-        for i in pending:
-            released[i] = not arms[i].bus.enabled or any(arm is arms[i] for arm in settled)
-            if not all_stopped and not released[i]:
-                logger.warning(f"{arms[i]} keeps holding: the control thread of another arm did not stop")
     except BaseException as error:
         for i in pending:
             if errors[i] is None:
                 errors[i] = arms[i]._close_after(error)
         return errors
-    for i in pending:
+    # An arm closed after an error may have a thread that outlived its join too.
+    closed = [arm for arm, error in zip(arms, errors, strict=True) if error is not None]
+    all_stopped = not stop_failed and not any(arm.controller.active for arm in closed)
+    for i in sorted(pending, key=lambda i: i not in watches):
+        arm = arms[i]
         try:
-            arms[i]._finish_disconnect(reached[i], released[i])
+            released = not arm.bus.enabled or (
+                all_stopped and i in watches and watches[i].still_at_rest_once_stopped()
+            )
+        except BaseException as error:
+            errors[i] = arm._close_after(error)
+            continue
+        if not all_stopped and not released:
+            logger.warning(f"{arm} keeps holding: the control thread of another arm did not stop")
+        try:
+            arm._finish_disconnect(reached[i], released, allow_operator_release=all_stopped)
         except BaseException as error:
             errors[i] = error
     return errors

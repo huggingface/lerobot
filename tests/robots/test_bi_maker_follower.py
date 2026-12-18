@@ -287,6 +287,72 @@ def test_a_control_thread_that_does_not_stop_leaves_the_other_arm_holding(robot,
     assert not robot.left_arm.is_connected and robot.right_arm.is_connected
 
 
+def test_each_arm_is_checked_at_rest_right_before_its_own_release(robot, monkeypatch, caplog):
+    """Releasing the left arm takes longer than feedback may age, so the right arm's last poll no longer shows
+    where it is by the time its own torque would go off."""
+    energized_at_rest(robot, monkeypatch)
+    slow = 10 * robot.right_arm.config.feedback_timeout_s
+    robot.left_arm.bus.disconnect.side_effect = lambda release: maker_module.time.sleep(slow)
+    with pytest.raises(RuntimeError, match="test_right MakerFollower is disconnected but still holding"):
+        robot.disconnect()
+    assert "test_right MakerFollower did not stay verified at its folded zero pose" in caplog.text
+    robot.left_arm.bus.disconnect.assert_called_once_with(release=True)
+    robot.right_arm.bus.disconnect.assert_called_once_with(release=False)
+    robot.right_arm.bus.disable_torque.assert_not_called()
+
+
+def test_an_arm_at_rest_is_released_before_the_other_arm_asks_the_operator(robot, monkeypatch):
+    """The left arm missed its start pose and waits at the RELEASE prompt for minutes; the right arm, listed
+    after it, must not be released on a rest check made before that wait."""
+    energized_at_rest(robot, monkeypatch)
+    robot.left_arm._return_to_start = MagicMock(return_value=False)
+
+    def operator_answers_late():
+        robot.right_arm.bus.disconnect.assert_called_once_with(release=True)
+        maker_module.time.sleep(600)
+        return True
+
+    robot.left_arm._operator_releases = MagicMock(side_effect=operator_answers_late)
+    robot.disconnect()
+    robot.left_arm._operator_releases.assert_called_once()
+    robot.left_arm.bus.disconnect.assert_called_once_with(release=True)
+    assert not any(arm.is_connected for arm in robot.arms.values())
+
+
+def test_a_thread_that_outlives_a_failed_return_leaves_the_other_arm_holding(robot, monkeypatch, caplog):
+    """The left arm's return fails, and its control thread doesn't stop when the arm is closed. That thread may
+    still latch the shared fault, so the right arm isn't released."""
+    energized_at_rest(robot, monkeypatch)
+    robot.left_arm._return_to_start = MagicMock(side_effect=ConnectionAbortedError("return failed"))
+    robot.left_arm.controller.stop = MagicMock(side_effect=RuntimeError("controller did not stop"))
+    with pytest.raises(RuntimeError, match="controller did not stop"):
+        robot.disconnect()
+    assert robot.left_arm.controller.active
+    assert (
+        "test_right MakerFollower keeps holding: the control thread of another arm did not stop"
+        in caplog.text
+    )
+    robot.left_arm.bus.disconnect.assert_not_called()
+    robot.right_arm.bus.disconnect.assert_called_once_with(release=False)
+    for arm in robot.arms.values():
+        arm.bus.disable_torque.assert_not_called()
+    assert robot.left_arm.is_connected and not robot.right_arm.is_connected
+
+
+def test_a_control_thread_that_does_not_stop_keeps_the_operator_from_releasing(robot, monkeypatch):
+    """The left arm missed its start pose, but the right control thread may still latch the shared fault, so
+    the operator isn't offered a torque off."""
+    energized_at_rest(robot, monkeypatch)
+    robot.left_arm._return_to_start = MagicMock(return_value=False)
+    robot.left_arm._operator_releases = MagicMock(return_value=True)
+    robot.right_arm.controller.stop_thread = MagicMock(side_effect=RuntimeError("controller did not stop"))
+    with pytest.raises(RuntimeError, match="test_left MakerFollower is disconnected but still holding"):
+        robot.disconnect()
+    robot.left_arm._operator_releases.assert_not_called()
+    robot.left_arm.bus.disconnect.assert_called_once_with(release=False)
+    robot.left_arm.bus.disable_torque.assert_not_called()
+
+
 def test_an_interrupted_return_of_the_first_arm_still_disconnects_the_second(robot, monkeypatch):
     energized_at_rest(robot, monkeypatch)
     robot.left_arm.controller.set_target = MagicMock(side_effect=KeyboardInterrupt)
