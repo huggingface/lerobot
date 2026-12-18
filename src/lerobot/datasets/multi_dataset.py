@@ -199,35 +199,18 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
         return self.num_frames
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        """Return the frame at global index ``idx``, tagged with its ``dataset_index``.
-
-        Single and batched access share :meth:`_get_items`, so they return identical items, as
-        :meth:`~.dataset_reader.DatasetReader.get_item` delegates to
-        :meth:`~.dataset_reader.DatasetReader.get_items`.
-        """
+        """Return the frame at global index ``idx``; see :meth:`__getitems__`."""
         return self._get_items([idx])[0]
 
     def __getitems__(self, indices: list[int]) -> list[dict[str, torch.Tensor]]:
-        """Return the frames at ``indices``, fetched with one batched read per source dataset.
+        """Return the frames at ``indices`` with one batched read per sub-dataset.
 
-        ``DataLoader`` calls this instead of ``__getitem__`` when automatic batching is on
-        (``batch_size`` is not ``None``), so a batch spanning several sub-datasets costs one
-        ``__getitems__`` call per sub-dataset present in it (which in turn batches its tabular
-        reads, see :class:`~.dataset_reader.DatasetReader`) instead of one single-frame read per
-        sample. The result is always ``[self[idx] for idx in indices]``: a subclass that overrides
-        ``__getitem__`` but not ``__getitems__`` keeps its per-item behaviour, read one item at a
-        time.
-
-        Each global index is located in the cumulative frame counts with a bisection (as
-        ``torch.utils.data.ConcatDataset`` does), the local indices are grouped by source, and the
-        fetched items are put back in the requested order. A duplicated index yields independent
-        items. Negative indices count from the end of the concatenation, as in the sub-datasets;
-        anything else out of range raises ``IndexError``, and a non-integer index ``TypeError``.
-
-        Every item carries ``dataset_index`` and has the features that are not common to all
-        sub-datasets removed. Image transforms are applied once per item by the sub-datasets, but
-        in source-grouped order rather than batch order, so a random transform consumes the RNG in
-        a different order than a sequence of single-item reads would.
+        Used by ``DataLoader`` under automatic batching. Indices are grouped by sub-dataset, fetched
+        through its ``__getitems__`` and returned in the requested order, so the result equals
+        ``[self[idx] for idx in indices]``; a subclass that overrides only ``__getitem__`` is read
+        item by item. Negative indices count from the end; out-of-range ones raise ``IndexError``.
+        Image transforms still run once per item, but grouped by source, so a random transform
+        draws from the RNG in a different order than single-item reads.
         """
         if type(self).__getitem__ is not MultiLeRobotDataset.__getitem__:
             return [self[idx] for idx in indices]
