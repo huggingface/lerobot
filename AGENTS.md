@@ -54,6 +54,7 @@ Task workflows live in [`.ai/skills/`](./.ai/skills/), linked from `.claude/skil
 
 - **`model-integration`**: add a new policy, port a model from a paper or a repository, convert released weights.
 - **`simulation-integration`**: add a simulation environment or a benchmark, or publish one on the Hub (EnvHub).
+- **`policy-training`**: train or fine-tune a policy on a dataset, on your GPU or on Hugging Face Jobs, and check that it works.
 
 ## Notes
 
