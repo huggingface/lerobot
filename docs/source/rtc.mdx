@@ -10,8 +10,6 @@ Naively executing chunks leads to problems such as pauses, jerky transitions, or
 
 RTC solves this by asynchronously generating the next chunk while the robot continues executing the current one, and by guiding the new chunk so it aligns smoothly with the portion of the previous chunk that has already been executed.
 
-In the [open-source t-shirt folding project](https://huggingface.co/spaces/lerobot/robot-folding), RTC made the robot's runs at least twice as fast as waiting for each chunk.
-
 ## How RTC Works (simplified)
 
 RTC lets the robot think ahead while it’s still moving. When the robot is carrying out one chunk of actions, RTC starts creating the next chunk early.
