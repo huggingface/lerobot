@@ -78,11 +78,17 @@ def video_file_groups(
     """Group episode/camera positions by source, reading only path metadata columns."""
     meta.ensure_readable()
     indices = range(int(meta.total_episodes)) if episode_indices is None else episode_indices
-    columns = [f"videos/{key}/{field}" for key in meta.video_keys for field in ("chunk_index", "file_index")]
+    reference_mode = bool(getattr(meta, "is_reference_video_mode", False))
+    if reference_mode:
+        columns = [f"videos/{key}/source_path" for key in meta.video_keys]
+    else:
+        columns = [
+            f"videos/{key}/{field}" for key in meta.video_keys for field in ("chunk_index", "file_index")
+        ]
     if not columns:
         return {}
     video_path = meta.video_path
-    if video_path is None:
+    if not reference_mode and video_path is None:
         raise ValueError("Video features require a video_path template in the dataset metadata")
     table = meta.episodes.select_columns(columns).with_format(None)
     if episode_indices is not None:
@@ -92,11 +98,17 @@ def video_file_groups(
     for batch in table.iter(batch_size=10_000):
         count = len(batch[columns[0]])
         for camera, key in enumerate(meta.video_keys):
-            chunks = batch[f"videos/{key}/chunk_index"]
-            files = batch[f"videos/{key}/file_index"]
-            for position, (chunk, file) in enumerate(zip(chunks, files, strict=True)):
-                path = str(Path(video_path.format(video_key=key, chunk_index=chunk, file_index=file)))
-                groups[path].append((int(indices[offset + position]), camera))
+            if reference_mode:
+                sources = batch[f"videos/{key}/source_path"]
+                for position, source in enumerate(sources):
+                    groups[str(source)].append((int(indices[offset + position]), camera))
+            else:
+                assert video_path is not None
+                chunks = batch[f"videos/{key}/chunk_index"]
+                files = batch[f"videos/{key}/file_index"]
+                for position, (chunk, file) in enumerate(zip(chunks, files, strict=True)):
+                    path = str(Path(video_path.format(video_key=key, chunk_index=chunk, file_index=file)))
+                    groups[path].append((int(indices[offset + position]), camera))
         offset += count
     return dict(groups)
 

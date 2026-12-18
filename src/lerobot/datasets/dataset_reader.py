@@ -15,16 +15,19 @@
 # limitations under the License.
 """Private reader component for LeRobotDataset. Handles random-access reading (HF dataset, delta indices, video decoding)."""
 
+import hashlib
+import shutil
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import datasets
+import fsspec
 import torch
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT
-from lerobot.utils.constants import LANGUAGE_COLUMNS, PAD_TIME
+from lerobot.utils.constants import HF_LEROBOT_HOME, LANGUAGE_COLUMNS, PAD_TIME
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .feature_utils import (
@@ -32,10 +35,12 @@ from .feature_utils import (
     get_delta_indices,
     get_hf_features_from_features,
 )
+from .goosefs_storage import register_goosefs_fsspec
 from .io_utils import (
     hf_transform_to_torch,
     load_nested_dataset,
 )
+from .storage import is_goosefs_uri
 from .utils import delta_window, resolve_episode_indices, shift_timestamps, task_name
 from .video_utils import (
     apply_rgb_transforms,
@@ -270,13 +275,7 @@ class DatasetReader(BaseDatasetReader):
         if len(self._meta.video_keys) > 0:
             for ep_idx in requested_episodes:
                 for vid_key in self._meta.video_keys:
-                    rel = self._meta.get_video_file_path(ep_idx, vid_key)
-                    video_path = (
-                        Path(self._meta.video_root).expanduser() / rel
-                        if self._meta.is_reference_video_mode and self._meta.video_root
-                        else self.root / rel
-                    )
-                    if not video_path.exists():
+                    if not self._video_exists(self._resolve_video_path(ep_idx, vid_key)):
                         return False
 
         return True
@@ -432,11 +431,46 @@ class DatasetReader(BaseDatasetReader):
             for rel in rel_per_item
         ]
 
-    def _resolve_video_path(self, ep_idx_val: int, vid_key: str) -> Path:
-        rel = self._meta.get_video_file_path(ep_idx_val, vid_key)
+    def _resolve_video_path(self, ep_idx_val: int, vid_key: str) -> str:
+        rel = str(self._meta.get_video_file_path(ep_idx_val, vid_key))
         if self._meta.is_reference_video_mode and self._meta.video_root:
-            return Path(self._meta.video_root).expanduser() / rel
-        return self.root / rel
+            root = self._meta.video_root
+            if "://" in root:
+                return root.rstrip("/") + "/" + rel.lstrip("/")
+            return str(Path(root).expanduser() / rel)
+        return str(self.root / rel)
+
+    def _video_storage_options(self) -> dict[str, str]:
+        options = getattr(self._meta, "_storage_options", None)
+        return dict(options) if options else {}
+
+    def _video_exists(self, location: str) -> bool:
+        if "://" not in location:
+            return Path(location).is_file()
+        if is_goosefs_uri(location):
+            register_goosefs_fsspec()
+        filesystem, path = fsspec.core.url_to_fs(location, **self._video_storage_options())
+        return bool(filesystem.exists(path))
+
+    def _local_video_path(self, location: str) -> Path:
+        """Return a local path, caching a remote reference video for PyAV/TorchCodec."""
+        if "://" not in location:
+            return Path(location)
+        if is_goosefs_uri(location):
+            register_goosefs_fsspec()
+        digest = hashlib.sha256(location.encode()).hexdigest()[:16]
+        dest = (
+            HF_LEROBOT_HOME / "cache" / "reference-videos" / digest / Path(location.split("://", 1)[-1]).name
+        )
+        if dest.is_file() and dest.stat().st_size > 0:
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        filesystem, path = fsspec.core.url_to_fs(location, **self._video_storage_options())
+        tmp = dest.with_suffix(dest.suffix + ".partial")
+        with filesystem.open(path, "rb") as src, tmp.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        tmp.replace(dest)
+        return dest
 
     def _query_videos(self, query_timestamps: dict[str, list[float]], ep_idx: int) -> dict[str, torch.Tensor]:
         """Note: When using data workers (e.g. DataLoader with num_workers>0), do not call this function
@@ -447,7 +481,7 @@ class DatasetReader(BaseDatasetReader):
 
         def _decode_single(vid_key: str, query_ts: list[float]) -> tuple[str, torch.Tensor]:
             shifted_query_ts = shift_timestamps(query_ts, ep[f"videos/{vid_key}/from_timestamp"])
-            video_path = self._resolve_video_path(ep_idx, vid_key)
+            video_path = self._local_video_path(self._resolve_video_path(ep_idx, vid_key))
             frames = decode_video_frames(
                 video_path,
                 shifted_query_ts,
@@ -506,7 +540,7 @@ class DatasetReader(BaseDatasetReader):
             max_frames_per_chunk = max(1, max_working_set_bytes // frame_bytes)
 
             # Group item requests by physical video file path so overlapping timestamps decode once.
-            by_path: dict[Path, list[tuple[int, list[float]]]] = {}
+            by_path: dict[str, list[tuple[int, list[float]]]] = {}
             for item_i, (q_map, ep_idx) in enumerate(zip(query_timestamps_list, ep_idxs, strict=True)):
                 if vid_key not in q_map:
                     continue
@@ -526,12 +560,25 @@ class DatasetReader(BaseDatasetReader):
                             unique_key_to_ts[k] = ts
 
                 sorted_keys = sorted(unique_key_to_ts, key=lambda k: unique_key_to_ts[k])
-                # Decode in bounded chunks so peak working set stays within max_working_set_bytes.
-                if len(sorted_keys) <= max_frames_per_chunk:
-                    unique_ts = [unique_key_to_ts[k] for k in sorted_keys]
+                # Keep PyAV from decoding every frame between distant timestamps.
+                clusters: list[list[int]] = []
+                current: list[int] = []
+                for key in sorted_keys:
+                    if current and (
+                        len(current) >= max_frames_per_chunk
+                        or unique_key_to_ts[key] - unique_key_to_ts[current[-1]] > 1.0
+                    ):
+                        clusters.append(current)
+                        current = []
+                    current.append(key)
+                if current:
+                    clusters.append(current)
+                local_path = self._local_video_path(str(vpath))
+                decoded_by_key: dict[int, torch.Tensor] = {}
+                for cluster in clusters:
                     decoded = decode_video_frames(
-                        vpath,
-                        unique_ts,
+                        local_path,
+                        [unique_key_to_ts[key] for key in cluster],
                         self._tolerance_s,
                         self._video_backend,
                         return_uint8=self._return_uint8,
@@ -541,29 +588,11 @@ class DatasetReader(BaseDatasetReader):
                         decoded = dequantize_depth_frames(
                             decoded, self._depth_encoder_configs[vid_key], self._depth_output_unit
                         )
-                    key_to_pos = {k: pos for pos, k in enumerate(sorted_keys)}
-                    for item_i, ts_list in reqs:
-                        positions = [key_to_pos[round(ts * 1_000_000)] for ts in ts_list]
-                        if len(positions) == 1:
-                            per_item[item_i] = decoded[positions[0]]
-                        else:
-                            per_item[item_i] = decoded[positions]
-                else:
-                    # Batch exceeds 64 MiB frame budget: decode per item to stay strictly memory-bounded.
-                    for item_i, ts_list in reqs:
-                        decoded = decode_video_frames(
-                            vpath,
-                            ts_list,
-                            self._tolerance_s,
-                            self._video_backend,
-                            return_uint8=self._return_uint8,
-                            is_depth=is_depth,
-                        )
-                        if is_depth:
-                            decoded = dequantize_depth_frames(
-                                decoded, self._depth_encoder_configs[vid_key], self._depth_output_unit
-                            )
-                        per_item[item_i] = decoded.squeeze(0)
+                    for key, frame in zip(cluster, decoded, strict=True):
+                        decoded_by_key[key] = frame
+                for item_i, ts_list in reqs:
+                    frames = [decoded_by_key[round(ts * 1_000_000)] for ts in ts_list]
+                    per_item[item_i] = frames[0] if len(frames) == 1 else torch.stack(frames)
 
             return vid_key, per_item
 

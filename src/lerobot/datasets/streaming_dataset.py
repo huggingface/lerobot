@@ -399,7 +399,11 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         if self._requested_root is not None:
             self.root.mkdir(exist_ok=True, parents=True)
 
-        # Load metadata
+        # Load metadata. Omit storage_options when unset so Hub/local callers keep the
+        # historical constructor shape.
+        metadata_kwargs: dict[str, Any] = {}
+        if self._storage_options:
+            metadata_kwargs["storage_options"] = self._storage_options
         self.meta = LeRobotDatasetMetadata(
             self.repo_id,
             self._remote_goosefs_root if self._remote_goosefs_root is not None else self._requested_root,
@@ -408,7 +412,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
             repo_type=repo_type,
             token=token,
             subfolder=subfolder,
-            storage_options=self._storage_options,
+            **metadata_kwargs,
         )
         self.root = self.meta.root
         self.revision = self.meta.revision
@@ -449,11 +453,17 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
             configured_data_root=str(data_root) if data_root is not None else None,
             token=self._streaming_io_token,
         )
-        sidecar_backend = StorageLocation.parse(self._data_root).range_backend
+        video_root = getattr(self.meta, "video_root", None)
+        self._video_fetch_root = (
+            video_root
+            if getattr(self.meta, "is_reference_video_mode", False) and video_root
+            else self._data_root
+        )
+        sidecar_backend = StorageLocation.parse(self._video_fetch_root).range_backend
         try:
             self._sidecar_path = ensure_dataset_mp4_sidecar(
                 self.meta,
-                self._data_root,
+                self._video_fetch_root,
                 workers=max_num_shards,
                 range_backend=sidecar_backend,
                 lock_timeout_s=sidecar_lock_timeout_s,
@@ -872,10 +882,10 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         if self._video_backend == "torchcodec":
             with suppress(ImportError, OSError, RuntimeError):
                 importlib.import_module("torchcodec.decoders")
-        range_backend = StorageLocation.parse(self._data_root).range_backend
+        range_backend = StorageLocation.parse(self._video_fetch_root).range_backend
         manifest = EpisodeVideoManifest.build(
             self.meta,
-            self._data_root,
+            self._video_fetch_root,
             episode_indices=episode_indices,
             range_backend=range_backend,
             workers=workers,
@@ -885,7 +895,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         )
         return EpisodeByteCache(
             manifest,
-            self._data_root,
+            self._video_fetch_root,
             byte_budget=share.byte_budget,
             workers=workers,
             range_backend=range_backend,

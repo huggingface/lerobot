@@ -49,6 +49,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from lerobot.configs import RGBEncoderConfig
 from lerobot.streaming.mp4 import Mp4Index, fetch_mp4_index, synthesize_mp4
 from lerobot.utils.constants import DEFAULT_FEATURES
 
@@ -566,7 +567,13 @@ class GoosefsDistributedWriter:
                             )
                         ).parent
                         local_mp4 = tmp_dir / f"{vid_key}_{episode_index:06d}.mp4"
-                        encode_video_frames(img_dir, local_mp4, spec.fps, vcodec=vcodec, overwrite=True)
+                        encode_video_frames(
+                            img_dir,
+                            local_mp4,
+                            spec.fps,
+                            video_encoder=RGBEncoderConfig(vcodec=vcodec),
+                            overwrite=True,
+                        )
                         duration_s = get_video_duration_in_s(local_mp4)
                         video_info[vid_key] = get_video_info(local_mp4)
                         vid_rel_path = DEFAULT_VIDEO_PATH.format(
@@ -672,6 +679,12 @@ class GoosefsDistributedWriter:
                     )
 
                 video_duration = float(len(pts)) / fps
+                nearest_start_err = float(np.min(np.abs(pts - ref.from_timestamp)))
+                if nearest_start_err > self._tolerance_s:
+                    raise ValueError(
+                        f"Reference video {ref.source_path!r} from_timestamp={ref.from_timestamp} is not aligned "
+                        f"to a frame (nearest error={nearest_start_err:.6f}s > tolerance={self._tolerance_s}s)."
+                    )
                 if ref.to_timestamp > video_duration + self._tolerance_s:
                     raise ValueError(
                         f"Reference to_timestamp={ref.to_timestamp} exceeds video duration {video_duration:.4f}s."
@@ -775,6 +788,7 @@ class GoosefsDistributedWriter:
 
         # Finalize data shards (Zero-Rewrite in preallocated mode; Remap-on-Commit in dynamic mode).
         episode_rows: list[dict[str, Any]] = []
+        corrected_stats: list[dict[str, Any]] = []
         total_frames = 0
         merged_video_info: dict[str, dict[str, Any]] = {}
 
@@ -829,14 +843,19 @@ class GoosefsDistributedWriter:
                     )
                     pq.write_table(table, dst_local)
                     self._store.put_file(dst_local, final_data_rel, overwrite=True, atomic=False)
+                    src_local.unlink(missing_ok=True)
+                    dst_local.unlink(missing_ok=True)
 
                 # Update per-episode stats for remapped index columns in dynamic mode.
                 row_stats = dict(rec.stats)
                 if spec.mode == "dynamic":
                     ep_arr: np.ndarray = np.full((rec.length, 1), global_ep_idx, dtype=np.int64)
                     idx_arr: np.ndarray = np.arange(ds_from, ds_to, dtype=np.int64)[:, None]
+                    task_arr: np.ndarray = np.asarray(new_task_ids, dtype=np.int64)[:, None]
                     row_stats["episode_index"] = get_feature_stats(ep_arr, axis=0, keepdims=False)
                     row_stats["index"] = get_feature_stats(idx_arr, axis=0, keepdims=False)
+                    row_stats["task_index"] = get_feature_stats(task_arr, axis=0, keepdims=False)
+                corrected_stats.append(row_stats)
 
                 flat_stats = flatten_dict({"stats": serialize_dict(row_stats)})
                 ep_row: dict[str, Any] = {
@@ -856,7 +875,7 @@ class GoosefsDistributedWriter:
                 total_frames = ds_to
 
             # 1. Publish meta/stats.json
-            global_stats = aggregate_stats([r.stats for r in receipts])
+            global_stats = aggregate_stats(corrected_stats)
             if spec.mode == "dynamic":
                 all_ep_ids: np.ndarray = np.concatenate(
                     [np.full((r.length, 1), i, dtype=np.int64) for i, r in enumerate(receipts)], axis=0

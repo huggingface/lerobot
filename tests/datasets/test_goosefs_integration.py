@@ -26,11 +26,15 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-import av
-import numpy as np
 import pytest
 
-from lerobot.datasets import (
+pytest.importorskip("av")
+pytest.importorskip("lerobot.datasets")
+
+import av
+import numpy as np
+
+from lerobot.datasets import (  # noqa: E402
     ExternalVideoReference,
     GoosefsDistributedWriter,
     LeRobotDataset,

@@ -203,14 +203,17 @@ def download_published_sidecar(
     *,
     cache_root: str | Path = DEFAULT_SIDECAR_CACHE,
     token: str | bool | None = None,
+    storage_options: dict[str, str] | None = None,
 ) -> bool:
     """Copy a published sidecar for later validation, returning False when absent."""
     location = StorageLocation.parse(spec.data_root)
     if location.kind is LocationKind.LOCAL and location.local_path.is_dir():
         return False
     source_url = published_sidecar_url(spec, cache_root)
-    storage_options = StorageLocation.parse(source_url).storage_options(token)
-    filesystem, source = fsspec.core.url_to_fs(source_url, **storage_options)
+    fs_options = StorageLocation.parse(source_url).storage_options(token)
+    if storage_options:
+        fs_options.update(storage_options)
+    filesystem, source = fsspec.core.url_to_fs(source_url, **fs_options)
     if not filesystem.exists(source):
         return False
     with filesystem.open(source, "rb") as remote, destination.open("wb") as local:
@@ -256,6 +259,7 @@ def ensure_dataset_mp4_sidecar(
             target_spec,
             cache_root=cache_root,
             token=token,
+            storage_options=storage_options,
         ),
         lock_timeout_s=lock_timeout_s,
     )

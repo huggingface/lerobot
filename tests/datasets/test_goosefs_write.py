@@ -946,7 +946,16 @@ def test_goosefs_fsspec_fs_and_streaming_data_root(tmp_path: Path) -> None:
     )
 
 
-def test_goosefs_sdk_adapter_retry_and_info_bak_swap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("failure_mode", ["before_rename", "after_rename", "recovery_failure"])
+@pytest.mark.parametrize("write_method", ["bytes", "file"])
+@pytest.mark.parametrize("metadata_path", ["meta/tasks.parquet", "meta/stats.json", INFO_REL_PATH])
+def test_goosefs_sdk_adapter_retry_and_info_bak_swap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+    write_method: str,
+    metadata_path: str,
+) -> None:
     """Verify GoosefsSdkAdapter retries real SDK transient exceptions and cleans .bak after rename."""
 
     class _RpcError(Exception):
@@ -1077,6 +1086,38 @@ def test_goosefs_sdk_adapter_retry_and_info_bak_swap(tmp_path: Path, monkeypatch
     adapter.put_bytes(b'{"v": 2}', INFO_REL_PATH, overwrite=True, atomic=True)
     assert adapter.read_bytes(INFO_REL_PATH) == b'{"v": 2}'
     assert not adapter.exists(INFO_BAK_REL_PATH)
+
+    adapter.put_bytes(b"previous committed metadata", metadata_path)
+    original_rename = _MockGoosefs.rename
+
+    def fail_publish(self: _MockGoosefs, src: str, dst: str) -> None:
+        if ".tmp" in src:
+            if failure_mode == "after_rename":
+                original_rename(self, src, dst)
+            raise OSError("injected metadata publication failure")
+        if failure_mode == "recovery_failure":
+            raise OSError("injected recovery failure")
+        original_rename(self, src, dst)
+
+    monkeypatch.setattr(_MockGoosefs, "rename", fail_publish)
+    with pytest.raises(OSError, match="injected metadata publication failure"):
+        if write_method == "bytes":
+            adapter.put_bytes(b"replacement metadata", metadata_path)
+        else:
+            local_file.write_bytes(b"replacement metadata")
+            adapter.put_file(local_file, metadata_path, overwrite=True, atomic=True)
+    if failure_mode == "recovery_failure":
+        assert not adapter.exists(metadata_path)
+    else:
+        expected = (
+            b"replacement metadata" if failure_mode == "after_rename" else b"previous committed metadata"
+        )
+        assert adapter.read_bytes(metadata_path) == expected
+    if failure_mode != "before_rename":
+        assert adapter.read_bytes(metadata_path + ".bak") == b"previous committed metadata"
+    else:
+        assert not adapter.exists(metadata_path + ".bak")
+    assert not list(backing.rglob(".lerobot.tmp.*"))
 
 
 def test_remote_shard_uploader_releases_semaphore_on_error(tmp_path: Path) -> None:
