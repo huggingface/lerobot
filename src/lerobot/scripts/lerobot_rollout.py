@@ -176,6 +176,8 @@ from lerobot.configs import parser
 from lerobot.robots import (  # noqa: F401
     Robot,
     RobotConfig,
+    asimov,
+    bi_metal_follower,
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
@@ -184,9 +186,9 @@ from lerobot.robots import (  # noqa: F401
     hope_jr,
     koch_follower,
     lekiwi,
+    metal_follower,
     omx_follower,
     openarm_follower,
-    reachy2,
     rebot_b601_follower,
     sim_robot,
     so_follower,
@@ -203,6 +205,7 @@ from lerobot.rollout import (
 from lerobot.teleoperators import (  # noqa: F401
     Teleoperator,
     TeleoperatorConfig,
+    bi_metal_leader,
     bi_openarm_leader,
     bi_openarm_mini,
     bi_rebot_102_leader,
@@ -212,16 +215,17 @@ from lerobot.teleoperators import (  # noqa: F401
     homunculus,
     keyboard,
     koch_leader,
+    metal_leader,
     omx_leader,
     openarm_leader,
     openarm_mini,
-    reachy2_teleoperator,
     rebot_102_leader,
     so_leader,
     unitree_g1,
 )
-from lerobot.utils import init_logging, register_third_party_plugins
+from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.process import ProcessSignalHandler
+from lerobot.utils.utils import init_logging
 from lerobot.utils.visualization_utils import init_visualization, shutdown_visualization
 
 logger = logging.getLogger(__name__)

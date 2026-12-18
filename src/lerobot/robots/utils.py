@@ -63,10 +63,6 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
         from .bi_so_follower import BiSOFollower
 
         return BiSOFollower(config)
-    elif config.type == "reachy2":
-        from .reachy2 import Reachy2Robot
-
-        return Reachy2Robot(config)
     elif config.type == "openarm_follower":
         from .openarm_follower import OpenArmFollower
 
@@ -83,6 +79,14 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
         from .yam_follower import YamFollower
 
         return YamFollower(config)
+    elif config.type == "metal_follower":
+        from .metal_follower import MetalFollower
+
+        return MetalFollower(config)
+    elif config.type == "bi_metal_follower":
+        from .bi_metal_follower import BiMetalFollower
+
+        return BiMetalFollower(config)
     elif config.type == "rebot_b601_follower":
         from .rebot_b601_follower import RebotB601Follower
 
