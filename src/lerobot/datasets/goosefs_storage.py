@@ -266,11 +266,17 @@ class GoosefsStorageConfig:
 
     @property
     def base_path(self) -> str:
-        """Absolute GooseFS namespace path combining ``goosefs_root`` and ``uri_path``."""
+        """Absolute GooseFS namespace path combining ``goosefs_root`` and ``uri_path`` once.
+
+        If ``uri_path`` already starts with ``goosefs_root``, the root is not prepended again.
+        """
         root_clean = self.goosefs_root.strip("/")
         uri_clean = self.uri_path.strip("/")
-        parts = [p for p in (root_clean, uri_clean) if p]
-        return "/" + "/".join(parts) if parts else "/"
+        if root_clean and (uri_clean == root_clean or uri_clean.startswith(root_clean + "/")):
+            combined = uri_clean
+        else:
+            combined = "/".join(part for part in (root_clean, uri_clean) if part)
+        return "/" + combined if combined else "/"
 
     def default_staging_root(self) -> Path:
         """Deterministic per-process staging directory when no explicit ``staging_dir`` is set."""
@@ -580,8 +586,10 @@ class GoosefsSdkAdapter:
     - Immutable shards (Parquet/MP4) stream straight to their final path via ``create_file``
       (zero UFS copy+delete rename overhead under ``CACHE_THROUGH``).
     - ``FileWriter.__exit__`` automatically invokes ``cancel()`` on exception.
-    - Small mutable metadata files publish via temp + rename (with ``meta/info.json.bak``
-      protection around GooseFS Master's no-replace rename).
+    - Small mutable metadata files publish via temp + rename. This is best-effort recovery,
+      not an atomic overwrite: a sibling ``.bak`` is kept for every replaced metadata file and
+      restored only when the destination is absent after a failed rename. A crash between
+      delete and rename, or a concurrent writer, can still leave a gap.
     - Fork-safe & pickleable: lazily initializes one ``Goosefs`` client per PID.
     """
 
@@ -815,25 +823,36 @@ class GoosefsSdkAdapter:
         return posixpath.join(parent, tmp_name)
 
     def _swap_temp_into_dst(self, fs: Any, tmp: str, dst: str, *, overwrite: bool, backup_info: bool) -> None:
-        bak_path = self._full_path(INFO_BAK_REL_PATH) if backup_info else None
+        """Replace ``dst`` with ``tmp``, restoring a sibling backup if rename does not land.
+
+        ``backup_info`` keeps the historical ``meta/info.json.bak`` name. Every other metadata
+        file uses ``dst + ".bak"``. Recovery runs only when ``dst`` is absent, so a rename that
+        committed before its RPC error is left in place. This is not an atomic overwrite.
+        """
+        bak_path = self._full_path(INFO_BAK_REL_PATH) if backup_info else dst + ".bak"
         created_bak = False
         try:
             if overwrite and fs.exists(dst):
-                if bak_path is not None:
-                    old_bytes = self._read_all_full(fs, dst)
-                    if fs.exists(bak_path):
-                        fs.delete(bak_path, unchecked=True)
-                    self._write_bytes_direct(fs, old_bytes, bak_path)
-                    created_bak = True
+                old_bytes = self._read_all_full(fs, dst)
+                if fs.exists(bak_path):
+                    fs.delete(bak_path, unchecked=True)
+                self._write_bytes_direct(fs, old_bytes, bak_path)
+                created_bak = True
                 fs.delete(dst, unchecked=True)
             fs.rename(tmp, dst)
         except Exception:
+            # Do not overwrite a destination committed despite an RPC error.
+            # Retain the backup if recovery also fails.
+            if created_bak:
+                with contextlib.suppress(Exception):
+                    if not fs.exists(dst):
+                        fs.rename(bak_path, dst)
             with contextlib.suppress(Exception):
                 if fs.exists(tmp):
                     fs.delete(tmp, unchecked=True)
             raise
         else:
-            if created_bak and bak_path is not None:
+            if created_bak:
                 with contextlib.suppress(Exception):
                     fs.delete(bak_path, unchecked=True)
 
@@ -1352,6 +1371,9 @@ class GoosefsFsspecFileSystem(AbstractFileSystem):
         **storage_options: Any,
     ) -> None:
         super().__init__(*args, **storage_options)
+        # Injected stores are already rooted at the dataset. URL-created stores are rooted at
+        # goosefs_root, and URL paths are cluster-absolute, so only that root prefix is removed.
+        self._dataset_rooted = store is not None
         if store is not None:
             self._store = store
         else:
@@ -1384,10 +1406,13 @@ class GoosefsFsspecFileSystem(AbstractFileSystem):
 
     def _strip_protocol_to_rel(self, path: str) -> str:
         stripped = str(self._strip_protocol(path))
-        base = self._store.config.base_path.rstrip("/")
-        if base and base != "/" and stripped.startswith(base + "/"):
-            return stripped[len(base) + 1 :]
-        if stripped == base:
+        if self._dataset_rooted:
+            prefix = self._store.config.base_path.rstrip("/")
+        else:
+            prefix = self._store.config.goosefs_root.rstrip("/")
+        if prefix and prefix != "/" and stripped.startswith(prefix + "/"):
+            return stripped[len(prefix) + 1 :]
+        if prefix and stripped == prefix:
             return ""
         return stripped.lstrip("/")
 

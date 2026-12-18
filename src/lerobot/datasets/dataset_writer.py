@@ -163,6 +163,8 @@ class DatasetWriter:
         )
         self._active_data_file: tuple[Path, str] | None = None
         self._active_video_files: dict[str, tuple[Path, str]] = {}
+        self._last_encoded_video: dict[str, tuple[int, int, float]] = {}
+        self._force_new_video_keys: set[str] = set()
         self._episodes_since_meta_sync: int = 0
 
         # Reference-mode MP4 index cache and optional remote video_root store
@@ -493,10 +495,17 @@ class DatasetWriter:
             # Force next episode to open a new data shard instead of overwriting this sealed shard.
             self._force_new_data_shard = True
 
-        # Upload active video shards in place (keeping local copy for further concatenation)
-        for local_vid, rel_vid in self._active_video_files.values():
+        # Seal video shards once. Later episodes roll to a new file so a committed MP4 is never overwritten.
+        for video_key, (local_vid, rel_vid) in list(self._active_video_files.items()):
             if local_vid.is_file():
-                self._on_shard_sealed(local_vid, rel_vid, overwrite=True, delete_local=False)
+                self._on_shard_sealed(
+                    local_vid,
+                    rel_vid,
+                    overwrite=False,
+                    delete_local=not self._meta._keep_staging,
+                )
+            self._force_new_video_keys.add(video_key)
+        self._active_video_files.clear()
 
         # Close active meta/episodes writer so its Parquet footer is written cleanly before upload.
         self._meta._close_writer()
@@ -520,6 +529,15 @@ class DatasetWriter:
             raise ValueError("video_mode='reference' requires passing video_refs to save_episode().")
 
         episode_buffer = episode_data if episode_data is not None else self.episode_buffer
+        has_video_keys = len(self._meta.video_keys) > 0
+        ref_meta: dict[str, Any] | None = None
+        ref_stats: dict[str, dict[str, Any]] | None = None
+        if is_reference and has_video_keys:
+            assert video_refs is not None
+            # Reject bad references before tasks, the episode buffer, or parquet rows are mutated.
+            ref_meta, ref_stats = self._validate_and_index_reference_videos(
+                video_refs, int(episode_buffer["size"]), compute_video_stats=compute_video_stats
+            )
 
         validate_episode_buffer(
             episode_buffer,
@@ -558,7 +576,6 @@ class DatasetWriter:
         # Wait for image writer to end, so that episode stats over images can be computed
         self._wait_image_writer()
 
-        has_video_keys = len(self._meta.video_keys) > 0
         streaming_encoder = self._streaming_encoder if (has_video_keys and not is_reference) else None
         use_batched_encoding = self._batch_encoding_size > 1 and not is_reference
 
@@ -576,10 +593,7 @@ class DatasetWriter:
         ep_metadata = self._save_episode_data(episode_buffer)
 
         if is_reference and has_video_keys:
-            assert video_refs is not None
-            ref_meta, ref_stats = self._validate_and_index_reference_videos(
-                video_refs, episode_length, compute_video_stats=compute_video_stats
-            )
+            assert ref_meta is not None and ref_stats is not None
             ep_metadata.update(ref_meta)
             ep_stats.update(ref_stats)
         elif streaming_encoder is not None:
@@ -788,6 +802,27 @@ class DatasetWriter:
 
         return metadata
 
+    def _previous_encoded_video(self, video_key: str) -> tuple[int, int, float] | None:
+        """Return the last encoded ``(chunk, file, to_timestamp)`` for one camera.
+
+        In-session placements win. Committed episode rows are scanned from the end so a
+        still-unencoded batch row cannot pin every camera back to file 0.
+        """
+        tracked = self._last_encoded_video.get(video_key)
+        if tracked is not None:
+            return tracked
+        episodes = self._meta.episodes
+        if episodes is None:
+            return None
+        chunk_key = f"videos/{video_key}/chunk_index"
+        file_key = f"videos/{video_key}/file_index"
+        to_key = f"videos/{video_key}/to_timestamp"
+        for idx in range(len(episodes) - 1, -1, -1):
+            ep = episodes[idx]
+            if chunk_key in ep and ep[chunk_key] is not None and file_key in ep and ep[file_key] is not None:
+                return (int(ep[chunk_key]), int(ep[file_key]), float(ep[to_key]))
+        return None
+
     def _save_episode_video(
         self,
         video_key: str,
@@ -808,24 +843,39 @@ class DatasetWriter:
         ep_size_in_mb = get_file_size_in_mb(ep_path)
         ep_duration_in_s = get_video_duration_in_s(ep_path)
 
-        if (
-            episode_index == 0
-            or self._meta.latest_episode is None
-            or f"videos/{video_key}/chunk_index" not in self._meta.latest_episode
-        ):
-            chunk_idx, file_idx = 0, 0
-            if (
-                self._meta.episodes is not None
-                and len(self._meta.episodes) > 0
-                and f"videos/{video_key}/chunk_index" in self._meta.episodes[-1]
-                and self._meta.episodes[-1][f"videos/{video_key}/chunk_index"] is not None
-            ):
-                old_chunk_idx = self._meta.episodes[-1][f"videos/{video_key}/chunk_index"]
-                old_file_idx = self._meta.episodes[-1][f"videos/{video_key}/file_index"]
-                chunk_idx, file_idx = update_chunk_file_indices(
-                    old_chunk_idx, old_file_idx, self._meta.chunks_size
+        previous = self._previous_encoded_video(video_key)
+        roll = previous is None or video_key in self._force_new_video_keys
+        if previous is None:
+            chunk_idx, file_idx, latest_duration_in_s = 0, 0, 0.0
+        else:
+            chunk_idx, file_idx, latest_duration_in_s = previous
+            if roll:
+                chunk_idx, file_idx = update_chunk_file_indices(chunk_idx, file_idx, self._meta.chunks_size)
+                latest_duration_in_s = 0.0
+            else:
+                latest_rel_path = video_path_template.format(
+                    video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
                 )
-            latest_duration_in_s = 0.0
+                latest_path = self._root / latest_rel_path
+                needs_roll = not latest_path.is_file() or (
+                    get_file_size_in_mb(latest_path) + ep_size_in_mb >= self._meta.video_files_size_in_mb
+                )
+                if needs_roll:
+                    if latest_path.is_file():
+                        prev_active = self._active_video_files.pop(video_key, None)
+                        if prev_active is not None:
+                            self._on_shard_sealed(prev_active[0], prev_active[1])
+                        else:
+                            self._on_shard_sealed(latest_path, latest_rel_path)
+                    chunk_idx, file_idx = update_chunk_file_indices(
+                        chunk_idx, file_idx, self._meta.chunks_size
+                    )
+                    latest_duration_in_s = 0.0
+                    roll = True
+                else:
+                    concatenate_video_files([latest_path, ep_path], latest_path)
+                    self._active_video_files[video_key] = (latest_path, latest_rel_path)
+        if roll:
             rel_video_path = video_path_template.format(
                 video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
             )
@@ -833,40 +883,14 @@ class DatasetWriter:
             new_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(ep_path), str(new_path))
             self._active_video_files[video_key] = (new_path, rel_video_path)
-        else:
-            latest_ep = self._meta.latest_episode
-            chunk_idx = latest_ep[f"videos/{video_key}/chunk_index"][0]
-            file_idx = latest_ep[f"videos/{video_key}/file_index"][0]
+            latest_duration_in_s = 0.0
 
-            latest_rel_path = video_path_template.format(
-                video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
-            )
-            latest_path = self._root / latest_rel_path
-            latest_size_in_mb = get_file_size_in_mb(latest_path)
-            latest_duration_in_s = latest_ep[f"videos/{video_key}/to_timestamp"][0]
-
-            if latest_size_in_mb + ep_size_in_mb >= self._meta.video_files_size_in_mb:
-                prev_active = self._active_video_files.pop(video_key, None)
-                if prev_active is not None:
-                    self._on_shard_sealed(prev_active[0], prev_active[1])
-                else:
-                    self._on_shard_sealed(latest_path, latest_rel_path)
-
-                chunk_idx, file_idx = update_chunk_file_indices(chunk_idx, file_idx, self._meta.chunks_size)
-                rel_video_path = video_path_template.format(
-                    video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
-                )
-                new_path = self._root / rel_video_path
-                new_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(ep_path), str(new_path))
-                self._active_video_files[video_key] = (new_path, rel_video_path)
-                latest_duration_in_s = 0.0
-            else:
-                concatenate_video_files(
-                    [latest_path, ep_path],
-                    latest_path,
-                )
-                self._active_video_files[video_key] = (latest_path, latest_rel_path)
+        self._last_encoded_video[video_key] = (
+            int(chunk_idx),
+            int(file_idx),
+            float(latest_duration_in_s + ep_duration_in_s),
+        )
+        self._force_new_video_keys.discard(video_key)
 
         # Remove temporary directory
         shutil.rmtree(str(ep_path.parent))

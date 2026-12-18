@@ -121,6 +121,7 @@ class LeRobotDatasetMetadata:
 
         self.repo_id = repo_id
         self.repo_type = repo_type
+        self._storage_options = dict(storage_options) if storage_options else None
         self._requested_revision: str | None = revision or None
         self.revision: str | None = self._requested_revision or CODEBASE_VERSION
         self._pq_writer: pq.ParquetWriter | None = None
@@ -180,9 +181,12 @@ class LeRobotDatasetMetadata:
                 shutil.rmtree(meta_local)
             store.pull_directory("meta", meta_local)
             self._load_metadata()
+            self._rollback_uncommitted_episode_metadata(store if for_write else None)
 
             if for_write:
                 self._remote_store = store
+                if self._keep_staging:
+                    self._materialize_committed_remote_shards(store)
                 if had_writing_marker:
                     self._cleanup_uncommitted_remote_orphans()
                 self._write_remote_writing_marker()
@@ -251,7 +255,8 @@ class LeRobotDatasetMetadata:
         committed: set[str] = set()
         if self.episodes is None or len(self.episodes) == 0:
             return committed
-        for idx in range(len(self.episodes)):
+        committed_n = min(len(self.episodes), int(self.info.total_episodes))
+        for idx in range(committed_n):
             ep = self.episodes[idx]
             committed.add(
                 self.data_path.format(
@@ -285,7 +290,11 @@ class LeRobotDatasetMetadata:
             return []
         committed = self._committed_remote_files()
         orphans: list[str] = []
-        for prefix in ("data", "videos", "meta/episodes"):
+        # Reference mode does not own files under videos/; video_root may overlap that prefix.
+        prefixes = (
+            ("data", "meta/episodes") if self.is_reference_video_mode else ("data", "videos", "meta/episodes")
+        )
+        for prefix in prefixes:
             for rel in self._remote_store.list_files(prefix, recursive=True):
                 if rel not in committed:
                     orphans.append(rel)
@@ -298,6 +307,56 @@ class LeRobotDatasetMetadata:
             )
             self._remote_store.batch_delete(orphans)
         return orphans
+
+    def _rollback_uncommitted_episode_metadata(self, store: RemoteDatasetStore | None) -> None:
+        """Drop episode rows past ``info.total_episodes`` and publish that rollback when writing."""
+        episodes = self.episodes
+        if episodes is None or len(episodes) <= int(self.info.total_episodes):
+            return
+        committed_n = int(self.info.total_episodes)
+        logger.warning(
+            "Episode metadata has %d rows but info.total_episodes=%d at %s; "
+            "rolling back uncommitted rows before resume.",
+            len(episodes),
+            committed_n,
+            self.root,
+        )
+        episodes_root = self.root / "meta" / "episodes"
+        changed: list[Path] = []
+        if episodes_root.is_dir():
+            for pq_file in sorted(episodes_root.rglob("*.parquet")):
+                df = pd.read_parquet(pq_file)
+                if "episode_index" not in df.columns:
+                    continue
+                kept = df[df["episode_index"] < committed_n]
+                if len(kept) == len(df):
+                    continue
+                if len(kept) == 0:
+                    pq_file.unlink()
+                else:
+                    kept.to_parquet(pq_file)
+                changed.append(pq_file)
+        self._load_metadata()
+        if store is None:
+            return
+        for path in changed:
+            rel = path.relative_to(self.root).as_posix()
+            if path.is_file():
+                store.put_file(path, rel, overwrite=True, atomic=True)
+            elif store.exists(rel):
+                store.delete(rel)
+
+    def _materialize_committed_remote_shards(self, store: RemoteDatasetStore) -> None:
+        """Download committed data/video shards when local staging is retained for read-back."""
+        for rel in sorted(self._committed_remote_files()):
+            local = self.root / rel
+            if local.is_file():
+                continue
+            local.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                store.get_file(rel, local)
+            except FileNotFoundError:
+                logger.warning("Committed shard %s is missing at %s", rel, store.root_uri)
 
     def _write_remote_writing_marker(self) -> None:
         if self._remote_store is None:
