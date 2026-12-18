@@ -57,6 +57,10 @@ class _PrefixKVLayer:
             raise ValueError(f"crop expects a non-positive value, got {tokens_to_remove}")
         if tokens_to_remove == 0 or self.keys is None:
             return
+        # Cropped to nothing: reset, so the next update does not concat onto 0 tokens.
+        if -tokens_to_remove >= self.keys.shape[-2]:
+            self.keys = self.values = None
+            return
         self.keys = self.keys[..., :tokens_to_remove, :]
         self.values = self.values[..., :tokens_to_remove, :]
 

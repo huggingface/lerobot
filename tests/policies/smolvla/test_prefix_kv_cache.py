@@ -69,6 +69,10 @@ def test_crop_contract():
     assert layer.get_seq_length() == PREFIX - 2
     with pytest.raises(ValueError):
         layer.crop(1)
+    layer.crop(-PREFIX)  # cropping everything resets the layer
+    assert not layer.is_initialized and layer.get_seq_length() == 0
+    cache.update(*_kv(SUFFIX, 0), 0)
+    assert layer.get_seq_length() == SUFFIX
 
 
 class _Prefill(torch.nn.Module):
