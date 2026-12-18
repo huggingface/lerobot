@@ -13,6 +13,7 @@ This docs will guide you to:
 - Apply image transforms for data augmentation during training
 - Migrate existing `v2.1` datasets to `v3.0`
 - Experiment with other `LeRobotDataset` formats and implementations like Lance
+- Store and train from a GooseFS cluster cache (see [GooseFS datasets](./goosefs))
 
 ## What’s new in `v3`
 
@@ -21,7 +22,7 @@ This docs will guide you to:
 - **Hub-native streaming**: Consume datasets directly from the Hub with `StreamingLeRobotDataset`.
 - **Lower file-system pressure**: Fewer, larger files ⇒ faster initialization and fewer issues at scale.
 - **Unified organization**: Clean directory layout with consistent path templates across data and videos.
-- **Dataset storage backends**: Datasets can also be stored as [LanceDB](https://lancedb.com) tables for random access and indexing directly from object storage (see [LanceDB dataset backend](#lancedb-dataset-backend)).
+- **Dataset storage backends**: Datasets can also be stored as [LanceDB](https://lancedb.com) tables for random access and indexing directly from object storage (see [LanceDB dataset backend](#lancedb-dataset-backend)), or on [GooseFS](./goosefs) so repeated training reads are served from the cluster cache.
 
 ## Installation
 
