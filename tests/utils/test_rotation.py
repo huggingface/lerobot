@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import platform
+import sys
 
 import numpy as np
 import pytest
@@ -22,8 +23,8 @@ from lerobot.utils.rotation import Rotation
 
 # scipy's compiled ``Rotation`` can be built with fused multiply-adds (FMA), which round ``a * b + c`` once
 # instead of twice: its macOS arm64 wheels are. NumPy rounds every operation, so the batched methods have the
-# bits of scipy's x86_64 wheels (the CI's) and differ from an FMA build of scipy in the last bits.
-SCIPY_BITS_EXACT = platform.machine().lower() in ("x86_64", "amd64")
+# bits of scipy's Linux wheels (x86_64, the CI's, and aarch64) and differ from an FMA build in the last bits.
+SCIPY_BITS_EXACT = not (sys.platform == "darwin" and platform.machine() == "arm64")
 
 
 def assert_scipy_bits(actual: np.ndarray, expected: np.ndarray) -> None:
