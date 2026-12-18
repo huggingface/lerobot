@@ -21,6 +21,14 @@ Every camera requires a unique identifier to be instantiated, allowing you to di
 lerobot-find-cameras opencv # or realsense for Intel Realsense cameras
 ```
 
+If your OpenCV setup uses an explicit backend, use the same backend for discovery and image capture. For example, on Windows:
+
+```bash
+lerobot-find-cameras opencv --opencv-backend DSHOW
+```
+
+Camera indices can differ between backends. Use the same backend in your recording or teleoperation configuration.
+
 The output will look something like this if you have two cameras connected:
 
 ```bash
