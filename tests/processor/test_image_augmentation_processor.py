@@ -306,7 +306,7 @@ def test_every_worker_transform_site_honours_the_backend():
                     function = scope.name
                     break
             sites[function] = guard is not None and "backend" in ast.dump(guard)
-    assert sites == {"make_dataset": True, "make_train_eval_datasets": True}, (
+    assert sites == {"make_train_eval_datasets": True}, (
         f"ImageTransforms construction sites and whether each checks image_transforms.backend: {sites}"
     )
 
