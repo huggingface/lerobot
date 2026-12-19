@@ -17,6 +17,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import logging
+import re
 from typing import Any, Literal, overload
 
 from draccus.choice_types import ChoiceRegistry
@@ -248,40 +249,90 @@ def make_device_from_device_class(config: ChoiceRegistry) -> Any:
     )
 
 
-def register_third_party_plugins() -> None:
+PLUGIN_PREFIXES = (
+    "lerobot_robot_",
+    "lerobot_camera_",
+    "lerobot_teleoperator_",
+    "lerobot_policy_",
+    "lerobot_env_",
+    "lerobot_strategy_",
+)
+
+
+# Runs of these separate words in a distribution name (PEP 503); import names use an underscore.
+_NAME_SEPARATORS = re.compile(r"[-_.]+")
+
+
+def _importable_plugin_name(spelled_name: str) -> str | None:
+    """Return the plugin package a distribution is named after, tried as written then lowercase, if importable."""
+    for name in dict.fromkeys((spelled_name, spelled_name.lower())):
+        if name.startswith(PLUGIN_PREFIXES) and importlib.util.find_spec(name) is not None:
+            return name
+    return None
+
+
+def find_third_party_plugins() -> dict[str, str]:
+    """Find the installed third-party LeRobot plugins, without importing them.
+
+    A plugin is a top-level package whose import name starts with one of `PLUGIN_PREFIXES`. It is
+    found through the distribution that installs it, so editable installs (PEP 660) count too:
+
+    - every package the distribution declares in ``top_level.txt`` (written by setuptools) that
+      starts with a prefix, whatever the distribution itself is called;
+    - otherwise the distribution's own name, normalized to an import name, if it starts with a prefix
+      and that package can be imported. ``lerobot-robot-foo``, ``lerobot.robot.foo`` and
+      ``lerobot_robot_foo`` all mean the package ``lerobot_robot_foo``.
+
+    A distribution named like a plugin that installs no such package is reported with a warning.
+
+    Returns:
+        dict[str, str]: Plugin import names, sorted, each mapped to the name of the distribution that
+            installs it.
     """
-    Discover and import third-party LeRobot plugins so they can register themselves.
-
-    This function uses `importlib.metadata` to find packages installed in the environment
-    (including editable installs) starting with 'lerobot_robot_', 'lerobot_camera_',
-    'lerobot_teleoperator_', 'lerobot_policy_', 'lerobot_env_' or 'lerobot_strategy_' and
-    imports them.
-    """
-    prefixes = (
-        "lerobot_robot_",
-        "lerobot_camera_",
-        "lerobot_teleoperator_",
-        "lerobot_policy_",
-        "lerobot_env_",
-        "lerobot_strategy_",
-    )
-    imported: list[str] = []
-    failed: list[str] = []
-
-    def attempt_import(module_name: str):
-        try:
-            importlib.import_module(module_name)
-            imported.append(module_name)
-            logging.info("Imported third-party plugin: %s", module_name)
-        except Exception:
-            logging.exception("Could not import third-party plugin: %s", module_name)
-            failed.append(module_name)
-
+    plugins: dict[str, str] = {}
     for dist in importlib.metadata.distributions():
         dist_name = dist.metadata.get("Name")
         if not dist_name:
             continue
-        if dist_name.startswith(prefixes):
-            attempt_import(dist_name)
+        declared = (dist.read_text("top_level.txt") or "").split()
+        module_names = [name for name in declared if name.startswith(PLUGIN_PREFIXES)]
+        # Build backends may write the name normalized: uv_build turns `lerobot_robot_foo` into `lerobot-robot-foo`.
+        spelled_name = _NAME_SEPARATORS.sub("_", dist_name)
+        expected = spelled_name.lower()
+        if not module_names and expected.startswith(PLUGIN_PREFIXES):
+            import_name = _importable_plugin_name(spelled_name)
+            if import_name is None:
+                logging.warning(
+                    "Distribution '%s' is named like a LeRobot plugin, but installs no package named '%s'. "
+                    "LeRobot imports plugins by package name: name the package '%s'.",
+                    dist_name,
+                    expected,
+                    expected,
+                )
+                continue
+            module_names = [import_name]
+        for module_name in module_names:
+            # The same distribution can be visible twice, e.g. from two sys.path entries.
+            plugins.setdefault(module_name, dist_name)
+    return dict(sorted(plugins.items()))
+
+
+def register_third_party_plugins() -> None:
+    """Import every installed third-party LeRobot plugin so it can register itself.
+
+    Plugins are found by `find_third_party_plugins`. A plugin that fails to import is logged and
+    skipped, so one broken plugin does not stop the others or the command.
+    """
+    imported: list[str] = []
+    failed: list[str] = []
+    for module_name, dist_name in find_third_party_plugins().items():
+        try:
+            importlib.import_module(module_name)
+        except Exception:
+            logging.exception("Could not import third-party plugin '%s' (from '%s')", module_name, dist_name)
+            failed.append(module_name)
+            continue
+        imported.append(module_name)
+        logging.info("Imported third-party plugin: %s", module_name)
 
     logging.debug("Third-party plugin import summary: imported=%s failed=%s", imported, failed)

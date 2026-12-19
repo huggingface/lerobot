@@ -65,6 +65,20 @@ def get_package_version(package_name: str) -> str:
         return f"{version} (import failed: {type(e).__name__})"
 
 
+def get_third_party_plugins() -> str:
+    """List the installed third-party LeRobot plugins with their distribution and version, or 'N/A'."""
+    try:
+        from lerobot.utils.import_utils import find_third_party_plugins
+
+        plugins = find_third_party_plugins()
+    except Exception:
+        # LeRobot is missing or broken: the LeRobot version line already says so.
+        return "N/A"
+    if not plugins:
+        return "None"
+    return ", ".join(f"{module} ({dist} {metadata_version(dist)})" for module, dist in plugins.items())
+
+
 def get_sys_info() -> dict[str, str]:
     """Run this to get basic system info to help for tracking issues & bugs."""
     # General package versions
@@ -115,6 +129,7 @@ def get_sys_info() -> dict[str, str]:
         pass
 
     info.update({f"{PACKAGE_NAME} scripts": str(scripts)})
+    info["Third-party plugins"] = get_third_party_plugins()
 
     return info
 
