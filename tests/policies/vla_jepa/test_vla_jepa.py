@@ -817,14 +817,14 @@ def test_world_model_loss_ignores_frames_past_the_episode_end(
     patch_vla_jepa_external_models: None, reduction: str
 ) -> None:
     """Delta-timestamp loading repeats the last frame past the episode end and flags it in
-    `<camera>_is_pad`; a target made of such frames must not count in the world-model loss.
+    `pad.time.<camera>`; a target made of such frames must not count in the world-model loss.
 
     The video and the predictions are fixed, so only the mask decides which errors count. Padded
     frames still reach the video encoder: the mask drops their targets, not their influence."""
     num_frames = 5  # tubelet size 1 and one token per frame: the targets are frames 1..4
     policy = VLAJEPAPolicy(make_config(num_video_frames=num_frames))
     batch = make_train_batch(batch_size=1, num_video_frames=num_frames)
-    pad_key = f"{next(iter(policy.config.image_features))}_is_pad"
+    pad_key = f"pad.time.{next(iter(policy.config.image_features))}"
     batch[pad_key] = torch.tensor([[False, False, False, True, True]])
 
     inputs = policy._prepare_model_inputs(batch, training=True)

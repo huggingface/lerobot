@@ -543,13 +543,13 @@ class VLAJEPAPolicy(PreTrainedPolicy):
                     ).reshape(b, t, c, target_hw[0], target_hw[1])
                 resized.append(v)
             inputs["videos"] = self.model.qwen.to_pixel_values(torch.stack(resized, dim=1))
-            # Frames past the episode end are flagged in `<key>_is_pad` ([B, T]); views without a
+            # Frames past the episode end are flagged in `pad.time.<key>` ([B, T]); views without a
             # flag (single frame, or no delta timestamps) count as unpadded.
-            if any(f"{k}_is_pad" in batch for k in image_keys):
+            if any(f"pad.time.{k}" in batch for k in image_keys):
                 num_frames = inputs["videos"].shape[2]
                 pads = []
                 for k, v in zip(image_keys, resized, strict=True):
-                    pad = batch.get(f"{k}_is_pad")
+                    pad = batch.get(f"pad.time.{k}")
                     if pad is None or pad.ndim != 2 or pad.shape[1] != v.shape[1]:
                         pad = torch.zeros(batch_size, num_frames, dtype=torch.bool, device=v.device)
                     pads.append(pad.bool())
