@@ -523,3 +523,50 @@ def test_record_finalizes_empty_dataset_when_connect_fails(tmp_path):
     assert created[0]._is_finalized
     assert not robot.is_connected
     assert not teleop.is_connected
+
+
+def test_record_continues_cleanup_when_robot_disconnect_raises(tmp_path, monkeypatch):
+    from lerobot.scripts import lerobot_record as recording
+
+    robot_cfg = MockRobotConfig()
+    teleop_cfg = MockTeleopConfig()
+    robot = make_robot_from_config(robot_cfg)
+    teleop = make_teleoperator_from_config(teleop_cfg)
+    listener = Mock()
+    disconnect = Mock(side_effect=RuntimeError("disconnect failed"))
+    shutdown = Mock()
+    push = Mock()
+
+    monkeypatch.setattr(robot, "disconnect", disconnect)
+    monkeypatch.setattr(recording, "make_robot_from_config", lambda _: robot)
+    monkeypatch.setattr(recording, "make_teleoperator_from_config", lambda *args, **kwargs: teleop)
+    monkeypatch.setattr(recording, "init_visualization", Mock())
+    monkeypatch.setattr(recording, "shutdown_visualization", shutdown)
+    monkeypatch.setattr(LeRobotDataset, "push_to_hub", push)
+    events = {"exit_early": False, "rerecord_episode": False, "stop_recording": False}
+    monkeypatch.setattr(recording, "init_keyboard_listener", lambda **kwargs: (listener, events))
+
+    cfg = RecordConfig(
+        robot=robot_cfg,
+        teleop=teleop_cfg,
+        dataset=DatasetRecordConfig(
+            repo_id=DUMMY_REPO_ID,
+            single_task="Dummy task",
+            root=tmp_path / "disconnect_error",
+            num_episodes=1,
+            episode_time_s=0.1,
+            reset_time_s=0,
+            push_to_hub=True,
+        ),
+        play_sounds=False,
+        display_data=True,
+    )
+
+    with pytest.raises(RuntimeError, match="disconnect failed"):
+        record(cfg)
+
+    disconnect.assert_called_once()
+    assert not teleop.is_connected
+    listener.stop.assert_called_once()
+    shutdown.assert_called_once_with(cfg.display_mode)
+    push.assert_not_called()
