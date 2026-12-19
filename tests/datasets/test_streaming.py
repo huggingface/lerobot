@@ -340,11 +340,11 @@ def test_frames_with_delta_consistency(tmp_path, lerobot_dataset_factory, state_
                 if (
                     key not in ds.meta.camera_keys
                     and "is_pad" not in key
-                    and f"{key}_is_pad" in streaming_frame
+                    and f"pad.time.{key}" in streaming_frame
                 ):
                     # comparing frames only on non-padded regions. Padding is applied to last-valid broadcasting
-                    left = left[~streaming_frame[f"{key}_is_pad"]]
-                    right = right[~target_frame[f"{key}_is_pad"]]
+                    left = left[~streaming_frame[f"pad.time.{key}"]]
+                    right = right[~target_frame[f"pad.time.{key}"]]
 
                 check = torch.allclose(left, right) and left.shape == right.shape
 
@@ -425,11 +425,11 @@ def test_frames_with_delta_consistency_with_shards(
                 if (
                     key not in ds.meta.camera_keys
                     and "is_pad" not in key
-                    and f"{key}_is_pad" in streaming_frame
+                    and f"pad.time.{key}" in streaming_frame
                 ):
                     # comparing frames only on non-padded regions. Padding is applied to last-valid broadcasting
-                    left = left[~streaming_frame[f"{key}_is_pad"]]
-                    right = right[~target_frame[f"{key}_is_pad"]]
+                    left = left[~streaming_frame[f"pad.time.{key}"]]
+                    right = right[~target_frame[f"pad.time.{key}"]]
 
                 check = torch.allclose(left, right) and left.shape == right.shape
 

@@ -406,7 +406,7 @@ class PraxisPoseProcessorStep(ProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="praxis_tokenizer_processor")
-class PraxisTokenizerProcessorStep(ProcessorStep):
+class PraxisTokenizerProcessorStep(ObservationProcessorStep):
     """Tokenize the instruction for the praxis text encoder (Qwen3.5-2B).
 
     The tokenizer is the ``AutoProcessor`` of the text encoder, called as the praxis text encoder
@@ -436,11 +436,11 @@ class PraxisTokenizerProcessorStep(ProcessorStep):
             self.tokenizer = AutoProcessor.from_pretrained(repo_id, revision=revision, code_revision=revision)
         return self.tokenizer
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        complementary = transition.get(TransitionKey.COMPLEMENTARY_DATA) or {}
+    def observation(self, observation: dict[str, Any]) -> dict[str, Any]:
+        complementary = self.transition.get(TransitionKey.COMPLEMENTARY_DATA) or {}
         task = complementary.get(self.task_key)
         if task is None:
-            return transition
+            return observation
         # The praxis session and data module strip the instruction before the text encoder.
         tasks = [task.strip()] if isinstance(task, str) else [str(t).strip() for t in task]
         encoded = self._tokenizer()(
@@ -452,12 +452,9 @@ class PraxisTokenizerProcessorStep(ProcessorStep):
             pad_to_multiple_of=self.pad_to_multiple_of,
             return_tensors="pt",
         )
-        out = transition.copy()
-        observation = dict(out.get(TransitionKey.OBSERVATION) or {})
         observation[OBS_LANGUAGE_TOKENS] = encoded["input_ids"].to(torch.int64)
         observation[OBS_LANGUAGE_ATTENTION_MASK] = encoded["attention_mask"].to(torch.bool)
-        out[TransitionKey.OBSERVATION] = observation
-        return out
+        return observation
 
     def get_config(self) -> dict[str, Any]:
         return {
