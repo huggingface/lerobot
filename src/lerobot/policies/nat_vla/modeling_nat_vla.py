@@ -160,7 +160,7 @@ class NATVLAPolicy(PreTrainedPolicy):
             logits.transpose(1, 2), input_ids[:, -trained_tokens:], reduction="none"
         )
 
-        padded_steps = batch.get(f"{ACTION}_is_pad", torch.zeros_like(actions[..., 0], dtype=torch.bool))
+        padded_steps = batch.get(f"pad.time.{ACTION}", torch.zeros_like(actions[..., 0], dtype=torch.bool))
         tokens_with_actions = self.action_tokenizer.tokens_with_actions(~padded_steps, self.action_dim)
         trained = functional.pad(tokens_with_actions.float(), (1, 2), value=1.0)
         weights = trained / trained.sum(1, keepdim=True).sqrt()

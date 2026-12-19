@@ -302,7 +302,7 @@ class Evo1Policy(PreTrainedPolicy):
 
         # Timesteps beyond the episode end hold fabricated (repeated) actions; exclude them from
         # the loss like the other chunked policies do.
-        action_is_pad = batch.get("action_is_pad")
+        action_is_pad = batch.get("pad.time.action")
         if action_is_pad is not None:
             if action_is_pad.shape != (batch_size, horizon):
                 raise ValueError(
