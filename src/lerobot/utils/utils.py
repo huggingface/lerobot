@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import platform
 import select
@@ -101,16 +102,20 @@ def init_logging(
     logging.getLogger("httpx2").setLevel(logging.WARNING)
 
 
-def format_big_number(num, precision=0):
+def format_big_number(num: int | float, precision: int = 0) -> str:
+    """Format a number into a compact human-readable string with SI-like suffixes."""
+    if not math.isfinite(num):
+        return f"{num:.{precision}f}"
+
     suffixes = ["", "K", "M", "B", "T", "Q"]
     divisor = 1000.0
 
-    for suffix in suffixes:
+    for suffix in suffixes[:-1]:
         if abs(num) < divisor:
             return f"{num:.{precision}f}{suffix}"
         num /= divisor
 
-    return num
+    return f"{num:.{precision}f}{suffixes[-1]}"
 
 
 def say(text: str, blocking: bool = False) -> None:
