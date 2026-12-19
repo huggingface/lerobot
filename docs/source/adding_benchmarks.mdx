@@ -155,7 +155,7 @@ mybenchmark = ["my-benchmark-pkg==1.2.3", "lerobot[scipy-dep]"]
 
 Pinning rules:
 
-- **Always pin** benchmark packages to exact versions for reproducibility (e.g. `metaworld==3.0.0`).
+- **Always pin** benchmark packages to exact versions for reproducibility (e.g. `metaworld==3.1.2`).
 - **Add platform markers** when needed (e.g. `; sys_platform == 'linux'`).
 - **Pin fragile transitive deps** if known (e.g. the Meta-World image pins `mujoco==3.15.0`, since MuJoCo 3.17 breaks its mocap welds).
 - **Document constraints** in your benchmark doc page. When the dependencies conflict with LeRobot's, the served path is the supported one.
