@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""pi05 loss reduction with ``action_is_pad``, run through the real ``PI05Policy.forward``."""
+"""pi05 loss reduction with ``pad.time.action``, run through the real ``PI05Policy.forward``."""
 
 from types import SimpleNamespace
 
@@ -69,7 +69,7 @@ def _batch(action_is_pad: Tensor) -> dict[str, Tensor]:
         ACTION: torch.zeros(BATCH, CHUNK, MAX_ACTION_DIM),
         OBS_LANGUAGE_TOKENS: torch.zeros(BATCH, 1, dtype=torch.long),
         OBS_LANGUAGE_ATTENTION_MASK: torch.ones(BATCH, 1, dtype=torch.bool),
-        "action_is_pad": action_is_pad,
+        "pad.time.action": action_is_pad,
     }
 
 

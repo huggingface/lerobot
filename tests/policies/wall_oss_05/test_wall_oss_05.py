@@ -227,7 +227,7 @@ def _batch(batch_size=2):
         "observation.images.face_view": torch.rand(batch_size, 3, 16, 16),
         "observation.images.right_wrist_view": torch.rand(batch_size, 3, 16, 16),
         "task": ["pick the cup?!", "leave punctuation unchanged..."][:batch_size],
-        "action_is_pad": torch.zeros(batch_size, 32, dtype=torch.bool),
+        "pad.time.action": torch.zeros(batch_size, 32, dtype=torch.bool),
     }
 
 

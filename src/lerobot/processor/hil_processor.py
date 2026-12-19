@@ -17,7 +17,7 @@
 import math
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
 
 import numpy as np
 import torch
@@ -322,38 +322,20 @@ class TimeLimitProcessorStep(TruncatedProcessorStep):
         return features
 
 
-@ProcessorStepRegistry.register("gym_hil_adapter_processor")
-class GymHILAdapterProcessorStep(ProcessorStep):
+@ProcessorStepRegistry.register("gym_hil_info_adapter")
+class GymHILInfoAdapterStep(InfoProcessorStep):
     """
-    Adapts the output of the `gym-hil` environment to the format expected by `lerobot` processors.
+    Adapts the `info` dictionary of the `gym-hil` environment to the format expected by
+    `lerobot` processors.
 
-    This step normalizes the `transition` object by:
-    1. Copying `teleop_action` from `info` to `complementary_data`.
-    2. Copying `is_intervention` from `info` (using the string key) to `info` (using the enum key).
-    3. Copying `discrete_penalty` from `info` to `complementary_data`.
+    Mirrors `is_intervention` from the string key to the `TeleopEvents.IS_INTERVENTION`
+    enum key when present.
     """
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        info = transition.get(TransitionKey.INFO)
-        if info is None:
-            info = {}
-        complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA)
-        if complementary_data is None:
-            complementary_data = {}
-
-        if TELEOP_ACTION_KEY in info:
-            complementary_data[TELEOP_ACTION_KEY] = info[TELEOP_ACTION_KEY]
-
-        if DISCRETE_PENALTY_KEY in info:
-            complementary_data[DISCRETE_PENALTY_KEY] = info[DISCRETE_PENALTY_KEY]
-
+    def info(self, info: dict) -> dict:
         if "is_intervention" in info:
             _set_event(info, TeleopEvents.IS_INTERVENTION, info["is_intervention"])
-
-        transition[TransitionKey.INFO] = info
-        transition[TransitionKey.COMPLEMENTARY_DATA] = complementary_data
-
-        return transition
+        return info
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
@@ -361,9 +343,42 @@ class GymHILAdapterProcessorStep(ProcessorStep):
         return features
 
 
+@ProcessorStepRegistry.register("gym_hil_teleop_data_adapter")
+class GymHILTeleopDataAdapterStep(ComplementaryDataProcessorStep):
+    """Copy the `gym-hil` `teleop_action` and `discrete_penalty` from `info` to complementary data."""
+
+    def complementary_data(self, complementary_data: dict) -> dict:
+        info = self.transition.get(TransitionKey.INFO) or {}
+
+        if TELEOP_ACTION_KEY in info:
+            complementary_data[TELEOP_ACTION_KEY] = info[TELEOP_ACTION_KEY]
+
+        if DISCRETE_PENALTY_KEY in info:
+            complementary_data[DISCRETE_PENALTY_KEY] = info[DISCRETE_PENALTY_KEY]
+
+        return complementary_data
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        return features
+
+
+@ProcessorStepRegistry.register("gym_hil_adapter_processor")
+class GymHILAdapterProcessorStep(ProcessorStep):
+    """Removed: split into `GymHILInfoAdapterStep` and `GymHILTeleopDataAdapterStep`."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        raise RuntimeError(
+            "GymHILAdapterProcessorStep was removed: use GymHILInfoAdapterStep() followed by "
+            "GymHILTeleopDataAdapterStep(). In a saved pipeline, replace 'gym_hil_adapter_processor' with "
+            "'gym_hil_info_adapter' and 'gym_hil_teleop_data_adapter'."
+        )
+
+
 @dataclass
 @ProcessorStepRegistry.register("gripper_penalty_processor")
-class GripperPenaltyProcessorStep(ProcessorStep):
+class GripperPenaltyProcessorStep(ComplementaryDataProcessorStep):
     """
     Applies a small per-transition cost on the discrete gripper action.
 
@@ -384,33 +399,30 @@ class GripperPenaltyProcessorStep(ProcessorStep):
     open_threshold: float = 0.1
     closed_threshold: float = 0.9
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    def complementary_data(self, complementary_data: dict) -> dict:
         """
         Calculates the gripper penalty and adds it to the complementary data.
 
         Args:
-            transition: The incoming environment transition.
+            complementary_data: The incoming complementary data dictionary.
 
         Returns:
-            The modified transition with the penalty added to complementary data.
+            The complementary data with the penalty added under the
+            `discrete_penalty` key.
         """
-        new_transition = transition.copy()
-        action = new_transition.get(TransitionKey.ACTION)
-        complementary_data = new_transition.get(TransitionKey.COMPLEMENTARY_DATA)
-        if complementary_data is None:
-            complementary_data = {}
+        action = self.transition.get(TransitionKey.ACTION)
 
         raw_joint_positions = complementary_data.get("raw_joint_positions")
         if raw_joint_positions is None:
-            return new_transition
+            return complementary_data
 
         current_gripper_pos = raw_joint_positions.get(f"{GRIPPER_KEY}.pos", None)
         if current_gripper_pos is None:
-            return new_transition
+            return complementary_data
 
         # During reset, the transition may not carry any action yet.
         if action is None:
-            return new_transition
+            return complementary_data
         if isinstance(action, dict):
             raise ValueError(
                 f"GripperPenaltyProcessorStep expects a tensor or array action, got {type(action)}"
@@ -434,12 +446,8 @@ class GripperPenaltyProcessorStep(ProcessorStep):
 
         gripper_penalty = self.penalty * int(gripper_penalty_bool)
 
-        # Update complementary data with penalty info
-        new_complementary_data = dict(complementary_data)
-        new_complementary_data[DISCRETE_PENALTY_KEY] = gripper_penalty
-        new_transition[TransitionKey.COMPLEMENTARY_DATA] = new_complementary_data
-
-        return new_transition
+        complementary_data[DISCRETE_PENALTY_KEY] = gripper_penalty
+        return complementary_data
 
     def get_config(self) -> dict[str, Any]:
         """
@@ -455,10 +463,6 @@ class GripperPenaltyProcessorStep(ProcessorStep):
             "open_threshold": self.open_threshold,
             "closed_threshold": self.closed_threshold,
         }
-
-    def reset(self) -> None:
-        """Resets the processor's internal state."""
-        pass
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]

@@ -38,7 +38,7 @@ from lerobot.streaming import (
     ExactCoveragePool,
     StorageLocation,
 )
-from lerobot.utils.constants import HF_LEROBOT_HOME, LANGUAGE_COLUMNS
+from lerobot.utils.constants import HF_LEROBOT_HOME, LANGUAGE_COLUMNS, PAD_TIME
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
@@ -905,7 +905,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         # Episode-local windows: the whole episode is resident, so rows are 0..length-1.
         windows: dict[str, list[int]] = {}
         for key, deltas in self._delta_arrays.items():
-            windows[key], item[f"{key}_is_pad"] = delta_window(frame_index, deltas, 0, episode_length)
+            windows[key], item[f"{PAD_TIME}.{key}"] = delta_window(frame_index, deltas, 0, episode_length)
             if key not in self.meta.video_keys:
                 item[key] = episode_data.get_column(key, windows[key])
 

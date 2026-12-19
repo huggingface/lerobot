@@ -1415,7 +1415,7 @@ class PI05Policy(PreTrainedPolicy):
 
             images.append(img)
             bsize = img.shape[0]
-            pad_key = f"{key}_is_pad"
+            pad_key = f"pad.time.{key}"
             if is_video and pad_key in batch:
                 mask = ~batch[pad_key].bool()
             else:
@@ -1438,7 +1438,7 @@ class PI05Policy(PreTrainedPolicy):
         states = pad_vector(batch[OBS_STATE], self.config.max_state_dim)
         if states.ndim == 2:
             states = states[:, None]
-        pad_key = f"{OBS_STATE}_is_pad"
+        pad_key = f"pad.time.{OBS_STATE}"
         state_masks = (
             ~batch[pad_key].bool()
             if pad_key in batch
@@ -1469,7 +1469,7 @@ class PI05Policy(PreTrainedPolicy):
                 queue.extend([value.clone()] * queue.maxlen)
             else:
                 queue.append(value.clone())
-            result[key], result[f"{key}_is_pad"] = sample_observation_history(
+            result[key], result[f"pad.time.{key}"] = sample_observation_history(
                 list(queue),
                 num_frames=self.config.memory_frames,
                 stride=self.config.memory_stride,
@@ -1592,12 +1592,12 @@ class PI05Policy(PreTrainedPolicy):
 
         # Leave out the clean RTC prefix and padded steps past the episode end.
         loss_mask = prefix_mask
-        actions_is_pad = batch.get("action_is_pad")
+        actions_is_pad = batch.get("pad.time.action")
         if actions_is_pad is not None:
             actions_is_pad = torch.as_tensor(actions_is_pad, dtype=torch.bool, device=losses.device)
             if actions_is_pad.shape != losses.shape[:2]:
                 raise ValueError(
-                    f"action_is_pad must have shape {tuple(losses.shape[:2])}, "
+                    f"pad.time.action must have shape {tuple(losses.shape[:2])}, "
                     f"got {tuple(actions_is_pad.shape)}"
                 )
             loss_mask = actions_is_pad if loss_mask is None else loss_mask | actions_is_pad
