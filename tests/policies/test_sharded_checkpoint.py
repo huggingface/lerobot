@@ -20,9 +20,12 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
+from lerobot.policies.act.modeling_act import ACTPolicy
 from lerobot.policies.checkpoint import SafetensorsCheckpoint, safetensors_shard_names
+from lerobot.policies.common.checkpoint import building_on_meta
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.utils import rename_legacy_vision_model_keys
+from tests.policies.test_pretrained_interactive_contracts import _tiny_act_policy
 
 
 def write_shards(tmp_path, *states):
@@ -152,3 +155,23 @@ def test_overriding_both_hooks_loads_shards(tmp_path):
     assert seen == [2]
     torch.testing.assert_close(loaded.weight, weight)
     torch.testing.assert_close(loaded.bias, bias)
+
+
+@pytest.mark.parametrize("initial_device", [None, "cpu"])
+def test_ordinary_restore_uses_device_resolved_by_constructor(tmp_path, initial_device):
+    class DeviceSelectingPolicy(ACTPolicy):
+        def __init__(self, config, **kwargs):
+            assert not building_on_meta()
+            super().__init__(config, **kwargs)
+            config.device = "meta"
+
+        @classmethod
+        def _load_as_safetensor(cls, model, model_file, map_location, strict):
+            assert map_location == "meta"
+            return model
+
+    config = _tiny_act_policy().config
+    config.device = initial_device
+    (tmp_path / "model.safetensors").touch()
+    loaded = DeviceSelectingPolicy.from_pretrained(tmp_path, config=config, local_files_only=True)
+    assert next(loaded.parameters()).is_meta
