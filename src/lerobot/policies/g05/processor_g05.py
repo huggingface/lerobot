@@ -150,28 +150,25 @@ class G05StateFrameTransformStep(_G05JointFrameMixin, ObservationProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="g05_action_frame_transform")
-class G05ActionFrameTransformStep(_G05JointFrameMixin, ProcessorStep):
+class G05ActionFrameTransformStep(_G05JointFrameMixin, PolicyActionProcessorStep):
     """Move actions between the physical-arm frame and the checkpoint frame.
 
     ``inverse=True`` undoes :class:`G05StateFrameTransformStep` on a predicted
     action; ``inverse=False`` applies the same forward transform to a dataset
-    action before the relative-action step differences it.
-
-    Subclasses ``ProcessorStep`` rather than ``ActionProcessorStep``: that base
-    rejects a transition without an action, but the forward instance sits in the
-    preprocessor, where inference transitions legitimately carry none.
+    action before the relative-action step differences it. The forward instance
+    sits in the preprocessor, where inference transitions carry no action, hence
+    ``skip_if_missing``.
     """
+
+    skip_if_missing = True
 
     inverse: bool = True
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    def action(self, action: PolicyAction) -> PolicyAction:
         """Reframe the action between the arm and checkpoint joint conventions."""
-        action = transition.get(TransitionKey.ACTION)
-        if not self.joint_signs or not isinstance(action, torch.Tensor):
-            return transition
-        transition = transition.copy()
-        transition[TransitionKey.ACTION] = self._reframe(action, inverse=self.inverse)
-        return transition
+        if not self.joint_signs:
+            return action
+        return self._reframe(action, inverse=self.inverse)
 
     def get_config(self) -> dict[str, Any]:
         """Return this step's serializable configuration."""
@@ -427,8 +424,8 @@ class G05EmbodimentProjectionStep(ProcessorStep):
             action_mask[..., list(self.mapping["action"])] = False
             complementary = dict(transition.get(TransitionKey.COMPLEMENTARY_DATA) or {})
             complementary.setdefault("action_dim_is_pad", action_mask)
-            if "action_is_pad" not in complementary:
-                complementary["action_is_pad"] = torch.zeros(
+            if "pad.time.action" not in complementary:
+                complementary["pad.time.action"] = torch.zeros(
                     *action.shape[:-1], dtype=torch.bool, device=action.device
                 )
             transition[TransitionKey.COMPLEMENTARY_DATA] = complementary

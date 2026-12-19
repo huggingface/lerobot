@@ -52,6 +52,8 @@ class SimConfig:
         features (`dict[str, tuple[int, ...]]`, *optional*):
             Shape of each observation, with LeRobot keys, and of the `action`. Given, the env is described
             without building its simulator, and the simulator is checked against them when it is built.
+        setup_timeout_s (`float`, *optional*, defaults to `120`):
+            How long opening and resetting a served env may take, which may build its simulator.
     """
 
     type: str
@@ -64,9 +66,10 @@ class SimConfig:
     action_names: tuple[str, ...] = ()
     robot_type: str = ""
     features: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    setup_timeout_s: float = 120
 
     def __post_init__(self) -> None:
-        """Check `control_mode`, `fps` and `features`, and fill in the default `semantics`."""
+        """Check `control_mode`, `fps`, `features` and `setup_timeout_s`, and fill in the default `semantics`."""
         self.state_names = tuple(self.state_names)
         self.action_names = tuple(self.action_names)
         self.features = {name: tuple(shape) for name, shape in self.features.items()}
@@ -79,6 +82,8 @@ class SimConfig:
             raise ValueError(f"Unknown control_mode {self.control_mode!r}; expected one of {CONTROL_MODES}")
         if not math.isfinite(self.fps) or self.fps <= 0:
             raise ValueError(f"A simulator needs a positive fps, got {self.fps}")
+        if not self.setup_timeout_s > 0:
+            raise ValueError(f"setup_timeout_s must be positive, got {self.setup_timeout_s}")
         if not self.semantics:
             self.semantics = f"{self.type}-{self.control_mode.replace('_', '-')}-v1"
 
@@ -114,6 +119,7 @@ class SimSettings:
     action_names: list[str] | None = None
     robot_type: str | None = None
     features: dict[str, list[int]] | None = None
+    setup_timeout_s: float | None = None
 
     def __post_init__(self) -> None:
         """Read a missing task (an env config's `None`) as every task."""

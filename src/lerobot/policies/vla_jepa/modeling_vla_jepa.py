@@ -71,7 +71,7 @@ class VLAJEPAModel(nn.Module):
       - videos: Tensor [B, V, T, C, H, W] (float [0,1], world model only)
       - actions: Tensor [B, T, action_dim] (optional, training only)
       - state: Tensor [B, 1, state_dim] (optional)
-      - action_is_pad: Tensor [B, T] (optional)
+      - action_is_pad: Tensor [B, T] (optional, the `pad.time.action` of the batch)
     """
 
     def __init__(self, config: VLAJEPAConfig) -> None:
@@ -519,7 +519,7 @@ class VLAJEPAPolicy(PreTrainedPolicy):
         actions = batch.get(ACTION)
         if actions is not None:
             inputs["actions"] = (actions.unsqueeze(1) if actions.ndim == 2 else actions).float()
-            if (pad := batch.get("action_is_pad")) is not None:
+            if (pad := batch.get("pad.time.action")) is not None:
                 inputs["action_is_pad"] = pad
 
         state = batch.get(OBS_STATE)
