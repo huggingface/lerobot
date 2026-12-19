@@ -228,7 +228,6 @@ def test_camera_images_order_history_then_current():
         embodiment="robocasa365",
         observation_history_offsets=(-2, 0),
         use_goal_image_flow=False,
-        image_resolution=(4, 4),
     )
     batch = {
         f"{OBS_IMAGES}.{name}": torch.stack(
@@ -238,6 +237,7 @@ def test_camera_images_order_history_then_current():
     }
     images, goals = policy._camera_images(batch, training=False)
     assert goals is None
+    assert all(image.shape == (448, 448, 3) for image in images[0])
     assert [int(image[0, 0, 0]) for image in images[0]] == [0, 10, 20, 1, 11, 21]
 
 
@@ -333,6 +333,38 @@ def test_processors_pack_normalize_and_reload(tmp_path):
         tmp_path / "ckpt", config_filename="policy_preprocessor.json"
     )
     torch.testing.assert_close(reloaded(batch)[ACTION], out[ACTION])
+
+
+def test_omx_zscore_roundtrip(tmp_path):
+    with pytest.raises(ValueError, match="448"):
+        EgoCraftConfig(image_resolution=(224, 224))
+    stats = {
+        name: {"mean": [mean] * 6 + [0.0] * 46, "std": [2.0] * 6 + [1.0] * 46}
+        for name, mean in (("state", 1.0), ("actions", 3.0))
+    }
+    path = tmp_path / "norm_stats.json"
+    path.write_text(json.dumps({"norm_stats": stats}))
+    config = EgoCraftConfig(
+        embodiment="omx", norm_stats_path=str(path), use_goal_image_flow=False, device="cpu"
+    )
+    assert config.cameras == ("front", "wrist")
+    assert config.image_observation_delta_indices == [0]
+    assert action_mask("omx") == (True,) * 6 + (False,) * 46
+    pre, post = make_egocraft_pre_post_processors(config)
+    actions = torch.arange(24, dtype=torch.float32).reshape(1, 4, 6)
+    batch = {OBS_STATE: torch.full((1, 6), 7.0), ACTION: actions.clone()}
+    out = pre(batch)
+    torch.testing.assert_close(out[OBS_STATE][:, :6], torch.full((1, 6), 3.0))
+    torch.testing.assert_close(out[ACTION][..., :6], (actions - 3.0) / 2)
+    assert not out[ACTION][..., 6:].any()
+    post.save_pretrained(tmp_path / "ckpt")
+    restored = PolicyProcessorPipeline.from_pretrained(
+        tmp_path / "ckpt",
+        config_filename="policy_postprocessor.json",
+        to_transition=post.to_transition,
+        to_output=post.to_output,
+    )
+    torch.testing.assert_close(restored(out[ACTION]), actions)
 
 
 def test_g2_processor_needs_dataset_features(tmp_path):

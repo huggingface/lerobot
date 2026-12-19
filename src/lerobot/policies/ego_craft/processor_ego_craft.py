@@ -337,6 +337,17 @@ def pack_sample(
     actions: np.ndarray | None,
     action_is_pad: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
+    if embodiment == "omx":
+        # Native absolute joint targets. LeRobot repeats the final target at episode boundaries.
+        def pack_joints(values):
+            values = np.asarray(values, dtype=np.float32)
+            if values.shape[-1] != 6:
+                raise ValueError("OMX requires six joints")
+            canvas = np.zeros((*values.shape[:-1], CANVAS_DIM), dtype=np.float32)
+            canvas[..., :6] = values
+            return canvas
+
+        return pack_joints(state), None if actions is None else pack_joints(actions)
     if embodiment == "robotwin":
         return pack_robotwin(state, actions, action_is_pad)
     if embodiment == "robocasa365":
@@ -435,6 +446,21 @@ class EgoCraftPackProcessorStep(ProcessorStep):
         return features
 
 
+@ProcessorStepRegistry.register(name="egocraft_omx_action_processor")
+@dataclass
+class EgoCraftOMXActionProcessorStep(PolicyActionProcessorStep):
+    skip_if_missing = True
+
+    def action(self, action: PolicyAction) -> PolicyAction:
+        return action[..., :6]
+
+    def transform_features(self, features):
+        feature = features.get(PipelineFeatureType.ACTION, {}).get(ACTION)
+        if feature is not None:
+            features[PipelineFeatureType.ACTION][ACTION] = PolicyFeature(type=feature.type, shape=(6,))
+        return features
+
+
 @ProcessorStepRegistry.register(name="egocraft_robocasa_action_processor")
 @dataclass
 class EgoCraftRoboCasaActionProcessorStep(PolicyActionProcessorStep):
@@ -496,11 +522,15 @@ def load_canvas_stats(path: str | Path) -> dict[str, dict[str, list[float]]]:
         path = path / "norm_stats.json"
     stats = json.loads(path.read_text())["norm_stats"]
     canvas = {OBS_STATE: stats["state"], ACTION: stats["actions"]}
+    names = ("q01", "q99") if "q01" in canvas[ACTION] else ("mean", "std")
     for key, entry in canvas.items():
-        for name in ("q01", "q99"):
+        for name in names:
             if len(entry.get(name) or []) != CANVAS_DIM:
                 raise ValueError(f"{path}: {key}.{name} must have {CANVAS_DIM} values.")
-    return {key: {name: entry[name] for name in ("q01", "q99")} for key, entry in canvas.items()}
+            values = np.asarray(entry[name])
+            if not np.isfinite(values).all() or (name == "std" and (values <= 0).any()):
+                raise ValueError(f"Invalid {key}.{name}")
+    return {key: {name: entry[name] for name in names} for key, entry in canvas.items()}
 
 
 def _canvas_features() -> tuple[dict[str, PolicyFeature], dict[str, PolicyFeature]]:
@@ -520,8 +550,8 @@ def make_egocraft_pre_post_processors(
     """Build the EgoCraft pipelines.
 
     Preprocessor: rename, add batch dim, the (identity) default normalizer, pack onto the
-    52-d canvas, canvas quantile normalization, move to device.
-    Postprocessor: canvas quantile unnormalization, then move to CPU.
+    52-d canvas, canvas normalization, move to device.
+    Postprocessor: canvas unnormalization, then move to CPU.
 
     Canvas statistics come from ``config.norm_stats_path``. The dataset statistics only feed
     the default normalizer, which is identity for EgoCraft.
@@ -530,10 +560,8 @@ def make_egocraft_pre_post_processors(
         raise ValueError("EgoCraft needs --policy.norm_stats_path pointing at the canvas norm_stats.json.")
     canvas_stats = load_canvas_stats(config.norm_stats_path)
     state_features, action_features = _canvas_features()
-    norm_map = {
-        FeatureType.STATE: NormalizationMode.QUANTILES,
-        FeatureType.ACTION: NormalizationMode.QUANTILES,
-    }
+    mode = NormalizationMode.MEAN_STD if "std" in canvas_stats[ACTION] else NormalizationMode.QUANTILES
+    norm_map = {FeatureType.STATE: mode, FeatureType.ACTION: mode}
 
     state_indices = action_indices = None
     if config.embodiment in ("gripper", "wuji"):
@@ -561,6 +589,8 @@ def make_egocraft_pre_post_processors(
     ]
     if config.embodiment == "robocasa365":
         output_steps.append(EgoCraftRoboCasaActionProcessorStep(base_mode_gate=config.base_mode_gate))
+    if config.embodiment == "omx":
+        output_steps.append(EgoCraftOMXActionProcessorStep())
     output_steps.append(steps.to_cpu)
     return make_policy_processor_pipelines(input_steps=input_steps, output_steps=output_steps)
 

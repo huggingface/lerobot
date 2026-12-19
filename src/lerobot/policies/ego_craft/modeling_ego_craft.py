@@ -62,7 +62,7 @@ else:
 logger = logging.getLogger(__name__)
 
 # Prefixes of the original training framework, and tensors it carries that EgoCraft does not use.
-_CHECKPOINT_PREFIXES = ("module._task_model._backbone.", "_task_model._backbone.")
+_CHECKPOINT_PREFIXES = ("model.", "module._task_model._backbone.", "_task_model._backbone.")
 _UNUSED_CHECKPOINT_KEYS = (
     "action_model.model.proj_out_1.",
     "action_model.model.proj_out_2.",
@@ -78,6 +78,8 @@ _CHECKPOINT_RENAMES = (("_target_encoder.model.layer.", "_target_encoder.model.m
 def to_uint8_hwc(image: torch.Tensor | np.ndarray) -> np.ndarray:
     """``CHW`` float in ``[0, 1]`` (or uint8) to ``HWC`` uint8."""
     if isinstance(image, torch.Tensor):
+        if image.dtype == torch.bfloat16:
+            image = image.float()
         image = image.detach().cpu().numpy()
     if np.issubdtype(image.dtype, np.floating):
         image = np.rint(255 * image).clip(0, 255).astype(np.uint8)
@@ -751,7 +753,7 @@ class EgoCraftModel(nn.Module):
 class EgoCraftPolicy(PreTrainedPolicy):
     """EgoCraft policy for one embodiment.
 
-    Inputs are the three cameras, the task string and the canvas state produced by the
+    Inputs are the configured cameras, the task string and the canvas state produced by the
     EgoCraft preprocessor. Outputs are normalized canvas actions ``(B, chunk_size, 52)``.
     """
 
@@ -959,6 +961,13 @@ class EgoCraftPolicy(PreTrainedPolicy):
             key = _checkpoint_key(key, expected)
             if not key.startswith(unused):
                 weights[key] = value
+        # The release stores a single copy of tied input/output weights.
+        embedding = "qwen_vl_interface.model.model.language_model.embed_tokens.weight"
+        head = "qwen_vl_interface.model.lm_head.weight"
+        if embedding not in weights and head in weights:
+            params = self.model.state_dict()
+            if params[embedding].data_ptr() == params[head].data_ptr():
+                weights[embedding] = weights[head]
         result = self.model.load_state_dict(weights, strict=False)
         if result.missing_keys or result.unexpected_keys:
             raise RuntimeError(

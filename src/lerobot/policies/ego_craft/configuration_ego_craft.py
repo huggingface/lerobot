@@ -25,6 +25,7 @@ from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
 # Camera names (head, left wrist, right wrist) of each supported embodiment's datasets.
 EMBODIMENT_CAMERAS = {
+    "omx": ("front", "wrist"),
     "gripper": ("top_head", "hand_left", "hand_right"),
     "wuji": ("top_head", "hand_left", "hand_right"),
     "robotwin": ("cam_high", "cam_left_wrist", "cam_right_wrist"),
@@ -65,6 +66,8 @@ def action_mask(embodiment: str) -> tuple[bool, ...]:
         return tuple(index in ROBOCASA365_SLOTS for index in range(CANVAS_DIM))
     if embodiment == "gr1":
         return tuple(index in GR1_ACTION_SLOTS for index in range(CANVAS_DIM))
+    if embodiment == "omx":
+        return tuple(i < 6 for i in range(CANVAS_DIM))
     valid = POSE_DIM + effector_dim(embodiment)
     return tuple(index % ARM_DIM < valid for index in range(CANVAS_DIM))
 
@@ -75,7 +78,7 @@ class EgoCraftConfig(PreTrainedConfig):
     """EgoCraft: Qwen3.5-VL with a layerwise flow-matching action expert.
 
     State and actions are packed onto a 52-d head-frame end-effector canvas by the
-    preprocessor and quantile-normalized there with ``norm_stats_path``. With
+    preprocessor and normalized there with ``norm_stats_path``. With
     ``use_goal_image_flow``, the future head frame ``chunk_size`` steps ahead is the goal
     image of a frozen DINOv3 encoder, denoised jointly with the actions.
 
@@ -85,8 +88,9 @@ class EgoCraftConfig(PreTrainedConfig):
         embodiment: ``gripper`` (G2, 1-DoF grippers), ``wuji`` (G2, 20-DoF Wuji hands),
             ``robotwin`` (Aloha, recorded head-frame end-effector), ``robocasa365``
             (RoboCasa PandaOmron, native controller commands) or ``gr1``
-            (RoboCasa-GR1 Tabletop, egocentric head camera, 24-d hand actions).
-        norm_stats_path: ``norm_stats.json`` (or its directory) with q01/q99 of the 52-d state
+            (RoboCasa-GR1 Tabletop, egocentric head camera, 24-d hand actions), or
+            ``omx`` (front and wrist cameras, six absolute joint commands).
+        norm_stats_path: ``norm_stats.json`` (or its directory) with q01/q99 or mean/std of the 52-d state
             and actions. Saved into the processor, so only needed to start a training run.
         init_checkpoint: Optional safetensors file (or directory) with EgoCraft weights to start
             fine-tuning from. Use ``--policy.path`` for LeRobot checkpoints instead.
@@ -149,6 +153,8 @@ class EgoCraftConfig(PreTrainedConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if tuple(self.image_resolution) != (448, 448):
+            raise ValueError("EgoCraft requires image_resolution=(448, 448) for the Qwen camera inputs.")
         if self.embodiment not in EMBODIMENT_CAMERAS:
             raise ValueError(
                 f"embodiment must be one of {sorted(EMBODIMENT_CAMERAS)}, got {self.embodiment!r}."
@@ -188,6 +194,10 @@ class EgoCraftConfig(PreTrainedConfig):
             raise ValueError(f"EgoCraft ({self.embodiment}) is missing dataset features: {missing}")
         if self.action_feature is None:
             raise ValueError("EgoCraft requires an action feature.")
+        if self.embodiment == "omx" and (
+            self.input_features[OBS_STATE].shape != (6,) or self.action_feature.shape != (6,)
+        ):
+            raise ValueError("OMX requires six state and six action values.")
         if self.embodiment == "robocasa365":
             # Checkpoints declare the simulator interface whatever layout they were trained on.
             self.input_features[OBS_STATE] = PolicyFeature(FeatureType.STATE, (ROBOCASA365_ENV_STATE_DIM,))

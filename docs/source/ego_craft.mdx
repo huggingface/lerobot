@@ -44,10 +44,22 @@ The extra brings Transformers, Diffusers, SciPy and Pinocchio (`pin`). Pinocchio
 the G2 head-camera frame from the bundled URDF. Constructing the policy without the extra
 raises an `ImportError` that points at it.
 
+## OMX
+
+Use `--policy.embodiment=omx` with `observation.images.front` and `observation.images.wrist`.
+Each camera is letterboxed to 448 x 448. For current frames only, use
+`--policy.observation_history_offsets='[0]' --policy.use_goal_image_flow=false`.
+The first six canvas slots represent shoulder pan, shoulder lift, elbow flex,
+wrist flex, wrist roll and gripper in dataset units. The postprocessor returns
+six absolute commands. Check hardware calibration and enforce robot limits.
+
 ## Normalization
 
 The EgoCraft preprocessor packs `observation.state` and `action` onto the 52-d canvas and
-then applies q01/q99 quantile normalization to that canvas, clipped to `[-1, 1]`. The
+then applies q01/q99 quantile normalization to that canvas, clipped to `[-1, 1]`.
+For unclipped Z-score normalization, replace q01/q99 with mean/std in both entries.
+Use positive standard deviations and set unused slots to mean 0 and std 1.
+Quantiles take precedence when both pairs are present. The
 statistics are canvas statistics, not dataset statistics, so they come from a
 `norm_stats.json` passed with `--policy.norm_stats_path`:
 
@@ -118,7 +130,7 @@ To resume or fine-tune a LeRobot checkpoint, pass its `pretrained_model` directo
 | `qwen_model_name`             | `Qwen/Qwen3.5-4B`                          | Backbone Hub id or directory                                                      |
 | `dino_model_name`             | `facebook/dinov3-vits16-pretrain-lvd1689m` | Frozen goal encoder                                                               |
 | `embodiment`                  | `gripper`                                  | `gripper`, `wuji`, `robotwin`, `robocasa365` or `gr1`                             |
-| `norm_stats_path`             | empty                                      | Canvas quantile statistics; required to start training                            |
+| `norm_stats_path`             | empty                                      | Canvas quantiles or mean/std required to start training                           |
 | `init_checkpoint`             | empty                                      | EgoCraft weights to start from                                                    |
 | `observation_history_offsets` | `(0,)`                                     | Camera frame offsets given to the VLM, ending at `0`                              |
 | `use_goal_image_flow`         | `true`                                     | Denoise DINOv3 goal-image tokens with the actions                                 |
