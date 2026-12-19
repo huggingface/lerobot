@@ -17,6 +17,7 @@ import logging
 import re
 from itertools import chain
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -28,6 +29,7 @@ import datasets
 from huggingface_hub import HfApi
 from PIL import Image
 from safetensors.torch import load_file
+from torch.utils.data import DataLoader
 from torchvision.transforms import v2
 
 from lerobot.configs import VALID_VIDEO_CODECS, VideoEncoderConfig
@@ -51,7 +53,14 @@ from lerobot.robots import make_robot_from_config
 from lerobot.transforms import ImageTransforms, ImageTransformsConfig
 from lerobot.utils.constants import ACTION, DONE, OBS_IMAGES, OBS_STATE, OBS_STR, REWARD
 from lerobot.utils.feature_utils import hw_to_dataset_features
-from tests.fixtures.constants import DUMMY_CHW, DUMMY_HWC, DUMMY_MOTOR_FEATURES, DUMMY_REPO_ID
+from tests.fixtures.constants import (
+    DEFAULT_FPS,
+    DUMMY_CAMERA_FEATURES,
+    DUMMY_CHW,
+    DUMMY_HWC,
+    DUMMY_MOTOR_FEATURES,
+    DUMMY_REPO_ID,
+)
 from tests.mocks.mock_robot import MockRobotConfig
 from tests.utils import require_x86_64_kernel
 
@@ -481,6 +490,97 @@ def test_multilerobot_dataset_set_image_transforms_propagates(tmp_path, lerobot_
     dataset.clear_image_transforms()
     assert dataset.image_transforms is None
     assert all(child.image_transforms is None for child in dataset._datasets)
+
+
+def test_multilerobot_dataset_getitems_matches_getitem(tmp_path, lerobot_dataset_factory):
+    root = tmp_path / "multi"
+    repo_ids = ["lerobot/test_multi_a", "lerobot/test_multi_b", "lerobot/test_multi_c"]
+    lerobot_dataset_factory(root=root / repo_ids[0], repo_id=repo_ids[0], total_episodes=3, total_frames=90)
+    # An extra camera that is not common to all datasets is dropped from the multi-dataset items.
+    lerobot_dataset_factory(
+        root=root / repo_ids[1],
+        repo_id=repo_ids[1],
+        total_episodes=2,
+        total_frames=40,
+        camera_features={**DUMMY_CAMERA_FEATURES, "wrist": DUMMY_CAMERA_FEATURES["laptop"]},
+    )
+    lerobot_dataset_factory(root=root / repo_ids[2], repo_id=repo_ids[2], total_episodes=4, total_frames=60)
+
+    dataset = MultiLeRobotDataset(
+        repo_ids,
+        root=root,
+        episodes={repo_ids[0]: None, repo_ids[1]: None, repo_ids[2]: [1, 3]},
+        delta_timestamps={ACTION: [-1 / DEFAULT_FPS, 0, 1 / DEFAULT_FPS]},
+        image_transforms=v2.Resize((32, 48)),
+    )
+    size_a, size_b, size_c = (len(child) for child in dataset._datasets)
+    assert dataset._datasets[2].num_episodes == 2
+    assert len(dataset) == size_a + size_b + size_c
+
+    # Out of order, crossing every dataset boundary, with a duplicate (first index of b).
+    first_b, first_c = size_a, size_a + size_b
+    indices = [0, len(dataset) - 1, first_b - 1, first_b, first_c, 5, first_b, first_c + 1, 45, first_c - 1]
+    expected_sources = [0, 2, 0, 1, 2, 0, 1, 2, 0, 1]
+    items = dataset.__getitems__(indices)
+
+    assert [int(item["dataset_index"]) for item in items] == expected_sources
+    assert items[3] is not items[6]
+    offsets = [0, first_b, first_c]
+    for idx, source, item in zip(indices, expected_sources, items, strict=True):
+        # The oracle is the child's own read at the expected local position, independent of the
+        # multi-dataset index mapping.
+        expected = dataset._datasets[source][idx - offsets[source]]
+        assert set(item) == (set(expected) - dataset.disabled_features) | {"dataset_index"}
+        for key, value in expected.items():
+            if key in dataset.disabled_features:
+                continue
+            if isinstance(value, str):
+                assert item[key] == value, key
+            else:
+                assert torch.equal(item[key], value), key
+
+    assert dataset.__getitems__([]) == []
+    # Negative indices count from the end of the concatenation, like in the sub-datasets.
+    last = dataset[-1]
+    assert int(last["dataset_index"]) == 2
+    assert torch.equal(last["index"], items[1]["index"])
+    with pytest.raises(IndexError):
+        dataset.__getitems__([0, len(dataset)])
+    with pytest.raises(IndexError):
+        dataset[-len(dataset) - 1]
+
+
+def test_multilerobot_dataset_dataloader_reads_each_source_once_per_batch(tmp_path, lerobot_dataset_factory):
+    root = tmp_path / "multi"
+    repo_ids = ["lerobot/test_multi_a", "lerobot/test_multi_b"]
+    for repo_id in repo_ids:
+        lerobot_dataset_factory(root=root / repo_id, repo_id=repo_id, use_videos=False)
+
+    transform_calls = []
+
+    def counting_transform(img):
+        transform_calls.append(img.shape)
+        return img
+
+    dataset = MultiLeRobotDataset(
+        repo_ids, root=root, download_videos=False, image_transforms=counting_transform
+    )
+    child_a, child_b = dataset._datasets
+    # One batch alternating between the two sources.
+    size_a = len(child_a)
+    sampler = [0, size_a, 1, size_a + 1, 2, size_a + 2, 3, size_a + 3]
+    with (
+        patch.object(child_a, "__getitems__", wraps=child_a.__getitems__) as spy_a,
+        patch.object(child_b, "__getitems__", wraps=child_b.__getitems__) as spy_b,
+    ):
+        batch = next(iter(DataLoader(dataset, batch_size=len(sampler), sampler=sampler)))
+
+    spy_a.assert_called_once_with([0, 1, 2, 3])
+    spy_b.assert_called_once_with([0, 1, 2, 3])
+    assert batch["dataset_index"].tolist() == [0, 1, 0, 1, 0, 1, 0, 1]
+    assert batch["index"].tolist() == [0, 0, 1, 1, 2, 2, 3, 3]
+    # The transform ran once per item and camera, in the sub-datasets.
+    assert len(transform_calls) == len(sampler) * len(dataset.camera_keys)
 
 
 def test_image_array_to_pil_image_wrong_range_float_0_255():

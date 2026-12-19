@@ -13,7 +13,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import bisect
 import logging
+import operator
 from collections.abc import Callable
 from pathlib import Path
 
@@ -197,25 +199,55 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
         return self.num_frames
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        if idx >= len(self):
-            raise IndexError(f"Index {idx} out of bounds.")
-        # Determine which dataset to get an item from based on the index.
-        start_idx = 0
-        dataset_idx = 0
+        """Return the frame at global index ``idx``; see :meth:`__getitems__`."""
+        return self._get_items([idx])[0]
+
+    def __getitems__(self, indices: list[int]) -> list[dict[str, torch.Tensor]]:
+        """Return the frames at ``indices`` with one batched read per sub-dataset.
+
+        Used by ``DataLoader`` under automatic batching. Indices are grouped by sub-dataset, fetched
+        through its ``__getitems__`` and returned in the requested order, so the result equals
+        ``[self[idx] for idx in indices]``; a subclass that overrides only ``__getitem__`` is read
+        item by item. Negative indices count from the end; out-of-range ones raise ``IndexError``.
+        Image transforms still run once per item, but grouped by source, so a random transform
+        draws from the RNG in a different order than single-item reads.
+        """
+        if type(self).__getitem__ is not MultiLeRobotDataset.__getitem__:
+            return [self[idx] for idx in indices]
+        return self._get_items(indices)
+
+    def _get_items(self, indices: list[int]) -> list[dict[str, torch.Tensor]]:
+        """Source-grouped batched read behind :meth:`__getitem__` and :meth:`__getitems__`."""
+        offsets = [0]
         for dataset in self._datasets:
-            if idx >= start_idx + dataset.num_frames:
-                start_idx += dataset.num_frames
-                dataset_idx += 1
-                continue
-            break
-        else:
-            raise AssertionError("We expect the loop to break out as long as the index is within bounds.")
-        item = self._datasets[dataset_idx][idx - start_idx]
+            offsets.append(offsets[-1] + dataset.num_frames)
+        total = offsets[-1]
+
+        # Per source dataset: the batch positions it serves and their local indices.
+        positions: dict[int, list[int]] = {}
+        local_indices: dict[int, list[int]] = {}
+        for pos, requested in enumerate(indices):
+            idx = operator.index(requested)
+            global_idx = idx + total if idx < 0 else idx
+            if not 0 <= global_idx < total:
+                raise IndexError(f"Index {idx} out of bounds.")
+            ds_idx = bisect.bisect_right(offsets, global_idx) - 1
+            positions.setdefault(ds_idx, []).append(pos)
+            local_indices.setdefault(ds_idx, []).append(global_idx - offsets[ds_idx])
+
+        items: list[dict[str, torch.Tensor]] = [{} for _ in range(len(indices))]
+        for ds_idx, batch_positions in positions.items():
+            fetched = self._datasets[ds_idx].__getitems__(local_indices[ds_idx])
+            for pos, item in zip(batch_positions, fetched, strict=True):
+                items[pos] = self._finalize_item(item, ds_idx)
+        return items
+
+    def _finalize_item(self, item: dict[str, torch.Tensor], dataset_idx: int) -> dict[str, torch.Tensor]:
+        """Tag an item with its source dataset and drop the features not common to all datasets."""
         item["dataset_index"] = torch.tensor(dataset_idx)
         for data_key in self.disabled_features:
             if data_key in item:
                 del item[data_key]
-
         return item
 
     def __repr__(self):

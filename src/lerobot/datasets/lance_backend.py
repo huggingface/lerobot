@@ -28,6 +28,7 @@ the public entry point is ``LeRobotDataset`` (see :mod:`lerobot.datasets.storage
 from __future__ import annotations
 
 import contextlib
+import copy
 import importlib
 import json
 from collections import OrderedDict, defaultdict
@@ -441,6 +442,15 @@ class LanceDatasetReader(BaseDatasetReader):
 
         columns = self._fetch_rows(rows)
         items = [self._build_item(plan, columns, row_pos) for plan in plans]
+        # Rows are fetched once per batch, so a duplicated index would share its (mutable)
+        # language messages with the first occurrence. Copy them for the repeats only.
+        if self._language_keys:
+            seen: set[int] = set()
+            for plan, item in zip(plans, items, strict=True):
+                if plan["abs_idx"] in seen:
+                    for key in self._language_keys:
+                        item[key] = copy.deepcopy(item[key])
+                seen.add(plan["abs_idx"])
 
         if prepared_future is not None:
             decoded = self._decode_videos(plans, columns, row_pos, prepared_future.result())
