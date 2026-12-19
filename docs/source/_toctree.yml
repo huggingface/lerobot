@@ -69,6 +69,8 @@
     title: π₀.₅ (Pi05)
   - local: fineart_vla
     title: FineART-VLA
+  - local: ora
+    title: Ora
   - local: molmoact2
     title: MolmoAct2
   - local: vla_jepa

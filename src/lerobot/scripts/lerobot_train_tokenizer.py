@@ -11,17 +11,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Train FAST tokenizer for action encoding.
+"""Train an action tokenizer on a dataset's action chunks.
 
 This script:
 1. Loads action chunks from LeRobotDataset (with episode sampling)
 2. Optionally applies relative transforms (relative vs absolute actions)
 3. Extracts specified action dimensions for encoding
 4. Applies normalization (MEAN_STD, MIN_MAX, QUANTILES, or other modes)
-5. Trains FAST tokenizer (BPE on DCT coefficients) on the action chunks
-6. Saves tokenizer to output directory
-7. Optionally pushes tokenizer to Hugging Face Hub
-8. Reports compression statistics
+5. Trains the tokenizer selected with `--tokenizer.type` (FAST by default) on the action chunks
+6. Saves the tokenizer and a `metadata.json` to the output directory
+7. Optionally pushes the output directory to Hugging Face Hub
+
+Tokenizers register with `ActionTokenizerConfig.register_subclass` (`lerobot.configs`); their options are set as
+`--tokenizer.<option>` together with `--tokenizer.type`. The available types are `fast` (FAST: BPE on DCT
+coefficients, for pi0-FAST and FineART-VLA) and the ones policies register, such as `ora_fsq`.
 
 Example:
 
@@ -36,19 +39,22 @@ lerobot-train-tokenizer \
     --use_relative_transform=true \
     --state_key="observation.state" \
     --normalization_mode="QUANTILES" \
-    --vocab_size=1024 \
-    --scale=10.0 \
+    --tokenizer.type=fast \
+    --tokenizer.vocab_size=1024 \
+    --tokenizer.scale=10.0 \
     --output_dir="./fast_tokenizer_dataset_name" \
     --push_to_hub=true \
     --hub_repo_id="user/fast_tokenizer_dataset_name" \
     --hub_private=false
+```
 """
 
 import json
 import logging
-from dataclasses import dataclass
+import sys
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -61,17 +67,46 @@ if TYPE_CHECKING or _transformers_available:
 else:
     AutoProcessor = None
 
-from lerobot.configs import NormalizationMode, parser
+import lerobot.policies  # noqa: F401  # registers the action tokenizers that policies define
+from lerobot.configs import ActionTokenizerConfig, NormalizationMode, parser
 from lerobot.datasets import LeRobotDataset
 from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.feature_utils import feature_dimension_names
+from lerobot.utils.import_utils import require_package
 from lerobot.utils.utils import init_logging
 
 logger = logging.getLogger(__name__)
 
+# Flags that moved under `--tokenizer.*` when the script started training other tokenizers than FAST.
+REMOVED_FLAGS = {"vocab_size": "tokenizer.vocab_size", "scale": "tokenizer.scale"}
+
+
+@ActionTokenizerConfig.register_subclass("fast")
+@dataclass
+class FASTTokenizerConfig(ActionTokenizerConfig):
+    """FAST tokenizer: a DCT of each chunk, quantized with `scale`, then BPE with `vocab_size` tokens."""
+
+    # FAST vocabulary size (BPE vocab size)
+    vocab_size: int = 1024
+    # DCT scaling factor
+    scale: float = 10.0
+
+    @property
+    def default_normalization_mode(self) -> NormalizationMode:
+        return NormalizationMode.QUANTILES
+
+    def train(
+        self, chunks: np.ndarray, action_names: list[str], relative_names: list[str], output_dir: Path
+    ) -> dict[str, Any]:
+        tokenizer = train_fast_tokenizer(chunks, vocab_size=self.vocab_size, scale=self.scale)
+        compression_stats = compute_compression_stats(tokenizer, chunks)
+        tokenizer.save_pretrained(output_dir)
+        return {"compression_stats": compression_stats}
+
 
 @dataclass
 class TokenizerTrainingConfig:
-    """Configuration for training FAST tokenizer."""
+    """Configuration for training an action tokenizer."""
 
     # LeRobot dataset repository ID
     repo_id: str
@@ -79,6 +114,9 @@ class TokenizerTrainingConfig:
     root: str | None = None
     # Number of future actions in each chunk
     action_horizon: int = 10
+    # Inclusive range of frames between a chunk's first action and the state it is relative to; each chunk
+    # draws its offset uniformly from it
+    start_offset_range: tuple[int, int] = (0, 0)
     # Max episodes to use (None = all episodes in dataset)
     max_episodes: int | None = None
     # Fraction of chunks to sample per episode
@@ -91,13 +129,11 @@ class TokenizerTrainingConfig:
     use_relative_transform: bool = False
     # Dataset key for state observations (default: "observation.state")
     state_key: str = OBS_STATE
-    # Normalization mode (MEAN_STD, MIN_MAX, QUANTILES, QUANTILE10, IDENTITY)
-    normalization_mode: str = "QUANTILES"
-    # FAST vocabulary size (BPE vocab size)
-    vocab_size: int = 1024
-    # DCT scaling factor (default: 10.0)
-    scale: float = 10.0
-    # Directory to save tokenizer (default: ./fast_tokenizer_{repo_id})
+    # Normalization mode (MEAN_STD, MIN_MAX, QUANTILES, QUANTILE10, IDENTITY); default: the tokenizer's
+    normalization_mode: str | None = None
+    # The tokenizer to train and its options
+    tokenizer: ActionTokenizerConfig = field(default_factory=FASTTokenizerConfig)
+    # Directory to save tokenizer (default: ./{tokenizer type}_tokenizer_{repo_id})
     output_dir: str | None = None
     # Whether to push the tokenizer to Hugging Face Hub
     push_to_hub: bool = False
@@ -105,6 +141,13 @@ class TokenizerTrainingConfig:
     hub_repo_id: str | None = None
     # Whether to create a private repository on the Hub
     hub_private: bool = False
+
+    def __post_init__(self) -> None:
+        low, high = self.start_offset_range
+        if not 0 <= low <= high:
+            raise ValueError(
+                f"start_offset_range must satisfy 0 <= low <= high, got {self.start_offset_range}"
+            )
 
 
 def apply_relative_transform(
@@ -190,7 +233,16 @@ def apply_normalization(
 
 def process_episode(args):
     """Process single episode and return action chunks."""
-    dataset, ep_idx, action_horizon, relative_dims, sample_fraction, state_key, use_relative_transform = args
+    (
+        dataset,
+        ep_idx,
+        action_horizon,
+        start_offset_range,
+        relative_dims,
+        sample_fraction,
+        state_key,
+        use_relative_transform,
+    ) = args
 
     try:
         # get episode info
@@ -199,7 +251,8 @@ def process_episode(args):
         to_idx = ep_info["dataset_to_index"]
         ep_length = to_idx - from_idx
 
-        if ep_length < action_horizon:
+        min_offset, max_offset = start_offset_range
+        if ep_length < action_horizon + max_offset:
             return None
 
         # load all frames in episode
@@ -242,13 +295,16 @@ def process_episode(args):
         states = np.array(states)
         actions = np.array(actions)
 
-        # create action chunks (sliding window)
-        # all actions in a chunk are relative to the FIRST state in that chunk
+        # create action chunks (sliding window over the anchor state)
+        # all actions in a chunk are relative to the anchor state, `offset` frames before the chunk's first action
+        episode_seed = hash(ep_idx) % (2**31)
+        offset_rng = np.random.RandomState(episode_seed + 1)
         action_chunks = []
 
-        for i in range(len(states) - action_horizon + 1):
-            current_state = states[i]  # First state in chunk
-            future_absolute_actions = actions[i : i + action_horizon]
+        for i in range(len(states) - action_horizon - max_offset + 1):
+            current_state = states[i]  # anchor state
+            offset = offset_rng.randint(min_offset, max_offset + 1)
+            future_absolute_actions = actions[i + offset : i + offset + action_horizon]
 
             if use_relative_transform:
                 # relative actions
@@ -273,7 +329,6 @@ def process_episode(args):
         if sample_fraction < 1.0:
             n_chunks = len(action_chunks)
             n_samples = max(1, int(n_chunks * sample_fraction))
-            episode_seed = hash(ep_idx) % (2**31)
             rng = np.random.RandomState(episode_seed)
             indices = rng.choice(n_chunks, size=n_samples, replace=False)
             action_chunks = action_chunks[indices]
@@ -303,6 +358,7 @@ def train_fast_tokenizer(
     Returns:
         Trained FAST tokenizer
     """
+    require_package("transformers", extra="pi")
     logger.info(f"Training FAST tokenizer on {len(action_chunks)} action chunks...")
     logger.info(f"Action chunk shape: {action_chunks.shape}")
     logger.info(f"Vocab size: {vocab_size}")
@@ -379,10 +435,18 @@ def compute_compression_stats(tokenizer, action_chunks: np.ndarray):
     return stats
 
 
+def action_dimension_names(dataset: LeRobotDataset, dims: list[int]) -> list[str]:
+    """The dataset's names of the encoded action dimensions, or `action_<i>` when it has none."""
+    names = feature_dimension_names(dataset.meta.features[ACTION].get("names"))
+    if names is None or len(names) <= max(dims):
+        return [f"action_{i}" for i in dims]
+    return [str(names[i]) for i in dims]
+
+
 @parser.wrap()
 def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
     """
-    Train FAST tokenizer for action encoding.
+    Train an action tokenizer.
 
     Args:
         cfg: TokenizerTrainingConfig dataclass with all configuration parameters
@@ -393,13 +457,23 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
     logger.info(f"Dataset loaded: {dataset.num_episodes} episodes, {dataset.num_frames} frames")
 
     # parse normalization mode
-    try:
-        norm_mode = NormalizationMode(cfg.normalization_mode)
-    except ValueError as err:
+    if cfg.normalization_mode is None:
+        norm_mode = cfg.tokenizer.default_normalization_mode
+    else:
+        try:
+            norm_mode = NormalizationMode(cfg.normalization_mode)
+        except ValueError as err:
+            raise ValueError(
+                f"Invalid normalization_mode: {cfg.normalization_mode}. "
+                f"Must be one of: {', '.join([m.value for m in NormalizationMode])}"
+            ) from err
+    supported = cfg.tokenizer.supported_normalization_modes
+    if supported is not None and norm_mode not in supported:
         raise ValueError(
-            f"Invalid normalization_mode: {cfg.normalization_mode}. "
-            f"Must be one of: {', '.join([m.value for m in NormalizationMode])}"
-        ) from err
+            f"The {cfg.tokenizer.type} tokenizer needs normalization_mode in {[m.value for m in supported]}, "
+            f"got {norm_mode.value}"
+        )
+    logger.info(f"Tokenizer: {cfg.tokenizer.type}")
     logger.info(f"Normalization mode: {norm_mode.value}")
 
     # parse encoded dimensions
@@ -427,6 +501,7 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
         )
 
     logger.info(f"Action horizon: {cfg.action_horizon}")
+    logger.info(f"Start offset range: {cfg.start_offset_range}")
     logger.info(f"State key: {cfg.state_key}")
 
     # determine episodes to process
@@ -447,6 +522,7 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
                 dataset,
                 ep_idx,
                 cfg.action_horizon,
+                cfg.start_offset_range,
                 relative_dim_list,
                 cfg.sample_fraction,
                 cfg.state_key,
@@ -456,11 +532,15 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
         if chunks is not None:
             all_chunks.append(chunks)
 
+    if not all_chunks:
+        raise ValueError("No episode is long enough for the requested action_horizon and start_offset_range.")
+
     # concatenate all chunks
     all_chunks = np.concatenate(all_chunks, axis=0)
     logger.info(f"Collected {len(all_chunks)} action chunks")
 
     # extract only encoded dimensions FIRST (before normalization)
+    encoded_dim_indices = [i for start, end in encoded_dim_ranges for i in range(start, end)]
     encoded_chunks = np.concatenate(
         [all_chunks[:, :, start:end] for start, end in encoded_dim_ranges], axis=-1
     )  # [N, H, D_encoded]
@@ -473,11 +553,10 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
 
     # get normalization stats from dataset
     norm_stats = dataset.meta.stats
-    if norm_stats is not None and ACTION in norm_stats:
+    if norm_mode == NormalizationMode.IDENTITY:
+        logger.info("IDENTITY normalization: using raw actions")
+    elif norm_stats is not None and ACTION in norm_stats:
         action_stats = norm_stats[ACTION]
-
-        # build encoded dimension indices
-        encoded_dim_indices = np.array([i for start, end in encoded_dim_ranges for i in range(start, end)])
 
         # extract stats for encoded dimensions only
         encoded_stats = {}
@@ -520,47 +599,43 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
 
     logger.info(f"Encoded chunks shape: {encoded_chunks.shape}")
 
-    # train FAST tokenizer
-    tokenizer = train_fast_tokenizer(
-        encoded_chunks,
-        vocab_size=cfg.vocab_size,
-        scale=cfg.scale,
-    )
-
-    # compute compression statistics
-    compression_stats = compute_compression_stats(tokenizer, encoded_chunks)
-
-    # save tokenizer
     output_dir = cfg.output_dir
     if output_dir is None:
-        output_dir = f"fast_tokenizer_{cfg.repo_id.replace('/', '_')}"
+        output_dir = f"{cfg.tokenizer.type}_tokenizer_{cfg.repo_id.replace('/', '_')}"
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
-    tokenizer.save_pretrained(output_path)
+    action_names = action_dimension_names(dataset, encoded_dim_indices)
+    relative_indices = relative_dim_list if cfg.use_relative_transform and relative_dim_list else []
+    relative_names = [
+        name for i, name in zip(encoded_dim_indices, action_names, strict=True) if i in relative_indices
+    ]
+    tokenizer_metadata = cfg.tokenizer.train(encoded_chunks, action_names, relative_names, output_path)
 
     # save metadata
     metadata = {
         "repo_id": cfg.repo_id,
-        "vocab_size": cfg.vocab_size,
-        "scale": cfg.scale,
+        "tokenizer_type": cfg.tokenizer.type,
+        "tokenizer": asdict(cfg.tokenizer),
         "encoded_dims": cfg.encoded_dims,
         "encoded_dim_ranges": encoded_dim_ranges,
         "total_encoded_dims": total_encoded_dims,
+        "action_names": action_names,
         "relative_dims": cfg.relative_dims,
         "relative_dim_list": relative_dim_list,
         "use_relative_transform": cfg.use_relative_transform,
         "state_key": cfg.state_key,
         "normalization_mode": norm_mode.value,
         "action_horizon": cfg.action_horizon,
+        "start_offset_range": list(cfg.start_offset_range),
         "num_training_chunks": len(encoded_chunks),
-        "compression_stats": compression_stats,
+        **tokenizer_metadata,
     }
 
     with open(output_path / "metadata.json", "w") as f:
         json.dump(metadata, f, indent=2)
 
-    logger.info(f"\nSaved FAST tokenizer to {output_path}")
+    logger.info(f"\nSaved {cfg.tokenizer.type} tokenizer to {output_path}")
     logger.info(f"Metadata: {json.dumps(metadata, indent=2)}")
 
     # push to Hugging Face Hub if requested
@@ -575,32 +650,34 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
         logger.info(f"   Private: {cfg.hub_private}")
 
         try:
-            # use the tokenizer's push_to_hub method
-            tokenizer.push_to_hub(
-                repo_id=hub_repo_id,
-                private=cfg.hub_private,
-                commit_message=f"Upload FAST tokenizer trained on {cfg.repo_id}",
-            )
-
-            # also upload the metadata.json file separately
             api = HfApi()
-            api.upload_file(
-                path_or_fileobj=str(output_path / "metadata.json"),
-                path_in_repo="metadata.json",
+            api.create_repo(repo_id=hub_repo_id, private=cfg.hub_private, exist_ok=True)
+            api.upload_folder(
+                folder_path=output_path,
                 repo_id=hub_repo_id,
                 repo_type="model",
-                commit_message="Upload tokenizer metadata",
+                commit_message=f"Upload {cfg.tokenizer.type} tokenizer trained on {cfg.repo_id}",
             )
-
             logger.info(f"Successfully pushed tokenizer to: https://huggingface.co/{hub_repo_id}")
         except Exception as e:
             logger.error(f"Error pushing to hub: {e}")
             logger.error("   Make sure you're logged in with `hf auth login`")
 
 
+def reject_removed_flags(cli_args: list[str]) -> None:
+    """Raise on a flag that moved under `--tokenizer.*`, naming its replacement."""
+    for arg in cli_args:
+        name = arg.removeprefix("--").split("=", 1)[0]
+        if arg.startswith("--") and name in REMOVED_FLAGS:
+            raise ValueError(
+                f"`--{name}` was removed: use `--tokenizer.type=fast --{REMOVED_FLAGS[name]}=...` instead."
+            )
+
+
 def main():
     """CLI entry point that parses arguments and runs the tokenizer training."""
     init_logging()
+    reject_removed_flags(sys.argv[1:])
     train_tokenizer()
 
 

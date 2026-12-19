@@ -58,8 +58,9 @@ lerobot-train-tokenizer \
     --repo_id "user/my-lerobot-dataset" \
     --action_horizon 10 \
     --encoded_dims "0:6" \
-    --vocab_size 1024 \
-    --scale 10.0 \
+    --tokenizer.type fast \
+    --tokenizer.vocab_size 1024 \
+    --tokenizer.scale 10.0 \
     --normalization_mode QUANTILES \
     --output_dir "./my_fast_tokenizer" \
     --push_to_hub true \
@@ -68,15 +69,16 @@ lerobot-train-tokenizer \
 
 ### Key Tokenizer Parameters
 
-| Parameter              | Description                                                                       | Default      |
-| ---------------------- | --------------------------------------------------------------------------------- | ------------ |
-| `--repo_id`            | LeRobot dataset repository ID                                                     | Required     |
-| `--action_horizon`     | Number of future actions in each chunk                                            | `10`         |
-| `--encoded_dims`       | Comma-separated dimension ranges to encode (e.g., `"0:6,7:23"`)                   | `"0:6,7:23"` |
-| `--vocab_size`         | BPE vocabulary size                                                               | `1024`       |
-| `--scale`              | DCT scaling factor for quantization                                               | `10.0`       |
-| `--normalization_mode` | Normalization mode (`MEAN_STD`, `MIN_MAX`, `QUANTILES`, `QUANTILE10`, `IDENTITY`) | `QUANTILES`  |
-| `--sample_fraction`    | Fraction of chunks to sample per episode                                          | `0.1`        |
+| Parameter                | Description                                                                       | Default      |
+| ------------------------ | --------------------------------------------------------------------------------- | ------------ |
+| `--repo_id`              | LeRobot dataset repository ID                                                     | Required     |
+| `--action_horizon`       | Number of future actions in each chunk                                            | `10`         |
+| `--encoded_dims`         | Comma-separated dimension ranges to encode (e.g., `"0:6,7:23"`)                   | `"0:6,7:23"` |
+| `--tokenizer.type`       | Tokenizer to train (`fast` for π₀-FAST)                                           | `fast`       |
+| `--tokenizer.vocab_size` | BPE vocabulary size                                                               | `1024`       |
+| `--tokenizer.scale`      | DCT scaling factor for quantization                                               | `10.0`       |
+| `--normalization_mode`   | Normalization mode (`MEAN_STD`, `MIN_MAX`, `QUANTILES`, `QUANTILE10`, `IDENTITY`) | `QUANTILES`  |
+| `--sample_fraction`      | Fraction of chunks to sample per episode                                          | `0.1`        |
 
 ## Usage
 
