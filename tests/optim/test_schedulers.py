@@ -17,6 +17,7 @@ from packaging.version import Version
 from torch.optim.lr_scheduler import LambdaLR
 
 from lerobot.optim.schedulers import (
+    CosineAnnealingWithWarmupSchedulerConfig,
     CosineDecayWithWarmupSchedulerConfig,
     DiffuserSchedulerConfig,
     VQBeTSchedulerConfig,
@@ -131,3 +132,53 @@ def test_save_load_scheduler_state(scheduler, tmp_path):
     loaded_scheduler = load_scheduler_state(scheduler, tmp_path)
 
     assert scheduler.state_dict() == loaded_scheduler.state_dict()
+
+
+def test_cosine_annealing_with_warmup_clamps_past_training_steps(optimizer):
+    config = CosineAnnealingWithWarmupSchedulerConfig(num_warmup_steps=10)
+    scheduler = config.build(optimizer, num_training_steps=20)
+    lr_lambda = scheduler.lr_lambdas[0]
+
+    assert lr_lambda(0) == pytest.approx(0.0)
+    assert lr_lambda(5) == pytest.approx(0.5)
+    assert lr_lambda(10) == pytest.approx(1.0)
+    assert lr_lambda(15) == pytest.approx(0.5)
+    assert lr_lambda(20) == pytest.approx(0.0)
+    # Stepping past num_training_steps must stay at 0.0 instead of rebounding toward peak LR.
+    assert lr_lambda(21) == pytest.approx(0.0)
+    assert lr_lambda(30) == pytest.approx(0.0)
+    assert lr_lambda(100) == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("decay_type", ["linear", "cosine", "1-sqrt"])
+def test_warmup_stable_decay_short_training_horizon_does_not_drop_at_warmup_end(optimizer, decay_type):
+    # num_training_steps < num_warmup_steps + num_decay_steps with num_stable_steps=None
+    config = WarmupStableDecaySchedulerConfig(
+        num_warmup_steps=10,
+        num_decay_steps=20,
+        num_stable_steps=None,
+        decay_type=decay_type,
+        min_lr_ratio=0.1,
+    )
+    scheduler = config.build(optimizer, num_training_steps=15)
+    lr_lambda = scheduler.lr_lambdas[0]
+
+    # At the end of warmup, decay must begin smoothly from 1.0 rather than jumping mid-decay.
+    assert lr_lambda(10) == pytest.approx(1.0)
+    assert lr_lambda(11) < 1.0
+    assert lr_lambda(30) == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"num_warmup_steps": -1, "num_decay_steps": 10},
+        {"num_warmup_steps": 10, "num_decay_steps": -1},
+        {"num_warmup_steps": 10, "num_decay_steps": 10, "num_stable_steps": -1},
+        {"num_warmup_steps": 10, "num_decay_steps": 10, "min_lr_ratio": -0.1},
+        {"num_warmup_steps": 10, "num_decay_steps": 10, "min_lr_ratio": 1.1},
+    ],
+)
+def test_warmup_stable_decay_validates_config_bounds(kwargs):
+    with pytest.raises(ValueError):
+        WarmupStableDecaySchedulerConfig(**kwargs)
