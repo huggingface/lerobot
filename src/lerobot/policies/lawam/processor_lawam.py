@@ -486,7 +486,7 @@ class LaWAMPrepareBatchProcessorStep(ProcessorStep):
                 batch_size=batch_size,
                 device=primary_video.device,
             )
-            action_is_pad = comp.get("action_is_pad")
+            action_is_pad = comp.get("pad.time.action")
             if action_is_pad is not None:
                 # Steps past the episode end are clamped copies of the last action: keep them as
                 # model input but out of the loss.

@@ -934,7 +934,7 @@ def test_select_action_uses_action_queue_before_refill() -> None:
 
 
 def test_padded_actions_are_kept_out_of_the_flow_loss() -> None:
-    """Steps past the episode end (`action_is_pad`) stay model input but carry no loss weight."""
+    """Steps past the episode end (`pad.time.action`) stay model input but carry no loss weight."""
     horizon, batch, width = 8, 1, 7
     step = LaWAMPrepareBatchProcessorStep(
         lam_image_feature="observation.images.cam",
@@ -960,7 +960,7 @@ def test_padded_actions_are_kept_out_of_the_flow_loss() -> None:
             "flow_placeholder_mask",
         )
     }
-    complementary["action_is_pad"] = torch.tensor([[False] * 3 + [True] * 5])
+    complementary["pad.time.action"] = torch.tensor([[False] * 3 + [True] * 5])
     transition = create_transition(
         observation={"observation.images.cam": torch.rand(batch, 2, 3, 16, 16)},
         action=action,
