@@ -14,12 +14,16 @@
 
 import json
 import logging
+from threading import Barrier
 
 import pytest
 import torch
+from huggingface_hub.constants import SAFETENSORS_INDEX_FILE, SAFETENSORS_SINGLE_FILE
+from huggingface_hub.errors import EntryNotFoundError
 from safetensors.torch import save_file
 from torch import nn
 
+from lerobot.policies import pretrained
 from lerobot.policies.checkpoint import SafetensorsCheckpoint, safetensors_shard_names
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.policies.utils import rename_legacy_vision_model_keys
@@ -32,6 +36,69 @@ def write_shards(tmp_path, *states):
         save_file(state, file)
         files.append(file)
     return files
+
+
+@pytest.mark.parametrize("shard_fails", [False, True])
+def test_hub_checkpoint_downloads_shards_concurrently(tmp_path, monkeypatch, shard_fails):
+    index = tmp_path / SAFETENSORS_INDEX_FILE
+    index.write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "bias": "model-00002.safetensors",
+                    "weight": "model-00001.safetensors",
+                    "extra": "model-00001.safetensors",
+                }
+            }
+        )
+    )
+    paths = {name: tmp_path / name for name in ("model-00001.safetensors", "model-00002.safetensors")}
+    calls = []
+    overlap = Barrier(2)
+    shard_error = EntryNotFoundError("missing shard")
+    options = {
+        "revision": "revision",
+        "cache_dir": tmp_path,
+        "force_download": True,
+        "token": "test-token",
+        "local_files_only": False,
+        "subfolder": "checkpoint",
+    }
+
+    def download(repo_id: str, filename: str, **kwargs) -> str:
+        assert repo_id == "example/sharded"
+        assert kwargs == options
+        calls.append(filename)
+        if filename == SAFETENSORS_SINGLE_FILE:
+            raise EntryNotFoundError("no single-file checkpoint")
+        if filename == SAFETENSORS_INDEX_FILE:
+            return str(index)
+        # The first shard cannot complete until the other shard has started.
+        overlap.wait(timeout=5)
+        if shard_fails and filename == "model-00002.safetensors":
+            raise shard_error
+        return str(paths[filename])
+
+    monkeypatch.setattr(pretrained, "hf_hub_download", download)
+
+    if shard_fails:
+        with pytest.raises(EntryNotFoundError) as exc_info:
+            PreTrainedPolicy._resolve_weight_files("example/sharded", **options)
+        assert exc_info.value is shard_error
+    else:
+        assert PreTrainedPolicy._resolve_weight_files("example/sharded", **options) == list(paths.values())
+    assert calls[:2] == [SAFETENSORS_SINGLE_FILE, SAFETENSORS_INDEX_FILE]
+    assert sorted(calls[2:]) == list(paths)
+
+
+def test_hub_checkpoint_prefers_single_file(tmp_path, monkeypatch):
+    def download(*, repo_id: str, filename: str) -> str:
+        assert filename == SAFETENSORS_SINGLE_FILE
+        return str(tmp_path / filename)
+
+    monkeypatch.setattr(pretrained, "hf_hub_download", download)
+
+    assert PreTrainedPolicy._resolve_weight_files("example/single") == [tmp_path / SAFETENSORS_SINGLE_FILE]
 
 
 def test_strict_load_rejects_missing_empty_buffer(tmp_path):
