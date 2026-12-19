@@ -19,19 +19,24 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lerobot.configs import PipelineFeatureType, PolicyFeature
+from lerobot.lerobot_types import EnvTransition, TransitionKey
+from lerobot.utils.constants import PAD_TIME
 
-from .pipeline import ObservationProcessorStep, ProcessorStepRegistry
+from .pipeline import ProcessorStep, ProcessorStepRegistry
 
 
 @dataclass
 @ProcessorStepRegistry.register(name="rename_observations_processor")
-class RenameObservationsProcessorStep(ObservationProcessorStep):
+class RenameObservationsProcessorStep(ProcessorStep):
     """
-    A processor step that renames keys in an observation dictionary.
+    A processor step that renames observations.
 
     This step is useful for creating a standardized data interface by mapping keys
     from an environment's format to the format expected by a LeRobot policy or
     other downstream components.
+
+    The name of an observation is a key in two parts of a transition: the observation, and the
+    complementary data, which holds the `pad.time.` key of the observation. Both are renamed.
 
     Attributes:
         rename_map: A dictionary mapping from old key names to new key names.
@@ -41,8 +46,13 @@ class RenameObservationsProcessorStep(ObservationProcessorStep):
 
     rename_map: dict[str, str] = field(default_factory=dict)
 
-    def observation(self, observation):
-        return rename_keys(observation, self.rename_map)
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        new_transition = transition.copy()
+        for key in (TransitionKey.OBSERVATION, TransitionKey.COMPLEMENTARY_DATA):
+            data = new_transition.get(key)
+            if data is not None:
+                new_transition[key] = rename_keys(data, self.rename_map)
+        return new_transition
 
     def get_config(self) -> dict[str, Any]:
         return {"rename_map": self.rename_map}
@@ -87,14 +97,14 @@ def rename_stats(stats: dict[str, dict[str, Any]], rename_map: dict[str, str]) -
 
 
 def _rename_key_with_metadata(key: str, rename_map: dict[str, str]) -> str:
-    """Rename a feature key while preserving temporal sampling metadata suffixes."""
+    """Rename a feature key, also inside its `pad.time.` key and its `_padding_mask` key."""
     if key in rename_map:
         return rename_map[key]
-    for suffix in ("_is_pad", "_padding_mask"):
-        if key.endswith(suffix):
-            base = key[: -len(suffix)]
-            if base in rename_map:
-                return f"{rename_map[base]}{suffix}"
+    prefix, suffix = f"{PAD_TIME}.", "_padding_mask"
+    if key.startswith(prefix) and key.removeprefix(prefix) in rename_map:
+        return prefix + rename_map[key.removeprefix(prefix)]
+    if key.endswith(suffix) and key.removesuffix(suffix) in rename_map:
+        return rename_map[key.removesuffix(suffix)] + suffix
     return key
 
 

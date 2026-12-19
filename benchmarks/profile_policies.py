@@ -142,9 +142,11 @@ def profile_sample_indices(policy_cfg: Any, batch_size: int) -> list[int]:
 
 def current_observation(batch: dict[str, Any], policy_cfg: Any) -> dict[str, Any]:
     """Select timestamp zero from raw training windows before inference preprocessing."""
-    observation = {k: v for k, v in batch.items() if k != "action" and not k.startswith("action_")}
+    observation = {
+        k: v for k, v in batch.items() if k != "action" and not k.startswith(("action_", "pad.time."))
+    }
     for key, value in observation.items():
-        if not key.startswith("observation.") or key.endswith("_is_pad"):
+        if not key.startswith("observation."):
             continue
         indices = policy_cfg.observation_delta_indices
         if key.startswith("observation.image"):
