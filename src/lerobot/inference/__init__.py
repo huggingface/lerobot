@@ -23,6 +23,12 @@ from .base import (
     QueryAnswer,
 )
 from .chunk_settings import chunk_settings
+from .composite import (
+    CompositeInferenceEngine,
+    CompositePolicyConfig,
+    PolicyComponentConfig,
+    PolicyObservationView,
+)
 from .contracts import (
     DEFAULT_MAX_TEXT_INPUT_CHARS,
     DEFAULT_MAX_TEXT_OUTPUT_CHARS,
@@ -59,6 +65,8 @@ __all__ = [
     "ChunkPrediction",
     "ChunkRequest",
     "ChunkRuntime",
+    "CompositeInferenceEngine",
+    "CompositePolicyConfig",
     "ExecutionMode",
     "FeatureSpec",
     "HoldState",
@@ -68,6 +76,8 @@ __all__ = [
     "ObservationSnapshot",
     "PlannerReply",
     "PolicyCapabilities",
+    "PolicyComponentConfig",
+    "PolicyObservationView",
     "PolicyQuery",
     "PolicyRunner",
     "QueryAnswer",

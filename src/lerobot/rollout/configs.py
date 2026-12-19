@@ -25,7 +25,12 @@ from typing import ClassVar
 import draccus
 
 from lerobot.configs import DatasetRecordConfig, PreTrainedConfig, parser
-from lerobot.inference import InferenceEngineConfig, RemoteInferenceConfig, SyncInferenceConfig
+from lerobot.inference import (
+    CompositePolicyConfig,
+    InferenceEngineConfig,
+    RemoteInferenceConfig,
+    SyncInferenceConfig,
+)
 from lerobot.robots import RobotConfig
 from lerobot.robots.sim_robot import SimRobotConfig
 from lerobot.teleoperators import TeleoperatorConfig
@@ -289,6 +294,7 @@ class RolloutConfig:
 
     # Policy (loaded from --policy.path via __post_init__)
     policy: PreTrainedConfig | None = None
+    composite: CompositePolicyConfig | None = None
 
     # Strategy (polymorphic: --strategy.type=base|sentry|highlight|dagger|episodic,
     # or any name registered by a third-party package)
@@ -421,6 +427,21 @@ class RolloutConfig:
             raise ValueError("--robot.type is required for rollout")
 
         policy_path = parser.get_path_arg("policy")
+        if self.composite is not None:
+            if policy_path or self.policy is not None:
+                raise ValueError("Choose either policy or composite, not both")
+            if not isinstance(self.inference, SyncInferenceConfig):
+                raise ValueError("Composite policies require sync inference")
+            if self.teleop is not None or self.strategy.type not in ("base", "sentry", "highlight"):
+                raise ValueError("Composite policies support autonomous base, sentry and highlight only")
+            if isinstance(self.robot, SimRobotConfig):
+                raise ValueError("Composite policies do not support simulator adapters yet")
+            if self.interpolation_multiplier != 1 or self.use_torch_compile or self.planner is not None:
+                raise ValueError("Composite policies do not support interpolation, torch.compile or planners")
+            if self.rename_map:
+                raise ValueError("Use each composite child's image_map instead of rename_map")
+            if not math.isfinite(self.fps) or self.fps <= 0:
+                raise ValueError("Composite fps must be finite and positive")
         remote = isinstance(self.inference, RemoteInferenceConfig)
         if remote and (
             policy_path or self.policy is not None or self.device is not None or self.use_torch_compile
@@ -437,7 +458,7 @@ class RolloutConfig:
                 cli_overrides=yaml_overrides + cli_overrides,
             )
             self.policy.pretrained_path = policy_path
-        if self.policy is None and not remote:
+        if self.policy is None and self.composite is None and not remote:
             raise ValueError("--policy.path is required for rollout")
 
         # --- Task resolution ---
@@ -458,7 +479,7 @@ class RolloutConfig:
         if remote:
             return
         if self.device is None or not is_torch_device_available(self.device):
-            resolved = self.policy.device
+            resolved = self.policy.device if self.policy is not None else None
             if resolved:
                 self.device = resolved
                 logger.info("Resolved device from policy config: %s", self.device)

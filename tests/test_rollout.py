@@ -1148,14 +1148,22 @@ def test_sentry_runs_inference_once_per_cycle_and_reuses_processed_observation()
     assert ctx.hardware.robot_wrapper.get_observation.call_count == 8
 
 
-def test_sentry_records_every_tick_at_default_multiplier():
+@pytest.mark.parametrize("record_applied", [False, True])
+def test_sentry_records_every_tick_at_default_multiplier(record_applied: bool) -> None:
     ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=4)
+    if record_applied:
+        ctx.data.applied_action = lambda action: {"m.pos": action["m.pos"]}
+        ctx.hardware.robot_wrapper.send_action.side_effect = lambda action: {
+            "m.pos": min(action["m.pos"], 2.5),
+            "extra": 99,
+        }
 
     _make_sentry(ctx, 1).run(ctx)
 
     # multiplier=1 (the default): every tick is a full cycle and records.
     assert dataset.add_frame.call_count == 4
-    assert _recorded_actions(dataset) == [1.0, 2.0, 3.0, 4.0]
+    expected = [1.0, 2.0, 2.5, 2.5] if record_applied else [1.0, 2.0, 3.0, 4.0]
+    assert _recorded_actions(dataset) == expected
 
 
 def test_highlight_buffers_once_per_interpolation_cycle():

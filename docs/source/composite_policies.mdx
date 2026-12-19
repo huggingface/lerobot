@@ -1,0 +1,57 @@
+# Compose autonomous policies
+
+Combine existing checkpoints into one robot command: for example, a navigation policy controls the base while a manipulation policy controls the arm. Each policy keeps its own inputs and processors; every robot action channel must have exactly one owner.
+
+Save this LeKiwi example as `composite.yaml`, replacing the checkpoint paths, robot IP and input mappings with your setup. Other robots work with their own channel names and [hold support](./integrate_hardware#waiting-between-predictions).
+
+```yaml
+robot:
+  type: lekiwi_client
+  remote_ip: 192.168.1.10
+strategy:
+  type: base
+inference:
+  type: sync
+device: cpu
+fps: 10
+task: navigate to the table and pick up the cube
+composite:
+  max_observation_age_s: 0.5
+  policies:
+    - path: /path/to/navigation/pretrained_model
+      action_names: [x.vel, y.vel, theta.vel]
+      state_names: [x.vel, y.vel, theta.vel]
+      image_map:
+        observation.images.front: observation.images.front
+    - path: /path/to/manipulation/pretrained_model
+      action_names: &arm_joints
+        - arm_shoulder_pan.pos
+        - arm_shoulder_lift.pos
+        - arm_elbow_flex.pos
+        - arm_wrist_flex.pos
+        - arm_wrist_roll.pos
+        - arm_gripper.pos
+      state_names: *arm_joints
+      image_map:
+        observation.images.wrist: observation.images.wrist
+```
+
+```bash
+lerobot-rollout --config_path=composite.yaml
+```
+
+Configure each policy's inputs and outputs:
+
+- `action_names`: robot channels **in checkpoint output order**, matching `action_feature_names` when saved in the checkpoint. Together, the policies must cover every channel exactly once. Outputs must already use the robot's units and action conventions.
+- `state_names`: scalar observation channels in training order; omit for vision-only policies. When state and action use the same channel set, their order must agree.
+- `image_map`: **checkpoint image key → robot dataset image key**. Include every image input, even identity mappings, with dimensions matching the checkpoint. Camera resizing is not automatic.
+
+Each entry also accepts `revision` and `device`; otherwise it uses the rollout device. Both policies receive the same task and may read the same cameras or state channels.
+
+## Execution limits
+
+Composite rollout supports local synchronous inference with `base`, `sentry`, or `highlight` strategies and scalar float actions. Both policies run sequentially at the shared `fps`, so their combined processing time must fit the control period. Teleoperation, remote/RTC inference, interpolation and planners are not supported.
+
+A failed child or an incomplete driver return holds the robot and ends the run. A command older than `max_observation_age_s` (observation-read-start to dispatch) is dropped and the robot holds; the next tick resets both policies and recomputes, so a slow first inference does not end the run. The age limit **cannot interrupt a hung model call or detect cached sensor data**. The robot still needs a watchdog and sensor-freshness checks.
+
+To record, add `--strategy.type=sentry --dataset.repo_id=YOUR_USER/rollout --dataset.fps=10`. Recorded actions are the complete driver-reported commands after processing and clipping, in robot action order.
