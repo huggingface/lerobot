@@ -324,13 +324,12 @@ def main():
         dataset.save_episode()
         episode_idx += 1
 
-    # finalize dataset
-    log_say("Finalizing dataset...")
-    dataset.finalize()
-    # Clean up
+    # Clean up: release the hardware first, so the robot doesn't stay powered while the dataset is
+    # finalized and uploaded
     log_say("Stop recording")
     robot.disconnect()
     teleop.disconnect()
+    dataset.finalize()
     dataset.push_to_hub()
 
 
