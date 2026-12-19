@@ -580,13 +580,14 @@ def load_episode_scores(
     rows = load_scores(
         dataset, name, ["frame_index", *columns], episodes=[episode_index], download=download, token=token
     )
-    rows = rows.with_format("numpy")[:]
     episode = dataset.meta.episodes[episode_index]
     num_frames = int(episode["dataset_to_index"]) - int(episode["dataset_from_index"])
-    values = {}
-    for column in columns:
-        values[column] = np.full(num_frames, np.nan)
-        values[column][rows["frame_index"]] = rows[column]
+    values = {column: np.full(num_frames, np.nan) for column in columns}
+    # Empty datasets lose integer dtypes under the NumPy formatter, breaking fancy indexing.
+    if len(rows):
+        arrays = rows.with_format("numpy")[:]
+        for column in columns:
+            values[column][arrays["frame_index"]] = arrays[column]
     return values
 
 
