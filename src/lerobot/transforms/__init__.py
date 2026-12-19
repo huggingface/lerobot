@@ -12,6 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .dataset_transforms import (
+    ConcatVectorsTransform,
+    CropImageTransform,
+    DatasetTransform,
+    DatasetTransformPipeline,
+    FillMissingFeatureLikeTransform,
+    FillMissingFeatureWithShapeTransform,
+    PadImageTransform,
+    PadVectorTransform,
+    RenameFeaturesTransform,
+    ResizeImageTransform,
+    ScaleVectorTransform,
+    SelectFeaturesTransform,
+    SliceVectorTransform,
+)
 from .deprecated import (
     CoarseDropout,
     GammaCorrection,
@@ -67,6 +82,12 @@ __all__ = [
     "BatchedSharpnessJitter",
     "BatchedTransform",
     "CoarseDropout",
+    "ConcatVectorsTransform",
+    "CropImageTransform",
+    "DatasetTransform",
+    "DatasetTransformPipeline",
+    "FillMissingFeatureLikeTransform",
+    "FillMissingFeatureWithShapeTransform",
     "GammaCorrection",
     "GaussianNoise",
     "GaussianPatchBrightness",
@@ -75,11 +96,18 @@ __all__ = [
     "ImageTransformsConfig",
     "JPEGCompression",
     "MotionBlur",
+    "PadImageTransform",
+    "PadVectorTransform",
     "PerSampleTransform",
     "PlanckianJitter",
     "RandomShadow",
     "RandomSubsetApply",
+    "RenameFeaturesTransform",
+    "ResizeImageTransform",
+    "ScaleVectorTransform",
+    "SelectFeaturesTransform",
     "SharpnessJitter",
+    "SliceVectorTransform",
     "make_batched_transform_from_config",
     "make_transform_from_config",
 ]

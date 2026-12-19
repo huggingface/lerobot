@@ -322,3 +322,30 @@ def test_transition_to_batch_without_index_fields():
     assert "index" not in batch
     assert "task_index" not in batch
     assert "frame_index" not in batch
+
+
+def test_pad_namespace_routes_to_complementary_data_and_round_trips():
+    batch = {
+        OBS_STATE: torch.randn(2, 6),
+        ACTION: torch.randn(2, 4),
+        "pad.time.action": torch.zeros(2, 4, dtype=torch.bool),
+        "pad.dim.observation.state": torch.tensor([[False, False, False, False, True, True]] * 2),
+        "pad.size.observation.images.main": torch.tensor([[32, 48], [32, 48]], dtype=torch.int64),
+        "pad.key.observation.images.wrist": torch.tensor([True, True], dtype=torch.bool),
+    }
+
+    transition = batch_to_transition(batch)
+    obs = transition[TransitionKey.OBSERVATION]
+    comp = transition[TransitionKey.COMPLEMENTARY_DATA]
+
+    assert set(obs) == {OBS_STATE}
+    assert set(comp) == {
+        "pad.time.action",
+        "pad.dim.observation.state",
+        "pad.size.observation.images.main",
+        "pad.key.observation.images.wrist",
+    }
+
+    round_tripped = transition_to_batch(transition)
+    for key in comp:
+        assert torch.equal(round_tripped[key], batch[key])
