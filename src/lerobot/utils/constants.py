@@ -34,6 +34,8 @@ OBS_LANGUAGE_SUBTASK = OBS_STR + ".subtask"
 OBS_LANGUAGE_SUBTASK_TOKENS = OBS_LANGUAGE_SUBTASK + ".tokens"
 OBS_LANGUAGE_SUBTASK_ATTENTION_MASK = OBS_LANGUAGE_SUBTASK + ".attention_mask"
 
+PAD_TIME = "pad.time"
+
 ACTION = "action"
 ACTION_PREFIX = ACTION + "."
 # Batch key of a policy's prediction (see ``PolicyOutput``), and the prefix naming what it predicts:

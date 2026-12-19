@@ -1038,7 +1038,7 @@ class PraxisPolicy(PreTrainedPolicy):
                     f"{key}: expected (batch, {frames_t}, ...) for a training window, got {tuple(value.shape)}. "
                     "The dataset must deliver observation_delta_indices / action_delta_indices frames."
                 )
-            pad = batch.get(f"{key}_is_pad")
+            pad = batch.get(f"pad.time.{key}")
             if pad is not None and bool(torch.as_tensor(pad).any()):
                 raise ValueError(
                     f"{key}: a window crosses an episode end; sample with drop_n_last_frames={cfg.drop_n_last_frames}"

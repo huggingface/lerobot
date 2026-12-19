@@ -830,7 +830,7 @@ def test_getitem_after_finalize_with_delta_timestamps(tmp_path):
 
     item = dataset[0]
     assert "state" in item
-    assert "state_is_pad" in item
+    assert "pad.time.state" in item
 
 
 # ── Property delegation ──────────────────────────────────────────────

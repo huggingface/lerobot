@@ -485,3 +485,84 @@ lerobot-train \
 ```
 
 Visualization works with both viewers. `lerobot-dataset-viz --repo-id lance-format/pusht-lance --episode-index 0` opens an episode in Rerun as usual, and `--display-mode foxglove` serves it to [Foxglove](https://foxglove.dev) over WebSocket. Either way only the frames on screen are fetched, with no MCAP export or download.
+
+### Bring your own storage backend
+
+`LeRobotDataset` stays the one public class no matter where the data actually lives. Which
+reader serves it is decided by the `storage_format` field in `meta/info.json`: `"lerobot"`
+(the default parquet/mp4 layout), `"lance"`, or a format contributed by an installed package.
+
+A backend is a module exposing two names:
+
+- `DATASET_READER` — a class implementing
+  [`BaseDatasetReader`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/datasets/dataset_reader.py),
+  constructed with the keyword arguments `meta`, `root`, `episodes`, `delta_timestamps`,
+  `image_transforms`, `tolerance_s`, `revision`, `return_uint8`, `depth_output_unit` and `token`.
+  It must also accept `video_decoder_cache_size` when the caller sets it, and `storage_options`
+  when the caller supplies a nonempty dictionary of connection settings (such as credentials or
+  an endpoint).
+  It must be picklable, so `DataLoader` workers can reopen their own connections.
+- `localize_root(repo_id, root, revision, token=..., force_cache_sync=..., storage_options=...)` — materializes
+  `meta/` locally for an object-store root and returns the directory holding it. Raise
+  `FileNotFoundError` if the root is not yours, or `ImportError` if your optional dependencies
+  are missing. The other formats are then tried. Any other error does not stop the probe either,
+  but if no format recognizes the root, the first such error is raised with the attempts noted on
+  it. Like the reader, this hook receives
+  `storage_options` only when nonempty, so give it a default of `None`.
+
+#### Package your backend
+
+Publish an installable `lerobot_dataset_*` package, following LeRobot's other plugin
+conventions. Its distribution name in `pyproject.toml` and its importable top-level package
+must match and start with the literal `lerobot_dataset_` prefix (including underscores):
+
+```toml
+[project]
+name = "lerobot_dataset_my_format"
+version = "0.1.0"
+dependencies = ["lerobot[dataset]"]
+```
+
+Register from the package's `__init__.py` using the existing string-based API:
+
+```python
+# lerobot_dataset_my_format/__init__.py
+from lerobot.datasets.storage import register_dataset_reader
+
+register_dataset_reader("my_format", "lerobot_dataset_my_format.reader")
+```
+
+Keep this initializer a thin registration shim. Put `DATASET_READER`, `localize_root`, and
+heavy SDK imports in `reader.py`. Discovery imports every `lerobot_dataset_*` initializer,
+so only register formats here. Avoid heavy imports and do not open datasets.
+
+Once the package is installed, callers need no plugin import and no additional configuration:
+
+```python
+from lerobot.datasets import LeRobotDataset
+
+# meta/info.json declares "storage_format": "my_format"
+dataset = LeRobotDataset("me/my-dataset", root="s3://bucket/my-dataset")
+```
+
+Discovery runs once, before the first reader lookup or remote metadata probe. For remote
+roots, each backend tried receives the caller's token and any nonempty `storage_options`.
+Only install plugins you trust with those credentials.
+
+#### Conflicts
+
+Pick a format name specific to your project. The built-in `lerobot` and `lance` formats cannot be claimed.
+If two installed packages register the same format with different modules, neither is used, and opening a
+dataset in that format raises an error naming both.
+
+```
+storage_format 'my_format' is claimed by more than one reader module, so which reader serves it is ambiguous:
+  lerobot_dataset_acme 1.2.0 -> lerobot_dataset_acme.reader
+  lerobot_dataset_robolake 0.4.1 -> lerobot_dataset_robolake.reader
+Uninstall all but one, or choose explicitly before opening the dataset:
+  from lerobot.datasets.storage import register_dataset_reader
+  register_dataset_reader("my_format", "<module>")
+```
+
+Other formats keep loading. To choose a reader explicitly, call `register_dataset_reader` from
+your application before opening the dataset. This resolves the conflict even if discovery has already run.
