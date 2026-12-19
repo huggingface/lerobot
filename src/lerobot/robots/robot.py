@@ -49,8 +49,12 @@ class Robot(abc.ABC):
     supports_command_hold: bool = False
     # Opt-in for retaining the last applied position targets (including gripper).
     # Before the first command, a finite measured pose establishes the targets.
-    # Mixed velocity/torque robots require their own stop implementation.
+    # Non-position channels require explicit hold_action_values, or a custom hold().
     supports_position_hold: bool = False
+    # Fixed driver-approved commands during position hold (e.g. zero base velocities).
+    # Every remaining action channel must be a scalar .pos target. Never infer a safe
+    # command from a channel's name or unit. Used only with supports_position_hold.
+    hold_action_values: dict[str, float] = {}
     # Record driver-clamped commands returned by send_action(), rather than requested actions.
     # Opt in only when the dataset and returned commands use all action_features keys in the same units.
     # These are sent commands, not measured motion.

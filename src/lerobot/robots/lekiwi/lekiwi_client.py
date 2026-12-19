@@ -41,6 +41,8 @@ class LeKiwiClient(Robot):
     config_class = LeKiwiClientConfig
     name = "lekiwi_client"
     arm_action_prefix = "arm_"
+    supports_position_hold = True
+    hold_action_values = {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
 
     def __init__(self, config: LeKiwiClientConfig) -> None:
         require_package("pyzmq", extra="lekiwi", import_name="zmq")
