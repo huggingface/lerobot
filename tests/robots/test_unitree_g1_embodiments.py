@@ -117,22 +117,26 @@ def test_negative_gains_are_rejected(field):
 
 
 def test_unknown_and_unsupported_configuration():
+    from lerobot.controllers import SonicWholeBodyConfig
+
     with pytest.raises(ValueError, match="Unknown G1 embodiment"):
         UnitreeG1Config(embodiment="g1_27")
-    with pytest.raises(ValueError, match="SonicWholeBodyController"):
-        UnitreeG1Config(embodiment="g1_23", controller="SonicWholeBodyController")
+    with pytest.raises(ValueError, match="sonic_whole_body"):
+        UnitreeG1Config(embodiment="g1_23", controller=SonicWholeBodyConfig())
     with pytest.raises(ValueError, match="Gravity compensation"):
         UnitreeG1Config(embodiment="g1_23", gravity_compensation=True)
 
 
-@pytest.mark.parametrize("controller", ["GrootLocomotionController", "HolosomaLocomotionController"])
-def test_g1_23_allows_lower_body_locomotion_controllers(controller):
-    assert UnitreeG1Config(embodiment="g1_23", controller=controller).controller == controller
+def test_g1_23_allows_lower_body_locomotion_controllers():
+    from lerobot.controllers import GrootLocomotionConfig, HolosomaLocomotionConfig
+
+    for controller in (GrootLocomotionConfig(), HolosomaLocomotionConfig()):
+        assert UnitreeG1Config(embodiment="g1_23", controller=controller).controller is controller
 
 
 def test_embodiment_is_immutable():
     spec = get_g1_embodiment("g1_23")
-    assert spec.unsupported_controllers == frozenset({"SonicWholeBodyController"})
+    assert spec.unsupported_controllers == frozenset({"sonic_whole_body"})
     assert not spec.supports_simulation
     assert not spec.supports_gravity_compensation
     with pytest.raises(dataclasses.FrozenInstanceError):
