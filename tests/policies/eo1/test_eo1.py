@@ -204,7 +204,7 @@ def test_lerobot_eo1_forward_pass(monkeypatch):
 
 
 def test_lerobot_eo1_default_leaves_padded_actions_out_of_the_loss(monkeypatch):
-    """Steps past the episode end (`action_is_pad`) repeat the last action; as upstream EO-1, the
+    """Steps past the episode end (`pad.time.action`) repeat the last action; as upstream EO-1, the
     default config does not supervise them."""
     monkeypatch.setattr(
         "lerobot.policies.eo1.modeling_eo1.Qwen2_5_VLForConditionalGeneration.from_pretrained",
@@ -215,7 +215,7 @@ def test_lerobot_eo1_default_leaves_padded_actions_out_of_the_loss(monkeypatch):
     torch.manual_seed(1)
     batch = make_policy_batch(include_action=True)
     batch[ACTION][0, 2] = batch[ACTION][0, 1]
-    batch["action_is_pad"] = torch.tensor([[False, False, True]])
+    batch["pad.time.action"] = torch.tensor([[False, False, True]])
 
     def flow_loss(policy_batch):
         torch.manual_seed(2)  # same time and noise draws
