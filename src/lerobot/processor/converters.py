@@ -176,6 +176,7 @@ def from_tensor_to_numpy(x: torch.Tensor | Any) -> np.ndarray | float | int | An
 _COMPLEMENTARY_KEYS = (
     "task",
     "index",
+    "dataset_index",
     "task_index",
     "episode_index",
     "frame_index",
