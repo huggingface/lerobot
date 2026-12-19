@@ -116,6 +116,9 @@ class OraConfig(PreTrainedConfig):
     adaptive_action_temperature: bool = True
     text_temperature: float = 0.0
     text_top_k: int = 10
+    # Opt-in CUDA inference. Compile either decoder MLPs or the full one-token action decoder.
+    action_compile: str = "none"
+    action_cuda_graph: bool = False
 
     # Images keep their aspect ratio and are resized to a pixel count in [image_min_pixels, image_max_pixels]
     image_min_pixels: int = 65_536
@@ -154,6 +157,8 @@ class OraConfig(PreTrainedConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.action_compile not in {"none", "mlp", "decoder"}:
+            raise ValueError("action_compile must be one of: none, mlp, decoder")
         if self.dtype not in (torch.float32, torch.bfloat16):
             raise ValueError(f"dtype must be float32 or bfloat16, got {self.dtype}")
         if self.normalization_mapping.get("ACTION") != NormalizationMode.IDENTITY:

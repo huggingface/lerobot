@@ -68,6 +68,8 @@ from .processor_ora import (
 if TYPE_CHECKING or _transformers_available:
     from transformers import AutoConfig, DynamicCache, Qwen3_5ForConditionalGeneration
     from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+
+    from .action_runtime_ora import ActionRuntime, ReplayCache
 else:
     AutoConfig = DynamicCache = Qwen3_5ForConditionalGeneration = Qwen2VLImageProcessor = None
 
@@ -120,6 +122,7 @@ class OraSession:
     last_codes: list[int] | None = None
     last_row: Tensor | None = None
     reasoning: list[str] = field(default_factory=list)
+    replay: "ReplayCache | None" = None
 
 
 class OraPolicy(PreTrainedPolicy):
@@ -200,6 +203,7 @@ class OraPolicy(PreTrainedPolicy):
         # Vocabularies of an action slot, of a turn's first token and of reasoning text.
         self.register_buffer("allowed_tokens", allowed, persistent=False)
         self._tokenizer = None
+        self._action_runtime: ActionRuntime | None = None
         self.reset()
 
     def _get_default_peft_targets(self) -> dict[str, Any]:
@@ -387,15 +391,35 @@ class OraPolicy(PreTrainedPolicy):
     # Inference
 
     def _new_session(self) -> OraSession:
+        cache = DynamicCache(config=self.vlm.config.text_config)
+        if self.config.action_cuda_graph or self.config.action_compile != "none":
+            if not self.allowed_tokens.is_cuda:
+                raise ValueError("Ora action compilation and graph replay require a CUDA policy")
+            if self._action_runtime is None:
+                self._action_runtime = ActionRuntime(self)
         return OraSession(
-            cache=DynamicCache(config=self.vlm.config.text_config),
+            cache=cache,
             action_temperature=self.config.action_temperature,
+            replay=ReplayCache(cache, self.full_attention_layers) if self.config.action_cuda_graph else None,
         )
 
     def _feed(self, session: OraSession, token_ids: list[int] | Tensor, tail: list[int],
               image_features: Sequence[Tensor] = (), grids: Sequence[tuple[int, int]] = ()) -> Tensor:  # fmt: skip
         """Append tokens to the session's step and return the next-token logits."""
         device = self.allowed_tokens.device
+        action_feed = (
+            self._action_runtime is not None
+            and session.last_codes is not None
+            and (
+                bool(image_features)
+                or (
+                    isinstance(token_ids, list)
+                    and self.config.token_ids["first_action"]
+                    <= token_ids[0]
+                    < self.config.token_ids["first_action"] + self.action_codec.codebook_size
+                )
+            )
+        )
         token_ids = torch.as_tensor(token_ids, device=device).reshape(1, -1)
         positions, end = mrope_positions(
             token_ids[0].tolist(), grids, session.preserved_end + tail[1], self.config.token_ids["image_pad"]
@@ -404,13 +428,20 @@ class OraPolicy(PreTrainedPolicy):
         seen = session.kept_length + tail[0]
         attention = torch.ones(1, 1, length, seen + length, dtype=torch.bool, device=device)
         attention[..., seen:] = torch.ones(length, length, dtype=torch.bool, device=device).tril()
-        hidden = self._language_model(
-            self._embed(token_ids, list(image_features)),
-            attention,
-            None,
-            positions.to(device).unsqueeze(1),
-            cache=session.cache,
-        )
+        embeddings = self._embed(token_ids, list(image_features))
+        positions = positions.to(device).unsqueeze(1)
+        if self._action_runtime is None:
+            hidden = self._language_model(embeddings, attention, None, positions, cache=session.cache)
+        else:
+            hidden = self._action_runtime.forward(
+                self._language_model,
+                embeddings,
+                attention,
+                positions,
+                session.cache,
+                session.replay,
+                action_feed,
+            )
         tail[0] += length
         tail[1] = end - session.preserved_end
         return self.vlm.lm_head(hidden[0, -1]).float()
