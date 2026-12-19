@@ -20,7 +20,7 @@ from typing import Any
 
 import draccus
 
-from lerobot.lerobot_types import RobotAction
+from lerobot.hardware_types import RobotAction
 from lerobot.motors import (
     MotorCalibration,
     MotorsBusBase,

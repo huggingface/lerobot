@@ -14,7 +14,7 @@
 
 from functools import cached_property
 
-from lerobot.lerobot_types import RobotAction
+from lerobot.hardware_types import RobotAction
 from lerobot.robots.bi_metal_follower import BiMetalFollower, BiMetalFollowerConfig
 from lerobot.utils.decorators import check_if_not_connected
 
