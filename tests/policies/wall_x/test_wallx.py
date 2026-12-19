@@ -575,7 +575,7 @@ def test_recipe_config_round_trip_and_optional_rendering(recipe_enabled):
 
 
 def test_padded_actions_are_kept_out_of_the_flow_loss() -> None:
-    """Steps past the episode end (`action_is_pad`) carry no weight in the flow loss."""
+    """Steps past the episode end (`pad.time.action`) carry no weight in the flow loss."""
     from lerobot.policies.wall_x.modeling_wall_x import Qwen2_5_VLMoEForAction
     from lerobot.policies.wall_x.qwen_model.configuration_qwen2_5_vl import Qwen2_5_VLConfig
 
@@ -649,7 +649,7 @@ def test_padded_actions_are_kept_out_of_the_flow_loss() -> None:
 
 
 def test_policy_forward_passes_action_is_pad_to_the_model() -> None:
-    """`WallXPolicy.forward` hands the batch's `action_is_pad` to the training forward."""
+    """`WallXPolicy.forward` hands the batch's `pad.time.action` to the training forward."""
     received = {}
 
     class RecordingModel(torch.nn.Module):
@@ -672,7 +672,7 @@ def test_policy_forward_passes_action_is_pad_to_the_model() -> None:
             "pixel_values": torch.zeros(1),
             "image_grid_thw": torch.ones(1, 3, dtype=torch.long),
             "moe_token_types": torch.zeros(1, 2, dtype=torch.bool),
-            "action_is_pad": action_is_pad,
+            "pad.time.action": action_is_pad,
         }
     )
     assert received["mode"] == "train"

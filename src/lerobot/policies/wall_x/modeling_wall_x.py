@@ -1915,7 +1915,7 @@ class WallXPolicy(PreTrainedPolicy):
             tuple: (loss, loss_dict)
         """
         recipe_supervision = MESSAGES_RENDERED in batch
-        action_is_pad = batch.get(f"{ACTION}_is_pad")
+        action_is_pad = batch.get(f"pad.time.{ACTION}")
         batch = self._pretokenized_inputs(batch, compute_position_ids=True)
 
         # Call the underlying model's forward with mode="train"; padded steps stay out of the flow loss.
