@@ -13,7 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""XVLA keeps steps past the episode end (`action_is_pad`) out of the loss."""
+"""XVLA keeps steps past the episode end (`pad.time.action`) out of the loss."""
 
 import pytest
 import torch
@@ -52,7 +52,7 @@ def test_step_mask_restricts_every_loss_term_to_valid_steps(name: str) -> None:
 
 
 def test_policy_forward_masks_padded_steps(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`action_is_pad` from the batch reaches the loss; Florence-2 is stubbed (no weights)."""
+    """`pad.time.action` from the batch reaches the loss; Florence-2 is stubbed (no weights)."""
     # `XVLAPolicy` needs transformers even with Florence-2 stubbed; the base test tier doesn't have it.
     pytest.importorskip("transformers")
     from torch import nn
@@ -118,7 +118,7 @@ def test_policy_forward_masks_padded_steps(monkeypatch: pytest.MonkeyPatch) -> N
         OBS_STATE: torch.randn(2, 4),
         OBS_LANGUAGE_TOKENS: torch.zeros(2, 3, dtype=torch.long),
         ACTION: actions,
-        f"{ACTION}_is_pad": is_pad,
+        f"pad.time.{ACTION}": is_pad,
     }
     loss, _ = policy.forward(batch)
 

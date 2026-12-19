@@ -423,8 +423,8 @@ class XVLAPolicy(PreTrainedPolicy):
         return actions
 
     def _prepare_action_is_pad(self, batch: dict[str, Tensor]) -> Tensor | None:
-        """``action_is_pad`` aligned with ``_prepare_action_targets``: steps it pads are padding too."""
-        is_pad = batch.get(f"{ACTION}_is_pad")
+        """``pad.time.action`` aligned with ``_prepare_action_targets``: steps it pads are padding too."""
+        is_pad = batch.get(f"pad.time.{ACTION}")
         if is_pad is None:
             return None
         is_pad = is_pad.bool()
