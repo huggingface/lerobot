@@ -14,6 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
+
 import numpy as np
 import pytest
 
@@ -22,6 +24,7 @@ pytest.importorskip("jsonlines", reason="jsonlines is required (install lerobot[
 
 import pyarrow.parquet as pq
 from datasets import Array3D, Dataset, Features, Image, Value
+from PIL import Image as PILImage
 
 from lerobot.datasets.utils import DEFAULT_DATA_PATH
 from lerobot.scripts.convert_dataset_v21_to_v30 import concat_data_files
@@ -65,3 +68,43 @@ def test_concat_data_files_keeps_image_columns(tmp_path):
     out = Dataset.from_parquet(str(tmp_path / "v30" / DEFAULT_DATA_PATH.format(chunk_index=0, file_index=0)))
     assert isinstance(out.features["observation.image"], Image)
     assert [np.asarray(row["observation.image"])[0, 0, 0] for row in out] == [0, 100]
+
+
+def test_concat_data_files_casts_raw_images_alongside_arraynd(tmp_path):
+    features = Features(
+        {
+            "flag": Array3D(shape=(3, 1, 1), dtype="bool"),
+            "observation.image": {"bytes": Value("binary"), "path": Value("string")},
+            "episode_index": Value("int64"),
+        }
+    )
+    paths = []
+    expected_flags = []
+    for ep in range(2):
+        pixels = np.full((4, 4, 3), 30 + 100 * ep, dtype=np.uint8)
+        encoded = io.BytesIO()
+        PILImage.fromarray(pixels).save(encoded, format="PNG")
+        flag = np.zeros((3, 1, 1), dtype=bool)
+        flag[ep] = True
+        expected_flags.append(flag)
+        path = tmp_path / f"episode_{ep:06d}.parquet"
+        Dataset.from_dict(
+            {
+                "flag": [flag],
+                "observation.image": [{"bytes": encoded.getvalue(), "path": None}],
+                "episode_index": [ep],
+            },
+            features=features,
+        ).to_parquet(path)
+        paths.append(path)
+    concat_data_files(paths, tmp_path / "v30", chunk_idx=0, file_idx=0, image_keys=["observation.image"])
+    output_path = tmp_path / "v30" / DEFAULT_DATA_PATH.format(chunk_index=0, file_index=0)
+    out = Dataset.from_parquet(str(output_path))
+    assert isinstance(out.features["observation.image"], Image)
+    assert out.features["flag"] == features["flag"]
+    assert out["episode_index"] == [0, 1]
+    for ep, row in enumerate(out):
+        np.testing.assert_array_equal(row["flag"], expected_flags[ep])
+        np.testing.assert_array_equal(
+            np.asarray(row["observation.image"]), np.full((4, 4, 3), 30 + 100 * ep, dtype=np.uint8)
+        )
