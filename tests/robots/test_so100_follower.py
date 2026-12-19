@@ -162,3 +162,37 @@ def test_configure_writes_position_pid_coefficients():
     bus_mock.write.assert_any_call("P_Coefficient", "shoulder_pan", 32)
     bus_mock.write.assert_any_call("I_Coefficient", "shoulder_pan", 1)
     bus_mock.write.assert_any_call("D_Coefficient", "shoulder_pan", 16)
+
+
+def test_get_observation_eye_hand_sync(follower):
+    # With eye_hand_sync=True, use read_latest_with_timestamp to get the frame and its capture timestamp.
+    cam = MagicMock(name="CameraMock")
+    cam.height, cam.width = 480, 640
+    cam.read_latest_with_timestamp.return_value = ("frame", 12345.0)
+    follower.cameras = {"wrist": cam}
+    follower.config.eye_hand_sync = True
+    follower.connect()
+
+    obs = follower.get_observation()
+
+    cam.read_latest_with_timestamp.assert_called_once()
+    cam.read_latest.assert_not_called()
+    assert "wrist" in obs
+    # The paired joint angles are still present in the observation.
+    expected_state_keys = {f"{m}.pos" for m in follower.bus.motors}
+    assert expected_state_keys <= set(obs)
+
+
+def test_get_observation_default_no_sync(follower):
+    # Default (eye_hand_sync=False) keeps the original read_latest path without timestamp pairing.
+    cam = MagicMock(name="CameraMock")
+    cam.height, cam.width = 480, 640
+    cam.read_latest.return_value = "frame"
+    follower.cameras = {"wrist": cam}
+    follower.connect()
+
+    obs = follower.get_observation()
+
+    cam.read_latest.assert_called_once()
+    cam.read_latest_with_timestamp.assert_not_called()
+    assert "wrist" in obs
