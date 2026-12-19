@@ -15,7 +15,7 @@
 # limitations under the License.
 import contextlib
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
@@ -25,8 +25,9 @@ import torch.utils
 from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.errors import RevisionNotFoundError
 
-from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig, RGBEncoderConfig
-from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE
+from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig, RGBEncoderConfig, is_depth_map
+from lerobot.transforms import DatasetTransform, DatasetTransformPipeline
+from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE, LANGUAGE_COLUMNS
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
@@ -46,6 +47,20 @@ from .utils import (
 from .video_utils import StreamingVideoEncoder
 
 logger = logging.getLogger(__name__)
+
+
+def _build_transform_pipeline(
+    transforms: Sequence[DatasetTransform] | DatasetTransformPipeline | None,
+    features: dict[str, dict[str, Any]],
+) -> DatasetTransformPipeline | None:
+    if transforms is None:
+        return None
+    pipeline = (
+        transforms
+        if isinstance(transforms, DatasetTransformPipeline)
+        else DatasetTransformPipeline(transforms, features)
+    )
+    return pipeline if pipeline else None
 
 
 class LeRobotDataset(torch.utils.data.Dataset):
@@ -71,6 +86,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
         *,
+        transforms: Sequence[DatasetTransform] | DatasetTransformPipeline | None = None,
         repo_type: Literal["dataset", "bucket"] = "dataset",
         token: str | bool | None = None,
         video_decoder_cache_size: int | None = None,
@@ -291,6 +307,16 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self.revision = self.meta.revision
         self.meta.rescale_depth_stats(self._depth_output_unit)
 
+        _has_write_params = streaming_encoding or batch_encoding_size != 1
+        self._transform_pipeline = _build_transform_pipeline(transforms, self.meta.features)
+        if self._transform_pipeline is not None and _has_write_params:
+            raise ValueError("`transforms` cannot be combined with write-mode parameters.")
+        self._stats = (
+            self._transform_pipeline.transform_stats(self.meta.stats)
+            if self._transform_pipeline is not None
+            else None
+        )
+
         if episodes is not None and any(
             episode >= self.meta.total_episodes or episode < 0 for episode in episodes
         ):
@@ -370,8 +396,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             self._download(download_videos, token=token)
             reader.load_and_activate()
 
-        # Detect write-mode params for backward compatibility
-        _has_write_params = streaming_encoding or batch_encoding_size != 1
+        # Handle deprecated write-mode params for backward compatibility
         if _has_write_params:
             import warnings
 
@@ -499,9 +524,36 @@ class LeRobotDataset(torch.utils.data.Dataset):
         return self.reader.num_episodes
 
     @property
+    def transforms(self) -> list[DatasetTransform]:
+        """Ordered list of sample transforms applied on read."""
+        return list(self._transform_pipeline.transforms) if self._transform_pipeline is not None else []
+
+    @property
     def features(self) -> dict[str, dict]:
         """Feature specification dict mapping feature names to their type/shape metadata."""
-        return self.meta.features
+        return (
+            self._transform_pipeline.features if self._transform_pipeline is not None else self.meta.features
+        )
+
+    @property
+    def stats(self) -> dict[str, dict] | None:
+        """Dataset normalization statistics after transforms."""
+        return self._stats if self._transform_pipeline is not None else self.meta.stats
+
+    @property
+    def camera_keys(self) -> list[str]:
+        """Keys to access visual modalities stored as videos or images."""
+        return [key for key, ft in self.features.items() if ft["dtype"] in ("video", "image")]
+
+    @property
+    def depth_keys(self) -> list[str]:
+        """Keys to access depth-map modalities stored as videos or images."""
+        return [key for key, ft in self.features.items() if is_depth_map(ft)]
+
+    @property
+    def has_language_columns(self) -> bool:
+        """Whether any semantic language column is present in the dataset features."""
+        return any(col in self.features for col in LANGUAGE_COLUMNS)
 
     @property
     def hf_dataset(self) -> datasets.Dataset:
@@ -629,10 +681,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if isinstance(idx, slice):
             return [self[item_idx] for item_idx in range(*idx.indices(len(self)))]
 
-        return self._ensure_reader().get_item(idx)
+        item = self._ensure_reader().get_item(idx)
+        return self._transform_pipeline(item) if self._transform_pipeline is not None else item
 
     def __getitems__(self, indices: list[int]) -> list[dict]:
-        return self._ensure_reader().get_items(list(indices))
+        items = self._ensure_reader().get_items(list(indices))
+        if self._transform_pipeline is None:
+            return items
+        return [self._transform_pipeline(item) for item in items]
 
     def select_columns(self, column_names: str | list[str]):
         """Select specific columns from the underlying dataset.
@@ -907,6 +963,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.revision = None
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
+        obj._transform_pipeline = None
+        obj._stats = None
         obj.delta_timestamps = None
         obj.episodes = None
         obj._video_backend = video_backend if video_backend is not None else get_safe_default_video_backend()
@@ -1025,6 +1083,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._requested_root = Path(root)
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
+        obj._transform_pipeline = None
+        obj._stats = None
         obj.delta_timestamps = None
         obj.episodes = None
         obj._video_backend = video_backend if video_backend else get_safe_default_video_backend()

@@ -18,7 +18,7 @@ import io
 import os
 import warnings
 from collections import deque
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
@@ -30,7 +30,7 @@ import datasets
 import numpy as np
 import torch
 
-from lerobot.configs import DEFAULT_DEPTH_UNIT, StreamingSamplingStrategy
+from lerobot.configs import DEFAULT_DEPTH_UNIT, StreamingSamplingStrategy, is_depth_map
 from lerobot.streaming import (
     EpisodeByteCache,
     EpisodeParquetReader,
@@ -38,6 +38,7 @@ from lerobot.streaming import (
     ExactCoveragePool,
     StorageLocation,
 )
+from lerobot.transforms import DatasetTransform, DatasetTransformPipeline
 from lerobot.utils.constants import HF_LEROBOT_HOME, LANGUAGE_COLUMNS, PAD_TIME
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
@@ -68,6 +69,20 @@ from .video_utils import (
 
 # Seed used when the caller gives none (for example when `lerobot-train` runs with `--seed=null`).
 DEFAULT_STREAMING_SEED = 42
+
+
+def _build_transform_pipeline(
+    transforms: Sequence[DatasetTransform] | DatasetTransformPipeline | None,
+    features: dict[str, dict[str, Any]],
+) -> DatasetTransformPipeline | None:
+    if transforms is None:
+        return None
+    pipeline = (
+        transforms
+        if isinstance(transforms, DatasetTransformPipeline)
+        else DatasetTransformPipeline(transforms, features)
+    )
+    return pipeline if pipeline else None
 
 
 @dataclass(frozen=True)
@@ -206,6 +221,8 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
     # Set in __init__; class defaults keep partially built instances (tests) on the one-worker path.
     _worker_pool_size: int | None = None
     _explicit_decoder_cache_size: int | None = None
+    _transform_pipeline: DatasetTransformPipeline | None = None
+    _stats: dict[str, dict[str, Any]] | None = None
     # Logical worker offset of DataLoader worker 0 for the current iterator (see `_worker_share`).
     _worker_rotation = 0
 
@@ -234,6 +251,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         byte_budget_gb: float = 8.0,
         repeat: bool = False,
         *,
+        transforms: Sequence[DatasetTransform] | DatasetTransformPipeline | None = None,
         repo_type: Literal["dataset", "bucket"] = "dataset",
         token: str | bool | None = None,
         decode_threads: int = 2,
@@ -405,6 +423,12 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self.root = self.meta.root
         self.revision = self.meta.revision
         self.meta.rescale_depth_stats(self._depth_output_unit)
+        self._transform_pipeline = _build_transform_pipeline(transforms, self.meta.features)
+        self._stats = (
+            self._transform_pipeline.transform_stats(self.meta.stats)
+            if self._transform_pipeline is not None
+            else None
+        )
         # Check version
         check_version_compatibility(self.repo_id, self.meta._version, CODEBASE_VERSION)
         self.video_decoder_cache_size = (
@@ -478,6 +502,38 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
     def depth_output_unit(self) -> str:
         """Physical unit (``"m"`` or ``"mm"``) depth maps are returned in on read."""
         return self._depth_output_unit
+
+    @property
+    def transforms(self) -> list[DatasetTransform]:
+        """Ordered list of sample transforms applied on read."""
+        return list(self._transform_pipeline.transforms) if self._transform_pipeline is not None else []
+
+    @property
+    def features(self) -> dict[str, dict]:
+        """Feature specification dict mapping feature names to their type/shape metadata."""
+        return (
+            self._transform_pipeline.features if self._transform_pipeline is not None else self.meta.features
+        )
+
+    @property
+    def stats(self) -> dict[str, dict] | None:
+        """Dataset normalization statistics after transforms."""
+        return self._stats if self._transform_pipeline is not None else self.meta.stats
+
+    @property
+    def camera_keys(self) -> list[str]:
+        """Keys to access visual modalities stored as videos or images."""
+        return [key for key, ft in self.features.items() if ft["dtype"] in ("video", "image")]
+
+    @property
+    def depth_keys(self) -> list[str]:
+        """Keys to access depth-map modalities stored as videos or images."""
+        return [key for key, ft in self.features.items() if is_depth_map(ft)]
+
+    @property
+    def has_language_columns(self) -> bool:
+        """Whether any semantic language column is present in the dataset features."""
+        return any(col in self.features for col in LANGUAGE_COLUMNS)
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         """Yield rank-local samples for one coverage epoch, or repeat when configured."""
@@ -601,13 +657,16 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 frame_index: int,
             ) -> dict[str, Any]:
                 """Assemble a planned sample after its episode table is ready."""
-                return self._make_episode_item(
+                item = self._make_episode_item(
                     episode_future.result(),
                     episode_index,
                     frame_index,
                     video_cache=video_cache,
                     apply_transforms=not transform_on_consumer,
                 )
+                if not transform_on_consumer and self._transform_pipeline is not None:
+                    item = self._transform_pipeline(item)
+                return item
 
             def update_frontier() -> None:
                 """Release drained episodes and schedule newly admitted or prefetched episodes."""
@@ -670,6 +729,8 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 item = decoded_futures.popleft().result()
                 if transform_on_consumer:
                     self._apply_image_transforms(item)
+                    if self._transform_pipeline is not None:
+                        item = self._transform_pipeline(item)
                 self._state_offset += 1
                 yield item
             self._active_epoch = epoch + 1 if self.shuffle else 0

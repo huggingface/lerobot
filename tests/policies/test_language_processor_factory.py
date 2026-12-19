@@ -101,7 +101,10 @@ def _run_training_until_processors(monkeypatch, cfg, stats, *, main_process=Fals
     monkeypatch.setattr(
         trainer,
         "make_train_eval_datasets",
-        lambda _: (SimpleNamespace(meta=SimpleNamespace(stats=stats)), None),
+        lambda _: (
+            SimpleNamespace(meta=SimpleNamespace(stats=stats), features={}, stats=stats),
+            None,
+        ),
     )
     monkeypatch.setattr(trainer, "make_policy", lambda **kwargs: SimpleNamespace(config=cfg.policy))
     pipelines = []

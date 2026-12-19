@@ -267,6 +267,8 @@ def make_policy(
     rename_map: dict[str, str] | None = None,
     defer_weight_load: bool = False,
     pretrained_path: str | Path | None = None,
+    ds_features: dict[str, dict] | None = None,
+    ds_stats: dict[str, dict] | None = None,
 ) -> PreTrainedPolicy:
     """
     Instantiate a policy model.
@@ -294,6 +296,10 @@ def make_policy(
         pretrained_path (str | Path | None): Load the weights (or PEFT adapter) from here instead
             of `cfg.pretrained_path`, which keeps naming the model the policy was fine-tuned from
             once the policy is built. Used when resuming from a checkpoint.
+        ds_features (dict[str, dict] | None): Optional post-transform dataset feature metadata.
+            When provided, overrides `ds_meta.features` for feature resolution and policy metadata.
+        ds_stats (dict[str, dict] | None): Optional post-transform dataset normalization statistics.
+            When provided, overrides `ds_meta.stats`.
 
     Returns:
         PreTrainedPolicy: An instantiated and device-placed policy model.
@@ -303,7 +309,7 @@ def make_policy(
         NotImplementedError: If attempting to use an unsupported policy-backend combination
             (e.g., VQBeT with 'mps').
     """
-    if bool(ds_meta) == bool(env_cfg):
+    if (bool(ds_meta) or ds_features is not None) == bool(env_cfg):
         raise ValueError("Either one of a dataset metadata or a sim env must be provided.")
 
     # NOTE: Currently, if you try to run vqbet with mps backend, you'll get this error.
@@ -327,8 +333,11 @@ def make_policy(
         cfg.pretrained_path = Path(pretrained_path)
 
     kwargs: dict[str, Any] = {}
-    if ds_meta is not None:
-        features = dataset_to_policy_features(ds_meta.features)
+    resolved_ds_features = (
+        ds_features if ds_features is not None else (ds_meta.features if ds_meta is not None else None)
+    )
+    if resolved_ds_features is not None:
+        features = dataset_to_policy_features(resolved_ds_features)
     else:
         if not cfg.pretrained_path:
             logging.warning(
@@ -343,17 +352,17 @@ def make_policy(
     if rename_map:
         features = rename_keys(features, rename_map)
 
-    if ds_meta is not None or not cfg.output_features:
+    if resolved_ds_features is not None or not cfg.output_features:
         cfg.output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}
     if not cfg.input_features:
         cfg.input_features = {key: ft for key, ft in features.items() if key not in cfg.output_features}
 
     # Store action feature names for relative_exclude_joints support
-    if ds_meta is not None and hasattr(cfg, "action_feature_names"):
+    if resolved_ds_features is not None and hasattr(cfg, "action_feature_names"):
         raw_action_feature = next(
             (
                 feature
-                for raw_key, feature in ds_meta.features.items()
+                for raw_key, feature in resolved_ds_features.items()
                 if (rename_map or {}).get(raw_key, raw_key) == ACTION
             ),
             None,
@@ -366,19 +375,22 @@ def make_policy(
             ):
                 action_names = [name for group in action_names.values() for name in group]
             cfg.action_feature_names = list(action_names)
-    if ds_meta is not None:
+    if resolved_ds_features is not None:
         set_dataset_feature_metadata = getattr(cfg, "set_dataset_feature_metadata", None)
         if callable(set_dataset_feature_metadata):
-            ds_feature = ds_meta.features
+            ds_feature = resolved_ds_features
             if rename_map:  # use the policy-side (renamed) keys
-                ds_feature = rename_keys(ds_meta.features, rename_map)
+                ds_feature = rename_keys(resolved_ds_features, rename_map)
             set_dataset_feature_metadata(ds_feature)
+    if ds_meta is not None:
         cfg._runtime_dataset_meta = ds_meta
 
     kwargs["config"] = cfg
 
     # Pass dataset_stats to the policy if available (needed for some policies like SARM)
-    if ds_meta is not None and hasattr(ds_meta, "stats"):
+    if ds_stats is not None:
+        kwargs["dataset_stats"] = ds_stats
+    elif ds_meta is not None and hasattr(ds_meta, "stats"):
         kwargs["dataset_stats"] = ds_meta.stats
 
     if ds_meta is not None:

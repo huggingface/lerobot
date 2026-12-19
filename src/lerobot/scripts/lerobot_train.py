@@ -64,7 +64,6 @@ from lerobot.configs.train import CheckpointFormat, TrainPipelineConfig
 from lerobot.datasets import (
     EpisodeAwareSampler,
     LeRobotDataset,
-    MultiLeRobotDataset,
     StreamingLeRobotDataset,
     compute_sampler_state,
     make_train_eval_datasets,
@@ -122,7 +121,7 @@ def _make_eval_envs(env_cfg: EnvConfig, eval_cfg: EvalConfig) -> Iterator[dict[s
 
 def _make_image_augmentation(
     cfg: TrainPipelineConfig,
-    dataset: LeRobotDataset | MultiLeRobotDataset,
+    dataset: LeRobotDataset | StreamingLeRobotDataset,
     device: torch.device,
     process_index: int,
 ) -> ImageAugmentationProcessorStep | None:
@@ -143,7 +142,7 @@ def _make_image_augmentation(
             "image_transforms.backend='gpu' augments on the device, but the dataset already carries "
             "image_transforms that run in the DataLoader workers. Use one or the other."
         )
-    image_keys = [key for key in dataset.meta.camera_keys if key not in dataset.meta.depth_keys]
+    image_keys = [key for key in dataset.camera_keys if key not in dataset.depth_keys]
     return ImageAugmentationProcessorStep(
         config=image_transforms,
         image_keys=image_keys,
@@ -442,7 +441,7 @@ def make_dataloaders(
     # Only swap in the language-aware collate when the dataset actually
     # declares language columns; otherwise stay on PyTorch's default
     # collate so non-language training runs are unaffected.
-    collate_fn = lerobot_collate_fn if dataset.meta.has_language_columns else None
+    collate_fn = lerobot_collate_fn if dataset.has_language_columns else None
     dataloader = torch.utils.data.DataLoader(
         dataset,
         num_workers=train_num_workers if cfg.dataset.streaming else cfg.num_workers,
@@ -501,7 +500,7 @@ def make_dataloaders(
                 selected.extend(frames.tolist())
             eval_ds = torch.utils.data.Subset(eval_ds, selected)
 
-        eval_collate_fn = lerobot_collate_fn if dataset.meta.has_language_columns else None
+        eval_collate_fn = lerobot_collate_fn if dataset.has_language_columns else None
         eval_dataloader = torch.utils.data.DataLoader(
             eval_ds,
             batch_size=cfg.batch_size,
@@ -603,7 +602,7 @@ def train(cfg: TrainPipelineConfig) -> None:
         policy = make_reward_model(
             cfg=active_cfg,
             pretrained_path=resume_pretrained_dir,
-            dataset_stats=dataset.meta.stats,
+            dataset_stats=dataset.stats,
             dataset_meta=dataset.meta,
         )
         if not policy.is_trainable:
@@ -617,6 +616,8 @@ def train(cfg: TrainPipelineConfig) -> None:
         policy = make_policy(
             cfg=active_cfg,
             ds_meta=dataset.meta,
+            ds_features=dataset.features,
+            ds_stats=dataset.stats,
             rename_map=cfg.rename_map,
             defer_weight_load=defer_weight_load,
             pretrained_path=resume_pretrained_dir,
@@ -651,7 +652,7 @@ def train(cfg: TrainPipelineConfig) -> None:
         processor_pretrained_path = None
 
     processor_kwargs = ProcessorConfigKwargs()
-    processor_dataset_stats = rename_stats(dataset.meta.stats, cfg.rename_map)
+    processor_dataset_stats = rename_stats(dataset.stats, cfg.rename_map)
     if (processor_pretrained_path and not cfg.resume) or not processor_pretrained_path:
         processor_kwargs["dataset_stats"] = processor_dataset_stats
     if cfg.is_reward_model_training:
@@ -851,7 +852,7 @@ def train(cfg: TrainPipelineConfig) -> None:
         train_tracker.dataloading_s = preprocessing_start - step_start
         if image_augmentation is not None:
             batch = image_augmentation.observation(batch)
-        batch = _preprocess_dataset_batch(batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor)
+        batch = _preprocess_dataset_batch(batch, dataset.camera_keys, cfg.rename_map, preprocessor)
         train_tracker.preprocessing_s = time.perf_counter() - preprocessing_start
 
         train_tracker, _ = update_policy(
@@ -907,7 +908,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             with torch.no_grad(), accelerator.autocast():
                 for eval_batch in eval_dataloader:
                     eval_batch = _preprocess_dataset_batch(
-                        eval_batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor
+                        eval_batch, dataset.camera_keys, cfg.rename_map, preprocessor
                     )
                     loss, _ = policy(eval_batch)  # __call__, so FSDP2 forward hooks run
                     eval_loss_sum += loss.item()

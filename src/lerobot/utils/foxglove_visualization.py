@@ -572,11 +572,11 @@ def serve_foxglove_dataset_playback(
     if n_frames == 0:
         raise ValueError("Cannot visualize an empty episode.")
     first_ns, last_ns = times_ns[0], times_ns[-1]
-    camera_keys = list(dataset.meta.camera_keys)
+    camera_keys = list(dataset.camera_keys)
     # Dataset-wide q01/q99 depth bounds (fallback min/max) used to normalize depth to [0, 1].
     depth_ranges: dict[str, tuple[float, float]] = {}
-    for key in dataset.meta.depth_keys:
-        stats = (dataset.meta.stats or {}).get(key)
+    for key in dataset.depth_keys:
+        stats = (dataset.stats or {}).get(key)
         if not stats:
             continue
         lo = stats["q01"] if "q01" in stats else stats["min"]
@@ -584,8 +584,8 @@ def serve_foxglove_dataset_playback(
         depth_ranges[key] = (float(np.asarray(lo).item()), float(np.asarray(hi).item()))
     # Per-dimension series labels from the dataset metadata (e.g. joint names), computed once.
     scalar_labels = {
-        OBS_STATE: _feature_dim_names(dataset.meta.features.get(OBS_STATE)),
-        ACTION: _feature_dim_names(dataset.meta.features.get(ACTION)),
+        OBS_STATE: _feature_dim_names(dataset.features.get(OBS_STATE)),
+        ACTION: _feature_dim_names(dataset.features.get(ACTION)),
     }
     # Local channel cache so the playback server is self-contained and doesn't touch the live-stream cache.
     channels: dict = {}

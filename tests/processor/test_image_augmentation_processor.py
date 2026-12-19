@@ -143,10 +143,12 @@ def _train_cfg(backend: str = "gpu", seed: int | None = 1000):
 
 
 def _dataset(image_transforms=None):
-    meta = SimpleNamespace(
-        camera_keys=[CAM_A, CAM_B, "observation.images.depth"], depth_keys=["observation.images.depth"]
+    camera_keys = [CAM_A, CAM_B, "observation.images.depth"]
+    depth_keys = ["observation.images.depth"]
+    meta = SimpleNamespace(camera_keys=camera_keys, depth_keys=depth_keys)
+    return SimpleNamespace(
+        meta=meta, camera_keys=camera_keys, depth_keys=depth_keys, image_transforms=image_transforms
     )
-    return SimpleNamespace(meta=meta, image_transforms=image_transforms)
 
 
 @pytest.mark.dataset
@@ -220,9 +222,13 @@ def test_trainer_path_keeps_unprefixed_camera_keys_and_custom_columns(cpu_genera
     pytest.importorskip("datasets")  # the trainer and the dataset factory need the [dataset] extra
     from lerobot.scripts.lerobot_train import _make_image_augmentation
 
-    meta = SimpleNamespace(camera_keys=["image", CAM_A], depth_keys=[])
+    camera_keys = ["image", CAM_A]
+    meta = SimpleNamespace(camera_keys=camera_keys, depth_keys=[])
     step = _make_image_augmentation(
-        _train_cfg(), SimpleNamespace(meta=meta, image_transforms=None), torch.device("cuda"), 0
+        _train_cfg(),
+        SimpleNamespace(meta=meta, camera_keys=camera_keys, depth_keys=[], image_transforms=None),
+        torch.device("cuda"),
+        0,
     )
     step._device = None  # keep the frames on the CPU runner; the device move is covered elsewhere
     batch = {

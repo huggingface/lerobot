@@ -199,6 +199,7 @@ def test_dataloaders_filter_boundaries_without_consuming_policy_rng(
     class Dataset(torch.utils.data.Dataset):
         episodes = [0]
         absolute_to_relative_idx = None
+        has_language_columns = False
         meta = SimpleNamespace(
             episodes={"dataset_from_index": [0], "dataset_to_index": [frames]},
             has_language_columns=False,
@@ -241,6 +242,7 @@ def test_dataloaders_filter_boundaries_without_consuming_policy_rng(
 @pytest.mark.parametrize(("num_workers", "expected"), [(0, 0), (1, 1), (4, 4), (16, 8)])
 def test_streaming_dataloader_uses_num_workers_capped_by_rank_episodes(num_workers, expected):
     class Dataset(torch.utils.data.IterableDataset):
+        has_language_columns = False
         meta = SimpleNamespace(has_language_columns=False)
 
         def set_data_parallel_shard(self, rank, world_size):
@@ -278,6 +280,7 @@ def test_streaming_dataloader_uses_num_workers_capped_by_rank_episodes(num_worke
 @pytest.mark.skipif(not (_datasets_available and _av_available), reason="requires datasets")
 def test_streaming_dataloader_receives_the_trainers_data_parallel_rank():
     class StreamingDataset(torch.utils.data.IterableDataset):
+        has_language_columns = False
         meta = SimpleNamespace(has_language_columns=False)
         set_data_parallel_shard = MagicMock()
         num_episodes_for_rank = MagicMock(return_value=1)

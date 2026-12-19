@@ -15,12 +15,13 @@
 # limitations under the License.
 import logging
 import math
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
 import torch
 
 from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
-from lerobot.transforms import ImageTransforms
+from lerobot.transforms import DatasetTransform, DatasetTransformPipeline, ImageTransforms
 from lerobot.utils.constants import ACTION, IMAGENET_STATS, OBS_IMAGE, OBS_PREFIX, OBS_STATE, REWARD
 
 from .dataset_metadata import LeRobotDatasetMetadata
@@ -179,6 +180,7 @@ def _make_single_dataset(
     *,
     episodes: list[int] | None,
     image_transforms: ImageTransforms | None,
+    transforms: Sequence[DatasetTransform] | DatasetTransformPipeline | None = None,
     seed: int = DEFAULT_STREAMING_SEED,
     num_workers: int = 0,
 ) -> LeRobotDataset | StreamingLeRobotDataset:
@@ -196,6 +198,7 @@ def _make_single_dataset(
             return_uint8=True,
             depth_output_unit=dataset_cfg.depth_output_unit,
             tolerance_s=dataset_cfg.tolerance_s,
+            transforms=transforms,
             repo_type=dataset_cfg.repo_type,
             video_decoder_cache_size=dataset_cfg.video_decoder_cache_size,
             storage_options=dataset_cfg.storage_options,
@@ -230,17 +233,18 @@ def _make_single_dataset(
             native_http_subranges=dataset_cfg.streaming_native_http_subranges,
             sidecar_lock_timeout_s=dataset_cfg.streaming_sidecar_lock_timeout_s,
             repeat=True,
+            transforms=transforms,
             repo_type=repo_type,
             subfolder=dataset_cfg.subfolder,
         )
 
-    if dataset_cfg.use_imagenet_stats:
-        for key in dataset.meta.camera_keys:
-            if key in dataset.meta.depth_keys:
+    if dataset_cfg.use_imagenet_stats and dataset.stats is not None:
+        for key in dataset.camera_keys:
+            if key in dataset.depth_keys:
                 continue  # Exclude depth keys from ImageNet stats
-            dataset.meta.stats.setdefault(key, {})
+            dataset.stats.setdefault(key, {})
             for stats_type, stats in IMAGENET_STATS.items():
-                dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
+                dataset.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
 
     return dataset
 
@@ -256,6 +260,9 @@ def make_train_eval_datasets(
     seed = cfg.seed if cfg.seed is not None else DEFAULT_STREAMING_SEED
     ds_meta = _load_metadata(cfg.dataset)
     delta_timestamps = resolve_delta_timestamps(cfg.trainable_config, ds_meta, cfg.rename_map)
+    pipeline = (
+        DatasetTransformPipeline(cfg.dataset.transforms, ds_meta.features) if cfg.dataset.transforms else None
+    )
     episodes = resolve_episode_indices(
         cfg.dataset.episodes, ds_meta.total_episodes, cfg.dataset.exclude_episodes
     )
@@ -274,6 +281,7 @@ def make_train_eval_datasets(
         delta_timestamps,
         episodes=train_episodes,
         image_transforms=train_image_transforms,
+        transforms=pipeline,
         seed=seed,
         num_workers=cfg.num_workers,
     )
@@ -289,5 +297,6 @@ def make_train_eval_datasets(
         delta_timestamps,
         episodes=eval_episodes,
         image_transforms=None,
+        transforms=pipeline,
     )
     return train_dataset, cast(LeRobotDataset, eval_dataset)
