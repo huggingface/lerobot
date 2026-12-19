@@ -380,12 +380,12 @@ class Flux3Policy(PreTrainedPolicy):
 
     @staticmethod
     def _valid_windows(batch: dict[str, Any], batch_size: int, device: torch.device) -> Tensor:
-        """Windows that reach past the episode end carry ``*_is_pad`` flags; those samples are excluded."""
+        """Windows that reach past the episode end carry ``pad.time.*`` flags; those samples are excluded."""
         keep = torch.ones(batch_size, dtype=torch.bool, device=device)
         for key, value in batch.items():
             if (
                 isinstance(key, str)
-                and key.endswith("_is_pad")
+                and key.startswith("pad.time.")
                 and isinstance(value, Tensor)
                 and value.dtype == torch.bool
                 and value.ndim >= 1

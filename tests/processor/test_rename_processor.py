@@ -65,29 +65,29 @@ def test_basic_renaming():
     assert processed_obs["unchanged_key"] == "keep_me"
 
 
-def test_renaming_preserves_temporal_padding_suffixes():
+def test_renaming_preserves_temporal_padding_keys():
     processor = RenameObservationsProcessorStep(rename_map={"image": "observation.images.camera1"})
     transition = create_transition(
         observation={
             "image": torch.zeros(1),
-            "image_is_pad": torch.ones(1, dtype=torch.bool),
             "image_padding_mask": torch.ones(1, dtype=torch.bool),
-        }
+        },
+        complementary_data={"pad.time.image": torch.ones(1, dtype=torch.bool)},
     )
 
-    processed = processor(transition)[TransitionKey.OBSERVATION]
+    processed = processor(transition)
 
-    assert set(processed) == {
+    assert set(processed[TransitionKey.OBSERVATION]) == {
         "observation.images.camera1",
-        "observation.images.camera1_is_pad",
         "observation.images.camera1_padding_mask",
     }
+    assert set(processed[TransitionKey.COMPLEMENTARY_DATA]) == {"pad.time.observation.images.camera1"}
 
 
 def test_raw_batch_keys_are_renamed_before_transition_grouping():
     batch = {
         "image": torch.zeros(1),
-        "image_is_pad": torch.ones(1, dtype=torch.bool),
+        "pad.time.image": torch.ones(1, dtype=torch.bool),
         "actions": torch.zeros(1),
     }
 
@@ -98,7 +98,7 @@ def test_raw_batch_keys_are_renamed_before_transition_grouping():
 
     assert set(renamed) == {
         "observation.images.camera1",
-        "observation.images.camera1_is_pad",
+        "pad.time.observation.images.camera1",
         "action",
     }
 
@@ -543,7 +543,9 @@ def test_rename_stats_basic():
         rename_keys,
         rename_batch_keys,
         rename_stats,
-        lambda data, rename_map: RenameObservationsProcessorStep(rename_map).observation(data),
+        lambda data, rename_map: RenameObservationsProcessorStep(rename_map)(
+            create_transition(observation=data)
+        )[TransitionKey.OBSERVATION],
         lambda data, rename_map: RenameObservationsProcessorStep(rename_map).transform_features(
             {PipelineFeatureType.OBSERVATION: data}
         )[PipelineFeatureType.OBSERVATION],
@@ -553,8 +555,8 @@ def test_rename_onto_an_existing_key(rename):
     data = {ACTION: {"dim": 8}, "action.cartesian": {"dim": 7}}
     with pytest.raises(ValueError, match=r"Both 'action' and 'action.cartesian' are named 'action'"):
         rename(data, {"action.cartesian": ACTION})
-    with pytest.raises(ValueError, match=r"'action_is_pad'"):
-        rename({"action_is_pad": {}, "action.cartesian_is_pad": {}}, {"action.cartesian": ACTION})
+    with pytest.raises(ValueError, match=r"'pad.time.action'"):
+        rename({"pad.time.action": {}, "pad.time.action.cartesian": {}}, {"action.cartesian": ACTION})
     # Renaming the existing key out of the way resolves the collision.
     assert rename(data, {"action.cartesian": ACTION, ACTION: "action.joint"}) == {
         "action.joint": {"dim": 8},
