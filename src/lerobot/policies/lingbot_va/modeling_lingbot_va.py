@@ -365,7 +365,7 @@ class LingBotVAPolicy(PreTrainedPolicy):
         b = act.shape[0]
         used = cfg.used_action_channel_ids
         apf, fc = cfg.action_per_frame, cfg.frame_chunk_size
-        is_pad = batch.get(f"{ACTION}_is_pad")
+        is_pad = batch.get(f"pad.time.{ACTION}")
         valid = (
             ~torch.as_tensor(is_pad, dtype=torch.bool, device=device)
             if is_pad is not None

@@ -170,7 +170,7 @@ def test_training_actions_lead_into_their_latent_frame() -> None:
     steps = cfg.chunk_size
     action = torch.arange(steps, dtype=torch.float32)[None, :, None].repeat(1, 1, 2)  # action[t] = t
     is_pad = torch.arange(steps)[None] >= 10  # the episode ends after action 9
-    batch = {ACTION: action, f"{ACTION}_is_pad": is_pad, "task": ["x"]}
+    batch = {ACTION: action, f"pad.time.{ACTION}": is_pad, "task": ["x"]}
 
     _, actions, actions_mask, _, actions_loss_mask = policy._build_training_streams(batch)
 
