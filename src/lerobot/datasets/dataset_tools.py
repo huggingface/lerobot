@@ -1583,14 +1583,27 @@ def _copy_data_without_images(
     dst_meta: LeRobotDatasetMetadata,
     episode_indices: list[int],
     img_keys: list[str],
-) -> None:
-    """Copy data files without image columns.
+) -> dict[int, dict]:
+    """Copy data files without image columns, reindexing episodes in selection order.
+
+    Rows are written in the order episodes appear in ``episode_indices`` (the same
+    order used for video encoding and for the episode metadata), with
+    ``episode_index`` remapped to each episode's position in that list and the
+    global ``index`` column reassigned sequentially. Episodes are packed whole
+    into data files that roll over at ``dst_meta.data_files_size_in_mb``
+    (estimated from the in-memory size of the buffered rows), mirroring how
+    :class:`~lerobot.datasets.dataset_writer.DatasetWriter` lays out data files.
 
     Args:
         src_dataset: Source dataset
         dst_meta: Destination metadata
-        episode_indices: Episodes to include
+        episode_indices: Episodes to include, in output order
         img_keys: Image keys to remove
+
+    Returns:
+        Mapping of new episode index to its data metadata (``data/chunk_index``,
+        ``data/file_index``, ``dataset_from_index``, ``dataset_to_index``),
+        derived from the rows actually written.
     """
     from .utils import DATA_DIR
 
@@ -1600,13 +1613,16 @@ def _copy_data_without_images(
     if not parquet_files:
         raise ValueError(f"No parquet files found in {data_dir}")
 
+    episode_mapping = {old_idx: new_idx for new_idx, old_idx in enumerate(episode_indices)}
     episode_set = set(episode_indices)
 
+    # Collect the rows of each selected episode, preserving their in-episode order.
+    rows_by_episode: dict[int, list[pd.DataFrame]] = {ep_idx: [] for ep_idx in episode_indices}
     for src_path in tqdm(parquet_files, desc="Processing data files"):
         df = pd.read_parquet(src_path).reset_index(drop=True)
 
         # Filter to only include selected episodes
-        df = df[df["episode_index"].isin(episode_set)].copy()
+        df = df[df["episode_index"].isin(episode_set)]
 
         if len(df) == 0:
             continue
@@ -1616,17 +1632,52 @@ def _copy_data_without_images(
         if columns_to_drop:
             df = df.drop(columns=columns_to_drop)
 
-        # Get chunk and file indices from path
-        relative_path = src_path.relative_to(src_dataset.root)
-        chunk_dir = relative_path.parts[1]
-        file_name = relative_path.parts[2]
-        chunk_idx = int(chunk_dir.split("-")[1])
-        file_idx = int(file_name.split("-")[1].split(".")[0])
+        for ep_idx, ep_df in df.groupby("episode_index", sort=False):
+            rows_by_episode[int(ep_idx)].append(ep_df)
 
-        # Write to destination without pandas index
-        dst_path = dst_meta.root / f"data/chunk-{chunk_idx:03d}/file-{file_idx:03d}.parquet"
+    # Write the episodes in selection order, packing whole episodes into files.
+    episode_data_metadata: dict[int, dict] = {}
+    global_index = 0
+    chunk_idx, file_idx = 0, 0
+    buffered_frames: list[pd.DataFrame] = []
+    buffered_size_mb = 0.0
+
+    def flush_buffer() -> None:
+        if not buffered_frames:
+            return
+        dst_path = dst_meta.root / DEFAULT_DATA_PATH.format(chunk_index=chunk_idx, file_index=file_idx)
         dst_path.parent.mkdir(parents=True, exist_ok=True)
-        df.to_parquet(dst_path, index=False)
+        pd.concat(buffered_frames, ignore_index=True).to_parquet(dst_path, index=False)
+        buffered_frames.clear()
+
+    for old_idx in episode_indices:
+        new_idx = episode_mapping[old_idx]
+        parts = rows_by_episode[old_idx]
+        ep_df = pd.concat(parts, ignore_index=True) if parts else None
+        ep_num_frames = len(ep_df) if ep_df is not None else 0
+        ep_size_mb = ep_df.memory_usage(deep=True).sum() / BYTES_PER_MIB if ep_df is not None else 0.0
+
+        if buffered_frames and buffered_size_mb + ep_size_mb >= dst_meta.data_files_size_in_mb:
+            flush_buffer()
+            chunk_idx, file_idx = update_chunk_file_indices(chunk_idx, file_idx, dst_meta.chunks_size)
+            buffered_size_mb = 0.0
+
+        episode_data_metadata[new_idx] = {
+            "data/chunk_index": chunk_idx,
+            "data/file_index": file_idx,
+            "dataset_from_index": global_index,
+            "dataset_to_index": global_index + ep_num_frames,
+        }
+        if ep_df is not None:
+            ep_df = ep_df.copy()
+            ep_df["episode_index"] = new_idx
+            ep_df["index"] = range(global_index, global_index + ep_num_frames)
+            buffered_frames.append(ep_df)
+            buffered_size_mb += ep_size_mb
+        global_index += ep_num_frames
+
+    flush_buffer()
+    return episode_data_metadata
 
 
 # Video conversion constants
@@ -2003,14 +2054,17 @@ def convert_image_to_video_dataset(
     fps = int(dataset.fps)
 
     try:
-        # Build episode metadata entries first
+        # Build episode metadata entries first. Output episodes are renumbered by
+        # their position in episode_indices: the converted dataset's episode 0 is
+        # episode_indices[0], and so on.
+        episode_mapping = {old_idx: new_idx for new_idx, old_idx in enumerate(episode_indices)}
         logger.info("Building episode metadata...")
         cumulative_frame_idx = 0
         for ep_idx in episode_indices:
             src_episode = dataset.meta.episodes[ep_idx]
             ep_length = src_episode["length"]
             ep_meta = {
-                "episode_index": ep_idx,
+                "episode_index": episode_mapping[ep_idx],
                 "length": ep_length,
                 "dataset_from_index": cumulative_frame_idx,
                 "dataset_to_index": cumulative_frame_idx + ep_length,
@@ -2104,8 +2158,12 @@ def convert_image_to_video_dataset(
                 chunk_idx, file_idx = update_chunk_file_indices(chunk_idx, file_idx, new_meta.chunks_size)
                 cumulative_timestamp = 0.0
 
-        # Copy and transform data files (removing image columns)
-        _copy_data_without_images(dataset, new_meta, episode_indices, img_keys)
+        # Copy and transform data files (removing image columns). Rows are written
+        # in selection order with renumbered episode indices, so take the data file
+        # locations and row bounds from the rows actually written.
+        episode_data_metadata = _copy_data_without_images(dataset, new_meta, episode_indices, img_keys)
+        for ep_idx, ep_meta in all_episode_metadata.items():
+            ep_meta.update(episode_data_metadata[episode_mapping[ep_idx]])
 
         # Save episode metadata
         episodes_df = pd.DataFrame(list(all_episode_metadata.values()))
