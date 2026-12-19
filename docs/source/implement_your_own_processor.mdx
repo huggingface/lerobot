@@ -216,7 +216,7 @@ processor = PolicyProcessorPipeline.from_pretrained(
     config_filename="policy_preprocessor.json",  # The policy's saved preprocessor
     overrides={
         "normalizer_processor": {"stats": new_stats},     # Inject your robot's statistics
-        "device_processor": {"device": "cuda:0"},         # registry name for registered steps
+        "device_processor": {"device": "cpu"},            # Override the saved CUDA device
         "rename_observations_processor": {"rename_map": robot_key_map}, # Map your robot's observation keys
         # ...
     },
