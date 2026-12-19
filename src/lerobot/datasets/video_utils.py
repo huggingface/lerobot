@@ -24,7 +24,7 @@ import tempfile
 import threading
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -169,6 +169,113 @@ def decode_video_frames(
         raise ValueError(f"Unsupported video backend: {backend}")
 
 
+def _pyav_decode_range(
+    container: av.container.InputContainer,
+    stream: av.video.stream.VideoStream,
+    first_ts: float,
+    last_ts: float,
+    is_depth: bool,
+    log_loaded_timestamps: bool,
+) -> tuple[list[torch.Tensor], list[float]]:
+    """Seek to the keyframe at or before ``first_ts`` and decode forward until ``last_ts``.
+
+    ``container.seek(offset, stream=stream)`` expects the offset in the stream's time_base units.
+    ``backward=True`` lands on the nearest keyframe at or before the target. Seeking also flushes
+    the stream's decoder, so a reused container starts from a clean state. See:
+    https://pyav.basswood-io.com/docs/stable/api/container.html#av.container.InputContainer.seek
+    """
+    loaded_frames: list[torch.Tensor] = []
+    loaded_ts: list[float] = []
+    # Seek to the nearest keyframe at or before `first_ts` with a 1 frame margin
+    container.seek(round(first_ts / stream.time_base) - 1, backward=True, any_frame=False, stream=stream)
+    for frame in container.decode(stream):
+        if frame.pts is None:
+            continue
+        current_ts = float(frame.pts * stream.time_base)
+        if log_loaded_timestamps:
+            logger.info(f"frame loaded at timestamp={current_ts:.4f}")
+        if is_depth:
+            arr = frame.to_ndarray(format="gray12le")  # (H, W) uint12
+            loaded_frames.append(torch.from_numpy(arr).unsqueeze(0).contiguous())
+        else:
+            arr = frame.to_ndarray(format="rgb24")  # (H, W, 3)
+            # Convert to CHW uint8 to match torchcodec's output layout.
+            loaded_frames.append(torch.from_numpy(arr).permute(2, 0, 1).contiguous())
+        loaded_ts.append(current_ts)
+        if current_ts >= last_ts:
+            break
+    return loaded_frames, loaded_ts
+
+
+# Packets demuxed at most while measuring a video's keyframe interval.
+_PYAV_KEYFRAME_PROBE_PACKETS = 512
+
+
+def _pyav_keyframe_gap_frames(
+    container: av.container.InputContainer, stream: av.video.stream.VideoStream
+) -> float:
+    """Smallest spacing, in frames, between the first few keyframes of the video.
+
+    Returns `inf` when fewer than two keyframes are found within `_PYAV_KEYFRAME_PROBE_PACKETS`
+    packets, so the caller decodes everything as one cluster.
+    """
+    fps = float(stream.average_rate)
+    container.seek(0, backward=True, any_frame=False, stream=stream)
+    keyframe_indices: list[int] = []
+    for i, packet in enumerate(container.demux(stream)):
+        if packet.is_keyframe and packet.pts is not None:
+            keyframe_indices.append(round(float(packet.pts * stream.time_base) * fps))
+            if len(keyframe_indices) >= 3:
+                break
+        if i >= _PYAV_KEYFRAME_PROBE_PACKETS:
+            break
+    gap = min((b - a for a, b in zip(keyframe_indices, keyframe_indices[1:], strict=False)), default=0)
+    return float(gap) if gap >= 1 else float("inf")
+
+
+def _pyav_decode_clusters(
+    container: av.container.InputContainer,
+    stream: av.video.stream.VideoStream,
+    timestamps: list[float],
+    is_depth: bool,
+    log_loaded_timestamps: bool,
+    entry: "_DecoderEntry | None" = None,
+) -> tuple[list[torch.Tensor], list[float]]:
+    """Decode the frames around ``timestamps``, seeking once per keyframe-local cluster.
+
+    A batch of far-apart timestamps (e.g. every item of a training batch that lives in the same
+    file) is split into clusters wherever two consecutive requested frames are more than a keyframe
+    interval apart. Each cluster gets its own seek, so the frames between clusters are never
+    decoded. Contiguous requests stay a single cluster and skip the keyframe probe.
+    """
+    sorted_ts = sorted(timestamps)
+    fps = float(stream.average_rate)
+    frame_indices = [round(ts * fps) for ts in sorted_ts]
+    gap_frames = float("inf")
+    if any(b - a > 1 for a, b in zip(frame_indices, frame_indices[1:], strict=False)):
+        if entry is not None and entry.keyframe_gap is not None:
+            gap_frames = entry.keyframe_gap
+        else:
+            gap_frames = _pyav_keyframe_gap_frames(container, stream)
+            if entry is not None:
+                entry.keyframe_gap = gap_frames
+
+    loaded_frames: list[torch.Tensor] = []
+    loaded_ts: list[float] = []
+    start = 0
+    while start < len(sorted_ts):
+        end = start + 1
+        while end < len(sorted_ts) and frame_indices[end] - frame_indices[end - 1] <= gap_frames:
+            end += 1
+        frames, frame_ts = _pyav_decode_range(
+            container, stream, sorted_ts[start], sorted_ts[end - 1], is_depth, log_loaded_timestamps
+        )
+        loaded_frames.extend(frames)
+        loaded_ts.extend(frame_ts)
+        start = end
+    return loaded_frames, loaded_ts
+
+
 def decode_video_frames_pyav(
     video_path: Path | str | BinaryIO,
     timestamps: list[float],
@@ -176,6 +283,7 @@ def decode_video_frames_pyav(
     log_loaded_timestamps: bool = False,
     return_uint8: bool = False,
     is_depth: bool = False,
+    decoder_cache: "VideoDecoderCache | None" = None,
 ) -> torch.Tensor:
     """Loads frames associated to the requested timestamps of a video using PyAV.
 
@@ -185,70 +293,54 @@ def decode_video_frames_pyav(
     accurate seek.
 
     PyAV doesn't support accurate seek: we seek to the nearest preceding keyframe and decode
-    forward until we have covered the requested timestamp range. The number of key frames in a
-    video can be adjusted at encoding time to trade off decoding speed against file size.
+    forward until we reach the requested frame. Far-apart timestamps (e.g. a whole training batch
+    read from one file) are split into keyframe-local clusters, each with its own seek, so the
+    frames between them are never decoded. The number of key frames in a video can be adjusted at
+    encoding time to trade off decoding speed against file size.
 
     Args:
-        video_path: Path to the video file, or a seekable binary file-like object
-            (supporting ``read``/``seek``) — e.g. a buffered remote source.
-        timestamps: List of timestamps (in seconds) to extract frames for.
-        tolerance_s: Allowed deviation in seconds between a queried timestamp and the closest
-            decoded frame.
-        log_loaded_timestamps: When True, log every decoded frame's timestamp at INFO level.
-        return_uint8: For RGB videos, if True return raw uint8 frames (C, H, W).
-            Otherwise, return float32 in [0, 1] range.
-        is_depth: Set to True if the video is a depth map (1 channel, uint12).
+        video_path (`Path | str | BinaryIO`):
+            Path to the video file, or a seekable binary file-like object (supporting `read`/`seek`),
+            e.g. a buffered remote source.
+        timestamps (`list[float]`):
+            Timestamps (in seconds) to extract frames for.
+        tolerance_s (`float`):
+            Allowed deviation in seconds between a queried timestamp and the closest decoded frame.
+        log_loaded_timestamps (`bool`, *optional*, defaults to `False`):
+            When `True`, log every decoded frame's timestamp at INFO level.
+        return_uint8 (`bool`, *optional*, defaults to `False`):
+            For RGB videos, return raw uint8 frames (C, H, W) instead of float32 in [0, 1].
+        is_depth (`bool`, *optional*, defaults to `False`):
+            Set to `True` if the video is a depth map (1 channel, uint12).
+        decoder_cache ([`VideoDecoderCache`], *optional*):
+            Cache of open decoders reused across calls. Defaults to the module-level cache. Only
+            path inputs are cached; file-like inputs are always opened and closed by this call.
 
     Returns:
-        torch.Tensor of shape (len(timestamps), C, H, W).
+        `torch.Tensor`: Frames of shape (len(timestamps), C, H, W).
     """
     # TODO(rcadene): also load audio stream at the same time
     if isinstance(video_path, (str, Path)):
         video_path = str(video_path)
-    # else: a file-like object (e.g. a buffered remote source) passes to av.open as-is.
-
-    # set the first and last requested timestamps
-    # Note: previous timestamps are usually loaded, since we need to access the previous key frame
-    first_ts = min(timestamps)
-    last_ts = max(timestamps)
-
-    loaded_frames: list[torch.Tensor] = []
-    loaded_ts: list[float] = []
-
-    # Seek + decode. `container.seek(offset)` with no `stream` argument expects the offset in
-    # av.time_base units (microseconds). `backward=True` lands us on the nearest keyframe at or
-    # before `first_ts`, so we can then decode forward until we cover `last_ts`. See:
-    # https://pyav.basswood-io.com/docs/stable/api/container.html#av.container.InputContainer.seek
-    with av.open(video_path) as container:
-        stream = container.streams.video[0]
-        # Seek to the nearest keyframe at or before `first_ts` with a 1 frame margin
-        container.seek(
-            round(first_ts / stream.time_base) - 1,
-            backward=True,
-            any_frame=False,
-            stream=stream,
-        )
-
-        for frame in container.decode(stream):
-            if frame.pts is None:
-                continue
-            current_ts = float(frame.pts * stream.time_base)
-            if log_loaded_timestamps:
-                logger.info(f"frame loaded at timestamp={current_ts:.4f}")
-            if is_depth:
-                arr = frame.to_ndarray(format="gray12le")  # (H, W) uint12
-                loaded_frames.append(torch.from_numpy(arr).unsqueeze(0).contiguous())
-            else:
-                arr = frame.to_ndarray(format="rgb24")  # (H, W, 3)
-                # Convert to CHW uint8 to match torchcodec's output layout.
-                loaded_frames.append(torch.from_numpy(arr).permute(2, 0, 1).contiguous())
-            loaded_ts.append(current_ts)
-            if current_ts >= last_ts:
-                break
+        if decoder_cache is None:
+            decoder_cache = _default_decoder_cache
+        with decoder_cache.acquire(video_path, "pyav") as entry:
+            container = entry.decoder
+            loaded_frames, loaded_ts = _pyav_decode_clusters(
+                container, container.streams.video[0], timestamps, is_depth, log_loaded_timestamps, entry
+            )
+    else:
+        # A file-like object (e.g. a buffered remote source) passes to av.open as-is and is never
+        # cached: it has no stable key and its read position belongs to the caller.
+        with av.open(video_path) as container:
+            loaded_frames, loaded_ts = _pyav_decode_clusters(
+                container, container.streams.video[0], timestamps, is_depth, log_loaded_timestamps
+            )
 
     if not loaded_frames:
         raise FrameTimestampError(
-            f"No frames could be decoded from {video_path} in the timestamp range [{first_ts}, {last_ts}]."
+            f"No frames could be decoded from {video_path} in the timestamp range "
+            f"[{min(timestamps)}, {max(timestamps)}]."
         )
 
     # float64: hour-scale timestamps quantize past tolerance_s in float32.
@@ -290,7 +382,7 @@ def decode_video_frames_pyav(
 
 
 DEFAULT_DECODER_CACHE_SIZE = 100
-"""Default LRU capacity for :class:`VideoDecoderCache`.
+"""Default LRU capacity for [`VideoDecoderCache`].
 
 Sized to comfortably hold a small rolling window of episodes worth of decoders
 (typical recipes: 2-4 cameras per episode × tens of episodes in flight) while
@@ -314,26 +406,86 @@ def _default_max_cache_size() -> int | None:
         raise ValueError(
             f"LEROBOT_VIDEO_DECODER_CACHE_SIZE must be an integer, 'none', or '-1'; got {raw!r}"
         ) from e
-    if value <= 0:
-        raise ValueError(f"LEROBOT_VIDEO_DECODER_CACHE_SIZE must be positive; got {value}")
+    if value < 0:
+        raise ValueError(f"LEROBOT_VIDEO_DECODER_CACHE_SIZE must be >= 0; got {value}")
     return value
 
 
-class VideoDecoderCache:
-    """Thread-safe LRU cache for torchcodec ``VideoDecoder`` instances.
+class _DecoderEntry:
+    """One open decoder, the handle to close with it, the lock serializing its use, and its pins."""
 
-    Cached entries hold a ``VideoDecoder`` plus the open ``fsspec`` file handle
-    backing it. When the cache is full and a new path is requested, the
-    least-recently-used entry is evicted and its file handle is closed. This
-    bounds host-RAM growth when iterating over datasets with many distinct
-    video files (otherwise each ``DataLoader`` worker pins every decoder it has
-    ever opened until the process exits).
+    __slots__ = ("decoder", "handle", "lock", "pins", "evicted", "keyframe_gap")
+
+    def __init__(self, decoder: Any, handle: Any):
+        self.decoder = decoder
+        self.handle = handle  # closed on eviction; for PyAV, the container itself
+        self.lock = Lock()
+        self.pins = 0
+        self.evicted = False
+        self.keyframe_gap: float | None = None  # PyAV only, see _pyav_decode_clusters
+
+
+def _open_torchcodec_decoder(video_path: str) -> _DecoderEntry:
+    if importlib.util.find_spec("torchcodec"):
+        from torchcodec.decoders import VideoDecoder
+    else:
+        raise ImportError(
+            "'torchcodec' is required but not installed. "
+            "Install it with: pip install 'lerobot[dataset]' (or uv pip install 'lerobot[dataset]')"
+        )
+    file_handle = fsspec.open(video_path).__enter__()
+    try:
+        decoder = VideoDecoder(file_handle, seek_mode="approximate")
+    except Exception:
+        file_handle.close()
+        raise
+    return _DecoderEntry(decoder, file_handle)
+
+
+def _open_pyav_decoder(video_path: str) -> _DecoderEntry:
+    container = av.open(video_path)
+    try:
+        # Single-threaded: DataLoader workers already provide the parallelism, FFmpeg's own threads
+        # would multiply across cached containers, and closing a frame-threaded decoder can hang.
+        container.streams.video[0].codec_context.thread_count = 1
+    except Exception:
+        container.close()
+        raise
+    return _DecoderEntry(container, container)
+
+
+_DECODER_OPENERS: dict[str, Callable[[str], _DecoderEntry]] = {
+    "torchcodec": _open_torchcodec_decoder,
+    "pyav": _open_pyav_decoder,
+}
+
+
+class VideoDecoderCache:
+    """Thread-safe LRU cache of open video decoders, keyed by backend and video path.
+
+    Holds torchcodec `VideoDecoder`s (with the `fsspec` file handle backing each one) and PyAV
+    input containers. Opening a decoder costs about as much as decoding the frames a training sample
+    needs, so reusing it saves most of a decode call. Reuse is safe because every decode starts with
+    a seek. When the cache is full, the least-recently-used entry is evicted and its file closed,
+    which bounds host-RAM growth on datasets with many video files.
+
+    Concurrency rules, which together rule out deadlocks:
+
+    * The cache lock is only held to look up, open, insert and unlink entries, never while decoding
+      and never while waiting for an entry's lock.
+    * [`~VideoDecoderCache.acquire`] holds an entry's lock for the whole decode, so two threads
+      never use the same decoder at once.
+    * An acquired entry is pinned. Eviction unlinks it, and it is closed by whoever releases the
+      last pin, so a file is never closed under a running decode.
+
+    The cache is per process. A forked child drops the entries it inherited instead of sharing file
+    offsets with its parent.
 
     Args:
-        max_size: Maximum number of decoders to retain. ``None`` disables
-            eviction and restores legacy unbounded behaviour. Defaults to the
-            value of ``LEROBOT_VIDEO_DECODER_CACHE_SIZE`` if set, otherwise
-            :data:`DEFAULT_DECODER_CACHE_SIZE`.
+        max_size (`int | None`, *optional*):
+            Maximum number of open decoders. `0` disables caching (every decode opens and closes its
+            own decoder), `None` is unbounded. Defaults to `LEROBOT_VIDEO_DECODER_CACHE_SIZE` if set,
+            otherwise [`DEFAULT_DECODER_CACHE_SIZE`].
     """
 
     _SENTINEL: ClassVar[object] = object()
@@ -342,65 +494,143 @@ class VideoDecoderCache:
         if max_size is VideoDecoderCache._SENTINEL:
             max_size = _default_max_cache_size()
         max_size = cast(int | None, max_size)
-        if max_size is not None and max_size <= 0:
-            raise ValueError(f"max_size must be positive or None; got {max_size}")
+        if max_size is not None and max_size < 0:
+            raise ValueError(f"max_size must be >= 0 or None; got {max_size}")
         self.max_size: int | None = max_size
-        self._cache: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, str], _DecoderEntry] = OrderedDict()
         self._lock = Lock()
+        self._pid = os.getpid()
+
+    @property
+    def enabled(self) -> bool:
+        """`False` when the cache was built with `max_size=0`."""
+        return self.max_size != 0
 
     def __contains__(self, video_path: object) -> bool:
-        with self._lock:
-            return str(video_path) in self._cache
-
-    def get_decoder(self, video_path: str):
-        """Get a cached decoder or create a new one, evicting LRU if at capacity."""
-        if importlib.util.find_spec("torchcodec"):
-            from torchcodec.decoders import VideoDecoder
-        else:
-            raise ImportError(
-                "'torchcodec' is required but not installed. "
-                "Install it with: pip install 'lerobot[dataset]' (or uv pip install 'lerobot[dataset]')"
-            )
-
         video_path = str(video_path)
-
         with self._lock:
-            entry = self._cache.get(video_path)
-            if entry is not None:
-                self._cache.move_to_end(video_path)
-                return entry[0]
-
-            file_handle = fsspec.open(video_path).__enter__()
-            try:
-                decoder = VideoDecoder(file_handle, seek_mode="approximate")
-            except Exception:
-                file_handle.close()
-                raise
-            self._cache[video_path] = (decoder, file_handle)
-
-            # Evict LRU entries until we are back under the cap. We close
-            # evicted file handles immediately; the associated ``VideoDecoder``
-            # is released to the GC when its last reference goes away.
-            if self.max_size is not None:
-                while len(self._cache) > self.max_size:
-                    _evicted_path, (_evicted_decoder, evicted_handle) = self._cache.popitem(last=False)
-                    with contextlib.suppress(Exception):
-                        evicted_handle.close()
-
-            return decoder
-
-    def clear(self):
-        """Clear the cache and close all file handles."""
-        with self._lock:
-            for _, file_handle in self._cache.values():
-                with contextlib.suppress(Exception):
-                    file_handle.close()
-            self._cache.clear()
+            return any(path == video_path for _, path in self._cache)
 
     def size(self) -> int:
         """Return the number of cached decoders."""
         with self._lock:
             return len(self._cache)
+
+    def get_decoder(self, video_path: str, backend: str = "torchcodec") -> Any:
+        """Get a cached decoder or create a new one, evicting LRU if at capacity.
+
+        The decoder is returned without exclusive use: it may be evicted, and its file closed, while
+        the caller still uses it. Prefer [`~VideoDecoderCache.acquire`].
+
+        Args:
+            video_path (`str`):
+                Path of the video file.
+            backend (`str`, *optional*, defaults to `"torchcodec"`):
+                `"torchcodec"` for a `VideoDecoder`, `"pyav"` for a PyAV input container.
+
+        Returns:
+            `Any`: The cached decoder.
+
+        Raises:
+            RuntimeError: If the cache is disabled (`max_size=0`).
+        """
+        if not self.enabled:
+            raise RuntimeError("VideoDecoderCache is disabled (max_size=0); use acquire()")
+        entry = self._checkout((backend, str(video_path)))
+        self._checkin(entry)
+        return entry.decoder
+
+    @contextlib.contextmanager
+    def acquire(self, video_path: str, backend: str = "torchcodec") -> Iterator[_DecoderEntry]:
+        """Yield the decoder entry for `video_path`, for this thread's exclusive use.
+
+        If the body raises, the decoder is discarded rather than reused, since its state is
+        unknown. When the cache is disabled, a fresh decoder is opened and closed around the body.
+
+        Args:
+            video_path (`str`):
+                Path of the video file.
+            backend (`str`, *optional*, defaults to `"torchcodec"`):
+                `"torchcodec"` or `"pyav"`.
+
+        Yields:
+            `_DecoderEntry`: The entry holding the open decoder.
+        """
+        video_path = str(video_path)
+        if not self.enabled:
+            entry = _DECODER_OPENERS[backend](video_path)
+            try:
+                yield entry
+            finally:
+                self._close([entry])
+            return
+        entry = self._checkout((backend, video_path))
+        failed = False
+        try:
+            with entry.lock:
+                yield entry
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self._checkin(entry, discard=failed)
+
+    def clear(self) -> None:
+        """Drop every entry; decoders not currently in use are closed immediately."""
+        with self._lock:
+            entries = list(self._cache.values())
+            self._cache.clear()
+            idle = []
+            for entry in entries:
+                entry.evicted = True
+                if entry.pins == 0:
+                    idle.append(entry)
+        self._close(idle)
+
+    @staticmethod
+    def _close(entries: list[_DecoderEntry]) -> None:
+        for entry in entries:
+            with contextlib.suppress(Exception):
+                entry.handle.close()
+
+    def _checkout(self, key: tuple[str, str]) -> _DecoderEntry:
+        """Return the pinned entry for `key`, opening it if needed."""
+        to_close: list[_DecoderEntry] = []
+        with self._lock:
+            if os.getpid() != self._pid:
+                # Forked child: the inherited decoders share file offsets with the parent.
+                self._cache = OrderedDict()
+                self._pid = os.getpid()
+            entry = self._cache.get(key)
+            if entry is None:
+                backend, video_path = key
+                entry = _DECODER_OPENERS[backend](video_path)
+                self._cache[key] = entry
+            else:
+                self._cache.move_to_end(key)
+            entry.pins += 1
+            if self.max_size is not None:
+                while len(self._cache) > self.max_size:
+                    _, evicted = self._cache.popitem(last=False)
+                    evicted.evicted = True
+                    if evicted.pins == 0:
+                        to_close.append(evicted)
+        self._close(to_close)
+        return entry
+
+    def _checkin(self, entry: _DecoderEntry, discard: bool = False) -> None:
+        """Release a pin; close the decoder if it was evicted (or discarded) and is now unused."""
+        with self._lock:
+            entry.pins -= 1
+            if discard and not entry.evicted:
+                for key, cached in self._cache.items():
+                    if cached is entry:
+                        del self._cache[key]
+                        break
+                entry.evicted = True
+            close_now = entry.evicted and entry.pins == 0
+        if close_now:
+            self._close([entry])
 
 
 class FrameTimestampError(ValueError):
@@ -441,17 +671,15 @@ def decode_video_frames_torchcodec(
         decoder_cache = _default_decoder_cache
 
     # Use cached decoder instead of creating new one each time
-    decoder = decoder_cache.get_decoder(str(video_path))
-
-    # get metadata for frame information
-    metadata = decoder.metadata
-    average_fps = metadata.average_fps
-    # convert timestamps to frame indices
-    frame_indices = [round(ts * average_fps) for ts in timestamps]
-    # retrieve frames based on indices: get_frames_at returns exactly one frame per
-    # requested index, in order, so frame i already corresponds to timestamps[i] --
-    # no nearest-match/re-stack needed (that redundant copy dominates decode overhead).
-    frames_batch = decoder.get_frames_at(indices=frame_indices)
+    with decoder_cache.acquire(str(video_path), "torchcodec") as entry:
+        decoder = entry.decoder
+        # convert timestamps to frame indices
+        average_fps = decoder.metadata.average_fps
+        frame_indices = [round(ts * average_fps) for ts in timestamps]
+        # retrieve frames based on indices: get_frames_at returns exactly one frame per
+        # requested index, in order, so frame i already corresponds to timestamps[i] --
+        # no nearest-match/re-stack needed (that redundant copy dominates decode overhead).
+        frames_batch = decoder.get_frames_at(indices=frame_indices)
     closest_frames = frames_batch.data
 
     # float64: hour-scale timestamps quantize past tolerance_s in float32.
