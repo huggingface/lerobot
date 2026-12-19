@@ -60,6 +60,8 @@ jobs:
   # This job runs pytests in isolated dependency tiers.
   # Each tier installs an extra and runs only the tests marked with it (`-m <extra>`, see TIER_MARKS
   # in tests/conftest.py); unmarked tests are marked `base`. Full Tests runs every mark at once.
+  # Tests run offline: tests marked `hub` are skipped here and run in Full Tests (`--hub`).
+  # Each tier writes its own coverage data file; the `coverage` job combines them.
   fast-pytest-tests:
     permissions:
       contents: read
@@ -69,7 +71,6 @@ jobs:
       MUJOCO_GL: egl
       HF_HOME: /mnt/cache/.cache/huggingface
       HF_LEROBOT_HOME: /mnt/cache/.cache/huggingface/lerobot
-      HF_USER_TOKEN: ${{ secrets.LEROBOT_HF_USER }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -99,21 +100,19 @@ jobs:
       - name: "Tier 1 — Install: base"
         run: uv sync --locked --extra test
 
-      - name: Login to Hugging Face
-        if: env.HF_USER_TOKEN != ''
-        run: |
-          uv run hf auth login --token "$HF_USER_TOKEN" --add-to-git-credential
-          uv run hf auth whoami
-
       - name: "Tier 1 — Test: base"
-        run: uv run pytest tests -vv --maxfail=10 -m base
+        run: uv run pytest tests -vv --maxfail=10 -m base --cov --cov-report=
+        env:
+          COVERAGE_FILE: .coverage.base
 
       # ── Tier 2: Dataset ──────────────────────────────────
       - name: "Tier 2 — Install: dataset"
         run: uv sync --locked --extra test --extra dataset
 
       - name: "Tier 2 — Test: dataset"
-        run: uv run pytest tests -vv --maxfail=10 -m dataset
+        run: uv run pytest tests -vv --maxfail=10 -m dataset --cov --cov-report=
+        env:
+          COVERAGE_FILE: .coverage.dataset
 
       # ── Tier 3: Hardware ─────────────────────────────────
       # Installed with dataset, as for lerobot-record, since hardware tests also need datasets.
@@ -121,11 +120,63 @@ jobs:
         run: uv sync --locked --extra test --extra dataset --extra hardware
 
       - name: "Tier 3 — Test: hardware"
-        run: uv run pytest tests -vv --maxfail=10 -m hardware
+        run: uv run pytest tests -vv --maxfail=10 -m hardware --cov --cov-report=
+        env:
+          COVERAGE_FILE: .coverage.hardware
 
       # ── Tier 4: Viz ──────────────────────────────────────
       - name: "Tier 4 — Install: viz"
         run: uv sync --locked --extra test --extra viz
 
       - name: "Tier 4 — Test: viz"
-        run: uv run pytest tests -vv --maxfail=10 -m viz
+        run: uv run pytest tests -vv --maxfail=10 -m viz --cov --cov-report=
+        env:
+          COVERAGE_FILE: .coverage.viz
+
+      - name: Upload coverage data
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: coverage-data
+          path: .coverage.*
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  # Combines the coverage of every tier and writes it to the job summary.
+  coverage:
+    permissions:
+      contents: read
+    name: Coverage
+    needs: [fast-pytest-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup uv and Python
+        uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990  # v8.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Download coverage data
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: coverage-data
+
+      # Any coverage 7.x reads the data files; this is the version uv.lock pins for the `test` extra.
+      - name: Combine coverage and write the summary
+        run: |
+          uvx "$COVERAGE" combine
+          {
+            echo "## Coverage (Fast Tests, all tiers): $(uvx "$COVERAGE" report --format=total)%"
+            echo
+            echo "<details><summary>Per file</summary>"
+            echo
+            uvx "$COVERAGE" report --format=markdown --skip-covered --sort=cover
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          COVERAGE: "coverage==7.18.0"
