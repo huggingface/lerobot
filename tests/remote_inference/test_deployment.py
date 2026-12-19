@@ -191,3 +191,52 @@ def test_native_loader_cannot_silently_replace_requested_slice(deployment, monke
         serving.load_deployment(
             replace(deployment, execution=replace(deployment.execution, n_action_steps=2))
         )
+
+
+@pytest.mark.parametrize(
+    "saved_value,override,expected", [(True, None, True), (True, False, False), (False, True, True)]
+)
+def test_compile_override_applies_before_load_and_preserves_pin(
+    deployment, monkeypatch, saved_value, override, expected
+):
+    from lerobot.policies.pi05.configuration_pi05 import PI05Config
+
+    act = tiny_config()
+    saved = PI05Config(
+        input_features=act.input_features,
+        output_features=act.output_features,
+        compile_model=saved_value,
+        chunk_size=8,
+        n_action_steps=3,
+        device="cpu",
+    )
+    monkeypatch.setattr(serving.PreTrainedConfig, "from_pretrained", lambda *args, **kwargs: saved)
+
+    loaded = []
+
+    def load_policy(path, config):
+        loaded.append(config.compile_model)
+        return ConformingPolicy(config)
+
+    monkeypatch.setattr(
+        serving, "get_policy_class", lambda name: SimpleNamespace(from_pretrained=load_policy)
+    )
+    monkeypatch.setattr(serving, "make_pre_post_processors", lambda **kwargs: processors(act))
+
+    requested = replace(deployment, model=replace(deployment.model, compile_model=override))
+    runner, identity = serving.load_deployment(requested)
+    assert runner.policy.config.compile_model is expected
+    assert saved.compile_model is saved_value
+    _, default_identity = serving.load_deployment(deployment)
+    assert identity == default_identity
+    assert loaded == [expected, saved_value]
+
+    shorter = replace(requested, execution=replace(requested.execution, n_action_steps=2))
+    _, shorter_identity = serving.load_deployment(shorter)
+    assert shorter_identity != identity
+
+
+def test_compile_override_rejected_for_unsupported_checkpoint(deployment, monkeypatch):
+    monkeypatch.setattr(serving, "get_policy_class", lambda name: pytest.fail("must not load policy"))
+    with pytest.raises(ValueError, match="no configurable compile_model"):
+        serving.load_deployment(replace(deployment, model=replace(deployment.model, compile_model=False)))
