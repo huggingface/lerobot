@@ -537,9 +537,22 @@ class TrainPipelineConfig(HubMixin):
                 if migrated_config is not None:
                     config, updated = migrated_config, True
             if updated:
+                # delete=False so Windows can reopen the file after this handle closes.
                 with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".json") as f:
                     json.dump(config, f)
                     config_file = f.name
+                    temp_config_file = f.name
+            else:
+                temp_config_file = None
+        else:
+            temp_config_file = None
 
-        with draccus.config_type("json"):
-            return draccus.parse(cls, config_file, args=cli_args)
+        try:
+            with draccus.config_type("json"):
+                return draccus.parse(cls, config_file, args=cli_args)
+        finally:
+            if temp_config_file is not None:
+                try:
+                    os.unlink(temp_config_file)
+                except OSError as exc:
+                    logging.warning("Failed to remove temporary train config %s: %s", temp_config_file, exc)
