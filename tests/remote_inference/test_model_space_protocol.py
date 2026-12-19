@@ -192,6 +192,31 @@ def test_plain_chunks_do_not_require_rtc_model_space_or_return_model_values(work
 
 
 @pytest.mark.parametrize("worker", [True], indirect=True)
+def test_plain_chunk_refill_with_queued_canonical_actions(worker):
+    """Regression: chunk-mode refill must not send canonical actions as model continuation."""
+    client = client_for(worker, mode="chunk", chunk_merge="append")
+    admit(client)
+    first = client.infer(action_request(mode=ExecutionMode.CHUNK))
+    # The executor queues canonical actions as the snapshot's model actions in
+    # chunk mode, since the server returns no model-space values there. With
+    # padded model width (6) vs canonical width (3), sending that snapshot as
+    # a model continuation used to fail with "Invalid continuation".
+    snapshot = QueueSnapshot(
+        generation=0,
+        cursor=3,
+        index=3,
+        model_actions=first.canonical_actions,
+        canonical_actions=first.canonical_actions,
+        provenance=(first.provenance,) * 3,
+    )
+    request = ChunkRequest(observation(), snapshot, uuid4().hex, 0, ExecutionMode.CHUNK, 0, time.monotonic())
+    second = client.infer(request)
+    assert second.canonical_actions.shape == (3, 3)
+    assert second.model_actions is None
+    client.close()
+
+
+@pytest.mark.parametrize("worker", [True], indirect=True)
 @pytest.mark.parametrize("space,width", [("model_actions", 3), ("canonical_actions", 6)])
 def test_reply_width_mismatch_is_rejected_by_client(worker, space, width):
     client = client_for(worker)

@@ -456,6 +456,13 @@ class RemoteClient:
         body = self._observation_body(request.observation)
         model_continuation = request.continuation.model_actions
         canonical_continuation = request.continuation.canonical_actions
+        if request.mode is ExecutionMode.CHUNK:
+            # Plain chunk prediction ignores continuation, and the queued
+            # snapshot only holds canonical-width actions in this mode (the
+            # server returns no model actions), so sending it as a
+            # model-space continuation fails width validation whenever the
+            # model and canonical widths differ. Cursor handling is separate.
+            model_continuation = canonical_continuation = None
         body.update(
             {
                 "delay": request.delay,
