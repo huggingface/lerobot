@@ -119,7 +119,20 @@ Human-in-the-loop data collection. Alternates between autonomous policy executio
 
 See the [Human-In-the-Loop Data Collection](./hil_data_collection) guide for a detailed walkthrough.
 
-**Corrections-only mode** (default): Only human correction windows are recorded. Each correction becomes one episode.
+Two flags select what is recorded and how episodes are delimited:
+
+| `--strategy.record_autonomous` | `--strategy.use_sentry_rotation` | Mode                                                                      |
+| ------------------------------ | -------------------------------- | ------------------------------------------------------------------------- |
+| `false` (default)              | `false` (default)                | [Corrections-only](#corrections-only-mode)                                |
+| `false`                        | `true`                           | Corrections-only. The rotation flag has no effect and a warning is logged |
+| `true`                         | `false` (default)                | [Episodic](#episodic-mode)                                                |
+| `true`                         | `true`                           | [Continuous](#continuous-mode)                                            |
+
+> **Behavior change:** `--strategy.record_autonomous=true` now selects episodic recording by default. Add `--strategy.use_sentry_rotation=true` to keep the previous continuous, size-rotated behavior.
+
+#### Corrections-only mode
+
+Default. Only human correction windows are recorded. Each correction becomes one episode.
 
 ```bash
 lerobot-rollout \
@@ -132,43 +145,109 @@ lerobot-rollout \
     --dataset.single_task="Fold the T-shirt"
 ```
 
-**Continuous recording mode** (`--strategy.record_autonomous=true`): Both autonomous and correction frames are recorded with time-based episode rotation (same as Sentry).
+#### Episodic mode
+
+> **Not the Episodic strategy.** This is a recording mode of the DAgger strategy (`--strategy.type=dagger`), with human-in-the-loop pause and correction. It is distinct from the [Episodic strategy](#episodic----strategytypeepisodic) (`--strategy.type=episodic`), which has no pause or correction controls.
+
+`--strategy.record_autonomous=true` (with the default `--strategy.use_sentry_rotation=false`). Records fixed-length episodes separated by a reset phase, the way the Episodic strategy below and `lerobot-record` do. Unlike Episodic, a human can pause the policy and correct it at any point, and the whole episode is recorded: autonomous frames are tagged `intervention=False` and correction frames `intervention=True`, instead of only the correction windows.
 
 ```bash
 lerobot-rollout \
     --strategy.type=dagger \
     --strategy.record_autonomous=true \
-    --strategy.num_episodes=50 \
     --policy.path=${HF_USER}/my_policy \
     --robot.type=so100_follower \
     --robot.port=/dev/ttyACM0 \
     --teleop.type=so101_leader \
     --teleop.port=/dev/ttyACM1 \
     --dataset.repo_id=${HF_USER}/rollout_dagger_data \
+    --dataset.num_episodes=20 \
+    --dataset.episode_time_s=30 \
+    --dataset.reset_time_s=10 \
     --dataset.single_task="Grasp the block"
 ```
 
+Each episode runs as follows:
+
+1. The policy drives the robot and every policy step is recorded.
+2. `Space` pauses the policy: the robot holds its position and nothing is recorded. `Tab` starts a correction: you drive with the leader arm and the frames are tagged as interventions. `Tab` stops the correction and `Space` resumes the policy. These are the same controls as in the other DAgger modes.
+3. The episode ends after `--dataset.episode_time_s` seconds, or earlier when you press `→`. The timer is wall-clock time, so time spent paused or correcting counts.
+4. The follower returns to its starting pose. An actuated leader arm is moved to match it, after a warning (see [handover pauses](#teleoperator-handover-pauses)).
+5. A reset phase of `--dataset.reset_time_s` seconds follows, during which the leader drives the follower so you can reset the scene. `→` ends it early.
+6. The episode is saved. The session ends after `--strategy.num_episodes` episodes (default: `--dataset.num_episodes`), or when you press `ESC`.
+
+Notes:
+
+- `←` discards the current episode and records it again. It works during the episode and during the reset phase, where it discards the episode just recorded.
+- The arrow keys are honored while the policy is running or paused. During a correction they are ignored and a message is logged: press `Tab` to stop the correction first.
+- `--duration` is ignored in this mode and a warning is logged. Each episode is limited by `--dataset.episode_time_s`, and the session by `--strategy.num_episodes`.
+- The dataset is pushed to the Hub once, at the end of the session, when `--dataset.push_to_hub=true`. `--strategy.upload_every_n_episodes` and the upload key do not apply.
+- Foot pedals have no arrow-key equivalent. With `--strategy.input_device=pedal`, episodes end only when `--dataset.episode_time_s` elapses.
+
+#### Continuous mode
+
+`--strategy.record_autonomous=true` with `--strategy.use_sentry_rotation=true`. Both autonomous and correction frames are recorded with time-based episode rotation (same as Sentry), and the dataset is pushed every `--strategy.upload_every_n_episodes` episodes. There is no reset phase. The session runs until you press `ESC` or `--duration` elapses.
+
+```bash
+lerobot-rollout \
+    --strategy.type=dagger \
+    --strategy.record_autonomous=true \
+    --strategy.use_sentry_rotation=true \
+    --policy.path=${HF_USER}/my_policy \
+    --robot.type=so100_follower \
+    --robot.port=/dev/ttyACM0 \
+    --teleop.type=so101_leader \
+    --teleop.port=/dev/ttyACM1 \
+    --dataset.repo_id=${HF_USER}/rollout_dagger_data \
+    --dataset.single_task="Grasp the block" \
+    --duration=3600
+```
+
+#### Teleoperator handover pauses
+
+With an actuated leader arm (one that accepts position feedback, such as the SO-101 leader), DAgger moves or releases the leader at phase transitions. It first logs a warning and waits 3 seconds so you can react. These pauses were added at users' request (see issue #4626).
+
+| Transition                                               | Warning                       | Then                                        |
+| -------------------------------------------------------- | ----------------------------- | ------------------------------------------- |
+| Policy → paused (with `--strategy.smooth_handover=true`) | Remove hands, clear the space | The leader moves to the follower's position |
+| Paused → correcting                                      | Hold the arm                  | The leader's torque is released: you drive  |
+| End of an episode (episodic mode)                        | Remove hands, clear the space | The leader moves to the starting pose       |
+
+- The pause is fixed at 3 seconds and is not configurable.
+- Non-actuated teleoperators are unaffected.
+- In episodic mode the leader is held with its torque on while the policy is driving, and whenever an episode ends, including in the middle of a correction. This keeps the arm from dropping onto the work surface.
+- These blocking waits are excluded from the [cadence statistics](#cadence-reporting).
+
+#### Controls
+
 **Keyboard controls** (default input device):
 
-| Key     | Action                                      |
-| ------- | ------------------------------------------- |
-| `Space` | Pause / resume policy execution             |
-| `Tab`   | Start / stop human correction               |
-| `Enter` | Push dataset to Hub (corrections-only mode) |
-| `ESC`   | Stop the session                            |
+| Key         | Action                                                                     |
+| ----------- | -------------------------------------------------------------------------- |
+| `Space`     | Pause / resume policy execution                                            |
+| `Tab`       | Start / stop human correction                                              |
+| `Enter`     | Push dataset to Hub (corrections-only mode)                                |
+| `→` (right) | Episodic mode: end the current episode early, or end the reset phase early |
+| `←` (left)  | Episodic mode: discard the current episode and record it again             |
+| `ESC`       | Stop the session                                                           |
 
-Foot pedal input is also supported via `--strategy.input_device=pedal`. Configure pedal codes with `--strategy.pedal.*` flags.
+The arrow keys can be rebound with `--strategy.keyboard.exit_early` and `--strategy.keyboard.rerecord_episode`. Foot pedal input is also supported via `--strategy.input_device=pedal`. Configure pedal codes with `--strategy.pedal.*` flags.
 
 Where the robot supports the rollout position hold, a pause refreshes the last position target actually applied by the driver, including its clipping and the gripper target. Before the first command, a validated measured pose supplies the target. This preserves the commanded position error instead of changing the target to the measured pose; the robot can finish settling toward that target while policy trajectory advancement stops. Validate loaded-arm and gripper behavior on the actual robot; this software hold does not guarantee retained grip or physical immobility.
 
-| Flag                                 | Description                                                                                                                                                    |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--strategy.num_episodes`            | Number of correction episodes to record (default: `--dataset.num_episodes`)                                                                                    |
-| `--strategy.record_autonomous`       | Record autonomous frames too (default: false)                                                                                                                  |
-| `--strategy.upload_every_n_episodes` | Push to Hub every N episodes (default: 5)                                                                                                                      |
-| `--strategy.input_device`            | Input device: `keyboard` or `pedal` (default: keyboard)                                                                                                        |
-| `--strategy.smooth_handover`         | Smoothly hand control over at pause / correction start (default: true). Disable for clutch-style teleops that re-reference at the current robot pose on engage |
-| `--teleop.type`                      | **Required.** Teleoperator type                                                                                                                                |
+| Flag                                   | Description                                                                                                                                                            |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --- |
+| `--strategy.num_episodes`              | Number of episodes to record: correction episodes (corrections-only) or full episodes (episodic). Default: `--dataset.num_episodes`. Not used by continuous mode       |
+| `--strategy.record_autonomous`         | Record autonomous frames too (default: false)                                                                                                                          |
+| `--strategy.use_sentry_rotation`       | With `record_autonomous=true`: `true` selects continuous mode, `false` selects episodic mode (default: false). Ignored, with a warning, when `record_autonomous=false` |
+| `--strategy.upload_every_n_episodes`   | Push to Hub every N episodes (default: 5). Continuous mode only                                                                                                        |
+| `--strategy.input_device`              | Input device: `keyboard` or `pedal` (default: keyboard)                                                                                                                |
+| `--strategy.smooth_handover`           | Smoothly hand control over at pause / correction start (default: true). Disable for clutch-style teleops that re-reference at the current robot pose on engage         |
+| `--strategy.keyboard.exit_early`       | Key that ends the episode or reset phase early (default: `right`). Episodic mode                                                                                       |
+| `--strategy.keyboard.rerecord_episode` | Key that discards and re-records the episode (default: `left`). Episodic mode                                                                                          |
+| `--dataset.episode_time_s`             | Duration of each episode in seconds. Episodic mode                                                                                                                     |
+| `--dataset.reset_time_s`               | Duration of the reset phase between episodes in seconds. Episodic mode                                                                                                 |
+| `--teleop.type`                        | **Required.** Teleoperator type                                                                                                                                        |     |
 
 ### Episodic (`--strategy.type=episodic`)
 
