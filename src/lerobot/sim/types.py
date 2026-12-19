@@ -45,8 +45,8 @@ class EnvDescriptor:
             Control rate.
         tasks (`dict[str, list[int]]`):
             Task IDs of each suite.
-        max_episode_steps (`int`):
-            Steps before an episode is truncated.
+        max_episode_steps (`float`):
+            Steps before an episode is truncated, `math.inf` if it never is.
         robot_type (`str`, *optional*, defaults to `""`):
             Body a sim robot records in its dataset.
         config (`dict[str, Any]`, *optional*):
@@ -60,7 +60,7 @@ class EnvDescriptor:
     control_mode: str
     fps: float
     tasks: dict[str, list[int]]
-    max_episode_steps: int
+    max_episode_steps: float
     robot_type: str = ""
     config: dict[str, Any] = field(default_factory=dict)
 
