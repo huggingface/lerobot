@@ -1,0 +1,188 @@
+# REKI
+
+**REKI** (*Registering Knowledge in VLAs*, [arXiv:2610.22178](https://arxiv.org/abs/2610.22178)) is a
+2.2B-parameter Vision-Language-Action model from Kyutai for cross-embodiment robot manipulation.
+
+## Architecture Overview
+
+REKI combines two components:
+
+1. **Vision-Language Backbone (`Qwen/Qwen3.5-2B`)**: Encodes multi-camera RGB images (with folded
+   single-frame `LinearPatchEmbed` and dedicated camera-role tokens preceding each
+   `<|vision_start|>` marker) together with a structured natural-language prompt describing the
+   embodiment, task instruction, control frequency (`fps`), and control mode.
+2. **Register-Memory DiT Action Expert (~0.2B, 10 layers, width 768)**: Denoises 1-second continuous
+   action chunks via conditional flow matching (`tau: 1 -> 0`, 10 Euler steps) while cross-attending
+   to the final-layer VLM hidden states and conditioning on per-embodiment proprioception through
+   zero-initialized AdaRMS (`RegisterAdaRMSNorm`). Each frame prepends 32 learnable **register
+   tokens** (`history_k=3`, spaced by `history_stride_s=1.0` s) that summarize the frame without
+   seeing noisy actions, so their keys and values are cached across chunks (`RegisterCache`) at
+   inference without rerunning past video frames through the VLM.
+
+### Released Checkpoints
+
+| Model ID | Upstream Source | Description | License |
+| --- | --- | --- | --- |
+| [`lerobot/reki-2b`](https://huggingface.co/lerobot/reki-2b) | [`kyutai/reki-2b`](https://huggingface.co/kyutai/reki-2b) | Cross-embodiment pretrained base model (for fine-tuning) | CC BY-NC-SA 4.0 |
+| [`lerobot/reki-2b-libero`](https://huggingface.co/lerobot/reki-2b-libero) | [`kyutai/reki-2b-libero`](https://huggingface.co/kyutai/reki-2b-libero) | Fine-tuned on LIBERO (10 Hz, 10-step chunks) | CC BY-NC-SA 4.0 |
+| [`lerobot/reki-2b-robotwin-clean`](https://huggingface.co/lerobot/reki-2b-robotwin-clean) | [`kyutai/reki-2b-robotwin-clean`](https://huggingface.co/kyutai/reki-2b-robotwin-clean) | Fine-tuned on RoboTwin 2.0 clean (15 Hz, 15-step chunks) | CC BY-NC-SA 4.0 |
+| [`lerobot/reki-2b-robotwin-cleanrand`](https://huggingface.co/lerobot/reki-2b-robotwin-cleanrand) | [`kyutai/reki-2b-robotwin-cleanrand`](https://huggingface.co/kyutai/reki-2b-robotwin-cleanrand) | Fine-tuned on RoboTwin 2.0 clean + domain-randomized | CC BY-NC-SA 4.0 |
+| [`lerobot/reki-2b-robocasa365`](https://huggingface.co/lerobot/reki-2b-robocasa365) | [`kyutai/reki-2b-robocasa365`](https://huggingface.co/kyutai/reki-2b-robocasa365) | Fine-tuned on RoboCasa365 (20 Hz, 20-step chunks) | CC BY-NC-SA 4.0 |
+
+## Installation
+
+Install LeRobot with the `reki` extra:
+
+```bash
+uv pip install -e ".[reki]"
+```
+
+<Tip>
+
+For fast GPU training and inference, install [`flash-linear-attention`](https://github.com/fla-org/flash-linear-attention) so Qwen3.5's 18 Gated-DeltaNet linear-attention layers use fused Triton kernels over packed sequences instead of Transformers' pure-PyTorch fallback:
+
+```bash
+uv pip install flash-linear-attention
+```
+
+</Tip>
+
+## Evaluating Pretrained Checkpoints
+
+To evaluate `lerobot/reki-2b-libero` on LIBERO (installing `lerobot[libero]` first):
+
+```bash
+lerobot-eval \
+  --policy.path=lerobot/reki-2b-libero \
+  --env.type=libero \
+  --env.task=libero_spatial,libero_object,libero_goal,libero_10 \
+  --env.observation_height=256 \
+  --env.observation_width=256 \
+  --eval.batch_size=1 \
+  --eval.n_episodes=50
+```
+
+## Fine-Tuning on Your Dataset
+
+Fine-tune from the cross-embodiment base checkpoint `lerobot/reki-2b` with `lerobot-train`. Pass
+`--policy.fps` matching your dataset's control frequency and set `--policy.chunk_size` to at least
+one register-memory stride (`round(history_stride_s * fps)`, typically 1 second of actions: `10` at
+10 Hz, `15` at 15 Hz, `30` at 30 Hz, `50` at 50 Hz); when `history_k > 1`, `n_action_steps`
+automatically defaults to and must equal `round(history_stride_s * fps)`.
+
+### Fine-Tuning on a Custom Robot Dataset
+
+```bash
+lerobot-train \
+  --policy.path=lerobot/reki-2b \
+  --policy.push_to_hub=false \
+  --dataset.repo_id=${HF_USER}/my_robot_dataset \
+  --dataset.image_transforms.enable=true \
+  --dataset.image_transforms.backend=gpu \
+  --dataset.image_transforms.tfs='{"jitter": {"type": "ColorJitter", "kwargs": {"brightness": 0.2, "contrast": 0.2, "saturation": 0.2}}}' \
+  --accelerator.mixed_precision=bf16 \
+  --policy.chunk_size=30 \
+  --policy.fps=30 \
+  --policy.robot_type=so101 \
+  --policy.control_mode="absolute joint" \
+  --ema.type=warmup \
+  --ema.inv_gamma=10.0 \
+  --ema.power=1.0 \
+  --ema.max_decay=0.999 \
+  --batch_size=16 \
+  --steps=15000 \
+  --output_dir=outputs/train/reki_so101
+```
+
+If your robot's state dimensionality differs from the 14 pretrained embodiment banks in
+`lerobot/reki-2b`, `RekiPolicy` automatically initializes a fresh state-MLP bank for your robot while
+preserving all pretrained VLM, action-expert, and zero-initialized AdaLN weights. If your dataset
+predates LeRobot v3.0 and lacks `[q01, q99]` quantile statistics in `meta/stats.json`, recompute
+them offline first with `lerobot-edit-dataset --repo_id <dataset> --operation.type recompute_stats`.
+When training with `--ema.type=warmup --ema.inv_gamma=10.0 --ema.power=1.0 --ema.max_decay=0.999`,
+pass the EMA checkpoint directory (`outputs/train/reki_so101/checkpoints/015000/pretrained_model_ema`)
+to `lerobot-eval` or `lerobot-rollout`.
+
+### Fine-Tuning on LIBERO (Full Upstream Recipe)
+
+To match the upstream REKI LIBERO fine-tuning recipe (`single_arm_ee_euler` state MLP, axis-angle
+to Euler `xyz` unification with roll recentering, gripper sign alignment, stochastic-rounding AdamW
+with `backbone_lr_scale=0.3`, WSD schedule, and 0.999 EMA):
+
+```bash
+lerobot-train \
+  --policy.path=lerobot/reki-2b \
+  --policy.push_to_hub=false \
+  --dataset.repo_id=HuggingFaceVLA/libero \
+  --dataset.return_uint8=true \
+  --dataset.image_transforms.enable=true \
+  --dataset.image_transforms.backend=gpu \
+  --dataset.image_transforms.tfs='{"jitter": {"type": "ColorJitter", "kwargs": {"brightness": 0.2, "contrast": 0.2, "saturation": 0.2}}}' \
+  --accelerator.mixed_precision=bf16 \
+  --tolerance_s=0.01 \
+  --policy.chunk_size=10 \
+  --policy.n_action_steps=10 \
+  --policy.fps=10 \
+  --policy.embodiment=single_arm_ee_euler \
+  --policy.robot_type=franka \
+  --policy.control_mode="delta end-effector" \
+  --policy.camera_map='{"observation.images.image": "camera_top", "observation.images.image2": "camera_wrist_left"}' \
+  --policy.state_slice="[0, 1, 2, 3, 4, 5, null, 6]" \
+  --policy.state_euler_blocks="[[3, 6]]" \
+  --policy.state_recenter_roll=true \
+  --policy.action_euler_blocks="[[3, 6]]" \
+  --policy.gripper_flip_action="[6]" \
+  --ema.type=warmup \
+  --ema.inv_gamma=10.0 \
+  --ema.power=1.0 \
+  --ema.max_decay=0.999 \
+  --batch_size=30 \
+  --steps=15000 \
+  --output_dir=outputs/train/reki_libero
+```
+
+### LoRA / PEFT Fine-Tuning
+
+REKI also supports parameter-efficient LoRA fine-tuning on the Qwen3.5 language decoder while keeping
+the DiT action expert and flow/proprioception projections trainable:
+
+```bash
+lerobot-train \
+  --policy.path=lerobot/reki-2b \
+  --policy.push_to_hub=false \
+  --dataset.repo_id=${HF_USER}/my_robot_dataset \
+  --accelerator.mixed_precision=bf16 \
+  --policy.chunk_size=30 \
+  --policy.fps=30 \
+  --peft.method_type=LORA \
+  --peft.r=16 \
+  --batch_size=8 \
+  --steps=10000 \
+  --output_dir=outputs/train/reki_lora
+```
+
+## Real-Robot Deployment
+
+Deploy a fine-tuned REKI checkpoint with `lerobot-rollout`:
+
+```bash
+lerobot-rollout \
+  --strategy.type=base \
+  --robot.type=so101_follower \
+  --robot.port=/dev/ttyACM0 \
+  --robot.cameras="{ front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}, wrist: {type: opencv, index_or_path: 2, width: 640, height: 480, fps: 30} }" \
+  --policy.path=${HF_USER}/reki_so101 \
+  --task="Pick up the red cube and place it in the bin." \
+  --duration=60
+```
+
+## Citation
+
+```bibtex
+@inproceedings{marrie2027reki,
+  title     = {{REKI}: Registering Knowledge in {VLAs}},
+  author    = {Marrie, Juliette and Pacaud, Paul and Ramanana Rahary, Adrien and Chen, Shizhe and B{\"o}hle, Moritz},
+  booktitle = {Proceedings of the International Conference on Learning Representations (ICLR)},
+  year      = {2027}
+}
+```
