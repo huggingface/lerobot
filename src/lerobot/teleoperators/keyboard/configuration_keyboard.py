@@ -66,3 +66,12 @@ class KeyboardRoverTeleopConfig(TeleoperatorConfig):
     angular_speed_ratio: float = 0.6
     min_linear_speed: float = 0.1
     min_angular_speed: float = 0.05
+
+
+@TeleoperatorConfig.register_subclass("keyboard_tello")
+@dataclass
+class KeyboardTelloTeleopConfig(TeleoperatorConfig):
+    """Configuration for the keyboard teleoperator of the Tello drone.
+
+    It has no settings of its own: the drone's `max_speed` scales the commands.
+    """

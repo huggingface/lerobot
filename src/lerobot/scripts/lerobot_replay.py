@@ -73,6 +73,7 @@ from lerobot.robots import (  # noqa: F401
     rebot_b601_follower,
     sim_robot,
     so_follower,
+    tello,
     unitree_g1,
     yam_follower,
 )

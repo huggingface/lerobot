@@ -138,6 +138,7 @@ from lerobot.robots import (  # noqa: F401
     sim_robot,
     so_follower,
     start_episode,
+    tello,
     unitree_g1 as unitree_g1_robot,
     yam_follower,
 )

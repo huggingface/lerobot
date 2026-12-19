@@ -207,6 +207,8 @@
     title: YAM
   - local: metal
     title: Metal
+  - local: tello
+    title: Tello
   - local: third_party_robots
     title: Third-Party Robots & Teleoperators
   title: "Robots"
