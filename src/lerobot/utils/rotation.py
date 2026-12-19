@@ -394,14 +394,15 @@ class Rotation:
     def matrix_to_euler_xyz(rot: np.ndarray) -> np.ndarray:
         """Convert ``(N, 3, 3)`` rotation matrices to ``(N, 3)`` extrinsic x-y-z Euler angles.
 
-        The inverse of :meth:`euler_xyz_to_matrix`: ``roll = atan2(R21, R22)``, ``pitch = asin(-R20)``,
-        ``yaw = atan2(R10, R00)``. Within 1e-6 rad of a right angle of pitch the roll is set to 0 and
-        the yaw absorbs the turn.
+        The inverse of :meth:`euler_xyz_to_matrix`: ``roll = atan2(R21, R22)``,
+        ``pitch = atan2(-R20, hypot(R00, R10))``, ``yaw = atan2(R10, R00)``. Within 1e-6 rad
+        of a right angle of pitch the roll is set to 0 and the yaw absorbs the turn.
         """
         r = np.asarray(rot, dtype=np.float64).reshape(-1, 3, 3)
-        pitch = np.arcsin(np.clip(-r[:, 2, 0], -1.0, 1.0))
-        cos_pitch = np.cos(pitch)
-        regular = np.abs(cos_pitch) > 1e-6
+        # Near gimbal lock, float32 can round R20 to ±1 while R00 and R10 still resolve the tilt.
+        cos_pitch = np.hypot(r[:, 0, 0], r[:, 1, 0])
+        pitch = np.arctan2(-r[:, 2, 0], cos_pitch)
+        regular = cos_pitch > 1e-6
         roll = np.where(regular, np.arctan2(r[:, 2, 1], r[:, 2, 2]), 0.0)
         yaw = np.where(regular, np.arctan2(r[:, 1, 0], r[:, 0, 0]), np.arctan2(-r[:, 0, 1], r[:, 1, 1]))
         return np.stack([roll, pitch, yaw], axis=-1)
