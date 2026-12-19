@@ -63,6 +63,7 @@ from .image_writer import write_image
 from .io_utils import (
     get_parquet_file_size_in_mb,
     load_episodes,
+    load_stats,
     write_info,
     write_stats,
     write_tasks,
@@ -1091,7 +1092,7 @@ def _copy_and_reindex_episodes_metadata(
         return
 
     logger.info(f"Aggregating statistics for {len(all_stats)} episodes")
-    aggregated_stats = aggregate_stats(all_stats)
+    aggregated_stats = aggregate_stats(all_stats, dst_meta.features)
     filtered_stats = {k: v for k, v in aggregated_stats.items() if k in dst_meta.features}
     write_stats(filtered_stats, dst_meta.root)
 
@@ -1156,12 +1157,27 @@ def _copy_data_with_feature_changes(
     add_features: dict[str, tuple] | None = None,
     remove_features: list[str] | None = None,
 ) -> None:
-    """Copy data while adding or removing features."""
+    """Copy data while adding or removing features, and compute stats for added numeric features."""
     data_dir = dataset.root / DATA_DIR
     parquet_files = sorted(data_dir.glob("*/*.parquet"))
 
     if not parquet_files:
         raise ValueError(f"No parquet files found in {data_dir}")
+
+    # Added numeric features need stats too, or a normalizer later skips them.
+    numeric_features = {
+        name: info
+        for name, (_, info) in (add_features or {}).items()
+        if info["dtype"] not in {"image", "video", "string", "language"}
+    }
+    # compute_episode_stats mixes the rows of multi-dimensional features, so write none rather than wrong ones.
+    stats_features = {name: info for name, info in numeric_features.items() if len(info["shape"]) == 1}
+    if skipped := sorted(numeric_features.keys() - stats_features.keys()):
+        logger.warning(
+            f"No stats computed for multi-dimensional features {skipped}; "
+            "they will not be normalized until stats are added."
+        )
+    added_episode_stats: dict[int, dict[str, dict[str, np.ndarray]]] = {}
 
     frame_idx = 0
 
@@ -1201,13 +1217,21 @@ def _copy_data_with_feature_changes(
                         df[feature_name] = list(feature_slice)
             frame_idx = end_idx
 
+        if stats_features:
+            for ep_idx, ep_df in df.groupby("episode_index", sort=True):
+                episode_data: dict[str, list[str] | np.ndarray] = {}
+                for name in stats_features:
+                    values = ep_df[name].to_numpy()
+                    episode_data[name] = np.stack(values) if hasattr(values[0], "__len__") else values
+                added_episode_stats[int(ep_idx)] = compute_episode_stats(episode_data, stats_features)
+
         # Write using the same chunk/file structure as source
         dst_path = new_meta.root / DEFAULT_DATA_PATH.format(chunk_index=chunk_idx, file_index=file_idx)
         dst_path.parent.mkdir(parents=True, exist_ok=True)
 
         _write_parquet(df, dst_path, new_meta)
 
-    _copy_episodes_metadata_and_stats(dataset, new_meta)
+    _copy_episodes_metadata_and_stats(dataset, new_meta, added_episode_stats)
 
 
 def _copy_videos(
@@ -1283,11 +1307,30 @@ def _drop_stale_episode_feature_columns(episodes_dir: Path, active_features: set
     return stale_features
 
 
+def _add_episode_stats_columns(
+    episodes_dir: Path, episode_stats: dict[int, dict[str, dict[str, np.ndarray]]]
+) -> None:
+    """Add ``stats/<feature>/<stat>`` columns to the episode metadata parquet files."""
+    for path in sorted(episodes_dir.glob("*/*.parquet")):
+        df = pd.read_parquet(path)
+        rows = [flatten_dict({"stats": episode_stats[int(ep_idx)]}) for ep_idx in df["episode_index"]]
+        new_columns = pd.DataFrame(
+            {column: [row[column].tolist() for row in rows] for column in rows[0]}, index=df.index
+        )
+        # Older datasets can carry leftover stats columns under the same feature name; replace them.
+        df = df.drop(columns=new_columns.columns, errors="ignore")
+        pd.concat([df, new_columns], axis=1).to_parquet(path, index=False)
+
+
 def _copy_episodes_metadata_and_stats(
     src_dataset: LeRobotDataset,
     dst_meta: LeRobotDatasetMetadata,
+    added_episode_stats: dict[int, dict[str, dict[str, np.ndarray]]] | None = None,
 ) -> None:
-    """Copy episodes metadata and recalculate stats."""
+    """Copy episodes metadata and stats.
+
+    ``added_episode_stats`` maps an episode index to the stats of its newly added features.
+    """
     if src_dataset.meta.tasks is not None:
         write_tasks(src_dataset.meta.tasks, dst_meta.root)
         dst_meta.tasks = src_dataset.meta.tasks.copy()
@@ -1302,6 +1345,8 @@ def _copy_episodes_metadata_and_stats(
                 "Dropped stale episode metadata for features absent from the output dataset: "
                 f"{sorted(stale_features)}"
             )
+        if added_episode_stats:
+            _add_episode_stats_columns(dst_episodes_dir, added_episode_stats)
 
     dst_meta.info.total_episodes = src_dataset.meta.total_episodes
     dst_meta.info.total_frames = src_dataset.meta.total_frames
@@ -1330,6 +1375,11 @@ def _copy_episodes_metadata_and_stats(
                 if key in src_dataset.meta.stats:
                     new_stats[key] = src_dataset.meta.stats[key]
             write_stats(new_stats, dst_meta.root)
+        if added_episode_stats:
+            # Later edits (delete, split) rebuild stats.json from the per-episode columns written above.
+            stats = load_stats(dst_meta.root) or {}
+            stats.update(aggregate_stats(list(added_episode_stats.values()), dst_meta.features))
+            write_stats(stats, dst_meta.root)
     else:
         if src_dataset.meta.stats:
             write_stats(src_dataset.meta.stats, dst_meta.root)
@@ -1878,7 +1928,7 @@ def recompute_stats(
         logger.warning("No episode stats computed")
         return dataset
 
-    new_stats = aggregate_stats(all_episode_stats) if all_episode_stats else {}
+    new_stats = aggregate_stats(all_episode_stats, dataset.meta.features) if all_episode_stats else {}
 
     if relative_action_stats is not None:
         new_stats[ACTION] = relative_action_stats

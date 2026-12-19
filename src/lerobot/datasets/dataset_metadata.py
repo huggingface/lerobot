@@ -706,7 +706,11 @@ class LeRobotDatasetMetadata:
 
         write_info(self.info, self.root)
 
-        self.stats = aggregate_stats([self.stats, episode_stats]) if self.stats is not None else episode_stats
+        self.stats = (
+            aggregate_stats([self.stats, episode_stats], self.features)
+            if self.stats is not None
+            else episode_stats
+        )
         write_stats(self.stats, self.root)
 
     def update_video_info(
