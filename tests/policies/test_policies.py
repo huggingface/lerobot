@@ -832,3 +832,63 @@ def test_vqbet_discretize_keeps_buffers_on_device():
         "vq_layer.freeze_codebook was moved off the model device after discretize(). "
         "Use .fill_(True) instead of = torch.tensor(True) to keep the buffer on device."
     )
+
+
+def test_vqbet_discretize_eval_and_checkpoint_resume():
+    """Eval passes must not advance VQ-VAE training steps, and resume must preserve the step count."""
+    config = VQBeTConfig()
+    config.input_features = {
+        OBS_IMAGES: PolicyFeature(type=FeatureType.VISUAL, shape=(3, 96, 96)),
+        OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(6,)),
+    }
+    config.output_features = {
+        ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(6,)),
+    }
+    config.n_vqvae_training_steps = 3
+    config.vqvae_n_embed = 8
+    config.vqvae_embedding_dim = 32
+    config.vqvae_enc_hidden_dim = 32
+    config.action_chunk_size = 2
+    config.crop_shape = (84, 84)
+
+    head = VQBeTHead(config).to(DEVICE)
+    dummy_actions = torch.randn(4, config.action_chunk_size, config.action_feature.shape[0], device=DEVICE)
+    n_steps = config.n_vqvae_training_steps
+
+    # One training step advances the counter to 1.
+    head.train()
+    head.discretize(n_steps, dummy_actions)
+    assert int(head.vqvae_model.optimized_steps) == 1
+    assert not bool(head.vqvae_model.discretized)
+
+    # Repeated eval passes must leave optimized_steps and discretized unchanged.
+    head.eval()
+    with torch.no_grad():
+        for _ in range(5):
+            head.discretize(n_steps, dummy_actions)
+    assert int(head.vqvae_model.optimized_steps) == 1
+    assert not bool(head.vqvae_model.discretized)
+
+    # Saving and restoring via state_dict preserves optimized_steps and freezes on step 3.
+    saved_state = {k: v.clone() for k, v in head.state_dict().items()}
+    assert "vqvae_model.optimized_steps" in saved_state
+
+    resumed = VQBeTHead(config).to(DEVICE)
+    resumed.load_state_dict(saved_state)
+    assert int(resumed.vqvae_model.optimized_steps) == 1
+
+    resumed.train()
+    resumed.discretize(n_steps, dummy_actions)
+    assert int(resumed.vqvae_model.optimized_steps) == 2
+    assert not bool(resumed.vqvae_model.discretized)
+
+    resumed.discretize(n_steps, dummy_actions)
+    assert int(resumed.vqvae_model.optimized_steps) == 3
+    assert bool(resumed.vqvae_model.discretized)
+    assert resumed.vqvae_model.optimized_steps.device.type == torch.device(DEVICE).type
+
+    # Older checkpoints without optimized_steps still load cleanly under default strict=False.
+    legacy_state = {k: v for k, v in saved_state.items() if k != "vqvae_model.optimized_steps"}
+    legacy = VQBeTHead(config).to(DEVICE)
+    legacy.load_state_dict(legacy_state, strict=False)
+    assert int(legacy.vqvae_model.optimized_steps) == 0
