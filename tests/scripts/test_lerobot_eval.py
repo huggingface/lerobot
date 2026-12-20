@@ -339,6 +339,26 @@ def _action_postprocessor() -> PolicyProcessorPipeline:
     )
 
 
+@pytest.mark.parametrize("training", [True, False])
+def test_eval_policy_restores_mode_after_env_error(training: bool) -> None:
+    policy = make_dummy_policy().train(training)
+
+    class FailingEnv(DummyCountingEnv):
+        def step(self, action: np.ndarray):
+            assert not policy.training
+            raise RuntimeError("step failed")
+
+    env = gym.vector.SyncVectorEnv([FailingEnv])
+    pipeline = PolicyProcessorPipeline([])
+    try:
+        with pytest.raises(RuntimeError, match="step failed"):
+            eval_policy(env, policy, pipeline, pipeline, pipeline, _action_postprocessor(), n_episodes=1)
+    finally:
+        env.close()
+
+    assert policy.training is training
+
+
 def _make_dummy_env_features() -> dict:
     return {
         "agent_pos": PolicyFeature(type=FeatureType.STATE, shape=(4,)),
