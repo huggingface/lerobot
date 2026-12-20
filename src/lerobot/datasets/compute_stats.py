@@ -469,7 +469,7 @@ def get_feature_stats(
         axis: Axis or axes along which to compute statistics
             - (0, 2, 3): For image data (batch, channels, height, width)
             - 0 or (0,): For vector/tabular data (samples, features)
-            - (1,): For computing across features
+            - 1 or (1,): For computing across features
             - None: For global statistics over entire array
         keepdims: If True, reduced axes are kept as dimensions with size 1
 
@@ -485,6 +485,9 @@ def get_feature_stats(
     """
     if quantile_list is None:
         quantile_list = DEFAULT_QUANTILES
+
+    if axis == 1:
+        axis = (1,)
 
     original_shape = array.shape
     reshaped, sample_count = _prepare_array_for_stats(array, axis)
