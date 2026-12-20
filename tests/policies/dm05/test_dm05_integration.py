@@ -922,7 +922,7 @@ def test_dm05_tiny_real_processor_core_save_and_offline_hub_reload(monkeypatch, 
         {
             OBS_STATE: torch.zeros(1, 4),
             ACTION: torch.zeros(1, 2, 4),
-            "action_is_pad": torch.tensor([[False, True]]),
+            "pad.time.action": torch.tensor([[False, True]]),
             "observation.images.front": torch.ones(1, 3, 16, 16),
             "task": ["pick"],
         }
@@ -942,7 +942,7 @@ def test_dm05_padding_mask_excludes_fabricated_targets_and_preserves_sample_weig
         f"{MODEL_INPUT_PREFIX}token_type_ids": torch.zeros(1, 1, dtype=torch.long),
         f"{MODEL_INPUT_PREFIX}pixel_values": torch.zeros(1, 3, 2, 2),
         ACTION: torch.tensor([[[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]]]),
-        "action_is_pad": torch.tensor([[False, True]]),
+        "pad.time.action": torch.tensor([[False, True]]),
     }
 
     class _ShapeOnlyModel(torch.nn.Module):
