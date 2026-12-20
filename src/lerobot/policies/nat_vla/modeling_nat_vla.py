@@ -25,10 +25,10 @@ from safetensors.torch import load_file, load_model
 from torch import Tensor
 from torch.nn import functional
 
-from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION
 from lerobot.utils.import_utils import _transformers_available, require_package
 
+from ..pretrained import PreTrainedPolicy
 from .configuration_nat_vla import NATVLAConfig, downloaded
 from .nat_tokenizer import NATTokenizer, StreamingDecoder
 from .processor_nat_vla import IMAGE_INPUTS, Vocabulary, vlm_config_of
@@ -160,7 +160,7 @@ class NATVLAPolicy(PreTrainedPolicy):
             logits.transpose(1, 2), input_ids[:, -trained_tokens:], reduction="none"
         )
 
-        padded_steps = batch.get(f"{ACTION}_is_pad", torch.zeros_like(actions[..., 0], dtype=torch.bool))
+        padded_steps = batch.get(f"pad.time.{ACTION}", torch.zeros_like(actions[..., 0], dtype=torch.bool))
         tokens_with_actions = self.action_tokenizer.tokens_with_actions(~padded_steps, self.action_dim)
         trained = functional.pad(tokens_with_actions.float(), (1, 2), value=1.0)
         weights = trained / trained.sum(1, keepdim=True).sqrt()

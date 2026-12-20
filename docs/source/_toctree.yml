@@ -109,6 +109,8 @@
     title: DM05
   - local: cosmos3
     title: Cosmos3
+  - local: third_party_policies
+    title: Third-Party Policies
   title: "Policies"
 - sections:
   - local: reward_scoring
@@ -155,6 +157,8 @@
     title: NVIDIA RoboLab
   - local: robomme
     title: RoboMME
+  - local: robowild
+    title: RoboWild
   - local: envhub_isaaclab_arena
     title: NVIDIA IsaacLab Arena (deprecated)
   - local: vlabench
@@ -187,10 +191,10 @@
     title: LeKiwi
   - local: hope_jr
     title: Hope Jr
-  - local: reachy2
-    title: Reachy 2
   - local: unitree_g1
     title: Unitree G1
+  - local: asimov
+    title: Asimov 1
   - local: earthrover_mini_plus
     title: Earth Rover Mini
   - local: omx
@@ -201,6 +205,8 @@
     title: reBot B601
   - local: yam
     title: YAM
+  - local: metal
+    title: Metal
   - local: third_party_robots
     title: Third-Party Robots & Teleoperators
   title: "Robots"

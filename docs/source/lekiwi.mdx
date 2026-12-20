@@ -286,6 +286,14 @@ lerobot-teleoperate \
 
 The same flags work with `lerobot-record` and `lerobot-rollout`. Customize controls through `--teleop.mapping`, e.g. `--teleop.mapping.linear_speeds='[0.05,0.1,0.2]'`. Select `--teleop.mapping.layout=azerty` or `qwertz` for those keyboards (`qwerty` is the default). Translation keys are WASD / ZQSD / WASD, and rotation keys are ZX / WX / YX, respectively. A complete `key_bindings` mapping overrides the preset.
 
+To drive the base with a gamepad, install `lerobot[gamepad]` and replace `--teleop.base.type=keyboard` with `--teleop.base.type=gamepad --teleop.base.use_gripper=false`. The gamepad mapping uses the left stick for translation and the right stick's horizontal axis for rotation. To customize the mapping, select `--teleop.mapping.type=gamepad` and set maximum speeds with `--teleop.mapping.linear_speed=0.1` (m/s) and `--teleop.mapping.angular_speed=30` (deg/s). The same optional leader arm and held-joint behavior apply.
+
+`--teleop.base.right_stick_axis=x` selects horizontal movement of the physical right stick; `y` selects vertical movement. This changes only the input used for base rotation. If omitted, composite base control uses `x`, while standalone gamepad end-effector control uses `y` for Z motion.
+
+If your gamepad has no SDL mapping, set `SDL_GAMECONTROLLERCONFIG` before starting. After a disconnect or read error, commands are cleared; reconnect the teleoperator to resume. `hidapi_fallback` only supports controllers compatible with the Logitech RumblePad 2 report layout.
+
+If a Bluetooth gamepad is not detected on macOS, try prefixing your usual command with `env SDL_JOYSTICK_HIDAPI=0 SDL_JOYSTICK_MFI=0 SDL_JOYSTICK_IOKIT=1`. This selects IOKit for that command only. The workaround was tested with an 8BitDo Ultimate 2C Wireless, not Xbox or DualSense controllers. LeRobot leaves SDL's backend selection unchanged by default.
+
 ### Wired version
 
 If you have the **wired** LeKiwi version, please run all commands on your laptop.

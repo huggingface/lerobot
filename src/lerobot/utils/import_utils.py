@@ -147,13 +147,13 @@ _kernels_available = is_package_available("kernels")
 _serial_available = is_package_available("pyserial", import_name="serial")
 _deepdiff_available = is_package_available("deepdiff")
 _rustypot_available = is_package_available("rustypot")
-_reachy2_sdk_available = is_package_available("reachy2_sdk")
 _can_available = is_package_available("python-can", "can")
 _motorbridge_available = is_package_available("motorbridge")
 _motorbridge_smart_servo_available = is_package_available(
     "motorbridge-smart-servo", import_name="motorbridge_smart_servo"
 )
 _unitree_sdk_available = is_package_available("unitree-sdk2py", "unitree_sdk2py")
+_menlo_sdk_available = is_package_available("menlo-sdk", import_name="menlo")
 _pyrealsense2_available = is_package_available("pyrealsense2") or is_package_available(
     "pyrealsense2-macosx", import_name="pyrealsense2"
 )
@@ -176,7 +176,7 @@ _av_available = is_package_available("av")
 
 # Misc
 _pynput_available = is_package_available("pynput")
-_pygame_available = is_package_available("pygame")
+_pygame_available = is_package_available("pygame-ce", import_name="pygame")
 _matplotlib_available = is_package_available("matplotlib")
 _qwen_vl_utils_available = is_package_available("qwen-vl-utils", import_name="qwen_vl_utils")
 _grpc_available = is_package_available("grpcio", import_name="grpc")

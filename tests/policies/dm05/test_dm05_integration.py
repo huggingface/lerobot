@@ -677,14 +677,14 @@ def test_dm05_tiny_real_processor_core_save_and_offline_hub_reload(monkeypatch, 
         return state_dict
 
     with monkeypatch.context() as save_monkeypatch:
-        save_monkeypatch.setattr("lerobot.distributed.checkpoint.full_model_state_dict", gather_with_sentinel)
+        save_monkeypatch.setattr("lerobot.distributed.full_model_state_dict", gather_with_sentinel)
 
         non_main_checkpoint = tmp_path / "non_main"
-        save_monkeypatch.setattr("lerobot.distributed.utils.is_main_process", lambda: False)
+        save_monkeypatch.setattr("lerobot.distributed.is_main_process", lambda: False)
         policy.save_pretrained(non_main_checkpoint)
         assert not any(non_main_checkpoint.iterdir())
 
-        save_monkeypatch.setattr("lerobot.distributed.utils.is_main_process", lambda: True)
+        save_monkeypatch.setattr("lerobot.distributed.is_main_process", lambda: True)
         policy.save_pretrained(checkpoint)
 
     stats = {
@@ -905,7 +905,7 @@ def test_dm05_tiny_real_processor_core_save_and_offline_hub_reload(monkeypatch, 
         {
             OBS_STATE: torch.zeros(1, 4),
             ACTION: torch.zeros(1, 2, 4),
-            "action_is_pad": torch.tensor([[False, True]]),
+            "pad.time.action": torch.tensor([[False, True]]),
             "observation.images.front": torch.ones(1, 3, 16, 16),
             "task": ["pick"],
         }
@@ -925,7 +925,7 @@ def test_dm05_padding_mask_excludes_fabricated_targets_and_preserves_sample_weig
         f"{MODEL_INPUT_PREFIX}token_type_ids": torch.zeros(1, 1, dtype=torch.long),
         f"{MODEL_INPUT_PREFIX}pixel_values": torch.zeros(1, 3, 2, 2),
         ACTION: torch.tensor([[[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]]]),
-        "action_is_pad": torch.tensor([[False, True]]),
+        "pad.time.action": torch.tensor([[False, True]]),
     }
 
     class _ShapeOnlyModel(torch.nn.Module):

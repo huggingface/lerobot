@@ -489,6 +489,8 @@ The `kappa` parameter is the threshold that determines which samples get full we
 | `0 ≤ delta ≤ kappa` | Soft weight from Eq. 8  |
 | `delta < 0`         | 0.0 (negative progress) |
 
+The weights are then divided by their mean over the dataset, so they average 1. This mean is logged as `sample_weighting/dataset_mean_weight`. The training loss is the mean of `weight × loss` over the batch.
+
 **Diagnosing kappa issues:**
 
 Monitor these Trackio metrics during training:

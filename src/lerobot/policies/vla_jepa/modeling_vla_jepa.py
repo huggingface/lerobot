@@ -23,16 +23,22 @@ import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
 from lerobot.configs import FeatureType
-from lerobot.policies.checkpoint import SafetensorsCheckpoint
-from lerobot.policies.pretrained import PreTrainedPolicy, T
-from lerobot.policies.utils import log_model_loading_keys, populate_queues
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.device_utils import get_autocast_context, resolve_safetensors_device
 from lerobot.utils.feature_spec import FeatureSpec
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
 
+from ..checkpoint import SafetensorsCheckpoint
 from ..chunk import ChunkPolicySpec
+from ..pretrained import (
+    PreTrainedPolicy,
+    T,
+)
+from ..utils import (
+    log_model_loading_keys,
+    populate_queues,
+)
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import AutoModel, AutoVideoProcessor
@@ -65,7 +71,7 @@ class VLAJEPAModel(nn.Module):
       - videos: Tensor [B, V, T, C, H, W] (float [0,1], world model only)
       - actions: Tensor [B, T, action_dim] (optional, training only)
       - state: Tensor [B, 1, state_dim] (optional)
-      - action_is_pad: Tensor [B, T] (optional)
+      - action_is_pad: Tensor [B, T] (optional, the `pad.time.action` of the batch)
     """
 
     def __init__(self, config: VLAJEPAConfig) -> None:
@@ -513,7 +519,7 @@ class VLAJEPAPolicy(PreTrainedPolicy):
         actions = batch.get(ACTION)
         if actions is not None:
             inputs["actions"] = (actions.unsqueeze(1) if actions.ndim == 2 else actions).float()
-            if (pad := batch.get("action_is_pad")) is not None:
+            if (pad := batch.get("pad.time.action")) is not None:
                 inputs["action_is_pad"] = pad
 
         state = batch.get(OBS_STATE)
