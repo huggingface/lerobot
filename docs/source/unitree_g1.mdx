@@ -451,6 +451,38 @@ when `config.controller` is set, wraps it in a `ControlledRobot` that steps the 
 thread. The controller turns the commands you send (a joystick, a token) into joint targets; the driver
 writes them to the motors.
 
+### Startup and Shutdown
+
+`robot.connect()` starts a session:
+
+1. The controller's PD gains are handed to the G1, which then opens its DDS channels and waits for the first robot state.
+2. The G1 moves to the controller's home pose (the pose its policy was trained around).
+3. The controller is reset and the command is cleared. Nothing sent before `connect()`, in this session or an earlier one, is replayed.
+4. The controller thread starts. Until the first command arrives it runs the neutral command, so the robot stands in place.
+
+`robot.reset()` repeats steps 2 and 3 while the thread waits. If a step is still running when `reset()` is called, its result is discarded.
+
+`robot.disconnect()` ends the session before anything else. A step still in inference, or an action still waiting to be sent, can no longer reach the motors. The controller thread is then stopped, and the physical G1 publishes its final command with zero gains and zero torque, which is always the last packet of the session. The robot goes limp at that point, so support it before you disconnect.
+
+`connect()` and `disconnect()` can be called again safely:
+
+- `connect()` on a running session does nothing.
+- If `connect()` fails partway, the robot is disconnected again before the error is raised.
+- After a controller failure, `connect()` raises until `disconnect()` has been called.
+- `send_action()` and `reset()` raise `DeviceNotConnectedError` outside a session.
+- If the controller thread is stuck inside a step for more than two seconds, `disconnect()` still disconnects the robot and then raises `TimeoutError`. Nothing the stuck step computes is published, and `connect()` refuses to start a new session until it returns.
+
+### Holding and Recording
+
+`lerobot-rollout` holds a robot when it has no fresh action to send, for example while a remote policy is still computing. Under a controller, the hold is the controller's to define:
+
+| Controller      | Hold                                                                                                                                                           |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SONIC           | The last token is sent again. The decoder keeps balancing on it, and the command does not time out.                                                            |
+| GR00T, Holosoma | None: a held joystick velocity would keep the robot walking. A rollout with a remote policy needs a hold and refuses to start; other rollouts run without one. |
+
+Recording stores the action as it was requested, in the units of the robot's action features: the 64 token values for SONIC, the joystick values and arm targets for GR00T and Holosoma. With SONIC, the observation is the 64-value token the decoder last ran, recorded as `observation.state`, and the camera frames. The G1's joint and IMU readings are not part of it.
+
 ### Faults and Timeouts
 
 The controller thread decides what reaches the motors when something goes wrong:
