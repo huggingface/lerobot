@@ -324,13 +324,6 @@ class TestInitialState:
         assert robot.name == "unitree_g1"
         assert robot.config_class is UnitreeG1Config
 
-    def test_stubs_are_controllers(self):
-        """The stubs lean on the Controller base defaults (passthrough, gains, hold)."""
-        from lerobot.controllers import Controller
-
-        assert isinstance(TokenController(), Controller)
-        assert isinstance(LocomotionOnlyController(), Controller)
-
     def test_g1_exposes_low_level_control(self, make_robot):
         from lerobot.controllers import LowLevelControl
 
@@ -636,39 +629,312 @@ class TestJointLayout:
         home.assert_not_called()
         mocks["publisher_mock"].Write.assert_not_called()
 
-    @pytest.mark.parametrize("model", ["gr00t", "holosoma", "sonic"])
+
+# ---------------------------------------------------------------------------
+# Motor slots of the built-in controllers
+# ---------------------------------------------------------------------------
+
+# The slot of each joint in Unitree's `hg` LowCmd and LowState messages. Written out here rather than
+# read from the library's tables: these tests are what notices a table whose indices moved.
+MOTOR_SLOTS = {
+    name: slot
+    for slot, name in enumerate(
+        [
+            "kLeftHipPitch",
+            "kLeftHipRoll",
+            "kLeftHipYaw",
+            "kLeftKnee",
+            "kLeftAnklePitch",
+            "kLeftAnkleRoll",
+            "kRightHipPitch",
+            "kRightHipRoll",
+            "kRightHipYaw",
+            "kRightKnee",
+            "kRightAnklePitch",
+            "kRightAnkleRoll",
+            "kWaistYaw",
+            "kWaistRoll",
+            "kWaistPitch",
+            "kLeftShoulderPitch",
+            "kLeftShoulderRoll",
+            "kLeftShoulderYaw",
+            "kLeftElbow",
+            "kLeftWristRoll",
+            "kLeftWristPitch",
+            "kLeftWristYaw",
+            "kRightShoulderPitch",
+            "kRightShoulderRoll",
+            "kRightShoulderYaw",
+            "kRightElbow",
+            "kRightWristRoll",
+            "kRightWristPitch",
+            "kRightWristYaw",
+        ]
+    )
+}
+FIRST_ARM_SLOT = 15
+# The joints a 23-DoF G1 lacks. Their slots exist on the wire and must stay zero.
+G1_23_ABSENT = frozenset(
+    {"kWaistRoll", "kWaistPitch", "kLeftWristPitch", "kLeftWristYaw", "kRightWristPitch", "kRightWristYaw"}
+)
+# The joint at each index of the SONIC decoder's input and output (IsaacLab's breadth-first order).
+SONIC_DECODER_JOINTS = [
+    "kLeftHipPitch",
+    "kRightHipPitch",
+    "kWaistYaw",
+    "kLeftHipRoll",
+    "kRightHipRoll",
+    "kWaistRoll",
+    "kLeftHipYaw",
+    "kRightHipYaw",
+    "kWaistPitch",
+    "kLeftKnee",
+    "kRightKnee",
+    "kLeftShoulderPitch",
+    "kRightShoulderPitch",
+    "kLeftAnklePitch",
+    "kRightAnklePitch",
+    "kLeftShoulderRoll",
+    "kRightShoulderRoll",
+    "kLeftAnkleRoll",
+    "kRightAnkleRoll",
+    "kLeftShoulderYaw",
+    "kRightShoulderYaw",
+    "kLeftElbow",
+    "kRightElbow",
+    "kLeftWristRoll",
+    "kRightWristRoll",
+    "kLeftWristPitch",
+    "kRightWristPitch",
+    "kLeftWristYaw",
+    "kRightWristYaw",
+]
+# The standing pose each locomotion checkpoint was trained around; every other joint is at zero.
+GROOT_STAND = {"HipPitch": -0.1, "Knee": 0.3, "AnklePitch": -0.2}
+HOLOSOMA_STAND = {"HipPitch": -0.312, "Knee": 0.669, "AnklePitch": -0.363}
+LOCOMOTION_ACTION_SCALE = 0.25
+
+
+def stand_angle(stand: dict[str, float], joint: str) -> float:
+    return stand.get(joint.removeprefix("kLeft").removeprefix("kRight"), 0.0)
+
+
+# One value per slot or network index, all different, so a joint that lands in its neighbor's slot shows.
+def slot_kp(slot: int) -> float:
+    return 100.0 + slot
+
+
+def slot_kd(slot: int) -> float:
+    return 1.0 + slot / 10
+
+
+def feedback_q(slot: int) -> float:
+    return 0.1 * slot  # What the fixture's lowstate reports.
+
+
+def feedback_dq(slot: int) -> float:
+    return 0.01 * slot
+
+
+def network_output(index: int) -> float:
+    return 0.1 * (index + 1)
+
+
+def sonic_default(slot: int) -> float:
+    return -0.01 * (slot + 1)
+
+
+def sonic_scale(slot: int) -> float:
+    return 0.5 + slot / 100
+
+
+def per_slot(value) -> np.ndarray:
+    return np.array([value(slot) for slot in range(NUM_MOTORS)], dtype=np.float32)
+
+
+def present(embodiment: str) -> dict[str, int]:
+    """The joints of `embodiment`, with their slots."""
+    return {
+        joint: slot
+        for joint, slot in MOTOR_SLOTS.items()
+        if embodiment == "g1_29" or joint not in G1_23_ABSENT
+    }
+
+
+def build_builtin_controller(model: str):
+    """A built-in controller over a stub network, whose output and constants differ at every index."""
+    pytest.importorskip("onnxruntime")
+    from lerobot.controllers.unitree_g1 import gr00t_locomotion, holosoma_locomotion, sonic_whole_body
+
+    session = MagicMock()
+    width = 15 if model == "gr00t" else NUM_MOTORS
+    session.run.return_value = [np.array([[network_output(i) for i in range(width)]], dtype=np.float32)]
+    kp, kd = per_slot(slot_kp), per_slot(slot_kd)
+    if model == "gr00t":
+        with patch.object(gr00t_locomotion, "load_groot_policies", return_value=(session, session)):
+            controller = gr00t_locomotion.GrootLocomotionController()
+    elif model == "holosoma":
+        with patch.object(holosoma_locomotion, "load_policy", return_value=(session, kp, kd)):
+            controller = holosoma_locomotion.HolosomaLocomotionController()
+    else:
+        constants = (
+            session,
+            kp,
+            kd,
+            per_slot(sonic_default),
+            per_slot(sonic_scale),
+            np.zeros(64, np.float32),
+        )
+        with patch.object(sonic_whole_body, "load_policy", return_value=constants):
+            controller = sonic_whole_body.SonicWholeBodyController()
+    controller.control_dt = ONE_TICK
+    return controller, session
+
+
+def expected_target(model: str, joint: str) -> float:
+    """The position the stub network's output means for `joint`, worked out by joint name."""
+    slot = MOTOR_SLOTS[joint]
+    if model == "sonic":
+        return sonic_scale(slot) * network_output(SONIC_DECODER_JOINTS.index(joint)) + sonic_default(slot)
+    stand = GROOT_STAND if model == "gr00t" else HOLOSOMA_STAND
+    # Both locomotion networks emit the legs and waist in slot order.
+    return LOCOMOTION_ACTION_SCALE * network_output(slot) + stand_angle(stand, joint)
+
+
+def record_slots(mocks) -> list[list[tuple[float, float, float]]]:
+    """Copy every published lowcmd as one ``(q, kp, kd)`` per motor slot: the message object is reused."""
+    packets: list[list[tuple[float, float, float]]] = []
+
+    def copy_packet(msg):
+        packets.append(
+            [
+                (float(msg.motor_cmd[slot].q), float(msg.motor_cmd[slot].kp), float(msg.motor_cmd[slot].kd))
+                for slot in range(NUM_MOTORS)
+            ]
+        )
+
+    mocks["publisher_mock"].Write.side_effect = copy_packet
+    return packets
+
+
+def start_builtin(make_robot, model: str, embodiment: str):
+    """Run one tick of a built-in controller on the mocked G1, and return what it published."""
+    factory, mocks = make_robot
+    controller, session = build_builtin_controller(model)
+    joints = present(embodiment).values()
+    # GR00T ships no gains of its own: it runs on the robot's, made distinct here as well.
+    gains = {
+        name: [value(slot) if slot in joints else 0.0 for slot in range(NUM_MOTORS)]
+        for name, value in (("kp", slot_kp), ("kd", slot_kd))
+    }
+    packets = record_slots(mocks)
+    robot = factory(controller=controller, embodiment=embodiment, ease_in_s=0.0, **gains)
+    start(hardware_mode(robot), mocks)
+    return robot, session, packets
+
+
+LOCOMOTION = ["gr00t", "holosoma"]
+SUPPORTED = [
+    (model, embodiment)
+    for model in (*LOCOMOTION, "sonic")
+    for embodiment in ("g1_23", "g1_29")
+    if (model, embodiment) != ("sonic", "g1_23")
+]
+
+
+class TestMotorSlots:
+    """Every joint of the built-in controllers reads and writes its own motor slot, on both G1 models."""
+
+    @pytest.mark.parametrize("model,embodiment", SUPPORTED)
+    def test_controller_targets_and_gains_reach_their_own_slots(self, make_robot, model, embodiment):
+        _, _, packets = start_builtin(make_robot, model, embodiment)
+
+        assert len(packets) == 1
+        for joint, slot in MOTOR_SLOTS.items():
+            if joint not in present(embodiment):
+                expected = (0.0, 0.0, 0.0)  # An absent joint's slot stays passive.
+            elif model in LOCOMOTION and slot >= FIRST_ARM_SLOT:
+                # The arms are the caller's: until it commands them they hold where they are.
+                expected = (feedback_q(slot), slot_kp(slot), slot_kd(slot))
+            else:
+                expected = (expected_target(model, joint), slot_kp(slot), slot_kd(slot))
+            assert packets[0][slot] == pytest.approx(expected, abs=1e-5), f"{joint} (slot {slot})"
+
+    @pytest.mark.parametrize("model", LOCOMOTION)
     @pytest.mark.parametrize("embodiment", ["g1_23", "g1_29"])
-    def test_builtin_controller_outputs_match_physical_joints(self, make_robot, model, embodiment):
-        pytest.importorskip("onnxruntime")
-        from lerobot.controllers.unitree_g1 import gr00t_locomotion, holosoma_locomotion, sonic_whole_body
+    def test_arm_targets_sent_next_to_a_locomotion_controller_reach_their_own_slots(
+        self, make_robot, model, embodiment
+    ):
+        robot, _, packets = start_builtin(make_robot, model, embodiment)
+        arms = {joint: slot for joint, slot in present(embodiment).items() if slot >= FIRST_ARM_SLOT}
+        packets.clear()
 
-        session = MagicMock()
-        width = 15 if model == "gr00t" else NUM_MOTORS
-        session.run.return_value = [np.zeros((1, width), dtype=np.float32)]
-        vector = np.ones(NUM_MOTORS, dtype=np.float32)
+        robot.send_action({f"{joint}.q": 1.0 + slot / 100 for joint, slot in arms.items()})
+
+        assert len(packets) == 1
+        for joint, slot in MOTOR_SLOTS.items():
+            if joint not in present(embodiment):
+                expected = (0.0, 0.0, 0.0)
+            elif joint in arms:
+                expected = (1.0 + slot / 100, slot_kp(slot), slot_kd(slot))
+            else:
+                continue
+            assert packets[0][slot] == pytest.approx(expected, abs=1e-5), f"{joint} (slot {slot})"
+        # start() left -1.0 in every slot: the arm command wrote no leg or waist target.
+        legs_and_waist = [slot for slot in present(embodiment).values() if slot < FIRST_ARM_SLOT]
+        assert [packets[0][slot][0] for slot in legs_and_waist] == [-1.0] * len(legs_and_waist)
+
+    @pytest.mark.parametrize("model,embodiment", SUPPORTED)
+    def test_network_reads_each_joint_from_its_own_slot(self, make_robot, model, embodiment):
+        """The feedback of slot `s` is `0.1 * s` rad and `0.01 * s` rad/s, on both G1 models."""
+        _, session, _ = start_builtin(make_robot, model, embodiment)
+
+        (network_input,) = session.run.call_args.args[1].values()
+        frame = network_input[0]
         if model == "gr00t":
-            with patch.object(gr00t_locomotion, "load_groot_policies", return_value=(session, session)):
-                ctrl = gr00t_locomotion.GrootLocomotionController()
+            # The newest of six 86-D frames: ..., joint positions [13:42], joint velocities [42:71], ...
+            newest = frame[-86:]
+            order = list(MOTOR_SLOTS)
+            q, dq = newest[13:42], newest[42:71]
+            expected_q = [feedback_q(MOTOR_SLOTS[j]) - stand_angle(GROOT_STAND, j) for j in order]
+            expected_dq = [0.05 * feedback_dq(MOTOR_SLOTS[j]) for j in order]
         elif model == "holosoma":
-            with patch.object(holosoma_locomotion, "load_policy", return_value=(session, vector, vector)):
-                ctrl = holosoma_locomotion.HolosomaLocomotionController()
+            # One 100-D frame: ..., joint positions [37:66], joint velocities [66:95], ... The arms
+            # are hidden from the policy: it reads them at their default pose, at rest.
+            order = list(MOTOR_SLOTS)
+            q, dq = frame[37:66], frame[66:95]
+            legs = [j for j in order if MOTOR_SLOTS[j] < FIRST_ARM_SLOT]
+            hidden = [0.0] * (NUM_MOTORS - len(legs))
+            expected_q = [feedback_q(MOTOR_SLOTS[j]) - stand_angle(HOLOSOMA_STAND, j) for j in legs] + hidden
+            expected_dq = [0.05 * feedback_dq(MOTOR_SLOTS[j]) for j in legs] + hidden
         else:
-            constants = (session, vector, vector, vector, vector, np.zeros(64, dtype=np.float32))
-            with patch.object(sonic_whole_body, "load_policy", return_value=constants):
-                ctrl = sonic_whole_body.SonicWholeBodyController()
+            # 64-D token, ten 3-D angular velocities, then ten frames each of q, dq and last action.
+            order = SONIC_DECODER_JOINTS
+            q_start = 64 + 10 * 3
+            q = frame[q_start + 9 * NUM_MOTORS : q_start + 10 * NUM_MOTORS]
+            dq = frame[q_start + 19 * NUM_MOTORS : q_start + 20 * NUM_MOTORS]
+            expected_q = [feedback_q(MOTOR_SLOTS[j]) - sonic_default(MOTOR_SLOTS[j]) for j in order]
+            expected_dq = [feedback_dq(MOTOR_SLOTS[j]) for j in order]
+        for index, joint in enumerate(order):
+            assert q[index] == pytest.approx(expected_q[index], abs=1e-5), f"position of {joint}"
+            assert dq[index] == pytest.approx(expected_dq[index], abs=1e-6), f"velocity of {joint}"
 
+    def test_sonic_is_refused_on_the_23_dof_g1_before_anything_is_sent(self, make_robot):
+        """SONIC drives all 29 joints: on a G1 without six of them it must not start at all."""
+        from lerobot.controllers import SonicWholeBodyConfig
+
+        with pytest.raises(ValueError, match="sonic_whole_body is not supported for g1_23"):
+            UnitreeG1Config(embodiment="g1_23", controller=SonicWholeBodyConfig())
+
+        # Wrapping the driver by hand skips the config check: the joint layout check still refuses.
         factory, mocks = make_robot
-        if model == "sonic" and embodiment == "g1_23":
-            with pytest.raises(ValueError, match="cannot drive required.*kWaistPitch"):
-                factory(controller=ctrl, embodiment=embodiment)
-            return
-        ctrl.control_dt = ONE_TICK
-        robot = start(hardware_mode(factory(controller=ctrl, embodiment=embodiment)), mocks)
-        inner = g1(robot)
-        expected = set(inner.writable_joint_names)
-        if model != "sonic":
-            expected -= inner.passthrough_features.keys()
-        assert [targets.keys() for targets, _, _ in inner.written] == [expected]
+        controller, session = build_builtin_controller("sonic")
+        absent = sorted(f"{joint}.q" for joint in G1_23_ABSENT)
+        with pytest.raises(ValueError) as error:
+            factory(controller=controller, embodiment="g1_23")
+        assert str(error.value) == f"Robot cannot drive required controller joints: {absent}"
+        session.run.assert_not_called()
+        mocks["publisher_mock"].Write.assert_not_called()
 
 
 class TestReadState:
