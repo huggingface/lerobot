@@ -1,6 +1,6 @@
 # Human-In-the-Loop Data Collection
 
-Human-In-the-Loop (HIL) data collection lets you improve a trained policy by deploying it on a real robot while a human operator monitors and intervenes when needed. The intervention data (recovery movements and corrections) is recorded alongside autonomous segments, producing a richer training dataset that teaches the policy how to handle failures.
+Once your policy mostly works but still fails in a few situations, run it with `lerobot-rollout --strategy.type=dagger` and take over with the leader arm when it's about to fail. Your corrections are recorded next to the policy's own movements, and fine-tuning on them teaches the policy to recover where it used to fail. This is human-in-the-loop (HIL) data collection. It needs a teleoperation device with motors, such as the SO-100 or SO-101 leader arm.
 
 ---
 

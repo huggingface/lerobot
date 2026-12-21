@@ -1,6 +1,6 @@
 # Bring Your Own Hardware
 
-This tutorial will explain how to integrate your own robot design into the LeRobot ecosystem and have it access all of our tools (data collection, control pipelines, policy training and inference).
+To use a robot that LeRobot doesn't support, first look for it in the [community robots](./third_party_robots): someone may already have integrated it. Otherwise, implement LeRobot's `Robot` interface in your own Python package, as this page shows: recording, training and running a policy then work with your robot as with any other, with no pull request to LeRobot.
 
 To that end, we provide the [`Robot`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/robots/robot.py) base class in the LeRobot which specifies a standard interface for physical robot integration. Let's see how to implement it.
 

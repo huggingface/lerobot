@@ -4,6 +4,8 @@ Rough sizing for training a LeRobot policy: how much GPU memory (VRAM) each poli
 
 The numbers below are **indicative** — order-of-magnitude figures for picking hardware, not exact predictions. Throughput depends heavily on dataset I/O, image resolution, batch size, and number of GPUs.
 
+For measured numbers, the [policy profiling dashboard](https://huggingface.co/spaces/lerobot/health-dashboard) shows each policy's training and inference speed and peak GPU memory, from LeRobot's CI.
+
 ## Memory by policy group
 
 Policies cluster by backbone size; the groupings below give a single VRAM envelope per group instead of repeating numbers per policy. Memory scales roughly linearly with batch size; AdamW (the LeRobot default) carries optimizer state that adds ~30–100% over a forward+backward pass alone.
