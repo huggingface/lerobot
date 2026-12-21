@@ -36,6 +36,7 @@ import numpy as np
 import onnxruntime as ort
 import torch
 
+from lerobot.lerobot_types import RobotAction
 from lerobot.robots.unitree_g1.g1_utils import (
     G1_POLICY_JOINTS,
     ISAACLAB_TO_MUJOCO,
@@ -106,7 +107,7 @@ class SonicWholeBodyController(Controller):
     # Re-sending the last token keeps the decoder balancing, unlike a held joystick velocity.
     supports_position_hold = True
 
-    def __init__(self, config: SonicWholeBodyConfig | None = None):
+    def __init__(self, config: SonicWholeBodyConfig | None = None) -> None:
         config = config if config is not None else SonicWholeBodyConfig()
         self.decoder, self.kp, self.kd, self.default_angles, self.action_scale, self.neutral_token = (
             load_policy(repo_id=config.repo_id, policy_type=config.policy_type)
@@ -127,9 +128,9 @@ class SonicWholeBodyController(Controller):
         )
 
         # 64-D latent-token action space; rollout maps the policy's 64-D output onto these keys.
-        self.action_ft = {f"{TOKEN_ACTION_PREFIX}.{i}.pos": float for i in range(TOKEN_DIM)}
+        self.action_features = {f"{TOKEN_ACTION_PREFIX}.{i}.pos": float for i in range(TOKEN_DIM)}
         # 64-D token proprio state, aggregated by rollout into observation.state (last token).
-        self.observation_ft = {f"{TOKEN_STATE_PREFIX}.{i}.pos": float for i in range(TOKEN_DIM)}
+        self.observation_features = {f"{TOKEN_STATE_PREFIX}.{i}.pos": float for i in range(TOKEN_DIM)}
 
         # 10-frame proprioception history, in MuJoCo joint order.
         self.h_q_mj = FrameHistory(HISTORY_LEN, np.zeros(NUM_MOTORS, np.float32))
@@ -155,7 +156,7 @@ class SonicWholeBodyController(Controller):
         token = self._last_token if self._last_token is not None else self.neutral_token
         return {f"{TOKEN_STATE_PREFIX}.{i}.pos": float(v) for i, v in enumerate(token)}
 
-    def run_step(self, action: dict, state: LowLevelState) -> dict[str, float]:
+    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
         """Decode one control tick into absolute joint-position targets.
 
         Args:

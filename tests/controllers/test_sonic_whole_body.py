@@ -150,23 +150,23 @@ class TestConstants:
 class TestFeatureSchemas:
     def test_action_features_are_the_64d_token(self, make_controller):
         controller, _ = make_controller()
-        assert len(controller.action_ft) == swb.TOKEN_DIM
-        assert set(controller.action_ft) == {
+        assert len(controller.action_features) == swb.TOKEN_DIM
+        assert set(controller.action_features) == {
             f"{swb.TOKEN_ACTION_PREFIX}.{i}.pos" for i in range(swb.TOKEN_DIM)
         }
-        assert all(v is float for v in controller.action_ft.values())
+        assert all(v is float for v in controller.action_features.values())
 
     def test_observation_ft_is_token_echo(self, make_controller):
         controller, _ = make_controller()
-        assert len(controller.observation_ft) == swb.TOKEN_DIM
-        assert set(controller.observation_ft) == {
+        assert len(controller.observation_features) == swb.TOKEN_DIM
+        assert set(controller.observation_features) == {
             f"{swb.TOKEN_STATE_PREFIX}.{i}.pos" for i in range(swb.TOKEN_DIM)
         }
 
     def test_echo_uses_action_keys(self, make_controller):
         """Rollout holds and homes to observed values only under keys it can send back."""
         controller, _ = make_controller()
-        assert set(controller.observation_ft) == set(controller.action_ft)
+        assert set(controller.observation_features) == set(controller.action_features)
 
     def test_gains_and_home_pose_are_exposed(self, make_controller):
         """UnitreeG1.connect() reads these off the controller."""

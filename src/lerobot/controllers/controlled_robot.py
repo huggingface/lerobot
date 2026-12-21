@@ -110,7 +110,7 @@ class ControlledRobot(Robot):
 
     config_class = RobotConfig
 
-    def __init__(self, robot: Robot, controller: Controller):
+    def __init__(self, robot: Robot, controller: Controller) -> None:
         if not isinstance(robot, LowLevelControl):
             raise TypeError(f"{robot.name} does not expose the low-level control a controller needs")
         self._joints = JointMap(robot.state_joint_names, robot.writable_joint_names, controller)
@@ -140,17 +140,17 @@ class ControlledRobot(Robot):
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
         robot_ft = self.robot.observation_features
-        controller_ft = self.controller.observation_ft
-        if controller_ft is None:
+        controller_features = self.controller.observation_features
+        if controller_features is None:
             return robot_ft
         # The controller's state replaces the robot's proprioception; camera frames (shape tuples) stay.
         cameras = {key: value for key, value in robot_ft.items() if isinstance(value, tuple)}
-        return {**controller_ft, **cameras}
+        return {**controller_features, **cameras}
 
     @cached_property
     def action_features(self) -> dict[str, type]:
-        commands = dict(self.controller.action_ft)
-        if self.controller.passthrough:
+        commands = dict(self.controller.action_features)
+        if self.controller.allow_passthrough:
             return {**self.robot.passthrough_features, **commands}
         return commands
 

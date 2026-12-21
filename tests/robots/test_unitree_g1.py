@@ -32,7 +32,8 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
-from lerobot.controllers import Controller
+from lerobot.controllers import Controller, LowLevelState
+from lerobot.lerobot_types import RobotAction
 from lerobot.robots.unitree_g1.config_unitree_g1 import UnitreeG1Config
 from lerobot.robots.unitree_g1.g1_utils import (
     G1_LOCOMOTION_JOINTS,
@@ -59,22 +60,22 @@ class TokenController(Controller):
     state_joint_names = target_joint_names = G1_POLICY_JOINTS
     supports_position_hold = True
 
-    def __init__(self, dim: int = TOKEN_DIM):
-        self.action_ft = {f"motion_token.{i}.pos": float for i in range(dim)}
-        self.observation_ft = {f"motion_token.{i}.pos": float for i in range(dim)}
+    def __init__(self, dim: int = TOKEN_DIM) -> None:
+        self.action_features = {f"motion_token.{i}.pos": float for i in range(dim)}
+        self.observation_features = {f"motion_token.{i}.pos": float for i in range(dim)}
         self.kp = np.full(NUM_MOTORS, 100.0, np.float32)
         self.kd = np.full(NUM_MOTORS, 2.0, np.float32)
         self.default_angles = np.zeros(NUM_MOTORS, np.float32)
         self.reset_calls = 0
 
-    def run_step(self, action: dict, state) -> dict:
+    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
         return {}
 
     def reset(self) -> None:
         self.reset_calls += 1
 
     def observation_state(self) -> dict[str, float]:
-        return dict.fromkeys(self.observation_ft, 0.0)
+        return dict.fromkeys(self.observation_features, 0.0)
 
 
 class LocomotionOnlyController(Controller):
@@ -84,10 +85,10 @@ class LocomotionOnlyController(Controller):
     state_joint_names = G1_POLICY_JOINTS
     target_joint_names = G1_LOCOMOTION_JOINTS
     optional_target_joint_names = G1_OPTIONAL_WAIST_JOINTS
-    action_ft = dict.fromkeys(REMOTE_KEYS, float)
-    passthrough = True
+    action_features = dict.fromkeys(REMOTE_KEYS, float)
+    allow_passthrough = True
 
-    def run_step(self, action: dict, state) -> dict:
+    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
         return {}
 
     def reset(self) -> None:
@@ -363,7 +364,7 @@ class TestObservationFeatures:
         features = factory(controller=controller).observation_features
 
         assert len(features) == TOKEN_DIM
-        assert set(features) == set(controller.observation_ft)
+        assert set(features) == set(controller.observation_features)
         assert not [key for key in features if key.endswith(".q")]
 
     def test_locomotion_keeps_joint_state(self, make_robot):
@@ -401,7 +402,7 @@ class TestActionFeatures:
         features = factory(controller=controller).action_features
 
         assert len(features) == TOKEN_DIM
-        assert set(features) == set(controller.action_ft)
+        assert set(features) == set(controller.action_features)
 
     def test_locomotion_gets_arms_joystick(self, make_robot):
         factory, _ = make_robot
@@ -468,7 +469,7 @@ class TestPositionHold:
 
         factory, _ = make_robot
         controller = TokenController()
-        echo = {key: 0.01 * i for i, key in enumerate(controller.observation_ft)}
+        echo = {key: 0.01 * i for i, key in enumerate(controller.observation_features)}
         controller.observation_state = lambda: dict(echo)
         robot = factory(controller=controller)
         g1(robot)._lowstate = G1_29_LowState()  # get_observation() is empty until a state arrives

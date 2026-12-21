@@ -19,6 +19,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from lerobot.lerobot_types import RobotAction
+
 
 @dataclass(frozen=True)
 class LowLevelState:
@@ -70,14 +72,14 @@ class Controller(abc.ABC):
     optional_target_joint_names: frozenset[str] = frozenset()
     """Declared targets a supported embodiment may lack; only these may be dropped."""
 
-    action_ft: dict[str, type] = {}
+    action_features: dict[str, type] = {}
     """The command features callers send (SONIC's 64-D token, GR00T's joystick)."""
 
-    passthrough: bool = False
+    allow_passthrough: bool = False
     """True when callers keep commanding the joints the controller leaves to them (the G1's arms
     under a locomotion controller); they then join the action features."""
 
-    observation_ft: dict[str, type] | None = None
+    observation_features: dict[str, type] | None = None
     """A proprioceptive state replacing the robot's own (SONIC echoes its last token), or None."""
 
     kp: np.ndarray | None = None
@@ -95,11 +97,11 @@ class Controller(abc.ABC):
     balancing; joystick velocities would keep it walking)."""
 
     def observation_state(self) -> dict[str, float]:
-        """The current values of ``observation_ft``; empty when the controller declares none."""
+        """The current values of ``observation_features``; empty when the controller declares none."""
         return {}
 
     @abc.abstractmethod
-    def run_step(self, action: dict, state: LowLevelState) -> dict[str, float]:
+    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
         """Map one low-level state plus the last command into absolute joint targets."""
         ...
 

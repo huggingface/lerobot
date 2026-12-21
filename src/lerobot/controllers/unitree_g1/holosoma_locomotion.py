@@ -20,6 +20,7 @@ import numpy as np
 import onnxruntime as ort
 import torch
 
+from lerobot.lerobot_types import RobotAction
 from lerobot.robots.unitree_g1.g1_utils import (
     G1_LOCOMOTION_JOINTS,
     G1_OPTIONAL_WAIST_JOINTS,
@@ -87,10 +88,10 @@ class HolosomaLocomotionController(Controller):
     target_joint_names = G1_LOCOMOTION_JOINTS
     optional_target_joint_names = G1_OPTIONAL_WAIST_JOINTS
     # Joystick velocities and buttons; the arms stay the caller's.
-    action_ft = dict.fromkeys(REMOTE_KEYS, float)
-    passthrough = True
+    action_features = dict.fromkeys(REMOTE_KEYS, float)
+    allow_passthrough = True
 
-    def __init__(self, config: HolosomaLocomotionConfig | None = None):
+    def __init__(self, config: HolosomaLocomotionConfig | None = None) -> None:
         config = config if config is not None else HolosomaLocomotionConfig()
         # Load policy and gains
         self.policy, self.kp, self.kd = load_policy(config.repo_id, config.policy_type)
@@ -129,7 +130,7 @@ class HolosomaLocomotionController(Controller):
         self.phase = np.array([[0.0, np.pi]], dtype=np.float32)
         self.is_standing = True
 
-    def run_step(self, action: dict, state: LowLevelState) -> dict[str, float]:
+    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
         """Run one step of the locomotion controller.
 
         Args:
@@ -178,12 +179,12 @@ class HolosomaLocomotionController(Controller):
 
         # Build observations
         self.obs[0:29] = self.last_action
-        self.obs[29:32] = obs["observation.ang_vel"]
+        self.obs[29:32] = obs["observation.ang_vel"].numpy()
         self.obs[32] = self.cmd[2]
         self.obs[33:35] = self.cmd[:2]
         self.obs[35:37] = cos_ph
-        self.obs[37:66] = obs["observation.joint_pos"]
-        self.obs[66:95] = obs["observation.joint_vel"]
+        self.obs[37:66] = obs["observation.joint_pos"].numpy()
+        self.obs[66:95] = obs["observation.joint_vel"].numpy()
         self.obs[95:98] = state.gravity
         self.obs[98:100] = sin_ph
 

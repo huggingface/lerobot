@@ -20,6 +20,7 @@ import numpy as np
 import onnxruntime as ort
 import torch
 
+from lerobot.lerobot_types import RobotAction
 from lerobot.robots.unitree_g1.g1_utils import (
     G1_LOCOMOTION_JOINTS,
     G1_OPTIONAL_WAIST_JOINTS,
@@ -73,10 +74,10 @@ class GrootLocomotionController(Controller):
     target_joint_names = G1_LOCOMOTION_JOINTS
     optional_target_joint_names = G1_OPTIONAL_WAIST_JOINTS
     # Joystick velocities and buttons; the arms stay the caller's.
-    action_ft = dict.fromkeys(REMOTE_KEYS, float)
-    passthrough = True
+    action_features = dict.fromkeys(REMOTE_KEYS, float)
+    allow_passthrough = True
 
-    def __init__(self, config: GrootLocomotionConfig | None = None):
+    def __init__(self, config: GrootLocomotionConfig | None = None) -> None:
         config = config if config is not None else GrootLocomotionConfig()
         # Load policies
         self.policy_balance, self.policy_walk = load_groot_policies(config.repo_id)
@@ -114,7 +115,7 @@ class GrootLocomotionController(Controller):
         self.groot_orientation_cmd[:] = 0.0
         self.groot_obs_history.reset()
 
-    def run_step(self, action: dict, state: LowLevelState) -> dict[str, float]:
+    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
         """Run one step of the locomotion controller.
 
         Args:
@@ -147,13 +148,13 @@ class GrootLocomotionController(Controller):
         )
 
         # Build single frame observation
-        self.groot_obs_single[:3] = obs["observation.command"]
+        self.groot_obs_single[:3] = obs["observation.command"].numpy()
         self.groot_obs_single[3] = self.groot_height_cmd
         self.groot_obs_single[4:7] = self.groot_orientation_cmd
-        self.groot_obs_single[7:10] = obs["observation.ang_vel"]
+        self.groot_obs_single[7:10] = obs["observation.ang_vel"].numpy()
         self.groot_obs_single[10:13] = state.gravity
-        self.groot_obs_single[13:42] = obs["observation.joint_pos"]
-        self.groot_obs_single[42:71] = obs["observation.joint_vel"]
+        self.groot_obs_single[13:42] = obs["observation.joint_pos"].numpy()
+        self.groot_obs_single[42:71] = obs["observation.joint_vel"].numpy()
         self.groot_obs_single[71:86] = self.groot_action  # 15D previous actions
 
         # Add to history and stack observations (6 frames × 86D = 516D)

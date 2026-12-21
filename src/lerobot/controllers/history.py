@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Iterator
 
 import numpy as np
+import torch
 
 
 class FrameHistory:
@@ -26,7 +27,7 @@ class FrameHistory:
         initial: The frame the history is filled with on construction and on `reset()`.
     """
 
-    def __init__(self, length: int, initial: np.ndarray):
+    def __init__(self, length: int, initial: np.ndarray) -> None:
         self.initial = np.array(initial)
         self._frames: deque[np.ndarray] = deque(maxlen=length)
         self.reset()
@@ -35,9 +36,11 @@ class FrameHistory:
         self._frames.clear()
         self._frames.extend(self.initial.copy() for _ in range(self._frames.maxlen or 0))
 
-    def push(self, frame: np.ndarray) -> None:
-        """Add the newest frame, dropping the oldest."""
-        self._frames.append(np.asarray(frame).copy())
+    def push(self, frame: np.ndarray | torch.Tensor) -> None:
+        """Add a copy of the newest frame, dropping the oldest. A tensor (a processor's output) becomes NumPy."""
+        if isinstance(frame, torch.Tensor):
+            frame = frame.detach().cpu().numpy()
+        self._frames.append(np.array(frame))
 
     def stacked(self) -> np.ndarray:
         """All frames concatenated, oldest first."""
