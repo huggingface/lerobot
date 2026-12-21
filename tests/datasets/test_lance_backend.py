@@ -16,6 +16,7 @@
 """Lance storage backend: LeRobotDataset over a Lance root must return the same
 items as over the default parquet/mp4 layout, through the same public class."""
 
+import importlib
 import json
 import pickle
 import weakref
@@ -34,6 +35,7 @@ pytest.importorskip("lerobot_lancedb", reason="lerobot-lancedb converts the test
 
 import lancedb
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 from lerobot_lancedb.convert import convert
@@ -48,6 +50,7 @@ from lerobot.datasets.lance_backend import (
     HubRateLimitError,
     LanceDatasetReader,
     _EpisodeSubsetIndexMapping,
+    _unpack_list_column,
     lance_mp_context,
 )
 from lerobot.datasets.language import (
@@ -60,11 +63,13 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import localize_remote_root
 from lerobot.datasets.video_utils import FrameTimestampError
 from lerobot.policies.factory import make_policy_config
+from lerobot.utils import import_utils
 from lerobot.utils.constants import LANGUAGE_EVENTS, LANGUAGE_PERSISTENT
 from tests.fixtures.constants import (
     DUMMY_CAMERA_FEATURES_WITH_DEPTH,
     DUMMY_REPO_ID,
 )
+from tests.utils import require_torchcodec
 
 pytestmark = pytest.mark.dataset
 
@@ -109,7 +114,7 @@ def remote_lance_dataset(dataset_roots, tmp_path, monkeypatch) -> tuple[LeRobotD
     return LeRobotDataset(DUMMY_REPO_ID, root=remote_root), remote_root, connect_local
 
 
-def assert_items_equal(actual: dict, expected: dict) -> None:
+def assert_items_equal(actual: dict, expected: dict, atol: float = 0.0) -> None:
     assert set(actual) == set(expected)
     for key, expected_val in expected.items():
         if isinstance(expected_val, str):
@@ -117,7 +122,23 @@ def assert_items_equal(actual: dict, expected: dict) -> None:
         else:
             assert actual[key].dtype == expected_val.dtype, key
             assert actual[key].shape == expected_val.shape, key
-            torch.testing.assert_close(actual[key], expected_val, rtol=0, atol=0, msg=key)
+            torch.testing.assert_close(actual[key], expected_val, rtol=0, atol=atol, msg=key)
+
+
+class _ImportlibProxy:
+    """``importlib`` with selected lookups replaced; every other attribute stays real.
+
+    Tests replace only the lookup they exercise, so unrelated callers such as
+    :func:`lerobot.utils.import_utils.require_package` keep ``importlib.metadata``.
+    """
+
+    def __init__(self, **overrides: object) -> None:
+        self._overrides = overrides
+
+    def __getattr__(self, name: str) -> object:
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(importlib, name)
 
 
 class _FakeRGBDecoder:
@@ -240,6 +261,7 @@ def video_dataset_roots(tmp_path, lerobot_dataset_factory) -> tuple[Path, Path]:
     return src_root, lance_root
 
 
+@require_torchcodec
 def test_video_parity(video_dataset_roots):
     src_root, lance_root = video_dataset_roots
     upstream = LeRobotDataset(DUMMY_REPO_ID, root=src_root, video_backend="torchcodec")
@@ -297,6 +319,106 @@ def test_video_parity(video_dataset_roots):
         assert_items_equal(item, lance_u8[idx])
 
 
+# TorchCodec and PyAV both decode through libavcodec. The same MP4 maps to the same
+# rgb24 pixels on one FFmpeg build; another build may differ by float rounding of the
+# integer RGB conversion, so allow 1e-6 (0.00026 of one uint8 level). Frame-selection
+# or normalization bugs are orders of magnitude larger.
+_DECODE_ATOL = 1e-6
+
+
+@require_torchcodec
+def test_pyav_video_backend_matches_torchcodec(video_dataset_roots):
+    src_root, lance_root = video_dataset_roots
+    # Raw uint8 frames keep TorchCodec's dtype and values.
+    torchcodec_u8 = LeRobotDataset(
+        DUMMY_REPO_ID, root=src_root, video_backend="torchcodec", return_uint8=True
+    )
+    pyav_u8 = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, video_backend="pyav", return_uint8=True)
+    for idx in [0, len(torchcodec_u8) - 1]:
+        assert_items_equal(pyav_u8[idx], torchcodec_u8[idx])
+
+    # Delta windows keep frame selection, order and padding on the PyAV path.
+    fps = torchcodec_u8.meta.fps
+    delta_timestamps = {key: [-1 / fps, 0.0, 1 / fps] for key in torchcodec_u8.meta.video_keys}
+    torchcodec_d = LeRobotDataset(
+        DUMMY_REPO_ID, root=src_root, video_backend="torchcodec", delta_timestamps=delta_timestamps
+    )
+    pyav_d = LeRobotDataset(
+        DUMMY_REPO_ID, root=lance_root, video_backend="pyav", delta_timestamps=delta_timestamps
+    )
+    ep_start = int(torchcodec_d.meta.episodes[1]["dataset_from_index"])
+    for idx in [0, ep_start - 1, ep_start]:
+        assert_items_equal(pyav_d[idx], torchcodec_d[idx], atol=_DECODE_ATOL)
+
+
+def test_pyav_video_backend_decodes_blob_without_torchcodec(video_dataset_roots, monkeypatch):
+    src_root, lance_root = video_dataset_roots
+    monkeypatch.setattr(
+        lance_backend,
+        "is_torchcodec_available",
+        lambda: pytest.fail("an explicit pyav backend must not probe TorchCodec"),
+    )
+
+    rgb_pyav_calls = []
+    real_decode = lance_backend.decode_video_frames_pyav
+
+    def decode(source, timestamps, tolerance_s, **kwargs):
+        if not kwargs.get("is_depth", False):
+            rgb_pyav_calls.append(timestamps)
+        return real_decode(source, timestamps, tolerance_s, **kwargs)
+
+    monkeypatch.setattr(lance_backend, "decode_video_frames_pyav", decode)
+
+    expected = LeRobotDataset(DUMMY_REPO_ID, root=src_root, video_backend="pyav")[0]
+    dataset = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, video_backend="pyav")
+    assert_items_equal(dataset[0], expected)
+    assert rgb_pyav_calls, "RGB frames must decode from the Lance blob through PyAV"
+
+
+@pytest.mark.parametrize("torchcodec_state", ["not_installed", "ffmpeg_missing"])
+def test_default_video_backend_falls_back_to_pyav(video_dataset_roots, monkeypatch, torchcodec_state):
+    _, lance_root = video_dataset_roots
+    real_import_module = importlib.import_module
+
+    def find_spec(name, *args, **kwargs):
+        if name == "torchcodec":
+            return object() if torchcodec_state == "ffmpeg_missing" else None
+        return importlib.util.find_spec(name, *args, **kwargs)
+
+    def import_module(name, *args, **kwargs):
+        # A TorchCodec that imports but cannot dlopen the FFmpeg shared libraries.
+        if name == "torchcodec._core":
+            raise OSError("libavcodec.so.61: cannot open shared object file")
+        return real_import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(
+        import_utils,
+        "importlib",
+        _ImportlibProxy(util=SimpleNamespace(find_spec=find_spec), import_module=import_module),
+    )
+
+    dataset = LeRobotDataset(DUMMY_REPO_ID, root=lance_root)
+    assert dataset.reader._video_backend == "pyav"
+
+
+def test_pyav_reader_decodes_blob_ranges_without_prefetch(video_dataset_roots, monkeypatch):
+    src_root, lance_root = video_dataset_roots
+    expected = LeRobotDataset(DUMMY_REPO_ID, root=src_root, video_backend="pyav")[0]
+    # A remote root may miss the byte-window prefetch entirely: PyAV must fetch the
+    # moov box, keyframe and packets through the blob's ranged reads.
+    monkeypatch.setattr(LanceDatasetReader, "_fetch_spans", lambda self, spans_by_key, sources: None)
+
+    dataset = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, video_backend="pyav")
+    assert_items_equal(dataset[0], expected)
+
+
+def test_explicit_torchcodec_that_cannot_load_fails_at_open(video_dataset_roots, monkeypatch):
+    _, lance_root = video_dataset_roots
+    monkeypatch.setattr(lance_backend, "is_torchcodec_available", lambda: False)
+    with pytest.raises(ImportError, match="video_backend='pyav'"):
+        LeRobotDataset(DUMMY_REPO_ID, root=lance_root, video_backend="torchcodec")
+
+
 @pytest.mark.parametrize(
     ("shape", "bytes_per_value", "expected_frames"),
     [
@@ -332,6 +454,7 @@ def test_rgb_batch_decode_deduplicates_overlapping_frames():
     reader.meta = SimpleNamespace(depth_keys=[], features={file_key[0]: {"shape": (2, 2, 3)}})
     reader.return_uint8 = True
     reader.tolerance_s = 1e-4
+    reader._video_backend = "torchcodec"
     reader._build_video_requests = lambda *args: {file_key: file_requests}
 
     with ThreadPoolExecutor(max_workers=1) as reader._decode_pool:
@@ -368,6 +491,7 @@ def test_rgb_batch_decode_limits_and_releases_chunks():
     reader.meta = SimpleNamespace(depth_keys=[], features={file_key[0]: {"shape": (2, 2, 3)}})
     reader.return_uint8 = True
     reader.tolerance_s = 1e-4
+    reader._video_backend = "torchcodec"
     reader._build_video_requests = lambda *args: {file_key: file_requests}
 
     with ThreadPoolExecutor(max_workers=1) as reader._decode_pool:
@@ -402,6 +526,7 @@ def test_rgb_batch_decode_rejects_bad_pts_after_chunk_scatter():
     reader.meta = SimpleNamespace(depth_keys=[], features={file_key[0]: {"shape": (2, 2, 3)}})
     reader.return_uint8 = True
     reader.tolerance_s = 1e-4
+    reader._video_backend = "torchcodec"
     reader._build_video_requests = lambda *args: {file_key: file_requests}
 
     with (
@@ -425,6 +550,7 @@ def test_rgb_batch_decode_respects_byte_limit_for_float_output():
     reader.meta = SimpleNamespace(depth_keys=[], features={file_key[0]: {"shape": (1024, 1024, 3)}})
     reader.return_uint8 = False
     reader.tolerance_s = 1e-4
+    reader._video_backend = "torchcodec"
     reader._build_video_requests = lambda *args: {file_key: file_requests}
 
     with ThreadPoolExecutor(max_workers=1) as reader._decode_pool:
@@ -456,6 +582,7 @@ def test_rgb_single_request_keeps_direct_decode_result():
     reader.meta = SimpleNamespace(depth_keys=[], features={file_key[0]: {"shape": (2, 2, 3)}})
     reader.return_uint8 = True
     reader.tolerance_s = 1e-4
+    reader._video_backend = "torchcodec"
     reader._build_video_requests = lambda *args: {file_key: [(0, [0.1, 0.2])]}
 
     with ThreadPoolExecutor(max_workers=1) as reader._decode_pool:
@@ -1174,3 +1301,171 @@ def test_hub_git_meta_cache_keeps_revision_strategy(dataset_roots, tmp_path, mon
     assert connect_calls == [(hub_uri, "v3.0")]
     assert refreshed_v30 == local_v30
     assert json.loads((refreshed_v30 / "meta" / "info.json").read_text())["fps"] == initial_fps + 7
+
+
+def test_nested_fixed_size_list_2d_and_3d_roundtrip_and_delta_windows(tmp_path) -> None:
+    """2D/3D nested FixedSizeList, 1D variable list, and string features round-trip cleanly."""
+    lance_root = tmp_path / "nested_lance"
+    (lance_root / "meta").mkdir(parents=True)
+
+    ep_len = 4
+    fps = 10
+
+    rng = np.random.default_rng(7)
+    keypoints_2d = rng.normal(size=(ep_len, 4, 3)).astype(np.float32)
+    voxels_3d = rng.integers(0, 100, size=(ep_len, 2, 3, 2), dtype=np.int64)
+    var_vec = rng.normal(size=(ep_len, 5)).astype(np.float32)
+    notes = [None if i == 0 else f"frame-{i}" for i in range(ep_len)]
+
+    info = {
+        "codebase_version": "v3.0",
+        "robot_type": "dummy",
+        "total_episodes": 1,
+        "total_frames": ep_len,
+        "total_tasks": 1,
+        "chunks_size": 1000,
+        "data_files_size_in_mb": 100,
+        "video_files_size_in_mb": 200,
+        "fps": fps,
+        "splits": {"train": "0:1"},
+        "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+        "video_path": None,
+        "storage_format": "lance",
+        "features": {
+            "timestamp": {"dtype": "float32", "shape": [1], "names": None},
+            "frame_index": {"dtype": "int64", "shape": [1], "names": None},
+            "episode_index": {"dtype": "int64", "shape": [1], "names": None},
+            "index": {"dtype": "int64", "shape": [1], "names": None},
+            "task_index": {"dtype": "int64", "shape": [1], "names": None},
+            "observation.keypoints": {"dtype": "float32", "shape": [4, 3], "names": None},
+            "observation.voxel": {"dtype": "int64", "shape": [2, 3, 2], "names": None},
+            "observation.var_vec": {"dtype": "float32", "shape": [5], "names": None},
+            "note": {"dtype": "string", "shape": [1], "names": None},
+        },
+    }
+    (lance_root / "meta" / "info.json").write_text(json.dumps(info, indent=4))
+
+    tasks_df = pd.DataFrame({"task_index": [0]}, index=pd.Index(["nested_task"], name="task"))
+    tasks_df.to_parquet(lance_root / "meta" / "tasks.parquet")
+
+    ep_dir = lance_root / "meta" / "episodes" / "chunk-000"
+    ep_dir.mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "episode_index": pa.array([0], type=pa.int64()),
+                "tasks": pa.array([["nested_task"]]),
+                "length": pa.array([ep_len], type=pa.int64()),
+                "dataset_from_index": pa.array([0], type=pa.int64()),
+                "dataset_to_index": pa.array([ep_len], type=pa.int64()),
+            }
+        ),
+        ep_dir / "file-000.parquet",
+    )
+
+    frames_table = pa.table(
+        {
+            "timestamp": pa.array([float(i / fps) for i in range(ep_len)], type=pa.float32()),
+            "frame_index": pa.array(list(range(ep_len)), type=pa.int64()),
+            "episode_index": pa.array([0] * ep_len, type=pa.int64()),
+            "index": pa.array(list(range(ep_len)), type=pa.int64()),
+            "task_index": pa.array([0] * ep_len, type=pa.int64()),
+            "observation_keypoints": pa.array(
+                keypoints_2d.tolist(), type=pa.list_(pa.list_(pa.float32(), 3), 4)
+            ),
+            "observation_voxel": pa.array(
+                voxels_3d.tolist(), type=pa.list_(pa.list_(pa.list_(pa.int64(), 2), 3), 2)
+            ),
+            "observation_var_vec": pa.array(var_vec.tolist(), type=pa.list_(pa.float32())),
+            "note": pa.array(notes, type=pa.string()),
+        }
+    )
+    db = lancedb.connect(str(lance_root))
+    db.create_table(lance_utils.FRAMES_TABLE, frames_table)
+
+    ds = LeRobotDataset(DUMMY_REPO_ID, root=lance_root)
+    try:
+        for idx, item in zip([0, 1], ds.__getitems__([0, 1]), strict=True):
+            assert item["observation.keypoints"].shape == (4, 3)
+            assert item["observation.keypoints"].dtype == torch.float32
+            torch.testing.assert_close(
+                item["observation.keypoints"], torch.from_numpy(keypoints_2d[idx]), rtol=0, atol=0
+            )
+            assert item["observation.voxel"].shape == (2, 3, 2)
+            assert item["observation.voxel"].dtype == torch.int64
+            torch.testing.assert_close(
+                item["observation.voxel"], torch.from_numpy(voxels_3d[idx]), rtol=0, atol=0
+            )
+            assert item["observation.var_vec"].shape == (5,)
+            torch.testing.assert_close(
+                item["observation.var_vec"], torch.from_numpy(var_vec[idx]), rtol=0, atol=0
+            )
+            assert item["note"] == notes[idx]
+    finally:
+        ds.reader.close()
+
+    delta_timestamps = {"observation.keypoints": [-1 / fps, 0.0, 1 / fps]}
+    ds_delta = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, delta_timestamps=delta_timestamps)
+    try:
+        item0 = ds_delta[0]
+        assert item0["observation.keypoints"].shape == (3, 4, 3)
+        assert item0["pad.time.observation.keypoints"].tolist() == [True, False, False]
+        torch.testing.assert_close(
+            item0["observation.keypoints"],
+            torch.from_numpy(keypoints_2d[[0, 0, 1]]),
+            rtol=0,
+            atol=0,
+        )
+    finally:
+        ds_delta.reader.close()
+
+
+@pytest.mark.parametrize(
+    ("array", "expected_shape", "error_match"),
+    [
+        pytest.param(
+            pa.array(
+                [[[1.0, 2.0, 3.0], None], [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]],
+                type=pa.list_(pa.list_(pa.float32(), 3), 2),
+            ),
+            (2, 3),
+            "null list value.*depth 1",
+            id="null-inner-2d-fsl",
+        ),
+        pytest.param(
+            pa.array(
+                [[[1, None, 3], [4, 5, 6]]],
+                type=pa.list_(pa.list_(pa.int64(), 3), 2),
+            ),
+            (2, 3),
+            "null leaf value",
+            id="null-leaf-2d-fsl",
+        ),
+        pytest.param(
+            pa.array([[1.0, 2.0, 3.0], [4.0]], type=pa.list_(pa.float32())),
+            (2,),
+            "ragged list lengths",
+            id="ragged-var-list-divisible-total",
+        ),
+        pytest.param(
+            pa.array(
+                [[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]],
+                type=pa.list_(pa.list_(pa.float32(), 4), 3),
+            ),
+            (4, 3),
+            "nested list dims",
+            id="transposed-nested-shape",
+        ),
+        pytest.param(
+            pa.array([[1.0, 2.0, 3.0, 4.0, 5.0]], type=pa.list_(pa.float32(), 5)),
+            (4,),
+            "does not match feature shape",
+            id="width-mismatch",
+        ),
+    ],
+)
+def test_unpack_list_column_rejects_malformed_structures(
+    array: pa.Array, expected_shape: tuple[int, ...], error_match: str
+) -> None:
+    with pytest.raises(ValueError, match=error_match):
+        _unpack_list_column(array, key="observation.bad", expected_shape=expected_shape)
