@@ -29,7 +29,7 @@ from lerobot.robots import Robot, RobotConfig
 from lerobot.utils.errors import DeviceNotConnectedError
 
 from ._joint_map import JointMap
-from .controller import Controller, LowLevelState
+from .controller import Controller, LowLevelState, mark_controlled
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +166,7 @@ class ControlledRobot(Robot):
         self.robot = robot
         self.controller = controller
         self.config = robot.config
+        mark_controlled(robot)
         commands = dict(controller.action_features)
         # The controller owns its targets, so a joint it drives is never open to direct commands.
         direct = (

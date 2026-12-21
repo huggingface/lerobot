@@ -365,6 +365,44 @@ class TestMakeController:
         assert isinstance(robot, ControlledRobot)
         assert robot.controller is controller
 
+    def test_legacy_controller_name_builds_the_same_controlled_robot(self, make_robot):
+        from lerobot.controllers import ControlledRobot, GrootLocomotionConfig
+        from lerobot.robots.utils import make_robot_from_config
+
+        factory, _ = make_robot
+        with pytest.warns(FutureWarning, match="--robot.controller.type=gr00t_locomotion"):
+            config = UnitreeG1Config(
+                is_simulation=True, gravity_compensation=False, controller="GrootLocomotionController"
+            )
+        controller = LocomotionOnlyController()
+        with patch("lerobot.controllers.make_controller", return_value=controller) as make:
+            robot = make_robot_from_config(config)
+        make.assert_called_once_with(GrootLocomotionConfig())
+        assert isinstance(robot, ControlledRobot)
+
+    def test_driver_built_directly_refuses_to_run_without_its_controller(self, make_robot):
+        """UnitreeG1(config) builds the driver alone: connecting it would skip the controller in silence."""
+        from lerobot.controllers import GrootLocomotionConfig
+
+        factory, _ = make_robot
+        robot = hardware_mode(factory())
+        robot.config.controller = GrootLocomotionConfig()
+
+        with pytest.raises(
+            RuntimeError, match=r"'gr00t_locomotion' controller.*make_robot_from_config\(config\)"
+        ):
+            robot.connect()
+
+        robot._ChannelFactoryInitialize.assert_not_called()
+        assert not robot.is_connected
+
+    def test_driver_built_directly_connects_without_a_controller(self, make_robot):
+        factory, _ = make_robot
+        robot = hardware_mode(factory())
+        robot.connect()
+        assert robot.is_connected
+        robot.disconnect()
+
 
 # ---------------------------------------------------------------------------
 # Feature schemas

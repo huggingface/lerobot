@@ -21,6 +21,7 @@ dependencies (onnxruntime, checkpoints); ``make_controller()`` does that when on
 """
 
 import abc
+import warnings
 from dataclasses import dataclass
 
 import draccus
@@ -65,3 +66,37 @@ class SonicWholeBodyConfig(ControllerConfig):
 
     repo_id: str = "lerobot/sonic_decoder"
     policy_type: str = "default"  # or "low_latency"
+
+
+# The class names `--robot.controller=<name>` took when the G1 ran its controllers itself.
+LEGACY_CONTROLLER_NAMES: dict[str, str] = {
+    "GrootLocomotionController": "gr00t_locomotion",
+    "HolosomaLocomotionController": "holosoma_locomotion",
+    "SonicWholeBodyController": "sonic_whole_body",
+}
+
+
+def controller_config_from_legacy_name(name: str) -> ControllerConfig:
+    """The default config of the controller a legacy class name selected, with a deprecation warning.
+
+    `--robot.controller=SonicWholeBodyController`, on the command line or in a saved config, becomes
+    what `--robot.controller.type=sonic_whole_body` builds.
+
+    Raises:
+        ValueError: When `name` is not one of the three legacy class names.
+    """
+    choice = LEGACY_CONTROLLER_NAMES.get(name)
+    if choice is None:
+        raise ValueError(
+            f"Unknown controller {name!r}. Select one with `--robot.controller.type=<type>`, where "
+            f"<type> is one of {sorted(ControllerConfig.get_known_choices())}."
+        )
+    config_class = ControllerConfig.get_choice_class(choice)
+    warnings.warn(
+        f"`controller={name}` is deprecated and will stop working in a future release. Use "
+        f'`--robot.controller.type={choice}` on the command line, `{{"type": "{choice}"}}` in a '
+        f"config file, or `controller={config_class.__name__}()` in Python.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    return config_class()

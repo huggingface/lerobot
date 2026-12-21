@@ -15,11 +15,49 @@
 """The interface of the controllers a ``ControlledRobot`` runs."""
 
 import abc
+import weakref
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from lerobot.lerobot_types import RobotAction
+
+if TYPE_CHECKING:
+    from lerobot.robots import Robot
+
+# The robots a ControlledRobot drives. Kept here rather than next to ControlledRobot so that a robot
+# can check it without importing the wrapper, which itself imports lerobot.robots.
+_CONTROLLED: "weakref.WeakSet[Robot]" = weakref.WeakSet()
+
+
+def mark_controlled(robot: "Robot") -> None:
+    """Record that a ``ControlledRobot`` drives ``robot``."""
+    _CONTROLLED.add(robot)
+
+
+def require_controlled(robot: "Robot") -> None:
+    """Raise when ``robot``'s config selects a controller that nothing runs.
+
+    A robot exposing ``LowLevelControl`` calls this first thing in ``connect()``. Building it
+    directly, as in ``UnitreeG1(config)``, builds the driver alone: without this check the
+    controller named in its config would be skipped in silence, and the caller would command
+    raw joints.
+
+    Raises:
+        RuntimeError: When the config of ``robot`` selects a controller and no ``ControlledRobot``
+            wraps ``robot``.
+    """
+    config = getattr(robot, "config", None)
+    controller = getattr(config, "controller", None)
+    if controller is not None and robot not in _CONTROLLED:
+        name = controller if isinstance(controller, str) else controller.type
+        raise RuntimeError(
+            f"{robot} is configured with the {name!r} controller, but was built without it: "
+            f"{type(robot).__name__}(config) builds the driver alone. Build the robot with "
+            "make_robot_from_config(config), or set config.controller to None to command its "
+            "joints directly."
+        )
 
 
 @dataclass(frozen=True)

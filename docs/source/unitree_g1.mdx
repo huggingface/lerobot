@@ -487,6 +487,25 @@ Controllers used to run inside `UnitreeG1`. The names that moved:
 | `action_ft`, `observation_ft`                          | `action_features`, `observation_features`                |
 | `robot.controller_input`, `robot.controller_output`    | Removed; send commands with `robot.send_action()`        |
 
+The controller is selected by its config type. The class name that earlier releases took still loads,
+from the command line, a saved config file and Python, with a `FutureWarning` that names the
+replacement:
+
+| Before                                                       | Now                                                  |
+| ------------------------------------------------------------ | ---------------------------------------------------- |
+| `--robot.controller=GrootLocomotionController`               | `--robot.controller.type=gr00t_locomotion`           |
+| `--robot.controller=HolosomaLocomotionController`            | `--robot.controller.type=holosoma_locomotion`        |
+| `--robot.controller=SonicWholeBodyController`                | `--robot.controller.type=sonic_whole_body`           |
+| `"controller": "SonicWholeBodyController"` in a saved config | `"controller": {"type": "sonic_whole_body"}`         |
+| `UnitreeG1Config(controller="SonicWholeBodyController")`     | `UnitreeG1Config(controller=SonicWholeBodyConfig())` |
+
+A config loaded from the old form is saved back in the new one. Any other name is an error that lists
+the controller types.
+
+Build the robot with `make_robot_from_config(config)`. `UnitreeG1(config)` builds the driver alone: when
+`config.controller` is set, its `connect()` raises instead of commanding the joints without the
+controller you selected. Set `config.controller` to `None` to drive the joints directly.
+
 `lerobot.controllers` exports the configs, `Controller`, `LowLevelState`, `LowLevelControl`,
 `ControlledRobot` and `make_controller`. Controller classes are imported from their own module, for
 example `from lerobot.controllers.unitree_g1 import SonicWholeBodyController`; importing one does not

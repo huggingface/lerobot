@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
-from lerobot.controllers import LowLevelState
+from lerobot.controllers import LowLevelState, require_controlled
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.utils.import_utils import _unitree_sdk_available, require_package
 
@@ -328,6 +328,7 @@ class UnitreeG1(Robot):
         pass
 
     def connect(self, calibrate: bool = True) -> None:  # connect to DDS
+        require_controlled(self)
         if self.config.is_simulation and not self.embodiment.supports_simulation:
             raise NotImplementedError(f"Simulation is not implemented for {self.embodiment.name}")
         if self._shutdown_event.is_set():
