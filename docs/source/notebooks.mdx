@@ -8,9 +8,9 @@ This repository contains example notebooks for using LeRobot. These notebooks de
 
 Both Colab notebooks clone LeRobot's default branch. If the setup cell still uses the older `train` extra, install `.[training]` for ACT or `.[training,smolvla]` for SmolVLA from the cloned repository.
 
-In the training cell, replace the legacy `--wandb.enable` argument with `--trackio.enable=false` to skip experiment tracking. To keep tracking on and store runs locally, use `--trackio.push_to_hub=false`. See [Experiment Tracking](./installation#experiment-tracking) for the current options.
+Skip the `wandb login` cell. In the training cell, replace the legacy `--wandb.enable` argument with `--trackio.enable=false` to skip experiment tracking. To keep tracking on and store runs locally, use `--trackio.push_to_hub=false`. See [Experiment Tracking](./installation#experiment-tracking) for the current options.
 
-To train without signing in to the Hugging Face Hub, use a public LeRobot dataset for `--dataset.repo_id` and add `--policy.push_to_hub=false` to keep checkpoints under `--output_dir`. Sign in when you need a private dataset or want to publish your checkpoint.
+To train without signing in to the Hugging Face Hub, skip the `hf auth login` cell and use a public LeRobot dataset for `--dataset.repo_id`. Replace `--policy.repo_id` with `--policy.push_to_hub=false` to keep checkpoints under `--output_dir`. Sign in when you need a private dataset or want to publish your checkpoint.
 
 ### Training ACT
 
