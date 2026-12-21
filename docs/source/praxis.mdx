@@ -26,10 +26,11 @@ Resources:
 | Wan2.2 VAE   | [Wan-AI/Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B)                          | `Wan2.2_VAE.pth` (frozen)                                             |
 | Text encoder | [Qwen/Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B)                                      | Frozen                                                                |
 
-The model code lives in-tree under `lerobot/policies/praxis/praxis_core` (vendored from the praxis
-repository at commit 8dad1a4 plus the canvas rule of `praxis-1-droid`, the sampler's skipped passes of
-a8eb983 and bd0b693, and the so101 rig of afef2e1, import paths rewritten; the file headers
-name the upstream commits). The MuJoCo simulation is the `praxis-sim` package on PyPI (developed in
+LeRobot manages the camera and pose history, normalization, robot commands and training objective.
+Transformers runs `PraxisForConditionalGeneration` and Qwen3.5. Diffusers runs `AutoencoderKLWan`.
+Existing Runway shards and LeRobot policy directories load through `PraxisPolicy.from_pretrained`.
+
+The MuJoCo simulation is the `praxis-sim` package on PyPI (developed in
 the praxis repository's `packages/praxis-sim`, no torch); the Space
 [`runwayml/praxis-sim`](https://huggingface.co/spaces/runwayml/praxis-sim) runs it as an
 [EnvHub](./envhub) environment (see "Simulation").
@@ -45,62 +46,14 @@ released single-arm checkpoint (54 GB, downloaded once).
 `runwayml/praxis-1-yam-lerobot` is the bimanual checkpoint.
 `runwayml/praxis-1-base-lerobot` is the base, which needs `init_heads.py` first.
 
-The policy runs on the versions LeRobot 0.7 locks (0.7.1 at the time of writing: torch 2.15.0 with
-CUDA 13.2, transformers 5.22.2, triton 3.9). The results below were measured on that stack (with
-transformers 5.22.1 and 5.22.2, which give the same commands) and on LeRobot 0.6's (torch 2.11.0 with
-CUDA 12.8, transformers 5.5.4); the commands are bitwise equal to the praxis repository's on each.
+This migration requires a Transformers build containing
+[Praxis support](https://github.com/huggingface/transformers/pull/52152).
+Until LeRobot updates its Transformers pin, use that checkout in a dedicated development environment.
 
-Optional kernels of the checkpoint's validation setup. `flash-attn-4` gives the `flash` attention
-backend of the checkpoint config (flex attention with the FlashAttention-4 CuTe kernel); without it
-the policy uses the Triton kernel of flex attention. `flash-linear-attention` and `causal-conv1d`
-are the fast kernels of Qwen3.5's linear-attention layers; without them `transformers` runs its
-PyTorch implementation. All three change the last bits of the outputs, not the model:
-
-```bash
-pip install "flash-attn-4[cu13]==4.0.0b36"        # the CUDA 13 build for torch 2.15; "flash-attn-4==4.0.0b36" on a CUDA 12 torch
-pip install "flash-linear-attention==0.6.0"       # 0.5.0 does not run on triton 3.9
-CAUSAL_CONV1D_FORCE_BUILD=TRUE MAX_JOBS=16 pip install --no-build-isolation "causal-conv1d==1.6.1"   # compiles against torch; the praxis repository's setup
-```
-
-Inference needs one GPU with 80 GB of memory (the weights are 54 GB in bfloat16).
-
-On datacenter Blackwell GPUs (B200 and GB200 are SM100, B300 and GB300 are SM103; Jetson Thor,
-SM110, has the same FlashAttention-4 forward):
-
-- B300 and GB300 need a torch build for CUDA 12.9 or later, such as the torch 2.15.0+cu132 that
-  LeRobot 0.7 locks. The MoE experts call `torch._grouped_mm`, and the build of torch 2.11.0+cu128
-  (LeRobot 0.6) has no SM103 kernel for it: the first policy call fails with
-  `RuntimeError: cutlass cannot run, error 7`, as the praxis repository's pipeline does. The B200
-  runs on both stacks.
-- FlashAttention-4 takes block-sparse masks only in blocks of 256 tokens there (it raises
-  `ValueError: Block sparse tensorsforward have block size 128, which must be a multiple of 256`).
-  With the `flash` backend the policy builds the backbone masks in blocks of 256 tokens on these
-  GPUs instead of the checkpoint's `backbone.attention.flex_block_size` of 128. The block size only
-  groups the token pairs: the mask function still decides each pair. The praxis repository runs the
-  same with `"flex_block_size": 256` in the checkpoint's `config.json`. The `triton` backend keeps
-  the checkpoint's 128.
-
-On RTX Blackwell GPUs (compute capability 12.x; the RTX PRO 6000 Blackwell has the 96 GB the weights
-need), FlashAttention-4 has no block-sparse forward at any block size (with the checkpoint's
-128-token blocks it raises `Block sparsity requires sparse_block_size[1]=128 to match tile_n=64`),
-so the `flash` backend cannot run there. `attention_backend="auto"` selects `triton` on these GPUs,
-also with `flash-attn-4` installed, and `"flash"` raises a `ValueError` when the policy is built.
-The praxis repository fails on its first call with the checkpoint's `flash` and runs the same with
-`"backend": "triton"` in the checkpoint's `config.json`. The two backends differ in the last bits,
-so compare runs on these GPUs with `triton` runs elsewhere. Nothing else changes on an RTX PRO 6000:
-the torch builds of both stacks below ship SM120 kernels (`torch._grouped_mm` of the MoE included),
-and inference with `praxis-1-droid`'s settings peaks at about 62 GB.
-
-These rules follow FlashAttention-4's own checks. The parity results below were measured on a
-GB300, a B200 and an RTX PRO 6000 Blackwell.
-
-> [!WARNING]
-> `transformers` 5.4.0 to 5.5.4 (LeRobot 0.6; fixed in 5.6.0, and LeRobot 0.7 locks 5.22) load the Hub
-> checkpoint `Qwen/Qwen3.5-2B` with all 320 language-model tensors reported as missing (it renames the
-> stored `model.language_model.*` names before matching) and silently initializes them at random. The
-> policy's text encoder detects this and loads the tensors under their stored names, with a warning in
-> the log. A text encoder left random gives a policy that still moves but rarely succeeds (7 of 56 guard
-> episodes in our first run).
+The default `attention_backend="auto"` selects Transformers Flex Attention on CUDA and SDPA
+on CPU. Explicit `sdpa`, `flex_attention` and `eager` settings select the corresponding
+Transformers implementation. Old `flash` and `triton` settings follow `auto`.
+The original `Wan2.2_VAE.pth` still works. LeRobot maps its weights to Diffusers when loading.
 
 ## Inputs and outputs
 
@@ -175,9 +128,7 @@ features. At refill, the action expert reads the current pose and those
 features. The first chunk and any window that differs from the planned
 frames or instruction use a fresh sample. The worker makes the passes of
 the sampler, so it skips the last video step unless `return_prediction` is
-set. On one H100 in a 15 Hz loop, a refill of `praxis-1-droid` takes 360 ms
-with the option and 445 ms without it.
-The option is off by default.
+set. The option is off by default.
 
 ## Convert the checkpoint
 
@@ -240,6 +191,10 @@ lerobot-rollout --strategy.type=base \
   training window is 93 frames: the Space's `after_success_s` option keeps episodes long enough.
 
 ## Results
+
+The following measurements and parity checks cover the original LeRobot implementation
+before the migration to Transformers and Diffusers. The migration changes numerical
+precision and attention kernels. These results have yet to be reproduced with the new implementation.
 
 The closed-loop numbers below come from the MuJoCo rig of the praxis repository (the `praxis-sim`
 package: Franka + Robotiq 2F-85, 512 x 288 cameras, 15 Hz) and its fixed evaluation suites; the
@@ -319,7 +274,7 @@ flip are not the same ones on the two stacks: the kernels of torch 2.15 move the
 0.02, and a few borderline episodes follow. `praxis-1-droid` with its settings solves `press_button`, which
 the earlier DROID checkpoint with its settings mostly failed.
 
-## Parity with the praxis repository
+## Historical parity with the praxis repository
 
 - On identical observations in one process, the LeRobot policy and the praxis `Session` give bitwise
   equal text embeddings, VAE latents, proprio, sampled actions and commands (same loaded weights).
@@ -425,8 +380,8 @@ into the config, so `--policy.path=runwayml/praxis-1-yam-lerobot` runs them. Pro
 encoder verbatim; the checkpoint was trained on captions such as "Pick up the pen from the center of
 the table, then place the pen in the bag", without a closing period.
 
-Parity: on the real checkpoint, the LeRobot policy and the praxis pipeline's `BimanualServeSession`
-give bitwise equal commands for the same three views, poses and instruction (22 ticks: the cold-start
+Before the migration, on the real checkpoint, the LeRobot policy and the praxis pipeline's `BimanualServeSession`
+gave bitwise equal commands for the same three views, poses and instruction (22 ticks: the cold-start
 chunk and the first command of the depth-1 chunk) through the saved pipelines, on raw frames without
 them, and with two environments of different instructions in one batch. The tiny-model test repeats
 the check on the CPU against the praxis `Session`.
@@ -483,13 +438,8 @@ imperative sentence, as in the serve preset.
 
 `lerobot-rollout` calls the policy in its control loop, so the arm holds while a chunk is sampled,
 once every 24 ticks. The praxis server's real-time chunking, which removes this stop, is not ported.
-`--policy.precompute_context=true` (see "Precompute the next context window") works on this rig and
-gives the same joint targets, bit for bit. It moves the encode of the frames and one tick of the
-video backbone out of the stop: on one H100 at 15 Hz the stop went from 1.26 s to 1.19 s.
-
-Parity: on the tiny model, the LeRobot policy and the praxis `Session` with its `So101ServeSession`
-give bitwise equal joint targets through the saved pipelines, with one and with two cameras, and on
-raw frames without the pipelines (`tests/policies/praxis/test_praxis_so101.py`).
+`--policy.precompute_context=true` (see "Precompute the next context window") also works on this rig.
+The tiny-model tests cover one and two cameras, raw frames and saved processor pipelines.
 
 Limits: no fine-tuning (`forward` is single-arm only); the praxis server's real-time chunking and
 the routed NVFP4 inference of `runwayml/praxis-1-so101-nvfp4` (an NVFP4 quantization-aware fine-tune
@@ -499,9 +449,7 @@ of this checkpoint) are not ported.
 
 `lerobot-train` fine-tunes the policy with the objective of the praxis repository (`praxis/train`):
 the joint flow-matching loss of the video and the actions, the text and proprio dropout, the MoE
-sequence-balance term and the routing-bias update after each optimizer step. Given the same window
-and random draws, `PraxisPolicy.forward` is bitwise equal to the praxis trainer's objective on the
-released checkpoint. A window is 93 consecutive frames (chunks of 21, 24, 24, 24) of both cameras
+sequence-balance term and the routing-bias update after each optimizer step. A window is 93 consecutive frames (chunks of 21, 24, 24, 24) of both cameras
 with the observed and the commanded flange pose of every frame and the instruction; the policy
 declares it through `observation_delta_indices` / `action_delta_indices` (93 frames) and keeps the
 windows inside the episodes with `drop_n_last_frames` (93, so the sampler draws the recipe's window
@@ -571,7 +519,7 @@ One save holds the 54 GB sharded model (`pretrained_model/`, loadable by `Praxis
 and `lerobot-eval`) and about 108 GB of optimizer state. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
 avoids allocator fragmentation, as in the praxis trainer.
 
-Measured on 8 x H100 80 GB with `praxis-1-droid`, one window per GPU and `--dataset.episodes` of 256 DROID
+Before the migration, measured on 8 x H100 80 GB with `praxis-1-droid`, one window per GPU and `--dataset.episodes` of 256 DROID
 episodes (the Hub videos), 1,000 optimizer steps: 3.7 s per step after the first (which compiles the
 kernels), 48.5 GB of GPU memory per rank, the data loader keeping up with 8 workers per rank. The
 loss goes from 0.216 over the first hundred steps to 0.190 over the last hundred (video 0.191 to
@@ -596,12 +544,10 @@ torchrun --nproc-per-node=4 $(which lerobot-train) ... --parallelism.dp_shard=4 
 Leave `--peft.full_training_modules` unset: the policy's default `modules_to_save` is the training
 counter, which the adapter has to carry (the configuration refuses an adapter without it); the only
 other modules it accepts are the three head modules of the rig, for a fine-tune from the base
-checkpoint (below). The MoE routing biases belong to the base and stay fixed under PEFT. Measured with r 16, alpha 32 and the
-default targets on 4 x H100 (`--parallelism.dp_shard=4`): 5.5M trainable parameters, 2.3 s per step
-with one window per GPU, 30 GB of GPU memory per rank, a 22 MB adapter; `--parallelism.dp_replicate`
-with `dp_shard` (HSDP) works as well. The total loss stays near 0.22 over 500 steps because the
-frozen backbone owns the video term; the action term goes from 0.026 to 0.022. The adapter of that
-run scores 52 of 56 on `droid_guard`, loaded on top of the base by `lerobot-eval`.
+checkpoint (below). The MoE routing biases belong to the base and stay fixed under PEFT. Transformers splits the
+fused key/value and gate/up projections. Train new adapters against the Transformers model.
+To reuse an old adapter, merge it into the base policy with the LeRobot version it was trained on,
+then load the resulting full policy with the new version.
 
 The checkpoint holds the adapter (`adapter_config.json`, `adapter_model.safetensors`); `lerobot-eval`
 loads it on top of the base through `--policy.path`. To get a plain checkpoint for the sim, the
@@ -641,7 +587,7 @@ python examples/praxis/init_heads.py --base runwayml/praxis-1-base-lerobot --out
 # six new head tensors trained in full next to the adapters:
 torchrun --nproc-per-node=4 $(which lerobot-train) ... --policy.path=outputs/praxis-1-myrig \
     --parallelism.dp_shard=4 --peft.r=16 --peft.lora_alpha=32 \
-    --peft.full_training_modules='["train_counter","action_expert.action_encoder.w1","action_expert.embed_proprio","action_expert.head"]'
+    --peft.full_training_modules='["train_counter","action_expert.action_embedding.action_in_proj","action_expert.embed_proprio","action_expert.action_out_proj"]'
 ```
 
 The state and action columns hold the DROID pose and gripper `[x, y, z, roll, pitch, yaw, gripper]`

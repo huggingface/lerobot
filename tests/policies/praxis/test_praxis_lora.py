@@ -37,12 +37,15 @@ def _wrap(policy: PraxisPolicy, tmp_path: Path, **overrides):
 
 def test_default_targets_are_the_action_expert_projections(tmp_path: Path) -> None:
     policy = make_tiny_policy(seed=1)
-    n_blocks = len(policy.model.action_expert.blocks)
+    n_blocks = len(policy.model.action_expert.layers)
     peft_model = _wrap(policy, tmp_path)
     lora_layers = [n for n, m in peft_model.named_modules() if isinstance(m, peft.tuners.lora.Linear)]
-    assert len(lora_layers) == 5 * n_blocks
-    assert all("action_expert.blocks." in n for n in lora_layers)
-    assert all(n.rsplit(".", 1)[1] in {"to_q", "to_kv", "to_out", "mlp_in", "mlp_out"} for n in lora_layers)
+    assert len(lora_layers) == 7 * n_blocks
+    assert all("action_expert.layers." in n for n in lora_layers)
+    assert all(
+        n.rsplit(".", 1)[1] in {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
+        for n in lora_layers
+    )
     trainable = [n for n, p in peft_model.named_parameters() if p.requires_grad]
     assert trainable and all("lora_" in n for n in trainable)
     params = peft_model.get_optim_params()
@@ -123,13 +126,15 @@ def test_adapter_fine_tune_keeps_the_router_biases_and_saves_the_counter(tmp_pat
     and the training counter is part of the adapter (`modules_to_save`)."""
     from safetensors.torch import load_file
 
-    from lerobot.policies.praxis.praxis_core.layers import MoEFeedForward
-
     policy = make_tiny_policy(seed=30)
     peft_policy = _wrap(policy, tmp_path, r=2, lora_alpha=4)
     base = peft_policy.get_base_model()
     assert base._peft_active()
-    biases = [m.expert_bias.clone() for m in base.model.modules() if isinstance(m, MoEFeedForward)]
+    biases = [
+        m.e_score_correction_bias.clone()
+        for m in base.model.modules()
+        if hasattr(m, "e_score_correction_bias")
+    ]
     assert biases, "the tiny model has MoE blocks"
     batch = training_batch(base, seed=31)
     base.train()
@@ -137,9 +142,9 @@ def test_adapter_fine_tune_keeps_the_router_biases_and_saves_the_counter(tmp_pat
     loss.backward()
     base.update()
     for module, before in zip(
-        [m for m in base.model.modules() if isinstance(m, MoEFeedForward)], biases, strict=True
+        [m for m in base.model.modules() if hasattr(m, "e_score_correction_bias")], biases, strict=True
     ):
-        assert torch.equal(module.expert_bias, before)
+        assert torch.equal(module.e_score_correction_bias, before)
     assert int(base.train_counter.calls) == 1
     peft_policy.save_pretrained(tmp_path)
     saved = load_file(str(tmp_path / "adapter_model.safetensors"))
@@ -164,8 +169,6 @@ def test_lora_from_the_base_trains_the_rig_heads(tmp_path: Path) -> None:
     """A fine-tune from the base checkpoint names the six new head tensors in `full_training_modules`:
     they train in full next to the adapters, the adapter carries them, and the merge keeps them."""
     from safetensors.torch import load_file
-
-    from lerobot.policies.praxis.praxis_core.checkpoint import BASE_HEAD_TENSORS
 
     merge_adapter = load_example("merge_praxis_adapter").merge_adapter
     policy = make_tiny_policy(seed=40)
@@ -202,7 +205,7 @@ def test_lora_from_the_base_trains_the_rig_heads(tmp_path: Path) -> None:
     merged = PraxisPolicy.from_pretrained(out, strict=True, load_frozen_parts=False)
     base_state = PraxisPolicy.from_pretrained(base_dir, strict=True, load_frozen_parts=False).state_dict()
     got = merged.state_dict()
-    head_keys = [n for n in got if any(n.endswith(t) for t in BASE_HEAD_TENSORS)]
+    head_keys = [n for n in got if any(h in n for h in heads)]
     assert len(head_keys) == 6
     for name in head_keys:
         assert torch.equal(got[name], expected[name]), name

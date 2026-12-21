@@ -43,6 +43,7 @@ from .tiny_model import (
     FakeAutoencoder,
     FakeTextEncoder,
     make_tiny_policy,
+    runway_state_dict,
     tiny_bimanual_lerobot_config,
     tiny_praxis_config,
 )
@@ -87,8 +88,8 @@ def tiny_base_config() -> dict:
 def save_tiny_base(path: Path, seed: int = 0) -> dict:
     """Write a tiny base checkpoint: the tiny policy's weights without the six head tensors."""
     policy = make_tiny_policy(seed=seed)
-    weights = {k: v for k, v in policy.model.state_dict().items() if k not in BASE_HEAD_TENSORS}
-    assert len(weights) == len(policy.model.state_dict()) - len(BASE_HEAD_TENSORS)
+    weights = {k: v for k, v in runway_state_dict(policy.model).items() if k not in BASE_HEAD_TENSORS}
+    assert len(weights) == len(runway_state_dict(policy.model)) - len(BASE_HEAD_TENSORS)
     config = tiny_base_config()
     validate_base_config(config)
     save_checkpoint(path, weights, config)
@@ -140,12 +141,12 @@ def test_init_heads_makes_a_loadable_policy(tmp_path: Path, monkeypatch) -> None
     policy = PraxisPolicy.from_pretrained(out, config=config, strict=True)  # every tensor present, strict
     policy.vae, policy.text_encoder = FakeAutoencoder(), FakeTextEncoder()
     heads = rig.init_head_tensors(policy.config.model_config, seed=7)
-    state = policy.model.state_dict()
+    state = runway_state_dict(policy.model)
     for name, tensor in heads.items():
         assert torch.equal(state[name].cpu(), tensor), name
     # the base tensors are the base's
     base_policy = make_tiny_policy(seed=3)
-    for name, tensor in base_policy.model.state_dict().items():
+    for name, tensor in runway_state_dict(base_policy.model).items():
         if name not in BASE_HEAD_TENSORS:
             assert torch.equal(state[name].cpu(), tensor), name
     # the processors are there and a training step runs
@@ -185,7 +186,7 @@ def test_init_heads_refuses_a_rig_checkpoint_and_wrong_heads(tmp_path: Path) -> 
         )
     rig_dir = tmp_path / "rig_ckpt"
     policy = make_tiny_policy(seed=1)
-    save_checkpoint(rig_dir, policy.model.state_dict(), policy.config.model_config)
+    save_checkpoint(rig_dir, runway_state_dict(policy.model), policy.config.model_config)
     with pytest.raises(Exception, match="base"):
         init_heads.init_heads(
             rig_dir,

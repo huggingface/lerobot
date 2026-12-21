@@ -20,13 +20,10 @@ Code: https://github.com/runwayml/praxis-1-oss
 
 ## Simulation benchmark
 
-The `droid_guard` suite of the praxis repository (7 DROID tasks x 8 scenes, MuJoCo), run
-through `lerobot-eval` with the `flash` attention
-backend: 54 of 56 episodes with `praxis-1-droid`, on LeRobot 0.6's stack and on the LeRobot 0.7 stack
-(torch 2.15, transformers 5.22); the praxis repository's own runner also scores 54 of 56 on the
-same episodes. Given the same inputs the policy's commands are bitwise equal to the praxis
-repository's. See `docs/source/praxis.mdx` for the per-task numbers of both checkpoints and the
-paired comparison with the praxis repository's runner. The EnvHub Space
+The previous LeRobot implementation completed 54 of 56 episodes on Runway's
+DROID guard suite with the released DROID checkpoint. That score predates the
+migration to Transformers and Diffusers. See `docs/source/praxis.mdx` for the
+original measurements and evaluation commands. The EnvHub Space
 [`runwayml/praxis-sim`](https://huggingface.co/spaces/runwayml/praxis-sim) runs the suite.
 
 ## Fine-tuning

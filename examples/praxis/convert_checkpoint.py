@@ -38,6 +38,7 @@ from pathlib import Path
 
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.praxis.configuration_praxis import (
+    ATTENTION_BACKENDS,
     BIMANUAL_CAMERA_KEYS,
     EMBODIMENT_ARMS,
     PRAXIS_ACTION_DIM,
@@ -220,7 +221,7 @@ def main() -> None:
     parser.add_argument("--wrist-image-key", default="observation.images.wrist")
     parser.add_argument("--vae-id", default=None, help="Wan2.2 VAE weights (path or repo_id:filename)")
     parser.add_argument("--text-encoder-id", default=None, help="Qwen3.5-2B (path or repo id)")
-    parser.add_argument("--attention-backend", default=None, choices=("auto", "flash", "triton", "eager"))
+    parser.add_argument("--attention-backend", default=None, choices=ATTENTION_BACKENDS)
     parser.add_argument(
         "--camera-keys",
         default=None,

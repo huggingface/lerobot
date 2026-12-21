@@ -1,16 +1,13 @@
-# Vendored from runwayml/praxis-1-oss at commit 8dad1a4, original path praxis/train/objective.py.
-# Import paths are rewritten to the LeRobot package; the class PraxisPolicy of praxis.model
-# is renamed PraxisModel here. Keep this file in sync with the upstream file.
+# Adapted from runwayml/praxis-1-oss at commit 8dad1a4, original path praxis/train/objective.py.
 """Training objective of the praxis policy: the loss of one training window.
 
 The objective is the one of the single-arm checkpoint (backbone
 layout ``chunk_causal``). A window holds K chunks of F latents (K = 4, F = 6).
-The backbone reads ``[registers | anchor | text | noised | clean]``
-(``VideoBackbone.forward_chunk_causal``): the K noised chunks, each with its
+The backbone reads ``[registers | anchor | text | noised | clean]``: the K noised chunks, each with its
 own timestep, and the clean copies of chunks 0 to K-2 at timestep 0. Noised
 chunk k attends the clean chunks before it, so one window trains every
 context depth. The clean copies get no loss. The action expert reads the
-encoder taps (``run_expert_on_taps_k``) and denoises the action tokens of all
+encoder taps and denoises the action tokens of all
 K chunks in one pass.
 
 The steps follow the original training code. ``Draws`` holds all random
@@ -69,9 +66,6 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from ..action_expert import run_expert_on_taps_k
-from ..backbone import FRAME_STRIDE, ROW_STRIDE
-from ..model import PraxisModel
 from ..robot_io import (
     NormStats,
     contiguous_chunk_geometry,
@@ -79,14 +73,15 @@ from ..robot_io import (
     proprio_normalize,
     q99_normalize,
 )
-from ..vae import Autoencoder
+from ..vae import Autoencoder, from_policy_latent, to_policy_latent
 from .moe import take_sequence_balance_losses, track_routing
 
 if TYPE_CHECKING:
+    from transformers import PraxisForConditionalGeneration
+
     from .data import TrainingWindow
 
 __all__ = [
-    "EXPERT_FLEX_BACKWARD_OPTIONS",
     "Draws",
     "EncodedWindow",
     "FinetuneModel",
@@ -106,9 +101,6 @@ class ObjectiveSettings:
     above 0, the sequence balance loss uses the expert picks without the
     routing bias. ``action_guard`` is the largest
     action loss of a window that trains (larger values give 0).
-    ``moe_dispatch_chunk_size`` is the token chunk of the expert dispatch of
-    the MoE layers in training (the checkpoint config holds the serve
-    value).
 
     ``fixed_draws`` true gives a window the same random values each time it
     comes back. The trainer then seeds the draws from the seed and the
@@ -125,18 +117,14 @@ class ObjectiveSettings:
     moe_balance_speed: float = 1e-3
     moe_seq_balance_coef: float = 1e-4
     action_guard: float = 5.0
-    moe_dispatch_chunk_size: int = 65536
     fixed_draws: bool = False
 
     def __post_init__(self) -> None:
         # A value from a YAML file can be a string ("1e-4" is a string in
         # YAML 1.1). Convert each number to a float.
         for f in fields(self):
-            if f.name not in ("fixed_draws", "moe_dispatch_chunk_size"):
+            if f.name != "fixed_draws":
                 setattr(self, f.name, float(getattr(self, f.name)))
-        self.moe_dispatch_chunk_size = int(self.moe_dispatch_chunk_size)
-        if self.moe_dispatch_chunk_size < 1:
-            raise ValueError("moe_dispatch_chunk_size must be >= 1")
         if not isinstance(self.fixed_draws, bool):
             raise ValueError(f"fixed_draws must be true or false: {self.fixed_draws!r}")
 
@@ -185,34 +173,9 @@ class Draws:
     proprio_u: Tensor
 
 
-#: The backward template parameters of the compiled flex attention of the
-#: action expert in training. Pinned, so the backward
-#: kernel compiles without autotuning.
-EXPERT_FLEX_BACKWARD_OPTIONS: dict[str, int] = {
-    "bwd_BLOCK_M1": 32,
-    "bwd_BLOCK_M2": 64,
-    "bwd_BLOCK_N1": 64,
-    "bwd_BLOCK_N2": 32,
-}
-
-
 def shifted_timesteps(u: Tensor, shift: float) -> Tensor:
     """Return ``shift * u / (1 + (shift - 1) * u)``: the shifted timesteps."""
     return shift * u / (1.0 + (shift - 1.0) * u)
-
-
-def _fixed_compile_cache_order() -> None:
-    """Make each compiled function use its first compiled variant that fits.
-
-    By default ``torch.compile`` moves the variant of the last call to the
-    front of its cache. The flex attention of the backbone gets a static
-    variant for the first sequence length and a dynamic variant later. The
-    two variants give different gradient bits. This function turns the
-    reordering off.
-    """
-    set_lru = getattr(torch._C._dynamo.eval_frame, "_set_lru_cache", None)
-    if set_lru is not None:
-        set_lru(False)
 
 
 class FinetuneModel(nn.Module):
@@ -229,13 +192,12 @@ class FinetuneModel(nn.Module):
     ``chunk_causal`` backbone and the trunk-rope expert (the only layout).
 
     The constructor installs the routing hooks of the MoE layers
-    (``praxis.train.moe.track_routing``). It also fixes the cache order of
-    the compiled functions of the process (``_fixed_compile_cache_order``).
+    (``track_routing``).
     """
 
     def __init__(
         self,
-        policy: PraxisModel,
+        policy: PraxisForConditionalGeneration,
         settings: ObjectiveSettings,
         text_uncond: Tensor | None = None,
     ) -> None:
@@ -250,32 +212,12 @@ class FinetuneModel(nn.Module):
             seq_balance=settings.moe_seq_balance_coef > 0.0,
             unbiased_picks=settings.moe_balance_speed > 0.0,
         )
-        for layer in self.moe_layers:
-            layer.dispatch_chunk_size = settings.moe_dispatch_chunk_size
-        expert = policy.action_expert
-        if expert.flex_kernel_options is not None:
-            # The pinned backward block sizes. The forward keys of
-            # the checkpoint config stay as they are.
-            expert.flex_kernel_options = {
-                **expert.flex_kernel_options,
-                **EXPERT_FLEX_BACKWARD_OPTIONS,
-            }
-        _fixed_compile_cache_order()
 
     def set_text_uncond(self, text_uncond: Tensor) -> None:
         """Set the encoded blank caption ``(1, S0, D)`` of the text dropout."""
         if text_uncond.dim() != 3 or text_uncond.shape[0] != 1:
             raise ValueError(f"text_uncond must be (1, S, D), got {text_uncond.shape}")
         self.text_uncond = text_uncond.detach().to("cpu", torch.bfloat16)
-
-    def blocks(self) -> list[nn.Module]:
-        """Return the transformer blocks of both towers and of the action expert."""
-        backbone = self.policy.backbone
-        return [
-            *backbone.encoder.core.blocks,
-            *backbone.decoder.core.blocks,
-            *self.policy.action_expert.blocks,
-        ]
 
     def _text_dropped(self, text_u: Tensor) -> bool:
         return self.training and bool(text_u < self.settings.text_dropout)
@@ -298,14 +240,18 @@ class FinetuneModel(nn.Module):
         if self._text_dropped(text_u):
             n_text = int(self._uncond().shape[1])
         h, w = int(batch.anchor.shape[-2]), int(batch.anchor.shape[-1])
-        ph, pw = self.policy.backbone.decoder.patch_size
+        cfg = self.policy.config.encoder_config
+        ph = pw = cfg.patch_size
         spans = (
-            w + h * ROW_STRIDE,
+            w + h * cfg.row_position_stride,
             n_text,
-            w + h * ROW_STRIDE,
-            w * pw + h * ph * ROW_STRIDE,
+            w + h * cfg.row_position_stride,
+            w * pw + h * ph * cfg.row_position_stride,
         )
-        shifts = [int(torch.randint(0, FRAME_STRIDE - span, (1,), generator=generator)) for span in spans]
+        shifts = [
+            int(torch.randint(0, cfg.frame_position_stride - span, (1,), generator=generator))
+            for span in spans
+        ]
         action_u = torch.rand(kk, generator=generator)
         action_noise = torch.randn(tuple(batch.actions.shape), generator=generator)
         proprio_u = torch.rand(1, generator=generator)
@@ -391,7 +337,6 @@ class FinetuneModel(nn.Module):
         """
         policy, s = self.policy, self.settings
         dev, md = policy.device, policy.dtype
-        kk = len(batch.chunks)
         noised_v, clean, t_k, target_v = self.video_inputs(batch, draws)
         noised_a, t_a, target_a, proprio = self.action_inputs(batch, draws)
         text = batch.text
@@ -400,37 +345,20 @@ class FinetuneModel(nn.Module):
         text = text.to(dev, md)
         shifts = draws.rope_shifts if self.training else (0, 0, 0, 0)
 
-        out = policy.backbone.forward_chunk_causal(
-            text,
-            batch.anchor.to(dev, md),
-            clean,
-            noised_v,
-            t_k,
-            rope_shifts=shifts,
-        )
-        taps = out.taps
-        assert out.velocity is not None
-        assert taps.global_spans is not None and taps.noised_span is not None
-        assert taps.rope_ids is not None
-        v_a = run_expert_on_taps_k(
-            policy.action_expert,
-            taps.taps,
-            taps.embeddings,
-            taps.rope_ids,
-            global_spans=taps.global_spans,
-            noised_span=taps.noised_span,
-            clean_span=taps.clean_span,
-            n_chunks=kk,
-            frames_per_chunk=taps.frames_per_chunk,
-            tokens_per_frame=taps.tokens_per_frame,
+        out = policy(
+            text_embeds=text,
+            anchor_latents=from_policy_latent(batch.anchor.to(dev, md)),
+            noised_latents=from_policy_latent(noised_v),
+            clean_latents=from_policy_latent(clean) if clean is not None else None,
+            timesteps=t_k,
             noised_actions=noised_a.to(dev),
-            action_t_per_chunk=t_a.to(dev),
-            proprio_per_chunk=proprio.to(dev),
+            action_timesteps=t_a.to(dev),
+            proprio=proprio.to(dev),
+            position_offsets=shifts,
         )
-
-        err_v = (out.velocity - target_v).pow(2)
+        err_v = (to_policy_latent(out.video_velocity) - target_v).pow(2)
         loss_v = (0 + err_v.sum()) / err_v.numel()
-        p = v_a[0].float()
+        p = out.action_velocity[0].float()
         tgt = target_a[0].to(dev, torch.float32)
         loss_a = (p - tgt).square().mean(-1).mean()
         with torch.no_grad():
