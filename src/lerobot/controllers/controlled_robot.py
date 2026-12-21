@@ -56,9 +56,11 @@ class LowLevelControl(Protocol):
         """Joint keys accepted by write_joint_targets on this embodiment (not all telemetry slots)."""
         ...
 
-    control_lock: Any
-    """Reentrant lock deciding who drives the joints over a span of time: one controller tick, or a
-    whole reset sweep."""
+    @property
+    def control_lock(self) -> threading.RLock:
+        """Reentrant lock deciding who drives the joints over a span of time: one controller tick, or a
+        whole reset sweep."""
+        ...
 
     @property
     def passthrough_features(self) -> dict[str, type]:

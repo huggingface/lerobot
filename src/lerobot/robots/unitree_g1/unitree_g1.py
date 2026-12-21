@@ -60,6 +60,8 @@ else:
 if TYPE_CHECKING:
     import gymnasium as gym
 
+    from lerobot.controllers import LowLevelControl
+
 logger = logging.getLogger(__name__)
 
 
@@ -524,7 +526,7 @@ class UnitreeG1(Robot):
     def reset(
         self,
         control_dt: float | None = None,
-        default_positions: list[float] | None = None,
+        default_positions: np.ndarray | list[float] | None = None,
     ) -> None:  # move robot to default position
         if control_dt is None:
             control_dt = self.config.control_dt
@@ -601,3 +603,10 @@ class UnitreeG1(Robot):
                 start = self._ease_in_from.setdefault(key, float(self.msg.motor_cmd[motor.value].q))
                 eased[key] = (1.0 - alpha) * start + alpha * float(eased[key])
         return eased
+
+
+if TYPE_CHECKING:
+    # Checked by mypy: the runtime isinstance() test of a Protocol compares member names only, so
+    # it accepts a driver whose signatures have drifted from what ControlledRobot calls.
+    def _as_low_level_control(robot: UnitreeG1) -> LowLevelControl:
+        return robot
