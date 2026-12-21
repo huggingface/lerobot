@@ -21,12 +21,16 @@ from ..configs import CameraConfig, ColorMode
 __all__ = ["ZMQCameraConfig", "ColorMode"]
 
 
+DEFAULT_CAMERA_NAME = "zmq_camera"
+
+
 @CameraConfig.register_subclass("zmq")
 @dataclass
 class ZMQCameraConfig(CameraConfig):
     server_address: str
     port: int = 5555
-    camera_name: str = "zmq_camera"
+    # The default accepts the first available stream. Other names select one stream only.
+    camera_name: str = DEFAULT_CAMERA_NAME
     color_mode: ColorMode = ColorMode.RGB
     timeout_ms: int = 5000
     warmup_s: int = 1
