@@ -374,20 +374,16 @@ class Flux3Config(PreTrainedConfig):
 
     @property
     def observation_delta_indices(self) -> list[int]:
-        """Training window for image observations: the conditioning frame plus ``chunk_size`` future frames."""
-        return self.image_observation_delta_indices
+        """Keep the video training window for observations other than robot state."""
+        start = 1 - self.n_obs_steps if self.conditioning == "history" else 0
+        return list(range(start, self.chunk_size + 1))
 
-    @property
-    def image_observation_delta_indices(self) -> list[int]:
-        return (
-            list(range(1 - self.n_obs_steps, self.chunk_size + 1))
-            if self.conditioning == "history"
-            else list(range(self.window_frames))
-        )
-
-    @property
-    def state_observation_delta_indices(self) -> list[int]:
-        return list(range(1 - self.n_obs_steps, 1)) if self.conditioning == "history" else [0]
+    def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
+        """Condition on robot state through the current frame only."""
+        delta_indices = super().get_delta_indices(features)
+        if OBS_STATE in delta_indices:
+            delta_indices[OBS_STATE] = list(range(1 - self.n_obs_steps, 1))
+        return delta_indices
 
     @property
     def action_delta_indices(self) -> list[int]:

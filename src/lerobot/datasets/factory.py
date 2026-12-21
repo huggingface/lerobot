@@ -21,7 +21,7 @@ import torch
 
 from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
 from lerobot.transforms import ImageTransforms
-from lerobot.utils.constants import ACTION, IMAGENET_STATS, OBS_IMAGE, OBS_PREFIX, OBS_STATE, REWARD
+from lerobot.utils.constants import IMAGENET_STATS
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
@@ -36,72 +36,43 @@ logger = logging.getLogger(__name__)
 
 
 def resolve_delta_timestamps(
-    cfg: PreTrainedConfig | RewardModelConfig,
+    model_cfg: PreTrainedConfig | RewardModelConfig,
+    dataset_cfg: DatasetConfig,
     ds_meta: LeRobotDatasetMetadata,
-    rename_map: dict[str, str] | None = None,
 ) -> dict[str, list[float]] | None:
-    """Resolves delta_timestamps by reading from the 'delta_indices' properties of the config.
+    """Resolve frame offsets on the original dataset columns before any renaming.
 
     Args:
-        cfg (PreTrainedConfig | RewardModelConfig): The config to read delta_indices from. Both
-            ``PreTrainedConfig`` and concrete ``RewardModelConfig`` subclasses expose the
-            ``{observation,action,reward}_delta_indices`` properties used below.
-        ds_meta (LeRobotDatasetMetadata): The dataset from which features and fps are used to build
-            delta_timestamps against.
+        model_cfg: Policy or reward model configuration supplying default frame offsets.
+        dataset_cfg: Dataset configuration with optional per-column overrides in `delta_indices`.
+            An explicit `None` cancels a window. `[0]` requests the current frame with a padding mask.
+        ds_meta: Source dataset metadata, including its features and frame rate.
 
     Returns:
-        dict[str, list[float]] | None: A dictionary of delta_timestamps, e.g.:
-            {
-                "observation.state": [-0.04, -0.02, 0]
-                "observation.action": [-0.02, 0, 0.02]
-            }
-            returns `None` if the resulting dict is empty.
+        Offsets in seconds keyed by native column name, or `None` if no windows are requested.
     """
-    # Only policies that opt into modality-specific history (currently Pi05 with MEM)
-    # define these; everything else falls back to the shared observation indices.
-    explicit_image_indices = getattr(cfg, "image_observation_delta_indices", None)
-    image_indices = (
-        explicit_image_indices if explicit_image_indices is not None else cfg.observation_delta_indices
-    )
-    explicit_state_indices = getattr(cfg, "state_observation_delta_indices", None)
-    state_indices = (
-        explicit_state_indices if explicit_state_indices is not None else cfg.observation_delta_indices
-    )
+    features = ds_meta.features
+    overrides = dataset_cfg.delta_indices
+    if unknown := overrides.keys() - features.keys():
+        raise ValueError(f"Unknown dataset keys in delta_indices: {sorted(unknown)}")
 
-    delta_timestamps: dict[str, list[float]] = {}
-    matched_image_keys: list[str] = []
-    for key in ds_meta.features:
-        policy_key = (rename_map or {}).get(key, key)
-        if policy_key == REWARD and cfg.reward_delta_indices is not None:
-            delta_timestamps[key] = [i / ds_meta.fps for i in cfg.reward_delta_indices]
-        if policy_key == ACTION and cfg.action_delta_indices is not None:
-            delta_timestamps[key] = [i / ds_meta.fps for i in cfg.action_delta_indices]
-        # `OBS_IMAGE` matches both the `observation.image` and `observation.images.<cam>`
-        # conventions; matching `OBS_IMAGES` alone would silently give singular-key
-        # datasets no image history at all.
-        if policy_key.startswith(OBS_IMAGE):
-            indices = image_indices
-            matched_image_keys.append(key)
-        elif policy_key == OBS_STATE:
-            indices = state_indices
-        else:
-            indices = cfg.observation_delta_indices if policy_key.startswith(OBS_PREFIX) else None
-        if indices is not None:
-            delta_timestamps[key] = [i / ds_meta.fps for i in indices]
+    defaults = model_cfg.get_delta_indices(features)
+    timestamps = {}
+    for key, feature in features.items():
+        indices = overrides[key] if key in overrides else defaults.get(key)
+        if indices is None:
+            continue
+        if not isinstance(indices, list) or not indices or any(type(i) is not int for i in indices):
+            raise ValueError(f"delta_indices for {key!r} must be a nonempty list of integers or None.")
+        if key in ("timestamp", "task_index"):
+            raise ValueError(
+                f"delta_indices cannot window {key!r}, which identifies the current frame or task."
+            )
+        if feature.get("dtype") in ("language", "string"):
+            raise ValueError(f"delta_indices cannot request a time window for text column {key!r}.")
+        timestamps[key] = [i / ds_meta.fps for i in indices]
 
-    # A policy asking for an image history that no dataset key can supply would train
-    # on single frames without any error, so fail instead of degrading silently.
-    if explicit_image_indices is not None and len(explicit_image_indices) > 1 and not matched_image_keys:
-        raise ValueError(
-            f"{type(cfg).__name__} requests {len(explicit_image_indices)} history frames per camera, but no "
-            f"dataset feature maps to an image key. Dataset features: {sorted(ds_meta.features)}. "
-            "Image keys must be named `observation.image*` after applying `--rename_map`."
-        )
-
-    if len(delta_timestamps) == 0:
-        return None
-
-    return delta_timestamps
+    return timestamps or None
 
 
 def split_train_eval_episodes(
@@ -254,15 +225,17 @@ def make_train_eval_datasets(
     per task from metadata and builds train and eval datasets separately when `eval_split > 0.0`.
     """
     seed = cfg.seed if cfg.seed is not None else DEFAULT_STREAMING_SEED
-    ds_meta = _load_metadata(cfg.dataset)
-    delta_timestamps = resolve_delta_timestamps(cfg.trainable_config, ds_meta, cfg.rename_map)
+    model_cfg = cfg.trainable_config
+    dataset_cfg = cfg.dataset
+    ds_meta = _load_metadata(dataset_cfg)
+    delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, ds_meta)
     episodes = resolve_episode_indices(
-        cfg.dataset.episodes, ds_meta.total_episodes, cfg.dataset.exclude_episodes
+        dataset_cfg.episodes, ds_meta.total_episodes, dataset_cfg.exclude_episodes
     )
-    train_episodes, eval_episodes = split_train_eval_episodes(ds_meta, cfg.dataset.eval_split, episodes)
+    train_episodes, eval_episodes = split_train_eval_episodes(ds_meta, dataset_cfg.eval_split, episodes)
 
     # On the "gpu" backend the workers only decode. lerobot-train augments each batch on the policy device.
-    image_transforms_cfg = cfg.dataset.image_transforms
+    image_transforms_cfg = dataset_cfg.image_transforms
     train_image_transforms = (
         ImageTransforms(image_transforms_cfg)
         if image_transforms_cfg.enable and image_transforms_cfg.backend == "dataloader"
@@ -270,7 +243,7 @@ def make_train_eval_datasets(
     )
 
     train_dataset = _make_single_dataset(
-        cfg.dataset,
+        dataset_cfg,
         delta_timestamps,
         episodes=train_episodes,
         image_transforms=train_image_transforms,
@@ -282,10 +255,10 @@ def make_train_eval_datasets(
 
     n_train = len(train_episodes) if train_episodes is not None else ds_meta.total_episodes
     logger.info(
-        f"Train/eval split: {n_train} train, {len(eval_episodes)} eval (eval_split={cfg.dataset.eval_split})"
+        f"Train/eval split: {n_train} train, {len(eval_episodes)} eval (eval_split={dataset_cfg.eval_split})"
     )
     eval_dataset = _make_single_dataset(
-        cfg.dataset,
+        dataset_cfg,
         delta_timestamps,
         episodes=eval_episodes,
         image_transforms=None,

@@ -90,6 +90,9 @@ class DatasetConfig:
     # Storage connection options (string keys and values) for Lance dataset backends.
     # Configs are logged and saved; credential-like entries are removed in __post_init__.
     storage_options: dict[str, str] | None = None
+    # Per-column frame offsets in the original dataset. Omit a key to inherit the model
+    # default, or set it to None to read just the current frame without a time window.
+    delta_indices: dict[str, list[int] | None] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.repo_type not in ("dataset", "bucket"):

@@ -17,7 +17,7 @@ import pytest
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
-from lerobot.configs.default import DatasetConfig
+from lerobot.configs import DatasetConfig, RewardModelConfig
 from lerobot.datasets import factory
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import is_bucket_root
@@ -204,6 +204,48 @@ def test_make_dataset_streaming_resume_continues_same_seed_order(
     resumed_dataset.load_state_dict({"epoch": 0, "offset": offset, "batch_size": 1})
 
     assert _anchor_order(resumed_dataset, 60 - offset) == full[offset:]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("action_window", [None, [0]])
+def test_factory_reads_overridden_native_windows(tmp_path, lerobot_dataset_factory, streaming, action_window):
+    class HistoryConfig(RewardModelConfig):
+        action_delta_indices = [0, 1]
+
+        def get_delta_indices(self, features):
+            assert "state" in features and "observation.state" not in features
+            return super().get_delta_indices(features)
+
+    root = tmp_path / "dataset"
+    lerobot_dataset_factory(
+        root=root, total_episodes=4, total_frames=40, use_videos=False, camera_features={}
+    )
+    cfg = SimpleNamespace(
+        dataset=DatasetConfig(
+            repo_id=DUMMY_REPO_ID,
+            root=str(root),
+            streaming=streaming,
+            eval_split=0 if streaming else 0.5,
+            delta_indices={"state": [0, -1, 0], "action": action_window},
+        ),
+        trainable_config=HistoryConfig(device="cpu"),
+        seed=0,
+        num_workers=0,
+        rename_map={"state": "observation.state"},
+    )
+    train, evaluation = factory.make_train_eval_datasets(cfg)
+    assert (evaluation is None) == streaming
+    for dataset in [train] if streaming else [train, evaluation]:
+        sample = next(iter(dataset)) if streaming else dataset[0]
+        assert sample["state"].shape == (3, 6)
+        assert sample["state"][0].equal(sample["state"][2])
+        assert sample["pad.time.state"].shape == (3,)
+        if not streaming:
+            assert sample["pad.time.state"].tolist() == [False, True, False]
+        if action_window is None:
+            assert "pad.time.action" not in sample
+        else:
+            assert sample["pad.time.action"].tolist() == [False]
 
 
 def test_is_bucket_root() -> None:

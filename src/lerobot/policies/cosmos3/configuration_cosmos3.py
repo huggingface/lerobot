@@ -31,6 +31,7 @@ from draccus.utils import DecodingError
 from lerobot.configs import NormalizationMode, PreTrainedConfig
 from lerobot.optim import AdamWConfig, WarmupStableDecaySchedulerConfig
 from lerobot.utils.constants import ACTION
+from lerobot.utils.feature_utils import is_image_feature_key
 from lerobot.utils.import_utils import _transformers_available
 
 if TYPE_CHECKING or _transformers_available:
@@ -545,14 +546,14 @@ class Cosmos3Config(PreTrainedConfig):
             decay_type="linear",
         )
 
-    @property
-    def observation_delta_indices(self) -> None:
-        return None
-
-    @property
-    def image_observation_delta_indices(self) -> list[int]:
-        """The video clip of a training sample: the condition frame and the chunk_size frames the actions lead to."""
-        return list(range(self.chunk_size + 1))
+    def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
+        """Read the conditioning frame and the video frames reached by the action chunk."""
+        delta_indices = super().get_delta_indices(features)
+        frames = list(range(self.chunk_size + 1))
+        for key in delta_indices:
+            if is_image_feature_key(key):
+                delta_indices[key] = frames.copy()
+        return delta_indices
 
     @property
     def drop_n_last_frames(self) -> int:

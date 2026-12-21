@@ -77,9 +77,9 @@ class MyPolicyConfig(PreTrainedConfig):
     def observation_delta_indices(self) -> list[int] | None:
         """Relative timestep offsets the dataset loader provides per observation.
 
-        Return `None` for single-frame policies. For temporal policies that consume
-        multiple past or future frames, return a list of offsets, e.g. `[-20, -10, 0, 10]` for
-        3 past frames at stride 10 and 1 future frame at stride 10.
+        Return `None` for single-frame policies. For a shared observation window,
+        return a list of frame offsets such as `[-20, -10, 0, 10]` for two past frames,
+        the current frame and one future frame.
         """
         return None
 
@@ -94,6 +94,22 @@ class MyPolicyConfig(PreTrainedConfig):
 ```
 
 The string you pass to `@register_subclass` must match `MyPolicy.name` (next section) and is what users supply as `--policy.type` on the CLI. Default to `AdamW` from `lerobot.optim` for `get_optimizer_preset` unless you genuinely need otherwise. `PreTrainedConfig` already declares `dtype: torch.dtype | None`; to give your policy a default precision, redeclare it with a `torch.dtype` value (e.g. `dtype: torch.dtype | None = torch.bfloat16`).
+
+#### Different frame windows by input
+
+The dataset factory calls `get_delta_indices(features)` on the policy or reward configuration. The three properties above provide defaults for observations, actions and rewards. To specialize a subset of inputs, override the method on your configuration and keep the other defaults with `super()`.
+
+```python
+def get_delta_indices(self, features):
+    delta_indices = super().get_delta_indices(features)
+    if "observation.force" in features:
+        delta_indices["observation.force"] = [-2, -1, 0]
+    return delta_indices
+```
+
+The dataset factory passes the original column names to `get_delta_indices`. Checkpoint aliases in `rename_map` do not affect sampling. A dataset can override the result by original column name with [`dataset.delta_indices`](./lerobot-dataset-v3#override-frame-windows-for-training). Setting a window to `None` cancels it. Use `[0]` to request a single step with a time mask.
+
+If you previously supplied `image_observation_delta_indices` or `state_observation_delta_indices`, move that logic into `get_delta_indices`. A dataset can override each default independently. Document which frames your policy needs for training. Keep inference requirements in `chunk_inference_spec()` when the policy uses temporal training targets but serves current observations.
 
 ### Policy class
 

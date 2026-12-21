@@ -4,18 +4,11 @@ from pathlib import Path
 
 import torch
 
-from lerobot.configs import FeatureType
-from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata
+from lerobot.configs import DatasetConfig, FeatureType
+from lerobot.datasets import LeRobotDataset, LeRobotDatasetMetadata, resolve_delta_timestamps
 from lerobot.policies import make_pre_post_processors
 from lerobot.policies.act import ACTConfig, ACTPolicy
 from lerobot.utils.feature_utils import dataset_to_policy_features
-
-
-def make_delta_timestamps(delta_indices: list[int] | None, fps: int) -> list[float]:
-    if delta_indices is None:
-        return [0]
-
-    return [i / fps for i in delta_indices]
 
 
 def main():
@@ -25,38 +18,30 @@ def main():
     # Select your device
     device = torch.device("mps")  # or "cuda" or "cpu"
 
-    dataset_id = "lerobot/svla_so101_pickplace"
+    dataset_cfg = DatasetConfig(repo_id="lerobot/svla_so101_pickplace")
 
     # This specifies the inputs the model will be expecting and the outputs it will produce
-    dataset_metadata = LeRobotDatasetMetadata(dataset_id)
+    dataset_metadata = LeRobotDatasetMetadata(dataset_cfg.repo_id)
     features = dataset_to_policy_features(dataset_metadata.features)
 
     output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}
     input_features = {key: ft for key, ft in features.items() if key not in output_features}
 
-    cfg = ACTConfig(input_features=input_features, output_features=output_features)
-    policy = ACTPolicy(cfg)
-    preprocessor, postprocessor = make_pre_post_processors(cfg, dataset_stats=dataset_metadata.stats)
+    model_cfg = ACTConfig(input_features=input_features, output_features=output_features)
+    policy = ACTPolicy(model_cfg)
+    preprocessor, postprocessor = make_pre_post_processors(model_cfg, dataset_stats=dataset_metadata.stats)
 
     policy.train()
     policy.to(device)
 
-    # To perform action chunking, ACT expects a given number of actions as targets
-    delta_timestamps = {
-        "action": make_delta_timestamps(cfg.action_delta_indices, dataset_metadata.fps),
-    }
-
-    # add image features if they are present
-    delta_timestamps |= {
-        k: make_delta_timestamps(cfg.observation_delta_indices, dataset_metadata.fps)
-        for k in cfg.image_features
-    }
+    # Resolve the policy's frame offsets at this dataset's frame rate.
+    delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, dataset_metadata)
 
     # Instantiate the dataset
-    dataset = LeRobotDataset(dataset_id, delta_timestamps=delta_timestamps)
+    dataset = LeRobotDataset(dataset_cfg.repo_id, delta_timestamps=delta_timestamps)
 
     # Create the optimizer and dataloader for offline training
-    optimizer = cfg.get_optimizer_preset().build(policy.parameters())
+    optimizer = model_cfg.get_optimizer_preset().build(policy.parameters())
     batch_size = 32
     dataloader = torch.utils.data.DataLoader(
         dataset,

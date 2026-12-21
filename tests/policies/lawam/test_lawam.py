@@ -27,7 +27,7 @@ from torch import nn
 pytest.importorskip("transformers", reason="lawam requires the `lawam` extra (transformers)")
 pytest.importorskip("diffusers", reason="lawam requires the `lawam` extra (diffusers)")
 
-from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
+from lerobot.configs import DatasetConfig, FeatureType, NormalizationMode, PolicyFeature
 from lerobot.datasets.factory import resolve_delta_timestamps
 from lerobot.policies.factory import get_policy_class, make_policy_config, make_pre_post_processors
 from lerobot.policies.lawam.configuration_lawam import (
@@ -659,20 +659,23 @@ def test_natural_time_grid_uses_dataset_frequency() -> None:
 
 
 def test_dataset_sampling_uses_the_configured_action_horizon() -> None:
-    cfg = make_config()
-    cfg.chunk_size = 50
-    cfg.action_horizon = 10
+    model_cfg = make_config()
+    model_cfg.chunk_size = 50
+    model_cfg.action_horizon = 10
     dataset_meta = SimpleNamespace(
         fps=25,
         features={ACTION: {}, "observation.images.front": {}},
     )
 
-    delta_timestamps = resolve_delta_timestamps(cfg, dataset_meta)
+    dataset_cfg = DatasetConfig(repo_id="test/lawam")
+    delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, dataset_meta)
 
     assert delta_timestamps is not None
     assert len(delta_timestamps[ACTION]) == 10
     assert delta_timestamps[ACTION][-1] == pytest.approx(9 / 25)
     assert delta_timestamps["observation.images.front"] == pytest.approx([0.0, 9 / 25])
+    model_cfg.num_video_frames = 1
+    assert model_cfg.get_delta_indices(dataset_meta.features)["observation.images.front"] == [0]
 
 
 def test_flow_uses_padded_horizon_and_returns_only_effective_actions(monkeypatch) -> None:

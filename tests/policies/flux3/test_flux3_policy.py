@@ -219,11 +219,13 @@ def test_config_droid_reference_settings():
     assert math.isclose(cfg.action_loss_weight, 50.0) and cfg.action_scale == 2.0
     assert (cfg.num_inference_steps, cfg.guidance_scale, cfg.sampler_shift) == (4, 4.0, 5.0)
     assert cfg.guidance_scale_action == 1.0
-    assert cfg.observation_delta_indices == list(range(33))
-    assert cfg.image_observation_delta_indices == list(range(33))
-    assert cfg.state_observation_delta_indices == [0]
-    assert cfg.action_delta_indices == list(range(32))
-    assert cfg.reward_delta_indices is None
+    delta_indices = cfg.get_delta_indices(
+        {"observation.image": {}, "observation.state": {}, "action": {}, "next.reward": {}}
+    )
+    assert delta_indices["observation.image"] == list(range(33))
+    assert delta_indices["observation.state"] == [0]
+    assert delta_indices["action"] == list(range(32))
+    assert delta_indices["next.reward"] is None
     opt = cfg.get_optimizer_preset()
     assert math.isclose(opt.lr, 1.92e-4) and opt.betas == (0.9, 0.99) and opt.weight_decay == 0.05
     sched = cfg.get_scheduler_preset()
