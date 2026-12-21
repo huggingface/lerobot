@@ -12,7 +12,7 @@ Add a model to LeRobot as an in-tree policy that loads the released weights, rep
 
 [`docs/source/bring_your_own_policies.mdx`](../../../docs/source/bring_your_own_policies.mdx) is the contract: the three building blocks, naming, optional dependencies, wiring, benchmark and PR checklist. Read it first. This skill is the workflow around it.
 
-## Setup: gather before starting
+## Setup
 
 1. **Sources.** Search for the paper, the code repository and the released weights (Hub ids or URLs).
 2. **Scope.** Which variants and checkpoints to support, in which order.
@@ -46,8 +46,8 @@ Upstream usually had a good reason for its own version (fast in its dataloader w
 - **Data in and out:** cameras, image size, frames and their stride, state layout, prompt template, action chunk size, actions run per chunk, normalization, gripper conventions.
 - **Checkpoints:** format and key layout, sizes, gating. Read each `config.json` and processor file: anything not in the native layout needs converting. `huggingface_hub.HfApi().get_safetensors_metadata(repo_id)` reads safetensors headers without downloading the weights.
 - **Benchmark:** which of the paper's reported results are on benchmarks LeRobot already supports (`docs/source/_toctree.yml` lists them under "Benchmarks"). Reproduce the most challenging one, such as RoboCasa365, RoboTwin 2.0 or LIBERO-plus.
-- **Licences:** code, weights, every backbone and anything vendored.
-- **Similar LeRobot policies:** the two or three policies in `src/lerobot/policies/` whose architecture is closest to the model's. You can then use that knowledge to guide the port, some challenges they solved might be useful for your policy too.
+- **Licences:** code, weights, every backbone and anything vendored. In-tree, the code ships with LeRobot (Apache-2.0) and the converted weights are republished on the Hub: flag to the user and the maintainers anything that doesn't allow that, or restricts commercial use.
+- **Similar LeRobot policies:** the two or three policies in `src/lerobot/policies/` whose architecture is closest to the model's. Use them as a guide: they may have solved the same problems.
 
 ## Key principles
 
