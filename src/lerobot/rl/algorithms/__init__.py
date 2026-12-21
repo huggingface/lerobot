@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .dsrl import DSRLAlgorithm, DSRLAlgorithmConfig
 from .sac import SACAlgorithm, SACAlgorithmConfig
 
 __all__ = [
+    "DSRLAlgorithm",
+    "DSRLAlgorithmConfig",
     "SACAlgorithm",
     "SACAlgorithmConfig",
 ]

@@ -307,10 +307,10 @@ def act_with_policy(
         with policy_timer:
             normalized_observation = preprocessor.process_observation(observation)
             action = transition_to_policy_action(
-                policy_output_to_transition(policy.select_action(batch=normalized_observation))
+                policy_output_to_transition(algorithm.select_action(batch=normalized_observation))
             )
             # Unnormalize only the continuous part.
-            if cfg.policy.num_discrete_actions is not None:
+            if getattr(cfg.policy, "num_discrete_actions", None) is not None:
                 continuous_action = postprocessor.process_action(action[..., :-1])
                 discrete_action = action[..., -1:].to(
                     device=continuous_action.device, dtype=continuous_action.dtype
@@ -366,7 +366,7 @@ def act_with_policy(
         list_transition_to_send_to_learner.append(
             Transition(
                 state=observation,
-                action=executed_action,
+                action=algorithm.get_transition_action(executed_action),
                 reward=reward,
                 next_state=next_observation,
                 done=done,

@@ -22,6 +22,7 @@ from lerobot.configs import DatasetConfig
 from lerobot.configs.train import TrainPipelineConfig
 
 from .algorithms.configs import RLAlgorithmConfig
+from .algorithms.dsrl import DSRLAlgorithmConfig  # noqa: F401
 from .algorithms.factory import make_algorithm_config
 from .algorithms.sac import SACAlgorithmConfig  # noqa: F401
 

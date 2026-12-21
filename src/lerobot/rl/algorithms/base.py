@@ -107,6 +107,22 @@ class RLAlgorithm(HubMixin, abc.ABC):
         """Policy state-dict to push to actors."""
         return {}
 
+    def select_action(self, batch: dict[str, Any]) -> Any:
+        """Rollout action selection. Defaults to the policy's own ``select_action``.
+
+        Algorithms that steer or wrap the policy (e.g. DSRL) override this to run their
+        own sampling before decoding through the policy.
+        """
+        return self.policy.select_action(batch)
+
+    def get_transition_action(self, executed_action: Any) -> Any:
+        """Action to store in the replay buffer for a rollout step.
+
+        Defaults to the executed environment action. Algorithms whose MDP action differs
+        from the executed action (e.g. DSRL stores the sampled initial noise) override this.
+        """
+        return executed_action
+
     @abc.abstractmethod
     def load_weights(self, weights: dict[str, Any], device: str | torch.device = "cpu") -> None:
         """Load policy state-dict received from the learner."""

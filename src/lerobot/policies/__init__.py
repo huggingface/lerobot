@@ -38,8 +38,10 @@ from .fineart_vla.configuration_fineart_vla import FineARTVLAConfig as FineARTVL
 from .flux3.configuration_flux3 import Flux3Config as Flux3Config
 from .g05.configuration_g05 import G05Config as G05Config
 from .gaussian_actor.configuration_gaussian_actor import (
+    ActorNetworkConfig,
     CriticNetworkConfig,
     GaussianActorConfig,
+    PolicyConfig,
 )
 from .gaussian_actor.modeling_gaussian_actor import (
     DISCRETE_DIMENSION_INDEX,
@@ -101,7 +103,9 @@ __all__ = [
     "Flux3Config",
     "GaussianActorConfig",
     "G05Config",
+    "ActorNetworkConfig",
     "CriticNetworkConfig",
+    "PolicyConfig",
     "Evo1Config",
     "GrootConfig",
     "LaWAMConfig",
