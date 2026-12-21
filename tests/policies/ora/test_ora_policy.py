@@ -247,6 +247,36 @@ def test_episode_session_matches_the_training_window(assets, monkeypatch):
     torch.testing.assert_close(torch.stack(recorded), expected, atol=2e-4, rtol=1e-4)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+@pytest.mark.parametrize("compile_mode", ["reduce-overhead", "default"])
+def test_compiled_actions_match_eager_ones(assets, monkeypatch, compile_mode):
+    """`compile_model` replays recorded action turns (and compiles the decoder) without changing the logits."""
+    config = make_config(assets, device="cuda", n_history_steps=6)
+    eager = OraPolicy(config).to("cuda").eval()
+    compiled = OraPolicy(make_config(assets, device="cuda", compile_model=True, compile_mode=compile_mode))
+    compiled.load_state_dict(eager.state_dict())
+    compiled.to("cuda").eval()
+    preprocessor, _ = make_ora_pre_post_processors(config, dataset_stats=STATS)
+    window = window_batch(config, batch_size=1)
+
+    recorded = []
+    sample = modeling_ora.sample_token
+
+    def record(logits, *args):
+        recorded[-1].append(logits)
+        return sample(logits, *args)
+
+    monkeypatch.setattr(modeling_ora, "sample_token", record)
+    for policy in (eager, compiled):
+        recorded.append([])
+        for step in range(config.n_history_steps):
+            policy.predict_action_chunk(preprocessor(step_observation(window, step)))
+    torch.testing.assert_close(torch.stack(recorded[1]), torch.stack(recorded[0]), atol=1e-4, rtol=1e-4)
+    stats = compiled._action_runtime.stats
+    assert stats["replays"] > 0
+    assert (stats["compiled_step_requests"] > 0) == (compile_mode != "reduce-overhead")
+
+
 def test_reasoning_targets_are_supervised_and_masked_history_is_not(assets):
     """The default recipe reasons with a chain of thought written at the frame, or else with the subtask on the frame
     where it starts, as Ora reasons when its plan moves on, and acts on the task alone later in the subtask."""

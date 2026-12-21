@@ -40,17 +40,14 @@ The backbone's Gated DeltaNet layers run on PyTorch kernels by default. Install
 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) for the fused kernels that
 `transformers` uses when it is present.
 
-On CUDA, set `--policy.action_cuda_graph=true` to replay decoder calls when an episode repeats
-the same query and cached-context lengths. The first matching call warms the kernels, the next
-records a graph, and later calls copy the new inputs into its buffers and replay it. Each
-episode has its own graphs, which `reset()` discards. Changes in the kept context can require
-new captures. Vision, sampling, the output head, and the action codec stay eager.
-
-Independently, `--policy.action_compile=decoder` uses `torch.compile` on the full language decoder
-for single action tokens. `--policy.action_compile=mlp` compiles just the feed-forward blocks
-during action decoding. Compilation can take substantially longer than an ordinary step on
-first use and may change BF16 rounding. Both options default to off; either compile scope
-can be used with replay. Training and reasoning-token decoding use the original forward.
+On CUDA, `--policy.compile_model=true` speeds up action turns. Their decoder calls are recorded as CUDA graphs
+and replayed whenever a later step repeats the same query and cached-context lengths: the first matching call warms
+the kernels, the next records a graph, and later ones replay it. The graphs belong to an episode, so `reset()`
+discards them, and a reasoning turn that changes the kept context needs new recordings. `--policy.compile_mode`
+sets what else runs: `reduce-overhead` (the default) only replays graphs, while `default` and `max-autotune` also
+compile the one-token decoder with `torch.compile`, which can take minutes on first use and may change BF16
+rounding. Vision, reasoning text, sampling, the output head and the action codec stay eager, and training is
+unchanged. `lerobot-rollout --use_torch_compile=true` turns the same path on.
 
 ## Checkpoint
 

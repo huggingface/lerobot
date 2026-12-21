@@ -392,16 +392,14 @@ class OraPolicy(PreTrainedPolicy):
 
     def _new_session(self) -> OraSession:
         cache = DynamicCache(config=self.vlm.config.text_config)
-        if self.config.action_cuda_graph or self.config.action_compile != "none":
+        replay = None
+        if self.config.compile_model:
             if not self.allowed_tokens.is_cuda:
-                raise ValueError("Ora action compilation and graph replay require a CUDA policy")
+                raise ValueError("compile_model replays CUDA graphs and needs the policy on a CUDA device")
             if self._action_runtime is None:
                 self._action_runtime = ActionRuntime(self)
-        return OraSession(
-            cache=cache,
-            action_temperature=self.config.action_temperature,
-            replay=ReplayCache(cache, self.full_attention_layers) if self.config.action_cuda_graph else None,
-        )
+            replay = ReplayCache(cache, self.full_attention_layers)
+        return OraSession(cache=cache, action_temperature=self.config.action_temperature, replay=replay)
 
     def _feed(self, session: OraSession, token_ids: list[int] | Tensor, tail: list[int],
               image_features: Sequence[Tensor] = (), grids: Sequence[tuple[int, int]] = ()) -> Tensor:  # fmt: skip

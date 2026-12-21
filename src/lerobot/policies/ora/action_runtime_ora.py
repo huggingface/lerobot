@@ -15,8 +15,6 @@
 
 from collections import Counter, OrderedDict
 from collections.abc import Callable
-from contextvars import ContextVar
-from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -30,6 +28,9 @@ if TYPE_CHECKING:
 
 class ArenaLayer(DynamicLayer):
     """Full-attention cache with a logical prefix and stable addresses between resizes."""
+
+    keys: Tensor | None
+    values: Tensor | None
 
     def __init__(self) -> None:
         super().__init__()
@@ -45,7 +46,7 @@ class ArenaLayer(DynamicLayer):
         capacity = max(2048, 1 << (end - 1).bit_length())
         keys = key.new_empty((*key.shape[:-2], capacity, key.shape[-1]))
         values = value.new_empty((*value.shape[:-2], capacity, value.shape[-1]))
-        if self.length:
+        if self.length and self.keys is not None and self.values is not None:
             keys[..., : self.length, :].copy_(self.keys[..., : self.length, :])
             values[..., : self.length, :].copy_(self.values[..., : self.length, :])
         self.keys, self.values = keys, values
@@ -56,10 +57,13 @@ class ArenaLayer(DynamicLayer):
     def update(self, key_states: Tensor, value_states: Tensor, *args, **kwargs) -> tuple[Tensor, Tensor]:
         end = self.length + key_states.shape[-2]
         self.reserve(end, key_states, value_states)
-        self.keys[..., self.length : end, :].copy_(key_states)
-        self.values[..., self.length : end, :].copy_(value_states)
+        keys, values = self.keys, self.values
+        if keys is None or values is None:
+            raise RuntimeError("The Ora replay cache has no keys and values to write into")
+        keys[..., self.length : end, :].copy_(key_states)
+        values[..., self.length : end, :].copy_(value_states)
         self.length = end
-        return self.keys[..., :end, :], self.values[..., :end, :]
+        return keys[..., :end, :], values[..., :end, :]
 
     def get_seq_length(self) -> int:
         return self.length
@@ -170,9 +174,14 @@ class ActionRuntime:
     def __init__(self, policy: "OraPolicy") -> None:
         self.stats: Counter[str] = Counter()
         self.compiled_step = None
-        self.mlp_scope: ContextVar[bool] | None = None
-        options = {"triton.cudagraphs": False, "emulate_precision_casts": True}
-        if policy.config.action_compile == "decoder":
+        mode = policy.config.compile_mode
+        if mode != "reduce-overhead":
+            # The graphs come from ReplayCache, so inductor's own CUDA graphs stay off.
+            options = {
+                "triton.cudagraphs": False,
+                "emulate_precision_casts": True,
+                "max_autotune": mode == "max-autotune",
+            }
             compiled_step = torch.compile(
                 policy._language_model, backend="inductor", fullgraph=True, dynamic=False, options=options
             )
@@ -187,25 +196,6 @@ class ActionRuntime:
                     return policy._language_model(*args, **kwargs)
 
             self.compiled_step = decoder_forward
-        elif policy.config.action_compile == "mlp":
-            scope = self.mlp_scope = ContextVar("ora_action_mlp", default=False)
-            layers = policy.vlm.model.language_model.layers
-            original = type(layers[0].mlp).forward
-            compiled = torch.compile(
-                original, backend="inductor", fullgraph=True, dynamic=False, options=options
-            )
-
-            def mlp_forward(module: torch.nn.Module, x: Tensor) -> Tensor:
-                if scope.get():
-                    self.stats["compiled_mlp_calls"] += 1
-                    try:
-                        return compiled(module, x)
-                    except FailOnRecompileLimitHit:
-                        self.stats["compile_limit_fallbacks"] += 1
-                return original(module, x)
-
-            for layer in layers:
-                layer.mlp.forward = partial(mlp_forward, layer.mlp)
 
     def forward(
         self,
@@ -221,11 +211,6 @@ class ActionRuntime:
         if eligible and self.compiled_step is not None and x.shape[1] == 1:
             decoder = self.compiled_step
             self.stats["compiled_step_requests"] += 1
-        token = self.mlp_scope.set(eligible) if self.mlp_scope is not None else None
-        try:
-            if replay is not None:
-                return replay.run(decoder, x, mask, pos, cache, eligible, self.stats)
-            return decoder(x, mask, None, pos, cache=cache)
-        finally:
-            if token is not None:
-                self.mlp_scope.reset(token)
+        if replay is not None:
+            return replay.run(decoder, x, mask, pos, cache, eligible, self.stats)
+        return decoder(x, mask, None, pos, cache=cache)

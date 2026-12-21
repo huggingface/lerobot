@@ -116,9 +116,10 @@ class OraConfig(PreTrainedConfig):
     adaptive_action_temperature: bool = True
     text_temperature: float = 0.0
     text_top_k: int = 10
-    # Opt-in CUDA inference. Compile either decoder MLPs or the full one-token action decoder.
-    action_compile: str = "none"
-    action_cuda_graph: bool = False
+    # CUDA only. `compile_model` replays an action turn's decoder calls as CUDA graphs; a `compile_mode` other than
+    # "reduce-overhead" also compiles the one-token decoder with that torch.compile mode.
+    compile_model: bool = False
+    compile_mode: str = "reduce-overhead"
 
     # Images keep their aspect ratio and are resized to a pixel count in [image_min_pixels, image_max_pixels]
     image_min_pixels: int = 65_536
@@ -157,8 +158,10 @@ class OraConfig(PreTrainedConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.action_compile not in {"none", "mlp", "decoder"}:
-            raise ValueError("action_compile must be one of: none, mlp, decoder")
+        if self.compile_mode not in ("reduce-overhead", "default", "max-autotune"):
+            raise ValueError(
+                f"compile_mode must be 'reduce-overhead', 'default' or 'max-autotune', got {self.compile_mode!r}"
+            )
         if self.dtype not in (torch.float32, torch.bfloat16):
             raise ValueError(f"dtype must be float32 or bfloat16, got {self.dtype}")
         if self.normalization_mapping.get("ACTION") != NormalizationMode.IDENTITY:
