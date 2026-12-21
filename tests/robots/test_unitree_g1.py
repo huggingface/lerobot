@@ -434,6 +434,23 @@ class TestActionFeatures:
         assert set(features) == expected
         assert len(features) == len(G1_29_JointArmIndex) + len(REMOTE_KEYS)
 
+    def test_token_observation_is_exactly_what_is_advertised(self, make_robot):
+        """The 64 token values and the camera frames, not those on top of the G1's own telemetry."""
+        factory, mocks = make_robot
+        robot = start(factory(controller=TokenController(), cameras={"head": make_camera_config()}), mocks)
+
+        observation = robot.get_observation()
+
+        assert set(observation) == set(robot.observation_features)
+        assert len(observation) == TOKEN_DIM + 1
+        assert len(g1(robot).get_observation()) > len(observation)
+
+    def test_locomotion_observation_keeps_the_wireless_remote(self, make_robot):
+        """The G1 teleoperator reads the joystick from the robot's observation."""
+        factory, mocks = make_robot
+        robot = start(factory(controller=LocomotionOnlyController()), mocks)
+        assert "wireless_remote" in robot.get_observation()
+
     def test_token_spaces_match(self, make_robot):
         """A token policy consumes its own previous action as state; both must be 64-D."""
         factory, _ = make_robot

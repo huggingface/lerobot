@@ -231,7 +231,7 @@ class TestFreshSession:
 
         after_homing = driver.packets[len(driver.packets) - 1 - driver.kinds()[::-1].index("home") :]
         assert after_homing[0][0] == "home"
-        neutral = dict.fromkeys(controller.target_joint_names, 0.0)
+        neutral = dict.fromkeys(controller.target_joint_names, controller.NEUTRAL)
         assert after_homing[1:] and all(packet == ("targets", neutral) for packet in after_homing[1:])
         assert controller.resets == 2
 

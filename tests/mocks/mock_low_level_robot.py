@@ -67,12 +67,14 @@ class FakeDriver(Robot):
         clock: Callable[[], float] = time.monotonic,
         joints: tuple[str, ...] = JOINTS,
         direct: tuple[str, ...] = ARMS,
+        cameras: dict[str, tuple[int, int, int]] | None = None,
     ) -> None:
         super().__init__(config)
         self.config = config
         self.clock = clock
         self.state_joint_names = self.writable_joint_names = joints
         self.direct_joint_names = direct
+        self.camera_shapes = cameras or {}
         self.packets: list[tuple[Any, ...]] = []
         # When set, the arrival time of the last state: feedback stopped then, and keeps aging.
         self.feedback_at: float | None = None
@@ -88,8 +90,8 @@ class FakeDriver(Robot):
     # Robot
 
     @property
-    def observation_features(self) -> dict[str, type]:
-        return dict.fromkeys(self.state_joint_names, float)
+    def observation_features(self) -> dict[str, type | tuple]:
+        return {**dict.fromkeys(self.state_joint_names, float), **self.camera_shapes}
 
     @property
     def action_features(self) -> dict[str, type]:
@@ -120,7 +122,13 @@ class FakeDriver(Robot):
         self._connected = False
 
     def get_observation(self) -> RobotObservation:
-        return dict(zip(self.state_joint_names, map(float, self.q), strict=True))
+        """Like the G1, returns telemetry beyond its observation features."""
+        return {
+            **dict(zip(self.state_joint_names, map(float, self.q), strict=True)),
+            **{name: np.zeros(shape, np.uint8) for name, shape in self.camera_shapes.items()},
+            "imu.gyro.x": 0.0,
+            "wireless_remote": b"\x00",
+        }
 
     def send_action(self, action: RobotAction) -> RobotAction:
         self._publish("direct", dict(action))
@@ -254,15 +262,32 @@ class JoystickController(StubController):
 
 
 class TokenController(StubController):
-    """Stand-in for SONIC: drives every joint from one token, and takes nothing else."""
+    """Stand-in for SONIC: drives every joint from one token it echoes as state, and takes nothing else.
 
+    Without a command it decodes `NEUTRAL`.
+    """
+
+    NEUTRAL = 0.01
     target_joint_names = (*LEGS, *ARMS)
     action_features = {f"token.{i}.pos": float for i in range(len(JOINTS))}
+    observation_features = dict(action_features)
     requires_complete_action = True
+    supports_position_hold = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.token = [self.NEUTRAL] * len(self.action_features)
+
+    def reset(self) -> None:
+        super().reset()
+        self.token = [self.NEUTRAL] * len(self.action_features)
+
+    def observation_state(self) -> dict[str, float]:
+        return dict(zip(self.observation_features, self.token, strict=True))
 
     def targets(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
-        token = [float(action.get(key, 0.0)) for key in self.action_features]
-        return dict(zip(self.target_joint_names, token, strict=True))
+        self.token = [float(action.get(key, self.NEUTRAL)) for key in self.action_features]
+        return dict(zip(self.target_joint_names, self.token, strict=True))
 
 
 TOKEN = {f"token.{i}.pos": 0.1 * (i + 1) for i in range(len(JOINTS))}

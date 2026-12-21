@@ -166,7 +166,6 @@ class ControlledRobot(Robot):
         self.robot = robot
         self.controller = controller
         self.config = robot.config
-        self.supports_position_hold = controller.supports_position_hold
         commands = dict(controller.action_features)
         # The controller owns its targets, so a joint it drives is never open to direct commands.
         direct = (
@@ -213,6 +212,40 @@ class ControlledRobot(Robot):
         if robot is None or name.startswith("__"):
             raise AttributeError(name)
         return getattr(robot, name)
+
+    # Robot defines the three hold and recording attributes below, so __getattr__ never forwards
+    # them: under a controller they are the session's to answer, not the driver's.
+
+    @property
+    def supports_position_hold(self) -> bool:  # type: ignore[override]
+        """Whether sending the last command again holds the robot, which is the controller's to say.
+
+        Rollout then holds by re-sending it through `send_action`, which also keeps it from timing
+        out. It requires every action feature to be a `.pos` key (SONIC's token).
+        """
+        return self.controller.supports_position_hold
+
+    @property
+    def supports_command_hold(self) -> bool:  # type: ignore[override]
+        """False, whatever the driver supports: its own `hold()` would command joints the controller drives."""
+        return False
+
+    def hold(self) -> None:
+        raise NotImplementedError(
+            f"{self} has no hold() of its own. It is held by sending its last command again, which "
+            f"{type(self.controller).__name__} "
+            + ("supports" if self.supports_position_hold else "does not support")
+            + " (supports_position_hold)."
+        )
+
+    @property
+    def record_sent_action(self) -> bool:  # type: ignore[override]
+        """False: recording keeps the action as requested, in the units of `action_features`.
+
+        `send_action` returns only the keys of one update, with the direct joint targets as the driver
+        applied them (eased in on the G1), which is not a complete action in dataset units.
+        """
+        return False
 
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
@@ -418,13 +451,21 @@ class ControlledRobot(Robot):
         return True
 
     def get_observation(self) -> RobotObservation:
+        """The robot's observation, or the controller's state and the camera frames when it declares one.
+
+        A controller with `observation_features` replaces the robot's proprioception, so exactly the
+        keys of this robot's `observation_features` are returned. The state is the one of the last
+        published step (the neutral one after a connect or a reset). Empty until the robot has one.
+        """
         self._raise_if_failed()
         obs = self.robot.get_observation()
         with self.robot.control_lock:
             self._raise_if_failed()
-            if obs:
-                obs.update(self._controller_state)
-        return obs
+            controller_state = dict(self._controller_state)
+        if not obs or self.controller.observation_features is None:
+            return obs
+        cameras = {key: obs[key] for key in self.observation_features if key not in controller_state}
+        return {**controller_state, **cameras}
 
     def _split(self, action: RobotAction) -> tuple[RobotAction, RobotAction]:
         """Split `action` into the controller's command and the direct joint targets, or raise."""
