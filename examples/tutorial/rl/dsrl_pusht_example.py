@@ -29,8 +29,12 @@ action, so critic/actor updates operate purely in noise space. Decoding happens 
 selects an action to execute.
 
 This script is a short smoke/demo of that loop (a handful of rollout steps and learner updates), not a
-full training run. For real training use the actor-learner entry point ``lerobot-train`` with
-``--algorithm.type=dsrl`` and a frozen diffusion ``--policy`` checkpoint.
+full training run. For real distributed training, run the learner and actor servers with a DSRL
+algorithm config (``algorithm.type=dsrl``) and a frozen diffusion policy checkpoint
+(``policy.pretrained_path``), starting the learner first:
+
+    python -m lerobot.rl.learner --config_path path/to/train_dsrl.json
+    python -m lerobot.rl.actor --config_path path/to/train_dsrl.json
 
 Run:
     uv run python examples/tutorial/rl/dsrl_pusht_example.py
