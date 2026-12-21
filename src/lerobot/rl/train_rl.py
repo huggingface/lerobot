@@ -49,3 +49,12 @@ class TrainRLServerPipelineConfig(TrainPipelineConfig):
 
         if getattr(self.algorithm, "policy_config", None) is None:
             self.algorithm.policy_config = self.policy
+
+        if isinstance(self.algorithm, DSRLAlgorithmConfig) and self.dataset is not None:
+            raise ValueError(
+                "DSRL trains its critic in the diffusion policy's initial-noise space, so offline "
+                "demonstrations (state, env_action, reward, next_state) cannot be mixed in as "
+                "(state, noise, reward, next_state). This DSRL variant (dsrl_sac) does not implement "
+                "the noise-aliasing distillation used by the official dsrl_na to leverage offline "
+                "data. Unset the dataset for DSRL (online rollouts only)."
+            )
