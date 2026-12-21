@@ -1169,7 +1169,7 @@ def test_nested_fixed_size_list_2d_and_3d_roundtrip_and_delta_windows(tmp_path) 
     try:
         item0 = ds_delta[0]
         assert item0["observation.keypoints"].shape == (3, 4, 3)
-        assert item0["observation.keypoints_is_pad"].tolist() == [True, False, False]
+        assert item0["pad.time.observation.keypoints"].tolist() == [True, False, False]
         torch.testing.assert_close(
             item0["observation.keypoints"],
             torch.from_numpy(keypoints_2d[[0, 0, 1]]),
