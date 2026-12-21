@@ -1394,6 +1394,14 @@ def mixed_task_dataset(
     if multiple_files:
         # Exercise real file rotation without generating megabytes of frame values and statistics.
         monkeypatch.setattr("lerobot.datasets.dataset_writer.get_file_size_in_mb", lambda _path: 1)
+    return _record_task_dataset(
+        tmp_path, [["pick", "place", "pick"], ["wait", "carry", "wait"], ["inspect"]], multiple_files
+    )
+
+
+def _record_task_dataset(
+    tmp_path: Path, episode_tasks: list[list[str]], multiple_files: bool = False
+) -> LeRobotDataset:
     dataset = LeRobotDataset.create(
         DUMMY_REPO_ID,
         fps=DEFAULT_FPS,
@@ -1406,7 +1414,7 @@ def mixed_task_dataset(
         video_backend="pyav",
         data_files_size_in_mb=1 if multiple_files else None,
     )
-    for ep_idx, tasks in enumerate([["pick", "place", "pick"], ["wait", "carry", "wait"], ["inspect"]]):
+    for ep_idx, tasks in enumerate(episode_tasks):
         for frame_idx, task in enumerate(tasks):
             dataset.add_frame(
                 {
@@ -1475,6 +1483,16 @@ def _assert_modified_task_labels(dataset: LeRobotDataset, expected: list[list[st
             item = view[idx]
             assert item["task"] == task
             assert item["task_index"].item() == tasks.index(task)
+
+
+def _reopen_with_first_episode_tasks(root: Path, metadata_tasks: list[str]) -> LeRobotDataset:
+    for path in (root / "meta" / "episodes").rglob("*.parquet"):
+        table = pd.read_parquet(path)
+        table["tasks"] = table.apply(
+            lambda row: metadata_tasks if row["episode_index"] == 0 else row["tasks"], axis=1
+        )
+        table.to_parquet(path, index=False)
+    return LeRobotDataset(DUMMY_REPO_ID, root=root, video_backend="pyav")
 
 
 @pytest.mark.parametrize("metadata_tasks", [["pick", "place"], ["place", "pick"]])
@@ -1558,13 +1576,7 @@ def test_modify_tasks_mixed_frames(
 ) -> None:
     """Episode metadata order must not choose frame labels or change episode-level precedence."""
     root = mixed_task_dataset.root
-    for path in (root / "meta" / "episodes").rglob("*.parquet"):
-        table = pd.read_parquet(path)
-        table["tasks"] = table.apply(
-            lambda row: metadata_tasks if row["episode_index"] == 0 else row["tasks"], axis=1
-        )
-        table.to_parquet(path, index=False)
-    dataset = LeRobotDataset(DUMMY_REPO_ID, root=root, video_backend="pyav")
+    dataset = _reopen_with_first_episode_tasks(root, metadata_tasks)
     assert dataset[1]["task"] == "place"  # Preload the reader before modifying disk.
     reader = dataset.reader
     snapshot = _snapshot_non_task_data(root)
@@ -1659,6 +1671,54 @@ def test_modify_tasks_empty_episode_metadata(mixed_task_dataset: LeRobotDataset)
         table.to_parquet(path, index=False)
     dataset.meta.episodes = load_episodes(dataset.root)
     _assert_task_edit_rejected(dataset, {"episode_tasks": {2: "review"}}, "Episode 0 has no task")
+
+
+@pytest.fixture
+def empty_label_dataset(tmp_path: Path) -> LeRobotDataset:
+    root = _record_task_dataset(tmp_path, [[""], ["wait"]]).root
+    dataset = LeRobotDataset(DUMMY_REPO_ID, root=root, video_backend="pyav")
+    assert dataset.meta.episodes[0]["tasks"] == [""]
+    return dataset
+
+
+@pytest.mark.parametrize(
+    "operations", [{"episode_tasks": {1: "stop"}}, {"task_replacements": {"wait": "stop"}}]
+)
+def test_modify_tasks_unresolved_empty_label(empty_label_dataset: LeRobotDataset, operations: dict) -> None:
+    _assert_task_edit_rejected(empty_label_dataset, operations, "Episode 0 has no task")
+
+
+@pytest.mark.parametrize(
+    "operations, expected",
+    [
+        ({"task_replacements": {"": "pick"}}, [["pick"], ["wait"]]),
+        ({"episode_tasks": {0: "pick"}}, [["pick"], ["wait"]]),
+        ({"new_task": "pick"}, [["pick"], ["pick"]]),
+        ({"task_replacements": {"": "pick", "wait": ""}}, [["pick"], [""]]),
+    ],
+)
+def test_modify_tasks_repair_empty_label(
+    empty_label_dataset: LeRobotDataset, operations: dict, expected: list[list[str]]
+) -> None:
+    snapshot = _snapshot_non_task_data(empty_label_dataset.root)
+    _assert_modified_task_labels(modify_tasks(empty_label_dataset, **operations), expected, snapshot)
+
+
+@pytest.mark.parametrize("metadata_tasks", [["", "pick"], ["pick", ""]])
+@pytest.mark.parametrize(
+    "operations, expected",
+    [
+        ({"episode_tasks": {1: "stop"}}, [["", "pick"], ["stop"]]),
+        ({"task_replacements": {"pick": "lift"}, "new_task": "idle"}, [["", "lift"], ["idle"]]),
+    ],
+)
+def test_modify_tasks_mixed_empty_label(
+    tmp_path: Path, metadata_tasks: list[str], operations: dict, expected: list[list[str]]
+) -> None:
+    root = _record_task_dataset(tmp_path, [["", "pick"], ["wait"]]).root
+    dataset = _reopen_with_first_episode_tasks(root, metadata_tasks)
+    snapshot = _snapshot_non_task_data(root)
+    _assert_modified_task_labels(modify_tasks(dataset, **operations), expected, snapshot)
 
 
 def test_modify_tasks_mixed_cli(mixed_task_dataset: LeRobotDataset) -> None:

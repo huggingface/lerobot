@@ -1730,7 +1730,7 @@ def modify_tasks(
         elif new_task:
             episode_overrides[ep_idx] = new_task
             tasks = [new_task]
-        elif original_tasks:
+        elif any(original_tasks):
             tasks = original_tasks
         else:
             raise ValueError(f"Episode {ep_idx} has no task; provide new_task or episode_tasks")
