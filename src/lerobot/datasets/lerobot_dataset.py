@@ -37,6 +37,7 @@ from lerobot.utils.import_utils import get_safe_default_video_backend
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader, DatasetReader
 from .dataset_writer import DatasetWriter
+from .pyav_utils import get_encoder_stream_format
 from .storage import (
     DEFAULT_STORAGE_FORMAT,
     dataset_location,
@@ -487,6 +488,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
             if passed is None:
                 return stored
             differing = [name for name in strict if getattr(stored, name) != getattr(passed, name)]
+            # info.json stores the probed stream, e.g. ``h264_videotoolbox`` + ``nv12`` as ``h264`` + ``yuv420p``.
+            if {"vcodec", "pix_fmt"} & set(differing) and get_encoder_stream_format(
+                passed.vcodec, passed.pix_fmt
+            ) == get_encoder_stream_format(stored.vcodec, stored.pix_fmt):
+                differing = [name for name in differing if name not in ("vcodec", "pix_fmt")]
             if differing:
                 raise ValueError(
                     f"Cannot resume with {type(passed).__name__} settings that differ on {', '.join(differing)}. "
@@ -1011,11 +1017,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
             rgb_encoder: Video encoder settings for cameras (codec, quality, etc.).
                 When ``None``, the settings recorded in ``info.json`` are reused
                 (or the defaults when nothing is recorded yet). A codec or pixel format
-                that differs from the recorded one raises ``ValueError``.
+                that encodes a different stream than the recorded one raises ``ValueError``.
             depth_encoder: Video encoder settings for depth cameras (codec, quality, etc.).
                 When ``None``, the settings recorded in ``info.json`` are reused
-                (or the defaults when nothing is recorded yet). A codec, pixel format,
-                or depth quantization that differs from the recorded one raises ``ValueError``.
+                (or the defaults when nothing is recorded yet). A codec or pixel format
+                that encodes a different stream, or a different depth quantization, raises ``ValueError``.
             encoder_threads: Number of encoder threads (global). ``None``
                 lets the codec decide.
             image_writer_processes: Subprocesses for async image writing.

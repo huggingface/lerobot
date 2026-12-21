@@ -69,6 +69,20 @@ def get_codec(vcodec: str) -> av.codec.Codec | None:
         return None
 
 
+def get_encoder_stream_format(vcodec: str, pix_fmt: str) -> tuple[str, bool, int, int, tuple[int, ...]]:
+    """Stream codec and pixel layout of a *vcodec* + *pix_fmt* encode (``nv12`` and ``yuv420p`` match)."""
+    codec = get_codec(vcodec)
+    # Any size divisible by 4 works; at 0x0 the chroma size is 0 for every format.
+    fmt = av.VideoFormat(pix_fmt, 64, 64)
+    return (
+        codec.canonical_name if codec is not None else vcodec,
+        fmt.is_rgb,
+        fmt.chroma_width(),
+        fmt.chroma_height(),
+        tuple(component.bits for component in fmt.components),
+    )
+
+
 @functools.cache
 def _get_codec_options_by_name(vcodec: str) -> dict[str, av.option.Option]:
     """Private-option name → PyAV ``Option`` for *vcodec* (empty if unavailable)."""

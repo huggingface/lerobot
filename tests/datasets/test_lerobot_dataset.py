@@ -31,12 +31,13 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 import lerobot.datasets.dataset_metadata as dataset_metadata_module
 import lerobot.datasets.lerobot_dataset as lerobot_dataset_module
-from lerobot.configs import DepthEncoderConfig
+from lerobot.configs import DepthEncoderConfig, RGBEncoderConfig
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.dataset_reader import DatasetReader
 from lerobot.datasets.dataset_writer import DatasetWriter
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from tests.fixtures.constants import DEFAULT_FPS, DUMMY_REPO_ID
+from tests.datasets.test_video_encoding import require_h264, require_videotoolbox
+from tests.fixtures.constants import DEFAULT_FPS, DUMMY_REPO_ID, DUMMY_VIDEO_FEATURES
 
 pytestmark = pytest.mark.dataset
 
@@ -574,15 +575,52 @@ def test_resume_reuses_recorded_depth_encoder(tmp_path):
     dataset.save_episode()
     dataset.finalize()
 
-    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root)
+    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root, streaming_encoding=True)
     assert resumed.writer._depth_encoder.depth_max == 5.0
     assert resumed.writer._depth_encoder.use_log is False
+    assert resumed.writer._streaming_encoder._depth_encoder is resumed.writer._depth_encoder
 
     with pytest.raises(ValueError, match="depth_max"):
         LeRobotDataset.resume(
             repo_id=DUMMY_REPO_ID,
             root=root,
             depth_encoder=DepthEncoderConfig(depth_max=10.0, use_log=False),
+        )
+
+
+@require_h264
+@pytest.mark.parametrize("vcodec", ["h264", pytest.param("h264_videotoolbox", marks=require_videotoolbox)])
+def test_resume_accepts_encoder_whose_stream_matches_info(tmp_path, vcodec):
+    """info.json stores the probed stream (h264 + yuv420p), not the encoder name and input pix_fmt."""
+    root = tmp_path / "ds"
+    encoder = RGBEncoderConfig(vcodec=vcodec, pix_fmt="nv12")
+    dataset = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID,
+        fps=DEFAULT_FPS,
+        features=DUMMY_VIDEO_FEATURES,
+        root=root,
+        use_videos=True,
+        rgb_encoder=encoder,
+    )
+    for _ in range(2):
+        dataset.add_frame(
+            {
+                "observation.images.cam": np.zeros((64, 96, 3), dtype=np.uint8),
+                "action": np.zeros(2, dtype=np.float32),
+                "task": "Dummy task",
+            }
+        )
+    dataset.save_episode()
+    dataset.finalize()
+
+    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root, rgb_encoder=encoder)
+    assert resumed.writer._rgb_encoder is encoder
+
+    with pytest.raises(ValueError, match="pix_fmt"):
+        LeRobotDataset.resume(
+            repo_id=DUMMY_REPO_ID,
+            root=root,
+            rgb_encoder=RGBEncoderConfig(vcodec="h264", pix_fmt="yuv444p"),
         )
 
 
