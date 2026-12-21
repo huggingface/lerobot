@@ -25,6 +25,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from lerobot.controllers import ControlledRobot, Controller, LowLevelControl
@@ -661,3 +662,100 @@ class TestFeedbackTimeout:
 
         assert "stop" not in driver.kinds()
         assert driver.wait_for("targets") == NEUTRAL_LEGS
+
+
+class TestLifecycle:
+    def test_is_connected_spans_the_session(self, driver: FakeDriver) -> None:
+        robot = ControlledRobot(driver, JoystickController())
+        assert not robot.is_connected
+
+        robot.connect()
+        assert robot.is_connected
+
+        robot.disconnect()
+        assert not robot.is_connected
+
+    def test_connecting_a_running_robot_does_nothing(self, connected: Any) -> None:
+        controller = TokenController()
+        controller.default_angles = np.zeros(4, np.float32)
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action(TOKEN)
+        controller.wait_steps()
+
+        robot.connect()
+        robot.connect(calibrate=False)
+
+        assert (driver.connects, controller.resets, driver.kinds().count("home")) == (1, 1, 1)
+        assert controller.wait_steps() == TOKEN, "the command of the running session was dropped"
+
+    def test_disconnecting_twice_is_safe(self, connected: Any) -> None:
+        robot = connected(JoystickController())
+        robot.disconnect()
+        robot.disconnect()
+        assert robot.robot.kinds().count("stop") == 1
+
+    def test_failed_startup_leaves_the_robot_disconnected(self, driver: FakeDriver, monkeypatch: Any) -> None:
+        controller = TokenController()
+        controller.default_angles = np.zeros(4, np.float32)
+        robot = ControlledRobot(driver, controller)
+        homing = OSError("homing failed")
+        with monkeypatch.context() as patched:
+            patched.setattr(driver, "reset", lambda **kwargs: (_ for _ in ()).throw(homing))
+
+            with pytest.raises(OSError, match="homing failed") as err:
+                robot.connect()
+
+        assert err.value is homing
+        assert err.value.__notes__ == [f"while connecting {robot}"]
+        assert not driver.is_connected and not robot.is_connected
+        assert driver.packets == [("stop",)]
+        wait_for_controller_threads_to_exit()
+
+        robot.connect()  # Nothing is left over to trip the retry.
+        assert driver.wait_for("targets")[0] == "targets"
+        robot.disconnect()
+
+    def test_failed_robot_connect_is_rolled_back(self, driver: FakeDriver, monkeypatch: Any) -> None:
+        robot = ControlledRobot(driver, JoystickController())
+        monkeypatch.setattr(
+            driver, "connect", lambda calibrate=True: (_ for _ in ()).throw(OSError("no link"))
+        )
+
+        with pytest.raises(OSError, match="no link"):
+            robot.connect()
+
+        assert driver.disconnects == 1
+        assert not robot.is_connected
+        wait_for_controller_threads_to_exit()
+
+    def test_failed_rollback_reports_both_errors(self, driver: FakeDriver, monkeypatch: Any) -> None:
+        robot = ControlledRobot(driver, JoystickController())
+        monkeypatch.setattr(
+            driver, "connect", lambda calibrate=True: (_ for _ in ()).throw(OSError("no link"))
+        )
+        monkeypatch.setattr(driver, "disconnect", lambda: (_ for _ in ()).throw(OSError("port stuck")))
+
+        with pytest.raises(ExceptionGroup, match="fully roll back") as err:
+            robot.connect()
+
+        assert [str(error) for error in err.value.exceptions] == ["no link", "port stuck"]
+
+    def test_failed_worker_stays_visible_until_disconnect(self, connected: Any) -> None:
+        """A failed session is neither reported as a healthy connection nor silently restarted."""
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        controller.failure = ValueError("inference failed")
+        driver.wait_until("stop")
+        wait_for_controller_threads_to_exit()
+
+        assert robot.is_connected, "the robot still has to be disconnected"
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="disconnect before restarting") as err:
+                robot.connect()
+            assert err.value.__cause__ is controller.failure
+        assert driver.connects == 1
+
+        robot.disconnect()
+        assert not robot.is_connected

@@ -21,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -154,6 +154,9 @@ class UnitreeG1(Robot):
         self._control_lock = threading.RLock()
         self._shutdown_event = threading.Event()
         self.subscribe_thread: threading.Thread | None = None
+        # The command channel, opened by connect().
+        self.lowcmd_publisher: Any = None
+        self.msg: Any = None
 
         self.arm_ik = G1_29_ArmIK() if config.gravity_compensation else None
 
@@ -404,13 +407,19 @@ class UnitreeG1(Robot):
         zeros: np.ndarray = np.zeros(NUM_MOTORS, dtype=np.float32)
         self.publish_lowcmd(action, kp=zeros, kd=zeros, tau=zeros)
 
-    def disconnect(self):
-        # Signal threads to stop and unblock any waits. A ControlledRobot has already stopped its
-        # controller thread, so zero torque is the robot's last command.
+    def disconnect(self) -> None:
+        # Whether to go passive is decided first, and from the command channel alone: nothing the
+        # shutdown below changes (the event, the subscriber, a camera) may cancel the final stop.
+        go_passive = (
+            not self.config.is_simulation and self.lowcmd_publisher is not None and self.msg is not None
+        )
+
+        # Signal threads to stop and unblock any waits. A ControlledRobot has already ended its
+        # session, so zero torque is the robot's last command.
         self._shutdown_event.set()
 
         # Put robot in passive mode
-        if not self.config.is_simulation and self.is_connected:
+        if go_passive:
             try:
                 self.stop()
             except Exception:

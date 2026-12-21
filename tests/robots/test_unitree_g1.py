@@ -1122,6 +1122,29 @@ class TestDisconnect:
         assert len(packets) == queued + 1, "the held step published once the session had ended"
         assert is_passive(packets[-1])
 
+    @pytest.mark.parametrize("controlled", [False, True], ids=["raw", "controlled"])
+    def test_final_stop_does_not_depend_on_the_connection_check(self, make_robot, monkeypatch, controlled):
+        """With #4584 is_connected turns False as soon as shutdown begins: the stop must still go out."""
+        from lerobot.robots.unitree_g1.unitree_g1 import UnitreeG1
+
+        connected = UnitreeG1.is_connected.fget
+        monkeypatch.setattr(
+            UnitreeG1,
+            "is_connected",
+            property(lambda self: connected(self) and not self._shutdown_event.is_set()),
+        )
+        factory, mocks = make_robot
+        robot = hardware_mode(factory(controller=PausableController() if controlled else None))
+        if controlled:
+            start(robot, mocks)
+        else:
+            robot.connect()
+        packets = record_packets(mocks)
+
+        robot.disconnect()
+
+        assert packets and is_passive(packets[-1])
+
     def test_simulation_skips_zero_torque(self, make_robot):
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)  # the fixture builds simulated robots

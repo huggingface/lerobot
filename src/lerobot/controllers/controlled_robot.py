@@ -230,7 +230,12 @@ class ControlledRobot(Robot):
 
     @property
     def is_connected(self) -> bool:
-        return self.robot.is_connected
+        """True from `connect()` to `disconnect()`, while the robot itself is connected.
+
+        It stays True after a controller failure: the robot is still connected and has to be
+        disconnected. The failure shows in every other call, `connect()` included.
+        """
+        return self._session_open and self.robot.is_connected
 
     @property
     def is_calibrated(self) -> bool:
@@ -253,10 +258,19 @@ class ControlledRobot(Robot):
 
         Every session starts from the controller's neutral command and an empty history: nothing sent
         before this call, in this session or an earlier one, is replayed.
+
+        Connecting a robot whose controller is already running does nothing. When anything fails on
+        the way, the robot is disconnected again before the error propagates, so a failed call
+        leaves nothing acquired.
+
+        Raises:
+            RuntimeError: When the controller of this session has failed, which only `disconnect()`
+                clears, or when the thread of the previous session is still inside a step.
         """
-        if self._session_open:
+        with self.robot.control_lock:
             self._raise_if_failed()
-            raise RuntimeError("Controller is already running")
+            if self._session_open:
+                return
         if self._thread is not None:
             if self._thread.is_alive():
                 raise RuntimeError(
@@ -264,6 +278,20 @@ class ControlledRobot(Robot):
                     "Nothing it computes is published, but a new session cannot start before it returns."
                 )
             self._thread = None
+        try:
+            self._start_session(calibrate)
+        except Exception as connect_error:
+            connect_error.add_note(f"while connecting {self}")
+            try:
+                self.disconnect()
+            except Exception as disconnect_error:
+                disconnect_error.add_note(f"while rolling back the connection of {self}")
+                raise ExceptionGroup(
+                    f"Failed to connect {self} and to fully roll back", [connect_error, disconnect_error]
+                ) from None
+            raise
+
+    def _start_session(self, calibrate: bool) -> None:
         kp, kd = self._gains()
         home = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
         if kp is not None and kd is not None:

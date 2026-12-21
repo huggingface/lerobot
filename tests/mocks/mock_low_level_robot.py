@@ -80,6 +80,7 @@ class FakeDriver(Robot):
         self.after_targets: Callable[[], None] | None = None
         self.q = np.arange(len(joints), dtype=np.float32)
         self.connects = 0
+        self.disconnects = 0
         self._connected = False
         self._lock = threading.RLock()
         self._published = threading.Condition()
@@ -113,6 +114,7 @@ class FakeDriver(Robot):
         self._connected = True
 
     def disconnect(self) -> None:
+        self.disconnects += 1
         if self._connected:
             self.stop()
         self._connected = False
