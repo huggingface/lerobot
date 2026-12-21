@@ -20,6 +20,7 @@ import pytest
 import torch
 
 from lerobot.inference import ExecutionMode
+from lerobot.policies import ACTConfig
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from tests.inference.policy_helpers import (
     ConformingPolicy,
@@ -30,6 +31,19 @@ from tests.inference.policy_helpers import (
 )
 
 NAMES = ("shoulder.pos", "elbow.pos", "gripper.pos")
+
+
+def test_default_chunk_inference_rejects_custom_observation_history():
+    class HistoryConfig(ACTConfig):
+        def get_delta_indices(self, features):
+            delta_indices = super().get_delta_indices(features)
+            if "observation.environment_state" in features:
+                delta_indices["observation.environment_state"] = [-1, 0]
+            return delta_indices
+
+    cfg = HistoryConfig(input_features=tiny_config().input_features, device="cpu")
+    with pytest.raises(ValueError, match="observation.environment_state"):
+        ConformingPolicy(cfg).chunk_inference_spec()
 
 
 @pytest.mark.parametrize("names", [("elbow.pos", "shoulder.pos", "gripper.pos"), ()])

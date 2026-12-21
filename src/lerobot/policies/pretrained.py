@@ -457,14 +457,13 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         config = self.config
         if config.n_obs_steps != 1:
             raise ValueError("Chunk inference requires n_obs_steps=1; observation history is unsupported.")
-        for field_name in (
-            "observation_delta_indices",
-            "image_observation_delta_indices",
-            "state_observation_delta_indices",
-        ):
-            indices = getattr(config, field_name, None)
-            if indices is not None and list(indices) != [0]:
-                raise ValueError(f"Chunk inference cannot sample temporal history ({field_name}).")
+        # Only policies with an explicit serving contract can distinguish temporal
+        # training targets from inputs that the default chunk runner must collect.
+        if inputs := getattr(config, "input_features", None):
+            delta_indices = config.get_delta_indices({key: {"shape": ft.shape} for key, ft in inputs.items()})
+            for key, offsets in delta_indices.items():
+                if key in inputs and offsets is not None and offsets != [0]:
+                    raise ValueError(f"Chunk inference cannot sample temporal history for {key!r}.")
         if getattr(config, "temporal_ensemble_coeff", None) is not None:
             raise ValueError("Chunk inference does not support temporal ensembling.")
         if getattr(config, "use_visual_memory", False) or getattr(config, "use_proprioceptive_memory", False):

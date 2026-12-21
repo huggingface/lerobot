@@ -245,14 +245,12 @@ class RTCEvaluator:
         self.device = cfg.device
 
         # Load dataset with proper delta_timestamps based on policy configuration
-        # Calculate delta_timestamps using the same logic as make_dataset factory
         logging.info(f"Loading dataset: {cfg.dataset.repo_id}")
 
         # Get dataset metadata to extract FPS
         ds_meta = LeRobotDatasetMetadata(cfg.dataset.repo_id)
 
-        # Calculate delta_timestamps from policy's delta_indices
-        delta_timestamps = resolve_delta_timestamps(cfg.policy, ds_meta)
+        delta_timestamps = resolve_delta_timestamps(cfg.policy, cfg.dataset, ds_meta)
 
         # Create dataset with calculated delta_timestamps
         self.dataset = LeRobotDataset(

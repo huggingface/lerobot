@@ -18,6 +18,7 @@ import pytest
 import torch
 from torch import nn
 
+from lerobot.configs import DatasetConfig
 from lerobot.policies.pi05.configuration_pi05 import PI05Config
 from lerobot.policies.pi05.memory import (
     causal_temporal_mask,
@@ -29,42 +30,53 @@ from lerobot.policies.pi05.memory import (
 from lerobot.policies.pi05.modeling_pi05 import PI05Policy, PI05Pytorch
 
 
-def test_pi05_memory_delta_indices_are_modality_specific():
-    baseline = PI05Config()
-    memory = PI05Config(
-        use_visual_memory=True,
-        use_proprioceptive_memory=True,
+@pytest.mark.parametrize("visual", [False, True])
+@pytest.mark.parametrize("proprio", [False, True])
+def test_pi05_memory_delta_indices_are_modality_specific(visual, proprio):
+    cfg = PI05Config(
+        use_visual_memory=visual,
+        use_proprioceptive_memory=proprio,
         memory_frames=6,
         memory_stride=10,
     )
-    assert baseline.image_observation_delta_indices is None
-    assert baseline.state_observation_delta_indices is None
-    assert memory.image_observation_delta_indices == [-50, -40, -30, -20, -10, 0]
-    assert memory.state_observation_delta_indices == [-50, -40, -30, -20, -10, 0]
+    features = {
+        "observation.image": {},
+        "observation.images.front": {},
+        "observation.state": {},
+        "observation.force": {},
+        "action": {},
+    }
+    delta_indices = cfg.get_delta_indices(features)
+    history = [-50, -40, -30, -20, -10, 0]
+    assert (
+        delta_indices["observation.image"]
+        == delta_indices["observation.images.front"]
+        == (history if visual else None)
+    )
+    assert delta_indices["observation.state"] == (history if proprio else None)
+    assert delta_indices["observation.force"] is None
+    assert delta_indices["action"] == list(range(cfg.chunk_size))
 
 
 @pytest.mark.dataset
-def test_delta_timestamps_respect_raw_robomme_rename_map():
+def test_robomme_sampling_uses_explicit_raw_offsets():
     pytest.importorskip("datasets")
     from lerobot.datasets.factory import resolve_delta_timestamps
 
-    metadata = SimpleNamespace(
-        fps=10,
-        features={"image": {}, "wrist_image": {}, "state": {}, "actions": {}},
+    meta = SimpleNamespace(fps=10, features={"image": {}, "wrist_image": {}, "state": {}, "actions": {}})
+    model_cfg = PI05Config(
+        device="cpu", use_visual_memory=True, use_proprioceptive_memory=True, memory_frames=3, memory_stride=5
     )
-    config = PI05Config(
-        use_visual_memory=True,
-        use_proprioceptive_memory=True,
-        memory_frames=3,
-        memory_stride=5,
-    )
-    rename_map = {
-        "image": "observation.images.camera1",
-        "wrist_image": "observation.images.camera2",
-        "state": "observation.state",
-        "actions": "action",
+    dataset_cfg = DatasetConfig(repo_id="lerobot/robomme")
+    assert resolve_delta_timestamps(model_cfg, dataset_cfg, meta) is None
+
+    dataset_cfg.delta_indices = {
+        "image": [-10, -5, 0],
+        "wrist_image": [-10, -5, 0],
+        "state": [-10, -5, 0],
+        "actions": list(range(model_cfg.chunk_size)),
     }
-    deltas = resolve_delta_timestamps(config, metadata, rename_map)
+    deltas = resolve_delta_timestamps(model_cfg, dataset_cfg, meta)
     assert deltas["image"] == [-1.0, -0.5, 0.0]
     assert deltas["wrist_image"] == [-1.0, -0.5, 0.0]
     assert deltas["state"] == [-1.0, -0.5, 0.0]
@@ -101,20 +113,24 @@ def test_inference_history_rejects_a_too_short_queue():
 
 
 @pytest.mark.dataset
-def test_visual_memory_requires_a_matching_image_key():
+def test_visual_memory_resolves_only_matching_image_keys():
     pytest.importorskip("datasets")
     from lerobot.datasets.factory import resolve_delta_timestamps
 
-    config = PI05Config(use_visual_memory=True, memory_frames=3, memory_stride=5)
+    model_cfg = PI05Config(device="cpu", use_visual_memory=True, memory_frames=3, memory_stride=5)
+    dataset_cfg = DatasetConfig(repo_id="test/visual-memory")
 
     # Singular `observation.image` is a valid LeRobot convention and must get history.
     singular = SimpleNamespace(fps=10, features={"observation.image": {}, "action": {}})
-    assert resolve_delta_timestamps(config, singular)["observation.image"] == [-1.0, -0.5, 0.0]
+    assert resolve_delta_timestamps(model_cfg, dataset_cfg, singular)["observation.image"] == [
+        -1.0,
+        -0.5,
+        0.0,
+    ]
 
-    # A dataset with no image key at all must fail instead of training single-frame.
+    # The reader can resolve a partial schema before transforms or model binding.
     stateless = SimpleNamespace(fps=10, features={"observation.state": {}, "action": {}})
-    with pytest.raises(ValueError, match="no dataset feature maps to an image key"):
-        resolve_delta_timestamps(config, stateless)
+    assert set(resolve_delta_timestamps(model_cfg, dataset_cfg, stateless)) == {"action"}
 
 
 def test_proprioceptive_memory_removes_the_state_from_the_prompt():

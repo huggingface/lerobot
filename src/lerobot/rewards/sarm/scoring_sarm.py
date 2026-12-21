@@ -157,6 +157,11 @@ class SARMFrameScorer:
         frames = torch.stack(frame_list)
         states = torch.stack(state_list) if state_list else None
 
+        delta_indices = config.get_delta_indices(dataset.features)
+        indices = delta_indices.get(config.image_key)
+        if not indices or (states is not None and delta_indices.get(config.state_key) != indices):
+            raise ValueError("SARM scoring requires the same frame window for images and robot state.")
+
         query_frames = list(range(0, num_frames, config.stride))
         if query_frames[-1] != num_frames - 1:
             query_frames.append(num_frames - 1)
@@ -169,12 +174,7 @@ class SARMFrameScorer:
             for start in range(0, len(query_frames), self.batch_size):
                 chunk = query_frames[start : start + self.batch_size]
                 # Windows are clamped to the episode, as `LeRobotDataset` does for `delta_timestamps`.
-                windows = torch.tensor(
-                    [
-                        delta_window(frame, config.observation_delta_indices, 0, num_frames)[0]
-                        for frame in chunk
-                    ]
-                )
+                windows = torch.tensor([delta_window(frame, indices, 0, num_frames)[0] for frame in chunk])
                 batch: dict[str, Any] = {
                     config.image_key: frames[windows],
                     "task": task,

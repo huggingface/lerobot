@@ -106,9 +106,12 @@ def test_history_config_and_indices(rich):
     cfg = rich_task_config() if rich else task_config()
     history = 8 if rich else 1
     assert cfg.window_frames == 32 + history
-    assert cfg.image_observation_delta_indices == list(range(1 - history, 33))
-    assert cfg.state_observation_delta_indices == list(range(1 - history, 1))
-    assert cfg.action_delta_indices == list(range(-history, 32))
+    delta_indices = cfg.get_delta_indices(
+        {"observation.images.front": {}, "observation.state": {}, "action": {}}
+    )
+    assert delta_indices["observation.images.front"] == list(range(1 - history, 33))
+    assert delta_indices["observation.state"] == list(range(1 - history, 1))
+    assert delta_indices["action"] == list(range(-history, 32))
     policy = Flux3Policy(cfg)
     assert policy.dit.in_channels["action_cond"] == (12 if rich else 6)
     pre, _ = make_flux3_pre_post_processors(cfg)

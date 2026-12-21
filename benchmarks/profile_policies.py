@@ -140,24 +140,21 @@ def profile_sample_indices(policy_cfg: Any, batch_size: int) -> list[int]:
     return list(range(start, start + batch_size))
 
 
-def current_observation(batch: dict[str, Any], policy_cfg: Any) -> dict[str, Any]:
-    """Select timestamp zero from raw training windows before inference preprocessing."""
-    observation = {
-        k: v for k, v in batch.items() if k != "action" and not k.startswith(("action_", "pad.time."))
-    }
-    for key, value in observation.items():
-        if not key.startswith("observation."):
+def current_observation(batch: dict[str, Any], dataset: Any, rename_map: dict[str, str]) -> dict[str, Any]:
+    """Select the anchor from the windows actually read, before applying checkpoint aliases."""
+    observation = {}
+    for key, value in batch.items():
+        name = rename_map.get(key, key)
+        if name == "action" or name.startswith("action_") or key.startswith("pad.time."):
             continue
-        indices = policy_cfg.observation_delta_indices
-        if key.startswith("observation.image"):
-            indices = getattr(policy_cfg, "image_observation_delta_indices", None) or indices
-        elif key == "observation.state":
-            indices = getattr(policy_cfg, "state_observation_delta_indices", None) or indices
-        feature = (getattr(policy_cfg, "input_features", None) or {}).get(key)
-        feature_rank = len(feature.shape) if feature else (3 if key.startswith("observation.image") else 1)
-        # The video reader already squeezes a singleton time window; tabular columns retain it.
-        if indices is not None and value.ndim == feature_rank + 2:
-            observation[key] = value[:, indices.index(0)]
+        offsets = (dataset.delta_timestamps or {}).get(key)
+        if offsets and name.startswith("observation."):
+            if 0.0 not in offsets:
+                raise ValueError(f"Inference profiling needs offset 0 in the window for {key!r}.")
+            # The video reader may squeeze a singleton time axis.
+            if key not in dataset.meta.video_keys or value.ndim == 5:
+                value = value[:, offsets.index(0.0)]
+        observation[key] = value
     return observation
 
 
@@ -394,7 +391,7 @@ def main(cfg: ProfileConfig) -> None:
                 continue
             try:
                 if mode == "inference":
-                    batch = preprocess(current_observation(deepcopy(raw_batch), policy.config))
+                    batch = preprocess(current_observation(deepcopy(raw_batch), dataset, cfg.rename_map))
 
                     def step(batch: dict[str, Any]) -> Any:
                         # Every sample computes a fresh action, including chunk generation.

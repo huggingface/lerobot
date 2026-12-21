@@ -11,14 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
+from lerobot.configs import DatasetConfig, RewardModelConfig
+from lerobot.datasets import resolve_delta_timestamps
 from lerobot.datasets.feature_utils import (
     check_delta_timestamps,
     get_delta_indices,
 )
+from lerobot.policies import Cosmos3EdgeConfig, Cosmos3NanoConfig, DiffusionConfig, PI05Config
 from tests.fixtures.constants import DUMMY_MOTOR_FEATURES
 
 pytestmark = pytest.mark.dataset
@@ -140,3 +145,133 @@ def test_delta_indices(valid_delta_timestamps_factory, delta_indices_factory):
     expected_delta_indices = delta_indices_factory(min_max_range=min_max_range)
     actual_delta_indices = get_delta_indices(delta_timestamps, fps)
     assert expected_delta_indices == actual_delta_indices
+
+
+@pytest.mark.parametrize("fps", [10, 30])
+def test_native_delta_indices_override_model_defaults(fps):
+    class CustomConfig(RewardModelConfig):
+        def get_delta_indices(self, features):
+            assert set(features) == {"state", "action", "next.reward", "aux"}
+            return {"state": [-1, 0], "action": [0, 1], "next.reward": [1, 0]}
+
+    meta = SimpleNamespace(fps=fps, features={"state": {}, "action": {}, "next.reward": {}, "aux": {}})
+    dataset_cfg = DatasetConfig(
+        repo_id="test/native", delta_indices={"state": [1, -2, 1], "action": None, "aux": [0]}
+    )
+    result = resolve_delta_timestamps(CustomConfig(device="cpu"), dataset_cfg, meta)
+    assert result == {"state": [1 / fps, -2 / fps, 1 / fps], "next.reward": [1 / fps, 0], "aux": [0]}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"missing": None},
+        {"observation.state": None},
+        {"state": []},
+        {"state": [0.5]},
+        {"state": [True]},
+        {"caption": [0]},
+        {"task_index": [0, 1]},
+        {"timestamp": [-1, 0]},
+    ],
+)
+def test_invalid_native_delta_indices(overrides):
+    meta = SimpleNamespace(
+        fps=10, features={"state": {}, "caption": {"dtype": "string"}, "task_index": {}, "timestamp": {}}
+    )
+    dataset_cfg = DatasetConfig(repo_id="test/native", delta_indices=overrides)
+    with pytest.raises(ValueError, match="delta_indices"):
+        resolve_delta_timestamps(RewardModelConfig(device="cpu"), dataset_cfg, meta)
+
+
+@pytest.mark.parametrize("indices", [None, [0], [-1, 0]])
+def test_explicit_native_camera_history(indices):
+    model_cfg = PI05Config(device="cpu", use_visual_memory=True, memory_frames=2, memory_stride=1)
+    dataset_cfg = DatasetConfig(repo_id="test/native", delta_indices={"cam": indices})
+    meta = SimpleNamespace(fps=10, features={"cam": {"dtype": "video"}})
+    expected = None if indices is None else {"cam": [i / 10 for i in indices]}
+    assert resolve_delta_timestamps(model_cfg, dataset_cfg, meta) == expected
+
+
+def test_shared_observation_history_without_a_camera():
+    model_cfg = DiffusionConfig(device="cpu", n_obs_steps=2)
+    dataset_cfg = DatasetConfig(repo_id="test/native")
+    features = {
+        "observation.state": {},
+        "observation.environment_state": {},
+        "observation.caption": {"dtype": "string"},
+        "observation.events": {"dtype": "language"},
+    }
+    meta = SimpleNamespace(fps=10, features=features)
+    assert resolve_delta_timestamps(model_cfg=model_cfg, dataset_cfg=dataset_cfg, ds_meta=meta) == {
+        "observation.state": [-0.1, 0.0],
+        "observation.environment_state": [-0.1, 0.0],
+    }
+
+
+def test_custom_windows_can_extend_and_cancel_inherited_defaults():
+    class ForceConfig(RewardModelConfig):
+        observation_delta_indices = [-1, 0]
+
+        def get_delta_indices(self, features):
+            delta_indices = super().get_delta_indices(features)
+            delta_indices["observation.force"] = [-2, -1, 0]
+            delta_indices["observation.aux"] = None
+            return delta_indices
+
+    meta = SimpleNamespace(
+        fps=10, features={"observation.force": {}, "observation.aux": {}, "observation.state": {}}
+    )
+    model_cfg = ForceConfig(device="cpu")
+    dataset_cfg = DatasetConfig(repo_id="test/force")
+    assert resolve_delta_timestamps(model_cfg, dataset_cfg, meta) == {
+        "observation.force": [-0.2, -0.1, 0.0],
+        "observation.state": [-0.1, 0.0],
+    }
+    dataset_cfg.delta_indices = {"observation.force": None}
+    assert resolve_delta_timestamps(model_cfg, dataset_cfg, meta) == {"observation.state": [-0.1, 0.0]}
+
+
+@pytest.mark.parametrize("config_cls", [Cosmos3NanoConfig, Cosmos3EdgeConfig])
+def test_cosmos3_video_targets_are_camera_only(config_cls):
+    cfg = config_cls(device="cpu")
+    features = {"observation.images.front": {"dtype": "video"}, "observation.state": {}, "action": {}}
+    delta_indices = cfg.get_delta_indices(features)
+    assert delta_indices["observation.images.front"] == list(range(cfg.chunk_size + 1))
+    assert delta_indices["observation.state"] is None
+    assert delta_indices["action"] == list(range(cfg.chunk_size))
+
+
+def test_observation_delta_indices_are_independent_lists():
+    class SharedConfig(RewardModelConfig):
+        observation_delta_indices = [-1, 0]
+
+    cfg = SharedConfig(device="cpu")
+    features = {"observation.state": {}, "observation.environment_state": {}}
+    delta_indices = cfg.get_delta_indices(features)
+    delta_indices["observation.state"].append(1)
+    assert delta_indices["observation.environment_state"] == [-1, 0]
+    assert cfg.get_delta_indices(features)["observation.state"] == [-1, 0]
+
+
+def test_only_canonical_image_names_receive_visual_memory():
+    cfg = PI05Config(device="cpu", use_visual_memory=True, memory_frames=2, memory_stride=1)
+    features = {
+        key: {}
+        for key in (
+            "observation.image",
+            "observation.images.front",
+            "observation.images.wrist",
+            "observation.image_quality",
+            "observation.images",
+            "observation.images.",
+        )
+    }
+    delta_indices = cfg.get_delta_indices(features)
+    assert {key for key, offsets in delta_indices.items() if offsets} == {
+        "observation.image",
+        "observation.images.front",
+        "observation.images.wrist",
+    }
+    delta_indices["observation.images.front"].append(1)
+    assert delta_indices["observation.images.wrist"] == [-1, 0]

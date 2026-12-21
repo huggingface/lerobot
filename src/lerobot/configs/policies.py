@@ -31,6 +31,7 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.device_utils import auto_select_torch_device, is_amp_available, is_torch_device_available
 from lerobot.utils.hub import HubMixin
 
+from .delta_indices import DeltaIndicesMixin
 from .types import FeatureType, PolicyFeature
 
 if TYPE_CHECKING:
@@ -41,7 +42,7 @@ logger = getLogger(__name__)
 
 
 @dataclass
-class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
+class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, DeltaIndicesMixin, abc.ABC):
     """
     Base configuration class for policy models.
 
@@ -111,21 +112,6 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
         if not isinstance(choice_name, str):
             raise TypeError(f"Expected string from get_choice_name, got {type(choice_name)}")
         return choice_name
-
-    @property
-    @abc.abstractmethod
-    def observation_delta_indices(self) -> list[int] | None:
-        raise NotImplementedError
-
-    @property
-    @abc.abstractmethod
-    def action_delta_indices(self) -> list[int] | None:
-        raise NotImplementedError
-
-    @property
-    @abc.abstractmethod
-    def reward_delta_indices(self) -> list[int] | None:
-        raise NotImplementedError
 
     @abc.abstractmethod
     def get_optimizer_preset(self) -> "OptimizerConfig":

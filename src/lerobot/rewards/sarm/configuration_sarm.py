@@ -19,6 +19,7 @@ Paper: https://arxiv.org/abs/2509.25358
 """
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, RewardModelConfig
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
@@ -260,6 +261,18 @@ class SARMConfig(RewardModelConfig):
         rewind_deltas = [-self.frame_gap * (i + 1) for i in range(self.max_rewind_steps)]
 
         return obs_deltas + rewind_deltas
+
+    def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
+        """Use the shared training and scoring window even with custom image and state names."""
+        delta_indices = super().get_delta_indices(features)
+        for key in (self.image_key, self.state_key):
+            if (
+                key in features
+                and key not in delta_indices
+                and features[key].get("dtype") not in ("language", "string")
+            ):
+                delta_indices[key] = self.observation_delta_indices
+        return delta_indices
 
     @property
     def action_delta_indices(self) -> None:

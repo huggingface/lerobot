@@ -23,7 +23,7 @@ from lerobot.optim import (
     CosineDecayWithWarmupSchedulerConfig,
 )
 from lerobot.utils.constants import ACTION, OBS_STATE
-from lerobot.utils.feature_utils import dataset_to_policy_features
+from lerobot.utils.feature_utils import dataset_to_policy_features, is_image_feature_key
 
 from ..rtc.configuration_rtc import RTCConfig
 
@@ -345,14 +345,14 @@ class LingbotVLAV2Config(PreTrainedConfig):
             num_decay_steps=self.scheduler_decay_steps,
         )
 
-    @property
-    def observation_delta_indices(self) -> None:
-        return None
-
-    @property
-    def image_observation_delta_indices(self) -> list | None:
-        """The distillation teachers also see the chunk's last frame (upstream ``use_future_image``)."""
-        return [0, self.chunk_size - 1] if self.align_params else None
+    def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
+        """Distillation teachers also consume the last frame of the chunk."""
+        delta_indices = super().get_delta_indices(features)
+        if self.align_params:
+            for key in delta_indices:
+                if is_image_feature_key(key):
+                    delta_indices[key] = [0, self.chunk_size - 1]
+        return delta_indices
 
     @property
     def action_delta_indices(self) -> list:
