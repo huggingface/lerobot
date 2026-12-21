@@ -54,6 +54,7 @@ Task workflows live in [`.ai/skills/`](./.ai/skills/). Read the matching one bef
 
 - [`.ai/skills/model-integration/SKILL.md`](./.ai/skills/model-integration/SKILL.md): add a new policy, port a model from a paper or a repository, convert released weights.
 - [`.ai/skills/simulation-integration/SKILL.md`](./.ai/skills/simulation-integration/SKILL.md): add a simulation environment or a benchmark, or publish one on the Hub (EnvHub).
+- [`.ai/skills/real2sim/SKILL.md`](./.ai/skills/real2sim/SKILL.md): build a simulated twin of a real robot setup from a dataset recorded on it.
 - [`.ai/skills/policy-training/SKILL.md`](./.ai/skills/policy-training/SKILL.md): train or fine-tune a policy on a dataset, on your GPU or on Hugging Face Jobs, and check that it works.
 
 ## Notes
