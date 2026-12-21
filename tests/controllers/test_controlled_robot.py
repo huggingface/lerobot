@@ -18,6 +18,8 @@ The driver records every command it would put on the wire, in order, so the test
 reaches the motors rather than on the wrapper's internals. No hardware, SDK or checkpoint is used.
 """
 
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -25,10 +27,12 @@ from typing import Any
 import pytest
 
 from lerobot.controllers import ControlledRobot, Controller, LowLevelControl
+from lerobot.utils.errors import DeviceNotConnectedError
 from tests.mocks.mock_low_level_robot import (
     ARMS,
     LEGS,
     TOKEN,
+    WAIT_S,
     FakeDriver,
     FakeDriverConfig,
     JoystickController,
@@ -55,6 +59,16 @@ def connected(driver: FakeDriver) -> Iterator[Any]:
     yield _connected
     for robot in robots:
         robot.disconnect()
+
+
+def wait_for_controller_threads_to_exit() -> None:
+    deadline = time.monotonic() + WAIT_S
+    while any(thread.name == "fake_driver-controller" for thread in threading.enumerate()):
+        assert time.monotonic() < deadline, "controller thread never returned"
+        time.sleep(0.001)
+
+
+NEUTRAL_LEGS = ("targets", {"knee.q": 0.0, "hip.q": 0.0})
 
 
 def test_fake_driver_exposes_low_level_control(driver: FakeDriver) -> None:
@@ -206,3 +220,197 @@ class TestFreshSession:
             robot.send_action(partial)
 
         assert controller.wait_steps() == TOKEN
+
+
+class TestShutdown:
+    def test_stop_is_the_last_packet_when_inference_outlives_disconnect(self, driver: FakeDriver) -> None:
+        """Inference stalls, an arm command is queued, the robot disconnects, then inference returns."""
+        controller = JoystickController()
+        robot = ControlledRobot(driver, controller, step_timeout_s=0.05)
+        robot.connect()
+        robot.send_action({"remote.lx": 0.5})
+        driver.wait_for("targets")
+        controller.pause()
+
+        robot.send_action({"elbow.q": 0.3})  # Not held off by the stalled step.
+        with pytest.raises(TimeoutError, match="did not stop within 0.05 s"):
+            robot.disconnect()
+        published = list(driver.packets)
+        controller.gate.set()
+        wait_for_controller_threads_to_exit()
+
+        assert published[-2:] == [("direct", {"elbow.q": 0.3}), ("stop",)]
+        assert driver.packets == published, "the stalled step published after the stop"
+
+    def test_stop_is_the_last_packet_when_disconnect_waits_for_inference(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        driver.wait_for("targets")
+        controller.pause()
+        targets_before = driver.kinds().count("targets")
+
+        threading.Timer(0.05, controller.gate.set).start()
+        robot.disconnect()
+
+        assert driver.packets[-1] == ("stop",)
+        assert driver.kinds().count("targets") == targets_before
+        wait_for_controller_threads_to_exit()
+
+    def test_reconnect_is_refused_while_the_old_thread_is_inside_a_step(self, driver: FakeDriver) -> None:
+        controller = JoystickController()
+        robot = ControlledRobot(driver, controller, step_timeout_s=0.05)
+        robot.connect()
+        controller.pause()
+        with pytest.raises(TimeoutError):
+            robot.disconnect()
+
+        with pytest.raises(RuntimeError, match="still inside a step"):
+            robot.connect()
+        assert driver.packets[-1] == ("stop",)
+
+        controller.gate.set()
+        wait_for_controller_threads_to_exit()
+        robot.connect()
+        assert driver.wait_for("targets") == NEUTRAL_LEGS
+        robot.disconnect()
+
+    def test_commands_after_disconnect_are_refused(self, connected: Any) -> None:
+        robot = connected(JoystickController())
+        driver = robot.robot
+        robot.disconnect()
+        published = list(driver.packets)
+
+        with pytest.raises(DeviceNotConnectedError):
+            robot.send_action({"elbow.q": 0.3})
+        with pytest.raises(DeviceNotConnectedError):
+            robot.reset()
+
+        assert driver.packets == published
+
+    def test_step_in_flight_is_dropped_by_reset(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        driver.wait_for("targets")
+        controller.pause()
+
+        threading.Timer(0.05, controller.gate.set).start()
+        robot.reset()  # Waits for the step, which must not publish its walking target afterwards.
+        controller.wait_steps()
+
+        after_homing = driver.packets[driver.kinds().index("home") :]
+        assert after_homing[1:] and all(packet == NEUTRAL_LEGS for packet in after_homing[1:])
+
+    def test_reset_fails_the_session_when_the_step_never_returns(self, driver: FakeDriver) -> None:
+        controller = JoystickController()
+        robot = ControlledRobot(driver, controller, step_timeout_s=0.05)
+        robot.connect()
+        controller.pause()
+
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.reset()
+
+        assert isinstance(err.value.__cause__, TimeoutError)
+        assert driver.packets[-1] == ("stop",)
+        assert "home" not in driver.kinds()
+        controller.gate.set()
+        wait_for_controller_threads_to_exit()
+        assert driver.packets[-1] == ("stop",)
+        robot.disconnect()
+
+
+class TestControllerFailure:
+    def test_failure_stops_the_robot_and_refuses_every_later_command(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        controller.failure = ValueError("inference failed")
+        driver.wait_until("stop")
+        published = list(driver.packets)
+
+        calls = (
+            robot.get_observation,
+            robot.reset,
+            robot.connect,
+            lambda: robot.send_action({"elbow.q": 0.3}),
+        )
+        for call in calls:
+            with pytest.raises(RuntimeError, match="Controller stopped") as err:
+                call()
+            assert err.value.__cause__ is controller.failure
+
+        assert driver.packets == published
+        assert published[-1] == ("stop",)
+
+    @pytest.mark.parametrize("bad", ["short-feedback", "undeclared-target"])
+    def test_bad_step_stops_the_robot_before_any_target_is_written(
+        self, driver: FakeDriver, connected: Any, bad: str
+    ) -> None:
+        controller = JoystickController()
+        if bad == "short-feedback":
+            driver.q = driver.q[:-1]
+        else:
+            controller.targets = lambda action, state: {"elbow.q": 0.1}  # type: ignore[method-assign]
+        robot = connected(controller)
+        driver.wait_until("stop")
+
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.get_observation()
+        assert isinstance(err.value.__cause__, ValueError)
+        assert "targets" not in driver.kinds()
+
+    def test_failed_stop_does_not_hide_the_failure(self, connected: Any, monkeypatch: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        stop_attempted = threading.Event()
+
+        def failing_stop() -> None:
+            stop_attempted.set()
+            raise OSError("transport unavailable")
+
+        monkeypatch.setattr(robot.robot, "stop", failing_stop)
+        controller.failure = ValueError("inference failed")
+        assert stop_attempted.wait(WAIT_S)
+        wait_for_controller_threads_to_exit()
+
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.send_action({"elbow.q": 0.3})
+        assert err.value.__cause__ is controller.failure
+        assert "direct" not in robot.robot.kinds()
+
+    def test_session_after_a_failure_starts_clean(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        controller.failure = ValueError("inference failed")
+        driver.wait_until("stop")
+
+        robot.disconnect()
+        controller.failure = None
+        published = len(driver.packets)
+        robot.connect()
+        controller.wait_steps()
+
+        assert all(packet == NEUTRAL_LEGS for packet in driver.packets[published:])
+
+    def test_failure_of_a_step_that_outlived_its_session_changes_nothing(self, driver: FakeDriver) -> None:
+        controller = JoystickController()
+        robot = ControlledRobot(driver, controller, step_timeout_s=0.05)
+        robot.connect()
+        controller.pause()
+        with pytest.raises(TimeoutError):
+            robot.disconnect()
+        published = list(driver.packets)
+
+        controller.failure = ValueError("too late to matter")
+        controller.gate.set()
+        wait_for_controller_threads_to_exit()
+
+        assert driver.packets == published
+        controller.failure = None
+        robot.connect()  # The late failure is not held against the next session.
+        robot.disconnect()

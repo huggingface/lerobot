@@ -24,6 +24,7 @@ import numpy as np
 
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.robots import Robot, RobotConfig
+from lerobot.utils.errors import DeviceNotConnectedError
 
 from ._joint_map import JointMap
 from .controller import Controller, LowLevelState
@@ -103,6 +104,11 @@ class ControlledRobot(Robot):
     controller's commands plus those direct joints, and `send_action` rejects an action holding any
     other key before it writes anything: a whole-body controller (SONIC) takes no joint targets at all.
 
+    The controller computes outside the robot's `control_lock`, which only authorizes writes: a slow
+    step never holds off the commands that stop the robot. Its result is published only if the joints
+    did not change hands meanwhile, so `disconnect()`, `reset()` and a failure are final: a step still
+    in flight when they run is dropped when it returns, even long after.
+
     The wrapper holds no robot state of its own: name, id, calibration and any attribute this class does
     not define (cameras, embodiment, ...) resolve to the robot's, so calibrating through the wrapper is
     calibrating the robot.
@@ -112,11 +118,13 @@ class ControlledRobot(Robot):
             The robot to drive. It must implement `LowLevelControl`.
         controller (`Controller`):
             The controller driving it.
+        step_timeout_s (`float`, *optional*, defaults to 2.0):
+            How long `disconnect()` and `reset()` wait for a controller step in flight to return.
     """
 
     config_class = RobotConfig
 
-    def __init__(self, robot: Robot, controller: Controller) -> None:
+    def __init__(self, robot: Robot, controller: Controller, step_timeout_s: float = 2.0) -> None:
         if not isinstance(robot, LowLevelControl):
             raise TypeError(f"{robot.name} does not expose the low-level control a controller needs")
         self._joints = JointMap(robot.state_joint_names, robot.writable_joint_names, controller)
@@ -145,7 +153,17 @@ class ControlledRobot(Robot):
         self._action_features: dict[str, type] = {**direct, **commands}
         # The last value of each command key in this session; the thread reads a snapshot every tick.
         self._command: dict[str, Any] = {}
+        # What the controller reports as its state (SONIC's token), as of the last published step.
+        self._controller_state: dict[str, float] = controller.observation_state()
+        # Counts the times the joints changed hands (connect, reset, failure, disconnect). A step
+        # computed under an older count is dropped instead of published.
+        self._generation = 0
+        # True from connect() to disconnect(): commands are only accepted in between.
+        self._session_open = False
         self._controller_error: Exception | None = None
+        self._step_timeout_s = step_timeout_s
+        # Held while the controller computes, so reset() can wait for a step in flight.
+        self._stepping = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -200,9 +218,16 @@ class ControlledRobot(Robot):
         Every session starts from the controller's neutral command and an empty history: nothing sent
         before this call, in this session or an earlier one, is replayed.
         """
-        if self._thread is not None:
+        if self._session_open:
             self._raise_if_failed()
             raise RuntimeError("Controller is already running")
+        if self._thread is not None:
+            if self._thread.is_alive():
+                raise RuntimeError(
+                    f"The controller thread of the previous session of {self} is still inside a step. "
+                    "Nothing it computes is published, but a new session cannot start before it returns."
+                )
+            self._thread = None
         kp, kd = self._gains()
         home = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
         if kp is not None and kd is not None:
@@ -213,9 +238,15 @@ class ControlledRobot(Robot):
                 self.robot.reset(default_positions=home)
             self._command.clear()
             self.controller.reset()
+            self._controller_state = self.controller.observation_state()
             self._controller_error = None
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, name=f"{self.name}-controller", daemon=True)
+            self._generation += 1
+            self._session_open = True
+        # One event per session: a thread outliving its session can never be woken into the next one.
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._loop, args=(self._stop,), name=f"{self.name}-controller", daemon=True
+        )
         self._thread.start()
         logger.info(f"Controller thread started ({1.0 / self.controller.control_dt:.0f} Hz)")
 
@@ -223,43 +254,73 @@ class ControlledRobot(Robot):
         if self._controller_error is not None:
             raise RuntimeError("Controller stopped; disconnect before restarting") from self._controller_error
 
-    def _loop(self) -> None:
-        try:
-            self._run_ticks()
-        except Exception as exc:
-            with self.robot.control_lock:
-                # This also covers failures outside the tick, e.g. in the loop's timing.
-                self._controller_error = exc
-                try:
-                    self.robot.stop()
-                except Exception:
-                    logger.exception("Failed to stop the robot after controller failure")
-            logger.exception("Controller thread stopped")
+    def _require_session(self) -> None:
+        """Raise unless the controller is running. Call with `control_lock` held."""
+        self._raise_if_failed()
+        if not self._session_open:
+            raise DeviceNotConnectedError(f"{self} is not connected")
 
-    def _run_ticks(self) -> None:
+    def _fail(self, error: Exception) -> None:
+        """Latch `error` and stop the robot. Call with `control_lock` held."""
+        # Latch and invalidate before stopping, so the fault is recorded even if the stop fails.
+        self._controller_error = error
+        self._generation += 1
+        self._stop.set()
+        try:
+            self.robot.stop()
+        except Exception:
+            logger.exception("Failed to stop the robot after controller failure")
+
+    def _loop(self, stop: threading.Event) -> None:
         control_dt = self.controller.control_dt
         kp, kd = self._gains()
         ticks, since = 0, time.perf_counter()
-        while not self._stop.is_set():
+        while not stop.is_set():
             start = time.perf_counter()
-            with self.robot.control_lock:
-                try:
-                    state = self.robot.read_state()
-                    if state is not None:
-                        targets = self.controller.run_step(self._command.copy(), self._joints.state(state))
-                        self.robot.write_joint_targets(self._joints.targets(targets), kp=kp, kd=kd)
-                except Exception as exc:
-                    # Latch before releasing control: even an already queued arm write must see the fault.
-                    self._controller_error = exc
-                    raise
-            if state is not None:
+            try:
+                published = self._tick(kp, kd)
+            except Exception as exc:
+                with self.robot.control_lock:
+                    if self._session_open and self._controller_error is None:
+                        self._fail(exc)
+                        logger.exception("Controller thread stopped")
+                    else:
+                        # The robot was already stopped: a late failure has nothing left to stop.
+                        logger.warning(f"Controller step failed after its session ended: {exc!r}")
+                return
+            if published:
                 ticks += 1
                 if start - since >= _RATE_LOG_PERIOD_S:
                     logger.info(
                         f"Controller rate: {ticks / (start - since):.1f} Hz (target {1.0 / control_dt:.1f} Hz)"
                     )
                     ticks, since = 0, start
-            time.sleep(max(0.0, control_dt - (time.perf_counter() - start)))
+            stop.wait(max(0.0, control_dt - (time.perf_counter() - start)))
+
+    def _tick(self, kp: np.ndarray | None, kd: np.ndarray | None) -> bool:
+        """Run one controller step and publish its targets. Returns False when nothing was published."""
+        with self.robot.control_lock:
+            if self._controller_error is not None or not self._session_open:
+                return False
+            generation = self._generation
+            command = dict(self._command)
+        with self._stepping:
+            if generation != self._generation:
+                # reset() got in first: the controller it just cleared must not see the old command.
+                return False
+            state = self.robot.read_state()
+            if state is None:
+                return False
+            targets = self._joints.targets(self.controller.run_step(command, self._joints.state(state)))
+            controller_state = self.controller.observation_state()
+        with self.robot.control_lock:
+            # The step ran without the lock. If the joints changed hands meanwhile (reset, failure,
+            # disconnect), its targets belong to a session that no longer drives them.
+            if generation != self._generation:
+                return False
+            self.robot.write_joint_targets(targets, kp=kp, kd=kd)
+            self._controller_state = controller_state
+        return True
 
     def get_observation(self) -> RobotObservation:
         self._raise_if_failed()
@@ -267,7 +328,7 @@ class ControlledRobot(Robot):
         with self.robot.control_lock:
             self._raise_if_failed()
             if obs:
-                obs.update(self.controller.observation_state())
+                obs.update(self._controller_state)
         return obs
 
     def _split(self, action: RobotAction) -> tuple[RobotAction, RobotAction]:
@@ -301,7 +362,7 @@ class ControlledRobot(Robot):
             The command as accepted, with the direct targets as the robot applied them.
         """
         with self.robot.control_lock:
-            self._raise_if_failed()
+            self._require_session()
             command, direct = self._split(action)
             accepted = self.robot.send_action(direct) if direct else {}
             self._command.update(command)
@@ -310,27 +371,55 @@ class ControlledRobot(Robot):
     def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
         """Move to the controller's home pose (or `default_positions`), then start over from its neutral command.
 
-        The last command and the controller's history are both dropped while the thread is still held
-        off, so it cannot half-refill the buffers being cleared: the next tick runs the neutral command,
-        not the one sent before the reset.
+        A step in flight is invalidated, then waited for, before anything moves: the controller is
+        never cleared while it computes, and what it computed before the reset is not published after
+        it. The last command and the controller's history are both dropped, so the next tick runs the
+        neutral command.
+
+        Raises:
+            RuntimeError: When the step in flight does not return within `step_timeout_s`. The robot is
+                stopped and the session failed, as for any controller failure.
         """
         if default_positions is None:
             default_positions = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
         with self.robot.control_lock:
-            self._raise_if_failed()
-            self.robot.reset(control_dt=control_dt, default_positions=default_positions)
-            self._command.clear()
-            self.controller.reset()
+            self._require_session()
+            self._generation += 1
+            if not self._stepping.acquire(timeout=self._step_timeout_s):
+                self._fail(TimeoutError(f"Controller step still running after {self._step_timeout_s} s"))
+                self._raise_if_failed()
+            try:
+                self.robot.reset(control_dt=control_dt, default_positions=default_positions)
+                self._command.clear()
+                self.controller.reset()
+                self._controller_state = self.controller.observation_state()
+            finally:
+                self._stepping.release()
 
     def disconnect(self) -> None:
-        """Stop the controller thread, then disconnect the robot.
+        """End the session, stop the controller thread, then disconnect the robot.
 
-        The thread stops first: a tick still in flight would re-stiffen joints the robot is making passive.
+        The session ends first, under the lock that authorizes writes: from then on neither a step in
+        flight nor a queued `send_action` can reach the motors, so the robot's own shutdown command is
+        the last one published. The thread is then given `step_timeout_s` to return.
+
+        Raises:
+            TimeoutError: When the thread is still inside a step after the robot is disconnected. The
+                thread is kept, and `connect()` refuses to start a new session until it returns.
         """
+        with self.robot.control_lock:
+            self._session_open = False
+            self._generation += 1
+            self._controller_error = None
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            if self._thread.is_alive():
-                logger.warning("Controller thread did not stop cleanly")
-            self._thread = None
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=self._step_timeout_s)
+            if not thread.is_alive():
+                self._thread = None
         self.robot.disconnect()
+        if self._thread is not None:
+            raise TimeoutError(
+                f"The controller thread of {self} did not stop within {self._step_timeout_s} s. "
+                "The robot is disconnected and nothing the thread computes will be published."
+            )

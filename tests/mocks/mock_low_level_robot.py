@@ -150,6 +150,13 @@ class FakeDriver(Robot):
     def kinds(self) -> list[str]:
         return [packet[0] for packet in self.packets]
 
+    def wait_until(self, kind: str) -> None:
+        """Block until a packet of `kind` has been published, now or earlier."""
+        with self._published:
+            assert self._published.wait_for(lambda: kind in self.kinds(), WAIT_S), (
+                f"no {kind!r} packet within {WAIT_S} s; published {self.kinds()}"
+            )
+
     def wait_for(self, kind: str, count: int = 1) -> tuple[Any, ...]:
         """Block until `count` more packets of `kind` are published, and return the last one."""
         with self._published:
@@ -161,7 +168,11 @@ class FakeDriver(Robot):
 
 
 class StubController(Controller):
-    """Records what each step is given. `gate` holds a step inside inference while it is clear."""
+    """Records what each step is given.
+
+    While `gate` is clear a step stays inside inference, and `entered` tells when one got there. A
+    step raises `failure` once it is set.
+    """
 
     control_dt = 0.001
     state_joint_names = (*LEGS, *ARMS)
@@ -172,6 +183,7 @@ class StubController(Controller):
         self.gate = threading.Event()
         self.gate.set()
         self.entered = threading.Event()
+        self.failure: Exception | None = None
         self._stepped = threading.Condition()
 
     def reset(self) -> None:
@@ -180,6 +192,8 @@ class StubController(Controller):
     def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
         self.entered.set()
         assert self.gate.wait(WAIT_S), "the test never released the step"
+        if self.failure is not None:
+            raise self.failure
         with self._stepped:
             self.steps.append((dict(action), state))
             self._stepped.notify_all()
@@ -187,6 +201,12 @@ class StubController(Controller):
 
     def targets(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
         raise NotImplementedError
+
+    def pause(self) -> None:
+        """Return once a step is held inside inference, with every earlier one published."""
+        self.gate.clear()
+        self.entered.clear()
+        assert self.entered.wait(WAIT_S), "no step started"
 
     def wait_steps(self, count: int = 2) -> RobotAction:
         """Block until `count` more steps ran, and return the action of the last one.
