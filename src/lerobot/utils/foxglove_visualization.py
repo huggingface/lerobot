@@ -531,6 +531,7 @@ def serve_foxglove_dataset_playback(
     port: int = 8765,
     compress_images: bool = False,
     autoplay: bool = True,
+    scores: dict[str, dict[str, np.ndarray]] | None = None,
 ) -> None:
     """Serve a single dataset episode to Foxglove as a seekable, scrubbable timeline.
 
@@ -547,6 +548,9 @@ def serve_foxglove_dataset_playback(
         compress_images: Whether to JPEG-compress camera frames before logging.
         autoplay: If True, start playing automatically as soon as a client connects, instead of
             waiting for the user to press play in the Foxglove app.
+        scores: For each score name, each signal's values indexed by frame index, with NaN for
+            frames without a value. Each score is logged on ``/scores/<score name>`` with one
+            ``{label, value}`` entry per signal.
     """
 
     require_package("foxglove-sdk", extra="viz", import_name="foxglove")
@@ -628,6 +632,16 @@ def serve_foxglove_dataset_playback(
             if v is not None:
                 episode_scalars[label] = float(v)
         _log_foxglove_scalars("/episode/state", episode_scalars, channels=channels, log_time=log_time)
+        frame_index = int(sample["frame_index"])
+        for name, signals in (scores or {}).items():
+            values = {
+                signal: float(values[frame_index])
+                for signal, values in signals.items()
+                if not np.isnan(values[frame_index])
+            }
+            _log_foxglove_scalars(
+                f"/scores/{_foxglove_safe_name(name)}", values, channels=channels, log_time=log_time
+            )
 
     lock = threading.Lock()
     stop_event = threading.Event()

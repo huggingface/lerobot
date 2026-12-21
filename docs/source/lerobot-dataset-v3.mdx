@@ -84,6 +84,7 @@ A core v3 principle is **decoupling storage from the user API**: data is stored 
 - **`meta/episodes/`**: per‑episode records (lengths, tasks, offsets) stored as **chunked Parquet** for scalability.
 - **`data/`**: frame‑by‑frame **Parquet** shards; each file typically contains **many episodes**.
 - **`videos/`**: **MP4** shards per camera; each file typically contains **many episodes**.
+- **`scores/`** (optional): named Parquet files of per-frame scores, such as reward-model predictions, stored without modifying `data/`. See [Dataset scores](#dataset-scores).
 
 ## Load a dataset for training
 
@@ -132,6 +133,55 @@ for batch in data_loader:
     # model.forward(batch)
 ```
 
+## Dataset scores
+
+A score holds values computed for frames, such as a reward model's progress prediction. Each
+score is stored in its own Parquet file, `scores/<name>.parquet`, next to `data/`, which is not
+modified.
+
+The usual way to write scores is to score the dataset with a reward model:
+
+```python
+from lerobot.datasets import LeRobotDataset
+from lerobot.rewards import score_dataset
+from lerobot.rewards.robometer import RobometerRewardModel
+from lerobot.rewards.robometer.scoring_robometer import make_robometer_frame_scorer
+
+# Scores need a writable local copy of the dataset, not the Hub cache.
+dataset = LeRobotDataset("user/my_dataset", root="/path/to/local/dataset")
+model = RobometerRewardModel.from_pretrained("lerobot/Robometer-4B")
+
+score_dataset(dataset, make_robometer_frame_scorer(model), name="robometer")
+```
+
+This writes `scores/robometer.parquet` with one row per scored frame. The values below are
+illustrative:
+
+| index | episode_index | frame_index | robometer.progress | robometer.success_probability |
+| ----- | ------------- | ----------- | ------------------ | ----------------------------- |
+| 0     | 0             | 0           | 0.02               | 0.01                          |
+| 1     | 0             | 1           | 0.05               | 0.01                          |
+| ...   | ...           | ...         | ...                | ...                           |
+| 300   | 1             | 0           | 0.03               | 0.02                          |
+
+`episode_index` and `frame_index` identify the frame. `index` is the frame's position in the whole
+dataset when it was scored. Read a score back with `load_scores`:
+
+```python
+from lerobot.datasets import list_scores, load_scores
+
+list_scores(dataset)  # ["robometer"]
+scores = load_scores(dataset, "robometer")  # a datasets.Dataset
+
+# Load only the columns you need.
+progress = load_scores(
+    dataset, "robometer", columns=["episode_index", "frame_index", "robometer.progress"]
+)
+```
+
+See [Offline Reward-Model Scoring](./reward_scoring) for the `lerobot-score` command, resuming an
+interrupted run, scoring in parallel and uploading scores.
+
 ## Stream a dataset during training
 
 Set `--dataset.streaming=true` to train without first downloading the dataset's Parquet and video
@@ -153,11 +203,12 @@ The same reader is available in Python, for Hub datasets and for datasets stored
 from lerobot.datasets import StreamingLeRobotDataset
 
 dataset = StreamingLeRobotDataset("yaak-ai/L2D-v3")
-bucket_dataset = StreamingLeRobotDataset("my-org/my-bucket", repo_type="bucket")
+bucket_dataset = StreamingLeRobotDataset("my-org/my-bucket", repo_type="bucket", subfolder="dataset-a")
 ```
 
-From the CLI, select a bucket with `--dataset.repo_type=bucket` or
-`--dataset.root=hf://buckets/my-org/my-bucket`.
+From the CLI, select a bucket with `--dataset.repo_id=my-org/my-bucket --dataset.repo_type=bucket` or
+`--dataset.root=hf://buckets/my-org/my-bucket`. If the dataset lives in a subfolder of the bucket,
+add `--dataset.subfolder=dataset-a`.
 
 See [Training Dataset Streaming](./training_dataset_streaming) for how workers and shards map to
 streaming concurrency, the MP4 sidecar index, memory settings, resume and troubleshooting.
@@ -174,6 +225,45 @@ streaming concurrency, the MP4 sidecar index, memory settings, resume and troubl
     </figcaption>
   </figure>
 </div>
+
+## Load a dataset from a repository subfolder
+
+A Hub repository can hold several LeRobot datasets, each in its own folder with its own
+`meta/info.json`:
+
+```text
+my-org/my-datasets
+├── dataset-a/
+│   ├── meta/
+│   ├── data/
+│   └── videos/
+└── dataset-b/
+    ├── meta/
+    ├── data/
+    └── videos/
+```
+
+Select one with `subfolder`. Only that folder of the repository is downloaded:
+
+```python
+from lerobot.datasets import LeRobotDataset, StreamingLeRobotDataset
+
+dataset = LeRobotDataset("my-org/my-datasets", subfolder="dataset-a")
+streaming_dataset = StreamingLeRobotDataset("my-org/my-datasets", subfolder="dataset-a")
+```
+
+With a subfolder, `root` is the local copy of the whole repository and the dataset lives in
+`root/subfolder`. This is the layout that `hf download --local-dir` creates:
+
+```bash
+hf download my-org/my-datasets --repo-type dataset --include "dataset-a/*" --local-dir /path/to/my-datasets
+lerobot-train \
+  --dataset.repo_id=my-org/my-datasets \
+  --dataset.subfolder=dataset-a \
+  --dataset.root=/path/to/my-datasets \
+  --policy.path=my-org/my-policy \
+  --policy.push_to_hub=false
+```
 
 ## Image transforms
 
@@ -395,3 +485,84 @@ lerobot-train \
 ```
 
 Visualization works with both viewers. `lerobot-dataset-viz --repo-id lance-format/pusht-lance --episode-index 0` opens an episode in Rerun as usual, and `--display-mode foxglove` serves it to [Foxglove](https://foxglove.dev) over WebSocket. Either way only the frames on screen are fetched, with no MCAP export or download.
+
+### Bring your own storage backend
+
+`LeRobotDataset` stays the one public class no matter where the data actually lives. Which
+reader serves it is decided by the `storage_format` field in `meta/info.json`: `"lerobot"`
+(the default parquet/mp4 layout), `"lance"`, or a format contributed by an installed package.
+
+A backend is a module exposing two names:
+
+- `DATASET_READER` — a class implementing
+  [`BaseDatasetReader`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/datasets/dataset_reader.py),
+  constructed with the keyword arguments `meta`, `root`, `episodes`, `delta_timestamps`,
+  `image_transforms`, `tolerance_s`, `revision`, `return_uint8`, `depth_output_unit` and `token`.
+  It must also accept `video_decoder_cache_size` when the caller sets it, and `storage_options`
+  when the caller supplies a nonempty dictionary of connection settings (such as credentials or
+  an endpoint).
+  It must be picklable, so `DataLoader` workers can reopen their own connections.
+- `localize_root(repo_id, root, revision, token=..., force_cache_sync=..., storage_options=...)` — materializes
+  `meta/` locally for an object-store root and returns the directory holding it. Raise
+  `FileNotFoundError` if the root is not yours, or `ImportError` if your optional dependencies
+  are missing. The other formats are then tried. Any other error does not stop the probe either,
+  but if no format recognizes the root, the first such error is raised with the attempts noted on
+  it. Like the reader, this hook receives
+  `storage_options` only when nonempty, so give it a default of `None`.
+
+#### Package your backend
+
+Publish an installable `lerobot_dataset_*` package, following LeRobot's other plugin
+conventions. Its distribution name in `pyproject.toml` and its importable top-level package
+must match and start with the literal `lerobot_dataset_` prefix (including underscores):
+
+```toml
+[project]
+name = "lerobot_dataset_my_format"
+version = "0.1.0"
+dependencies = ["lerobot[dataset]"]
+```
+
+Register from the package's `__init__.py` using the existing string-based API:
+
+```python
+# lerobot_dataset_my_format/__init__.py
+from lerobot.datasets.storage import register_dataset_reader
+
+register_dataset_reader("my_format", "lerobot_dataset_my_format.reader")
+```
+
+Keep this initializer a thin registration shim. Put `DATASET_READER`, `localize_root`, and
+heavy SDK imports in `reader.py`. Discovery imports every `lerobot_dataset_*` initializer,
+so only register formats here. Avoid heavy imports and do not open datasets.
+
+Once the package is installed, callers need no plugin import and no additional configuration:
+
+```python
+from lerobot.datasets import LeRobotDataset
+
+# meta/info.json declares "storage_format": "my_format"
+dataset = LeRobotDataset("me/my-dataset", root="s3://bucket/my-dataset")
+```
+
+Discovery runs once, before the first reader lookup or remote metadata probe. For remote
+roots, each backend tried receives the caller's token and any nonempty `storage_options`.
+Only install plugins you trust with those credentials.
+
+#### Conflicts
+
+Pick a format name specific to your project. The built-in `lerobot` and `lance` formats cannot be claimed.
+If two installed packages register the same format with different modules, neither is used, and opening a
+dataset in that format raises an error naming both.
+
+```
+storage_format 'my_format' is claimed by more than one reader module, so which reader serves it is ambiguous:
+  lerobot_dataset_acme 1.2.0 -> lerobot_dataset_acme.reader
+  lerobot_dataset_robolake 0.4.1 -> lerobot_dataset_robolake.reader
+Uninstall all but one, or choose explicitly before opening the dataset:
+  from lerobot.datasets.storage import register_dataset_reader
+  register_dataset_reader("my_format", "<module>")
+```
+
+Other formats keep loading. To choose a reader explicitly, call `register_dataset_reader` from
+your application before opening the dataset. This resolves the conflict even if discovery has already run.

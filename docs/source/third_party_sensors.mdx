@@ -1,6 +1,6 @@
 # Third-Party Cameras & Sensors
 
-The LeRobot ecosystem extends far beyond its natively supported cameras (OpenCV, Intel RealSense, ZMQ, Reachy 2). Thanks to LeRobot's plugin architecture, the community has built drop-in camera and sensor integrations — from depth cameras to vision-based tactile sensors. This page showcases community-maintained camera and sensor integrations you can use for teleoperation, data collection, and policy deployment.
+The LeRobot ecosystem extends far beyond its natively supported cameras (OpenCV, Intel RealSense, ZMQ). Thanks to LeRobot's plugin architecture, the community has built drop-in camera and sensor integrations — from depth cameras to vision-based tactile sensors. This page showcases community-maintained camera and sensor integrations you can use for teleoperation, data collection, and policy deployment.
 
 > [!IMPORTANT]
 > These projects are developed and maintained by third parties. Please refer to each repository for installation instructions, hardware requirements, and support.
@@ -69,6 +69,10 @@ lerobot-record \
     <tr style="border:0">
       <td><a href="https://github.com/maskjp/lerobot_camera_oak">lerobot_camera_oak</a></td>
       <td>Plugin for <a href="https://www.luxonis.com/">Luxonis</a> OAK and OAK4 cameras over USB or PoE (DepthAI v3), with optional depth maps and point clouds.</td>
+    </tr>
+    <tr style="border:0">
+      <td><a href="https://github.com/Sophia-Thickums/lerobot-camera-kinect">lerobot_camera_kinect</a></td>
+      <td>Plugin for the <a href="https://en.wikipedia.org/wiki/Kinect">Microsoft Kinect</a> — both the v1 (Xbox 360) and the v2 (Xbox One) — with metric depth in millimetres and RGB through <a href="https://github.com/OpenKinect/libfreenect">libfreenect</a> and OpenNI2 on open drivers: no vendor SDK, no CUDA, and nothing to compile. A second-hand sensor costs a fraction of the commercial options, and its depth works in a dark room.</td>
     </tr>
   </tbody>
 </table>

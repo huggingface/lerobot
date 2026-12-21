@@ -22,6 +22,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import json
+import os
 import re
 import signal
 import sys
@@ -41,8 +42,11 @@ from huggingface_hub import (
 )
 from huggingface_hub.utils import httpx
 
+from lerobot.common.trackio_utils import resolve_default_space
 from lerobot.common.train_utils import push_checkpoint_to_hub
 from lerobot.configs import parser
+from lerobot.envs import HubEnvConfig
+from lerobot.utils.hub import sanitize_checkpoint_consent
 
 from .dataset import ensure_dataset_available
 
@@ -84,7 +88,7 @@ def build_remote_config_file(cfg, repo_id: str, dest: Path, tags: list[str] | No
     is accepted by the trainer image: `job` (pure client orchestration) is always
     removed, and `save_checkpoint_to_hub` is removed unless explicitly enabled —
     older lerobot images reject unknown keys, so the default keeps the config
-    compatible with the released `lerobot-gpu` image. `tags` are merged into
+    compatible with the published `cr.hf.co/lerobot/lerobot-images` images. `tags` are merged into
     policy.tags so the trained model the pod pushes carries them too.
     """
     remote = copy.deepcopy(cfg)
@@ -102,9 +106,10 @@ def build_remote_config_file(cfg, repo_id: str, dest: Path, tags: list[str] | No
     # trainer image doesn't know about.
     data = remote.to_dict()
     data.pop("job", None)
+    sanitize_checkpoint_consent(data, remove=True)
+    policy = data.get("policy")
     # `policy.dtype` is newer than the released trainer image. Omit it only when both the value and the
     # policy class default are None: the pod then decodes the missing key back to the same None.
-    policy = data.get("policy")
     if (
         isinstance(policy, dict)
         and policy.get("dtype") is None
@@ -318,7 +323,14 @@ def _build_resume_job(cfg: TrainPipelineConfig, username: str) -> tuple[str, lis
         raise ValueError("A config_path is expected when resuming a run.")
     forwarded = _pod_forwarded_args(
         sys.argv[1:],
-        drop_names=("--config_path", "--policy.repo_id", "--policy.push_to_hub", "--dataset.root"),
+        drop_names=(
+            "--config_path",
+            "--policy.repo_id",
+            "--policy.push_to_hub",
+            "--dataset.root",
+            "--trackio.space_id",
+            "--trackio.private",
+        ),
         drop_prefixes=("--job.",),
     )
 
@@ -339,6 +351,12 @@ def _build_resume_job(cfg: TrainPipelineConfig, username: str) -> tuple[str, lis
     else:
         source_repo = config_path
         extra = []
+
+    if cfg.trackio.enable and cfg.trackio.space_id:
+        # Forward the resolved Space: submit_to_hf may have defaulted it, and a local checkpoint has none.
+        extra.append(f"--trackio.space_id={cfg.trackio.space_id}")
+    if cfg.trackio.private is not None:
+        extra.append(f"--trackio.private={str(cfg.trackio.private).lower()}")
 
     command = [
         "lerobot-train",
@@ -388,16 +406,37 @@ def submit_to_hf(cfg: TrainPipelineConfig) -> None:
         )
 
     secrets: dict[str, str] = {"HF_TOKEN": token}
-    if cfg.trackio.enable and not cfg.trackio.space_id:
+    if cfg.trackio.enable and not cfg.trackio.push_to_hub:
         raise ValueError(
-            "trackio is enabled but no `--trackio.space_id` is set. A remote job's local Trackio database "
-            "vanishes with the pod, so pass a Hugging Face Space, e.g. `--trackio.space_id=<user>/<space>`."
+            "`--trackio.push_to_hub=false` is not supported for remote jobs: the pod's local Trackio database "
+            "vanishes with the job. Drop the flag to log to a Space, or pass `--trackio.enable=false`."
+        )
+    if cfg.trackio.enable and not cfg.trackio.space_id:
+        # The pod's local Trackio database vanishes with the job, so log to a Space. TRACKIO_SPACE_ID is
+        # honored as on a local run, and resolved here because only HF_TOKEN is forwarded to the pod.
+        env_space = os.environ.get("TRACKIO_SPACE_ID")
+        if env_space:
+            cfg.trackio.space_id = env_space
+        else:
+            # Unlike a local run, a job can't fall back to its local database: an unusable Space raises.
+            cfg.trackio.space_id, cfg.trackio.private = resolve_default_space(
+                api, username, cfg.trackio.private
+            )
+        print(
+            f"Trackio: logging to the {cfg.trackio.space_id} Space. Pass `--trackio.space_id` to pick "
+            "another one, or `--trackio.enable=false` to turn tracking off."
         )
 
     tags = resolve_job_tags(cfg.job.tags)
     # The dataset must be reachable from the pod for both fresh and resumed runs; a local-only
     # dataset is pushed PRIVATE here. Hoisted before the resume/fresh branch since it applies to both.
-    ensure_dataset_available(cfg.dataset.repo_id, api=api, tags=tags)
+    ensure_dataset_available(
+        cfg.dataset.repo_id,
+        api=api,
+        tags=tags,
+        root=cfg.dataset.root,
+        subfolder=cfg.dataset.subfolder,
+    )
 
     if fresh_repo_id is None:
         # Resuming (fresh_repo_id is only set for fresh runs): the model repo comes from the checkpoint.
@@ -406,6 +445,13 @@ def submit_to_hf(cfg: TrainPipelineConfig) -> None:
         config_repo_id = _stage_config_on_hub(cfg, fresh_repo_id, token, tags=tags)
         repo_id = fresh_repo_id
         command = ["lerobot-train", f"--config_path={config_repo_id}"]
+
+    # Reapply caller consent on the pod's CLI: loading the staged config clears
+    # saved permission, independently for the policy and evaluation environment.
+    if cfg.policy is not None and cfg.policy.trust_remote_code:
+        command.append("--policy.trust_remote_code=true")
+    if isinstance(cfg.env, HubEnvConfig) and cfg.env.trust_remote_code:
+        command.append("--env.trust_remote_code=true")
 
     print(f"Submitting job to HF Jobs (flavor={cfg.job.target}, image={cfg.job.image}) ...")
     job_info = run_job(
