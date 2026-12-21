@@ -20,8 +20,12 @@ import pytest
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 pytest.importorskip("diffusers", reason="diffusers is required (install lerobot[diffusion])")
 
+import einops  # noqa: E402
 import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402, N812
 
+from lerobot.configs import DatasetConfig  # noqa: E402
+from lerobot.configs.train import TrainPipelineConfig  # noqa: E402
 from lerobot.configs.types import FeatureType, PolicyFeature  # noqa: E402
 from lerobot.policies.diffusion.configuration_diffusion import DiffusionConfig  # noqa: E402
 from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy  # noqa: E402
@@ -29,7 +33,8 @@ from lerobot.rl.algorithms.configs import RLAlgorithmConfig, TrainingStats  # no
 from lerobot.rl.algorithms.dsrl import DSRLAlgorithm, DSRLAlgorithmConfig  # noqa: E402
 from lerobot.rl.algorithms.factory import get_algorithm_class, make_algorithm  # noqa: E402
 from lerobot.rl.buffer import ReplayBuffer  # noqa: E402
-from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE  # noqa: E402
+from lerobot.rl.train_rl import TrainRLServerPipelineConfig  # noqa: E402
+from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGE, OBS_STATE  # noqa: E402
 from lerobot.utils.random_utils import set_seed  # noqa: E402
 
 pytestmark = pytest.mark.dataset
@@ -502,3 +507,275 @@ def test_save_pretrained_round_trip_via_disk(tmp_path):
     assert set(src_sd) == set(dst_sd)
     for key in src_sd:
         assert torch.allclose(src_sd[key].cpu(), dst_sd[key].cpu()), f"{key} mismatch after disk round-trip"
+
+
+# ===========================================================================
+# Noise -> action coupling (kills the "drop noise injection" mutation)
+# ===========================================================================
+
+
+def test_select_action_decodes_the_stored_noise():
+    """The executed action must equal the frozen policy decoded at the stored noise."""
+    algorithm, policy = _make_algorithm()
+    obs = _make_obs(1)
+    policy.reset()
+    action = algorithm.select_action(obs)
+    noise = algorithm.get_transition_action(action)
+    policy.reset()
+    decoded = policy.select_action(obs, noise=noise.reshape(1, HORIZON, ACTION_DIM))
+    assert torch.allclose(action, decoded, atol=1e-5)
+
+
+def test_select_action_matches_decode_of_fixed_noise(monkeypatch):
+    """With a fixed noise-actor output, select_action == policy.select_action(obs, noise=w)."""
+    algorithm, policy = _make_algorithm()
+    fixed = torch.full((1, NOISE_DIM), 0.3)
+    monkeypatch.setattr(
+        algorithm.noise_actor.actor, "forward", lambda obs, feat: (fixed.clone(), torch.zeros(1), None)
+    )
+    obs = _make_obs(1)
+    policy.reset()
+    action = algorithm.select_action(obs)
+    policy.reset()
+    expected = policy.select_action(obs, noise=fixed.reshape(1, HORIZON, ACTION_DIM))
+    assert torch.allclose(action, expected, atol=1e-5)
+    assert torch.allclose(algorithm.get_transition_action(action), fixed)
+
+
+# ===========================================================================
+# Train / eval mode (actor-side rollout must disable encoder dropout)
+# ===========================================================================
+
+
+def test_noise_actor_starts_in_eval_mode():
+    algorithm, _ = _make_algorithm()
+    assert not algorithm.noise_actor.training
+
+
+def test_update_sets_train_mode_and_select_action_restores_eval():
+    algorithm, _ = _make_algorithm()
+    algorithm.update(_batch_iterator())
+    assert algorithm.noise_actor.training
+    policy = algorithm.policy
+    policy.reset()
+    algorithm.select_action(_make_obs(1))
+    assert not algorithm.noise_actor.training
+
+
+# ===========================================================================
+# n_action_steps validation
+# ===========================================================================
+
+
+@pytest.mark.parametrize("n_action_steps", [2, 4, 8])
+def test_n_action_steps_greater_than_one_raises(n_action_steps):
+    cfg = _make_diffusion_config()
+    policy = DiffusionPolicy(cfg)
+    algo_cfg = DSRLAlgorithmConfig.from_policy_config(cfg)
+    algo_cfg.n_action_steps = n_action_steps
+    with pytest.raises(ValueError, match="n_action_steps == 1"):
+        DSRLAlgorithm(policy=policy, config=algo_cfg)
+
+
+# ===========================================================================
+# Episode reset
+# ===========================================================================
+
+
+def test_reset_clears_cached_noise_and_policy_queue():
+    algorithm, policy = _make_algorithm()
+    policy.reset()
+    algorithm.select_action(_make_obs(1))
+    assert algorithm._last_noise is not None
+    algorithm.reset()
+    assert algorithm._last_noise is None
+    with pytest.raises(RuntimeError):
+        algorithm.get_transition_action(torch.randn(1, ACTION_DIM))
+
+
+# ===========================================================================
+# TD truncation at done=1
+# ===========================================================================
+
+
+def test_done_one_truncates_td_bootstrap():
+    """With done=1 the TD target is the reward alone (no discounted bootstrap)."""
+    algorithm, _ = _make_algorithm()
+    algorithm.noise_actor.eval()
+    algorithm.critic_ensemble.eval()
+    batch = _make_batch(4)
+    batch["done"] = torch.ones(4)
+    batch["reward"] = torch.full((4,), 0.7)
+    fb = algorithm._prepare_forward_batch(batch)
+    loss = algorithm._compute_loss_critic(fb)
+    q_preds = algorithm._critic_forward(fb["state"], fb[ACTION], use_target=False)
+    target = einops.repeat(torch.full((4,), 0.7), "b -> e b", e=q_preds.shape[0])
+    expected = F.mse_loss(q_preds, target, reduction="none").mean(dim=1).sum()
+    assert torch.allclose(loss, expected, atol=1e-6)
+
+
+def test_done_zero_bootstraps_differs_from_done_one():
+    algorithm, _ = _make_algorithm()
+    algorithm.noise_actor.eval()
+    algorithm.critic_ensemble.eval()
+    batch = _make_batch(4)
+    batch["reward"] = torch.full((4,), 0.7)
+    batch["done"] = torch.zeros(4)
+    loss_boot = algorithm._compute_loss_critic(algorithm._prepare_forward_batch(batch))
+    batch["done"] = torch.ones(4)
+    loss_trunc = algorithm._compute_loss_critic(algorithm._prepare_forward_batch(batch))
+    assert not torch.allclose(loss_boot, loss_trunc)
+
+
+# ===========================================================================
+# Exploration noise
+# ===========================================================================
+
+
+def test_exploration_noise_perturbs_sampled_noise(monkeypatch):
+    algorithm, policy = _make_algorithm()
+    monkeypatch.setattr(
+        algorithm.noise_actor.actor,
+        "forward",
+        lambda obs, feat: (torch.zeros(1, NOISE_DIM), torch.zeros(1), None),
+    )
+    algorithm.config.exploration_noise = 0.5
+    policy.reset()
+    algorithm.select_action(_make_obs(1))
+    noise = algorithm.get_transition_action(torch.zeros(1, ACTION_DIM))
+    assert noise.abs().sum().item() > 0
+
+
+def test_zero_exploration_noise_keeps_actor_noise(monkeypatch):
+    algorithm, policy = _make_algorithm()
+    fixed = torch.full((1, NOISE_DIM), 0.2)
+    monkeypatch.setattr(
+        algorithm.noise_actor.actor, "forward", lambda obs, feat: (fixed.clone(), torch.zeros(1), None)
+    )
+    algorithm.config.exploration_noise = 0.0
+    policy.reset()
+    algorithm.select_action(_make_obs(1))
+    assert torch.allclose(algorithm.get_transition_action(torch.zeros(1, ACTION_DIM)), fixed)
+
+
+# ===========================================================================
+# Saved policy config stays consistent with runtime steering settings
+# ===========================================================================
+
+
+def test_policy_config_synced_with_steering_settings():
+    algorithm, policy = _make_algorithm()
+    assert policy.config.noise_scheduler_type == algorithm.config.noise_scheduler_type == "DDIM"
+    assert policy.config.num_inference_steps == algorithm.config.num_inference_steps
+    assert policy.config.n_action_steps == algorithm.config.n_action_steps == 1
+
+
+# ===========================================================================
+# Offline dataset guard (DSRL critic lives in noise space, not env-action space)
+# ===========================================================================
+
+
+def test_dsrl_rejects_offline_dataset(monkeypatch):
+    monkeypatch.setattr(TrainPipelineConfig, "validate", lambda self: None)
+    cfg = _make_diffusion_config()
+    pipeline = TrainRLServerPipelineConfig(
+        policy=cfg,
+        algorithm=DSRLAlgorithmConfig.from_policy_config(cfg),
+        dataset=DatasetConfig(repo_id="dummy/offline_demos"),
+    )
+    with pytest.raises(ValueError, match="noise"):
+        pipeline.validate()
+
+
+def test_dsrl_allows_online_only(monkeypatch):
+    monkeypatch.setattr(TrainPipelineConfig, "validate", lambda self: None)
+    cfg = _make_diffusion_config()
+    pipeline = TrainRLServerPipelineConfig(
+        policy=cfg,
+        algorithm=DSRLAlgorithmConfig.from_policy_config(cfg),
+        dataset=None,
+    )
+    pipeline.validate()  # must not raise
+
+
+# ===========================================================================
+# Image-observation path (exercises the noise-actor vision encoder + dropout)
+# ===========================================================================
+
+IMAGE_SHAPE = (3, 96, 96)
+
+
+def _make_image_diffusion_config() -> DiffusionConfig:
+    return DiffusionConfig(
+        input_features={
+            OBS_IMAGE: PolicyFeature(type=FeatureType.VISUAL, shape=IMAGE_SHAPE),
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(STATE_DIM,)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(ACTION_DIM,))},
+        horizon=HORIZON,
+        n_obs_steps=1,
+        n_action_steps=1,
+        device="cpu",
+        num_train_timesteps=10,
+        down_dims=(64, 128, 256),
+        vision_backbone="resnet18",
+        crop_shape=[84, 84],
+        pretrained_backbone_weights=None,
+        use_group_norm=True,
+    )
+
+
+def _make_image_algorithm() -> tuple[DSRLAlgorithm, DiffusionPolicy]:
+    cfg = _make_image_diffusion_config()
+    policy = DiffusionPolicy(cfg)
+    algorithm = DSRLAlgorithm(policy=policy, config=DSRLAlgorithmConfig.from_policy_config(cfg))
+    algorithm.make_optimizers_and_scheduler()
+    return algorithm, policy
+
+
+def _make_image_obs(batch_size: int = 1) -> dict:
+    return {
+        OBS_IMAGE: torch.randn(batch_size, *IMAGE_SHAPE),
+        OBS_STATE: torch.randn(batch_size, STATE_DIM),
+    }
+
+
+def _make_image_batch(batch_size: int = 4) -> dict:
+    return {
+        ACTION: torch.randn(batch_size, NOISE_DIM),
+        "reward": torch.randn(batch_size),
+        "state": _make_image_obs(batch_size),
+        "next_state": _make_image_obs(batch_size),
+        "done": torch.zeros(batch_size),
+    }
+
+
+def test_image_select_action_shape_and_coupling():
+    algorithm, policy = _make_image_algorithm()
+    obs = _make_image_obs(1)
+    policy.reset()
+    action = algorithm.select_action(obs)
+    assert action.shape == (1, ACTION_DIM)
+    noise = algorithm.get_transition_action(action)
+    assert noise.shape == (1, NOISE_DIM)
+    policy.reset()
+    decoded = policy.select_action(obs, noise=noise.reshape(1, HORIZON, ACTION_DIM))
+    assert torch.allclose(action, decoded, atol=1e-5)
+
+
+def test_image_rollout_is_eval_after_update():
+    algorithm, _ = _make_image_algorithm()
+    algorithm.update(iter([_make_image_batch()]))
+    assert algorithm.noise_actor.training
+    algorithm.policy.reset()
+    algorithm.select_action(_make_image_obs(1))
+    assert not algorithm.noise_actor.training
+
+
+def test_image_update_runs_and_keeps_policy_frozen():
+    algorithm, policy = _make_image_algorithm()
+    before = {n: p.clone() for n, p in policy.named_parameters()}
+    stats = algorithm.update(iter([_make_image_batch()]))
+    assert "loss_critic" in stats.losses
+    for n, p in policy.named_parameters():
+        assert torch.equal(p, before[n])
