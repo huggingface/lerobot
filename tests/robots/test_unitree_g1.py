@@ -791,26 +791,40 @@ class TestSendAction:
 
         mocks["publisher_mock"].Write.assert_not_called()
 
-    def test_tokens_still_reach_the_controller(self, make_robot):
-        """Skipping the publish must not skip handing the action to the controller thread."""
+    def test_arm_targets_are_published_under_a_locomotion_controller(self, make_robot):
         factory, mocks = make_robot
-        robot = arm_for_publish(factory(controller=TokenController()), mocks)
-
-        robot.send_action({"motion_token.0.pos": 1.5, "remote.lx": 0.25})
-
-        assert robot.command["motion_token.0.pos"] == 1.5
-        assert robot.command["remote.lx"] == 0.25
-
-    def test_arm_targets_are_published(self, make_robot):
-        factory, mocks = make_robot
-        robot = arm_for_publish(factory(controller=TokenController()), mocks)
+        robot = arm_for_publish(factory(controller=LocomotionOnlyController()), mocks)
         shoulder = G1_29_JointArmIndex.kLeftShoulderPitch
         mocks["publisher_mock"].Write.reset_mock()
 
-        robot.send_action({f"{shoulder.name}.q": 0.3, "motion_token.0.pos": 0.5})
+        robot.send_action({f"{shoulder.name}.q": 0.3, "remote.lx": 0.5})
 
         mocks["publisher_mock"].Write.assert_called_once_with(robot.msg)
         assert robot.msg.motor_cmd[shoulder.value].q == pytest.approx(0.3)
+
+    @pytest.mark.parametrize("key", ["kLeftElbow.q", "kLeftKnee.q", "remote.lx"])
+    def test_whole_body_controller_takes_tokens_only(self, make_robot, key):
+        """SONIC drives all 29 joints, so a joint target sent next to it never reaches the motors."""
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(controller=TokenController()), mocks)
+        mocks["publisher_mock"].Write.reset_mock()
+
+        with pytest.raises(ValueError, match="does not accept"):
+            robot.send_action({key: 0.3, "motion_token.0.pos": 0.5})
+
+        mocks["publisher_mock"].Write.assert_not_called()
+        for cmd in robot.msg.motor_cmd:
+            assert cmd.q == -1.0
+
+    def test_locomotion_controller_owns_the_legs(self, make_robot):
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(controller=LocomotionOnlyController()), mocks)
+        mocks["publisher_mock"].Write.reset_mock()
+
+        with pytest.raises(ValueError, match="does not accept"):
+            robot.send_action({"kLeftKnee.q": 0.3, "kLeftElbow.q": 0.1})
+
+        mocks["publisher_mock"].Write.assert_not_called()
 
     def test_joint_action_is_published_without_ctrl(self, make_robot):
         """Without a controller the caller owns every joint, so nothing is filtered out."""
@@ -876,7 +890,7 @@ class TestReset:
 
     def test_eases_into_first_targets(self, make_robot):
         factory, mocks = make_robot
-        controller = TokenController()
+        controller = LocomotionOnlyController()
         controller.default_angles = np.full(NUM_MOTORS, 0.25, np.float32)
         robot = sim_ready(arm_for_publish(factory(controller=controller, ease_in_s=2.0), mocks))
         shoulder = G1_29_JointArmIndex.kLeftShoulderPitch
@@ -895,7 +909,7 @@ class TestReset:
 
     def test_zero_ease_in_publishes_targets_directly(self, make_robot):
         factory, mocks = make_robot
-        controller = TokenController()
+        controller = LocomotionOnlyController()
         controller.default_angles = np.full(NUM_MOTORS, 0.25, np.float32)
         robot = sim_ready(arm_for_publish(factory(controller=controller, ease_in_s=0.0), mocks))
         shoulder = G1_29_JointArmIndex.kLeftShoulderPitch
@@ -1116,41 +1130,6 @@ def test_position_command_serializes_motor_fields(make_robot, override_gains_and
 
 
 class TestControllerInput:
-    def test_starts_empty(self, make_robot):
-        """Controllers read missing joystick keys as zero, and SONIC holds its neutral token."""
-        factory, _ = make_robot
-        robot = factory(controller=TokenController())
-        assert robot.command == {}
-
-    def test_action_values_are_merged_in(self, make_robot):
-        factory, mocks = make_robot
-        robot = arm_for_publish(factory(controller=TokenController()), mocks)
-
-        robot.send_action({"remote.lx": 0.5, "motion_token.0.pos": 1.5})
-
-        assert robot.command["remote.lx"] == 0.5
-        assert robot.command["motion_token.0.pos"] == 1.5
-
-    def test_none_values_are_skipped(self, make_robot):
-        factory, mocks = make_robot
-        robot = arm_for_publish(factory(controller=TokenController()), mocks)
-
-        robot.send_action({"remote.lx": 0.5})
-        robot.send_action({"remote.lx": None})
-
-        assert robot.command["remote.lx"] == 0.5
-
-    def test_partial_update_keeps_keys(self, make_robot):
-        """The controller thread reads a snapshot; stale axes must not be dropped."""
-        factory, mocks = make_robot
-        robot = arm_for_publish(factory(controller=TokenController()), mocks)
-
-        robot.send_action({"remote.lx": 0.5, "remote.ly": -0.5})
-        robot.send_action({"remote.lx": 0.25})
-
-        assert robot.command["remote.lx"] == 0.25
-        assert robot.command["remote.ly"] == -0.5
-
     def test_ticks_run_the_command_and_publish_with_controller_gains(self, make_robot):
         seen = []
         knee = G1_29_JointIndex.kLeftKnee

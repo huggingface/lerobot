@@ -97,10 +97,15 @@ class ControlledRobot(Robot):
     are the controller's commands. Every `control_dt`, the thread hands the controller the robot's
     latest low-level state and the last command, and writes the joint targets it returns.
 
-    `send_action` updates the command; the robot's passthrough joints in the action (the G1's arms under
-    a locomotion controller) still go to the robot directly. The wrapper holds no robot state of its
-    own: name, id, calibration and any attribute this class does not define (cameras, embodiment, ...)
-    resolve to the robot's, so calibrating through the wrapper is calibrating the robot.
+    Every joint has one owner. The controller owns the joints it targets. When it sets
+    `allow_passthrough`, the caller owns the rest of the robot's `passthrough_features` (the G1's arms
+    under a locomotion controller) and commands them directly. `action_features` is exactly the
+    controller's commands plus those direct joints, and `send_action` rejects an action holding any
+    other key before it writes anything: a whole-body controller (SONIC) takes no joint targets at all.
+
+    The wrapper holds no robot state of its own: name, id, calibration and any attribute this class does
+    not define (cameras, embodiment, ...) resolve to the robot's, so calibrating through the wrapper is
+    calibrating the robot.
 
     Args:
         robot (`Robot`):
@@ -121,6 +126,23 @@ class ControlledRobot(Robot):
         self.controller = controller
         self.config = robot.config
         self.supports_position_hold = controller.supports_position_hold
+        commands = dict(controller.action_features)
+        # The controller owns its targets, so a joint it drives is never open to direct commands.
+        direct = (
+            {
+                key: kind
+                for key, kind in robot.passthrough_features.items()
+                if key not in controller.target_joint_names
+            }
+            if controller.allow_passthrough
+            else {}
+        )
+        if shared := direct.keys() & commands.keys():
+            raise ValueError(f"Controller commands and direct joints share keys: {sorted(shared)}")
+        self._command_keys = frozenset(commands)
+        self._direct_keys = frozenset(direct)
+        # The one set of keys that both action_features advertises and send_action dispatches on.
+        self._action_features: dict[str, type] = {**direct, **commands}
         # The last value of each command key; the thread reads a snapshot every tick.
         self.command: dict[str, Any] = {}
         self._controller_error: Exception | None = None
@@ -148,12 +170,9 @@ class ControlledRobot(Robot):
         cameras = {key: value for key, value in robot_ft.items() if isinstance(value, tuple)}
         return {**controller_features, **cameras}
 
-    @cached_property
+    @property
     def action_features(self) -> dict[str, type]:
-        commands = dict(self.controller.action_features)
-        if self.controller.allow_passthrough:
-            return {**self.robot.passthrough_features, **commands}
-        return commands
+        return dict(self._action_features)
 
     @property
     def is_connected(self) -> bool:
@@ -250,23 +269,35 @@ class ControlledRobot(Robot):
                 obs.update(self.controller.observation_state())
         return obs
 
-    def send_action(self, action: RobotAction) -> RobotAction:
-        """Update the command, and send the robot's passthrough joints in `action` to it directly.
+    def _split(self, action: RobotAction) -> tuple[RobotAction, RobotAction]:
+        """Split `action` into the controller's command and the direct joint targets, or raise."""
+        if unknown := [key for key in action if key not in self._action_features]:
+            raise ValueError(
+                f"{self} does not accept {unknown}: its action features are the commands of "
+                f"{type(self.controller).__name__}"
+                + (" and the joints it leaves to the caller" if self._direct_keys else "")
+            )
+        values = {key: value for key, value in action.items() if value is not None}
+        command = {key: value for key, value in values.items() if key in self._command_keys}
+        direct = {key: value for key, value in values.items() if key in self._direct_keys}
+        return command, direct
 
-        Every key is kept in the command; each controller reads the keys it understands. Without passthrough
-        joints nothing is written, which would only repeat the thread's last targets.
+    def send_action(self, action: RobotAction) -> RobotAction:
+        """Update the controller's command, and send the direct joint targets in `action` to the robot.
+
+        The action is checked against `action_features` first: one key outside them rejects the whole
+        update, leaving the command and the motors untouched. Without direct joints nothing is written,
+        which would only repeat the thread's last targets.
+
+        Returns:
+            The command as accepted, with the direct targets as the robot applied them.
         """
         with self.robot.control_lock:
             self._raise_if_failed()
-            for key, value in action.items():
-                if isinstance(key, str) and value is not None:
-                    self.command[key] = value
-            passthrough = {
-                key: value for key, value in action.items() if key in self.robot.passthrough_features
-            }
-            if not passthrough:
-                return action
-            return {**action, **self.robot.send_action(passthrough)}
+            command, direct = self._split(action)
+            accepted = self.robot.send_action(direct) if direct else {}
+            self.command.update(command)
+            return {**command, **accepted}
 
     def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
         """Move to the controller's home pose (or `default_positions`), then clear the controller's state.
