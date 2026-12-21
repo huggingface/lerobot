@@ -453,9 +453,10 @@ class TestPositionHold:
         wrapper.configure_hold()
 
         wrapper.get_observation()
-        wrapper.hold()
+        with patch.object(robot, "send_action", wraps=robot.send_action) as send:
+            wrapper.hold()
 
-        assert {key: robot.command[key] for key in echo} == echo
+        send.assert_called_once_with(echo)
 
 
 # ---------------------------------------------------------------------------

@@ -18,203 +18,22 @@ The driver records every command it would put on the wire, in order, so the test
 reaches the motors rather than on the wrapper's internals. No hardware, SDK or checkpoint is used.
 """
 
-import threading
 from collections.abc import Iterator
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pytest
 
-from lerobot.controllers import ControlledRobot, Controller, LowLevelControl, LowLevelState
-from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.robots import Robot, RobotConfig
-
-# Driver order. The controllers below read and write them in another order on purpose.
-JOINTS = ("hip.q", "knee.q", "elbow.q", "wrist.q")
-LEGS = ("knee.q", "hip.q")
-ARMS = ("elbow.q", "wrist.q")
-WAIT_S = 2.0
-
-
-@dataclass(kw_only=True)
-class FakeDriverConfig(RobotConfig):
-    pass
-
-
-class FakeDriver(Robot):
-    """A four-joint robot that records each outgoing command as one packet."""
-
-    config_class = FakeDriverConfig
-    name = "fake_driver"
-
-    def __init__(self, config: FakeDriverConfig) -> None:
-        super().__init__(config)
-        self.config = config
-        self.packets: list[tuple[Any, ...]] = []
-        self.q = np.arange(len(JOINTS), dtype=np.float32)
-        self._connected = False
-        self._lock = threading.RLock()
-        self._published = threading.Condition()
-
-    # Robot
-
-    @property
-    def observation_features(self) -> dict[str, type]:
-        return dict.fromkeys(JOINTS, float)
-
-    @property
-    def action_features(self) -> dict[str, type]:
-        return dict.fromkeys(JOINTS, float)
-
-    @property
-    def is_connected(self) -> bool:
-        return self._connected
-
-    @property
-    def is_calibrated(self) -> bool:
-        return True
-
-    def calibrate(self) -> None:
-        pass
-
-    def configure(self) -> None:
-        pass
-
-    def connect(self, calibrate: bool = True) -> None:
-        self._connected = True
-
-    def disconnect(self) -> None:
-        if self._connected:
-            self.stop()
-        self._connected = False
-
-    def get_observation(self) -> RobotObservation:
-        return dict(zip(JOINTS, map(float, self.q), strict=True))
-
-    def send_action(self, action: RobotAction) -> RobotAction:
-        self._publish("direct", dict(action))
-        return dict(action)
-
-    # LowLevelControl
-
-    state_joint_names = JOINTS
-    writable_joint_names = JOINTS
-
-    @property
-    def control_lock(self) -> threading.RLock:
-        return self._lock
-
-    @property
-    def passthrough_features(self) -> dict[str, type]:
-        return dict.fromkeys(ARMS, float)
-
-    def read_state(self) -> LowLevelState | None:
-        return LowLevelState(
-            q=self.q.copy(),
-            dq=np.zeros(len(JOINTS), np.float32),
-            quat=np.array([1, 0, 0, 0], np.float32),
-            ang_vel=np.zeros(3, np.float32),
-            gravity=np.array([0, 0, -1], np.float32),
-        )
-
-    def write_joint_targets(
-        self, targets: dict[str, float], kp: np.ndarray | None = None, kd: np.ndarray | None = None
-    ) -> None:
-        self._publish("targets", dict(targets))
-
-    def set_gains(self, kp: np.ndarray, kd: np.ndarray) -> None:
-        self._publish("gains", kp.copy(), kd.copy())
-
-    def stop(self) -> None:
-        self._publish("stop")
-
-    def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
-        self._publish("home", None if default_positions is None else default_positions.copy())
-
-    # Test helpers
-
-    def _publish(self, *packet: Any) -> None:
-        with self._published:
-            self.packets.append(packet)
-            self._published.notify_all()
-
-    def kinds(self) -> list[str]:
-        return [packet[0] for packet in self.packets]
-
-    def wait_for(self, kind: str, count: int = 1) -> tuple[Any, ...]:
-        """Block until `count` more packets of `kind` are published, and return the last one."""
-        with self._published:
-            target = self.kinds().count(kind) + count
-            assert self._published.wait_for(lambda: self.kinds().count(kind) >= target, WAIT_S), (
-                f"no {kind!r} packet within {WAIT_S} s; published {self.kinds()}"
-            )
-            return [packet for packet in self.packets if packet[0] == kind][target - 1]
-
-
-class StubController(Controller):
-    """Records what each step is given. `gate` holds a step inside inference while it is clear."""
-
-    control_dt = 0.001
-    state_joint_names = (*LEGS, *ARMS)
-
-    def __init__(self) -> None:
-        self.steps: list[tuple[RobotAction, LowLevelState]] = []
-        self.resets = 0
-        self.gate = threading.Event()
-        self.gate.set()
-        self.entered = threading.Event()
-        self._stepped = threading.Condition()
-
-    def reset(self) -> None:
-        self.resets += 1
-
-    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
-        self.entered.set()
-        assert self.gate.wait(WAIT_S), "the test never released the step"
-        with self._stepped:
-            self.steps.append((dict(action), state))
-            self._stepped.notify_all()
-        return self.targets(action, state)
-
-    def targets(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
-        raise NotImplementedError
-
-    def wait_steps(self, count: int = 2) -> RobotAction:
-        """Block until `count` more steps ran, and return the action of the last one.
-
-        The default of two skips a step that was already under way with an older command.
-        """
-        with self._stepped:
-            target = len(self.steps) + count
-            assert self._stepped.wait_for(lambda: len(self.steps) >= target, WAIT_S), "controller stalled"
-            return self.steps[target - 1][0]
-
-
-class JoystickController(StubController):
-    """Stand-in for GR00T and Holosoma: drives the legs from a joystick, leaves the arms to the caller."""
-
-    target_joint_names = LEGS
-    action_features = {"remote.lx": float, "remote.ly": float}
-    allow_passthrough = True
-
-    def targets(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
-        return {"knee.q": float(action.get("remote.lx", 0.0)), "hip.q": float(action.get("remote.ly", 0.0))}
-
-
-class TokenController(StubController):
-    """Stand-in for SONIC: drives every joint from one token, and takes nothing else."""
-
-    target_joint_names = (*LEGS, *ARMS)
-    action_features = {f"token.{i}.pos": float for i in range(len(JOINTS))}
-
-    def targets(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
-        token = [float(action.get(key, 0.0)) for key in self.action_features]
-        return dict(zip(self.target_joint_names, token, strict=True))
-
-
-TOKEN = {f"token.{i}.pos": 0.1 * (i + 1) for i in range(len(JOINTS))}
+from lerobot.controllers import ControlledRobot, Controller, LowLevelControl
+from tests.mocks.mock_low_level_robot import (
+    ARMS,
+    LEGS,
+    TOKEN,
+    FakeDriver,
+    FakeDriverConfig,
+    JoystickController,
+    TokenController,
+)
 
 
 @pytest.fixture
@@ -324,3 +143,66 @@ class TestJointOwnership:
         assert sent == {"remote.ly": 0.1}
         assert controller.wait_steps() == {"remote.lx": 0.5, "remote.ly": 0.1}
         assert "direct" not in robot.robot.kinds()
+
+
+class TestFreshSession:
+    def test_session_starts_without_a_command(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+
+        assert controller.wait_steps() == {}
+        assert robot.robot.wait_for("targets") == ("targets", {"knee.q": 0.0, "hip.q": 0.0})
+
+    def test_every_connect_resets_the_controller(self, connected: Any) -> None:
+        """Also for a controller without a home pose, whose history would otherwise survive."""
+        controller = JoystickController()
+        robot = connected(controller)
+        assert controller.resets == 1
+
+        robot.disconnect()
+        robot.connect()
+
+        assert controller.resets == 2
+
+    def test_reconnect_does_not_replay_the_walking_command(self, connected: Any) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        assert driver.wait_for("targets")[1]["knee.q"] == 0.5
+
+        robot.disconnect()
+        published = len(driver.packets)
+        robot.connect()
+        controller.wait_steps()
+
+        assert all(
+            packet == ("targets", {"knee.q": 0.0, "hip.q": 0.0}) for packet in driver.packets[published:]
+        )
+
+    def test_reset_does_not_replay_the_last_command(self, connected: Any) -> None:
+        controller = TokenController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action(TOKEN)
+        controller.wait_steps()
+
+        robot.reset()
+        controller.wait_steps()
+
+        after_homing = driver.packets[len(driver.packets) - 1 - driver.kinds()[::-1].index("home") :]
+        assert after_homing[0][0] == "home"
+        neutral = dict.fromkeys(controller.target_joint_names, 0.0)
+        assert after_homing[1:] and all(packet == ("targets", neutral) for packet in after_homing[1:])
+        assert controller.resets == 2
+
+    def test_partial_whole_command_is_rejected_and_the_last_one_kept(self, connected: Any) -> None:
+        controller = TokenController()
+        robot = connected(controller)
+        robot.send_action(TOKEN)
+        partial = dict.fromkeys(list(TOKEN)[:-1], 9.0)
+
+        with pytest.raises(ValueError, match="4 command values together.*holds 3"):
+            robot.send_action(partial)
+
+        assert controller.wait_steps() == TOKEN

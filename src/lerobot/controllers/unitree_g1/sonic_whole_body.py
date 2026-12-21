@@ -109,6 +109,8 @@ class SonicWholeBodyController(Controller):
     state_joint_names = target_joint_names = G1_POLICY_JOINTS
     # Re-sending the last token keeps the decoder balancing, unlike a held joystick velocity.
     supports_position_hold = True
+    # A token is one 64-D latent: a subset of its values is not a command.
+    requires_complete_action = True
 
     def __init__(self, config: SonicWholeBodyConfig | None = None) -> None:
         config = config if config is not None else SonicWholeBodyConfig()
@@ -146,41 +148,38 @@ class SonicWholeBodyController(Controller):
         logger.info("SonicWholeBodyController initialized")
 
     def reset(self) -> None:
-        """Reset internal state for a new episode: held token and proprioception history."""
+        """Start a new episode: empty proprioception history, and the neutral token as the one echoed."""
         self.last_action_mj: np.ndarray = np.zeros(NUM_MOTORS, np.float32)
         for history in (self.h_q_mj, self.h_dq_mj, self.h_ang, self.h_act_mj, self.h_quat):
             history.reset()
-        self._last_token: np.ndarray | None = None  # neutral token is re-seeded on the first tick
+        self._token: np.ndarray = self.neutral_token.copy()
 
     def observation_state(self) -> dict[str, float]:
         """Echo the last decoded token as ``observation.state`` so a token-output VLA closes
         the loop on its own previous token. Before the first tick this is the neutral token the
-        decoder is about to hold; an all-zeros token decodes to a bent-over pose, not a stand."""
-        token = self._last_token if self._last_token is not None else self.neutral_token
-        return {f"{TOKEN_STATE_PREFIX}.{i}.pos": float(v) for i, v in enumerate(token)}
+        decoder is about to decode; an all-zeros token decodes to a bent-over pose, not a stand."""
+        return {f"{TOKEN_STATE_PREFIX}.{i}.pos": float(v) for i, v in enumerate(self._token)}
 
     def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
         """Decode one control tick into absolute joint-position targets.
 
         Args:
-            action: Latest action snapshot. All 64 ``motion_token.{i}.pos`` keys must be
-                present to update the latent; any other content (joystick axes, a partial
-                chunk) leaves the previously held token in place.
+            action: The session's last command: all 64 ``motion_token.{i}.pos`` values, or
+                nothing before the first command and after a reset, which decodes the neutral
+                token (a stand). The controller keeps no token of its own between ticks.
             state: Decoded robot state carrying joint positions/velocities and IMU state.
 
         Returns:
             Absolute joint targets keyed ``<joint>.q`` for all 29 joints: ``default_angles``
             plus the decoder's residual, scaled by ``action_scale``.
         """
-        # Token: reassemble the dense 64-D latent from motion_token.{i}.pos (all keys required);
-        # else hold the last one (neutral until the first real token, which decodes to a stand).
+        # Token: reassemble the dense 64-D latent from motion_token.{i}.pos. Without a complete one
+        # there is no command, and the neutral token decodes to a stand.
         keys = [f"{TOKEN_ACTION_PREFIX}.{i}.pos" for i in range(TOKEN_DIM)]
-        if action and all(k in action for k in keys):
-            self._last_token = np.fromiter(
-                (float(action[k]) for k in keys), dtype=np.float32, count=TOKEN_DIM
-            )
-        elif self._last_token is None:
-            self._last_token = self.neutral_token.copy()
+        if all(key in action for key in keys):
+            self._token = np.fromiter((float(action[key]) for key in keys), dtype=np.float32, count=TOKEN_DIM)
+        else:
+            self._token = self.neutral_token.copy()
 
         # Map the decoded proprioception (IsaacLab joint order) into the decoder's MuJoCo order.
         mj = self.preprocessor({"observation.joint_pos": state.q, "observation.joint_vel": state.dq})
@@ -196,7 +195,7 @@ class SonicWholeBodyController(Controller):
         gravity = [get_gravity_orientation(hquat) for hquat in self.h_quat]
         obs: np.ndarray = np.concatenate(
             [
-                self._last_token,
+                self._token,
                 self.h_ang.stacked(),
                 self.h_q_mj.stacked(),
                 self.h_dq_mj.stacked(),

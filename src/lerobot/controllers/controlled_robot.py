@@ -143,8 +143,8 @@ class ControlledRobot(Robot):
         self._direct_keys = frozenset(direct)
         # The one set of keys that both action_features advertises and send_action dispatches on.
         self._action_features: dict[str, type] = {**direct, **commands}
-        # The last value of each command key; the thread reads a snapshot every tick.
-        self.command: dict[str, Any] = {}
+        # The last value of each command key in this session; the thread reads a snapshot every tick.
+        self._command: dict[str, Any] = {}
         self._controller_error: Exception | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -195,7 +195,11 @@ class ControlledRobot(Robot):
         )
 
     def connect(self, calibrate: bool = True) -> None:
-        """Connect the robot with the controller's gains, ease into its home pose, then start the thread."""
+        """Connect the robot with the controller's gains, ease into its home pose, then start the thread.
+
+        Every session starts from the controller's neutral command and an empty history: nothing sent
+        before this call, in this session or an earlier one, is replayed.
+        """
         if self._thread is not None:
             self._raise_if_failed()
             raise RuntimeError("Controller is already running")
@@ -207,12 +211,9 @@ class ControlledRobot(Robot):
         with self.robot.control_lock:
             if home is not None:
                 self.robot.reset(default_positions=home)
-            if home is not None or self._controller_error is not None:
-                self.controller.reset()
-            if self._controller_error is not None:
-                # Never replay a command from a failed session on reconnect.
-                self.command.clear()
-                self._controller_error = None
+            self._command.clear()
+            self.controller.reset()
+            self._controller_error = None
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name=f"{self.name}-controller", daemon=True)
         self._thread.start()
@@ -245,7 +246,7 @@ class ControlledRobot(Robot):
                 try:
                     state = self.robot.read_state()
                     if state is not None:
-                        targets = self.controller.run_step(self.command.copy(), self._joints.state(state))
+                        targets = self.controller.run_step(self._command.copy(), self._joints.state(state))
                         self.robot.write_joint_targets(self._joints.targets(targets), kp=kp, kd=kd)
                 except Exception as exc:
                     # Latch before releasing control: even an already queued arm write must see the fault.
@@ -279,6 +280,11 @@ class ControlledRobot(Robot):
             )
         values = {key: value for key, value in action.items() if value is not None}
         command = {key: value for key, value in values.items() if key in self._command_keys}
+        if self.controller.requires_complete_action and command and len(command) < len(self._command_keys):
+            raise ValueError(
+                f"{type(self.controller).__name__} takes its {len(self._command_keys)} command values "
+                f"together, but this action holds {len(command)} of them"
+            )
         direct = {key: value for key, value in values.items() if key in self._direct_keys}
         return command, direct
 
@@ -286,8 +292,10 @@ class ControlledRobot(Robot):
         """Update the controller's command, and send the direct joint targets in `action` to the robot.
 
         The action is checked against `action_features` first: one key outside them rejects the whole
-        update, leaving the command and the motors untouched. Without direct joints nothing is written,
-        which would only repeat the thread's last targets.
+        update, leaving the command and the motors untouched, and so does a partial command for a
+        controller that takes its command whole (SONIC's token). Other controllers keep the last value
+        of a key the action leaves out. Without direct joints nothing is written, which would only
+        repeat the thread's last targets.
 
         Returns:
             The command as accepted, with the direct targets as the robot applied them.
@@ -296,20 +304,22 @@ class ControlledRobot(Robot):
             self._raise_if_failed()
             command, direct = self._split(action)
             accepted = self.robot.send_action(direct) if direct else {}
-            self.command.update(command)
+            self._command.update(command)
             return {**command, **accepted}
 
     def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
-        """Move to the controller's home pose (or `default_positions`), then clear the controller's state.
+        """Move to the controller's home pose (or `default_positions`), then start over from its neutral command.
 
-        The controller is reset while the thread is still held off, so it cannot half-refill the buffers
-        being cleared.
+        The last command and the controller's history are both dropped while the thread is still held
+        off, so it cannot half-refill the buffers being cleared: the next tick runs the neutral command,
+        not the one sent before the reset.
         """
         if default_positions is None:
             default_positions = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
         with self.robot.control_lock:
             self._raise_if_failed()
             self.robot.reset(control_dt=control_dt, default_positions=default_positions)
+            self._command.clear()
             self.controller.reset()
 
     def disconnect(self) -> None:

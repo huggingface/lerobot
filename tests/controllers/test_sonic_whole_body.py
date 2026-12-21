@@ -21,6 +21,7 @@ cover the parts that are easy to get silently wrong — the 994-D decoder input 
 IsaacLab/MuJoCo reordering, the token hold/neutral-seed logic, and the joint-target math.
 """
 
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,15 +31,17 @@ import pytest
 pytest.importorskip("onnx")
 pytest.importorskip("onnxruntime")
 
-from lerobot.controllers import LowLevelState  # noqa: E402
+from lerobot.controllers import ControlledRobot, LowLevelState  # noqa: E402
 from lerobot.controllers.unitree_g1 import sonic_whole_body as swb  # noqa: E402
 from lerobot.robots.unitree_g1.g1_utils import (  # noqa: E402
+    G1_POLICY_JOINTS,
     ISAACLAB_TO_MUJOCO,
     MUJOCO_TO_ISAACLAB,
     NUM_MOTORS,
     G1_29_JointIndex,
     get_gravity_orientation,
 )
+from tests.mocks.mock_low_level_robot import FakeDriver, FakeDriverConfig  # noqa: E402
 
 HISTORY_LEN = 10
 
@@ -65,6 +68,7 @@ class FakeDecoder:
     def __init__(self, action: np.ndarray | None = None):
         self.action = np.zeros(NUM_MOTORS, np.float32) if action is None else action
         self.inputs: list[np.ndarray] = []
+        self._ran = threading.Condition()
 
     def get_inputs(self):
         return [SimpleNamespace(name="obs", shape=[1, swb.DECODER_INPUT_DIM])]
@@ -75,8 +79,20 @@ class FakeDecoder:
     def run(self, _output_names, feed):
         obs = feed["obs"]
         assert obs.shape == (1, swb.DECODER_INPUT_DIM), f"unexpected decoder input {obs.shape}"
-        self.inputs.append(obs[0].copy())
+        with self._ran:
+            self.inputs.append(obs[0].copy())
+            self._ran.notify_all()
         return [self.action.reshape(1, NUM_MOTORS).astype(np.float32)]
+
+    def wait_token(self, count: int = 2) -> np.ndarray:
+        """Block until the decoder ran `count` more times, and return the token of the last run.
+
+        The default of two skips a run that was already under way with an older command.
+        """
+        with self._ran:
+            target = len(self.inputs) + count
+            assert self._ran.wait_for(lambda: len(self.inputs) >= target, 2.0), "decoder stalled"
+            return self.inputs[target - 1][TOKEN_SLICE]
 
     @property
     def last_input(self) -> np.ndarray:
@@ -125,6 +141,11 @@ def make_lowstate(q=None, dq=None, quat=(1.0, 0.0, 0.0, 0.0), gyro=(0.0, 0.0, 0.
 
 def token_action(token: np.ndarray) -> dict[str, float]:
     return {f"{swb.TOKEN_ACTION_PREFIX}.{i}.pos": float(v) for i, v in enumerate(token)}
+
+
+def echoed_token(controller) -> list[float]:
+    state = controller.observation_state()
+    return [state[f"{swb.TOKEN_STATE_PREFIX}.{i}.pos"] for i in range(swb.TOKEN_DIM)]
 
 
 class TestConstants:
@@ -194,18 +215,16 @@ class TestReset:
         for frame in controller.h_quat:
             np.testing.assert_allclose(frame, [1.0, 0.0, 0.0, 0.0])
 
-    def test_token_starts_unset(self, make_controller):
+    def test_last_action_starts_at_zero(self, make_controller):
         controller, _ = make_controller()
-        assert controller._last_token is None
         np.testing.assert_allclose(controller.last_action_mj, np.zeros(NUM_MOTORS))
 
     def test_reset_clears_state_after_stepping(self, make_controller):
         controller, _ = make_controller(action=np.ones(NUM_MOTORS, np.float32))
         controller.run_step(token_action(np.ones(swb.TOKEN_DIM, np.float32)), make_lowstate())
-        assert controller._last_token is not None
 
         controller.reset()
-        assert controller._last_token is None
+        assert echoed_token(controller) == pytest.approx(NEUTRAL_TOKEN)
         np.testing.assert_allclose(controller.last_action_mj, np.zeros(NUM_MOTORS))
         for frame in controller.h_q_mj:
             np.testing.assert_allclose(frame, np.zeros(NUM_MOTORS))
@@ -224,25 +243,25 @@ class TestTokenHandling:
         controller.run_step(token_action(token), make_lowstate())
         np.testing.assert_allclose(decoder.last_input[TOKEN_SLICE], token, atol=1e-6)
 
-    def test_partial_token_is_ignored(self, make_controller):
-        """All 64 keys are required; a partial chunk must not be spliced into the latent."""
+    def test_partial_token_is_never_spliced_into_the_latent(self, make_controller):
+        """All 64 keys are required: without them the decoder sees the neutral token, whole."""
         controller, decoder = make_controller()
-        token = np.linspace(-1.0, 1.0, swb.TOKEN_DIM, dtype=np.float32)
-        controller.run_step(token_action(token), make_lowstate())
-
         partial = token_action(np.zeros(swb.TOKEN_DIM, np.float32))
         partial.pop(f"{swb.TOKEN_ACTION_PREFIX}.7.pos")
+
         controller.run_step(partial, make_lowstate())
 
-        np.testing.assert_allclose(decoder.last_input[TOKEN_SLICE], token, atol=1e-6)
+        np.testing.assert_allclose(decoder.last_input[TOKEN_SLICE], NEUTRAL_TOKEN)
 
-    def test_unrelated_keys_hold_token(self, make_controller):
-        """Joystick-only actions (the pre-policy case) must not disturb the latent."""
+    def test_no_token_is_kept_between_ticks(self, make_controller):
+        """The robot session holds the last command; a tick handed none decodes the neutral token."""
         controller, decoder = make_controller()
-        token = np.full(swb.TOKEN_DIM, 0.25, np.float32)
-        controller.run_step(token_action(token), make_lowstate())
-        controller.run_step({"remote.lx": 1.0, "remote.ly": -1.0}, make_lowstate())
-        np.testing.assert_allclose(decoder.last_input[TOKEN_SLICE], token, atol=1e-6)
+        controller.run_step(token_action(np.full(swb.TOKEN_DIM, 0.25, np.float32)), make_lowstate())
+
+        controller.run_step({}, make_lowstate())
+
+        np.testing.assert_allclose(decoder.last_input[TOKEN_SLICE], NEUTRAL_TOKEN)
+        assert echoed_token(controller) == pytest.approx(NEUTRAL_TOKEN)
 
     def test_state_echoes_last_token(self, make_controller):
         controller, _ = make_controller()
@@ -262,6 +281,66 @@ class TestTokenHandling:
         state = controller.observation_state()
         echoed = [state[f"{swb.TOKEN_STATE_PREFIX}.{i}.pos"] for i in range(swb.TOKEN_DIM)]
         np.testing.assert_allclose(echoed, NEUTRAL_TOKEN)
+
+
+class TestSessionToken:
+    """The decoder input under a ControlledRobot, which holds the session's last command."""
+
+    @pytest.fixture
+    def session(self, make_controller, tmp_path):
+        controller, decoder = make_controller()
+        driver = FakeDriver(
+            FakeDriverConfig(id="fake", calibration_dir=tmp_path), joints=G1_POLICY_JOINTS, direct=()
+        )
+        robot = ControlledRobot(driver, controller)
+        robot.connect()
+        yield robot, decoder
+        robot.disconnect()
+
+    def test_session_starts_on_the_neutral_token(self, session):
+        _, decoder = session
+        np.testing.assert_allclose(decoder.wait_token(), NEUTRAL_TOKEN)
+
+    def test_a_token_is_decoded_until_the_next_one(self, session):
+        robot, decoder = session
+        token = np.linspace(-1.0, 1.0, swb.TOKEN_DIM, dtype=np.float32)
+
+        robot.send_action(token_action(token))
+
+        np.testing.assert_allclose(decoder.wait_token(count=4), token, atol=1e-6)
+
+    @pytest.mark.parametrize("dropped", [0, 7, swb.TOKEN_DIM - 1])
+    def test_partial_token_is_rejected_and_the_last_whole_one_kept(self, session, dropped):
+        robot, decoder = session
+        token = np.linspace(-1.0, 1.0, swb.TOKEN_DIM, dtype=np.float32)
+        robot.send_action(token_action(token))
+        partial = token_action(np.zeros(swb.TOKEN_DIM, np.float32))
+        partial.pop(f"{swb.TOKEN_ACTION_PREFIX}.{dropped}.pos")
+
+        with pytest.raises(ValueError, match="64 command values together.*holds 63"):
+            robot.send_action(partial)
+
+        np.testing.assert_allclose(decoder.wait_token(), token, atol=1e-6)
+
+    def test_reset_returns_to_the_neutral_token(self, session):
+        robot, decoder = session
+        robot.send_action(token_action(np.ones(swb.TOKEN_DIM, np.float32)))
+        decoder.wait_token()
+
+        robot.reset()
+
+        np.testing.assert_allclose(decoder.wait_token(), NEUTRAL_TOKEN)
+        assert robot.get_observation()[f"{swb.TOKEN_STATE_PREFIX}.0.pos"] == pytest.approx(NEUTRAL_TOKEN[0])
+
+    def test_reconnect_returns_to_the_neutral_token(self, session):
+        robot, decoder = session
+        robot.send_action(token_action(np.ones(swb.TOKEN_DIM, np.float32)))
+        decoder.wait_token()
+
+        robot.disconnect()
+        robot.connect()
+
+        np.testing.assert_allclose(decoder.wait_token(), NEUTRAL_TOKEN)
 
 
 class TestDeploymentProfile:

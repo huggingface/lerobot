@@ -75,6 +75,11 @@ class Controller(abc.ABC):
     action_features: dict[str, type] = {}
     """The command features callers send (SONIC's 64-D token, GR00T's joystick)."""
 
+    requires_complete_action: bool = False
+    """True when the command is one vector that only means something whole (SONIC's token): an
+    update must then carry every action feature, and a partial one is rejected. False lets
+    callers update keys independently (one joystick axis at a time)."""
+
     allow_passthrough: bool = False
     """True when callers keep commanding the joints the controller leaves to them (the G1's arms
     under a locomotion controller); they then join the action features."""
@@ -102,10 +107,15 @@ class Controller(abc.ABC):
 
     @abc.abstractmethod
     def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
-        """Map one low-level state plus the last command into absolute joint targets."""
+        """Map one low-level state plus the last command into absolute joint targets.
+
+        ``action`` is empty until the first command of a session arrives, and again after every
+        reset: the controller must then fall back to its neutral command (zero velocity, SONIC's
+        neutral token) rather than to one it remembers.
+        """
         ...
 
     @abc.abstractmethod
     def reset(self) -> None:
-        """Drop per-episode state, e.g. history buffers and held commands."""
+        """Drop per-episode state, e.g. history buffers. Called on every connect and reset."""
         ...
