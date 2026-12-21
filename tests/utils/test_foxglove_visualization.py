@@ -229,3 +229,80 @@ def test_dataset_playback_logs_each_score_on_its_own_topic(monkeypatch):
     )
 
     assert ("/scores/robometer-4b", {"robometer.progress": 0.25}) in logged
+
+
+@pytest.mark.viz
+def test_seek_during_decode_discards_stale_frames_and_end_state(monkeypatch):
+    import threading
+    import time
+    from itertools import count
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call
+
+    foxglove = pytest.importorskip("foxglove")
+    from foxglove.websocket import PlaybackCommand, PlaybackStatus
+
+    decoding = threading.Event()
+    resume = threading.Event()
+    sought = threading.Event()
+    reads = []
+    target_ns = 100_000_000
+
+    class Dataset:
+        repo_id = "test/dataset"
+        fps = 20
+        meta = SimpleNamespace(camera_keys=["front"], depth_keys=[], features={})
+
+        def __len__(self):
+            return 5
+
+        def __getitem__(self, index):
+            reads.append(index)
+            if index == 1:
+                decoding.set()
+                resume.wait(timeout=5)
+            return {"frame_index": index, "front": np.zeros((8, 8, 3), dtype=np.uint8)}
+
+    def broadcast_time(t):
+        if t == target_ns:
+            sought.set()
+
+    start_server = Mock()
+    server = start_server.return_value
+    server.broadcast_time.side_effect = broadcast_time
+    log_image = Mock()
+    main_thread = threading.current_thread()
+
+    def sleep(seconds):
+        if threading.current_thread() is not main_thread:
+            return time.sleep(seconds)
+        listener = start_server.call_args.kwargs["server_listener"]
+        listener.on_subscribe(None, None)
+        try:
+            assert decoding.wait(timeout=5)
+            listener.on_playback_control_request(
+                SimpleNamespace(
+                    seek_time=target_ns,
+                    playback_command=PlaybackCommand.Pause,
+                    playback_speed=None,
+                    request_id="1",
+                )
+            )
+        finally:
+            resume.set()
+        assert sought.wait(timeout=5)
+        raise KeyboardInterrupt
+
+    # One tick covers the whole episode, so the interrupted batch would also announce Ended.
+    ticks = count(step=0.25)
+    monkeypatch.setattr(fv, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=sleep))
+    monkeypatch.setattr(foxglove, "start_server", start_server)
+    monkeypatch.setattr(fv, "_log_foxglove_image", log_image)
+    fv.serve_foxglove_dataset_playback(Dataset(), 0)
+
+    assert reads == [0, 1, 2]
+    assert [c.kwargs["log_time"] for c in log_image.call_args_list] == [0, target_ns]
+    assert server.broadcast_time.call_args_list == [call(0), call(target_ns)]
+    assert all(
+        c.args[0].status != PlaybackStatus.Ended for c in server.broadcast_playback_state.call_args_list
+    )

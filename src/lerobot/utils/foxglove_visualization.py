@@ -590,9 +590,8 @@ def serve_foxglove_dataset_playback(
     # Local channel cache so the playback server is self-contained and doesn't touch the live-stream cache.
     channels: dict = {}
 
-    def emit_frame(i: int) -> None:
+    def log_frame(i: int, sample: dict) -> None:
         """Log every channel for frame ``i`` stamped at its dataset timestamp."""
-        sample = dataset[i]
         log_time = times_ns[i]
         for key in camera_keys:
             arr = sample.get(key)
@@ -710,6 +709,20 @@ def serve_foxglove_dataset_playback(
         playback_time_range=(first_ns, last_ns),
     )
 
+    def emit_frame(i: int) -> bool:
+        """Return False if a newer seek superseded this batch before or during decoding."""
+        # Only the playback loop consumes seek_idx, so it stays set until the next tick.
+        with lock:
+            if state["seek_idx"] is not None:
+                return False
+        sample = dataset[i]
+        # Serialize publication with seek acknowledgements, but keep decoding unlocked.
+        with lock:
+            if state["seek_idx"] is not None:
+                return False
+            log_frame(i, sample)
+            return True
+
     def playback_loop() -> None:
         # Cap how far the cursor may advance in a single tick. A slow frame decode (or any stall)
         # would otherwise make ``dt`` huge and produce one enormous catch-up batch; clamping it makes
@@ -747,23 +760,29 @@ def serve_foxglove_dataset_playback(
                 if not work:
                     continue
                 cursor, speed = state["cursor"], state["speed"]
-            # Emit outside the lock; this is the only thread that calls emit_frame. Re-check
-            # stop_event between frames so shutdown stays responsive even mid-batch.
             for i in work:
                 if stop_event.is_set():
+                    return
+                if not emit_frame(i):
                     break
-                emit_frame(i)
-            server.broadcast_time(cursor)
-            if ended:
-                server.broadcast_playback_state(PlaybackState(PlaybackStatus.Ended, cursor, speed, False, ""))
+            with lock:
+                # A seek can also arrive after the last frame but before the time update.
+                if state["seek_idx"] is not None:
+                    continue
+                server.broadcast_time(cursor)
+                if ended:
+                    server.broadcast_playback_state(
+                        PlaybackState(PlaybackStatus.Ended, cursor, speed, False, "")
+                    )
 
     # Emit the first frame so channels are advertised (done before the loop starts, so emission stays
     # single-threaded). Late-connecting clients re-receive frames once they seek/play.
     emit_frame(0)
     with lock:
-        state["last_idx"] = 0
-    server.broadcast_time(first_ns)
-    server.broadcast_playback_state(PlaybackState(PlaybackStatus.Paused, first_ns, 1.0, True, ""))
+        if state["seek_idx"] is None:
+            state["last_idx"] = 0
+            server.broadcast_time(first_ns)
+            server.broadcast_playback_state(PlaybackState(PlaybackStatus.Paused, first_ns, 1.0, True, ""))
 
     thread = threading.Thread(target=playback_loop, name="foxglove-playback", daemon=True)
     thread.start()
