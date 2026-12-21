@@ -23,8 +23,10 @@ Pure helper/config tests live in ``test_unitree_g1_utils.py``.
 
 import threading
 import time
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -45,6 +47,9 @@ from lerobot.robots.unitree_g1.g1_utils import (
 )
 
 TOKEN_DIM = 64
+
+# What the `make_robot` fixture is: a factory of mocked G1s, and the SDK mocks they are built over.
+MakeRobot = tuple[Callable[..., Any], dict[str, Any]]
 
 # ---------------------------------------------------------------------------
 # Controller stubs
@@ -102,7 +107,7 @@ class LocomotionOnlyController(Controller):
         pass
 
 
-def make_camera_config(width: int = 640, height: int = 480, use_depth: bool = False):
+def make_camera_config(width: int = 640, height: int = 480, use_depth: bool = False) -> SimpleNamespace:
     """Duck-typed camera config.
 
     ``_cameras_ft`` reads the resolution/rgb/depth attributes, and ``RobotConfig`` validates
@@ -116,7 +121,7 @@ def make_camera_config(width: int = 640, height: int = 480, use_depth: bool = Fa
 # ---------------------------------------------------------------------------
 
 
-def _make_lowstate_msg_mock():
+def _make_lowstate_msg_mock() -> MagicMock:
     """Create a mock that mimics the SDK LowState_ message."""
     msg = MagicMock()
     msg.motor_state.__getitem__ = lambda self, idx, _motors={}: _motors.setdefault(
@@ -132,7 +137,7 @@ def _make_lowstate_msg_mock():
     return msg
 
 
-def _make_sdk_mocks():
+def _make_sdk_mocks() -> dict[str, Any]:
     """Create mocks for the Unitree SDK modules used by UnitreeG1."""
     lowcmd_default = MagicMock()
     lowcmd_default.mode_pr = 0
@@ -156,7 +161,7 @@ def _make_sdk_mocks():
 
 
 @pytest.fixture
-def make_robot():
+def make_robot() -> Iterator[MakeRobot]:
     """Factory for a UnitreeG1 with every hardware dependency mocked out.
 
     Controllers are injected directly rather than resolved by name, so no controller
@@ -194,7 +199,9 @@ def make_robot():
 
         built = []
 
-        def _factory(controller=None, cameras=None, **config_kwargs):
+        def _factory(
+            controller: Controller | None = None, cameras: dict[str, Any] | None = None, **config_kwargs: Any
+        ) -> Any:
             cfg = UnitreeG1Config(
                 is_simulation=True,
                 gravity_compensation=False,
@@ -216,12 +223,12 @@ def make_robot():
                 robot.disconnect()
 
 
-def g1(robot):
+def g1(robot: Any) -> Any:
     """The UnitreeG1 itself, under a ControlledRobot when a controller runs it."""
     return getattr(robot, "robot", robot)
 
 
-def decoded_lowstate(q: float = 0.0, dq: float = 0.0):
+def decoded_lowstate(q: float = 0.0, dq: float = 0.0) -> Any:
     """A lowstate whose every field decodes, for tests that run the controller loop."""
     from lerobot.robots.unitree_g1.unitree_g1 import G1LowState
 
@@ -233,7 +240,7 @@ def decoded_lowstate(q: float = 0.0, dq: float = 0.0):
     return lowstate
 
 
-def arm_for_publish(robot, mocks, kp_value: float = 50.0, kd_value: float = 1.0):
+def arm_for_publish(robot: Any, mocks: dict[str, Any], kp_value: float = 50.0, kd_value: float = 1.0) -> Any:
     """Attach the state that ``connect()`` would normally set up, for publish-only tests."""
     inner = g1(robot)
     inner.msg = mocks["lowcmd_default"]
@@ -246,7 +253,7 @@ def arm_for_publish(robot, mocks, kp_value: float = 50.0, kd_value: float = 1.0)
     return robot
 
 
-def start(robot, mocks):
+def start(robot: Any, mocks: dict[str, Any]) -> Any:
     """Connect a controlled G1 over the mocked transport, and return once its first tick is published.
 
     Each controller write is recorded in ``g1(robot).written`` as ``(targets, kp, kd)``. On a robot
@@ -257,7 +264,9 @@ def start(robot, mocks):
     ticked = threading.Event()
     write = inner.write_joint_targets
 
-    def record_write(targets, kp=None, kd=None):
+    def record_write(
+        targets: dict[str, float], kp: np.ndarray | None = None, kd: np.ndarray | None = None
+    ) -> None:
         write(targets, kp=kp, kd=kd)
         inner.written.append((dict(targets), kp, kd))
         ticked.set()
@@ -278,18 +287,18 @@ def start(robot, mocks):
     return robot
 
 
-def wait_until(predicate, what: str = "condition") -> None:
+def wait_until(predicate: Callable[[], bool], what: str = "condition") -> None:
     deadline = time.monotonic() + 2.0
     while not predicate():
         assert time.monotonic() < deadline, f"timed out waiting for {what}"
         time.sleep(0.002)
 
 
-def published_targets(robot):
+def published_targets(robot: Any) -> dict[str, float]:
     return {motor.name: robot.msg.motor_cmd[motor.value].q for motor in G1_29_JointIndex}
 
 
-def hardware_mode(robot):
+def hardware_mode(robot: Any) -> Any:
     """Switch to the real-robot branch after construction.
 
     Building with ``is_simulation=False`` would make ``__init__`` import the ZMQ bridge, and
@@ -305,32 +314,32 @@ def hardware_mode(robot):
 
 
 class TestInitialState:
-    def test_starts_disconnected(self, make_robot):
+    def test_starts_disconnected(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory()
         assert not robot.is_connected
 
-    def test_observation_empty_before_connect(self, make_robot):
+    def test_observation_empty_before_connect(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         assert factory().get_observation() == {}
 
-    def test_disconnect_is_safe_before_connect(self, make_robot):
+    def test_disconnect_is_safe_before_connect(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         factory().disconnect()
 
-    def test_name_and_config_class(self, make_robot):
+    def test_name_and_config_class(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory()
         assert robot.name == "unitree_g1"
         assert robot.config_class is UnitreeG1Config
 
-    def test_g1_exposes_low_level_control(self, make_robot):
+    def test_g1_exposes_low_level_control(self, make_robot: MakeRobot) -> None:
         from lerobot.controllers import LowLevelControl
 
         factory, _ = make_robot
         assert isinstance(factory(), LowLevelControl)
 
-    def test_controller_wraps_the_robot(self, make_robot):
+    def test_controller_wraps_the_robot(self, make_robot: MakeRobot) -> None:
         """Name, config and calibration stay the G1's, so scripts keyed on them still match."""
         factory, _ = make_robot
         robot = factory(controller=TokenController())
@@ -344,7 +353,7 @@ class TestInitialState:
 
 
 class TestMakeController:
-    def test_config_controller_builds_a_controlled_robot(self, make_robot):
+    def test_config_controller_builds_a_controlled_robot(self, make_robot: MakeRobot) -> None:
         from lerobot.controllers import ControlledRobot, GrootLocomotionConfig
         from lerobot.robots.utils import make_robot_from_config
 
@@ -358,7 +367,7 @@ class TestMakeController:
         assert isinstance(robot, ControlledRobot)
         assert robot.controller is controller
 
-    def test_legacy_controller_name_builds_the_same_controlled_robot(self, make_robot):
+    def test_legacy_controller_name_builds_the_same_controlled_robot(self, make_robot: MakeRobot) -> None:
         from lerobot.controllers import ControlledRobot, GrootLocomotionConfig
         from lerobot.robots.utils import make_robot_from_config
 
@@ -373,7 +382,7 @@ class TestMakeController:
         make.assert_called_once_with(GrootLocomotionConfig())
         assert isinstance(robot, ControlledRobot)
 
-    def test_driver_built_directly_refuses_to_run_without_its_controller(self, make_robot):
+    def test_driver_built_directly_refuses_to_run_without_its_controller(self, make_robot: MakeRobot) -> None:
         """UnitreeG1(config) builds the driver alone: connecting it would skip the controller in silence."""
         from lerobot.controllers import GrootLocomotionConfig
 
@@ -389,7 +398,7 @@ class TestMakeController:
         robot._ChannelFactoryInitialize.assert_not_called()
         assert not robot.is_connected
 
-    def test_driver_built_directly_connects_without_a_controller(self, make_robot):
+    def test_driver_built_directly_connects_without_a_controller(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = hardware_mode(factory())
         robot.connect()
@@ -403,13 +412,13 @@ class TestMakeController:
 
 
 class TestObservationFeatures:
-    def test_no_controller_joint_positions(self, make_robot):
+    def test_no_controller_joint_positions(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         features = factory().observation_features
         assert len(features) == NUM_MOTORS
         assert set(features) == {f"{joint.name}.q" for joint in G1_29_JointIndex}
 
-    def test_whole_body_replaces_state(self, make_robot):
+    def test_whole_body_replaces_state(self, make_robot: MakeRobot) -> None:
         """Regression: merging the 29 joint keys with the 64-D token gave a 93-D state and
         broke inference against a checkpoint trained on the token echo alone."""
         factory, _ = make_robot
@@ -420,13 +429,13 @@ class TestObservationFeatures:
         assert set(features) == set(controller.observation_features)
         assert not [key for key in features if key.endswith(".q")]
 
-    def test_locomotion_keeps_joint_state(self, make_robot):
+    def test_locomotion_keeps_joint_state(self, make_robot: MakeRobot) -> None:
         """Controllers that declare no proprio features must not lose the joint keys."""
         factory, _ = make_robot
         features = factory(controller=LocomotionOnlyController()).observation_features
         assert set(features) == {f"{joint.name}.q" for joint in G1_29_JointIndex}
 
-    def test_cameras_are_added_alongside_state(self, make_robot):
+    def test_cameras_are_added_alongside_state(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory(controller=TokenController(), cameras={"ego_view": make_camera_config()})
         features = robot.observation_features
@@ -434,7 +443,7 @@ class TestObservationFeatures:
         assert len(features) == TOKEN_DIM + 1
         assert features["ego_view"] == (480, 640, 3)
 
-    def test_depth_camera_adds_a_second_entry(self, make_robot):
+    def test_depth_camera_adds_a_second_entry(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory(cameras={"ego_view": make_camera_config(use_depth=True)})
         features = robot.observation_features
@@ -444,12 +453,12 @@ class TestObservationFeatures:
 
 
 class TestActionFeatures:
-    def test_no_controller_is_full_joint_teleop(self, make_robot):
+    def test_no_controller_is_full_joint_teleop(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         features = factory().action_features
         assert set(features) == {f"{joint.name}.q" for joint in G1_29_JointIndex}
 
-    def test_whole_body_owns_action_space(self, make_robot):
+    def test_whole_body_owns_action_space(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         controller = TokenController()
         features = factory(controller=controller).action_features
@@ -457,7 +466,7 @@ class TestActionFeatures:
         assert len(features) == TOKEN_DIM
         assert set(features) == set(controller.action_features)
 
-    def test_locomotion_gets_arms_joystick(self, make_robot):
+    def test_locomotion_gets_arms_joystick(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         features = factory(controller=LocomotionOnlyController()).action_features
 
@@ -465,7 +474,7 @@ class TestActionFeatures:
         assert set(features) == expected
         assert len(features) == len(G1_29_JointArmIndex) + len(REMOTE_KEYS)
 
-    def test_token_observation_is_exactly_what_is_advertised(self, make_robot):
+    def test_token_observation_is_exactly_what_is_advertised(self, make_robot: MakeRobot) -> None:
         """The 64 token values and the camera frames, not those on top of the G1's own telemetry."""
         factory, mocks = make_robot
         robot = start(factory(controller=TokenController(), cameras={"head": make_camera_config()}), mocks)
@@ -476,13 +485,13 @@ class TestActionFeatures:
         assert len(observation) == TOKEN_DIM + 1
         assert len(g1(robot).get_observation()) > len(observation)
 
-    def test_locomotion_observation_keeps_the_wireless_remote(self, make_robot):
+    def test_locomotion_observation_keeps_the_wireless_remote(self, make_robot: MakeRobot) -> None:
         """The G1 teleoperator reads the joystick from the robot's observation."""
         factory, mocks = make_robot
         robot = start(factory(controller=LocomotionOnlyController()), mocks)
         assert "wireless_remote" in robot.get_observation()
 
-    def test_token_spaces_match(self, make_robot):
+    def test_token_spaces_match(self, make_robot: MakeRobot) -> None:
         """A token policy consumes its own previous action as state; both must be 64-D."""
         factory, _ = make_robot
         robot = factory(controller=TokenController())
@@ -494,7 +503,7 @@ class TestActionFeatures:
 # ---------------------------------------------------------------------------
 
 
-def thread_safe(robot):
+def thread_safe(robot: Any) -> Any:
     """Wrap in rollout's robot wrapper, whose hold contract gates remote admission."""
     pytest.importorskip("datasets", reason="lerobot.rollout requires datasets")
     from lerobot.rollout.robot_wrapper import ThreadSafeRobot
@@ -504,7 +513,7 @@ def thread_safe(robot):
 
 class TestPositionHold:
     @pytest.mark.dataset
-    def test_token_controller_is_holdable(self, make_robot):
+    def test_token_controller_is_holdable(self, make_robot: MakeRobot) -> None:
         """Re-sending the last token keeps the SONIC decoder balancing, so it can be retained."""
         factory, _ = make_robot
         robot = factory(controller=TokenController())
@@ -513,7 +522,7 @@ class TestPositionHold:
         thread_safe(robot).configure_hold()
 
     @pytest.mark.dataset
-    def test_locomotion_controller_is_not_holdable(self, make_robot):
+    def test_locomotion_controller_is_not_holdable(self, make_robot: MakeRobot) -> None:
         """Joystick velocities cannot be retained as a target."""
         factory, _ = make_robot
         robot = factory(controller=LocomotionOnlyController())
@@ -523,7 +532,7 @@ class TestPositionHold:
             thread_safe(robot).configure_hold()
 
     @pytest.mark.dataset
-    def test_raw_joint_control_is_not_holdable(self, make_robot):
+    def test_raw_joint_control_is_not_holdable(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory()
 
@@ -532,7 +541,7 @@ class TestPositionHold:
             thread_safe(robot).configure_hold()
 
     @pytest.mark.dataset
-    def test_hold_before_first_command_replays_the_echoed_token(self, make_robot):
+    def test_hold_before_first_command_replays_the_echoed_token(self, make_robot: MakeRobot) -> None:
         """Until a policy action arrives, the hold replays the token the controller echoes as
         state, so the echo must use the action keys (SONIC seeds it with the neutral token)."""
         factory, mocks = make_robot
@@ -556,14 +565,16 @@ class TestPositionHold:
 
 
 class TestJointLayout:
-    def test_permutation_applies_to_feedback_gains_and_home_in_opposite_directions(self, make_robot):
+    def test_permutation_applies_to_feedback_gains_and_home_in_opposite_directions(
+        self, make_robot: MakeRobot
+    ) -> None:
         order = np.roll(np.arange(NUM_MOTORS), -1)
         seen = []
 
         class PermutedController(TokenController):
             state_joint_names = tuple(G1_POLICY_JOINTS[i] for i in order)
 
-            def run_step(self, action, state):
+            def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
                 seen.append(state)
                 return at_zero(self, kLeftKnee=float(state.q[0]))
 
@@ -610,7 +621,9 @@ class TestJointLayout:
             ("kp", np.zeros(NUM_MOTORS - 1), "kp must supply one value"),
         ],
     )
-    def test_bad_layout_fails_before_connect(self, make_robot, field, value, error):
+    def test_bad_layout_fails_before_connect(
+        self, make_robot: MakeRobot, field: str, value: Any, error: str
+    ) -> None:
         from lerobot.controllers import ControlledRobot
 
         factory, mocks = make_robot
@@ -748,7 +761,7 @@ def sonic_scale(slot: int) -> float:
     return 0.5 + slot / 100
 
 
-def per_slot(value) -> np.ndarray:
+def per_slot(value: Callable[[int], float]) -> np.ndarray:
     return np.array([value(slot) for slot in range(NUM_MOTORS)], dtype=np.float32)
 
 
@@ -761,7 +774,7 @@ def present(embodiment: str) -> dict[str, int]:
     }
 
 
-def build_builtin_controller(model: str):
+def build_builtin_controller(model: str) -> tuple[Controller, MagicMock]:
     """A built-in controller over a stub network, whose output and constants differ at every index."""
     pytest.importorskip("onnxruntime")
     from lerobot.controllers.unitree_g1 import gr00t_locomotion, holosoma_locomotion, sonic_whole_body
@@ -801,11 +814,11 @@ def expected_target(model: str, joint: str) -> float:
     return LOCOMOTION_ACTION_SCALE * network_output(slot) + stand_angle(stand, joint)
 
 
-def record_slots(mocks) -> list[list[tuple[float, float, float]]]:
+def record_slots(mocks: dict[str, Any]) -> list[list[tuple[float, float, float]]]:
     """Copy every published lowcmd as one ``(q, kp, kd)`` per motor slot: the message object is reused."""
     packets: list[list[tuple[float, float, float]]] = []
 
-    def copy_packet(msg):
+    def copy_packet(msg: Any) -> None:
         packets.append(
             [
                 (float(msg.motor_cmd[slot].q), float(msg.motor_cmd[slot].kp), float(msg.motor_cmd[slot].kd))
@@ -817,7 +830,9 @@ def record_slots(mocks) -> list[list[tuple[float, float, float]]]:
     return packets
 
 
-def start_builtin(make_robot, model: str, embodiment: str):
+def start_builtin(
+    make_robot: MakeRobot, model: str, embodiment: str
+) -> tuple[Any, MagicMock, list[list[tuple[float, float, float]]]]:
     """Run one tick of a built-in controller on the mocked G1, and return what it published."""
     factory, mocks = make_robot
     controller, session = build_builtin_controller(model)
@@ -846,7 +861,9 @@ class TestMotorSlots:
     """Every joint of the built-in controllers reads and writes its own motor slot, on both G1 models."""
 
     @pytest.mark.parametrize("model,embodiment", SUPPORTED)
-    def test_controller_targets_and_gains_reach_their_own_slots(self, make_robot, model, embodiment):
+    def test_controller_targets_and_gains_reach_their_own_slots(
+        self, make_robot: MakeRobot, model: str, embodiment: str
+    ) -> None:
         _, _, packets = start_builtin(make_robot, model, embodiment)
 
         assert len(packets) == 1
@@ -863,8 +880,8 @@ class TestMotorSlots:
     @pytest.mark.parametrize("model", LOCOMOTION)
     @pytest.mark.parametrize("embodiment", ["g1_23", "g1_29"])
     def test_arm_targets_sent_next_to_a_locomotion_controller_reach_their_own_slots(
-        self, make_robot, model, embodiment
-    ):
+        self, make_robot: MakeRobot, model: str, embodiment: str
+    ) -> None:
         robot, _, packets = start_builtin(make_robot, model, embodiment)
         arms = {joint: slot for joint, slot in present(embodiment).items() if slot >= FIRST_ARM_SLOT}
         packets.clear()
@@ -885,7 +902,9 @@ class TestMotorSlots:
         assert [packets[0][slot][0] for slot in legs_and_waist] == [-1.0] * len(legs_and_waist)
 
     @pytest.mark.parametrize("model,embodiment", SUPPORTED)
-    def test_network_reads_each_joint_from_its_own_slot(self, make_robot, model, embodiment):
+    def test_network_reads_each_joint_from_its_own_slot(
+        self, make_robot: MakeRobot, model: str, embodiment: str
+    ) -> None:
         """The feedback of slot `s` is `0.1 * s` rad and `0.01 * s` rad/s, on both G1 models."""
         _, session, _ = start_builtin(make_robot, model, embodiment)
 
@@ -919,7 +938,7 @@ class TestMotorSlots:
             assert q[index] == pytest.approx(expected_q[index], abs=1e-5), f"position of {joint}"
             assert dq[index] == pytest.approx(expected_dq[index], abs=1e-6), f"velocity of {joint}"
 
-    def test_sonic_is_refused_on_the_23_dof_g1_before_anything_is_sent(self, make_robot):
+    def test_sonic_is_refused_on_the_23_dof_g1_before_anything_is_sent(self, make_robot: MakeRobot) -> None:
         """SONIC drives all 29 joints: on a G1 without six of them it must not start at all."""
         from lerobot.controllers import SonicWholeBodyConfig
 
@@ -938,11 +957,11 @@ class TestMotorSlots:
 
 
 class TestReadState:
-    def test_none_before_the_first_lowstate(self, make_robot):
+    def test_none_before_the_first_lowstate(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         assert factory().read_state() is None
 
-    def test_decodes_the_full_transport_state_in_dds_slot_order(self, make_robot):
+    def test_decodes_the_full_transport_state_in_dds_slot_order(self, make_robot: MakeRobot) -> None:
         """Controllers read decoded arrays, so the robot owns the lowstate parsing."""
         factory, _ = make_robot
         robot = factory()
@@ -963,7 +982,18 @@ class TestReadState:
         np.testing.assert_allclose(state.quat, quat, rtol=1e-6)
         np.testing.assert_array_equal(state.gravity, get_gravity_orientation(quat))
 
-    def test_state_is_stamped_when_it_arrives_not_when_it_is_read(self, make_robot):
+    def test_state_without_an_imu_sample_is_an_error(self, make_robot: MakeRobot) -> None:
+        """Controllers balance on the IMU: a controller step must fail rather than run on NaN."""
+        from lerobot.robots.unitree_g1.unitree_g1 import G1LowState
+
+        factory, _ = make_robot
+        robot = factory()
+        robot._lowstate = G1LowState()
+
+        with pytest.raises(RuntimeError, match="no IMU sample"):
+            robot.read_state()
+
+    def test_state_is_stamped_when_it_arrives_not_when_it_is_read(self, make_robot: MakeRobot) -> None:
         """A ControlledRobot ages feedback from this stamp, so reading again must not refresh it."""
         factory, mocks = make_robot
         robot = hardware_mode(factory())
@@ -988,7 +1018,7 @@ class TestReadState:
 
 
 class TestPublishLowcmd:
-    def test_writes_only_present_joints(self, make_robot):
+    def test_writes_only_present_joints(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)
 
@@ -997,7 +1027,7 @@ class TestPublishLowcmd:
         assert robot.msg.motor_cmd[G1_29_JointIndex.kLeftKnee.value].q == pytest.approx(0.42)
         assert robot.msg.motor_cmd[G1_29_JointIndex.kRightKnee.value].q == pytest.approx(-1.0)
 
-    def test_applies_configured_gains(self, make_robot):
+    def test_applies_configured_gains(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks, kp_value=77.0, kd_value=3.0)
 
@@ -1007,7 +1037,7 @@ class TestPublishLowcmd:
         assert cmd.kp == pytest.approx(77.0)
         assert cmd.kd == pytest.approx(3.0)
 
-    def test_gain_overrides_win(self, make_robot):
+    def test_gain_overrides_win(self, make_robot: MakeRobot) -> None:
         """The controller thread passes its own gains (SONIC reads them from the ONNX)."""
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks, kp_value=77.0)
@@ -1020,7 +1050,7 @@ class TestPublishLowcmd:
         assert cmd.kp == pytest.approx(10.0)
         assert cmd.kd == pytest.approx(0.5)
 
-    def test_concurrent_publishes_dont_tear(self, make_robot):
+    def test_concurrent_publishes_dont_tear(self, make_robot: MakeRobot) -> None:
         """Publishes from two threads must never emit a half-updated command.
 
         The controller thread, ``send_action()``, ``reset()`` and the shutdown path share one
@@ -1037,7 +1067,7 @@ class TestPublishLowcmd:
 
             reads = 0
 
-            def __getitem__(self, key):
+            def __getitem__(self, key: int) -> Any:
                 self.reads += 1
                 if self.reads == 2:
                     first_joint_written.set()
@@ -1053,10 +1083,10 @@ class TestPublishLowcmd:
             tuple(msg.motor_cmd[knee.value].q for knee in knees)
         )
 
-        def publish_parked():
+        def publish_parked() -> None:
             robot.publish_lowcmd(ParkedAction({f"{knee.name}.q": 1.0 for knee in knees}))
 
-        def publish_other():
+        def publish_other() -> None:
             first_joint_written.wait(timeout=1.0)
             robot.publish_lowcmd({f"{knee.name}.q": 2.0 for knee in knees})
             other_publish_done.set()
@@ -1071,7 +1101,7 @@ class TestPublishLowcmd:
         for left, right in published:
             assert left == right, f"published a mix of both commands: {left} and {right}"
 
-    def test_zero_gains_make_joints_passive(self, make_robot):
+    def test_zero_gains_make_joints_passive(self, make_robot: MakeRobot) -> None:
         """Shutdown path: zero kp/kd/tau must reach the message."""
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)
@@ -1086,7 +1116,7 @@ class TestPublishLowcmd:
             assert cmd.kd == pytest.approx(0.0)
             assert cmd.tau == pytest.approx(0.0)
 
-    def test_tau_defaults_to_zero(self, make_robot):
+    def test_tau_defaults_to_zero(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)
 
@@ -1094,7 +1124,7 @@ class TestPublishLowcmd:
 
         assert robot.msg.motor_cmd[G1_29_JointIndex.kLeftElbow.value].tau == pytest.approx(0.0)
 
-    def test_stamps_crc_and_writes_once(self, make_robot):
+    def test_stamps_crc_and_writes_once(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)
         mocks["publisher_mock"].Write.reset_mock()
@@ -1107,7 +1137,7 @@ class TestPublishLowcmd:
 
     @pytest.mark.parametrize("field", ["q", "kp", "kd", "tau"])
     @pytest.mark.parametrize("bad", [np.nan, np.inf])
-    def test_nonfinite_value_is_never_serialized(self, make_robot, field, bad):
+    def test_nonfinite_value_is_never_serialized(self, make_robot: MakeRobot, field: str, bad: float) -> None:
         """The last gate before the wire, whoever the writer is."""
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)
@@ -1125,7 +1155,7 @@ class TestPublishLowcmd:
         mocks["publisher_mock"].Write.assert_not_called()
         assert robot.msg.motor_cmd[knee.value].q == -1.0, "the valid half of the command was written"
 
-    def test_ignores_unknown_keys(self, make_robot):
+    def test_ignores_unknown_keys(self, make_robot: MakeRobot) -> None:
         """Token and joystick keys share the action dict with joint targets."""
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)
@@ -1142,7 +1172,7 @@ class TestPublishLowcmd:
 
 
 class TestSendAction:
-    def test_token_only_action_stays_off_the_wire(self, make_robot):
+    def test_token_only_action_stays_off_the_wire(self, make_robot: MakeRobot) -> None:
         """With a controller loaded, a token-only action has nothing for send_action to publish.
 
         Writing anyway just repeats the controller thread's last command with a fresh CRC, so
@@ -1155,7 +1185,7 @@ class TestSendAction:
 
         mocks["publisher_mock"].Write.assert_not_called()
 
-    def test_arm_targets_are_published_under_a_locomotion_controller(self, make_robot):
+    def test_arm_targets_are_published_under_a_locomotion_controller(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = start(factory(controller=LocomotionOnlyController(), ease_in_s=0.0), mocks)
         shoulder = G1_29_JointArmIndex.kLeftShoulderPitch
@@ -1166,7 +1196,7 @@ class TestSendAction:
         assert robot.msg.motor_cmd[shoulder.value].q == pytest.approx(0.3)
 
     @pytest.mark.parametrize("key", ["kLeftElbow.q", "kLeftKnee.q", "remote.lx"])
-    def test_whole_body_controller_takes_tokens_only(self, make_robot, key):
+    def test_whole_body_controller_takes_tokens_only(self, make_robot: MakeRobot, key: str) -> None:
         """SONIC drives all 29 joints, so a joint target sent next to it never reaches the motors."""
         factory, mocks = make_robot
         robot = start(factory(controller=TokenController()), mocks)
@@ -1178,7 +1208,7 @@ class TestSendAction:
         for cmd in robot.msg.motor_cmd:
             assert cmd.q == -1.0
 
-    def test_locomotion_controller_owns_the_legs(self, make_robot):
+    def test_locomotion_controller_owns_the_legs(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = start(factory(controller=LocomotionOnlyController()), mocks)
 
@@ -1187,7 +1217,7 @@ class TestSendAction:
 
         mocks["publisher_mock"].Write.assert_not_called()
 
-    def test_joint_action_is_published_without_ctrl(self, make_robot):
+    def test_joint_action_is_published_without_ctrl(self, make_robot: MakeRobot) -> None:
         """Without a controller the caller owns every joint, so nothing is filtered out."""
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)
@@ -1204,14 +1234,14 @@ class TestSendAction:
 # ---------------------------------------------------------------------------
 
 
-def sim_ready(robot):
+def sim_ready(robot: Any) -> Any:
     """Point the robot at a stub sim env so reset() takes its single-publish branch."""
     g1(robot).sim_env = MagicMock()
     return robot
 
 
 class TestReset:
-    def test_homes_to_controller_pose(self, make_robot):
+    def test_homes_to_controller_pose(self, make_robot: MakeRobot) -> None:
         """The controller's home pose is what its policy expects, so it wins over the config."""
         factory, mocks = make_robot
         controller = TokenController()
@@ -1222,7 +1252,7 @@ class TestReset:
 
         assert all(q == pytest.approx(0.25) for q in published_targets(robot).values())
 
-    def test_homes_to_config_without_ctrl(self, make_robot):
+    def test_homes_to_config_without_ctrl(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = sim_ready(arm_for_publish(factory(default_positions=[0.7] * NUM_MOTORS), mocks))
 
@@ -1230,7 +1260,7 @@ class TestReset:
 
         assert all(q == pytest.approx(0.7) for q in published_targets(robot).values())
 
-    def test_explicit_pose_still_wins(self, make_robot):
+    def test_explicit_pose_still_wins(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         controller = TokenController()
         controller.default_angles = np.full(NUM_MOTORS, 0.25, np.float32)
@@ -1240,7 +1270,7 @@ class TestReset:
 
         assert all(q == pytest.approx(-0.1) for q in published_targets(robot).values())
 
-    def test_clears_controller_state(self, make_robot):
+    def test_clears_controller_state(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         controller = TokenController()
         robot = start(factory(controller=controller), mocks)
@@ -1250,7 +1280,7 @@ class TestReset:
 
         assert controller.reset_calls == resets + 1
 
-    def test_eases_into_first_targets(self, make_robot):
+    def test_eases_into_first_targets(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         controller = LocomotionOnlyController()
         controller.default_angles = np.full(NUM_MOTORS, 0.25, np.float32)
@@ -1269,7 +1299,7 @@ class TestReset:
         assert sent == pytest.approx([0.25, 0.75, 1.25, 1.25])
         assert robot.msg.motor_cmd[shoulder.value].q == pytest.approx(1.25)
 
-    def test_zero_ease_in_publishes_targets_directly(self, make_robot):
+    def test_zero_ease_in_publishes_targets_directly(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         controller = LocomotionOnlyController()
         controller.default_angles = np.full(NUM_MOTORS, 0.25, np.float32)
@@ -1281,7 +1311,7 @@ class TestReset:
 
         assert robot.msg.motor_cmd[shoulder.value].q == pytest.approx(1.25)
 
-    def test_holds_control_authority(self, make_robot):
+    def test_holds_control_authority(self, make_robot: MakeRobot) -> None:
         """A controller tick starting mid-reset must wait instead of fighting the sweep.
 
         The tick is launched from inside reset's own publish, so it is guaranteed to land while
@@ -1294,11 +1324,11 @@ class TestReset:
         ticks: list[threading.Thread] = []
         blocked: list[bool] = []
 
-        def controller_tick():
+        def controller_tick() -> None:
             with robot._control_lock:  # what the controller loop holds around a tick
                 pass
 
-        def on_write(msg):
+        def on_write(msg: Any) -> None:
             tick = threading.Thread(target=controller_tick)
             tick.start()
             tick.join(timeout=0.2)
@@ -1319,11 +1349,11 @@ class TestReset:
 # ---------------------------------------------------------------------------
 
 
-def record_packets(mocks) -> list[dict[str, tuple[float, float]]]:
+def record_packets(mocks: dict[str, Any]) -> list[dict[str, tuple[float, float]]]:
     """Copy every published lowcmd as ``{joint: (q, kp)}``: the message object itself is reused."""
     packets: list[dict[str, tuple[float, float]]] = []
 
-    def copy_packet(msg):
+    def copy_packet(msg: Any) -> None:
         packets.append(
             {
                 joint.name: (msg.motor_cmd[joint.value].q, msg.motor_cmd[joint.value].kp)
@@ -1335,7 +1365,7 @@ def record_packets(mocks) -> list[dict[str, tuple[float, float]]]:
     return packets
 
 
-def is_passive(packet) -> bool:
+def is_passive(packet: dict[str, tuple[float, float]]) -> bool:
     return all(kp == 0 for _, kp in packet.values())
 
 
@@ -1350,7 +1380,7 @@ class PausableController(LocomotionOnlyController):
         self.entered = threading.Event()
         self.failure: Exception | None = None
 
-    def run_step(self, action, state):
+    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
         self.entered.set()
         assert self.gate.wait(timeout=2)
         if self.failure is not None:
@@ -1364,7 +1394,7 @@ class PausableController(LocomotionOnlyController):
 
 
 class TestControllerFailure:
-    def test_crash_makes_the_g1_passive_and_refuses_the_next_arm_command(self, make_robot):
+    def test_crash_makes_the_g1_passive_and_refuses_the_next_arm_command(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         controller = PausableController()
         robot = start(hardware_mode(factory(controller=controller)), mocks)
@@ -1387,14 +1417,14 @@ class TestControllerFailure:
             cmd = robot.msg.motor_cmd[joint.value]
             assert (cmd.kp, cmd.kd, cmd.tau) == (0, 0, 0)
 
-    def test_reconnect_after_crash_uses_fresh_state_and_no_old_command(self, make_robot):
+    def test_reconnect_after_crash_uses_fresh_state_and_no_old_command(self, make_robot: MakeRobot) -> None:
         recovered = threading.Event()
         crashed = threading.Event()
 
         class ControllerStub(LocomotionOnlyController):
             control_dt = 0.001
 
-            def run_step(self, action, state):
+            def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
                 if action:
                     crashed.set()
                     raise ValueError("bad command")
@@ -1416,7 +1446,7 @@ class TestControllerFailure:
 
 
 class TestDisconnect:
-    def test_zero_torque_is_the_last_word(self, make_robot):
+    def test_zero_torque_is_the_last_word(self, make_robot: MakeRobot) -> None:
         """Going passive is only meaningful as the final command on the wire.
 
         Inference is held while an arm command is queued and the robot disconnects. Whatever the
@@ -1444,7 +1474,9 @@ class TestDisconnect:
         assert is_passive(packets[-1])
 
     @pytest.mark.parametrize("controlled", [False, True], ids=["raw", "controlled"])
-    def test_final_stop_does_not_depend_on_the_connection_check(self, make_robot, monkeypatch, controlled):
+    def test_final_stop_does_not_depend_on_the_connection_check(
+        self, make_robot: MakeRobot, monkeypatch: pytest.MonkeyPatch, controlled: bool
+    ) -> None:
         """With #4584 is_connected turns False as soon as shutdown begins: the stop must still go out."""
         from lerobot.robots.unitree_g1.unitree_g1 import UnitreeG1
 
@@ -1466,7 +1498,7 @@ class TestDisconnect:
 
         assert packets and is_passive(packets[-1])
 
-    def test_simulation_skips_zero_torque(self, make_robot):
+    def test_simulation_skips_zero_torque(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)  # the fixture builds simulated robots
         calls = []
@@ -1483,7 +1515,9 @@ class TestDisconnect:
 
 
 @pytest.mark.parametrize("override_gains_and_torque", [False, True], ids=["configured", "overrides"])
-def test_position_command_serializes_motor_fields(make_robot, override_gains_and_torque):
+def test_position_command_serializes_motor_fields(
+    make_robot: MakeRobot, override_gains_and_torque: bool
+) -> None:
     defaults = pytest.importorskip("unitree_sdk2py.idl.default")
     messages = pytest.importorskip("unitree_sdk2py.idl.unitree_hg.msg.dds_")
     factory, mocks = make_robot
@@ -1524,14 +1558,14 @@ def test_position_command_serializes_motor_fields(make_robot, override_gains_and
 
 
 class TestControllerInput:
-    def test_ticks_run_the_command_and_publish_with_controller_gains(self, make_robot):
+    def test_ticks_run_the_command_and_publish_with_controller_gains(self, make_robot: MakeRobot) -> None:
         seen = []
         knee = G1_29_JointIndex.kLeftKnee
 
         class RecordingController(TokenController):
             control_dt = 0.001
 
-            def run_step(self, action, state):
+            def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
                 seen.append(action)
                 return at_zero(self, **{knee.name: 0.42})
 
@@ -1551,7 +1585,7 @@ class TestControllerInput:
 
 
 class TestEmbodimentDriver:
-    def test_g1_29_simulation_connect_uses_existing_backend(self, make_robot):
+    def test_g1_29_simulation_connect_uses_existing_backend(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory()
         env = SimpleNamespace(step=MagicMock(), reset=MagicMock(), close=MagicMock())
@@ -1575,7 +1609,7 @@ class TestEmbodimentDriver:
         env.close.assert_called_once()
         assert not robot.subscribe_thread.is_alive()
 
-    def test_g1_23_hardware_connect_uses_existing_backend(self, make_robot):
+    def test_g1_23_hardware_connect_uses_existing_backend(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = hardware_mode(factory(embodiment="g1_23"))
         with patch("lerobot.envs.make_env") as make_env:
@@ -1594,7 +1628,7 @@ class TestEmbodimentDriver:
                 robot.disconnect()
         assert not robot.subscribe_thread.is_alive()
 
-    def test_g1_23_simulation_is_rejected_before_transport(self, make_robot):
+    def test_g1_23_simulation_is_rejected_before_transport(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory(embodiment="g1_23")
         with (
@@ -1607,7 +1641,7 @@ class TestEmbodimentDriver:
         assert robot.subscribe_thread is None
 
     @pytest.mark.parametrize("embodiment,count", [("g1_29", 29), ("g1_23", 23)])
-    def test_selected_features_and_factory(self, make_robot, embodiment, count):
+    def test_selected_features_and_factory(self, make_robot: MakeRobot, embodiment: str, count: int) -> None:
         factory, _ = make_robot
         robot = factory(embodiment=embodiment)
         expected = {f"{joint.name}.q" for joint in robot.joint_index}
@@ -1620,12 +1654,12 @@ class TestEmbodimentDriver:
         assert type(other) is type(robot)
         assert other.embodiment is robot.embodiment
 
-    def test_sparse_feedback_uses_wire_indices(self, make_robot):
+    def test_sparse_feedback_uses_wire_indices(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = factory(embodiment="g1_23")
         robot.lowstate_subscriber = mocks["subscriber_mock"]
 
-        def receive_once():
+        def receive_once() -> Any:
             robot._shutdown_event.set()
             return mocks["lowstate_msg"]
 
@@ -1644,7 +1678,7 @@ class TestEmbodimentDriver:
         assert np.isfinite(transport_dq).all()
         assert robot._lowstate.motor_state[20].q == pytest.approx(2.0)
 
-    def test_sparse_publication_clears_inactive_and_reserved_slots(self, make_robot):
+    def test_sparse_publication_clears_inactive_and_reserved_slots(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = hardware_mode(arm_for_publish(factory(embodiment="g1_23"), mocks))
         for command in robot.msg.motor_cmd:
@@ -1660,7 +1694,9 @@ class TestEmbodimentDriver:
         mocks["crc_mock"].Crc.assert_called_once_with(robot.msg)
 
     @pytest.mark.parametrize("embodiment", ["g1_29", "g1_23"])
-    def test_gravity_scatter_uses_arm_order_not_contiguous_offsets(self, make_robot, embodiment):
+    def test_gravity_scatter_uses_arm_order_not_contiguous_offsets(
+        self, make_robot: MakeRobot, embodiment: str
+    ) -> None:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(embodiment=embodiment), mocks)
         # Inject a solver contract only. G1-23 solver construction stays unsupported.
@@ -1676,7 +1712,7 @@ class TestEmbodimentDriver:
         for i, joint in enumerate(robot.arm_index):
             assert robot.msg.motor_cmd[joint.value].tau == torques[i]
 
-    def test_reset_selects_only_active_joints(self, make_robot):
+    def test_reset_selects_only_active_joints(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = sim_ready(arm_for_publish(factory(embodiment="g1_23"), mocks))
         pose = [0.0] * NUM_MOTORS
@@ -1688,13 +1724,13 @@ class TestEmbodimentDriver:
         assert robot.msg.motor_cmd[20].q == 0
         robot.sim_env.reset.assert_called_once()
 
-    def test_legacy_lowstate_alias_keeps_transport_width(self):
+    def test_legacy_lowstate_alias_keeps_transport_width(self) -> None:
         from lerobot.robots.unitree_g1.unitree_g1 import G1_29_LowState, G1LowState
 
         assert G1_29_LowState is G1LowState
         assert len(G1LowState().motor_state) == NUM_MOTORS
 
-    def test_sparse_zero_torque_command(self, make_robot):
+    def test_sparse_zero_torque_command(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(embodiment="g1_23"), mocks)
         robot.stop()  # No readable lowstate is needed to disable the motors.

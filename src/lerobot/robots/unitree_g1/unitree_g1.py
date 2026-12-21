@@ -81,10 +81,10 @@ class MotorState:
 
 @dataclass
 class IMUState:
-    quaternion: np.ndarray | None = None  # [w, x, y, z]
-    gyroscope: np.ndarray | None = None  # [x, y, z] angular velocity (rad/s)
-    accelerometer: np.ndarray | None = None  # [x, y, z] linear acceleration (m/s²)
-    rpy: np.ndarray | None = None  # [roll, pitch, yaw] (rad)
+    quaternion: list[float] | None = None  # [w, x, y, z]
+    gyroscope: list[float] | None = None  # [x, y, z] angular velocity (rad/s)
+    accelerometer: list[float] | None = None  # [x, y, z] linear acceleration (m/s²)
+    rpy: list[float] | None = None  # [roll, pitch, yaw] (rad)
     temperature: float | None = None  # IMU temperature
 
 
@@ -143,7 +143,7 @@ class UnitreeG1(Robot):
         # Initialize state variables
         self.sim_env = None
         self._env_wrapper: dict[str, dict[int, gym.vector.VectorEnv]] | None = None
-        self._lowstate = None
+        self._lowstate: G1LowState | None = None
         self._lowstate_lock = threading.Lock()
         # Guards the shared lowcmd message: a controller tick, send_action(), reset() and the
         # shutdown path all publish through it, and a torn update still carries a valid CRC.
@@ -167,7 +167,7 @@ class UnitreeG1(Robot):
         self.kp: np.ndarray
         self.kd: np.ndarray
 
-    def _subscribe_lowstate(self):  # polls robot state @ 250Hz
+    def _subscribe_lowstate(self) -> None:  # polls robot state @ 250Hz
         while not self._shutdown_event.is_set():
             start_time = time.time()
 
@@ -269,7 +269,7 @@ class UnitreeG1(Robot):
 
     @cached_property
     def action_features(self) -> dict[str, type]:
-        return {f"{motor.name}.q": float for motor in self.joint_index}
+        return self._motors_ft
 
     # Low-level control, for the controller a ControlledRobot runs (see lerobot.controllers).
 
@@ -296,12 +296,15 @@ class UnitreeG1(Robot):
             lowstate = self._lowstate
         if lowstate is None:
             return None
-        quaternion = lowstate.imu_state.quaternion
+        quaternion, gyroscope = lowstate.imu_state.quaternion, lowstate.imu_state.gyroscope
+        if quaternion is None or gyroscope is None:
+            # Controllers balance on the IMU: a state without it must fail the step, not feed it NaN.
+            raise RuntimeError("The G1 low state carries no IMU sample")
         return LowLevelState(
             q=np.array([lowstate.motor_state[i].q for i in range(NUM_MOTORS)], np.float32),
             dq=np.array([lowstate.motor_state[i].dq for i in range(NUM_MOTORS)], np.float32),
             quat=np.array(quaternion, np.float32),
-            ang_vel=np.array(lowstate.imu_state.gyroscope, np.float32),
+            ang_vel=np.array(gyroscope, np.float32),
             gravity=get_gravity_orientation(quaternion),
             received_at=lowstate.received_at,
         )
@@ -463,7 +466,7 @@ class UnitreeG1(Robot):
         if lowstate is None:
             return {}
 
-        obs = {}
+        obs: RobotObservation = {}
 
         # Motors - q, dq, tau for all joints
         for motor in self.joint_index:

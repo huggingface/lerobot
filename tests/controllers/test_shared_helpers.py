@@ -17,6 +17,7 @@
 """Tests for the checkpoint loading the controllers share. No network."""
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -26,7 +27,7 @@ pytest.importorskip("onnxruntime")
 
 
 @pytest.fixture
-def onnx_file(tmp_path, monkeypatch):
+def onnx_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     """A one-layer ONNX policy with JSON constants in its metadata, served in place of the Hub."""
     from onnx import TensorProto, helper
 
@@ -44,7 +45,7 @@ def onnx_file(tmp_path, monkeypatch):
 
     import lerobot.controllers.hub as hub
 
-    downloads = []
+    downloads: list[tuple[str, str]] = []
     monkeypatch.setattr(
         hub, "hf_hub_download", lambda repo_id, filename: downloads.append((repo_id, filename)) or str(path)
     )
@@ -52,7 +53,7 @@ def onnx_file(tmp_path, monkeypatch):
 
 
 class TestLoadOnnxPolicy:
-    def test_opens_the_session_on_one_thread(self, onnx_file):
+    def test_opens_the_session_on_one_thread(self, onnx_file: list[tuple[str, str]]) -> None:
         from lerobot.controllers.hub import load_onnx_policy
 
         session, constants = load_onnx_policy("org/policy", "policy.onnx")
@@ -64,7 +65,7 @@ class TestLoadOnnxPolicy:
         obs = np.arange(3, dtype=np.float32).reshape(1, 3)
         np.testing.assert_array_equal(session.run(None, {"obs": obs})[0], obs)
 
-    def test_reads_metadata_constants_as_float32(self, onnx_file):
+    def test_reads_metadata_constants_as_float32(self, onnx_file: list[tuple[str, str]]) -> None:
         from lerobot.controllers.hub import load_onnx_policy
 
         _, constants = load_onnx_policy("org/policy", "policy.onnx", metadata_keys=("kp", "kd"))
@@ -73,7 +74,7 @@ class TestLoadOnnxPolicy:
         assert constants["kp"].dtype == np.float32
         np.testing.assert_array_equal(constants["kd"], [0.5])
 
-    def test_missing_metadata_names_the_keys(self, onnx_file):
+    def test_missing_metadata_names_the_keys(self, onnx_file: list[tuple[str, str]]) -> None:
         from lerobot.controllers.hub import load_onnx_policy
 
         with pytest.raises(ValueError, match=r"missing \['default_angles'\]"):

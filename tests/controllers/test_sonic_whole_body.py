@@ -22,6 +22,7 @@ IsaacLab/MuJoCo reordering, the token hold/neutral-seed logic, and the joint-tar
 """
 
 import threading
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -65,18 +66,18 @@ NEWEST_GRAVITY = slice(swb.DECODER_INPUT_DIM - 3, swb.DECODER_INPUT_DIM)
 class FakeDecoder:
     """Minimal stand-in for an ``onnxruntime.InferenceSession``."""
 
-    def __init__(self, action: np.ndarray | None = None):
+    def __init__(self, action: np.ndarray | None = None) -> None:
         self.action = np.zeros(NUM_MOTORS, np.float32) if action is None else action
         self.inputs: list[np.ndarray] = []
         self._ran = threading.Condition()
 
-    def get_inputs(self):
+    def get_inputs(self) -> list[SimpleNamespace]:
         return [SimpleNamespace(name="obs", shape=[1, swb.DECODER_INPUT_DIM])]
 
-    def get_outputs(self):
+    def get_outputs(self) -> list[SimpleNamespace]:
         return [SimpleNamespace(name="action", shape=[1, NUM_MOTORS])]
 
-    def run(self, _output_names, feed):
+    def run(self, _output_names: list[str] | None, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
         obs = feed["obs"]
         assert obs.shape == (1, swb.DECODER_INPUT_DIM), f"unexpected decoder input {obs.shape}"
         with self._ran:
@@ -99,6 +100,12 @@ class FakeDecoder:
         return self.inputs[-1]
 
 
+# What the `make_controller` fixture is: it builds a controller over a fake decoder, and returns both.
+MakeController = Callable[..., tuple[swb.SonicWholeBodyController, "FakeDecoder"]]
+# What the `session` fixture yields: a connected robot running that controller, and its decoder.
+Session = tuple[ControlledRobot, "FakeDecoder"]
+ArrayLike = Sequence[float] | np.ndarray
+
 KP = np.full(NUM_MOTORS, 100.0, np.float32)
 KD = np.full(NUM_MOTORS, 2.0, np.float32)
 DEFAULT_ANGLES = np.arange(NUM_MOTORS, dtype=np.float32) * 0.01
@@ -107,10 +114,12 @@ NEUTRAL_TOKEN = np.full(swb.TOKEN_DIM, 0.5, np.float32)
 
 
 @pytest.fixture
-def make_controller(monkeypatch):
+def make_controller(monkeypatch: pytest.MonkeyPatch) -> MakeController:
     """Build a controller backed by a fake decoder, bypassing the Hub download."""
 
-    def _factory(action: np.ndarray | None = None, config: swb.SonicWholeBodyConfig | None = None):
+    def _factory(
+        action: np.ndarray | None = None, config: swb.SonicWholeBodyConfig | None = None
+    ) -> tuple[swb.SonicWholeBodyController, FakeDecoder]:
         decoder = FakeDecoder(action)
         monkeypatch.setattr(
             swb,
@@ -129,7 +138,12 @@ def make_controller(monkeypatch):
     return _factory
 
 
-def make_lowstate(q=None, dq=None, quat=(1.0, 0.0, 0.0, 0.0), gyro=(0.0, 0.0, 0.0)):
+def make_lowstate(
+    q: ArrayLike | None = None,
+    dq: ArrayLike | None = None,
+    quat: ArrayLike = (1.0, 0.0, 0.0, 0.0),
+    gyro: ArrayLike = (0.0, 0.0, 0.0),
+) -> LowLevelState:
     """Build the decoded state run_step reads, as a robot's read_state() returns it."""
     q = np.zeros(NUM_MOTORS, np.float32) if q is None else np.asarray(q, np.float32)
     dq = np.zeros(NUM_MOTORS, np.float32) if dq is None else np.asarray(dq, np.float32)
@@ -148,33 +162,33 @@ def token_action(token: np.ndarray) -> dict[str, float]:
     return {f"{swb.TOKEN_ACTION_PREFIX}.{i}.pos": float(v) for i, v in enumerate(token)}
 
 
-def echoed_token(controller) -> list[float]:
+def echoed_token(controller: swb.SonicWholeBodyController) -> list[float]:
     state = controller.observation_state()
     return [state[f"{swb.TOKEN_STATE_PREFIX}.{i}.pos"] for i in range(swb.TOKEN_DIM)]
 
 
 class TestConstants:
-    def test_input_dim_matches_layout(self):
+    def test_input_dim_matches_layout(self) -> None:
         """994 = token + 10 frames of (ang, q, dq, last action) + 10 gravity vectors."""
         expected = swb.TOKEN_DIM + HISTORY_LEN * (3 + 3 * NUM_MOTORS) + HISTORY_LEN * 3
         assert expected == swb.DECODER_INPUT_DIM == 994
 
-    def test_gravity_block_ends_the_vector(self):
+    def test_gravity_block_ends_the_vector(self) -> None:
         assert GRAVITY_START + HISTORY_LEN * 3 == swb.DECODER_INPUT_DIM
 
-    def test_control_dt_is_50hz(self):
+    def test_control_dt_is_50hz(self) -> None:
         assert swb.CONTROL_DT == 0.02
         assert swb.SonicWholeBodyController.control_dt == swb.CONTROL_DT
 
-    def test_token_dim(self):
+    def test_token_dim(self) -> None:
         assert swb.TOKEN_DIM == 64
 
-    def test_policy_files_expose_both_decoders(self):
+    def test_policy_files_expose_both_decoders(self) -> None:
         assert set(swb.POLICY_FILES) == {"default", "low_latency"}
 
 
 class TestFeatureSchemas:
-    def test_action_features_are_the_64d_token(self, make_controller):
+    def test_action_features_are_the_64d_token(self, make_controller: MakeController) -> None:
         controller, _ = make_controller()
         assert len(controller.action_features) == swb.TOKEN_DIM
         assert set(controller.action_features) == {
@@ -182,24 +196,24 @@ class TestFeatureSchemas:
         }
         assert all(v is float for v in controller.action_features.values())
 
-    def test_observation_ft_is_token_echo(self, make_controller):
+    def test_observation_ft_is_token_echo(self, make_controller: MakeController) -> None:
         controller, _ = make_controller()
         assert len(controller.observation_features) == swb.TOKEN_DIM
         assert set(controller.observation_features) == {
             f"{swb.TOKEN_STATE_PREFIX}.{i}.pos" for i in range(swb.TOKEN_DIM)
         }
 
-    def test_echo_uses_action_keys(self, make_controller):
+    def test_echo_uses_action_keys(self, make_controller: MakeController) -> None:
         """Rollout holds and homes to observed values only under keys it can send back."""
         controller, _ = make_controller()
         assert set(controller.observation_features) == set(controller.action_features)
 
-    def test_timeouts_come_from_the_config(self, make_controller):
+    def test_timeouts_come_from_the_config(self, make_controller: MakeController) -> None:
         config = swb.SonicWholeBodyConfig(command_timeout_s=0.3, feedback_timeout_s=0.2)
         controller, _ = make_controller(config=config)
         assert (controller.command_timeout_s, controller.feedback_timeout_s) == (0.3, 0.2)
 
-    def test_gains_and_home_pose_are_exposed(self, make_controller):
+    def test_gains_and_home_pose_are_exposed(self, make_controller: MakeController) -> None:
         """UnitreeG1.connect() reads these off the controller."""
         controller, _ = make_controller()
         assert controller.kp.shape == (NUM_MOTORS,)
@@ -208,7 +222,7 @@ class TestFeatureSchemas:
 
 
 class TestReset:
-    def test_history_buffers_are_initialised(self, make_controller):
+    def test_history_buffers_are_initialised(self, make_controller: MakeController) -> None:
         controller, _ = make_controller()
         for buf, width in (
             (controller.h_q_mj, NUM_MOTORS),
@@ -220,16 +234,16 @@ class TestReset:
             assert len(buf) == HISTORY_LEN
             assert all(frame.shape == (width,) for frame in buf)
 
-    def test_quaternion_history_starts_upright(self, make_controller):
+    def test_quaternion_history_starts_upright(self, make_controller: MakeController) -> None:
         controller, _ = make_controller()
         for frame in controller.h_quat:
             np.testing.assert_allclose(frame, [1.0, 0.0, 0.0, 0.0])
 
-    def test_last_action_starts_at_zero(self, make_controller):
+    def test_last_action_starts_at_zero(self, make_controller: MakeController) -> None:
         controller, _ = make_controller()
         np.testing.assert_allclose(controller.last_action_mj, np.zeros(NUM_MOTORS))
 
-    def test_reset_clears_state_after_stepping(self, make_controller):
+    def test_reset_clears_state_after_stepping(self, make_controller: MakeController) -> None:
         controller, _ = make_controller(action=np.ones(NUM_MOTORS, np.float32))
         controller.run_step(token_action(np.ones(swb.TOKEN_DIM, np.float32)), make_lowstate())
 
@@ -241,19 +255,19 @@ class TestReset:
 
 
 class TestTokenHandling:
-    def test_first_tick_seeds_neutral(self, make_controller):
+    def test_first_tick_seeds_neutral(self, make_controller: MakeController) -> None:
         """With no token in the action, the decoder must still see a valid idle latent."""
         controller, decoder = make_controller()
         controller.run_step({}, make_lowstate())
         np.testing.assert_allclose(decoder.last_input[TOKEN_SLICE], NEUTRAL_TOKEN)
 
-    def test_token_reaches_decoder(self, make_controller):
+    def test_token_reaches_decoder(self, make_controller: MakeController) -> None:
         controller, decoder = make_controller()
         token = np.linspace(-1.0, 1.0, swb.TOKEN_DIM, dtype=np.float32)
         controller.run_step(token_action(token), make_lowstate())
         np.testing.assert_allclose(decoder.last_input[TOKEN_SLICE], token, atol=1e-6)
 
-    def test_partial_token_is_never_spliced_into_the_latent(self, make_controller):
+    def test_partial_token_is_never_spliced_into_the_latent(self, make_controller: MakeController) -> None:
         """All 64 keys are required: without them the decoder sees the neutral token, whole."""
         controller, decoder = make_controller()
         partial = token_action(np.zeros(swb.TOKEN_DIM, np.float32))
@@ -263,7 +277,7 @@ class TestTokenHandling:
 
         np.testing.assert_allclose(decoder.last_input[TOKEN_SLICE], NEUTRAL_TOKEN)
 
-    def test_no_token_is_kept_between_ticks(self, make_controller):
+    def test_no_token_is_kept_between_ticks(self, make_controller: MakeController) -> None:
         """The robot session holds the last command; a tick handed none decodes the neutral token."""
         controller, decoder = make_controller()
         controller.run_step(token_action(np.full(swb.TOKEN_DIM, 0.25, np.float32)), make_lowstate())
@@ -273,7 +287,7 @@ class TestTokenHandling:
         np.testing.assert_allclose(decoder.last_input[TOKEN_SLICE], NEUTRAL_TOKEN)
         assert echoed_token(controller) == pytest.approx(NEUTRAL_TOKEN)
 
-    def test_state_echoes_last_token(self, make_controller):
+    def test_state_echoes_last_token(self, make_controller: MakeController) -> None:
         controller, _ = make_controller()
         token = np.linspace(0.0, 1.0, swb.TOKEN_DIM, dtype=np.float32)
         controller.run_step(token_action(token), make_lowstate())
@@ -286,7 +300,7 @@ class TestTokenHandling:
         )
         np.testing.assert_allclose(echoed, token, atol=1e-6)
 
-    def test_state_neutral_before_first_tick(self, make_controller):
+    def test_state_neutral_before_first_tick(self, make_controller: MakeController) -> None:
         controller, _ = make_controller()
         state = controller.observation_state()
         echoed = [state[f"{swb.TOKEN_STATE_PREFIX}.{i}.pos"] for i in range(swb.TOKEN_DIM)]
@@ -297,7 +311,7 @@ class TestSessionToken:
     """The decoder input under a ControlledRobot, which holds the session's last command."""
 
     @pytest.fixture
-    def session(self, make_controller, tmp_path):
+    def session(self, make_controller: MakeController, tmp_path: Path) -> Iterator[Session]:
         controller, decoder = make_controller()
         driver = FakeDriver(
             FakeDriverConfig(id="fake", calibration_dir=tmp_path), joints=G1_POLICY_JOINTS, direct=()
@@ -307,11 +321,11 @@ class TestSessionToken:
         yield robot, decoder
         robot.disconnect()
 
-    def test_session_starts_on_the_neutral_token(self, session):
+    def test_session_starts_on_the_neutral_token(self, session: Session) -> None:
         _, decoder = session
         np.testing.assert_allclose(decoder.wait_token(), NEUTRAL_TOKEN)
 
-    def test_a_token_is_decoded_until_the_next_one(self, session):
+    def test_a_token_is_decoded_until_the_next_one(self, session: Session) -> None:
         robot, decoder = session
         token = np.linspace(-1.0, 1.0, swb.TOKEN_DIM, dtype=np.float32)
 
@@ -320,7 +334,9 @@ class TestSessionToken:
         np.testing.assert_allclose(decoder.wait_token(count=4), token, atol=1e-6)
 
     @pytest.mark.parametrize("dropped", [0, 7, swb.TOKEN_DIM - 1])
-    def test_partial_token_is_rejected_and_the_last_whole_one_kept(self, session, dropped):
+    def test_partial_token_is_rejected_and_the_last_whole_one_kept(
+        self, session: Session, dropped: int
+    ) -> None:
         robot, decoder = session
         token = np.linspace(-1.0, 1.0, swb.TOKEN_DIM, dtype=np.float32)
         robot.send_action(token_action(token))
@@ -332,7 +348,7 @@ class TestSessionToken:
 
         np.testing.assert_allclose(decoder.wait_token(), token, atol=1e-6)
 
-    def test_reset_returns_to_the_neutral_token(self, session):
+    def test_reset_returns_to_the_neutral_token(self, session: Session) -> None:
         robot, decoder = session
         robot.send_action(token_action(np.ones(swb.TOKEN_DIM, np.float32)))
         decoder.wait_token()
@@ -342,7 +358,7 @@ class TestSessionToken:
         np.testing.assert_allclose(decoder.wait_token(), NEUTRAL_TOKEN)
         assert robot.get_observation()[f"{swb.TOKEN_STATE_PREFIX}.0.pos"] == pytest.approx(NEUTRAL_TOKEN[0])
 
-    def test_reconnect_returns_to_the_neutral_token(self, session):
+    def test_reconnect_returns_to_the_neutral_token(self, session: Session) -> None:
         robot, decoder = session
         robot.send_action(token_action(np.ones(swb.TOKEN_DIM, np.float32)))
         decoder.wait_token()
@@ -358,7 +374,7 @@ class TestDeploymentProfile:
 
     PROFILE = Path(__file__).parents[2] / "examples/remote_inference/unitree_g1_sonic.yaml"
 
-    def test_profile_pins_the_token_contract(self):
+    def test_profile_pins_the_token_contract(self) -> None:
         import draccus
 
         from lerobot.remote_inference.configs import ServerConfig
@@ -376,7 +392,7 @@ class TestDeploymentProfile:
 
 
 class TestDecoderInputAssembly:
-    def test_proprio_lands_in_newest_slot(self, make_controller):
+    def test_proprio_lands_in_newest_slot(self, make_controller: MakeController) -> None:
         controller, decoder = make_controller()
         q = np.linspace(0.1, 2.9, NUM_MOTORS, dtype=np.float32)
         dq = np.linspace(-1.0, 1.0, NUM_MOTORS, dtype=np.float32)
@@ -390,7 +406,7 @@ class TestDecoderInputAssembly:
         )
         np.testing.assert_allclose(obs[NEWEST_DQ], dq[MUJOCO_TO_ISAACLAB], atol=1e-6)
 
-    def test_older_frames_start_empty(self, make_controller):
+    def test_older_frames_start_empty(self, make_controller: MakeController) -> None:
         """Only the newest slot of each block is filled one tick after a reset."""
         controller, decoder = make_controller()
         q = np.full(NUM_MOTORS, 1.0, np.float32)
@@ -401,7 +417,7 @@ class TestDecoderInputAssembly:
         np.testing.assert_allclose(obs[Q_START : DQ_START - NUM_MOTORS], 0.0)
         np.testing.assert_allclose(obs[DQ_START : ACT_START - NUM_MOTORS], 0.0)
 
-    def test_gravity_uses_imu_quaternion(self, make_controller):
+    def test_gravity_uses_imu_quaternion(self, make_controller: MakeController) -> None:
         controller, decoder = make_controller()
         quat = (np.sqrt(0.5), np.sqrt(0.5), 0.0, 0.0)  # 90 deg about x
         controller.run_step({}, make_lowstate(quat=quat))
@@ -413,7 +429,7 @@ class TestDecoderInputAssembly:
         # The nine older frames still hold the upright quaternion seeded by reset().
         np.testing.assert_allclose(obs[GRAVITY_START : GRAVITY_START + 3], [0.0, 0.0, -1.0], atol=1e-6)
 
-    def test_previous_action_is_fed_back(self, make_controller):
+    def test_previous_action_is_fed_back(self, make_controller: MakeController) -> None:
         """The decoder sees its own previous output in the action-history block."""
         action = np.linspace(-2.0, 2.0, NUM_MOTORS, dtype=np.float32)
         controller, decoder = make_controller(action=action)
@@ -424,7 +440,7 @@ class TestDecoderInputAssembly:
         controller.run_step({}, make_lowstate())
         np.testing.assert_allclose(decoder.last_input[NEWEST_ACT], action, atol=1e-6)
 
-    def test_history_length_is_bounded(self, make_controller):
+    def test_history_length_is_bounded(self, make_controller: MakeController) -> None:
         controller, decoder = make_controller()
         for i in range(HISTORY_LEN + 5):
             controller.run_step({}, make_lowstate(q=np.full(NUM_MOTORS, float(i), np.float32)))
@@ -433,12 +449,12 @@ class TestDecoderInputAssembly:
         assert len(controller.h_quat) == HISTORY_LEN
         assert decoder.last_input.shape == (swb.DECODER_INPUT_DIM,)
 
-    def test_input_is_finite(self, make_controller):
+    def test_input_is_finite(self, make_controller: MakeController) -> None:
         controller, decoder = make_controller(action=np.ones(NUM_MOTORS, np.float32))
         controller.run_step(token_action(np.ones(swb.TOKEN_DIM, np.float32)), make_lowstate())
         assert np.all(np.isfinite(decoder.last_input))
 
-    def test_zero_quaternion_is_safe(self, make_controller):
+    def test_zero_quaternion_is_safe(self, make_controller: MakeController) -> None:
         """The 1e-8 epsilon in the normalisation guards a dropped IMU frame."""
         controller, decoder = make_controller()
         controller.run_step({}, make_lowstate(quat=(0.0, 0.0, 0.0, 0.0)))
@@ -446,7 +462,7 @@ class TestDecoderInputAssembly:
 
 
 class TestJointTargets:
-    def test_targets_add_scaled_residual(self, make_controller):
+    def test_targets_add_scaled_residual(self, make_controller: MakeController) -> None:
         action = np.arange(NUM_MOTORS, dtype=np.float32)
         controller, _ = make_controller(action=action)
 
@@ -456,25 +472,25 @@ class TestJointTargets:
         for joint in G1_29_JointIndex:
             assert targets[f"{joint.name}.q"] == pytest.approx(expected[joint.value], abs=1e-6)
 
-    def test_returns_one_key_per_joint(self, make_controller):
+    def test_returns_one_key_per_joint(self, make_controller: MakeController) -> None:
         controller, _ = make_controller()
         targets = controller.run_step({}, make_lowstate())
         assert set(targets) == {f"{joint.name}.q" for joint in G1_29_JointIndex}
         assert len(targets) == NUM_MOTORS
 
-    def test_targets_are_plain_floats(self, make_controller):
+    def test_targets_are_plain_floats(self, make_controller: MakeController) -> None:
         """publish_lowcmd writes these straight into the SDK message."""
         controller, _ = make_controller(action=np.ones(NUM_MOTORS, np.float32))
         targets = controller.run_step({}, make_lowstate())
         assert all(type(v) is float for v in targets.values())
 
-    def test_zero_residual_holds_the_home_pose(self, make_controller):
+    def test_zero_residual_holds_the_home_pose(self, make_controller: MakeController) -> None:
         controller, _ = make_controller(action=np.zeros(NUM_MOTORS, np.float32))
         targets = controller.run_step({}, make_lowstate())
         for joint in G1_29_JointIndex:
             assert targets[f"{joint.name}.q"] == pytest.approx(DEFAULT_ANGLES[joint.value], abs=1e-6)
 
-    def test_residual_is_reordered(self, make_controller):
+    def test_residual_is_reordered(self, make_controller: MakeController) -> None:
         """A non-identity permutation must actually be applied to the decoder output."""
         action = np.arange(NUM_MOTORS, dtype=np.float32)
         controller, _ = make_controller(action=action)
@@ -486,6 +502,6 @@ class TestJointTargets:
 
 
 class TestLoadPolicy:
-    def test_unknown_policy_type_raises(self):
+    def test_unknown_policy_type_raises(self) -> None:
         with pytest.raises(ValueError, match="Unknown policy type"):
             swb.load_policy(policy_type="does_not_exist")
