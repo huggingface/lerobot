@@ -123,6 +123,17 @@ class RLAlgorithm(HubMixin, abc.ABC):
         """
         return executed_action
 
+    def reset(self) -> None:
+        """Reset rollout state at an episode boundary.
+
+        Defaults to resetting the policy (e.g. clearing observation/action queues for
+        policies that buffer observations across steps). Algorithms with extra rollout
+        state should override this and call the policy reset as needed.
+        """
+        reset = getattr(self.policy, "reset", None)
+        if reset is not None:
+            reset()
+
     @abc.abstractmethod
     def load_weights(self, weights: dict[str, Any], device: str | torch.device = "cpu") -> None:
         """Load policy state-dict received from the learner."""

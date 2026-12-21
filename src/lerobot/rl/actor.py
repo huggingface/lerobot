@@ -282,6 +282,7 @@ def act_with_policy(
     )
 
     transition = reset_and_build_transition(online_env, env_processor, action_processor)
+    algorithm.reset()
 
     # NOTE: For the moment we will solely handle the case of a single environment
     sum_reward_episode = 0
@@ -418,6 +419,9 @@ def act_with_policy(
             episode_total_steps = 0
 
             transition = reset_and_build_transition(online_env, env_processor, action_processor)
+            # Clear policy rollout state (e.g. diffusion observation/action queues) so the new
+            # episode is not conditioned on the previous episode's observations.
+            algorithm.reset()
 
         if cfg.env.fps is not None:
             dt_time = time.perf_counter() - start_time

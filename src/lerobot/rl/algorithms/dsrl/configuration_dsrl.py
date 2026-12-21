@@ -49,6 +49,13 @@ class DSRLAlgorithmConfig(RLAlgorithmConfig):
     The frozen base policy lives in :attr:`policy_config` (a
     :class:`~lerobot.policies.diffusion.DiffusionConfig`). The trainable noise actor is
     built by the algorithm from that base config and the architecture fields below.
+
+    Scope of this variant (``dsrl_sac``): online autonomous rollouts only. ``n_action_steps``
+    must be ``1`` (chunk-level transitions are not implemented); teleop intervention (HIL) is
+    not supported because the executed action would not be caused by the stored noise; and an
+    offline ``dataset`` is rejected because demonstrations live in environment-action space,
+    not the noise space the critic is trained on (the noise-aliasing distillation of the
+    official ``dsrl_na`` is not implemented here).
     """
 
     # Optimizer learning rates
@@ -94,8 +101,10 @@ class DSRLAlgorithmConfig(RLAlgorithmConfig):
     noise_scheduler_type: str = "DDIM"
     # Number of DDIM denoising steps used at rollout (fewer = faster, coarser).
     num_inference_steps: int = 10
-    # Number of decoded actions executed per noise sample. ``1`` re-plans every env step,
-    # giving a step-level noise-space MDP that matches the actor-learner transition stream.
+    # Number of decoded actions executed per noise sample. Must be ``1``: re-planning every
+    # env step gives a step-level noise-space MDP that matches the actor-learner transition
+    # stream. Values > 1 are rejected by the algorithm (chunk-level transitions are not
+    # implemented; the stored noise would not decode to the executed queue actions).
     n_action_steps: int = 1
     # Standard deviation of extra Gaussian exploration noise added to the sampled initial
     # noise at rollout (``0`` disables it; SAC entropy tuning already drives exploration).

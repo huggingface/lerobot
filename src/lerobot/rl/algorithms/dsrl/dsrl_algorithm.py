@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Iterator
 from dataclasses import asdict
@@ -40,6 +41,8 @@ from .configuration_dsrl import DSRLAlgorithmConfig
 if TYPE_CHECKING:
     from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
 
+logger = logging.getLogger(__name__)
+
 
 class DSRLAlgorithm(RLAlgorithm):
     """Diffusion Steering via Reinforcement Learning (DSRL).
@@ -56,6 +59,20 @@ class DSRLAlgorithm(RLAlgorithm):
     never run diffusion denoising. Denoising happens only at rollout in
     :meth:`select_action`, which samples noise from the noise actor and decodes it through
     the frozen policy.
+
+    Scope of this variant (``dsrl_sac``):
+
+    * ``n_action_steps`` must be ``1`` (re-plan every env step). The step-level noise-space
+      MDP stores one noise per executed action; chunk-level transitions (``n_action_steps>1``)
+      would require sampling only when the action queue drains and aggregating rewards across
+      the chunk, which is not implemented.
+    * Autonomous rollouts only. Teleop intervention (HIL) is not supported: during an
+      intervention the executed action comes from the teleop device, not from the sampled
+      noise, so the stored ``(s, w, r, s')`` transition would not have ``w`` as the cause of
+      the executed action.
+    * Online data only. Offline demonstrations live in environment-action space and cannot be
+      mixed into the noise-space critic; this variant does not implement the noise-aliasing
+      distillation of the official ``dsrl_na``.
     """
 
     config_class = DSRLAlgorithmConfig
@@ -73,12 +90,33 @@ class DSRLAlgorithm(RLAlgorithm):
         self._optimization_step: int = 0
         self._last_noise: Tensor | None = None
 
+        if config.n_action_steps != 1:
+            raise ValueError(
+                "DSRL requires n_action_steps == 1 (re-plan every env step). With n_action_steps > 1 "
+                "the action queue executes actions decoded from a previous noise sample while a new "
+                "noise is sampled each step, so the stored noise would not decode to the executed "
+                "action and the noise-space transitions would be inconsistent. Chunk-level "
+                "transitions are not implemented in this variant."
+            )
+
+        if getattr(self.policy.config, "pretrained_path", None) is None:
+            logger.warning(
+                "DSRL is steering a diffusion policy with no pretrained_path: the frozen base policy "
+                "is randomly initialized and never receives weight updates, so steering it has no "
+                "meaningful pretrained behavior to exploit. Set policy.pretrained_path to a trained "
+                "diffusion checkpoint."
+            )
+
         # Adapt the frozen base policy for deterministic noise injection. DDIM makes
         # denoising a deterministic function of the injected initial noise; DDPM would
         # add fresh noise at every step and break the steering signal.
         self.policy.freeze()
         self.policy.diffusion.set_noise_scheduler(config.noise_scheduler_type)
         self.policy.diffusion.num_inference_steps = config.num_inference_steps
+        # Keep the saved policy config consistent with the runtime steering settings, so a
+        # checkpoint saved from this policy decodes with the same scheduler / step count.
+        self.policy.config.noise_scheduler_type = config.noise_scheduler_type
+        self.policy.config.num_inference_steps = config.num_inference_steps
         self.policy.config.n_action_steps = config.n_action_steps
         self.policy.reset()
 
@@ -87,9 +125,11 @@ class DSRLAlgorithm(RLAlgorithm):
         self.noise_dim = self.horizon * self.action_dim
 
         # Trainable SAC policy in noise space. Its observation encoder is shared with the
-        # critics; the frozen diffusion policy is never optimized.
+        # critics; the frozen diffusion policy is never optimized. Start in eval mode so
+        # actor-side rollouts are deterministic (no encoder dropout); the learner switches
+        # to train mode explicitly in update().
         self.noise_actor = GaussianActorPolicy(config=self._build_noise_actor_config())
-        self.noise_actor.train()
+        self.noise_actor.eval()
 
         self._init_critics(self.noise_dim)
         self._init_temperature(self.noise_dim)
@@ -176,6 +216,9 @@ class DSRLAlgorithm(RLAlgorithm):
         noise is cached so :meth:`get_transition_action` can store it as the replay-buffer
         action for the transition that this rollout step produces.
         """
+        # Rollout must be deterministic: disable noise-actor encoder dropout even if this
+        # instance was previously used for a learner update (which sets train mode).
+        self.noise_actor.eval()
         obs = {k: v for k, v in batch.items() if k in self.noise_actor.config.input_features}
         noise, _, _ = self.noise_actor.actor(obs, None)
         if self.config.exploration_noise > 0:
@@ -199,6 +242,16 @@ class DSRLAlgorithm(RLAlgorithm):
             raise RuntimeError("select_action() must be called before get_transition_action().")
         return self._last_noise
 
+    def reset(self) -> None:
+        """Reset rollout state at an episode boundary.
+
+        Clears the frozen diffusion policy's observation/action queues so the first step of
+        a new episode is not conditioned on the previous episode's observations, and drops
+        the cached noise from the last step of the finished episode.
+        """
+        self.policy.reset()
+        self._last_noise = None
+
     def _critic_forward(
         self,
         observations: dict[str, Tensor],
@@ -216,6 +269,8 @@ class DSRLAlgorithm(RLAlgorithm):
         Pulls ``utd_ratio`` batches from ``batch_iterator``. The ``action`` field of each
         batch is the initial noise ``w``; no diffusion denoising is performed here.
         """
+        # The learner trains the noise actor (encoder dropout active); rollout uses eval mode.
+        self.noise_actor.train()
         clip = self.config.grad_clip_norm
 
         for _ in range(self.config.utd_ratio - 1):
