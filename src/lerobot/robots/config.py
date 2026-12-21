@@ -18,7 +18,7 @@ from pathlib import Path
 
 import draccus
 
-from lerobot.controllers.configs import ControllerConfig
+from lerobot.controllers import ControllerConfig
 
 
 @dataclass(kw_only=True)

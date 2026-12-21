@@ -23,7 +23,7 @@ from .controller import Controller
 # The class implementing each built-in controller config type, with the module defining it. A module
 # is imported only when its controller is selected, so building a config (or a robot without a
 # controller) does not pull in a controller's dependencies.
-CONTROLLERS: dict[str, tuple[str, str]] = {
+_CONTROLLERS: dict[str, tuple[str, str]] = {
     "gr00t_locomotion": ("lerobot.controllers.unitree_g1.gr00t_locomotion", "GrootLocomotionController"),
     "holosoma_locomotion": (
         "lerobot.controllers.unitree_g1.holosoma_locomotion",
@@ -39,7 +39,7 @@ def make_controller(config: ControllerConfig) -> Controller:
     Third-party controller configs registered through plugins resolve to the class named next to
     them, the way robots and teleoperators do.
     """
-    entry = CONTROLLERS.get(config.type)
+    entry = _CONTROLLERS.get(config.type)
     if entry is None:
         return cast(Controller, make_device_from_device_class(config))
     module_path, class_name = entry

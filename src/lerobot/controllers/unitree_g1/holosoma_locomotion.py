@@ -14,10 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import logging
+from typing import TYPE_CHECKING
 
 import numpy as np
-import onnxruntime as ort
 import torch
 
 from lerobot.lerobot_types import RobotAction
@@ -33,6 +35,9 @@ from ..configs import HolosomaLocomotionConfig
 from ..controller import Controller, LowLevelState
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
+
+if TYPE_CHECKING:
+    import onnxruntime as ort
 
 logger = logging.getLogger(__name__)
 

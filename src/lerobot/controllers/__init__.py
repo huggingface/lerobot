@@ -27,13 +27,12 @@ from .configs import (
     SonicWholeBodyConfig,
 )
 from .controller import Controller, LowLevelState
-from .factory import CONTROLLERS, make_controller
+from .factory import make_controller
 
 if TYPE_CHECKING:
     from .controlled_robot import ControlledRobot, LowLevelControl
 
 __all__ = [
-    "CONTROLLERS",
     "ControlledRobot",
     "Controller",
     "ControllerConfig",

@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 from huggingface_hub import hf_hub_download
 
+from lerobot.utils.import_utils import require_package
+
 if TYPE_CHECKING:
     import onnxruntime as ort
 
@@ -43,6 +45,9 @@ def load_onnx_policy(
     Returns:
         The inference session, and each requested metadata entry as a float32 array.
     """
+    require_package("onnxruntime", extra="unitree_g1")
+    if metadata_keys:
+        require_package("onnx", extra="unitree_g1")
     import onnxruntime as ort
 
     path = hf_hub_download(repo_id=repo_id, filename=filename)

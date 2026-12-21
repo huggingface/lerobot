@@ -444,6 +444,32 @@ With `SonicWholeBodyController`, the observation state is the 64-D token echo ra
 
 ---
 
+## Controller Runtime
+
+A controller runs outside the robot class. `make_robot_from_config(config)` builds the G1 driver and,
+when `config.controller` is set, wraps it in a `ControlledRobot` that steps the controller in its own
+thread. The controller turns the commands you send (a joystick, a token) into joint targets; the driver
+writes them to the motors.
+
+### Migrating from Earlier Releases
+
+Controllers used to run inside `UnitreeG1`. The names that moved:
+
+| Before                                                 | Now                                                      |
+| ------------------------------------------------------ | -------------------------------------------------------- |
+| `RobotController` in `lerobot.robots.unitree_g1`       | `Controller` in `lerobot.controllers`                    |
+| `make_robot_controller("SonicWholeBodyController")`    | `make_controller(SonicWholeBodyConfig())`                |
+| `run_step(action, lowstate)` with the raw DDS lowstate | `run_step(action, state)` with a decoded `LowLevelState` |
+| `action_ft`, `observation_ft`                          | `action_features`, `observation_features`                |
+| `robot.controller_input`, `robot.controller_output`    | Removed; send commands with `robot.send_action()`        |
+
+`lerobot.controllers` exports the configs, `Controller`, `LowLevelState`, `LowLevelControl`,
+`ControlledRobot` and `make_controller`. Controller classes are imported from their own module, for
+example `from lerobot.controllers.unitree_g1 import SonicWholeBodyController`; importing one does not
+import the others, and ONNX Runtime is only required once a checkpoint is loaded.
+
+---
+
 ## Troubleshooting
 
 ### Simulation Runs in Slow Motion

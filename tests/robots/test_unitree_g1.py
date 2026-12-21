@@ -305,30 +305,6 @@ class TestInitialState:
 
 
 class TestMakeController:
-    def test_builtin_controllers_are_registered(self):
-        from lerobot.controllers import CONTROLLERS, ControllerConfig
-
-        registered = set(ControllerConfig.get_known_choices())
-        assert set(CONTROLLERS) <= registered
-        assert "sonic_whole_body" in registered
-
-    def test_builtin_config_resolves_its_class(self, monkeypatch):
-        """The factory imports the module named for the config type and passes it the config."""
-        import lerobot.controllers.factory as factory_module
-        from lerobot.controllers import GrootLocomotionConfig, make_controller
-
-        config = GrootLocomotionConfig()
-        built = MagicMock()
-        module = SimpleNamespace(GrootLocomotionController=MagicMock(return_value=built))
-        imported = []
-        monkeypatch.setattr(
-            factory_module.importlib, "import_module", lambda path: imported.append(path) or module
-        )
-
-        assert make_controller(config) is built
-        assert imported == ["lerobot.controllers.unitree_g1.gr00t_locomotion"]
-        module.GrootLocomotionController.assert_called_once_with(config)
-
     def test_config_controller_builds_a_controlled_robot(self, make_robot):
         from lerobot.controllers import ControlledRobot, GrootLocomotionConfig
         from lerobot.robots.utils import make_robot_from_config

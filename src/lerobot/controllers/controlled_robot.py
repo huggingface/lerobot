@@ -23,8 +23,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.robots.config import RobotConfig
-from lerobot.robots.robot import Robot
+from lerobot.robots import Robot, RobotConfig
 
 from ._joint_map import JointMap
 from .controller import Controller, LowLevelState

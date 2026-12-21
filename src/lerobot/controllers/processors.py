@@ -31,14 +31,16 @@ from typing import Any
 import numpy as np
 import torch
 
-from lerobot.processor import JointAffineProcessorStep, JointReorderProcessorStep
-from lerobot.processor.converters import (
+from lerobot.processor import (
+    DataProcessorPipeline,
+    JointAffineProcessorStep,
+    JointReorderProcessorStep,
+    ProcessorStep,
     observation_to_transition,
     policy_action_to_transition,
     transition_to_observation,
     transition_to_policy_action,
 )
-from lerobot.processor.pipeline import DataProcessorPipeline, ProcessorStep
 
 ArrayLike = float | Sequence[float] | np.ndarray
 IndexOrder = Sequence[int] | np.ndarray

@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
-from lerobot.controllers.controller import LowLevelState
+from lerobot.controllers import LowLevelState
 from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.utils.import_utils import _unitree_sdk_available, require_package
 
