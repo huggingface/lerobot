@@ -1892,3 +1892,102 @@ def test_remove_camera_then_split_dataset(sample_dataset, tmp_path):
             assert not any(column.startswith(f"stats/{camera}/") for column in pq.read_schema(path).names)
     assert camera in sample_dataset.meta.features
     assert camera in sample_dataset.meta.stats
+
+
+def _strip_tasks_column(root: Path) -> None:
+    for shard in sorted((root / "meta" / "episodes").rglob("*.parquet")):
+        df = pd.read_parquet(shard)
+        if "tasks" in df.columns:
+            df = df.drop(columns=["tasks"])
+        df.to_parquet(shard, index=False)
+
+
+def _reload_without_episode_tasks(sample_dataset: LeRobotDataset) -> LeRobotDataset:
+    _strip_tasks_column(sample_dataset.root)
+    return LeRobotDataset(sample_dataset.repo_id, root=sample_dataset.root)
+
+
+def test_delete_episodes_without_episode_tasks(sample_dataset, tmp_path):
+    """Deleting episodes succeeds when meta/episodes omits the optional `tasks` column."""
+    ds = _reload_without_episode_tasks(sample_dataset)
+    assert "tasks" not in ds.meta.episodes.column_names
+
+    output_dir = tmp_path / "deleted_no_tasks"
+    result = delete_episodes(ds, episode_indices=[0], output_dir=output_dir)
+
+    assert result.num_episodes == 4
+    # Original episodes 1, 2, 3, 4 had tasks task_1, task_0, task_1, task_0.
+    assert [result[ep * 10]["task"] for ep in range(4)] == ["task_1", "task_0", "task_1", "task_0"]
+    assert [result.meta.episodes[ep]["tasks"] for ep in range(4)] == [
+        ["task_1"],
+        ["task_0"],
+        ["task_1"],
+        ["task_0"],
+    ]
+
+
+def test_split_dataset_without_episode_tasks(sample_dataset, tmp_path):
+    """Splitting a dataset succeeds when meta/episodes omits the optional `tasks` column."""
+    ds = _reload_without_episode_tasks(sample_dataset)
+    splits = split_dataset(ds, splits={"train": [0, 1], "val": [2, 3, 4]}, output_dir=tmp_path / "splits")
+
+    assert [splits["train"].meta.episodes[ep]["tasks"] for ep in range(2)] == [["task_0"], ["task_1"]]
+    assert [splits["val"].meta.episodes[ep]["tasks"] for ep in range(3)] == [
+        ["task_0"],
+        ["task_1"],
+        ["task_0"],
+    ]
+    assert splits["val"][0]["task"] == "task_0"
+    assert splits["val"][10]["task"] == "task_1"
+
+
+def test_modify_tasks_without_episode_tasks_replacements(sample_dataset):
+    """modify_tasks with task_replacements resolves original tasks from per-frame task_index."""
+    ds = _reload_without_episode_tasks(sample_dataset)
+    modified = modify_tasks(ds, task_replacements={"task_0": "renamed_0"})
+
+    expected = ["renamed_0", "task_1", "renamed_0", "task_1", "renamed_0"]
+    assert [modified[ep * 10]["task"] for ep in range(5)] == expected
+    assert [modified.meta.episodes[ep]["tasks"] for ep in range(5)] == [[t] for t in expected]
+    assert set(modified.meta.tasks.index) == {"renamed_0", "task_1"}
+
+
+def test_modify_tasks_without_episode_tasks_new_task(sample_dataset):
+    """modify_tasks with new_task succeeds without episode-level `tasks` metadata."""
+    ds = _reload_without_episode_tasks(sample_dataset)
+    modified = modify_tasks(ds, new_task="uniform_task")
+
+    assert [modified[ep * 10]["task"] for ep in range(5)] == ["uniform_task"] * 5
+    assert [modified.meta.episodes[ep]["tasks"] for ep in range(5)] == [["uniform_task"]] * 5
+
+
+def test_modify_tasks_without_episode_tasks_invalid_task_index(sample_dataset):
+    """Out-of-range per-frame task_index raises a clear ValueError when `tasks` metadata is absent."""
+    ds = _reload_without_episode_tasks(sample_dataset)
+    data_path = next((ds.root / "data").rglob("*.parquet"))
+    df = pd.read_parquet(data_path)
+    df.loc[df["episode_index"] == 0, "task_index"] = 99
+    df.to_parquet(data_path, index=False)
+
+    with pytest.raises(ValueError, match="task_index=99"):
+        modify_tasks(ds, task_replacements={"task_0": "renamed_0"})
+
+
+def test_delete_episodes_mixed_episode_tasks_with_nulls(sample_dataset, tmp_path):
+    """Null entries in an existing `tasks` column fall back to per-frame task_index."""
+    shard = next((sample_dataset.root / "meta" / "episodes").rglob("*.parquet"))
+    df = pd.read_parquet(shard)
+    df["tasks"] = [
+        None if ep in (1, 3) else row for ep, row in zip(df["episode_index"], df["tasks"], strict=True)
+    ]
+    df.to_parquet(shard, index=False)
+
+    ds = LeRobotDataset(sample_dataset.repo_id, root=sample_dataset.root)
+    result = delete_episodes(ds, episode_indices=[0], output_dir=tmp_path / "deleted_mixed")
+
+    assert [result.meta.episodes[ep]["tasks"] for ep in range(4)] == [
+        ["task_1"],
+        ["task_0"],
+        ["task_1"],
+        ["task_0"],
+    ]

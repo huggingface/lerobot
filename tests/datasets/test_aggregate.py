@@ -30,7 +30,11 @@ import pandas as pd
 import torch
 
 from lerobot.configs import VIDEO_ENCODER_INFO_KEYS
-from lerobot.datasets.aggregate import aggregate_datasets, merge_video_feature_info_for_aggregate
+from lerobot.datasets.aggregate import (
+    aggregate_datasets,
+    merge_video_feature_info_for_aggregate,
+    update_meta_data,
+)
 from lerobot.datasets.feature_utils import features_equal_for_merge
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.utils import EPISODES_DIR
@@ -1077,3 +1081,98 @@ def test_aggregate_legacy_bool_stats(tmp_path):
     for col, expected in (("stats/next.done/min", 0.0), ("stats/next.done/max", 1.0)):
         for v in merged[col]:
             assert np.asarray(v).tolist() == [expected]
+
+
+def _strip_episode_tasks_column(root):
+    for shard in sorted((root / EPISODES_DIR).rglob("*.parquet")):
+        df = pd.read_parquet(shard)
+        if "tasks" in df.columns:
+            df = df.drop(columns=["tasks"])
+        df.to_parquet(shard, index=False)
+
+
+def _make_task_dataset(root, suffix, episode_frame_tasks):
+    features = {"observation.state": {"dtype": "float32", "shape": (2,), "names": None}}
+    ds = LeRobotDataset.create(f"{DUMMY_REPO_ID}_{suffix}", fps=10, features=features, root=root / suffix)
+    for frame_tasks in episode_frame_tasks:
+        for task in frame_tasks:
+            ds.add_frame({"observation.state": torch.randn(2), "task": task})
+        ds.save_episode()
+    ds.finalize()
+    return ds
+
+
+@pytest.mark.parametrize("strip_flags", [(True, True), (False, True), (True, False)])
+def test_aggregate_datasets_without_episode_tasks(tmp_path, strip_flags):
+    """Aggregating datasets lacking episode-level `tasks` (or mixed layouts) recomputes task_index stats."""
+    s0 = _make_task_dataset(tmp_path, "s0", [["a"] * 4, ["b"] * 4])
+    s1 = _make_task_dataset(tmp_path, "s1", [["b", "b", "c", "c"], ["c"] * 4])
+    if strip_flags[0]:
+        _strip_episode_tasks_column(s0.root)
+    if strip_flags[1]:
+        _strip_episode_tasks_column(s1.root)
+
+    aggr_root = tmp_path / "aggr"
+    aggregate_datasets(
+        repo_ids=[s0.repo_id, s1.repo_id],
+        roots=[s0.root, s1.root],
+        aggr_repo_id=f"{DUMMY_REPO_ID}_aggr",
+        aggr_root=aggr_root,
+    )
+
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version", return_value="v3.0"),
+        patch("lerobot.datasets.dataset_metadata.snapshot_download", return_value=str(aggr_root)),
+    ):
+        aggr = LeRobotDataset(f"{DUMMY_REPO_ID}_aggr", root=aggr_root)
+
+    assert aggr.meta.total_tasks == 3
+    merged = pd.concat(
+        [pd.read_parquet(s) for s in sorted((aggr_root / EPISODES_DIR).rglob("*.parquet"))]
+    ).set_index("episode_index")
+
+    id_a = float(aggr.meta.tasks.loc["a", "task_index"])
+    id_b = float(aggr.meta.tasks.loc["b", "task_index"])
+    id_c = float(aggr.meta.tasks.loc["c", "task_index"])
+
+    # Episode 2 is mixed [b, b, c, c]; verify exact per-frame remapped statistics when resolved from data.
+    mixed_ids = np.array([id_b, id_b, id_c, id_c], dtype=np.float64)
+    expected_per_ep = {
+        0: np.full(4, id_a),
+        1: np.full(4, id_b),
+        2: mixed_ids,
+        3: np.full(4, id_c),
+    }
+    for ep, ids in expected_per_ep.items():
+        row = merged.loc[ep]
+        assert np.allclose(np.asarray(row["stats/task_index/min"]).reshape(-1), [ids.min()])
+        assert np.allclose(np.asarray(row["stats/task_index/max"]).reshape(-1), [ids.max()])
+        assert np.allclose(np.asarray(row["stats/task_index/mean"]).reshape(-1), [ids.mean()])
+        assert np.allclose(np.asarray(row["stats/task_index/std"]).reshape(-1), [ids.std()])
+
+    assert aggr[0]["task"] == "a"
+    assert aggr[4]["task"] == "b"
+    assert aggr[8]["task"] == "b"
+    assert aggr[10]["task"] == "c"
+    assert aggr[12]["task"] == "c"
+
+
+def test_update_meta_data_without_tasks_requires_src_meta(tmp_path):
+    """Direct update_meta_data calls without `tasks` fail clearly instead of raising KeyError."""
+    s0 = _make_task_dataset(tmp_path, "s0", [["a"] * 4])
+    _strip_episode_tasks_column(s0.root)
+    shard = sorted((s0.root / EPISODES_DIR).rglob("*.parquet"))[0]
+    df = pd.read_parquet(shard)
+
+    dst_meta = SimpleNamespace(
+        info=SimpleNamespace(total_frames=0, total_episodes=0),
+        tasks=s0.meta.tasks,
+    )
+    with pytest.raises(ValueError, match="src_meta"):
+        update_meta_data(
+            df,
+            dst_meta,
+            {"chunk": 0, "file": 0},
+            {"chunk": 0, "file": 0},
+            {},
+        )
