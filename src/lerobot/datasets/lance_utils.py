@@ -323,6 +323,8 @@ def assert_lance_writable(db_uri: str, local_root: Path) -> None:
             f"Cannot modify dataset inside the read-only Hub snapshot cache ({local_root}). "
             "Copy the dataset to a writable local directory first."
         )
+
+
 def _connect(
     db_uri: str,
     storage_options: dict[str, str] | None,
