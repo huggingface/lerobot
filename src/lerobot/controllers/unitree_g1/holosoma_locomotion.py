@@ -98,6 +98,8 @@ class HolosomaLocomotionController(Controller):
 
     def __init__(self, config: HolosomaLocomotionConfig | None = None) -> None:
         config = config if config is not None else HolosomaLocomotionConfig()
+        self.command_timeout_s = config.command_timeout_s
+        self.feedback_timeout_s = config.feedback_timeout_s
         # Load policy and gains
         self.policy, self.kp, self.kd = load_policy(config.repo_id, config.policy_type)
 

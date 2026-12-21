@@ -18,6 +18,7 @@ The driver records every command it would put on the wire, in order, so the test
 reaches the motors rather than on the wrapper's internals. No hardware, SDK or checkpoint is used.
 """
 
+import math
 import threading
 import time
 from collections.abc import Iterator
@@ -33,6 +34,7 @@ from tests.mocks.mock_low_level_robot import (
     LEGS,
     TOKEN,
     WAIT_S,
+    FakeClock,
     FakeDriver,
     FakeDriverConfig,
     JoystickController,
@@ -52,6 +54,28 @@ def connected(driver: FakeDriver) -> Iterator[Any]:
 
     def _connected(controller: Controller) -> ControlledRobot:
         robot = ControlledRobot(driver, controller)
+        robots.append(robot)
+        robot.connect()
+        return robot
+
+    yield _connected
+    for robot in robots:
+        robot.disconnect()
+
+
+@pytest.fixture
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture
+def clocked(tmp_path: Path, clock: FakeClock) -> Iterator[Any]:
+    """Like `connected`, with the driver and the wrapper both reading the fake `clock`."""
+    robots: list[ControlledRobot] = []
+
+    def _connected(controller: Controller) -> ControlledRobot:
+        driver = FakeDriver(FakeDriverConfig(id="fake", calibration_dir=tmp_path), clock=clock)
+        robot = ControlledRobot(driver, controller, clock=clock)
         robots.append(robot)
         robot.connect()
         return robot
@@ -414,3 +438,226 @@ class TestControllerFailure:
         controller.failure = None
         robot.connect()  # The late failure is not held against the next session.
         robot.disconnect()
+
+
+class TestValidation:
+    @pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf, "fast", [1.0, 2.0]])
+    @pytest.mark.parametrize("key", ["remote.lx", "elbow.q"])
+    def test_value_that_is_not_a_finite_number_rejects_the_whole_update(
+        self, connected: Any, key: str, bad: Any
+    ) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.25})
+        controller.wait_steps()
+
+        with pytest.raises(ValueError, match="not finite numbers"):
+            robot.send_action({"remote.lx": 0.9, "remote.ly": 0.9, "wrist.q": 0.4, key: bad})
+
+        assert controller.wait_steps() == {"remote.lx": 0.25}
+        assert "direct" not in driver.kinds()
+
+    def test_rejected_update_leaves_the_command_and_its_deadline_unchanged(
+        self, clocked: Any, clock: FakeClock
+    ) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        robot.send_action({"remote.lx": 0.5})  # In force until 1.0 s from now.
+        clock.advance(0.9)
+
+        for rejected in (
+            {"remote.lx": math.nan},
+            {"remote.lx": 0.9, "typo": 1.0},
+            {"remote.lx": 0.9, "hip.q": 0.0},
+        ):
+            with pytest.raises(ValueError):
+                robot.send_action(rejected)
+        assert controller.wait_steps() == {"remote.lx": 0.5}
+
+        clock.advance(0.2)  # Past the original deadline, well within one a rejected update would have set.
+        assert controller.wait_steps() == {}
+
+    @pytest.mark.parametrize("bad", [math.nan, math.inf])
+    def test_nonfinite_target_stops_the_robot_before_it_is_written(self, connected: Any, bad: float) -> None:
+        controller = JoystickController()
+        controller.targets = lambda action, state: {"knee.q": bad, "hip.q": 0.0}  # type: ignore[method-assign]
+        robot = connected(controller)
+        driver = robot.robot
+        driver.wait_until("stop")
+
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.send_action({"remote.lx": 0.1})
+        assert "nonfinite targets for ['knee.q']" in str(err.value.__cause__)
+        assert driver.kinds() == ["stop"]
+
+    def test_missing_target_stops_the_robot_before_anything_is_written(self, connected: Any) -> None:
+        """A step is published whole: half the legs is not a command."""
+        controller = JoystickController()
+        controller.targets = lambda action, state: {"knee.q": 0.1}  # type: ignore[method-assign]
+        robot = connected(controller)
+        driver = robot.robot
+        driver.wait_until("stop")
+
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.get_observation()
+        assert "no target for ['hip.q']" in str(err.value.__cause__)
+        assert driver.kinds() == ["stop"]
+
+
+class TestCommandTimeout:
+    def test_command_not_sent_again_falls_back_to_neutral(self, clocked: Any, clock: FakeClock) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.9)
+        assert controller.wait_steps() == {"remote.lx": 0.5}
+
+        clock.advance(0.2)
+
+        assert controller.wait_steps() == {}
+        assert driver.wait_for("targets") == NEUTRAL_LEGS
+
+    def test_sending_the_command_again_keeps_it_in_force(self, clocked: Any, clock: FakeClock) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.6)
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.6)
+
+        assert controller.wait_steps() == {"remote.lx": 0.5}
+
+    def test_arm_update_never_extends_a_walking_command(self, clocked: Any, clock: FakeClock) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.6)
+        robot.send_action({"elbow.q": 0.3})
+        clock.advance(0.6)
+
+        assert controller.wait_steps() == {}
+        assert driver.wait_for("targets") == NEUTRAL_LEGS
+
+    def test_each_axis_ages_on_its_own(self, clocked: Any, clock: FakeClock) -> None:
+        """An axis that keeps arriving does not keep a stale one alive."""
+        controller = JoystickController()
+        robot = clocked(controller)
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.6)
+        robot.send_action({"remote.ly": -0.5})
+        clock.advance(0.6)
+
+        assert controller.wait_steps() == {"remote.ly": -0.5}
+
+    def test_whole_command_ages_as_one(self, clocked: Any, clock: FakeClock) -> None:
+        controller = TokenController()
+        robot = clocked(controller)
+        robot.send_action(TOKEN)
+        clock.advance(0.9)
+        assert controller.wait_steps() == TOKEN
+
+        clock.advance(0.2)
+
+        assert controller.wait_steps() == {}
+
+    def test_step_whose_command_ran_out_while_it_computed_is_not_published(
+        self, clocked: Any, clock: FakeClock
+    ) -> None:
+        """The deadline holds when inference stalls: it is checked again right before the write."""
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+        driver.wait_for("targets")
+        controller.pause()
+        published = len(driver.packets)
+
+        clock.advance(1.5)
+        controller.gate.set()
+        controller.wait_steps()
+
+        assert all(packet == NEUTRAL_LEGS for packet in driver.packets[published:])
+
+    def test_timeout_is_the_controllers(self, clocked: Any, clock: FakeClock) -> None:
+        controller = JoystickController()
+        controller.command_timeout_s = 5.0
+        robot = clocked(controller)
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(4.0)
+        assert controller.wait_steps() == {"remote.lx": 0.5}
+
+        clock.advance(1.5)
+        assert controller.wait_steps() == {}
+
+    @pytest.mark.parametrize("field", ["command_timeout_s", "feedback_timeout_s"])
+    def test_timeouts_must_be_positive(self, driver: FakeDriver, field: str) -> None:
+        controller = JoystickController()
+        setattr(controller, field, 0.0)
+        with pytest.raises(ValueError, match="must be positive"):
+            ControlledRobot(driver, controller)
+
+
+class TestFeedbackTimeout:
+    def test_lost_feedback_stops_the_robot(self, clocked: Any, clock: FakeClock) -> None:
+        controller = JoystickController()
+        ages: list[float] = []
+
+        def targets(action: Any, state: Any) -> dict[str, float]:
+            ages.append(clock.now - state.received_at)
+            return NEUTRAL_LEGS[1]
+
+        controller.targets = targets  # type: ignore[method-assign]
+        robot = clocked(controller)
+        driver = robot.robot
+        driver.wait_for("targets")
+        driver.feedback_at = clock.now  # The robot goes silent.
+
+        clock.advance(0.4)
+        driver.wait_for("targets", count=2)  # Within the tolerance: still controlling.
+        assert "stop" not in driver.kinds()
+
+        # Between two steps, so the next one starts on a state that is already too old.
+        driver.after_targets = lambda: clock.advance(0.2)
+        driver.wait_until("stop")
+        wait_for_controller_threads_to_exit()
+
+        assert driver.packets[-1] == ("stop",)
+        assert max(ages) <= controller.feedback_timeout_s, "the controller was stepped on stale feedback"
+        with pytest.raises(RuntimeError, match="Controller stopped") as err:
+            robot.send_action({"remote.lx": 0.1})
+        assert isinstance(err.value.__cause__, TimeoutError)
+        assert "0.600 s old" in str(err.value.__cause__)
+
+    def test_step_is_not_published_from_feedback_that_aged_while_it_computed(
+        self, clocked: Any, clock: FakeClock
+    ) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        driver.wait_for("targets")
+        controller.pause()
+        published = len(driver.packets)
+
+        clock.advance(0.6)
+        controller.gate.set()
+        driver.wait_until("stop")
+        wait_for_controller_threads_to_exit()
+
+        assert driver.packets[published:] == [("stop",)]
+
+    def test_command_and_feedback_age_separately(self, clocked: Any, clock: FakeClock) -> None:
+        """A silent caller costs the command, not the session, while feedback keeps arriving."""
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        robot.send_action({"remote.lx": 0.5})
+
+        for _ in range(10):
+            clock.advance(0.3)
+            controller.wait_steps()
+
+        assert "stop" not in driver.kinds()
+        assert driver.wait_for("targets") == NEUTRAL_LEGS

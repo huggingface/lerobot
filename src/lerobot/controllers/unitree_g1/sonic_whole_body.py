@@ -114,6 +114,8 @@ class SonicWholeBodyController(Controller):
 
     def __init__(self, config: SonicWholeBodyConfig | None = None) -> None:
         config = config if config is not None else SonicWholeBodyConfig()
+        self.command_timeout_s = config.command_timeout_s
+        self.feedback_timeout_s = config.feedback_timeout_s
         self.decoder, self.kp, self.kd, self.default_angles, self.action_scale, self.neutral_token = (
             load_policy(repo_id=config.repo_id, policy_type=config.policy_type)
         )

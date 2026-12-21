@@ -96,6 +96,8 @@ class G1LowState:
     imu_state: IMUState = field(default_factory=IMUState)
     wireless_remote: bytes | None = None  # Raw wireless remote data
     mode_machine: int = 0  # Robot mode
+    # time.monotonic() when the message this was decoded from arrived.
+    received_at: float = field(default_factory=time.monotonic)
 
 
 # Preserve imports used by existing G1-29 controllers and downstream integrations.
@@ -172,7 +174,9 @@ class UnitreeG1(Robot):
 
             msg = self.lowstate_subscriber.Read()
             if msg is not None:
-                lowstate = G1LowState()
+                # Stamped on arrival: once the robot stops sending, the last state keeps aging and
+                # a ControlledRobot's feedback timeout stops the controller.
+                lowstate = G1LowState(received_at=time.monotonic())
 
                 # Controllers consume the complete 29-slot transport state even when the
                 # selected embodiment exposes only a subset as robot features.
@@ -210,6 +214,17 @@ class UnitreeG1(Robot):
         kd: np.ndarray | list[float] | None = None,
         tau: np.ndarray | list[float] | None = None,
     ) -> None:  # writes robot command whenever requested
+        # The last gate before the wire, for every writer: a nonfinite value is never serialized.
+        joints = [motor for motor in self.joint_index if f"{motor.name}.q" in action]
+        fields = {"q": [action[f"{motor.name}.q"] for motor in joints]}
+        for name, values in (("kp", kp), ("kd", kd), ("tau", tau)):
+            if values is not None:
+                fields[name] = [values[motor.value] for motor in joints]
+        for name, values in fields.items():
+            if bad := [
+                motor.name for motor, value in zip(joints, values, strict=True) if not np.isfinite(value)
+            ]:
+                raise ValueError(f"Refusing to publish a nonfinite {name} for {bad}")
         with self._lowcmd_lock:
             for motor in self.joint_index:
                 key = f"{motor.name}.q"
@@ -285,6 +300,7 @@ class UnitreeG1(Robot):
             quat=np.array(quaternion, np.float32),
             ang_vel=np.array(lowstate.imu_state.gyroscope, np.float32),
             gravity=get_gravity_orientation(quaternion),
+            received_at=lowstate.received_at,
         )
 
     def write_joint_targets(

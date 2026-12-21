@@ -30,6 +30,12 @@ import draccus
 class ControllerConfig(draccus.ChoiceRegistry, abc.ABC):
     """Base configuration of the controllers a ``ControlledRobot`` runs."""
 
+    # Seconds a command stays in force without being sent again, before the controller falls back
+    # to its neutral command (zero velocity, SONIC's neutral token).
+    command_timeout_s: float = 1.0
+    # Seconds of missing robot feedback after which the session fails and the robot is stopped.
+    feedback_timeout_s: float = 0.5
+
     @property
     def type(self) -> str:
         return self.get_choice_name(self.__class__)

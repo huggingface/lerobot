@@ -451,6 +451,30 @@ when `config.controller` is set, wraps it in a `ControlledRobot` that steps the 
 thread. The controller turns the commands you send (a joystick, a token) into joint targets; the driver
 writes them to the motors.
 
+### Faults and Timeouts
+
+The controller thread decides what reaches the motors when something goes wrong:
+
+| Event                                                                   | What the robot does                                                                                                                                                              |
+| ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No command for `command_timeout_s` (1 s by default)                     | The stale command is dropped and the controller runs its neutral command: zero velocity for GR00T and Holosoma, the neutral token for SONIC. The robot keeps balancing in place. |
+| No robot state for `feedback_timeout_s` (0.5 s by default)              | The session fails. The G1 publishes zero gains and zero torque on every joint (it goes limp), and nothing after that.                                                            |
+| The controller raises, or returns nonfinite or incomplete joint targets | The session fails the same way, before any target of that step is written.                                                                                                       |
+| An action with an unknown key or a value that is not a finite number    | `send_action()` raises `ValueError` and ignores the whole action. The last valid command stays in force until its own deadline.                                                  |
+
+Commands and feedback age separately. Arm targets sent next to a locomotion controller do not refresh
+the command deadline, so moving the arms never keeps a walking command alive. Both deadlines are checked
+again right before a step is published, so they hold when inference is slow.
+
+After a failure every call on the robot raises `RuntimeError` with the original error as its cause,
+until `disconnect()`. Both timeouts are controller options, for example
+`--robot.controller.command_timeout_s=0.5`.
+
+<Tip warning={true}>
+  A failed session makes the G1 passive: support the robot, or keep it on the
+  gantry, whenever you test a new controller or network setup.
+</Tip>
+
 ### Migrating from Earlier Releases
 
 Controllers used to run inside `UnitreeG1`. The names that moved:

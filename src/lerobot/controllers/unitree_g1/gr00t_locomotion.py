@@ -84,6 +84,8 @@ class GrootLocomotionController(Controller):
 
     def __init__(self, config: GrootLocomotionConfig | None = None) -> None:
         config = config if config is not None else GrootLocomotionConfig()
+        self.command_timeout_s = config.command_timeout_s
+        self.feedback_timeout_s = config.feedback_timeout_s
         # Load policies
         self.policy_balance, self.policy_walk = load_groot_policies(config.repo_id)
 

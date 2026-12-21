@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -44,6 +45,7 @@ class JointMap:
         if missing := self._targets.difference(writable, optional):
             raise ValueError(f"Robot cannot drive required controller joints: {sorted(missing)}")
         self._omit = optional.difference(writable)
+        self._required = self._targets - self._omit
 
         self._robot_width, self._input_width = len(robot_state), len(inputs)
         self._read = None if inputs == robot_state else [robot_state.index(name) for name in inputs]
@@ -69,8 +71,13 @@ class JointMap:
         return values if self._write is None else values[self._write]
 
     def targets(self, values: dict[str, float]) -> dict[str, float]:
+        """Check one step's targets, and drop those this embodiment lacks. Nothing partial gets through."""
         if unknown := values.keys() - self._targets:
             raise ValueError(f"Controller emitted undeclared joint targets: {sorted(unknown)}")
+        if missing := self._required - values.keys():
+            raise ValueError(f"Controller emitted no target for {sorted(missing)}")
+        if nonfinite := [key for key, value in values.items() if not math.isfinite(value)]:
+            raise ValueError(f"Controller emitted nonfinite targets for {sorted(nonfinite)}")
         if self._omit:
             return {key: value for key, value in values.items() if key not in self._omit}
         return values

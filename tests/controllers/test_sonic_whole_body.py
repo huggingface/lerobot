@@ -110,7 +110,7 @@ NEUTRAL_TOKEN = np.full(swb.TOKEN_DIM, 0.5, np.float32)
 def make_controller(monkeypatch):
     """Build a controller backed by a fake decoder, bypassing the Hub download."""
 
-    def _factory(action: np.ndarray | None = None):
+    def _factory(action: np.ndarray | None = None, config: swb.SonicWholeBodyConfig | None = None):
         decoder = FakeDecoder(action)
         monkeypatch.setattr(
             swb,
@@ -124,7 +124,7 @@ def make_controller(monkeypatch):
                 NEUTRAL_TOKEN.copy(),
             ),
         )
-        return swb.SonicWholeBodyController(), decoder
+        return swb.SonicWholeBodyController(config), decoder
 
     return _factory
 
@@ -135,7 +135,12 @@ def make_lowstate(q=None, dq=None, quat=(1.0, 0.0, 0.0, 0.0), gyro=(0.0, 0.0, 0.
     dq = np.zeros(NUM_MOTORS, np.float32) if dq is None else np.asarray(dq, np.float32)
     quat = np.asarray(quat, np.float32)
     return LowLevelState(
-        q=q, dq=dq, quat=quat, ang_vel=np.asarray(gyro, np.float32), gravity=get_gravity_orientation(quat)
+        q=q,
+        dq=dq,
+        quat=quat,
+        ang_vel=np.asarray(gyro, np.float32),
+        gravity=get_gravity_orientation(quat),
+        received_at=0.0,
     )
 
 
@@ -188,6 +193,11 @@ class TestFeatureSchemas:
         """Rollout holds and homes to observed values only under keys it can send back."""
         controller, _ = make_controller()
         assert set(controller.observation_features) == set(controller.action_features)
+
+    def test_timeouts_come_from_the_config(self, make_controller):
+        config = swb.SonicWholeBodyConfig(command_timeout_s=0.3, feedback_timeout_s=0.2)
+        controller, _ = make_controller(config=config)
+        assert (controller.command_timeout_s, controller.feedback_timeout_s) == (0.3, 0.2)
 
     def test_gains_and_home_pose_are_exposed(self, make_controller):
         """UnitreeG1.connect() reads these off the controller."""

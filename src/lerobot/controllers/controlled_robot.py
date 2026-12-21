@@ -15,8 +15,10 @@
 """A robot whose joints a controller drives from its own thread."""
 
 import logging
+import math
 import threading
 import time
+from collections.abc import Callable
 from functools import cached_property
 from typing import Any, Protocol, runtime_checkable
 
@@ -68,7 +70,10 @@ class LowLevelControl(Protocol):
         ...
 
     def read_state(self) -> LowLevelState | None:
-        """The latest low-level state, decoded into arrays, or None before the first one."""
+        """The latest low-level state, decoded into arrays, or None before the first one.
+
+        Its `received_at` is the `time.monotonic()` at which the transport delivered it.
+        """
         ...
 
     def write_joint_targets(
@@ -109,6 +114,23 @@ class ControlledRobot(Robot):
     did not change hands meanwhile, so `disconnect()`, `reset()` and a failure are final: a step still
     in flight when they run is dropped when it returns, even long after.
 
+    What reaches the motors when something goes wrong:
+
+    - Lost input. A command value not sent again within the controller's `command_timeout_s` is
+      dropped, and the controller falls back to its neutral command (zero velocity, SONIC's neutral
+      token): the robot keeps balancing in place. Only controller commands refresh that deadline, a
+      direct joint target never extends a walking command. A step whose command ran out while it was
+      computing is not published.
+    - Lost feedback. A step is neither computed on nor published from a state older than the
+      controller's `feedback_timeout_s`. The session fails: the robot's `stop()` is published, and
+      nothing after it.
+    - Controller failure. An exception in a step, or targets that are nonfinite or incomplete, fail
+      the session the same way, before any of that step's targets is written.
+    - Invalid input. `send_action` rejects unknown keys and values that are not finite numbers, as a
+      whole: the last valid command and its deadline stay as they were.
+
+    A failed session stays failed: every call raises the original error until `disconnect()`.
+
     The wrapper holds no robot state of its own: name, id, calibration and any attribute this class does
     not define (cameras, embodiment, ...) resolve to the robot's, so calibrating through the wrapper is
     calibrating the robot.
@@ -120,13 +142,24 @@ class ControlledRobot(Robot):
             The controller driving it.
         step_timeout_s (`float`, *optional*, defaults to 2.0):
             How long `disconnect()` and `reset()` wait for a controller step in flight to return.
+        clock (`Callable[[], float]`, *optional*, defaults to `time.monotonic`):
+            The clock commands and feedback are aged with. It must be the one the robot stamps
+            `LowLevelState.received_at` with.
     """
 
     config_class = RobotConfig
 
-    def __init__(self, robot: Robot, controller: Controller, step_timeout_s: float = 2.0) -> None:
+    def __init__(
+        self,
+        robot: Robot,
+        controller: Controller,
+        step_timeout_s: float = 2.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         if not isinstance(robot, LowLevelControl):
             raise TypeError(f"{robot.name} does not expose the low-level control a controller needs")
+        if not (controller.command_timeout_s > 0 and controller.feedback_timeout_s > 0):
+            raise ValueError("Controller command_timeout_s and feedback_timeout_s must be positive")
         self._joints = JointMap(robot.state_joint_names, robot.writable_joint_names, controller)
         # Robot.__init__ is deliberately not called: it would give the wrapper its own calibration
         # state, drifting from the robot's once calibrate() runs. __getattr__ delegates instead.
@@ -151,8 +184,11 @@ class ControlledRobot(Robot):
         self._direct_keys = frozenset(direct)
         # The one set of keys that both action_features advertises and send_action dispatches on.
         self._action_features: dict[str, type] = {**direct, **commands}
-        # The last value of each command key in this session; the thread reads a snapshot every tick.
-        self._command: dict[str, Any] = {}
+        # The last value of each command key in this session, and the time past which it is dropped.
+        # The thread reads a snapshot of the values still in force every tick.
+        self._command: dict[str, float] = {}
+        self._command_expiry: dict[str, float] = {}
+        self._clock = clock
         # What the controller reports as its state (SONIC's token), as of the last published step.
         self._controller_state: dict[str, float] = controller.observation_state()
         # Counts the times the joints changed hands (connect, reset, failure, disconnect). A step
@@ -236,7 +272,7 @@ class ControlledRobot(Robot):
         with self.robot.control_lock:
             if home is not None:
                 self.robot.reset(default_positions=home)
-            self._command.clear()
+            self._clear_command()
             self.controller.reset()
             self._controller_state = self.controller.observation_state()
             self._controller_error = None
@@ -253,6 +289,31 @@ class ControlledRobot(Robot):
     def _raise_if_failed(self) -> None:
         if self._controller_error is not None:
             raise RuntimeError("Controller stopped; disconnect before restarting") from self._controller_error
+
+    def _clear_command(self) -> None:
+        self._command.clear()
+        self._command_expiry.clear()
+
+    def _command_in_force(self) -> tuple[dict[str, float], float]:
+        """The command values not yet timed out, and when the first of them will. Call with `control_lock` held."""
+        now = self._clock()
+        if expired := [key for key, expiry in self._command_expiry.items() if now > expiry]:
+            for key in expired:
+                del self._command[key], self._command_expiry[key]
+            logger.warning(
+                f"No {type(self.controller).__name__} command for {self.controller.command_timeout_s} s: "
+                f"dropped {len(expired)} value(s)"
+                + ("" if self._command else ", falling back to the neutral command")
+            )
+        return dict(self._command), min(self._command_expiry.values(), default=math.inf)
+
+    def _check_feedback(self, state: LowLevelState) -> None:
+        age = self._clock() - state.received_at
+        if age > self.controller.feedback_timeout_s:
+            raise TimeoutError(
+                f"Robot feedback is {age:.3f} s old, past the {self.controller.feedback_timeout_s} s "
+                f"{type(self.controller).__name__} tolerates"
+            )
 
     def _require_session(self) -> None:
         """Raise unless the controller is running. Call with `control_lock` held."""
@@ -303,7 +364,7 @@ class ControlledRobot(Robot):
             if self._controller_error is not None or not self._session_open:
                 return False
             generation = self._generation
-            command = dict(self._command)
+            command, expires_at = self._command_in_force()
         with self._stepping:
             if generation != self._generation:
                 # reset() got in first: the controller it just cleared must not see the old command.
@@ -311,6 +372,7 @@ class ControlledRobot(Robot):
             state = self.robot.read_state()
             if state is None:
                 return False
+            self._check_feedback(state)
             targets = self._joints.targets(self.controller.run_step(command, self._joints.state(state)))
             controller_state = self.controller.observation_state()
         with self.robot.control_lock:
@@ -318,6 +380,11 @@ class ControlledRobot(Robot):
             # disconnect), its targets belong to a session that no longer drives them.
             if generation != self._generation:
                 return False
+            # Time passed as well. Both ages are checked again here, so they hold however long the
+            # step took: a stalled controller cannot publish on an expired command or a stale state.
+            if self._clock() > expires_at:
+                return False
+            self._check_feedback(state)
             self.robot.write_joint_targets(targets, kp=kp, kd=kd)
             self._controller_state = controller_state
         return True
@@ -339,7 +406,20 @@ class ControlledRobot(Robot):
                 f"{type(self.controller).__name__}"
                 + (" and the joints it leaves to the caller" if self._direct_keys else "")
             )
-        values = {key: value for key, value in action.items() if value is not None}
+        values: dict[str, float] = {}
+        invalid = []
+        for key, value in action.items():
+            if value is None:
+                continue
+            try:
+                values[key] = float(value)
+            except (TypeError, ValueError):
+                invalid.append(key)
+            else:
+                if isinstance(value, (str, bytes)) or not math.isfinite(values[key]):
+                    invalid.append(key)
+        if invalid:
+            raise ValueError(f"{self} was sent values that are not finite numbers for {invalid}")
         command = {key: value for key, value in values.items() if key in self._command_keys}
         if self.controller.requires_complete_action and command and len(command) < len(self._command_keys):
             raise ValueError(
@@ -355,8 +435,11 @@ class ControlledRobot(Robot):
         The action is checked against `action_features` first: one key outside them rejects the whole
         update, leaving the command and the motors untouched, and so does a partial command for a
         controller that takes its command whole (SONIC's token). Other controllers keep the last value
-        of a key the action leaves out. Without direct joints nothing is written, which would only
-        repeat the thread's last targets.
+        of a key the action leaves out. Values must be finite numbers, `None` standing for "no reading".
+        Without direct joints nothing is written, which would only repeat the thread's last targets.
+
+        Each command value stays in force for the controller's `command_timeout_s`, counted from here.
+        Direct joint targets do not refresh it.
 
         Returns:
             The command as accepted, with the direct targets as the robot applied them.
@@ -366,6 +449,8 @@ class ControlledRobot(Robot):
             command, direct = self._split(action)
             accepted = self.robot.send_action(direct) if direct else {}
             self._command.update(command)
+            expiry = self._clock() + self.controller.command_timeout_s
+            self._command_expiry.update(dict.fromkeys(command, expiry))
             return {**command, **accepted}
 
     def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
@@ -390,7 +475,7 @@ class ControlledRobot(Robot):
                 self._raise_if_failed()
             try:
                 self.robot.reset(control_dt=control_dt, default_positions=default_positions)
-                self._command.clear()
+                self._clear_command()
                 self.controller.reset()
                 self._controller_state = self.controller.observation_state()
             finally:

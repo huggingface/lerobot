@@ -42,6 +42,9 @@ class LowLevelState:
     """(3,) base angular velocity from the gyroscope."""
     gravity: np.ndarray
     """(3,) gravity direction in the base frame."""
+    received_at: float
+    """``time.monotonic()`` when the robot's transport delivered this sample. The robot stamps it
+    on arrival, not when ``read_state()`` is called, so a state read twice keeps aging."""
 
 
 class Controller(abc.ABC):
@@ -96,6 +99,15 @@ class Controller(abc.ABC):
 
     default_angles: np.ndarray | None = None
     """The home pose the robot eases into on connect and reset, or None for the robot's own."""
+
+    command_timeout_s: float = 1.0
+    """How long a command value stays in force without being sent again. Past it the value is
+    dropped, and a controller handed no command falls back to its neutral one: a caller that
+    stops sending cannot leave the robot walking."""
+
+    feedback_timeout_s: float = 0.5
+    """The oldest robot state a step may be computed on or published from. Past it the session
+    fails and the robot is stopped."""
 
     supports_position_hold: bool = False
     """True when re-sending the last command holds the robot (SONIC's token keeps the decoder

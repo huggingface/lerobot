@@ -51,6 +51,11 @@ TOKEN_DIM = 64
 # ---------------------------------------------------------------------------
 
 
+def at_zero(controller: Controller, **targets: float) -> dict[str, float]:
+    """A complete set of targets for `controller`: zero, except the joints given by name."""
+    return {**dict.fromkeys(controller.target_joint_names, 0.0), **{f"{k}.q": v for k, v in targets.items()}}
+
+
 # One tick per session unless a test sets a faster rate: the wire is then quiet once start() returns.
 ONE_TICK = 3600.0
 
@@ -71,7 +76,7 @@ class TokenController(Controller):
         self.reset_calls = 0
 
     def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
-        return {}
+        return at_zero(self)
 
     def reset(self) -> None:
         self.reset_calls += 1
@@ -91,7 +96,7 @@ class LocomotionOnlyController(Controller):
     allow_passthrough = True
 
     def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
-        return {}
+        return at_zero(self)
 
     def reset(self) -> None:
         pass
@@ -512,7 +517,7 @@ class TestJointLayout:
 
             def run_step(self, action, state):
                 seen.append(state)
-                return {"kLeftKnee.q": float(state.q[0])}
+                return at_zero(self, kLeftKnee=float(state.q[0]))
 
         factory, mocks = make_robot
         ctrl = PermutedController()
@@ -539,7 +544,7 @@ class TestJointLayout:
         np.testing.assert_array_equal(seen[0].q, order)
         np.testing.assert_array_equal(seen[0].dq, -order)
         targets, kp, kd = inner.written[0]
-        assert targets == {"kLeftKnee.q": float(order[0])}
+        assert targets == at_zero(ctrl, kLeftKnee=float(order[0]))
         np.testing.assert_array_equal(kp, expected_kp)
         np.testing.assert_array_equal(kd, expected_kp + 100)
 
@@ -636,6 +641,24 @@ class TestReadState:
         np.testing.assert_array_equal(state.ang_vel, [1.0, 2.0, 3.0])
         np.testing.assert_allclose(state.quat, quat, rtol=1e-6)
         np.testing.assert_array_equal(state.gravity, get_gravity_orientation(quat))
+
+    def test_state_is_stamped_when_it_arrives_not_when_it_is_read(self, make_robot):
+        """A ControlledRobot ages feedback from this stamp, so reading again must not refresh it."""
+        factory, mocks = make_robot
+        robot = hardware_mode(factory())
+        before = time.monotonic()
+        robot.connect()
+        arrived = robot.read_state().received_at
+        assert before <= arrived <= time.monotonic()
+
+        # The robot goes silent: the subscriber gets no new message.
+        mocks["subscriber_mock"].Read.return_value = None
+        time.sleep(0.05)  # Lets a read already under way finish.
+        stamp = robot.read_state().received_at
+        time.sleep(0.05)
+
+        assert robot.read_state().received_at == stamp
+        robot.disconnect()
 
 
 # ---------------------------------------------------------------------------
@@ -760,6 +783,26 @@ class TestPublishLowcmd:
 
         mocks["crc_mock"].Crc.assert_called_once_with(robot.msg)
         mocks["publisher_mock"].Write.assert_called_once_with(robot.msg)
+
+    @pytest.mark.parametrize("field", ["q", "kp", "kd", "tau"])
+    @pytest.mark.parametrize("bad", [np.nan, np.inf])
+    def test_nonfinite_value_is_never_serialized(self, make_robot, field, bad):
+        """The last gate before the wire, whoever the writer is."""
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(), mocks)
+        knee, elbow = G1_29_JointIndex.kLeftKnee, G1_29_JointIndex.kLeftElbow
+        action = {f"{knee.name}.q": 0.1, f"{elbow.name}.q": 0.2}
+        gains = {name: np.ones(NUM_MOTORS, np.float32) for name in ("kp", "kd", "tau")}
+        if field == "q":
+            action[f"{elbow.name}.q"] = bad
+        else:
+            gains[field][elbow.value] = bad
+
+        with pytest.raises(ValueError, match=f"nonfinite {field} for \\['kLeftElbow'\\]"):
+            robot.publish_lowcmd(action, **gains)
+
+        mocks["publisher_mock"].Write.assert_not_called()
+        assert robot.msg.motor_cmd[knee.value].q == -1.0, "the valid half of the command was written"
 
     def test_ignores_unknown_keys(self, make_robot):
         """Token and joystick keys share the action dict with joint targets."""
@@ -991,7 +1034,7 @@ class PausableController(LocomotionOnlyController):
         assert self.gate.wait(timeout=2)
         if self.failure is not None:
             raise self.failure
-        return {"kLeftKnee.q": float(action.get("remote.lx", 0.0))}
+        return at_zero(self, kLeftKnee=float(action.get("remote.lx", 0.0)))
 
     def pause(self) -> None:
         self.gate.clear()
@@ -1036,7 +1079,7 @@ class TestControllerFailure:
                     raise ValueError("bad command")
                 if state.q[0] == 0.75:
                     recovered.set()
-                return {}
+                return at_zero(self)
 
         factory, mocks = make_robot
         robot = start(hardware_mode(factory(controller=ControllerStub())), mocks)
@@ -1146,7 +1189,7 @@ class TestControllerInput:
 
             def run_step(self, action, state):
                 seen.append(action)
-                return {f"{knee.name}.q": 0.42}
+                return at_zero(self, **{knee.name: 0.42})
 
         factory, mocks = make_robot
         controller = RecordingController()

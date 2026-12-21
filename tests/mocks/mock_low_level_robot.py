@@ -37,6 +37,19 @@ ARMS = ("elbow.q", "wrist.q")
 WAIT_S = 2.0
 
 
+class FakeClock:
+    """A clock that only moves when a test advances it."""
+
+    def __init__(self, now: float = 100.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 @dataclass(kw_only=True)
 class FakeDriverConfig(RobotConfig):
     pass
@@ -61,6 +74,10 @@ class FakeDriver(Robot):
         self.state_joint_names = self.writable_joint_names = joints
         self.direct_joint_names = direct
         self.packets: list[tuple[Any, ...]] = []
+        # When set, the arrival time of the last state: feedback stopped then, and keeps aging.
+        self.feedback_at: float | None = None
+        # Called once, on the controller thread, right after the next targets are published.
+        self.after_targets: Callable[[], None] | None = None
         self.q = np.arange(len(joints), dtype=np.float32)
         self.connects = 0
         self._connected = False
@@ -124,12 +141,16 @@ class FakeDriver(Robot):
             quat=np.array([1, 0, 0, 0], np.float32),
             ang_vel=np.zeros(3, np.float32),
             gravity=np.array([0, 0, -1], np.float32),
+            received_at=self.clock() if self.feedback_at is None else self.feedback_at,
         )
 
     def write_joint_targets(
         self, targets: dict[str, float], kp: np.ndarray | None = None, kd: np.ndarray | None = None
     ) -> None:
         self._publish("targets", dict(targets))
+        if (hook := self.after_targets) is not None:
+            self.after_targets = None
+            hook()
 
     def set_gains(self, kp: np.ndarray, kd: np.ndarray) -> None:
         self._publish("gains", kp.copy(), kd.copy())
