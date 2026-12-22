@@ -57,11 +57,17 @@ _compiled_flex_attention = torch.compile(flex_attention)
 # so two processes can give outputs that differ in the last bits. The option
 # below makes inductor pick one fixed config by a rule (no benchmark). The
 # original implementation runs with the same option.
-_compiled_flex_attention_dynamic = torch.compile(
-    flex_attention,
-    dynamic=True,
-    options={"test_configs.force_filter_reduction_configs": True},
-)
+# `test_configs.force_filter_reduction_configs` requires torch >= 2.9; on older
+# torch versions (>= 2.7 per package metadata) inductor rejects unknown options
+# at torch.compile call time, which breaks importing this module entirely.
+try:
+    _compiled_flex_attention_dynamic = torch.compile(
+        flex_attention,
+        dynamic=True,
+        options={"test_configs.force_filter_reduction_configs": True},
+    )
+except RuntimeError:
+    _compiled_flex_attention_dynamic = torch.compile(flex_attention, dynamic=True)
 _FLEX_ATTENTION_COMPILED = _compiled_flex_attention
 
 
