@@ -22,7 +22,7 @@ from lerobot.optim import (
     AdamWConfig,
     CosineDecayWithWarmupSchedulerConfig,
 )
-from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_IMAGES, OBS_STATE
 from lerobot.utils.feature_utils import dataset_to_policy_features
 
 from ..rtc.configuration_rtc import RTCConfig
@@ -204,12 +204,9 @@ class LingbotVLAV2Config(PreTrainedConfig):
     adanorm_time: bool = True
     final_norm_adanorm: bool = False
 
-    # Dual-query distillation (upstream ``align_params`` schema). When set, learned depth/video
-    # query tokens are appended after the language tokens and the action expert attends to them,
-    # in training and at inference. The released checkpoints carry their recipe; {} disables it.
-    # Training then adds upstream's distillation losses against frozen teachers (MoGe-2 + LingBot-Depth,
-    # DINO-Video), downloaded from the Hub on the first step; existing files at the recipe's
-    # depth.moge_path / depth.morgbd_path / video.ckpt_path / video.config_path override them.
+    # Use the checkpoint's align_params for depth and video queries, or {} to disable them.
+    # Training downloads teacher files from the Hub on the first step. To use local files, set
+    # depth.moge_path, depth.morgbd_path, video.ckpt_path and video.config_path.
     align_params: dict = field(default_factory=dict)
 
     # ==================== Optimizer / Scheduler Presets ====================
@@ -345,14 +342,14 @@ class LingbotVLAV2Config(PreTrainedConfig):
             num_decay_steps=self.scheduler_decay_steps,
         )
 
-    @property
-    def observation_delta_indices(self) -> None:
-        return None
-
-    @property
-    def image_observation_delta_indices(self) -> list | None:
-        """The distillation teachers also see the chunk's last frame (upstream ``use_future_image``)."""
-        return [0, self.chunk_size - 1] if self.align_params else None
+    def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
+        """With `align_params` enabled, sample the first and last frames of each chunk."""
+        delta_indices = super().get_delta_indices(features)
+        if self.align_params:
+            for key in delta_indices:
+                if key == OBS_IMAGE or key.startswith(f"{OBS_IMAGES}."):
+                    delta_indices[key] = [0, self.chunk_size - 1]
+        return delta_indices
 
     @property
     def action_delta_indices(self) -> list:

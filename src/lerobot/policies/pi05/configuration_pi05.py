@@ -15,12 +15,13 @@
 # limitations under the License.
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
-from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_IMAGES, OBS_STATE
 
 from ..rtc.configuration_rtc import RTCConfig
 
@@ -38,19 +39,11 @@ class PI05Config(PreTrainedConfig):
     chunk_size: int = 50  # Number of action steps to predict, in openpi called "action_horizon"
     n_action_steps: int = 50  # Number of action steps to execute
 
-    # MEM short-horizon observation memory (https://arxiv.org/abs/2603.03596).
-    # Historical image tokens are fused inside SigLIP and dropped before the
-    # language backbone. Historical proprioceptive states become one continuous
-    # backbone token per frame. Both paths are opt-in and independent.
-    #
-    # MEM pre-trains on six observations spaced one second apart. `memory_stride` is
-    # counted in dataset frames, so the default matches that spacing only at 30 fps,
-    # the usual LeRobot recording rate. Scale it with the dataset: a 10 fps dataset
-    # such as `lerobot/robomme` needs `memory_stride=10` for the same one second.
+    # Enable image and state history independently for MEM (https://arxiv.org/abs/2603.03596).
     use_visual_memory: bool = False
     use_proprioceptive_memory: bool = False
-    memory_frames: int = 6
-    memory_stride: int = 30
+    memory_frames: int = 6  # Includes the current frame.
+    memory_stride: int = 30  # Set to the dataset fps for one-second intervals.
     memory_temporal_attention_every: int = 4
 
     # Shorter state and action vectors will be padded to these dimensions
@@ -199,23 +192,15 @@ class PI05Config(PreTrainedConfig):
             num_decay_steps=self.scheduler_decay_steps,
         )
 
-    @property
-    def observation_delta_indices(self) -> None:
-        return None
-
-    @property
-    def image_observation_delta_indices(self) -> list[int] | None:
-        if not self.use_visual_memory:
-            return None
-        horizon = (self.memory_frames - 1) * self.memory_stride
-        return list(range(-horizon, 1, self.memory_stride))
-
-    @property
-    def state_observation_delta_indices(self) -> list[int] | None:
-        if not self.use_proprioceptive_memory:
-            return None
-        horizon = (self.memory_frames - 1) * self.memory_stride
-        return list(range(-horizon, 1, self.memory_stride))
+    def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
+        """Sample image and state histories every `memory_stride` frames when enabled."""
+        delta_indices = super().get_delta_indices(features)
+        history = [i * self.memory_stride for i in range(1 - self.memory_frames, 1)]
+        for key in delta_indices:
+            is_image = key == OBS_IMAGE or key.startswith(f"{OBS_IMAGES}.")
+            if (self.use_visual_memory and is_image) or (self.use_proprioceptive_memory and key == OBS_STATE):
+                delta_indices[key] = history.copy()
+        return delta_indices
 
     @property
     def action_delta_indices(self) -> list:

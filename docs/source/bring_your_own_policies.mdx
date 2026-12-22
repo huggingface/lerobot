@@ -77,9 +77,9 @@ class MyPolicyConfig(PreTrainedConfig):
     def observation_delta_indices(self) -> list[int] | None:
         """Relative timestep offsets the dataset loader provides per observation.
 
-        Return `None` for single-frame policies. For temporal policies that consume
-        multiple past or future frames, return a list of offsets, e.g. `[-20, -10, 0, 10]` for
-        3 past frames at stride 10 and 1 future frame at stride 10.
+        Return `None` for single-frame policies. For a shared observation window,
+        return a list of frame offsets such as `[-20, -10, 0, 10]` for two past frames,
+        the current frame and one future frame.
         """
         return None
 
@@ -94,6 +94,28 @@ class MyPolicyConfig(PreTrainedConfig):
 ```
 
 The string you pass to `@register_subclass` must match `MyPolicy.name` (next section) and is what users supply as `--policy.type` on the CLI. Default to `AdamW` from `lerobot.optim` for `get_optimizer_preset` unless you genuinely need otherwise. `PreTrainedConfig` already declares `dtype: torch.dtype | None`; to give your policy a default precision, redeclare it with a `torch.dtype` value (e.g. `dtype: torch.dtype | None = torch.bfloat16`).
+
+#### Fine-grained control over timestep offsets
+
+`PreTrainedConfig` inherits three properties from `DeltaIndicesMixin` for setting default timestep offsets.
+
+- `observation_delta_indices` applies to non-text `observation.*` features.
+- `action_delta_indices` applies to `action`.
+- `reward_delta_indices` applies to `next.reward`.
+
+To set offsets for individual feature keys, override `get_delta_indices` in your policy config. Call `super().get_delta_indices(features)` to get the defaults, then update the keys you want to change.
+
+```python
+def get_delta_indices(self, features):
+    delta_indices = super().get_delta_indices(features)
+    if "observation.force" in features:
+        delta_indices["observation.force"] = [-2, -1, 0]
+    return delta_indices
+```
+
+Here, `[-2, -1, 0]` selects the two previous frames and the current frame for `observation.force`. All other features keep their default offsets.
+
+If your training dataset uses nonstandard feature keys, [set their timestep offsets in `dataset.delta_indices`](./lerobot-dataset-v3#set-timestep-offsets-for-nonstandard-feature-keys).
 
 ### Policy class
 

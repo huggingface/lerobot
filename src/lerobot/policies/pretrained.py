@@ -440,31 +440,24 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
                 raise ValueError(f"Tensor feature shape differs from checkpoint: {name}.")
 
     def chunk_inference_spec(self) -> ChunkPolicySpec:
-        """Declare the default current-observation chunk-serving author contract.
+        """Describe how to predict an action chunk from the current observation.
 
-        Inheriting this implementation declares that ``predict_action_chunk`` does
-        every preparation needed by direct callers, accepts the complete current
-        observation, and returns ``[B, chunk_size, A]`` in model coordinates. Its
-        canonical processor pair must support whole chunks. ``n_action_steps`` is
-        the ordinary playback slice; RTC retains the full prediction horizon.
+        The default runner passes the current observation directly to `predict_action_chunk`.
+        It must return `[B, chunk_size, A]` in model coordinates. Both processors must support full chunks.
+        Playback uses `n_action_steps` actions. RTC uses the full prediction horizon.
 
-        A policy requiring select_action-only preparation, other action layouts,
-        or temporal sampling must override this method and reject unsupported
-        configurations or provide a custom runner. Method presence or a successful
-        warmup is not evidence for this contract. Policy/processor state is allowed
-        only within an exclusive session and reset() must clear it for a new run.
+        Override this method for temporal inputs, other action layouts or setup specific to
+        `select_action`. Reject unsupported configurations or provide a custom runner.
+        Keep policy and processor state within one exclusive session and clear it in `reset()`.
         """
         config = self.config
         if config.n_obs_steps != 1:
             raise ValueError("Chunk inference requires n_obs_steps=1; observation history is unsupported.")
-        for field_name in (
-            "observation_delta_indices",
-            "image_observation_delta_indices",
-            "state_observation_delta_indices",
-        ):
-            indices = getattr(config, field_name, None)
-            if indices is not None and list(indices) != [0]:
-                raise ValueError(f"Chunk inference cannot sample temporal history ({field_name}).")
+        if inputs := getattr(config, "input_features", None):
+            delta_indices = config.get_delta_indices({key: {"shape": ft.shape} for key, ft in inputs.items()})
+            for key, offsets in delta_indices.items():
+                if key in inputs and offsets is not None and offsets != [0]:
+                    raise ValueError(f"Chunk inference cannot sample temporal history for {key!r}.")
         if getattr(config, "temporal_ensemble_coeff", None) is not None:
             raise ValueError("Chunk inference does not support temporal ensembling.")
         if getattr(config, "use_visual_memory", False) or getattr(config, "use_proprioceptive_memory", False):
