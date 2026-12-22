@@ -455,7 +455,7 @@ class DM05Policy(PreTrainedPolicy):
                 (0, 0, 0, self.config.chunk_size - source_steps),
             )
 
-        source_pad = batch.get("action_is_pad")
+        source_pad = batch.get("pad.time.action")
         if source_pad is None:
             source_pad = torch.zeros(batch_size, source_steps, device=device, dtype=torch.bool)
         else:
@@ -464,7 +464,7 @@ class DM05Policy(PreTrainedPolicy):
                 source_pad = source_pad.unsqueeze(0) if batch_size == 1 else source_pad.unsqueeze(-1)
             if source_pad.ndim != 2 or source_pad.shape[0] != batch_size:
                 raise ValueError(
-                    f"DM05 expects action_is_pad [B,T] with B={batch_size}, got {tuple(source_pad.shape)}."
+                    f"DM05 expects pad.time.action [B,T] with B={batch_size}, got {tuple(source_pad.shape)}."
                 )
         action_is_pad = torch.ones(
             batch_size,

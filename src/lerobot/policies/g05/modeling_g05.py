@@ -1667,7 +1667,7 @@ class G05NativeBackend(nn.Module):
             actions = batch.get(ACTION)
             if not isinstance(actions, Tensor):
                 raise ValueError("G0.5 flow training requires an action tensor.")
-            action_is_pad = batch.get("action_is_pad")
+            action_is_pad = batch.get("pad.time.action")
             if not isinstance(action_is_pad, Tensor):
                 action_is_pad = torch.zeros(actions.shape[:2], dtype=torch.bool, device=actions.device)
             action_dim_is_pad = batch.get("action_dim_is_pad")

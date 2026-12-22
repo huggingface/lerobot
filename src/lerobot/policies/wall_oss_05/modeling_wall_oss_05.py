@@ -906,7 +906,7 @@ class WallOSS05Policy(PreTrainedPolicy):
 
         flow_loss_mask = action_mask.any(dim=-1)
         flow_loss_mask &= predict_actions[:, None].to(flow_loss_mask.device)
-        action_is_pad = batch.get("action_is_pad")
+        action_is_pad = batch.get("pad.time.action")
         if action_is_pad is not None:
             valid = ~action_is_pad.to(flow_loss_mask.device, dtype=torch.bool)
             flow_loss_mask[:, : valid.shape[1]] &= valid

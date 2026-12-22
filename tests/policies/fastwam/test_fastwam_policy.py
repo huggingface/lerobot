@@ -246,7 +246,7 @@ def test_forward_returns_per_sample_losses_under_reduction_none(monkeypatch):
 
 
 def test_forward_masks_padded_video_frames_with_the_camera_padding(monkeypatch):
-    """Frames past the end of the episode (camera `*_is_pad` from delta-timestamp loading) reach the core
+    """Frames past the end of the episode (camera `pad.time.*` from delta-timestamp loading) reach the core
     as `image_is_pad`, which drops them from the video loss."""
     samples = []
 
@@ -277,8 +277,8 @@ def test_forward_masks_padded_video_frames_with_the_camera_padding(monkeypatch):
     batch = {
         "observation.images.image": torch.zeros(2, 5, 3, 16, 16),
         "observation.images.wrist": torch.zeros(2, 5, 3, 16, 16),
-        "observation.images.image_is_pad": is_pad,
-        "observation.images.wrist_is_pad": is_pad,
+        "pad.time.observation.images.image": is_pad,
+        "pad.time.observation.images.wrist": is_pad,
         OBS_STATE: torch.zeros(2, 2),
         ACTION: torch.zeros(2, 4, 3),
         "context": torch.zeros(2, 5, 4096),
@@ -288,7 +288,7 @@ def test_forward_masks_padded_video_frames_with_the_camera_padding(monkeypatch):
     assert samples[-1]["video"].shape == (2, 3, 5, 16, 32)
     assert torch.equal(samples[-1]["image_is_pad"], is_pad)
     # A single-frame batch (no per-frame padding) and a precomputed mask are left as they are.
-    policy.forward({**batch, "observation.images.image_is_pad": torch.zeros(2, dtype=torch.bool)})
+    policy.forward({**batch, "pad.time.observation.images.image": torch.zeros(2, dtype=torch.bool)})
     assert "image_is_pad" not in samples[-1]
     own = torch.zeros(2, 5, dtype=torch.bool)
     policy.forward({**batch, "image_is_pad": own})

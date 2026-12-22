@@ -14,12 +14,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 import lerobot
-from lerobot.utils.import_utils import _require_package_cache, require_package
+from lerobot.utils import import_utils
+from lerobot.utils.import_utils import _require_package_cache, is_torchcodec_available, require_package
 
 
 def test_version():
@@ -60,3 +62,35 @@ def test_require_package_error_message_includes_uv():
                 require_package("grpcio", extra="grpcio-dep", import_name="grpc")
         finally:
             _require_package_cache.clear()
+
+
+@pytest.mark.parametrize(
+    ("installed", "import_error", "ffmpeg_major_version", "expected"),
+    [
+        pytest.param(False, None, None, False, id="not-installed"),
+        pytest.param(
+            True, OSError("libavcodec.so.61: cannot open shared object file"), None, False, id="import-fails"
+        ),
+        pytest.param(True, None, None, False, id="ffmpeg-missing"),
+        pytest.param(True, None, 7, True, id="available"),
+    ],
+)
+def test_is_torchcodec_available(monkeypatch, installed, import_error, ffmpeg_major_version, expected):
+    """Availability requires an installed torchcodec that also loaded its FFmpeg libraries."""
+
+    def find_spec(name, *args, **kwargs):
+        assert name == "torchcodec"
+        return object() if installed else None
+
+    def import_module(name, *args, **kwargs):
+        assert name == "torchcodec._core"
+        if import_error is not None:
+            raise import_error
+        return SimpleNamespace(ffmpeg_major_version=ffmpeg_major_version)
+
+    monkeypatch.setattr(
+        import_utils,
+        "importlib",
+        SimpleNamespace(util=SimpleNamespace(find_spec=find_spec), import_module=import_module),
+    )
+    assert is_torchcodec_available() is expected
