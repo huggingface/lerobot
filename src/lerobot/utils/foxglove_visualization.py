@@ -757,26 +757,39 @@ def serve_foxglove_dataset_playback(
             if ended:
                 server.broadcast_playback_state(PlaybackState(PlaybackStatus.Ended, cursor, speed, False, ""))
 
-    # Emit the first frame so channels are advertised (done before the loop starts, so emission stays
-    # single-threaded). Late-connecting clients re-receive frames once they seek/play.
-    emit_frame(0)
-    with lock:
-        state["last_idx"] = 0
-    server.broadcast_time(first_ns)
-    server.broadcast_playback_state(PlaybackState(PlaybackStatus.Paused, first_ns, 1.0, True, ""))
+    worker_error: Exception | None = None
 
-    thread = threading.Thread(target=playback_loop, name="foxglove-playback", daemon=True)
-    thread.start()
+    def run_playback() -> None:
+        nonlocal worker_error
+        try:
+            playback_loop()
+        except Exception as exc:
+            # Let the serving thread clean up the server and propagate the original traceback.
+            worker_error = exc
+            stop_event.set()
 
-    print(f"Foxglove server running. Connect the Foxglove app to ws://{host}:{port}")
-    print("Use the playback controls in Foxglove to play/pause and scrub the episode. Ctrl-C to exit.")
+    thread = threading.Thread(target=run_playback, name="foxglove-playback", daemon=True)
     try:
+        # Advertise the channels before starting the worker so frame reads stay single-threaded.
+        emit_frame(0)
+        with lock:
+            state["last_idx"] = 0
+        server.broadcast_time(first_ns)
+        server.broadcast_playback_state(PlaybackState(PlaybackStatus.Paused, first_ns, 1.0, True, ""))
+        thread.start()
+
+        print(f"Foxglove server running. Connect the Foxglove app to ws://{host}:{port}")
+        print("Use the playback controls in Foxglove to play/pause and scrub the episode. Ctrl-C to exit.")
         while not stop_event.is_set():
             time.sleep(0.5)
     except KeyboardInterrupt:
         print("Ctrl-C received. Exiting.")
     finally:
         stop_event.set()
-        thread.join(timeout=2.0)
+        if thread.is_alive():
+            thread.join(timeout=2.0)
         server.stop()
         channels.clear()
+
+    if worker_error is not None:
+        raise worker_error
