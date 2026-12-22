@@ -55,9 +55,9 @@ dataset = LeRobotDataset.create(
 )
 ```
 
-`create` stages files on local disk and uploads each sealed shard. `meta/info.json` is published last, so a reader never sees a dataset whose metadata claims shards that are not there yet. `LeRobotDataset.resume(repo_id, root=...)` continues after a crash: it drops orphan shards that no committed episode references, rolls back episode rows past `total_episodes`, and opens a new video shard instead of rewriting an MP4 that is already on GooseFS.
+`create` stages files on local disk and uploads each sealed shard. Metadata commits are written to immutable generation files under `meta/generations/` and published atomically via a no-replace rename of `meta/commits/{version:012d}.json`, then projected onto the standard LeRobot v3 `meta/*` paths (`meta/info.json` last) so local, FUSE, and Hub readers remain compatible.
 
-Metadata replacement keeps a sibling `.bak` and restores it when a rename does not land. That recovery is not an atomic overwrite. A crash between the delete and the rename can still leave a gap; `meta/info.json.bak` is the file to inspect in that case.
+`LeRobotDataset.resume(repo_id, root=...)` recovers from the highest committed manifest under `meta/commits/`, automatically repairs any interrupted v3 `meta/*` projection (without manual `.bak` restoration), drops orphan shards and uncommitted generations, and opens a new video shard instead of rewriting an MP4 that is already on GooseFS. `.lerobot_writing` is acquired with atomic create-if-absent, and monotonic commit versions fence stale writers with `GoosefsCommitConflictError`; pass `storage_options={"goosefs_strict_lock": "true"}` to reject lock takeover on `resume()`.
 
 ## Train
 

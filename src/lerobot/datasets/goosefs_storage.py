@@ -21,9 +21,12 @@ import contextlib
 import hashlib
 import io
 import itertools
+import json
 import logging
 import os
 import posixpath
+import shutil
+import socket
 import threading
 import time
 from collections.abc import Mapping
@@ -66,6 +69,12 @@ DEFAULT_META_SYNC_INTERVAL = 0
 WRITING_MARKER_REL_PATH = ".lerobot_writing"
 INFO_REL_PATH = "meta/info.json"
 INFO_BAK_REL_PATH = "meta/info.json.bak"
+STATS_REL_PATH = "meta/stats.json"
+TASKS_REL_PATH = "meta/tasks.parquet"
+COMMITS_REL_DIR = "meta/commits"
+GENERATIONS_REL_DIR = "meta/generations"
+COMMIT_PROTOCOL_VERSION = 1
+DEFAULT_RETAINED_GENERATIONS = 3
 TMP_PREFIX = ".lerobot.tmp."
 
 _KNOWN_STORAGE_OPTION_KEYS = frozenset(
@@ -85,6 +94,7 @@ _KNOWN_STORAGE_OPTION_KEYS = frozenset(
         "goosefs_meta_sync_interval",
         "goosefs_staging_dir",
         "goosefs_keep_staging",
+        "goosefs_strict_lock",
     }
 )
 
@@ -259,7 +269,8 @@ class GoosefsStorageConfig:
       ``storage_options`` > ``GOOSEFS_*`` env > ``goosefs-site.properties`` > default
       (explicitly forwarded on every ``create_file`` call in ``GoosefsSdkAdapter``).
     - LeRobot extension parameters (``backend``, ``upload_workers``, ``upload_max_pending``,
-      ``upload_chunk_size``, ``meta_sync_interval``, ``staging_dir``, ``keep_staging``):
+      ``upload_chunk_size``, ``meta_sync_interval``, ``staging_dir``, ``keep_staging``,
+      ``strict_lock``):
       ``storage_options`` > ``GOOSEFS_*`` env > default.
     """
 
@@ -281,6 +292,7 @@ class GoosefsStorageConfig:
     meta_sync_interval: int = DEFAULT_META_SYNC_INTERVAL
     staging_dir: str | None = None
     keep_staging: bool = False
+    strict_lock: bool = False
 
     @property
     def base_path(self) -> str:
@@ -462,6 +474,9 @@ class GoosefsStorageConfig:
         raw_keep = opts.get("goosefs_keep_staging") or os.environ.get("GOOSEFS_KEEP_STAGING")
         keep_staging = _parse_bool(raw_keep) if raw_keep is not None else False
 
+        raw_strict_lock = opts.get("goosefs_strict_lock") or os.environ.get("GOOSEFS_STRICT_LOCK")
+        strict_lock = _parse_bool(raw_strict_lock) if raw_strict_lock is not None else False
+
         normalized_root_uri = StorageLocation.parse(raw_uri).uri
 
         return cls(
@@ -483,6 +498,7 @@ class GoosefsStorageConfig:
             meta_sync_interval=meta_sync_interval,
             staging_dir=resolved_staging,
             keep_staging=keep_staging,
+            strict_lock=strict_lock,
         )
 
     def to_sdk_properties(self) -> dict[str, str]:
@@ -567,6 +583,10 @@ class RemoteDatasetStore(Protocol):
         atomic: bool = True,
     ) -> int: ...
 
+    def put_bytes_if_not_exists(self, data: bytes, rel_path: str) -> int:
+        """Atomically publish ``data`` at ``rel_path`` only if absent, else raise ``FileExistsError``."""
+        ...
+
     def get_file(self, rel_path: str, local_path: Path) -> Path: ...
 
     def read_bytes(self, rel_path: str) -> bytes: ...
@@ -598,16 +618,42 @@ def _maybe_enable_sdk_tracing() -> None:
         _tracing_initialized = True
 
 
+def _is_already_exists_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` indicates a GooseFS / OpenDAL create-if-absent conflict."""
+    if isinstance(exc, FileExistsError):
+        return True
+    if _goosefs_available:
+        import goosefs as _goosefs
+
+        exc_mod = getattr(_goosefs, "exceptions", _goosefs)
+        already_exists_cls = getattr(exc_mod, "AlreadyExists", None)
+        if (
+            isinstance(already_exists_cls, type)
+            and issubclass(already_exists_cls, BaseException)
+            and isinstance(exc, already_exists_cls)
+        ):
+            return True
+    name = type(exc).__name__
+    msg = str(exc)
+    return (
+        "AlreadyExists" in name
+        or "ConditionNotMatch" in name
+        or "AlreadyExists" in msg
+        or "ConditionNotMatch" in msg
+    )
+
+
 class GoosefsSdkAdapter:
     """Default GooseFS backend powered directly by ``goosefs`` PyO3 (``goosefs-sdk``).
 
     - Immutable shards (Parquet/MP4) stream straight to their final path via ``create_file``
       (zero UFS copy+delete rename overhead under ``CACHE_THROUGH``).
     - ``FileWriter.__exit__`` automatically invokes ``cancel()`` on exception.
-    - Small mutable metadata files publish via temp + rename. This is best-effort recovery,
-      not an atomic overwrite: a sibling ``.bak`` is kept for every replaced metadata file and
-      restored only when the destination is absent after a failed rename. A crash between
-      delete and rename, or a concurrent writer, can still leave a gap.
+    - Authoritative metadata commits and writer locks use ``put_bytes_if_not_exists``
+      (write sibling temp -> ``complete_file`` -> Master atomic no-replace ``rename``).
+    - Standard v3 projection updates (``overwrite=True, atomic=True``) keep a sibling ``.bak``
+      for best-effort exception recovery; readers and ``resume()`` rely on ``meta/commits/``
+      so a hard crash during v3 view projection never loses committed state.
     - Fork-safe & pickleable: lazily initializes one ``Goosefs`` client per PID.
     """
 
@@ -743,14 +789,16 @@ class GoosefsSdkAdapter:
             grouped = fs.list_status_grouped(target, recursive=True)
             for statuses in grouped.values():
                 for st in statuses:
-                    if not _status_flag(st, "folder", "is_folder"):
+                    if not _status_flag(st, "folder", "is_folder") and _status_flag(
+                        st, "completed", "is_completed", default=True
+                    ):
                         files.append(self._to_rel_path(st.path))
         else:
             for st in fs.list_status(target):
                 if _status_flag(st, "folder", "is_folder"):
                     if recursive:
                         files.extend(self.list_files(self._to_rel_path(st.path), recursive=True))
-                else:
+                elif _status_flag(st, "completed", "is_completed", default=True):
                     files.append(self._to_rel_path(st.path))
         return sorted(files)
 
@@ -924,6 +972,31 @@ class GoosefsSdkAdapter:
             fs.delete(dst, unchecked=True)
         return self._write_bytes_direct(fs, data, dst)
 
+    def put_bytes_if_not_exists(self, data: bytes, rel_path: str) -> int:
+        """Atomically publish ``data`` at ``rel_path`` only if absent.
+
+        Writes to a sibling temp file, completes it, then executes GooseFS Master's atomic
+        no-replace ``rename(tmp, dst)``. Exactly one concurrent caller can win the destination,
+        and readers never observe an incomplete file.
+        """
+        fs = self._get_client()
+        clean_rel = normalize_rel_path(rel_path)
+        dst = self._full_path(clean_rel)
+        self._ensure_parent_dir(fs, dst)
+
+        tmp = self._temp_sibling_path(dst)
+        written = self._write_bytes_direct(fs, data, tmp)
+        try:
+            fs.rename(tmp, dst)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                if fs.exists(tmp):
+                    fs.delete(tmp, unchecked=True)
+            if _is_already_exists_error(exc):
+                raise FileExistsError(f"Remote GooseFS file already exists: {clean_rel}") from exc
+            raise
+        return written
+
     def _read_all_full(self, fs: Any, full_path: str) -> bytes:
         with fs.open_file(full_path) as reader:
             return bytes(reader.read())
@@ -990,6 +1063,10 @@ class GoosefsSdkAdapter:
             if basename.startswith(TMP_PREFIX) or basename.endswith(".bak"):
                 continue
             sub_rel = rel[len(strip_prefix) :] if strip_prefix and rel.startswith(strip_prefix) else rel
+            if prefix_clean == "meta" and (
+                sub_rel.startswith("commits/") or sub_rel.startswith("generations/")
+            ):
+                continue
             dest = local_dir / sub_rel
             downloaded.append(self.get_file(rel, dest))
         return downloaded
@@ -1107,6 +1184,28 @@ class GoosefsOpenDalAdapter:
         op.write(clean, data)
         return len(data)
 
+    def put_bytes_if_not_exists(self, data: bytes, rel_path: str) -> int:
+        op = self._get_op()
+        clean = normalize_rel_path(rel_path)
+        cap = op.capability() if hasattr(op, "capability") else None
+        if cap is not None and not getattr(cap, "write_with_if_not_exists", False):
+            raise NotImplementedError(
+                "GoosefsOpenDalAdapter requires an opendal build with write_with_if_not_exists "
+                "support for atomic create-if-absent commits; use goosefs_backend='sdk'."
+            )
+        try:
+            op.write(clean, data, if_not_exists=True)
+        except TypeError as exc:
+            raise NotImplementedError(
+                "Installed opendal Python binding does not support write(..., if_not_exists=True); "
+                "use goosefs_backend='sdk' for atomic commits."
+            ) from exc
+        except Exception as exc:
+            if _is_already_exists_error(exc):
+                raise FileExistsError(f"Remote GooseFS file already exists: {clean}") from exc
+            raise
+        return len(data)
+
     def get_file(self, rel_path: str, local_path: Path) -> Path:
         op = self._get_op()
         clean = normalize_rel_path(rel_path)
@@ -1160,6 +1259,10 @@ class GoosefsOpenDalAdapter:
             if basename.startswith(TMP_PREFIX) or basename.endswith(".bak"):
                 continue
             sub_rel = rel[len(strip_prefix) :] if strip_prefix and rel.startswith(strip_prefix) else rel
+            if prefix_clean == "meta" and (
+                sub_rel.startswith("commits/") or sub_rel.startswith("generations/")
+            ):
+                continue
             dest = local_dir / sub_rel
             downloaded.append(self.get_file(rel, dest))
         return downloaded
@@ -1168,6 +1271,366 @@ class GoosefsOpenDalAdapter:
         with self._lock:
             self._op = None
             self._op_pid = None
+
+
+class GoosefsCommitConflictError(FileExistsError):
+    """Raised when a GooseFS metadata commit loses an atomic version-number or lock race."""
+
+
+@dataclass(frozen=True)
+class GoosefsCommitManifest:
+    """Immutable commit record published atomically under ``meta/commits/{version:012d}.json``.
+
+    Every entry in ``files`` maps a canonical LeRobot v3 relative path (e.g. ``meta/info.json``,
+    ``meta/episodes/chunk-000/file-000.parquet``) to an immutable remote path that was completed
+    before this manifest was renamed into place.
+    """
+
+    version: int
+    parent_version: int
+    session_id: str
+    committed_at: float
+    total_episodes: int
+    total_frames: int
+    files: dict[str, str]
+    protocol_version: int = COMMIT_PROTOCOL_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "protocol_version": self.protocol_version,
+            "version": self.version,
+            "parent_version": self.parent_version,
+            "session_id": self.session_id,
+            "committed_at": self.committed_at,
+            "total_episodes": self.total_episodes,
+            "total_frames": self.total_frames,
+            "files": dict(sorted(self.files.items())),
+        }
+
+    def to_bytes(self) -> bytes:
+        return json.dumps(self.to_dict(), indent=2, sort_keys=True).encode("utf-8")
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> GoosefsCommitManifest:
+        raw = json.loads(data.decode("utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid GooseFS commit manifest: expected JSON object")
+        proto = int(raw.get("protocol_version", 0))
+        if proto != COMMIT_PROTOCOL_VERSION:
+            raise ValueError(
+                f"Unsupported GooseFS commit protocol_version={proto}; expected {COMMIT_PROTOCOL_VERSION}"
+            )
+        files_raw = raw.get("files")
+        if not isinstance(files_raw, dict) or INFO_REL_PATH not in files_raw:
+            raise ValueError(f"Invalid GooseFS commit manifest: missing {INFO_REL_PATH!r} in files")
+        return cls(
+            version=int(raw["version"]),
+            parent_version=int(raw.get("parent_version", 0)),
+            session_id=str(raw.get("session_id", "")),
+            committed_at=float(raw.get("committed_at", 0.0)),
+            total_episodes=int(raw.get("total_episodes", 0)),
+            total_frames=int(raw.get("total_frames", 0)),
+            files={normalize_rel_path(str(k)): normalize_rel_path(str(v)) for k, v in files_raw.items()},
+            protocol_version=proto,
+        )
+
+
+def commit_rel_path(version: int) -> str:
+    """Return the canonical remote relative path for commit ``version``."""
+    if version <= 0:
+        raise ValueError(f"Commit version must be positive, got {version}")
+    return f"{COMMITS_REL_DIR}/{version:012d}.json"
+
+
+def generation_rel_dir(version: int, session_id: str) -> str:
+    """Return the session-scoped immutable generation directory for ``(version, session_id)``."""
+    if version <= 0:
+        raise ValueError(f"Generation version must be positive, got {version}")
+    clean_sid = "".join(ch for ch in session_id if ch.isalnum() or ch in ("-", "_"))[:16] or "session"
+    return f"{GENERATIONS_REL_DIR}/{version:012d}-{clean_sid}"
+
+
+def parse_commit_version(rel_path: str) -> int | None:
+    """Extract the integer commit version from a path under ``meta/commits/``, else ``None``."""
+    clean = normalize_rel_path(rel_path)
+    prefix = f"{COMMITS_REL_DIR}/"
+    if not clean.startswith(prefix):
+        return None
+    name = clean[len(prefix) :]
+    if "/" in name or not name.endswith(".json"):
+        return None
+    stem = name[: -len(".json")]
+    if not stem.isdigit():
+        return None
+    version = int(stem)
+    return version if version > 0 else None
+
+
+def find_latest_commit(store: RemoteDatasetStore) -> GoosefsCommitManifest | None:
+    """Return the highest committed :class:`GoosefsCommitManifest`, or ``None`` for legacy datasets."""
+    commit_entries: list[tuple[int, str]] = []
+    for rel in store.list_files(COMMITS_REL_DIR, recursive=False):
+        ver = parse_commit_version(rel)
+        if ver is not None:
+            commit_entries.append((ver, rel))
+    if not commit_entries:
+        return None
+    commit_entries.sort(key=lambda item: item[0], reverse=True)
+    _, latest_rel = commit_entries[0]
+    return GoosefsCommitManifest.from_bytes(store.read_bytes(latest_rel))
+
+
+def materialize_committed_metadata(
+    store: RemoteDatasetStore,
+    local_root: Path,
+    *,
+    latest_commit: GoosefsCommitManifest | None = None,
+) -> GoosefsCommitManifest | None:
+    """Download authoritative committed metadata into ``local_root / 'meta'``.
+
+    Prefers the highest commit manifest under ``meta/commits/``. Falls back to standard legacy
+    ``meta/info.json`` + ``pull_directory('meta', ...)`` when no commit log exists yet.
+    """
+    manifest = latest_commit if latest_commit is not None else find_latest_commit(store)
+    meta_local = local_root / "meta"
+    if manifest is not None:
+        if meta_local.exists():
+            shutil.rmtree(meta_local)
+        meta_local.mkdir(parents=True, exist_ok=True)
+        for canonical_rel, remote_rel in sorted(manifest.files.items()):
+            store.get_file(remote_rel, local_root / canonical_rel)
+        return manifest
+
+    if not store.exists(INFO_REL_PATH):
+        if store.exists(INFO_BAK_REL_PATH):
+            raise FileNotFoundError(
+                f"GooseFS dataset at {store.root_uri} is missing {INFO_REL_PATH}, but "
+                f"{INFO_BAK_REL_PATH} exists (previous finalize likely crashed mid-swap). "
+                f"Inspect and restore {INFO_BAK_REL_PATH} to {INFO_REL_PATH} before resuming."
+            )
+        raise FileNotFoundError(f"GooseFS dataset metadata not found at {store.root_uri}/{INFO_REL_PATH}")
+
+    if meta_local.exists():
+        shutil.rmtree(meta_local)
+    store.pull_directory("meta", meta_local)
+    return None
+
+
+def read_writer_lock(store: RemoteDatasetStore) -> dict[str, Any] | None:
+    """Read the remote ``.lerobot_writing`` lock payload, or ``None`` if absent/unreadable."""
+    if not store.exists(WRITING_MARKER_REL_PATH):
+        return None
+    try:
+        raw = json.loads(store.read_bytes(WRITING_MARKER_REL_PATH).decode("utf-8"))
+        return raw if isinstance(raw, dict) else {"raw": raw}
+    except Exception as exc:
+        logger.warning(
+            "Existing writer lock %s at %s could not be read (%s); treating as incomplete/stale.",
+            WRITING_MARKER_REL_PATH,
+            store.root_uri,
+            exc,
+        )
+        return {"unreadable": True, "error": str(exc)}
+
+
+def acquire_writer_lock(
+    store: RemoteDatasetStore,
+    *,
+    session_id: str,
+    base_version: int,
+    allow_takeover: bool,
+) -> bool:
+    """Atomically acquire ``.lerobot_writing`` via ``put_bytes_if_not_exists``.
+
+    Returns ``True`` if a stale lock existed and was taken over, ``False`` on clean acquisition.
+    """
+    payload = json.dumps(
+        {
+            "session_id": session_id,
+            "base_version": base_version,
+            "host": socket.gethostname(),
+            "pid": os.getpid(),
+            "started_at": time.time(),
+        }
+    ).encode("utf-8")
+
+    try:
+        store.put_bytes_if_not_exists(payload, WRITING_MARKER_REL_PATH)
+        return False
+    except FileExistsError:
+        existing = read_writer_lock(store)
+        if not allow_takeover:
+            raise FileExistsError(
+                f"GooseFS dataset at {store.root_uri} already has an active writer lock "
+                f"({WRITING_MARKER_REL_PATH}: {existing}). Wait for the active writer to finish, "
+                "or resume without goosefs_strict_lock=true to take over a crashed session."
+            ) from None
+
+        logger.warning(
+            "Taking over existing %s lock at %s (previous owner: %s); "
+            "cleaning residual temporary metadata files and uncommitted orphan shards.",
+            WRITING_MARKER_REL_PATH,
+            store.root_uri,
+            existing,
+        )
+        store.delete(WRITING_MARKER_REL_PATH)
+        try:
+            store.put_bytes_if_not_exists(payload, WRITING_MARKER_REL_PATH)
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"Concurrent writer raced to acquire {WRITING_MARKER_REL_PATH} at {store.root_uri}."
+            ) from exc
+        return True
+
+
+def verify_writer_lock(store: RemoteDatasetStore, *, session_id: str) -> None:
+    """Verify this session still owns ``.lerobot_writing``; raise on lock loss."""
+    lock = read_writer_lock(store)
+    if lock is None or lock.get("session_id") != session_id:
+        raise GoosefsCommitConflictError(
+            f"Lost GooseFS writer lock at {store.root_uri} (expected session_id={session_id!r}, "
+            f"found {lock!r}). Another writer took over this dataset."
+        )
+
+
+def release_writer_lock(store: RemoteDatasetStore, *, session_id: str) -> None:
+    """Release ``.lerobot_writing`` only if it is still owned by ``session_id``."""
+    lock = read_writer_lock(store)
+    if lock is not None and lock.get("session_id") == session_id:
+        with contextlib.suppress(Exception):
+            store.delete(WRITING_MARKER_REL_PATH)
+
+
+def project_v3_metadata_view(
+    store: RemoteDatasetStore,
+    local_root: Path,
+    manifest: GoosefsCommitManifest,
+    *,
+    session_id: str | None = None,
+) -> bool:
+    """Project a committed manifest onto standard LeRobot v3 ``meta/*`` paths.
+
+    Runs only after ``meta/commits/{version:012d}.json`` is durably committed and verifies
+    that ``manifest`` is still the latest commit so a stale writer never overwrites a newer
+    v3 view. ``meta/info.json`` is always published last.
+    """
+    latest = find_latest_commit(store)
+    if latest is None or latest.version != manifest.version or latest.session_id != manifest.session_id:
+        logger.warning(
+            "Skipping v3 metadata projection for commit v%d at %s; remote head is already v%s.",
+            manifest.version,
+            store.root_uri,
+            latest.version if latest is not None else None,
+        )
+        return False
+    if session_id is not None:
+        lock = read_writer_lock(store)
+        if lock is not None and lock.get("session_id") != session_id:
+            logger.warning(
+                "Skipping v3 metadata projection for commit v%d at %s; writer lock is now owned by %s.",
+                manifest.version,
+                store.root_uri,
+                lock.get("session_id"),
+            )
+            return False
+
+    # 1. Project any episode shards stored in a generation copy or missing at canonical path
+    for canonical_rel, remote_rel in sorted(manifest.files.items()):
+        if not canonical_rel.startswith("meta/episodes/"):
+            continue
+        local_ep = local_root / canonical_rel
+        if not local_ep.is_file():
+            continue
+        if remote_rel != canonical_rel or not store.exists(canonical_rel):
+            store.put_file(local_ep, canonical_rel, overwrite=True, atomic=True)
+
+    # 2. Project meta/tasks.parquet
+    if TASKS_REL_PATH in manifest.files:
+        tasks_local = local_root / TASKS_REL_PATH
+        if tasks_local.is_file():
+            store.put_file(tasks_local, TASKS_REL_PATH, overwrite=True, atomic=True)
+
+    # 3. Project meta/stats.json
+    if STATS_REL_PATH in manifest.files:
+        stats_local = local_root / STATS_REL_PATH
+        if stats_local.is_file():
+            store.put_file(stats_local, STATS_REL_PATH, overwrite=True, atomic=True)
+
+    # 4. Project meta/info.json VERY LAST
+    if INFO_REL_PATH in manifest.files:
+        info_local = local_root / INFO_REL_PATH
+        if info_local.is_file():
+            store.put_file(info_local, INFO_REL_PATH, overwrite=True, atomic=True)
+
+    # 5. Remove any leftover .bak files under meta/ now that standard v3 view is aligned
+    stale_baks = [
+        rel for rel in store.list_files("meta", recursive=False) if posixpath.basename(rel).endswith(".bak")
+    ]
+    if stale_baks:
+        with contextlib.suppress(Exception):
+            store.batch_delete(stale_baks)
+    return True
+
+
+def prune_old_generations(
+    store: RemoteDatasetStore,
+    *,
+    latest_version: int,
+    keep_versions: int = DEFAULT_RETAINED_GENERATIONS,
+) -> list[str]:
+    """Prune unreferenced/old generation artifacts while preserving all ``meta/commits/*.json`` files.
+
+    Commit manifests under ``meta/commits/`` are kept permanently so commit version numbers stay
+    strictly monotonic and stale writers remain fenced forever.
+    """
+    if keep_versions <= 0:
+        raise ValueError(f"keep_versions must be positive, got {keep_versions}")
+
+    commit_entries: list[tuple[int, str]] = []
+    for rel in store.list_files(COMMITS_REL_DIR, recursive=False):
+        ver = parse_commit_version(rel)
+        if ver is not None and ver <= latest_version:
+            commit_entries.append((ver, rel))
+    commit_entries.sort(key=lambda item: item[0], reverse=True)
+
+    retained_remote_paths: set[str] = set()
+    for _, commit_rel in commit_entries[:keep_versions]:
+        with contextlib.suppress(Exception):
+            manifest = GoosefsCommitManifest.from_bytes(store.read_bytes(commit_rel))
+            retained_remote_paths.update(manifest.files.values())
+
+    gen_files = store.list_files(GENERATIONS_REL_DIR, recursive=True)
+    if not gen_files:
+        return []
+
+    files_by_gen_dir: dict[str, list[str]] = {}
+    prefix = f"{GENERATIONS_REL_DIR}/"
+    for rel in gen_files:
+        if not rel.startswith(prefix):
+            continue
+        sub = rel[len(prefix) :]
+        gen_name = sub.split("/", 1)[0]
+        gen_dir = f"{GENERATIONS_REL_DIR}/{gen_name}"
+        files_by_gen_dir.setdefault(gen_dir, []).append(rel)
+
+    pruned: list[str] = []
+    partial_deletes: list[str] = []
+    for gen_dir, members in sorted(files_by_gen_dir.items()):
+        stale = [rel for rel in members if rel not in retained_remote_paths]
+        if not stale:
+            continue
+        if len(stale) == len(members):
+            with contextlib.suppress(Exception):
+                store.delete(gen_dir, recursive=True)
+                pruned.extend(stale)
+        else:
+            partial_deletes.extend(stale)
+
+    if partial_deletes:
+        with contextlib.suppress(Exception):
+            store.batch_delete(partial_deletes)
+            pruned.extend(partial_deletes)
+    return pruned
 
 
 def create_remote_dataset_store(

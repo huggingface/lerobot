@@ -18,9 +18,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import types
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -31,21 +33,27 @@ import pytest
 from lerobot.configs import DatasetConfig, DatasetRecordConfig
 from lerobot.datasets import (
     ExternalVideoReference,
+    GoosefsCommitConflictError,
     GoosefsDistributedWriter,
     GoosefsFsspecFileSystem,
+    GoosefsOpenDalAdapter,
     GoosefsSdkAdapter,
     GoosefsStorageConfig,
     LeRobotDataset,
     RemoteShardUploader,
 )
 from lerobot.datasets.goosefs_storage import (
+    COMMITS_REL_DIR,
+    GENERATIONS_REL_DIR,
     INFO_BAK_REL_PATH,
     INFO_REL_PATH,
     WRITING_MARKER_REL_PATH,
+    find_latest_commit,
     normalize_rel_path,
     parse_space_size,
 )
 from lerobot.datasets.lance_utils import _METADATA_ROUTING_OPTIONS
+from lerobot.datasets.storage import localize_goosefs_metadata
 from lerobot.datasets.streaming_sidecar import streaming_data_root
 from lerobot.streaming import LocationKind, StorageLocation, parse_goosefs_uri
 
@@ -143,6 +151,21 @@ class FakeRemoteDatasetStore:
         self.put_history.append(clean)
         return len(data)
 
+    def put_bytes_if_not_exists(self, data: bytes, rel_path: str) -> int:
+        clean = normalize_rel_path(rel_path)
+        if clean in self._fail_on:
+            raise OSError(f"Injected upload failure for {clean}")
+        dst = self._resolve(clean)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.parent / f".lerobot.tmp.{uuid.uuid4().hex}.{dst.name}"
+        tmp.write_bytes(data)
+        try:
+            os.link(tmp, dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.put_history.append(clean)
+        return len(data)
+
     def get_file(self, rel_path: str, local_path: Path) -> Path:
         src = self._resolve(rel_path)
         if not src.is_file():
@@ -192,6 +215,8 @@ class FakeRemoteDatasetStore:
             if name.startswith(".lerobot.tmp.") or name.endswith(".bak"):
                 continue
             sub = rel[len(strip_prefix) :] if strip_prefix and rel.startswith(strip_prefix) else rel
+            if clean == "meta" and (sub.startswith("commits/") or sub.startswith("generations/")):
+                continue
             out.append(self.get_file(rel, local_dir / sub))
         return out
 
@@ -1491,8 +1516,452 @@ def test_distributed_writer_reference_video_mode(tmp_path: Path) -> None:
     info = dist.commit(cleanup_staging=True)
     assert info.video_mode == "reference"
     assert store.list_files("videos") == []
+    assert find_latest_commit(store) is not None
 
     reloaded = LeRobotDataset("test/dist_ref", root=remote_dir, video_backend="pyav")
     assert reloaded.num_episodes == 2
     assert len(reloaded) == 10
     assert reloaded[7]["observation.images.cam_high"].shape == (3, 48, 64)
+
+
+# ── 8. Atomic Commit Protocol, Crash Self-Healing & Concurrent-Writer Fencing ─
+
+
+def test_goosefs_commit_protocol_recovers_mid_v3_projection_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Crash after meta/commits/N.json while swapping meta/info.json must recover automatically."""
+    remote_dir = tmp_path / "remote_heal"
+    uri = "gfs://10.0.0.1:9200/datasets/heal_ds"
+    cfg1 = GoosefsStorageConfig.from_uri(
+        uri, storage_options={"goosefs_staging_dir": str(tmp_path / "staging_1")}
+    )
+    store1 = FakeRemoteDatasetStore(remote_dir, cfg1)
+
+    ds1 = LeRobotDataset.create(
+        repo_id="test/heal_ds",
+        fps=10,
+        features=_tabular_features(),
+        root=uri,
+        use_videos=False,
+        _remote_store=store1,
+    )
+    for ep in range(2):
+        for _ in range(3):
+            ds1.add_frame(
+                {
+                    "observation.state": np.full((4,), float(ep), dtype=np.float32),
+                    "action": np.full((4,), float(ep), dtype=np.float32),
+                    "task": "t0",
+                }
+            )
+        ds1.save_episode()
+    ds1.finalize()
+
+    latest = find_latest_commit(store1)
+    assert latest is not None
+    assert latest.version == 1
+    assert latest.total_episodes == 2
+
+    # Simulate hard crash right between delete(meta/info.json) and rename(tmp, meta/info.json),
+    # plus a leftover .bak and an aborted future generation directory.
+    store1.put_bytes(b'{"total_episodes": 0}', INFO_BAK_REL_PATH, overwrite=True)
+    store1.delete(INFO_REL_PATH)
+    store1.put_bytes(b'{"session_id": "dead"}', WRITING_MARKER_REL_PATH, overwrite=True)
+    store1.put_bytes(b"{}", f"{GENERATIONS_REL_DIR}/000000000002-aborted/info.json", overwrite=True)
+
+    # 1. Read-only localize_goosefs_metadata still succeeds cleanly via meta/commits/000000000001.json
+    monkeypatch.setattr(
+        "lerobot.datasets.goosefs_storage.create_remote_dataset_store",
+        lambda *a, **kw: FakeRemoteDatasetStore(remote_dir, cfg1),
+    )
+    monkeypatch.setattr("lerobot.utils.constants.HF_LEROBOT_HOME", tmp_path / "cache_home")
+    localized = localize_goosefs_metadata(uri)
+    assert json.loads((localized / INFO_REL_PATH).read_text(encoding="utf-8"))["total_episodes"] == 2
+
+    # 2. Resume automatically repairs standard meta/info.json, removes .bak, and prunes aborted generation
+    cfg2 = GoosefsStorageConfig.from_uri(
+        uri, storage_options={"goosefs_staging_dir": str(tmp_path / "staging_2")}
+    )
+    store2 = FakeRemoteDatasetStore(remote_dir, cfg2)
+    ds2 = LeRobotDataset.resume(repo_id="test/heal_ds", root=uri, _remote_store=store2)
+    assert store2.exists(INFO_REL_PATH)
+    assert not store2.exists(INFO_BAK_REL_PATH)
+    assert not store2.exists(f"{GENERATIONS_REL_DIR}/000000000002-aborted/info.json")
+
+    for _ in range(3):
+        ds2.add_frame(
+            {
+                "observation.state": np.full((4,), 2.0, dtype=np.float32),
+                "action": np.full((4,), 2.0, dtype=np.float32),
+                "task": "t1",
+            }
+        )
+    ds2.save_episode()
+    ds2.finalize()
+
+    latest2 = find_latest_commit(store2)
+    assert latest2 is not None
+    assert latest2.version == 2
+    assert latest2.total_episodes == 3
+
+    # 3. localize_goosefs_metadata detects version 1 -> 2 automatically even with force_cache_sync=False
+    localized2 = localize_goosefs_metadata(uri, force_cache_sync=False)
+    assert json.loads((localized2 / INFO_REL_PATH).read_text(encoding="utf-8"))["total_episodes"] == 3
+
+
+def test_goosefs_concurrent_create_and_stale_writer_fencing(tmp_path: Path) -> None:
+    """Verify exclusive create lock, strict_lock on resume, and commit-version fencing for stale writers."""
+    remote_dir = tmp_path / "remote_fence"
+    uri = "gfs://10.0.0.1:9200/datasets/fence_ds"
+
+    cfg_a = GoosefsStorageConfig.from_uri(
+        uri,
+        storage_options={
+            "goosefs_staging_dir": str(tmp_path / "staging_a"),
+            "goosefs_meta_sync_interval": "1",
+        },
+    )
+    store_a = FakeRemoteDatasetStore(remote_dir, cfg_a)
+    ds_a = LeRobotDataset.create(
+        repo_id="test/fence_ds",
+        fps=10,
+        features=_tabular_features(),
+        root=uri,
+        use_videos=False,
+        _remote_store=store_a,
+    )
+
+    # Second concurrent create() on the same empty URI must fail immediately on .lerobot_writing lock
+    cfg_dup = GoosefsStorageConfig.from_uri(
+        uri, storage_options={"goosefs_staging_dir": str(tmp_path / "staging_dup")}
+    )
+    with pytest.raises(FileExistsError, match="active writer lock"):
+        LeRobotDataset.create(
+            repo_id="test/fence_ds",
+            fps=10,
+            features=_tabular_features(),
+            root=uri,
+            use_videos=False,
+            _remote_store=FakeRemoteDatasetStore(remote_dir, cfg_dup),
+        )
+
+    # Writer A checkpoints episode 0 (commits v1) and then stalls without finalizing
+    for _ in range(3):
+        ds_a.add_frame(
+            {
+                "observation.state": np.zeros((4,), dtype=np.float32),
+                "action": np.zeros((4,), dtype=np.float32),
+                "task": "from_a",
+            }
+        )
+    ds_a.save_episode()
+    assert find_latest_commit(store_a).version == 1  # type: ignore[union-attr]
+
+    # With goosefs_strict_lock=true, resume() refuses to take over the existing lock
+    cfg_strict = GoosefsStorageConfig.from_uri(
+        uri,
+        storage_options={
+            "goosefs_staging_dir": str(tmp_path / "staging_strict"),
+            "goosefs_strict_lock": "true",
+        },
+    )
+    with pytest.raises(FileExistsError, match="active writer lock"):
+        LeRobotDataset.resume(
+            repo_id="test/fence_ds",
+            root=uri,
+            _remote_store=FakeRemoteDatasetStore(remote_dir, cfg_strict),
+        )
+
+    # Writer B resumes (taking over lock), appends episode 1, and commits v2
+    cfg_b = GoosefsStorageConfig.from_uri(
+        uri, storage_options={"goosefs_staging_dir": str(tmp_path / "staging_b")}
+    )
+    store_b = FakeRemoteDatasetStore(remote_dir, cfg_b)
+    ds_b = LeRobotDataset.resume(repo_id="test/fence_ds", root=uri, _remote_store=store_b)
+    for _ in range(3):
+        ds_b.add_frame(
+            {
+                "observation.state": np.ones((4,), dtype=np.float32),
+                "action": np.ones((4,), dtype=np.float32),
+                "task": "from_b",
+            }
+        )
+    ds_b.save_episode()
+
+    # While Writer B still holds the lock, stale Writer A wakes up and tries to finalize -> fenced!
+    b_lock_before = store_b.read_bytes(WRITING_MARKER_REL_PATH)
+    with pytest.raises(GoosefsCommitConflictError):
+        ds_a.finalize()
+    # Writer B's lock must NOT have been deleted by stale Writer A
+    assert store_b.read_bytes(WRITING_MARKER_REL_PATH) == b_lock_before
+
+    # Writer B finalizes cleanly (commits v2)
+    ds_b.finalize()
+    assert not store_b.exists(WRITING_MARKER_REL_PATH)
+    latest = find_latest_commit(store_b)
+    assert latest is not None
+    assert latest.version == 2
+    assert latest.total_episodes == 2
+
+    # Even if lock check were bypassed (e.g. Writer A raced directly on commit v2),
+    # version-number CAS on meta/commits/000000000002.json still rejects Writer A cleanly.
+    ds_a.meta._writing_session_id = None
+    ds_a.meta._finalized = False
+    with pytest.raises(GoosefsCommitConflictError, match="000000000002.json"):
+        ds_a.meta.sync_to_remote(publish_info=True, clear_marker=False)
+
+    reloaded = LeRobotDataset("test/fence_ds", root=remote_dir)
+    assert reloaded.num_episodes == 2
+    assert reloaded[3]["task"] == "from_b"
+
+
+def test_goosefs_legacy_dataset_upgrade_and_generation_pruning(tmp_path: Path) -> None:
+    """Legacy datasets without meta/commits/ read cleanly, upgrade on resume, and prune old generations."""
+    remote_dir = tmp_path / "remote_legacy"
+    uri = "gfs://10.0.0.1:9200/datasets/legacy_ds"
+    cfg1 = GoosefsStorageConfig.from_uri(
+        uri, storage_options={"goosefs_staging_dir": str(tmp_path / "staging_1")}
+    )
+    store1 = FakeRemoteDatasetStore(remote_dir, cfg1)
+    ds1 = LeRobotDataset.create(
+        repo_id="test/legacy_ds",
+        fps=10,
+        features=_tabular_features(),
+        root=uri,
+        use_videos=False,
+        _remote_store=store1,
+    )
+    for _ in range(3):
+        ds1.add_frame(
+            {
+                "observation.state": np.zeros((4,), dtype=np.float32),
+                "action": np.zeros((4,), dtype=np.float32),
+                "task": "legacy_task",
+            }
+        )
+    ds1.save_episode()
+    ds1.finalize()
+
+    # Strip commits/ and generations/ to emulate a legacy pre-protocol GooseFS dataset
+    store1.delete(COMMITS_REL_DIR, recursive=True)
+    store1.delete(GENERATIONS_REL_DIR, recursive=True)
+    assert find_latest_commit(store1) is None
+
+    # Resume with meta_sync_interval=1 across 5 episodes -> creates commits v1..v6, prunes old generations
+    cfg2 = GoosefsStorageConfig.from_uri(
+        uri,
+        storage_options={
+            "goosefs_staging_dir": str(tmp_path / "staging_2"),
+            "goosefs_meta_sync_interval": "1",
+        },
+    )
+    store2 = FakeRemoteDatasetStore(remote_dir, cfg2)
+    ds2 = LeRobotDataset.resume(repo_id="test/legacy_ds", root=uri, _remote_store=store2)
+    for ep in range(1, 6):
+        for _ in range(2):
+            ds2.add_frame(
+                {
+                    "observation.state": np.full((4,), float(ep), dtype=np.float32),
+                    "action": np.full((4,), float(ep), dtype=np.float32),
+                    "task": f"task_{ep}",
+                }
+            )
+        ds2.save_episode()
+    ds2.finalize()
+
+    # All commit manifests are retained permanently for monotonic fencing
+    commit_files = store2.list_files(COMMITS_REL_DIR, recursive=False)
+    assert len(commit_files) == 6
+    # Old generation directories are pruned to the retention window (3)
+    gen_dirs = {
+        rel[len(f"{GENERATIONS_REL_DIR}/") :].split("/", 1)[0]
+        for rel in store2.list_files(GENERATIONS_REL_DIR, recursive=True)
+    }
+    assert len(gen_dirs) <= 3
+
+    reloaded = LeRobotDataset("test/legacy_ds", root=remote_dir)
+    assert reloaded.num_episodes == 6
+    assert len(reloaded) == 13
+
+
+def test_goosefs_sdk_incomplete_listing_and_atomic_if_not_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GoosefsSdkAdapter must skip incomplete files in list_files and enforce no-replace put_bytes_if_not_exists."""
+
+    class AlreadyExists(Exception):  # noqa: N818
+        pass
+
+    backing = tmp_path / "sdk_cluster"
+
+    class _Writer:
+        def __init__(self, target: Path) -> None:
+            self._target = target
+            self._buf = bytearray()
+
+        def __enter__(self) -> _Writer:
+            return self
+
+        def write(self, data: bytes) -> int:
+            self._buf.extend(data)
+            return len(data)
+
+        def __exit__(self, exc_type: Any, *args: Any) -> bool:
+            if exc_type is None:
+                self._target.parent.mkdir(parents=True, exist_ok=True)
+                self._target.write_bytes(bytes(self._buf))
+            return False
+
+    incomplete_rel = "meta/commits/000000000002.json"
+
+    class _MockFs:
+        def __init__(self, config: Any) -> None:
+            self.config = config
+
+        def _p(self, full: str) -> Path:
+            return backing / full.lstrip("/")
+
+        def exists(self, full: str) -> bool:
+            return self._p(full).exists()
+
+        def mkdir(self, full: str, *, recursive: bool = False) -> None:
+            self._p(full).mkdir(parents=recursive, exist_ok=True)
+
+        def create_file(self, full: str, **kwargs: Any) -> _Writer:
+            del kwargs
+            return _Writer(self._p(full))
+
+        def open_file(self, full: str) -> Any:
+            p = self._p(full)
+            return p.open("rb")
+
+        def delete(self, full: str, *, recursive: bool = False, unchecked: bool = False) -> None:
+            del recursive, unchecked
+            p = self._p(full)
+            if p.is_file():
+                p.unlink()
+
+        def rename(self, src: str, dst: str) -> None:
+            sp, dp = self._p(src), self._p(dst)
+            if dp.exists():
+                raise AlreadyExists(dst)
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            sp.rename(dp)
+
+        def list_status(self, full: str) -> list[Any]:
+            p = self._p(full)
+            if not p.is_dir():
+                return []
+            out = []
+            for child in sorted(p.iterdir()):
+                child_full = "/" + child.relative_to(backing).as_posix()
+                out.append(
+                    types.SimpleNamespace(
+                        path=child_full,
+                        is_folder=child.is_dir(),
+                        is_completed=not child_full.endswith(incomplete_rel),
+                    )
+                )
+            return out
+
+    fake_exc_mod = types.ModuleType("goosefs.exceptions")
+    fake_exc_mod.RpcError = RuntimeError  # type: ignore[attr-defined]
+    fake_exc_mod.IoError = OSError  # type: ignore[attr-defined]
+    fake_exc_mod.MasterUnavailable = RuntimeError  # type: ignore[attr-defined]
+    fake_exc_mod.NoWorkerAvailable = RuntimeError  # type: ignore[attr-defined]
+    fake_exc_mod.AlreadyExists = AlreadyExists  # type: ignore[attr-defined]
+
+    fake_gfs_mod = types.ModuleType("goosefs")
+    fake_gfs_mod.Config = lambda master, properties=None: (master, properties)  # type: ignore[attr-defined]
+    fake_gfs_mod.Goosefs = _MockFs  # type: ignore[attr-defined]
+    fake_gfs_mod.exceptions = fake_exc_mod  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "goosefs", fake_gfs_mod)
+    monkeypatch.setitem(sys.modules, "goosefs.exceptions", fake_exc_mod)
+    monkeypatch.setattr("lerobot.datasets.goosefs_storage._goosefs_available", True)
+    monkeypatch.setattr("lerobot.datasets.goosefs_storage.require_package", lambda *a, **kw: None)
+
+    cfg = GoosefsStorageConfig.from_uri("gfs://10.0.0.1:9200/datasets/sdk_proto")
+    adapter = GoosefsSdkAdapter(cfg)
+
+    adapter.put_bytes_if_not_exists(b'{"v": 1}', "meta/commits/000000000001.json")
+    with pytest.raises(FileExistsError):
+        adapter.put_bytes_if_not_exists(b'{"v": 2}', "meta/commits/000000000001.json")
+    assert adapter.read_bytes("meta/commits/000000000001.json") == b'{"v": 1}'
+    assert not list(backing.rglob(".lerobot.tmp.*"))
+
+    # Create an incomplete 000000000002.json and verify list_files ignores it
+    inc_path = backing / "datasets/sdk_proto" / incomplete_rel
+    inc_path.write_bytes(b"")
+    assert adapter.list_files(COMMITS_REL_DIR, recursive=False) == ["meta/commits/000000000001.json"]
+
+
+def test_goosefs_opendal_if_not_exists_capability_and_conflict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GoosefsOpenDalAdapter enforces write_with_if_not_exists and never falls back to TOCTOU."""
+
+    class ConditionNotMatch(Exception):  # noqa: N818
+        pass
+
+    class _FakeOp:
+        def __init__(self, *, supported: bool) -> None:
+            self._supported = supported
+            self._files: dict[str, bytes] = {}
+
+        def capability(self) -> Any:
+            return types.SimpleNamespace(write_with_if_not_exists=self._supported)
+
+        def write(self, path: str, data: bytes, *, if_not_exists: bool = False) -> None:
+            if if_not_exists and path in self._files:
+                raise ConditionNotMatch(path)
+            self._files[path] = data
+
+    cfg = GoosefsStorageConfig.from_uri(
+        "gfs://10.0.0.1:9200/datasets/od_proto", storage_options={"goosefs_backend": "opendal"}
+    )
+    adapter_ok = GoosefsOpenDalAdapter(cfg)
+    fake_ok = _FakeOp(supported=True)
+    monkeypatch.setattr(adapter_ok, "_get_op", lambda: fake_ok)
+    adapter_ok.put_bytes_if_not_exists(b"first", "meta/commits/000000000001.json")
+    with pytest.raises(FileExistsError):
+        adapter_ok.put_bytes_if_not_exists(b"second", "meta/commits/000000000001.json")
+    assert fake_ok._files["meta/commits/000000000001.json"] == b"first"
+
+    adapter_no = GoosefsOpenDalAdapter(cfg)
+    monkeypatch.setattr(adapter_no, "_get_op", lambda: _FakeOp(supported=False))
+    with pytest.raises(NotImplementedError, match="write_with_if_not_exists"):
+        adapter_no.put_bytes_if_not_exists(b"first", "meta/commits/000000000001.json")
+
+
+def test_distributed_writer_duplicate_commit_fenced(tmp_path: Path) -> None:
+    """A second driver commit on an already-committed GooseFS dataset raises GoosefsCommitConflictError."""
+    remote_dir = tmp_path / "remote_dist_fence"
+    cfg = GoosefsStorageConfig.from_uri("gfs://10.0.0.1:9200/datasets/dist_fence")
+    store = FakeRemoteDatasetStore(remote_dir, cfg)
+    dist = GoosefsDistributedWriter(
+        "gfs://10.0.0.1:9200/datasets/dist_fence", job_id="job_fence", _remote_store=store
+    )
+    dist.init_job(
+        repo_id="test/dist_fence",
+        fps=10,
+        features=_tabular_features(),
+        mode="preallocated",
+        tasks=["t0"],
+        episode_lengths=[3],
+    )
+    dist.write_episode(
+        0,
+        [
+            {
+                "observation.state": np.zeros((4,), dtype=np.float32),
+                "action": np.zeros((4,), dtype=np.float32),
+                "task": "t0",
+            }
+            for _ in range(3)
+        ],
+    )
+    dist.commit(cleanup_staging=False)
+    with pytest.raises(GoosefsCommitConflictError):
+        dist.commit(cleanup_staging=False)

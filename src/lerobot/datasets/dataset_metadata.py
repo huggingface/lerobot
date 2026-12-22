@@ -19,7 +19,6 @@ import logging
 import os
 import posixpath
 import shutil
-import socket
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -48,10 +47,21 @@ from .feature_utils import canonicalize_depth_marker, create_empty_dataset_info
 from .goosefs_storage import (
     INFO_BAK_REL_PATH,
     INFO_REL_PATH,
+    STATS_REL_PATH,
     TMP_PREFIX,
-    WRITING_MARKER_REL_PATH,
+    GoosefsCommitConflictError,
+    GoosefsCommitManifest,
     RemoteDatasetStore,
+    acquire_writer_lock,
+    commit_rel_path,
     create_remote_dataset_store,
+    find_latest_commit,
+    generation_rel_dir,
+    materialize_committed_metadata,
+    project_v3_metadata_view,
+    prune_old_generations,
+    release_writer_lock,
+    verify_writer_lock,
 )
 from .io_utils import (
     get_file_size_in_mb,
@@ -81,7 +91,6 @@ from .video_utils import get_video_info
 logger = logging.getLogger(__name__)
 
 CODEBASE_VERSION = "v3.0"
-STATS_REL_PATH = "meta/stats.json"
 
 
 class LeRobotDatasetMetadata:
@@ -132,6 +141,8 @@ class LeRobotDatasetMetadata:
         self._remote_store: RemoteDatasetStore | None = None
         self._dirty_episode_meta_files: set[str] = set()
         self._uploaded_episode_meta_files: set[str] = set()
+        self._committed_meta_files: dict[str, str] = {}
+        self._commit_version: int = 0
         self._keep_staging: bool = True
         self._staging_managed: bool = False
         self._writing_session_id: str | None = None
@@ -155,7 +166,8 @@ class LeRobotDatasetMetadata:
             self._keep_staging = store.config.keep_staging
             self._staging_managed = for_write
 
-            if not store.exists(INFO_REL_PATH):
+            latest_commit = find_latest_commit(store)
+            if latest_commit is None and not store.exists(INFO_REL_PATH):
                 if store.exists(INFO_BAK_REL_PATH):
                     raise FileNotFoundError(
                         f"GooseFS dataset at {store.root_uri} is missing {INFO_REL_PATH}, but "
@@ -166,20 +178,32 @@ class LeRobotDatasetMetadata:
                     f"GooseFS dataset metadata not found at {store.root_uri}/{INFO_REL_PATH}"
                 )
 
-            had_writing_marker = for_write and store.exists(WRITING_MARKER_REL_PATH)
-            if had_writing_marker:
-                logger.warning(
-                    "Detected stale %s marker at %s; previous recording may not have finalized cleanly. "
-                    "Cleaning residual temporary metadata files and uncommitted orphan shards.",
-                    WRITING_MARKER_REL_PATH,
-                    store.root_uri,
+            had_writing_marker = False
+            if for_write:
+                self._writing_session_id = uuid.uuid4().hex
+                had_writing_marker = acquire_writer_lock(
+                    store,
+                    session_id=self._writing_session_id,
+                    base_version=latest_commit.version if latest_commit is not None else 0,
+                    allow_takeover=not store.config.strict_lock,
                 )
-                self._cleanup_remote_temp_meta(store)
+                latest_commit = find_latest_commit(store)
 
-            meta_local = self.root / "meta"
-            if meta_local.exists():
-                shutil.rmtree(meta_local)
-            store.pull_directory("meta", meta_local)
+            manifest = materialize_committed_metadata(store, self.root, latest_commit=latest_commit)
+            if manifest is not None:
+                self._commit_version = manifest.version
+                self._committed_meta_files = dict(manifest.files)
+                self._uploaded_episode_meta_files = {
+                    rel for rel in manifest.files if rel.startswith("meta/episodes/")
+                }
+            else:
+                episodes_dir = self.root / "meta" / "episodes"
+                if episodes_dir.is_dir():
+                    for pq_file in sorted(episodes_dir.rglob("*.parquet")):
+                        rel = pq_file.relative_to(self.root).as_posix()
+                        self._committed_meta_files[rel] = rel
+                        self._uploaded_episode_meta_files.add(rel)
+
             self._load_metadata()
             self._rollback_uncommitted_episode_metadata(store if for_write else None)
 
@@ -188,8 +212,22 @@ class LeRobotDatasetMetadata:
                 if self._keep_staging:
                     self._materialize_committed_remote_shards(store)
                 if had_writing_marker:
+                    self._cleanup_remote_temp_meta(store)
                     self._cleanup_uncommitted_remote_orphans()
-                self._write_remote_writing_marker()
+                    if self._commit_version > 0:
+                        prune_old_generations(store, latest_version=self._commit_version)
+                if manifest is not None and self._v3_projection_needs_repair(store, manifest):
+                    logger.warning(
+                        "Repairing standard v3 metadata view at %s from committed manifest v%d.",
+                        store.root_uri,
+                        manifest.version,
+                    )
+                    project_v3_metadata_view(
+                        store,
+                        self.root,
+                        manifest,
+                        session_id=self._writing_session_id,
+                    )
             else:
                 store.close()
             return
@@ -358,19 +396,18 @@ class LeRobotDatasetMetadata:
             except FileNotFoundError:
                 logger.warning("Committed shard %s is missing at %s", rel, store.root_uri)
 
-    def _write_remote_writing_marker(self) -> None:
-        if self._remote_store is None:
-            return
-        self._writing_session_id = uuid.uuid4().hex
-        payload = json.dumps(
-            {
-                "session_id": self._writing_session_id,
-                "host": socket.gethostname(),
-                "pid": os.getpid(),
-                "started_at": time.time(),
-            }
-        ).encode("utf-8")
-        self._remote_store.put_bytes(payload, WRITING_MARKER_REL_PATH, overwrite=True, atomic=False)
+    @staticmethod
+    def _v3_projection_needs_repair(store: RemoteDatasetStore, manifest: GoosefsCommitManifest) -> bool:
+        if not store.exists(INFO_REL_PATH) or store.exists(INFO_BAK_REL_PATH):
+            return True
+        try:
+            raw_info = json.loads(store.read_bytes(INFO_REL_PATH).decode("utf-8"))
+        except Exception:
+            return True
+        return (
+            int(raw_info.get("total_episodes", -1)) != manifest.total_episodes
+            or int(raw_info.get("total_frames", -1)) != manifest.total_frames
+        )
 
     @property
     def remote_root(self) -> str | None:
@@ -452,49 +489,132 @@ class LeRobotDatasetMetadata:
             self._pq_writer = None
 
     def sync_to_remote(self, *, publish_info: bool = True, clear_marker: bool = False) -> None:
-        """Publish local metadata artifacts to the bound GooseFS store in strict dependency order.
+        """Atomically commit local metadata artifacts to the bound GooseFS store.
 
-        Order:
-          1. Dirty ``meta/episodes/chunk-XXX/file-YYY.parquet`` shards
-          2. ``meta/tasks.parquet`` (if present locally)
-          3. ``meta/stats.json`` (if present locally)
-          4. ``meta/info.json`` last (logical commit watermark)
-          5. Remove ``.lerobot_writing`` marker (best-effort, on final commit)
+        Protocol (when ``publish_info=True``):
+          1. Verify this session still owns ``.lerobot_writing``.
+          2. Upload dirty ``meta/episodes/chunk-XXX/file-YYY.parquet`` shards without
+             overwriting any previously published file (new shards go straight to
+             ``meta/episodes/...``; modified shards go to an immutable generation copy).
+          3. Upload immutable generation copies of ``tasks.parquet``, ``stats.json``, and
+             ``info.json`` under ``meta/generations/{next_version:012d}-{session_id}/``.
+          4. Atomically commit ``meta/commits/{next_version:012d}.json`` via
+             ``put_bytes_if_not_exists`` (Master no-replace rename). If another writer
+             already claimed ``next_version``, clean up the unreferenced generation and
+             raise :class:`GoosefsCommitConflictError` without modifying standard ``meta/*``.
+          5. Project the committed snapshot onto standard LeRobot v3 ``meta/*`` paths
+             (with ``meta/info.json`` published last) and prune old generations beyond
+             the retention window.
+          6. Release ``.lerobot_writing`` if ``clear_marker=True`` and still owned.
         """
         store = self._remote_store
         if store is None:
             return
 
-        # 1. Episode metadata parquet shards (never deleted locally until staging cleanup)
-        for rel_path in sorted(self._dirty_episode_meta_files):
-            local_file = self.root / rel_path
-            if not local_file.is_file():
-                continue
-            overwrite = rel_path in self._uploaded_episode_meta_files
-            store.put_file(local_file, rel_path, overwrite=overwrite, atomic=False)
-            self._uploaded_episode_meta_files.add(rel_path)
-        self._dirty_episode_meta_files.clear()
+        if not publish_info:
+            for rel_path in sorted(self._dirty_episode_meta_files):
+                local_file = self.root / rel_path
+                if not local_file.is_file():
+                    continue
+                overwrite = rel_path in self._uploaded_episode_meta_files
+                store.put_file(local_file, rel_path, overwrite=overwrite, atomic=False)
+                self._uploaded_episode_meta_files.add(rel_path)
+            self._dirty_episode_meta_files.clear()
+            tasks_local = self.root / DEFAULT_TASKS_PATH
+            if tasks_local.is_file():
+                store.put_file(tasks_local, DEFAULT_TASKS_PATH, overwrite=True, atomic=True)
+            stats_local = self.root / STATS_REL_PATH
+            if stats_local.is_file():
+                store.put_file(stats_local, STATS_REL_PATH, overwrite=True, atomic=True)
+            if clear_marker and self._writing_session_id is not None:
+                release_writer_lock(store, session_id=self._writing_session_id)
+            return
 
-        # 2. Tasks table (skip on empty total_episodes == 0 dataset)
+        info_local = self.root / INFO_PATH
+        if not info_local.is_file():
+            if clear_marker and self._writing_session_id is not None:
+                release_writer_lock(store, session_id=self._writing_session_id)
+            return
+
+        session_id = self._writing_session_id or uuid.uuid4().hex
+        if self._writing_session_id is not None:
+            verify_writer_lock(store, session_id=self._writing_session_id)
+
+        next_version = self._commit_version + 1
+        gen_dir = generation_rel_dir(next_version, session_id)
+        manifest_files: dict[str, str] = {}
+        newly_uploaded_episodes: dict[str, str] = {}
+
+        # 1. Episode metadata parquet shards (immutable on remote)
+        episodes_dir = self.root / "meta" / "episodes"
+        if episodes_dir.is_dir():
+            for local_ep in sorted(episodes_dir.rglob("*.parquet")):
+                rel_path = local_ep.relative_to(self.root).as_posix()
+                if rel_path in self._dirty_episode_meta_files:
+                    if rel_path not in self._uploaded_episode_meta_files and not store.exists(rel_path):
+                        store.put_file(local_ep, rel_path, overwrite=False, atomic=False)
+                        remote_rel = rel_path
+                    else:
+                        remote_rel = f"{gen_dir}/{rel_path}"
+                        store.put_file(local_ep, remote_rel, overwrite=False, atomic=False)
+                    newly_uploaded_episodes[rel_path] = remote_rel
+                else:
+                    remote_rel = self._committed_meta_files.get(rel_path, rel_path)
+                manifest_files[rel_path] = remote_rel
+
+        # 2. Immutable generation copies of tasks.parquet, stats.json, and info.json
         tasks_local = self.root / DEFAULT_TASKS_PATH
         if tasks_local.is_file():
-            store.put_file(tasks_local, DEFAULT_TASKS_PATH, overwrite=True, atomic=True)
+            tasks_remote = f"{gen_dir}/tasks.parquet"
+            store.put_file(tasks_local, tasks_remote, overwrite=False, atomic=False)
+            manifest_files[DEFAULT_TASKS_PATH] = tasks_remote
 
-        # 3. Aggregated stats (skip on empty total_episodes == 0 dataset)
         stats_local = self.root / STATS_REL_PATH
         if stats_local.is_file():
-            store.put_file(stats_local, STATS_REL_PATH, overwrite=True, atomic=True)
+            stats_remote = f"{gen_dir}/stats.json"
+            store.put_file(stats_local, stats_remote, overwrite=False, atomic=False)
+            manifest_files[STATS_REL_PATH] = stats_remote
 
-        # 4. Publish meta/info.json last as commit watermark
-        if publish_info:
-            info_local = self.root / INFO_PATH
-            if info_local.is_file():
-                store.put_file(info_local, INFO_REL_PATH, overwrite=True, atomic=True)
+        info_remote = f"{gen_dir}/info.json"
+        store.put_file(info_local, info_remote, overwrite=False, atomic=False)
+        manifest_files[INFO_REL_PATH] = info_remote
 
-        # 5. Clear writing marker best-effort
-        if clear_marker:
+        # 3. Atomic no-replace commit of meta/commits/{next_version:012d}.json
+        manifest = GoosefsCommitManifest(
+            version=next_version,
+            parent_version=self._commit_version,
+            session_id=session_id,
+            committed_at=time.time(),
+            total_episodes=int(self.info.total_episodes),
+            total_frames=int(self.info.total_frames),
+            files=manifest_files,
+        )
+        commit_rel = commit_rel_path(next_version)
+        try:
+            store.put_bytes_if_not_exists(manifest.to_bytes(), commit_rel)
+        except FileExistsError as exc:
             with contextlib.suppress(Exception):
-                store.delete(WRITING_MARKER_REL_PATH)
+                store.delete(gen_dir, recursive=True)
+            raise GoosefsCommitConflictError(
+                f"Concurrent commit conflict at {store.root_uri}: commit {commit_rel} "
+                f"already exists (session_id={session_id!r})."
+            ) from exc
+
+        self._commit_version = next_version
+        self._committed_meta_files = dict(manifest_files)
+        self._uploaded_episode_meta_files.update(newly_uploaded_episodes.keys())
+        self._dirty_episode_meta_files.clear()
+
+        # 4. Project committed snapshot onto standard LeRobot v3 meta/* paths (info.json last)
+        project_v3_metadata_view(store, self.root, manifest, session_id=self._writing_session_id)
+
+        # 5. Best-effort GC of old generations beyond retention window (commit log kept permanently)
+        with contextlib.suppress(Exception):
+            prune_old_generations(store, latest_version=next_version)
+
+        # 6. Release exclusive writer lock on finalize (only if still owned by this session)
+        if clear_marker and self._writing_session_id is not None:
+            release_writer_lock(store, session_id=self._writing_session_id)
 
     def cleanup_staging(self) -> None:
         """Remove local staging workspace after a successful remote finalize when configured."""
@@ -1184,6 +1304,8 @@ class LeRobotDatasetMetadata:
         obj._remote_store = None
         obj._dirty_episode_meta_files = set()
         obj._uploaded_episode_meta_files = set()
+        obj._committed_meta_files = {}
+        obj._commit_version = 0
         obj._keep_staging = True
         obj._staging_managed = False
         obj._writing_session_id = None
@@ -1215,15 +1337,25 @@ class LeRobotDatasetMetadata:
                     root, storage_options=storage_options, staging_dir=staging_dir
                 )
             )
-            if store.exists(INFO_REL_PATH) or store.exists(INFO_BAK_REL_PATH):
+            if (
+                find_latest_commit(store) is not None
+                or store.exists(INFO_REL_PATH)
+                or store.exists(INFO_BAK_REL_PATH)
+            ):
                 raise FileExistsError(f"Dataset already exists at {store.root_uri}")
             store.mkdir("", recursive=True)
+            obj._writing_session_id = uuid.uuid4().hex
+            acquire_writer_lock(
+                store,
+                session_id=obj._writing_session_id,
+                base_version=0,
+                allow_takeover=False,
+            )
             obj._requested_root = None
             obj.root = cls._prepare_staging_root(store, allow_existing=False)
             obj._remote_store = store
             obj._keep_staging = store.config.keep_staging
             obj._staging_managed = True
-            obj._write_remote_writing_marker()
         else:
             obj._requested_root = Path(root) if root is not None else None
             repo_root = obj._requested_root if obj._requested_root is not None else HF_LEROBOT_HOME / repo_id

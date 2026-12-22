@@ -46,6 +46,8 @@ from .factory import make_dataset, make_train_eval_datasets, resolve_delta_times
 from .goosefs_distributed import DistributedJobSpec, EpisodeReceipt, GoosefsDistributedWriter
 from .goosefs_storage import (
     ExternalVideoReference,
+    GoosefsCommitConflictError,
+    GoosefsCommitManifest,
     GoosefsFsspecFileSystem,
     GoosefsOpenDalAdapter,
     GoosefsSdkAdapter,
@@ -150,6 +152,8 @@ __all__ = [
     "EpisodeAwareSampler",
     "EpisodeReceipt",
     "ExternalVideoReference",
+    "GoosefsCommitConflictError",
+    "GoosefsCommitManifest",
     "GoosefsDistributedWriter",
     "GoosefsFsspecFileSystem",
     "GoosefsOpenDalAdapter",

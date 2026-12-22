@@ -206,27 +206,45 @@ def localize_goosefs_metadata(
     storage_options: dict[str, str] | None = None,
 ) -> Path:
     """Materialize ``meta/`` from a GooseFS default-format dataset into a local cache directory."""
+    import contextlib
     import hashlib
-    import shutil
 
     from lerobot.utils.constants import HF_LEROBOT_HOME
 
-    from .goosefs_storage import INFO_REL_PATH, create_remote_dataset_store  # noqa: PLC0415
+    from .goosefs_storage import (  # noqa: PLC0415
+        INFO_REL_PATH,
+        create_remote_dataset_store,
+        find_latest_commit,
+        materialize_committed_metadata,
+    )
 
     store = create_remote_dataset_store(root, storage_options=storage_options)
     try:
-        if not store.exists(INFO_REL_PATH):
+        latest_commit = find_latest_commit(store)
+        if latest_commit is None and not store.exists(INFO_REL_PATH):
             raise FileNotFoundError(f"GooseFS dataset metadata not found at {store.root_uri}/{INFO_REL_PATH}")
         digest = hashlib.sha256(f"{store.config.master_addr}:{store.config.base_path}".encode()).hexdigest()[
             :16
         ]
         local_dir = HF_LEROBOT_HOME / "cache" / "goosefs" / digest
         info_local = local_dir / INFO_REL_PATH
-        if force_cache_sync or not info_local.is_file():
-            meta_dir = local_dir / "meta"
-            if meta_dir.exists():
-                shutil.rmtree(meta_dir)
-            store.pull_directory("meta", meta_dir)
+        version_marker = local_dir / ".goosefs_commit_version"
+        cached_version: int | None = None
+        if version_marker.is_file():
+            with contextlib.suppress(ValueError, OSError):
+                cached_version = int(version_marker.read_text(encoding="utf-8").strip())
+
+        needs_sync = force_cache_sync or not info_local.is_file()
+        if latest_commit is not None and cached_version != latest_commit.version:
+            needs_sync = True
+
+        if needs_sync:
+            local_dir.mkdir(parents=True, exist_ok=True)
+            manifest = materialize_committed_metadata(store, local_dir, latest_commit=latest_commit)
+            if manifest is not None:
+                version_marker.write_text(str(manifest.version), encoding="utf-8")
+            elif version_marker.is_file():
+                version_marker.unlink()
         return local_dir
     finally:
         store.close()

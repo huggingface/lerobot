@@ -32,6 +32,7 @@ pipelines:
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
@@ -62,8 +63,14 @@ from .feature_utils import (
 from .goosefs_storage import (
     INFO_REL_PATH,
     ExternalVideoReference,
+    GoosefsCommitConflictError,
+    GoosefsCommitManifest,
     RemoteDatasetStore,
+    commit_rel_path,
     create_remote_dataset_store,
+    find_latest_commit,
+    generation_rel_dir,
+    project_v3_metadata_view,
 )
 from .image_writer import write_image
 from .io_utils import (
@@ -296,7 +303,7 @@ class GoosefsDistributedWriter:
             if exist_ok:
                 return self.load_job_spec()
             raise FileExistsError(f"Distributed job spec already exists: {self.spec_rel_path}")
-        if self._store.exists(INFO_REL_PATH):
+        if find_latest_commit(self._store) is not None or self._store.exists(INFO_REL_PATH):
             raise FileExistsError(f"Dataset already committed at {self._store.root_uri}/{INFO_REL_PATH}.")
 
         use_videos = any(ft.get("dtype") == "video" for ft in features.values())
@@ -874,7 +881,16 @@ class GoosefsDistributedWriter:
                 episode_rows.append(ep_row)
                 total_frames = ds_to
 
-            # 1. Publish meta/stats.json
+            if find_latest_commit(self._store) is not None or self._store.exists(INFO_REL_PATH):
+                raise GoosefsCommitConflictError(
+                    f"Dataset already committed at {self._store.root_uri}; refusing duplicate distributed commit."
+                )
+
+            commit_version = 1
+            gen_dir = generation_rel_dir(commit_version, self._job_id)
+            manifest_files: dict[str, str] = {}
+
+            # 1. Build and stage immutable generation copy of meta/stats.json
             global_stats = aggregate_stats(corrected_stats)
             if spec.mode == "dynamic":
                 all_ep_ids: np.ndarray = np.concatenate(
@@ -883,25 +899,39 @@ class GoosefsDistributedWriter:
                 all_indices: np.ndarray = np.arange(total_frames, dtype=np.int64)[:, None]
                 global_stats["episode_index"] = get_feature_stats(all_ep_ids, axis=0, keepdims=False)
                 global_stats["index"] = get_feature_stats(all_indices, axis=0, keepdims=False)
-            stats_bytes = json.dumps(serialize_dict(global_stats), indent=4).encode("utf-8")
-            self._store.put_bytes(stats_bytes, STATS_PATH, overwrite=True, atomic=True)
+            stats_local = tmp_dir / STATS_PATH
+            stats_local.parent.mkdir(parents=True, exist_ok=True)
+            stats_local.write_text(json.dumps(serialize_dict(global_stats), indent=4), encoding="utf-8")
+            stats_remote = f"{gen_dir}/stats.json"
+            self._store.put_file(stats_local, stats_remote, overwrite=False, atomic=False)
+            manifest_files[STATS_PATH] = stats_remote
 
-            # 2. Publish meta/tasks.parquet
+            # 2. Build and stage immutable generation copy of meta/tasks.parquet
             tasks_df = pd.DataFrame(
                 {"task_index": list(range(len(global_tasks)))}, index=pd.Index(global_tasks)
             )
-            tasks_local = tmp_dir / "tasks.parquet"
+            tasks_local = tmp_dir / DEFAULT_TASKS_PATH
+            tasks_local.parent.mkdir(parents=True, exist_ok=True)
             tasks_df.to_parquet(tasks_local)
-            self._store.put_file(tasks_local, DEFAULT_TASKS_PATH, overwrite=True, atomic=True)
+            tasks_remote = f"{gen_dir}/tasks.parquet"
+            self._store.put_file(tasks_local, tasks_remote, overwrite=False, atomic=False)
+            manifest_files[DEFAULT_TASKS_PATH] = tasks_remote
 
-            # 3. Publish meta/episodes/chunk-000/file-000.parquet
+            # 3. Build and upload meta/episodes/chunk-000/file-000.parquet (immutable)
             episodes_df = pd.DataFrame(episode_rows)
-            episodes_local = tmp_dir / "episodes.parquet"
-            episodes_df.to_parquet(episodes_local)
             ep_meta_rel = DEFAULT_EPISODES_PATH.format(chunk_index=0, file_index=0)
-            self._store.put_file(episodes_local, ep_meta_rel, overwrite=True, atomic=True)
+            episodes_local = tmp_dir / ep_meta_rel
+            episodes_local.parent.mkdir(parents=True, exist_ok=True)
+            episodes_df.to_parquet(episodes_local)
+            if not self._store.exists(ep_meta_rel):
+                self._store.put_file(episodes_local, ep_meta_rel, overwrite=False, atomic=False)
+                manifest_files[ep_meta_rel] = ep_meta_rel
+            else:
+                ep_remote = f"{gen_dir}/{ep_meta_rel}"
+                self._store.put_file(episodes_local, ep_remote, overwrite=False, atomic=False)
+                manifest_files[ep_meta_rel] = ep_remote
 
-            # 4. Build final DatasetInfo and publish meta/info.json VERY LAST (atomic commit point).
+            # 4. Build DatasetInfo, stage immutable copy, and atomically commit meta/commits/000000000001.json
             use_videos = any(ft.get("dtype") == "video" for ft in spec.features.values())
             info = create_empty_dataset_info(
                 codebase_version="v3.0",
@@ -922,8 +952,34 @@ class GoosefsDistributedWriter:
             info.total_tasks = len(global_tasks)
             info.splits = {"train": f"0:{len(receipts)}"}
 
-            info_bytes = json.dumps(info.to_dict(), indent=4).encode("utf-8")
-            self._store.put_bytes(info_bytes, INFO_REL_PATH, overwrite=True, atomic=True)
+            info_local = tmp_dir / INFO_REL_PATH
+            info_local.parent.mkdir(parents=True, exist_ok=True)
+            info_local.write_text(json.dumps(info.to_dict(), indent=4), encoding="utf-8")
+            info_remote = f"{gen_dir}/info.json"
+            self._store.put_file(info_local, info_remote, overwrite=False, atomic=False)
+            manifest_files[INFO_REL_PATH] = info_remote
+
+            manifest = GoosefsCommitManifest(
+                version=commit_version,
+                parent_version=0,
+                session_id=self._job_id,
+                committed_at=time.time(),
+                total_episodes=info.total_episodes,
+                total_frames=info.total_frames,
+                files=manifest_files,
+            )
+            commit_rel = commit_rel_path(commit_version)
+            try:
+                self._store.put_bytes_if_not_exists(manifest.to_bytes(), commit_rel)
+            except FileExistsError as exc:
+                with contextlib.suppress(Exception):
+                    self._store.delete(gen_dir, recursive=True)
+                raise GoosefsCommitConflictError(
+                    f"Concurrent distributed commit conflict at {self._store.root_uri}: {commit_rel} already exists."
+                ) from exc
+
+            # 5. Project standard LeRobot v3 meta/* view (meta/info.json published last)
+            project_v3_metadata_view(self._store, tmp_dir, manifest)
 
         if cleanup_staging:
             self._store.delete(self.staging_prefix, recursive=True)
