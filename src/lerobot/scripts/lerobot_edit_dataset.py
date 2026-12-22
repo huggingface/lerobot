@@ -789,10 +789,14 @@ def _resolve_shared_stats_targets(
             raise FileNotFoundError(f"No local LeRobot dataset found at {target.input_root}")
         if target.output_root.is_relative_to(HF_LEROBOT_HUB_CACHE.resolve()):
             raise ValueError(f"Cannot write to the read-only Hub snapshot cache: {target.output_root}")
-        written_path = target.output_root / "meta" if target.in_place else target.output_root.parent
-        existing_path = next(path for path in (written_path, *written_path.parents) if path.exists())
-        if not os.access(existing_path, os.W_OK):
-            raise PermissionError(f"Cannot write to {existing_path}")
+        meta_dir = target.output_root / "meta"
+        written_paths = (
+            [meta_dir, meta_dir / "stats.json"] if target.in_place else [target.output_root.parent]
+        )
+        for written_path in written_paths:
+            existing_path = next(path for path in (written_path, *written_path.parents) if path.exists())
+            if not os.access(existing_path, os.W_OK):
+                raise PermissionError(f"Cannot write to {existing_path}")
 
         used_paths.append(target.input_root)
         if not target.in_place:
@@ -823,6 +827,7 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
             [target.input_root for target in targets],
             operation.relative_action,
             operation.relative_exclude_joints,
+            operation.chunk_size,
         )
     else:
         targets = [

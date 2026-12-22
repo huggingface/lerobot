@@ -1992,7 +1992,7 @@ def test_shared_relative_stats(tmp_path):
         (["a", "new_b"], 1, {}, "in-place"),
         (["new", "new/b"], 1, {}, "overlap"),
         (["a", "b"], np.nan, {"overwrite": True}, "finite"),
-        (["a", "b"], 1, {"overwrite": True, "relative_action": True, "chunk_size": 3}, "chunk_size=3"),
+        (["new_a", "new_b"], 1, {"relative_action": True, "chunk_size": 3}, "chunk_size=3"),
     ],
 )
 def test_shared_stats_failure_writes_nothing(tmp_path, new_names, second_action, kwargs, match):

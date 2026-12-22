@@ -1946,7 +1946,10 @@ def _get_dimension_names(feature: dict) -> list[str] | None:
 
 
 def check_shared_stats_inputs(
-    roots: list[Path], relative_action: bool = False, relative_exclude_joints: list[str] | None = None
+    roots: list[Path],
+    relative_action: bool = False,
+    relative_exclude_joints: list[str] | None = None,
+    chunk_size: int = 50,
 ) -> None:
     """Raise unless the datasets are complete and their action and state dimensions match.
 
@@ -1973,6 +1976,8 @@ def check_shared_stats_inputs(
 
     if not relative_action:
         return
+    if max(max(load_episodes(root)["length"]) for root in roots) < chunk_size:
+        raise ValueError(f"No episode is long enough for chunk_size={chunk_size}")
     # Relative actions subtract the state by position.
     (action_shape, action_names), (state_shape, state_names) = layouts[0][ACTION], layouts[0][OBS_STATE]
     if state_shape[0] < action_shape[0]:
@@ -2001,7 +2006,7 @@ def compute_shared_stats(
     Nothing is written. See :func:`recompute_stats` for the other arguments.
     """
     check_shared_stats_inputs(
-        [dataset.root for dataset in datasets], relative_action, relative_exclude_joints
+        [dataset.root for dataset in datasets], relative_action, relative_exclude_joints, chunk_size
     )
     features = {key: datasets[0].meta.features[key] for key in (ACTION, OBS_STATE)}
     stats = _compute_stats(
