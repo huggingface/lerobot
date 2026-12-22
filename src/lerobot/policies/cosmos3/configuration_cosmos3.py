@@ -30,8 +30,7 @@ from draccus.utils import DecodingError
 
 from lerobot.configs import NormalizationMode, PreTrainedConfig
 from lerobot.optim import AdamWConfig, WarmupStableDecaySchedulerConfig
-from lerobot.utils.constants import ACTION
-from lerobot.utils.feature_utils import is_image_feature_key
+from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_IMAGES
 from lerobot.utils.import_utils import _transformers_available
 
 if TYPE_CHECKING or _transformers_available:
@@ -551,7 +550,7 @@ class Cosmos3Config(PreTrainedConfig):
         delta_indices = super().get_delta_indices(features)
         frames = list(range(self.chunk_size + 1))
         for key in delta_indices:
-            if is_image_feature_key(key):
+            if key == OBS_IMAGE or key.startswith(f"{OBS_IMAGES}."):
                 delta_indices[key] = frames.copy()
         return delta_indices
 

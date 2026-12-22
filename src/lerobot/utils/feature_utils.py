@@ -28,13 +28,7 @@ import numpy as np
 
 from lerobot.configs import FeatureType, PolicyFeature
 
-from .constants import ACTION, DEFAULT_FEATURES, OBS_ENV_STATE, OBS_IMAGE, OBS_IMAGES, OBS_STR
-
-
-def is_image_feature_key(key: str) -> bool:
-    """Match `observation.image` or a named camera under `observation.images.`."""
-    prefix = f"{OBS_IMAGES}."
-    return key == OBS_IMAGE or (key.startswith(prefix) and len(key) > len(prefix))
+from .constants import ACTION, DEFAULT_FEATURES, OBS_ENV_STATE, OBS_STR
 
 
 def _validate_feature_names(features: dict[str, dict]) -> None:
