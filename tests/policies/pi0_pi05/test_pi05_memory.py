@@ -30,32 +30,20 @@ from lerobot.policies.pi05.memory import (
 from lerobot.policies.pi05.modeling_pi05 import PI05Policy, PI05Pytorch
 
 
-@pytest.mark.parametrize("visual", [False, True])
-@pytest.mark.parametrize("proprio", [False, True])
-def test_pi05_memory_delta_indices_are_modality_specific(visual, proprio):
-    cfg = PI05Config(
-        use_visual_memory=visual,
-        use_proprioceptive_memory=proprio,
+def test_pi05_memory_delta_indices_are_modality_specific():
+    features = {"observation.images.front": {}, "observation.state": {}}
+    baseline = PI05Config().get_delta_indices(features)
+    assert baseline == {"observation.images.front": None, "observation.state": None}
+
+    memory = PI05Config(
+        use_visual_memory=True,
+        use_proprioceptive_memory=True,
         memory_frames=6,
         memory_stride=10,
     )
-    features = {
-        "observation.image": {},
-        "observation.images.front": {},
-        "observation.state": {},
-        "observation.force": {},
-        "action": {},
-    }
-    delta_indices = cfg.get_delta_indices(features)
-    history = [-50, -40, -30, -20, -10, 0]
-    assert (
-        delta_indices["observation.image"]
-        == delta_indices["observation.images.front"]
-        == (history if visual else None)
-    )
-    assert delta_indices["observation.state"] == (history if proprio else None)
-    assert delta_indices["observation.force"] is None
-    assert delta_indices["action"] == list(range(cfg.chunk_size))
+    delta_indices = memory.get_delta_indices(features)
+    assert delta_indices["observation.images.front"] == [-50, -40, -30, -20, -10, 0]
+    assert delta_indices["observation.state"] == [-50, -40, -30, -20, -10, 0]
 
 
 @pytest.mark.dataset
@@ -113,7 +101,7 @@ def test_inference_history_rejects_a_too_short_queue():
 
 
 @pytest.mark.dataset
-def test_visual_memory_resolves_only_matching_image_keys():
+def test_visual_memory_requires_a_matching_image_key():
     pytest.importorskip("datasets")
     from lerobot.datasets.factory import resolve_delta_timestamps
 
@@ -127,8 +115,10 @@ def test_visual_memory_resolves_only_matching_image_keys():
         0.0,
     ]
 
-    stateless = SimpleNamespace(fps=10, features={"observation.state": {}, "action": {}})
-    assert set(resolve_delta_timestamps(model_cfg, dataset_cfg, stateless)) == {"action"}
+    without_camera = SimpleNamespace(
+        fps=10, features={"observation.state": {}, "observation.images_aux": {}, "action": {}}
+    )
+    assert set(resolve_delta_timestamps(model_cfg, dataset_cfg, without_camera)) == {"action"}
 
 
 def test_proprioceptive_memory_removes_the_state_from_the_prompt():

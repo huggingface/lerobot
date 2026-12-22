@@ -13,15 +13,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import draccus
 import pytest
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
-from lerobot.configs import DatasetConfig, RewardModelConfig
+from lerobot.configs import DatasetConfig
+from lerobot.configs.train import TrainPipelineConfig
 from lerobot.datasets import factory
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import is_bucket_root
 from lerobot.datasets.streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
+from lerobot.policies import PI05Config
 from lerobot.transforms import ImageTransformsConfig
 from tests.fixtures.constants import DUMMY_REPO_ID
 
@@ -206,46 +209,63 @@ def test_make_dataset_streaming_resume_continues_same_seed_order(
     assert _anchor_order(resumed_dataset, 60 - offset) == full[offset:]
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("action_window", [None, [0]])
-def test_factory_reads_overridden_native_windows(tmp_path, lerobot_dataset_factory, streaming, action_window):
-    class HistoryConfig(RewardModelConfig):
-        action_delta_indices = [0, 1]
-
-        def get_delta_indices(self, features):
-            assert "state" in features and "observation.state" not in features
-            return super().get_delta_indices(features)
-
+def test_train_eval_datasets_sample_feature_windows(tmp_path: Path, lerobot_dataset_factory) -> None:
     root = tmp_path / "dataset"
     lerobot_dataset_factory(
-        root=root, total_episodes=4, total_frames=40, use_videos=False, camera_features={}
+        root=root, total_episodes=2, total_frames=60, use_videos=False, camera_features={}
     )
-    cfg = SimpleNamespace(
+    cfg = TrainPipelineConfig(
         dataset=DatasetConfig(
-            repo_id=DUMMY_REPO_ID,
-            root=str(root),
-            streaming=streaming,
-            eval_split=0 if streaming else 0.5,
-            delta_indices={"state": [0, -1, 0], "action": action_window},
+            repo_id=DUMMY_REPO_ID, root=str(root), eval_split=0.5, delta_indices={"state": [-1, 0]}
         ),
-        trainable_config=HistoryConfig(device="cpu"),
-        seed=0,
-        num_workers=0,
+        policy=PI05Config(
+            device="cpu",
+            use_proprioceptive_memory=True,
+            memory_frames=2,
+            chunk_size=2,
+            n_action_steps=2,
+        ),
         rename_map={"state": "observation.state"},
     )
+
     train, evaluation = factory.make_train_eval_datasets(cfg)
-    assert (evaluation is None) == streaming
-    for dataset in [train] if streaming else [train, evaluation]:
-        sample = next(iter(dataset)) if streaming else dataset[0]
-        assert sample["state"].shape == (3, 6)
-        assert sample["state"][0].equal(sample["state"][2])
-        assert sample["pad.time.state"].shape == (3,)
-        if not streaming:
-            assert sample["pad.time.state"].tolist() == [False, True, False]
-        if action_window is None:
-            assert "pad.time.action" not in sample
-        else:
-            assert sample["pad.time.action"].tolist() == [False]
+
+    assert evaluation is not None
+    for dataset in (train, evaluation):
+        first, second = dataset[0], dataset[1]
+        assert first["pad.time.state"].tolist() == [True, False]
+        assert second["pad.time.state"].tolist() == [False, False]
+        assert second["state"][0].equal(first["state"][1])
+        assert first["pad.time.action"].tolist() == [False, False]
+        assert first["action"][1].equal(second["action"][0])
+
+
+def test_streaming_delta_indices_from_cli(tmp_path: Path, lerobot_dataset_factory) -> None:
+    root = tmp_path / "dataset"
+    source = lerobot_dataset_factory(
+        root=root, total_episodes=1, total_frames=10, use_videos=False, camera_features={}
+    )
+    cfg = draccus.parse(
+        TrainPipelineConfig,
+        args=[
+            f"--dataset.repo_id={DUMMY_REPO_ID}",
+            f"--dataset.root={root}",
+            "--dataset.streaming=true",
+            '--dataset.delta_indices={"state":[0],"action":null}',
+            "--policy.type=act",
+            "--policy.device=cpu",
+        ],
+    )
+
+    train, _ = factory.make_train_eval_datasets(cfg)
+    assert isinstance(train, StreamingLeRobotDataset)
+    sample = next(iter(train))
+    frame = source[int(sample["index"])]
+
+    assert sample["state"][0].equal(frame["state"])
+    assert sample["pad.time.state"].tolist() == [False]
+    assert sample["action"].equal(frame["action"])
+    assert "pad.time.action" not in sample
 
 
 def test_is_bucket_root() -> None:

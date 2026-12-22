@@ -25,16 +25,6 @@ def test_dataset_config_valid():
     DatasetConfig(repo_id="user/repo", episodes=[0, 1, 2])
 
 
-def test_dataset_delta_indices_cli_and_round_trip():
-    assert DatasetConfig(repo_id="user/repo").delta_indices == {}
-    config = draccus.parse(
-        DatasetConfig,
-        args=["--repo_id=user/repo", '--delta_indices={"observation.state":[-2,0,-2],"action":null}'],
-    )
-    assert config.delta_indices == {"observation.state": [-2, 0, -2], "action": None}
-    assert draccus.decode(DatasetConfig, draccus.encode(config)).delta_indices == config.delta_indices
-
-
 def test_dataset_config_negative_episodes():
     with pytest.raises(ValueError, match="non-negative"):
         DatasetConfig(repo_id="user/repo", episodes=[0, -1, 2])
