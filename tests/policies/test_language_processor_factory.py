@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from lerobot.configs.train import CheckpointFormat
+from lerobot.datasets import DatasetSchema
 from lerobot.policies import factory
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
@@ -90,7 +91,7 @@ def _run_training_until_processors(monkeypatch, cfg, stats, *, main_process=Fals
     cfg.tf32 = True
     cfg.checkpoint_format = CheckpointFormat.SAFETENSORS
     cfg.peft = None
-    cfg.dataset = SimpleNamespace(image_transforms=ImageTransformsConfig())
+    cfg.dataset = SimpleNamespace(image_transforms=ImageTransformsConfig(), use_imagenet_stats=False)
     accelerator = SimpleNamespace(
         num_processes=1, process_index=0, device=torch.device("cpu"), wait_for_everyone=lambda: None
     )
@@ -101,7 +102,7 @@ def _run_training_until_processors(monkeypatch, cfg, stats, *, main_process=Fals
     monkeypatch.setattr(
         trainer,
         "make_train_eval_datasets",
-        lambda _: (SimpleNamespace(meta=SimpleNamespace(stats=stats)), None),
+        lambda _: (SimpleNamespace(meta=SimpleNamespace(), schema=DatasetSchema({}, stats)), None),
     )
     monkeypatch.setattr(trainer, "make_policy", lambda **kwargs: SimpleNamespace(config=cfg.policy))
     pipelines = []

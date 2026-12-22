@@ -204,7 +204,11 @@ class DM05Policy(PreTrainedPolicy):
         super().__init__(config)
         config.validate_features()
         is_lerobot_checkpoint = _has_dm05_core_config_payload(config)
-        if dataset_meta is not None and hasattr(dataset_meta, "features"):
+        if (
+            config.action_feature_names is None
+            and dataset_meta is not None
+            and hasattr(dataset_meta, "features")
+        ):
             config.action_feature_names = flatten_feature_names(
                 dataset_meta.features.get(ACTION, {}).get("names")
             )

@@ -197,7 +197,7 @@ def test_dataset_playback_logs_each_score_on_its_own_topic(monkeypatch):
     class Dataset:
         repo_id = "test/dataset"
         fps = 10
-        meta = SimpleNamespace(camera_keys=[], depth_keys=[], stats={}, features={})
+        schema = SimpleNamespace(camera_keys=[], depth_keys=[], stats={}, features={})
 
         def __len__(self):
             return 2

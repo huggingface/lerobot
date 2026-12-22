@@ -66,13 +66,24 @@ def test_basic_renaming():
 
 
 def test_renaming_preserves_temporal_padding_keys():
-    processor = RenameObservationsProcessorStep(rename_map={"image": "observation.images.camera1"})
+    processor = RenameObservationsProcessorStep(
+        rename_map={
+            "image": "observation.images.camera1",
+            OBS_STATE: "observation.proprio",
+        }
+    )
     transition = create_transition(
         observation={
             "image": torch.zeros(1),
             "image_padding_mask": torch.ones(1, dtype=torch.bool),
+            OBS_STATE: torch.zeros(4),
         },
-        complementary_data={"pad.time.image": torch.ones(1, dtype=torch.bool)},
+        complementary_data={
+            "pad.time.image": torch.ones(1, dtype=torch.bool),
+            "pad.size.image": torch.tensor([16, 20]),
+            "pad.key.image": torch.tensor(True),
+            f"pad.dim.{OBS_STATE}": torch.tensor([False, False, True, True]),
+        },
     )
 
     processed = processor(transition)
@@ -80,15 +91,24 @@ def test_renaming_preserves_temporal_padding_keys():
     assert set(processed[TransitionKey.OBSERVATION]) == {
         "observation.images.camera1",
         "observation.images.camera1_padding_mask",
+        "observation.proprio",
     }
-    assert set(processed[TransitionKey.COMPLEMENTARY_DATA]) == {"pad.time.observation.images.camera1"}
+    assert set(processed[TransitionKey.COMPLEMENTARY_DATA]) == {
+        "pad.time.observation.images.camera1",
+        "pad.size.observation.images.camera1",
+        "pad.key.observation.images.camera1",
+        "pad.dim.observation.proprio",
+    }
 
 
 def test_raw_batch_keys_are_renamed_before_transition_grouping():
     batch = {
         "image": torch.zeros(1),
         "pad.time.image": torch.ones(1, dtype=torch.bool),
-        "actions": torch.zeros(1),
+        "pad.size.image": torch.tensor([16, 20]),
+        "pad.key.image": torch.tensor(False),
+        "actions": torch.zeros(4),
+        "pad.dim.actions": torch.tensor([False, False, True, True]),
     }
 
     renamed = rename_batch_keys(
@@ -99,7 +119,10 @@ def test_raw_batch_keys_are_renamed_before_transition_grouping():
     assert set(renamed) == {
         "observation.images.camera1",
         "pad.time.observation.images.camera1",
+        "pad.size.observation.images.camera1",
+        "pad.key.observation.images.camera1",
         "action",
+        "pad.dim.action",
     }
 
 
@@ -557,6 +580,8 @@ def test_rename_onto_an_existing_key(rename):
         rename(data, {"action.cartesian": ACTION})
     with pytest.raises(ValueError, match=r"'pad.time.action'"):
         rename({"pad.time.action": {}, "pad.time.action.cartesian": {}}, {"action.cartesian": ACTION})
+    with pytest.raises(ValueError, match=r"'pad.dim.action'"):
+        rename({"pad.dim.action": {}, "pad.dim.action.cartesian": {}}, {"action.cartesian": ACTION})
     # Renaming the existing key out of the way resolves the collision.
     assert rename(data, {"action.cartesian": ACTION, ACTION: "action.joint"}) == {
         "action.joint": {"dim": 8},

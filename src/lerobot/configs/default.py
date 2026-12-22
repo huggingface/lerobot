@@ -18,7 +18,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Literal
 
-from lerobot.transforms import ImageTransformsConfig
+from lerobot.transforms import DatasetTransform, ImageTransformsConfig
 from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
@@ -51,6 +51,8 @@ class DatasetConfig:
     # Episode indices to drop (e.g. corrupt or heterogeneous ones). Applied on top of `episodes`.
     exclude_episodes: list[int] | None = None
     image_transforms: ImageTransformsConfig = field(default_factory=ImageTransformsConfig)
+    # Deterministic per-sample transforms applied in order on CPU workers after decoding.
+    transforms: list[DatasetTransform] = field(default_factory=list)
     revision: str | None = None
     use_imagenet_stats: bool = True
     video_backend: str = field(default_factory=get_safe_default_video_backend)

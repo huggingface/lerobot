@@ -46,3 +46,14 @@ def test_preprocess_dataset_batch_normalizes_and_renames_before_processor():
     assert set(processed) == {f"{OBS_IMAGES}.camera1", ACTION}
     assert processed[f"{OBS_IMAGES}.camera1"].dtype == torch.float32
     torch.testing.assert_close(processed[f"{OBS_IMAGES}.camera1"], torch.ones(1, 3, 2, 2))
+
+
+def test_checkpoint_rename_preserves_camera_history_and_mask():
+    name = f"{OBS_IMAGES}.front"
+    mask = torch.tensor([[True, False]])
+    raw = {"cam": torch.full((1, 2, 3, 4, 4), 255, dtype=torch.uint8), "pad.time.cam": mask}
+    result = _preprocess_dataset_batch(raw, ["cam"], {"cam": name}, dict)
+    assert set(result) == {name, f"pad.time.{name}"}
+    assert result[name].shape == (1, 2, 3, 4, 4)
+    assert result[name].dtype == torch.float32
+    torch.testing.assert_close(result[f"pad.time.{name}"], mask)

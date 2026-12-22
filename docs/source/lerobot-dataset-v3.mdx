@@ -143,6 +143,8 @@ For example, if your camera key is `image`, this argument loads the two previous
 --dataset.delta_indices='{"image": [-2, -1, 0]}'
 ```
 
+Dataset transforms run after reading. If you rename `state` to `observation.state`, set the window on `state`. If you concatenate two sources, give them the same ordered frame offsets. Selecting a subset of columns after reading does not prevent the reader from loading other columns. `dataset.meta` describes the stored columns, and `dataset.schema` describes the features and statistics of the samples after the transforms.
+
 ## Dataset scores
 
 A score holds values computed for frames, such as a reward model's progress prediction. Each
