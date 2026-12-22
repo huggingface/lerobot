@@ -1892,3 +1892,124 @@ def test_remove_camera_then_split_dataset(sample_dataset, tmp_path):
             assert not any(column.startswith(f"stats/{camera}/") for column in pq.read_schema(path).names)
     assert camera in sample_dataset.meta.features
     assert camera in sample_dataset.meta.stats
+
+
+# --- Tool catalog preservation -------------------------------------------------------------------
+
+CUSTOM_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "gripper_hold",
+        "description": "Hold the gripper closed.",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+}
+
+
+def _tool_names(dataset):
+    return [tool["function"]["name"] for tool in dataset.meta.tools]
+
+
+@pytest.fixture
+def offline_hub():
+    """Keep dataset reloads local: no Hub version lookup or snapshot download."""
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version", return_value="v3.0"),
+        patch(
+            "lerobot.datasets.dataset_metadata.snapshot_download",
+            side_effect=lambda *_args, **kwargs: str(kwargs["local_dir"]),
+        ),
+    ):
+        yield
+
+
+@pytest.fixture
+def sample_dataset_with_tools(sample_dataset):
+    """The sample dataset with a custom (non-default) tool catalog declared in ``info.json``."""
+    sample_dataset.meta.tools = [CUSTOM_TOOL]
+    return LeRobotDataset(DUMMY_REPO_ID, root=sample_dataset.root)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(
+            lambda ds, out: delete_episodes(ds, episode_indices=[2], output_dir=out, repo_id="edited"),
+            id="delete_episodes",
+        ),
+        pytest.param(
+            lambda ds, out: remove_feature(ds, "observation.state", output_dir=out, repo_id="edited"),
+            id="remove_feature",
+        ),
+        pytest.param(
+            lambda ds, out: add_features(
+                ds,
+                {
+                    "reward": (
+                        np.zeros(50, dtype=np.float32),
+                        {"dtype": "float32", "shape": (1,), "names": None},
+                    )
+                },
+                output_dir=out,
+                repo_id="edited",
+            ),
+            id="add_features",
+        ),
+    ],
+)
+def test_edit_preserves_custom_tools(sample_dataset_with_tools, tmp_path, offline_hub, edit):
+    """Editing a dataset must not replace its declared tool catalog with the default one."""
+    edited = edit(sample_dataset_with_tools, tmp_path / "edited")
+
+    assert _tool_names(edited) == ["gripper_hold"]
+    assert load_info(edited.root).tools == [CUSTOM_TOOL]
+
+
+def test_split_preserves_custom_tools(sample_dataset_with_tools, tmp_path, offline_hub):
+    splits = split_dataset(
+        sample_dataset_with_tools, splits={"a": [0, 1], "b": [2, 3, 4]}, output_dir=tmp_path
+    )
+
+    assert {name: _tool_names(ds) for name, ds in splits.items()} == {
+        "a": ["gripper_hold"],
+        "b": ["gripper_hold"],
+    }
+
+
+def test_edit_does_not_declare_tools_on_unannotated_dataset(sample_dataset, tmp_path, offline_hub):
+    """A dataset without a declared catalog keeps falling back to the defaults (nothing is written)."""
+    edited = delete_episodes(
+        sample_dataset, episode_indices=[2], output_dir=tmp_path / "edited", repo_id="edited"
+    )
+
+    assert load_info(edited.root).tools is None
+
+
+def test_merge_unions_tool_catalogs(sample_dataset_with_tools, sample_dataset, tmp_path, offline_hub):
+    """Merging keeps the tools declared by any source; sources with no catalog are skipped."""
+    merged = merge_datasets(
+        [sample_dataset, sample_dataset_with_tools],
+        output_repo_id="merged",
+        output_dir=tmp_path / "merged",
+    )
+
+    assert _tool_names(merged) == ["gripper_hold"]
+
+
+def test_merge_warns_on_conflicting_tool_schemas(sample_dataset_with_tools, tmp_path, offline_hub, caplog):
+    """If two sources define the same tool name differently, the first definition wins and we warn."""
+    other_root = tmp_path / "other"
+    shutil.copytree(sample_dataset_with_tools.root, other_root)
+    other = LeRobotDataset(DUMMY_REPO_ID, root=other_root)
+    conflicting = {**CUSTOM_TOOL, "function": {**CUSTOM_TOOL["function"], "description": "Different."}}
+    other.meta.tools = [conflicting]
+
+    with caplog.at_level("WARNING"):
+        merged = merge_datasets(
+            [sample_dataset_with_tools, LeRobotDataset(DUMMY_REPO_ID, root=other_root)],
+            output_repo_id="merged",
+            output_dir=tmp_path / "merged",
+        )
+
+    assert load_info(merged.root).tools == [CUSTOM_TOOL]
+    assert "gripper_hold" in caplog.text

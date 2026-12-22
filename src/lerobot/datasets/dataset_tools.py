@@ -153,6 +153,7 @@ def delete_episodes(
         robot_type=dataset.meta.robot_type,
         root=output_dir,
         use_videos=len(dataset.meta.video_keys) > 0,
+        tools=dataset.meta.info.tools,
     )
 
     episode_mapping = {old_idx: new_idx for new_idx, old_idx in enumerate(episodes_to_keep)}
@@ -258,6 +259,7 @@ def split_dataset(
             chunks_size=dataset.meta.chunks_size,
             data_files_size_in_mb=dataset.meta.data_files_size_in_mb,
             video_files_size_in_mb=dataset.meta.video_files_size_in_mb,
+            tools=dataset.meta.info.tools,
         )
 
         video_metadata = None
@@ -408,6 +410,7 @@ def modify_features(
         robot_type=dataset.meta.robot_type,
         root=output_dir,
         use_videos=len(remaining_video_keys) > 0,
+        tools=dataset.meta.info.tools,
     )
 
     _copy_data_with_feature_changes(
@@ -1988,6 +1991,7 @@ def convert_image_to_video_dataset(
         chunks_size=dataset.meta.chunks_size,
         data_files_size_in_mb=dataset.meta.data_files_size_in_mb,
         video_files_size_in_mb=dataset.meta.video_files_size_in_mb,
+        tools=dataset.meta.info.tools,
     )
     video_path_template = new_meta.video_path
     if video_path_template is None:

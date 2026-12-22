@@ -58,6 +58,29 @@ from .video_utils import concatenate_video_files, get_video_duration_in_s
 
 logger = logging.getLogger(__name__)
 
+
+def _merge_tools(catalogs: list[list[dict] | None]) -> list[dict] | None:
+    """Union the tool catalogs declared by the source datasets, in first-seen order.
+
+    Sources that declare no catalog are skipped. If two sources declare a tool with the same
+    name but a different schema, the first definition is kept and a warning is logged.
+    Returns ``None`` when no source declares a catalog.
+    """
+    merged: dict[str, dict] = {}
+    for catalog in catalogs:
+        for tool in catalog or []:
+            name = tool.get("function", {}).get("name")
+            if name not in merged:
+                merged[name] = tool
+            elif merged[name] != tool:
+                logger.warning(
+                    "Tool '%s' is declared with different schemas across the datasets being merged; "
+                    "keeping the first definition.",
+                    name,
+                )
+    return list(merged.values()) or None
+
+
 type FeatureDict = dict[str, dict[str, Any]]
 type ChunkFile = tuple[int, int]
 
@@ -433,6 +456,7 @@ def aggregate_datasets(
         chunks_size=chunk_size,
         data_files_size_in_mb=data_files_size_in_mb,
         video_files_size_in_mb=video_files_size_in_mb,
+        tools=_merge_tools([m.info.tools for m in all_metadata]),
     )
 
     logger.info("Find all tasks")
