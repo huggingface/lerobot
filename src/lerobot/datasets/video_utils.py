@@ -769,7 +769,7 @@ def concatenate_video_files(
     # The concat demuxer requires every input to share the stream time bases of the first one: it
     # passes the packets of a later input through in that input's own time base. Remux mismatched
     # inputs to the first input's time bases so their timestamps stay correct in the output.
-    tmp_remux_dir = None
+    tmp_dir = Path(tempfile.mkdtemp())
     try:
         with av.open(str(input_video_paths[0])) as reference_container:
             reference_time_bases = {
@@ -788,34 +788,27 @@ def concatenate_video_files(
             if time_bases_match:
                 matched_input_paths.append(input_path)
                 continue
-            if tmp_remux_dir is None:
-                tmp_remux_dir = Path(tempfile.mkdtemp())
-            remuxed_path = tmp_remux_dir / f"{index}.mp4"
+            remuxed_path = tmp_dir / f"{index}.mp4"
             _remux_with_time_bases(input_path, remuxed_path, reference_time_bases)
             matched_input_paths.append(remuxed_path)
 
         # Create a temporary .ffconcat file to list the input video paths
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", suffix=".ffconcat", delete=False
-        ) as tmp_concatenate_file:
+        tmp_concatenate_path = tmp_dir / "inputs.ffconcat"
+        with open(tmp_concatenate_path, mode="w", encoding="utf-8") as tmp_concatenate_file:
             tmp_concatenate_file.write("ffconcat version 1.0\n")
             for input_path in matched_input_paths:
                 # FFmpeg single-quoted tokens require quotes to be escaped outside the token.
                 path = Path(input_path).resolve().as_posix().replace("'", "'\\''")
                 tmp_concatenate_file.write(f"file '{path}'\n")
-            tmp_concatenate_file.flush()
-            tmp_concatenate_path = tmp_concatenate_file.name
 
         # Create input and output containers
         input_container = av.open(
-            tmp_concatenate_path, mode="r", format="concat", options={"safe": "0"}
+            str(tmp_concatenate_path), mode="r", format="concat", options={"safe": "0"}
         )  # safe = 0 allows absolute paths as well as relative paths
 
-        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_named_file:
-            tmp_output_video_path = tmp_named_file.name
-
+        tmp_output_video_path = tmp_dir / "output.mp4"
         output_container = av.open(
-            tmp_output_video_path, mode="w", options={"movflags": "faststart"}
+            str(tmp_output_video_path), mode="w", options={"movflags": "faststart"}
         )  # faststart is to move the metadata to the beginning of the file to speed up loading
 
         # Replicate input streams in output container
@@ -846,11 +839,9 @@ def concatenate_video_files(
         input_container.close()
         output_container.close()
         shutil.move(tmp_output_video_path, output_video_path)
-        Path(tmp_concatenate_path).unlink()
     finally:
-        # Remove remuxed copies even when preparation or concatenation fails.
-        if tmp_remux_dir is not None:
-            shutil.rmtree(tmp_remux_dir, ignore_errors=True)
+        # Remove the intermediate files even when a step fails.
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class _CameraEncoderThread(threading.Thread):

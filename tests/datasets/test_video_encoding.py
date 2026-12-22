@@ -718,6 +718,26 @@ class TestConcatenateVideoFiles:
         assert not created[0].exists()
         assert all(Path(path).exists() for path in inputs)
 
+    def test_intermediate_files_removed_when_final_move_fails(self, tmp_path, monkeypatch):
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+        def failing_move(src, dst):
+            assert Path(src).exists()
+            raise OSError("disk full")
+
+        monkeypatch.setattr(video_utils.shutil, "move", failing_move)
+        retimed = tmp_path / "retimed.mp4"
+        self._stream_copy_to_90khz(TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed)
+        inputs = [TEST_ARTIFACTS_DIR / "clip_6frames.mp4", retimed]
+
+        with pytest.raises(OSError, match="disk full"):
+            concatenate_video_files(inputs, tmp_path / "out.mp4")
+
+        assert list(scratch.iterdir()) == []
+        assert all(Path(path).exists() for path in inputs)
+
     def test_compatibility_check_raises_on_different_codec(self, tmp_path):
         with pytest.raises(ValueError):
             concatenate_video_files(
