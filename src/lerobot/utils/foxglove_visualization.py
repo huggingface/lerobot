@@ -653,6 +653,8 @@ def serve_foxglove_dataset_playback(
         "last_idx": -1,
         "seek_idx": None,
         "generation": 0,
+        "autoplay_pending": autoplay,
+        "last_tick": time.monotonic(),
     }
 
     def index_at(t_ns: int) -> int:
@@ -664,20 +666,16 @@ def serve_foxglove_dataset_playback(
             PlaybackState(state["status"], state["cursor"], state["speed"], did_seek, "")
         )
 
-    # One-shot latch so autoplay fires only on the first client subscription.
-    autoplay_started = threading.Event()
-
     class _PlaybackListener(ServerListener):
         def on_subscribe(self, client, channel):
-            # Start playing automatically once a client actually connects (subscribes). Using the
-            # subscribe hook, rather than starting in Playing up front, means the timeline doesn't
-            # advance before anyone is watching. Fires once; the user can still pause/seek after.
-            if not autoplay:
-                return
             with lock:
-                if autoplay_started.is_set() or state["status"] != PlaybackStatus.Paused:
+                if not state["autoplay_pending"]:
                     return
-                autoplay_started.set()
+                state["autoplay_pending"] = False
+                state["last_tick"] = time.monotonic()
+                if n_frames == 1:
+                    # The only frame may have been advertised before the client subscribed.
+                    state["seek_idx"] = 0
                 state["status"] = PlaybackStatus.Playing
                 broadcast_state()
 
@@ -692,15 +690,22 @@ def serve_foxglove_dataset_playback(
                     did_seek = True
                 if req.playback_speed and req.playback_speed > 0:
                     state["speed"] = req.playback_speed
+                # A later subscription must respect a client's explicit play/pause decision.
+                if req.playback_command in (PlaybackCommand.Play, PlaybackCommand.Pause):
+                    state["autoplay_pending"] = False
+                was_playing = state["status"] == PlaybackStatus.Playing
                 if req.playback_command == PlaybackCommand.Play:
-                    # Restarting from the end replays from the beginning.
-                    if state["cursor"] >= last_ns:
+                    # Only a standalone Play at the end requests a replay.
+                    if not did_seek and state["cursor"] >= last_ns:
                         state["cursor"] = first_ns
                         state["seek_idx"] = 0
                         did_seek = True
                     state["status"] = PlaybackStatus.Playing
                 elif req.playback_command == PlaybackCommand.Pause:
                     state["status"] = PlaybackStatus.Paused
+                # Decoding may still be blocked on a frame from before the seek or pause.
+                if did_seek or (req.playback_command == PlaybackCommand.Play and not was_playing):
+                    state["last_tick"] = time.monotonic()
                 # A quick pause followed by play must still invalidate an in-flight read.
                 if did_seek or req.playback_command == PlaybackCommand.Pause:
                     state["generation"] += 1
@@ -722,13 +727,12 @@ def serve_foxglove_dataset_playback(
         # would otherwise make ``dt`` huge and produce one enormous catch-up batch; clamping it makes
         # playback trail wall-clock under a slow decoder while each tick emits a bounded frame range.
         max_tick_dt_s = 0.25
-        prev = time.monotonic()
         while not stop_event.is_set():
             time.sleep(1.0 / 60.0)
             with lock:
                 now = time.monotonic()
-                dt = min(now - prev, max_tick_dt_s)
-                prev = now
+                dt = min(now - state["last_tick"], max_tick_dt_s)
+                state["last_tick"] = now
                 seek_idx = state["seek_idx"]
                 playing = state["status"] == PlaybackStatus.Playing
                 if not playing and seek_idx is None:
