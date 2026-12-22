@@ -224,7 +224,7 @@ def test_warmup_failure_cleans_up(fake_ob):
     # Like the real SDK, block for a while before timing out with no frames.
     fake_ob.Pipeline.return_value.wait_for_frames.side_effect = lambda _timeout_ms: time.sleep(0.5)
     camera = OrbbecCamera(OrbbecCameraConfig(serial_number_or_name=SERIAL_NUMBER))
-    with pytest.raises((ConnectionError, TimeoutError)):
+    with pytest.raises(TimeoutError):
         camera.connect()
     assert not camera.is_connected
     assert camera.thread is None
