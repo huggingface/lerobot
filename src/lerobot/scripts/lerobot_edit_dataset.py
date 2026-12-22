@@ -201,24 +201,10 @@ Recompute stats for relative actions and push to hub:
         --operation.num_workers 4 \
         --push_to_hub true
 
-Compute the action and state stats of several datasets together and write them to a copy of each one:
+Share action and state stats between several datasets (saves a copy of each by default):
     lerobot-edit-dataset \
         --operation.type recompute_stats \
         --operation.repo_ids '["org/a", "org/b"]'
-
-Same for two folders, choosing where the copies go:
-    lerobot-edit-dataset \
-        --operation.type recompute_stats \
-        --operation.repo_ids '["org/demo", "org/demo"]' \
-        --operation.roots '["/data/demo/history", "/data/demo/corrections"]' \
-        --operation.new_roots '["/out/history", "/out/corrections"]'
-
-Same in-place (keeps the first original stats of each dataset in meta/stats.original.json):
-    lerobot-edit-dataset \
-        --operation.type recompute_stats \
-        --operation.repo_ids '["org/a", "org/b"]' \
-        --operation.new_repo_ids '["org/a", "org/b"]' \
-        --operation.overwrite true
 
 Re-encode all videos in a dataset (saves to lerobot/pusht_reencoded by default):
     lerobot-edit-dataset \
@@ -357,8 +343,8 @@ class RecomputeStatsConfig(OperationConfig):
     chunk_size: int = 50
     num_workers: int = 0
     overwrite: bool = False
-    # Compute the action and observation.state stats of several datasets together, instead of the stats of
-    # --repo_id. The lists are matched by position and replace --repo_id, --root, --new_repo_id and --new_root.
+    # Share action and state stats between several datasets. Lists are matched by position and replace
+    # --repo_id, --root, --new_repo_id and --new_root.
     repo_ids: list[str] | None = None
     roots: list[str] | None = None
     new_repo_ids: list[str] | None = None
@@ -739,7 +725,7 @@ class _StatsTarget(NamedTuple):
 def _resolve_stats_target(
     repo_id: str, new_repo_id: str | None, root: str | None, new_root: str | None, overwrite: bool
 ) -> _StatsTarget:
-    """Resolve the output of recompute_stats, refusing an in-place update unless ``overwrite`` is set."""
+    """Resolve the output, refusing an in-place update unless ``overwrite`` is set."""
     output_repo_id, input_root, output_root = _resolve_io_paths(
         repo_id,
         new_repo_id,
@@ -775,20 +761,18 @@ def _copy_dataset(input_root: Path, output_root: Path) -> None:
 def _resolve_shared_stats_targets(
     cfg: EditDatasetConfig, operation: RecomputeStatsConfig
 ) -> list[_StatsTarget]:
-    """Resolve every dataset of a shared recompute_stats and check that the whole group can be written."""
+    """Resolve every dataset and check that the whole group can be written."""
+    repo_ids = operation.repo_ids or []
+    optional_lists = (operation.new_repo_ids, operation.roots, operation.new_roots)
     if cfg.repo_id or cfg.root or cfg.new_repo_id or cfg.new_root:
         raise ValueError(
-            "--repo_id, --root, --new_repo_id and --new_root select a single dataset and cannot be combined "
-            "with --operation.repo_ids, --operation.roots, --operation.new_repo_ids and --operation.new_roots"
+            "--repo_id, --root, --new_repo_id and --new_root cannot be used with their list versions"
         )
-    repo_ids = operation.repo_ids or []
     if len(repo_ids) < 2:
         raise ValueError(f"--operation.repo_ids needs at least two datasets to share stats, got {repo_ids}")
-    optional_lists = (operation.new_repo_ids, operation.roots, operation.new_roots)
     if any(values is not None and len(values) != len(repo_ids) for values in optional_lists):
         raise ValueError(
-            "--operation.roots, --operation.new_repo_ids and --operation.new_roots need one value per "
-            f"dataset in --operation.repo_ids ({len(repo_ids)})"
+            f"The other lists need one value per dataset in --operation.repo_ids ({len(repo_ids)})"
         )
     unset: list[str | None] = [None] * len(repo_ids)
     targets = [
@@ -803,9 +787,7 @@ def _resolve_shared_stats_targets(
         if not (target.input_root / "meta" / "info.json").is_file():
             raise FileNotFoundError(f"No local LeRobot dataset found at {target.input_root}")
         if target.output_root.is_relative_to(HF_LEROBOT_HUB_CACHE.resolve()):
-            raise ValueError(
-                f"{target.output_root} is in the read-only Hub snapshot cache; write to another directory"
-            )
+            raise ValueError(f"Cannot write to the read-only Hub snapshot cache: {target.output_root}")
         written_path = target.output_root / "meta" if target.in_place else target.output_root.parent
         existing_path = next(path for path in (written_path, *written_path.parents) if path.exists())
         if not os.access(existing_path, os.W_OK):
@@ -818,9 +800,7 @@ def _resolve_shared_stats_targets(
             used_paths += [target.output_root, old_path]
     for path, other_path in combinations(used_paths, 2):
         if path.is_relative_to(other_path) or other_path.is_relative_to(path):
-            raise ValueError(
-                f"recompute_stats needs separate directories, but {path} and {other_path} overlap"
-            )
+            raise ValueError(f"The directories {path} and {other_path} overlap")
 
     output_repo_ids = [target.repo_id for target in targets]
     if cfg.push_to_hub and len(set(output_repo_ids)) < len(output_repo_ids):
@@ -831,8 +811,8 @@ def _resolve_shared_stats_targets(
 def _handle_shared_recompute_stats(cfg: EditDatasetConfig, operation: RecomputeStatsConfig) -> None:
     targets = _resolve_shared_stats_targets(cfg, operation)
 
-    # One unusable dataset invalidates the stats of the whole group: read everything before writing anything.
-    stats = compute_shared_stats(
+    # Read and check the whole group before writing anything.
+    new_stats = compute_shared_stats(
         [target.input_root for target in targets],
         relative_action=operation.relative_action,
         relative_exclude_joints=operation.relative_exclude_joints,
@@ -840,17 +820,11 @@ def _handle_shared_recompute_stats(cfg: EditDatasetConfig, operation: RecomputeS
         num_workers=operation.num_workers,
     )
 
-    written_roots: list[str] = []
-    try:
-        for target in targets:
-            if not target.in_place:
-                _copy_dataset(target.input_root, target.output_root)
-            write_shared_stats(stats, target.output_root, keep_original=target.in_place)
-            written_roots.append(str(target.output_root))
-            logging.info(f"Shared stats written to {target.output_root}")
-    except BaseException:
-        logging.error(f"Interrupted: only these datasets have the shared stats: {written_roots}")
-        raise
+    for target, stats in zip(targets, new_stats, strict=True):
+        if not target.in_place:
+            _copy_dataset(target.input_root, target.output_root)
+        write_shared_stats(stats, target.output_root, keep_original=target.in_place)
+        logging.info(f"Shared stats written to {target.output_root}")
 
     if cfg.push_to_hub:
         for target in targets:

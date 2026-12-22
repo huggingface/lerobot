@@ -49,6 +49,7 @@ from lerobot.configs import (
     encoder_config_from_video_info,
     rgb_encoder_defaults,
 )
+from lerobot.processor import RelativeActionsProcessorStep
 from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME, OBS_IMAGE, OBS_STATE
 from lerobot.utils.feature_utils import flatten_feature_names
 from lerobot.utils.io_utils import load_json, write_json
@@ -56,13 +57,10 @@ from lerobot.utils.utils import flatten_dict
 
 from .aggregate import aggregate_datasets
 from .compute_stats import (
-    RunningQuantileStats,
-    _get_relative_action_mask,
-    _get_valid_chunk_starts,
-    _update_relative_action_stats,
     aggregate_stats,
     compute_episode_stats,
     compute_relative_action_stats,
+    get_feature_stats,
 )
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .dataset_reader import DatasetReader
@@ -71,7 +69,6 @@ from .io_utils import (
     get_parquet_file_size_in_mb,
     load_episodes,
     load_info,
-    load_stats,
     write_info,
     write_stats,
     write_tasks,
@@ -1918,49 +1915,55 @@ def recompute_stats(
     return dataset
 
 
-def _check_shared_stats_inputs(roots: list[Path], infos: list[DatasetInfo], relative_action: bool) -> None:
-    """Raise unless action and state have the same dimensions, in the same order, in every dataset."""
+def _get_dimension_names(feature: dict) -> list[str] | None:
+    """Return the names that identify each dimension of a feature."""
+    names = feature.get("names")
+    flat_names = flatten_feature_names(names)
+    if isinstance(names, dict) and flat_names and len(set(flat_names)) < len(flat_names):
+        # Repeated names, such as the joints of two arms, need their group.
+        return [f"{group}/{name}" for group, group_names in names.items() for name in group_names]
+    return flat_names
+
+
+def _check_shared_stats_inputs(
+    roots: list[Path], infos: list[DatasetInfo], relative_action: bool, exclude_joints: list[str]
+) -> None:
+    """Raise unless the same position holds the same dimension in every dataset."""
+    layouts: list[dict] = []
     for root, info in zip(roots, infos, strict=True):
         check_version_compatibility(str(root), info.codebase_version, CODEBASE_VERSION)
         if info.storage_format not in (None, DEFAULT_STORAGE_FORMAT):
             raise NotImplementedError(
-                f"Shared stats are not supported for storage_format={info.storage_format!r} ({root})"
+                f"Shared stats do not support storage_format={info.storage_format!r} ({root})"
             )
-        for key in (ACTION, OBS_STATE):
-            if key not in info.features:
-                raise ValueError(f"{root} has no {key!r} feature")
-            layout, expected = (
-                (tuple(features[key]["shape"]), flatten_feature_names(features[key].get("names")))
-                for features in (info.features, infos[0].features)
-            )
-            if layout != expected:
-                raise ValueError(
-                    f"{key!r} has shape and names {layout} in {root}, but {expected} in {roots[0]}. "
-                    "Datasets can only share stats when their dimensions match in number, name and order."
-                )
-        if relative_action and info.fps != infos[0].fps:
-            raise ValueError(
-                f"{root} is recorded at {info.fps} fps, but {roots[0]} at {infos[0].fps} fps: "
-                "their relative action chunks do not span the same duration"
-            )
+        if not {ACTION, OBS_STATE} <= info.features.keys():
+            raise ValueError(f"{root} needs both {ACTION!r} and {OBS_STATE!r} to share stats")
+        layout: dict = {
+            key: (info.features[key]["shape"], _get_dimension_names(info.features[key]))
+            for key in (ACTION, OBS_STATE)
+        }
+        if relative_action:
+            layout["fps"] = info.fps  # chunks must span the same duration
+        layouts.append(layout)
+        if layout != layouts[0]:
+            raise ValueError(f"Cannot share stats: {root} has {layout}, but {roots[0]} has {layouts[0]}")
 
-
-def _check_relative_action_pairing(features: dict[str, dict], relative_mask: np.ndarray) -> None:
-    """Raise if subtracting the state by position would pair an action dimension with another one's state."""
-    action_dim, state_dim = len(relative_mask), features[OBS_STATE]["shape"][0]
-    if state_dim < action_dim:
-        raise ValueError(
-            f"Relative actions need a state value for each of the {action_dim} action dimensions, got {state_dim}"
-        )
-    action_names = flatten_feature_names(features[ACTION].get("names")) or []
-    state_names = flatten_feature_names(features[OBS_STATE].get("names")) or []
-    for action_name, state_name, is_relative in zip(action_names, state_names, relative_mask, strict=False):
-        # Naming conventions may differ, but a name found elsewhere in the state is a wrong pairing.
-        if is_relative and action_name != state_name and action_name in state_names:
-            raise ValueError(
-                f"Action {action_name!r} is at the position of state {state_name!r}, so its relative "
-                "action would subtract the wrong state value"
-            )
+    if not relative_action:
+        return
+    # Relative actions subtract the state by position.
+    (action_shape, action_names), (state_shape, state_names) = layouts[0][ACTION], layouts[0][OBS_STATE]
+    if state_shape[0] < action_shape[0]:
+        raise ValueError(f"Relative actions need {action_shape[0]} state dimensions, got {state_shape[0]}")
+    mask = RelativeActionsProcessorStep(
+        exclude_joints=exclude_joints,
+        action_names=flatten_feature_names(infos[0].features[ACTION].get("names")),
+    )._build_mask(action_shape[0])
+    for action_name, state_name, is_relative in zip(
+        action_names or [], state_names or [], mask, strict=False
+    ):
+        # Names may differ, but one found elsewhere in the state is a wrong pairing.
+        if is_relative and action_name != state_name and action_name in (state_names or []):
+            raise ValueError(f"Relative action {action_name!r} would subtract state {state_name!r}")
 
 
 def compute_shared_stats(
@@ -1969,108 +1972,58 @@ def compute_shared_stats(
     relative_exclude_joints: list[str] | None = None,
     chunk_size: int = 50,
     num_workers: int = 0,
-) -> dict[str, dict[str, np.ndarray]]:
+) -> list[dict]:
     """Compute the action and state stats of several datasets as if they were one.
 
-    Every vector has the same weight, whichever dataset it comes from. The datasets are only read.
-    Quantiles are estimated over all vectors, whereas :func:`recompute_stats` takes the envelope of the
-    per-episode quantiles for absolute features.
-
-    Args:
-        roots: Root directories of the datasets. Their actions and states must have the same meaning
-            and units, which only their shapes and dimension names can be checked for.
-        relative_action: See :func:`recompute_stats`. Episodes shorter than ``chunk_size`` only
-            contribute their states.
-        relative_exclude_joints: See :func:`recompute_stats`.
-        chunk_size: See :func:`recompute_stats`.
-        num_workers: See :func:`recompute_stats`.
+    Loads all actions and states in memory. See :func:`recompute_stats` for the other arguments.
 
     Returns:
-        The stats of ``action`` and ``observation.state``.
+        The new content of each dataset's ``meta/stats.json``. Nothing is written.
     """
-    infos = [load_info(root) for root in roots]
-    _check_shared_stats_inputs(roots, infos, relative_action)
-
-    features = infos[0].features
     if relative_exclude_joints is None:
         relative_exclude_joints = ["gripper"]
-    relative_mask = _get_relative_action_mask(features[ACTION], relative_exclude_joints)
-    if relative_action:
-        _check_relative_action_pairing(features, relative_mask)
+    infos = [load_info(root) for root in roots]
+    _check_shared_stats_inputs(roots, infos, relative_action, relative_exclude_joints)
+    # Read the files directly: ``LeRobotDataset`` converts the unit of depth stats.
+    stats_paths = [root / STATS_PATH for root in roots]
+    current_stats = [load_json(path) if path.exists() else {} for path in stats_paths]
 
-    action_stats, state_stats = RunningQuantileStats(), RunningQuantileStats()
-    num_chunks = 0
-    for root in roots:
-        num_previous_chunks = num_chunks
-        # Last rows of the previous file, for the chunks that continue in the next one.
-        tail: tuple[np.ndarray, ...] | None = None
+    columns: dict[str, list[np.ndarray]] = {ACTION: [], OBS_STATE: [], "episode_index": []}
+    num_episodes = 0
+    for root, info in zip(roots, infos, strict=True):
         for parquet_path in tqdm(_get_data_files(root), desc=f"Reading {root}"):
-            df = pd.read_parquet(parquet_path, columns=[ACTION, OBS_STATE, "episode_index"])
-            actions = _column_to_numpy(df[ACTION]).reshape(len(df), -1)
-            states = _column_to_numpy(df[OBS_STATE]).reshape(len(df), -1)
-            if not (np.isfinite(actions).all() and np.isfinite(states).all()):
-                raise ValueError(f"{parquet_path} has non-finite action or state values")
+            df = pd.read_parquet(parquet_path, columns=list(columns))
+            for key in (ACTION, OBS_STATE):
+                values = _column_to_numpy(df[key]).reshape(len(df), -1)
+                if not np.isfinite(values).all():
+                    raise ValueError(f"{parquet_path} has non-finite {key!r} values")
+                columns[key].append(values)
+            # Keep episodes distinct, so that no action chunk spans two datasets.
+            columns["episode_index"].append(df["episode_index"].to_numpy() + num_episodes)
+        num_episodes += info.total_episodes
+    frames = {key: np.concatenate(parts) for key, parts in columns.items()}
 
-            state_stats.update(states)
-            if not relative_action:
-                action_stats.update(actions)
-                continue
-
-            rows: tuple[np.ndarray, ...] = (
-                actions.astype(np.float32),
-                states.astype(np.float32),
-                df["episode_index"].to_numpy(),
-            )
-            if tail is not None:
-                rows = tuple(np.concatenate(parts) for parts in zip(tail, rows, strict=True))
-            valid_starts = _get_valid_chunk_starts(rows[2], chunk_size)
-            _update_relative_action_stats(
-                action_stats, valid_starts, rows[0], rows[1], chunk_size, relative_mask, num_workers
-            )
-            num_chunks += len(valid_starts)
-            # Too few rows for a full chunk, so none is counted twice.
-            tail = tuple(column[max(len(column) - (chunk_size - 1), 0) :] for column in rows)
-
-        if relative_action and num_chunks == num_previous_chunks:
-            logger.warning(f"{root} has no episode of {chunk_size} frames: only its states are counted")
-
-    if relative_action and num_chunks == 0:
-        raise ValueError(f"No dataset has an episode of at least chunk_size={chunk_size} frames")
-
-    return {ACTION: action_stats.get_statistics(), OBS_STATE: state_stats.get_statistics()}
+    shared_stats = {OBS_STATE: get_feature_stats(frames[OBS_STATE], axis=0, keepdims=False)}
+    if relative_action:
+        shared_stats[ACTION] = compute_relative_action_stats(
+            frames, infos[0].features, chunk_size, relative_exclude_joints, num_workers
+        )
+    else:
+        shared_stats[ACTION] = get_feature_stats(frames[ACTION], axis=0, keepdims=False)
+    return [serialize_dict({**stats, **shared_stats}) for stats in current_stats]
 
 
-def write_shared_stats(
-    stats: dict[str, dict[str, np.ndarray]], root: Path, keep_original: bool = False
-) -> None:
-    """Replace the given entries of a dataset's ``meta/stats.json`` and leave the other ones untouched.
-
-    Args:
-        stats: Stats returned by :func:`compute_shared_stats`.
-        root: Root directory of the dataset to update.
-        keep_original: If True, first save the current file as ``meta/stats.original.json``, unless an
-            earlier update already did.
-    """
+def write_shared_stats(stats: dict, root: Path, keep_original: bool = False) -> None:
+    """Atomically replace ``meta/stats.json``, keeping the first original if ``keep_original`` is set."""
     stats_path = root / STATS_PATH
-    # Not ``LeRobotDataset.meta.stats``, whose depth entries are converted to the unit frames are read in.
-    current_stats = {}
+    temporary_path = stats_path.with_name(f"{stats_path.name}.tmp")
+    write_json(stats, temporary_path)
     if stats_path.exists():
-        current_stats = load_json(stats_path)
         original_path = stats_path.with_name("stats.original.json")
         if keep_original and not original_path.exists():
             shutil.copy2(stats_path, original_path)
-
-    # Replace the file in one step, so an interrupted write never leaves it truncated.
-    temporary_path = stats_path.with_name(f"{stats_path.name}.tmp")
-    write_json(serialize_dict({**current_stats, **stats}), temporary_path)
-    if stats_path.exists():
         shutil.copymode(stats_path, temporary_path)
     os.replace(temporary_path, stats_path)
-
-    written_stats = load_stats(root) or {}
-    for key, feature_stats in stats.items():
-        if any(not np.array_equal(written_stats[key][name], value) for name, value in feature_stats.items()):
-            raise RuntimeError(f"{stats_path} does not hold the {key!r} stats that were just written")
 
 
 def convert_image_to_video_dataset(

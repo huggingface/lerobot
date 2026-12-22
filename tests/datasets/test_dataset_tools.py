@@ -46,6 +46,8 @@ from lerobot.datasets.dataset_tools import (
 )
 from lerobot.datasets.io_utils import load_episodes, load_info
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.scripts.lerobot_edit_dataset import EditDatasetConfig, RecomputeStatsConfig, edit_dataset
+from lerobot.utils.constants import ACTION, OBS_STATE
 from tests.datasets.test_video_encoding import require_h264, require_hevc, require_libsvtav1
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_DEPTH_FEATURES, DUMMY_DEPTH_KEY, DUMMY_REPO_ID
 from tests.fixtures.dataset_factories import add_frames
@@ -1892,3 +1894,112 @@ def test_remove_camera_then_split_dataset(sample_dataset, tmp_path):
             assert not any(column.startswith(f"stats/{camera}/") for column in pq.read_schema(path).names)
     assert camera in sample_dataset.meta.features
     assert camera in sample_dataset.meta.stats
+
+
+def _make_stats_dataset(root, frames, names):
+    """Write one episode of (action, state) frames, with a depth entry that the reader would convert."""
+    features = {key: {"dtype": "float32", "shape": (2,), "names": names} for key in (ACTION, OBS_STATE)}
+    dataset = LeRobotDataset.create(f"org/{root.name}", fps=10, root=root, features=features)
+    for action, state in frames:
+        dataset.add_frame({ACTION: np.float32(action), OBS_STATE: np.float32(state), "task": "task"})
+    dataset.save_episode()
+    dataset.finalize()
+    stats = _read_stats(root) | {"observation.images.depth": {"mean": [[[0.5]]], "count": [3]}}
+    (root / "meta" / "stats.json").write_text(json.dumps(stats))
+    return root
+
+
+def _read_stats(root):
+    return json.loads((root / "meta" / "stats.json").read_text())
+
+
+def _read_files(directory):
+    return {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
+
+
+def _recompute_shared_stats(roots, new_roots, push_to_hub=False, **kwargs):
+    operation = RecomputeStatsConfig(
+        repo_ids=[f"org/{root.name}" for root in roots],
+        roots=[str(root) for root in roots],
+        new_roots=[str(root) for root in new_roots],
+        **kwargs,
+    )
+    edit_dataset(EditDatasetConfig(operation=operation, push_to_hub=push_to_hub))
+
+
+def test_shared_absolute_stats(tmp_path, monkeypatch):
+    values = {"a": [0, 2], "b": [4, 6, 8], "c": [10], "d": [12, 14]}
+    roots = [
+        _make_stats_dataset(tmp_path / name, [((v, 0), (v, 1)) for v in frames], ["joint", "gripper"])
+        for name, frames in values.items()
+    ]
+    before = {root: (_read_stats(root), _read_files(root)) for root in roots}
+    in_place_path = roots[3] / "meta" / "stats.json"
+    in_place_path.chmod(0o664)
+    pushed = []
+    monkeypatch.setattr(LeRobotDataset, "push_to_hub", lambda self: pushed.append(self.repo_id))
+
+    # The first three are copied, the last one is updated in place.
+    new_roots = [tmp_path / "out" / root.name for root in roots[:3]] + roots[3:]
+    _recompute_shared_stats(roots, new_roots, overwrite=True, push_to_hub=True)
+
+    for root, new_root in zip(roots, new_roots, strict=True):
+        original_stats, original_files = before[root]
+        stats = _read_stats(new_root)
+        for key in (ACTION, OBS_STATE):
+            assert stats[key] == _read_stats(new_roots[0])[key]
+            np.testing.assert_allclose((stats[key]["mean"][0], stats[key]["std"][0]), (7, 21**0.5))
+            assert stats[key]["count"] == [8]
+            assert stats.pop(key) != original_stats.pop(key)
+        assert stats == original_stats
+        if new_root != root:
+            assert _read_files(root) == original_files
+    # The in-place update keeps the original file and its permissions.
+    assert in_place_path.stat().st_mode & 0o777 == 0o664
+    assert in_place_path.with_name("stats.original.json").read_bytes() == before[roots[3]][1][in_place_path]
+    assert pushed == ["org/a_recomputed_stats", "org/b_recomputed_stats", "org/c_recomputed_stats", "org/d"]
+
+
+def test_shared_relative_stats(tmp_path):
+    frames = [((11, 1), (10, 0)), ((14, 2), (12, 0)), ((19, 3), (16, 0))]
+    long = _make_stats_dataset(tmp_path / "long", frames, ["joint", "gripper"])
+    # Too short for a chunk: only its state counts.
+    names = {"arm": ["joint"], "hand": ["gripper"]}
+    short = _make_stats_dataset(tmp_path / "short", [((99, 9), (18, 0))], names)
+    # The second chunk starts in one file and ends in the next.
+    data_path = long / "data" / "chunk-000" / "file-000.parquet"
+    df = pd.read_parquet(data_path)
+    df[:2].to_parquet(data_path)
+    df[2:].to_parquet(data_path.with_name("file-001.parquet"))
+
+    new_roots = [tmp_path / "long_new", tmp_path / "short_new"]
+    _recompute_shared_stats([long, short], new_roots, relative_action=True, chunk_size=2)
+
+    stats = _read_stats(tmp_path / "short_new")
+    # Chunks: joint [11, 14] - 10 and [14, 19] - 12, gripper kept absolute as [1, 2] and [2, 3].
+    np.testing.assert_allclose(stats[ACTION]["mean"], [3.5, 2])
+    assert (stats[ACTION]["min"], stats[ACTION]["max"], stats[ACTION]["count"]) == ([1, 1], [7, 3], [4])
+    np.testing.assert_allclose(stats[OBS_STATE]["mean"], [14, 0])
+    assert stats[OBS_STATE]["count"] == [4]
+
+
+@pytest.mark.parametrize(
+    "new_names, second_action, kwargs, match",
+    [
+        (["a", "new_b"], 1, {}, "in-place"),
+        (["new", "new/b"], 1, {}, "overlap"),
+        (["new_a", "new_b"], np.nan, {}, "non-finite"),
+        (["new_a", "new_b"], 1, {"relative_action": True, "chunk_size": 3}, "chunk_size=3"),
+    ],
+)
+def test_shared_stats_failure_writes_nothing(tmp_path, new_names, second_action, kwargs, match):
+    roots = [
+        _make_stats_dataset(tmp_path / name, [((action, 0), (0, 0)), ((2, 1), (1, 1))], ["joint", "gripper"])
+        for name, action in (("a", 0), ("b", second_action))
+    ]
+    before = _read_files(tmp_path)
+
+    with pytest.raises((ValueError, RuntimeError), match=match):
+        _recompute_shared_stats(roots, [tmp_path / name for name in new_names], **kwargs)
+
+    assert _read_files(tmp_path) == before

@@ -328,46 +328,30 @@ To re-encode only one stream type and leave the other untouched, use the Python 
 
 #### Recompute Stats
 
-Recompute the numeric entries of `meta/stats.json` from the data files. The result goes to a copy of the dataset, unless the output is the dataset itself and `overwrite` is set. See [Action Representations](./action_representations) for the stats of relative actions.
+Recompute `meta/stats.json` for one dataset with `--repo_id`, or share the `action` and `observation.state` stats of several datasets with `repo_ids`. Shared stats are computed over all frames of the group and written to each dataset.
 
 ```bash
-lerobot-edit-dataset \
-    --repo_id lerobot/pusht \
-    --new_repo_id lerobot/pusht_new_stats \
-    --operation.type recompute_stats
-```
-
-Datasets whose actions and states have the same meaning, order and units can share one normalization. Pass them together to compute the stats of `action` and `observation.state` once, over all their frames, and write them to each dataset. The other stats, and the frames, do not change.
-
-```bash
-# Write a copy of each dataset, named <repo_id>_recomputed_stats
+# Save a copy of each dataset as <repo_id>_recomputed_stats
 lerobot-edit-dataset \
     --operation.type recompute_stats \
     --operation.repo_ids '["org/a", "org/b"]'
 
-# Two folders of the same repository, with an explicit output for each
+# Update local datasets in place
 lerobot-edit-dataset \
     --operation.type recompute_stats \
     --operation.repo_ids '["org/demo", "org/demo"]' \
-    --operation.roots '["/data/demo/history", "/data/demo/corrections"]' \
-    --operation.new_roots '["/out/history", "/out/corrections"]'
-
-# Update the datasets in place
-lerobot-edit-dataset \
-    --operation.type recompute_stats \
-    --operation.repo_ids '["org/a", "org/b"]' \
-    --operation.new_repo_ids '["org/a", "org/b"]' \
+    --operation.roots '["/data/history", "/data/corrections"]' \
+    --operation.new_roots '["/data/history", "/data/corrections"]' \
     --operation.overwrite true
 ```
 
 **Parameters:**
 
-- `relative_action`, `chunk_size`, `relative_exclude_joints`: Compute the action stats on relative action chunks. Use the same values for training (default: `false`, `50`, `["gripper"]`).
-- `num_workers`: Number of threads for relative action stats (default: `0`).
-- `overwrite`: Allow updating a dataset in place (default: `false`).
-- `repo_ids`, `roots`, `new_repo_ids`, `new_roots`: Lists matched by position that replace `--repo_id`, `--root`, `--new_repo_id` and `--new_root` when datasets share their stats.
+- `repo_ids`, `roots`, `new_repo_ids`, `new_roots`: One value per dataset, in the same order.
+- `overwrite`: Allow in-place updates (default: `false`). The first original file is kept as `meta/stats.original.json` when several datasets are updated.
+- `relative_action`, `chunk_size`, `relative_exclude_joints`: See [Action Representations](./action_representations).
 
-**Note:** Every frame has the same weight, so a larger dataset has more influence on shared stats. All datasets are read and checked before anything is written. The tool compares shapes and dimension names, but it cannot check units. An in-place update of several datasets keeps the first original file of each one as `meta/stats.original.json`.
+**Note:** Only share stats between datasets with the same action and state meaning, order and units. Units are not checked.
 
 ### Show the information of datasets
 
