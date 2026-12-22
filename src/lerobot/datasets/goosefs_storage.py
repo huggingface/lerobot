@@ -149,6 +149,24 @@ def _parse_bool(value: str | bool) -> bool:
     raise ValueError(f"Invalid boolean value: {value!r}")
 
 
+def _status_flag(status: Any, attr: str, method: str, default: bool = False) -> bool:
+    """Read a GooseFS URIStatus flag from either a bool field or a bound method.
+
+    The real SDK exposes ``folder`` / ``completed`` as bools and ``is_folder()`` /
+    ``is_completed()`` as methods. Unit-test mocks often set ``is_folder`` as a bool.
+    ``getattr(status, "is_folder", False)`` is truthy for the unbound/bound method.
+    """
+    value = getattr(status, attr, None)
+    if isinstance(value, bool):
+        return value
+    method_value = getattr(status, method, None)
+    if callable(method_value):
+        return bool(method_value())
+    if isinstance(method_value, bool):
+        return method_value
+    return default
+
+
 def normalize_rel_path(rel_path: str) -> str:
     """Validate and normalize a dataset-relative POSIX path (disallowing traversal or URIs)."""
     raw = str(rel_path).replace("\\", "/").strip()
@@ -703,7 +721,7 @@ class GoosefsSdkAdapter:
         fs = self._get_client()
         full = self._full_path(rel_path)
         status = fs.get_status(full)
-        is_dir = bool(getattr(status, "is_folder", False))
+        is_dir = _status_flag(status, "folder", "is_folder")
         mtime_ms = int(getattr(status, "last_modification_time_ms", 0))
         file_id = int(getattr(status, "file_id", 0))
         return {
@@ -712,7 +730,7 @@ class GoosefsSdkAdapter:
             "type": "directory" if is_dir else "file",
             "mtime": mtime_ms / 1000.0,
             "etag": f"{file_id}:{mtime_ms}",
-            "is_completed": bool(getattr(status, "is_completed", True)),
+            "is_completed": _status_flag(status, "completed", "is_completed", default=True),
         }
 
     def list_files(self, rel_prefix: str = "", *, recursive: bool = True) -> list[str]:
@@ -725,11 +743,11 @@ class GoosefsSdkAdapter:
             grouped = fs.list_status_grouped(target, recursive=True)
             for statuses in grouped.values():
                 for st in statuses:
-                    if not getattr(st, "is_folder", False):
+                    if not _status_flag(st, "folder", "is_folder"):
                         files.append(self._to_rel_path(st.path))
         else:
             for st in fs.list_status(target):
-                if getattr(st, "is_folder", False):
+                if _status_flag(st, "folder", "is_folder"):
                     if recursive:
                         files.extend(self.list_files(self._to_rel_path(st.path), recursive=True))
                 else:
