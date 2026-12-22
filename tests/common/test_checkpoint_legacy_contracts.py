@@ -52,7 +52,12 @@ from lerobot.common.train_utils import (
 from lerobot.configs.accelerator import FSDPConfig
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TRAIN_CONFIG_NAME, CheckpointFormat, TrainPipelineConfig
-from lerobot.distributed.checkpoint import dcp_to_safetensors, is_sharded_module
+from lerobot.distributed.checkpoint import (
+    dcp_to_safetensors,
+    is_sharded_module,
+    load_sharded_optimizer,
+    save_sharded_optimizer,
+)
 from lerobot.optim.optimizers import save_optimizer_state
 from lerobot.utils.constants import PRETRAINED_MODEL_DIR, TRAINING_STATE_DIR, TRAINING_STEP
 from lerobot.utils.io_utils import write_json
@@ -182,6 +187,54 @@ class TestV060HardBreak:
     def test_topology_reader_falls_back_to_legacy_num_processes(self, tmp_path):
         make_v060_fsdp_checkpoint(tmp_path)
         assert load_training_metadata(tmp_path / TRAINING_STATE_DIR)["dp_world_size"] == 4
+
+
+class TestShardedOptimizerLazyState:
+    def test_sharded_optimizer_resumes_with_unused_trainable_param(self, tmp_path, accelerate_state):
+        """Trainable parameters without saved optimizer state resume uninitialized."""
+        accelerator = sharded_passthrough_accelerator()
+        model = torch.nn.Linear(4, 2)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        model.weight.sum().backward()
+        optimizer.step()
+        optimizer.zero_grad()
+        assert model.bias not in optimizer.state
+        save_sharded_optimizer(accelerator, optimizer, model, tmp_path)
+
+        resumed = torch.nn.Linear(4, 2)
+        resumed.load_state_dict(model.state_dict())
+        resumed_optimizer = torch.optim.AdamW(resumed.parameters(), lr=1e-2)
+        load_sharded_optimizer(accelerator, resumed_optimizer, resumed, tmp_path)
+        assert resumed.bias not in resumed_optimizer.state
+        assert resumed.weight in resumed_optimizer.state
+
+        for layer, opt in ((model, optimizer), (resumed, resumed_optimizer)):
+            layer(torch.ones(1, 4)).sum().backward()
+            opt.step()
+            opt.zero_grad()
+        for expected, actual in zip(model.parameters(), resumed.parameters(), strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            assert set(resumed_optimizer.state[actual]) == set(optimizer.state[expected])
+            for key in optimizer.state[expected]:
+                torch.testing.assert_close(
+                    resumed_optimizer.state[actual][key], optimizer.state[expected][key], rtol=0, atol=0
+                )
+
+    def test_sharded_optimizer_rejects_trainable_param_missing_from_saved_groups(
+        self, tmp_path, accelerate_state
+    ):
+        """Renamed or missing trainable parameters still fail to load instead of silently skipping."""
+        accelerator = sharded_passthrough_accelerator()
+        model = torch.nn.Linear(4, 2)
+        optimizer = torch.optim.AdamW(model.parameters())
+        model(torch.ones(1, 4)).sum().backward()
+        optimizer.step()
+        save_sharded_optimizer(accelerator, optimizer, model, tmp_path)
+
+        renamed = torch.nn.Sequential(torch.nn.Linear(4, 2))
+        renamed_optimizer = torch.optim.AdamW(renamed.parameters())
+        with pytest.raises(KeyError, match="no entry for parameters"):
+            load_sharded_optimizer(accelerator, renamed_optimizer, renamed, tmp_path)
 
 
 class TestConverterEquivalence:
