@@ -328,7 +328,7 @@ To re-encode only one stream type and leave the other untouched, use the Python 
 
 #### Recompute Stats
 
-Recompute `meta/stats.json` for one dataset with `--repo_id`, or share the `action` and `observation.state` stats of several datasets with `repo_ids`. Shared stats are computed over all frames of the group and written to each dataset.
+Recompute `meta/stats.json` for one dataset with `--repo_id`, or share the `action` and `observation.state` stats of several datasets with `repo_ids`. Shared stats are those of the merged datasets, and are written to each of them.
 
 ```bash
 # Save a copy of each dataset as <repo_id>_recomputed_stats

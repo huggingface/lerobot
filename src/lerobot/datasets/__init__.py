@@ -32,6 +32,7 @@ from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader
 from .dataset_tools import (
     add_features,
+    check_shared_stats_inputs,
     compute_shared_stats,
     convert_image_to_video_dataset,
     delete_episodes,
@@ -162,6 +163,7 @@ __all__ = [
     "aggregate_stats",
     "build_mp4_sidecar",
     "cast_stats_to_numpy",
+    "check_shared_stats_inputs",
     "check_video_encoder_parameters_pyav",
     "column_for_style",
     "compute_sampler_state",

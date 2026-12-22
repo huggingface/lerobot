@@ -249,9 +249,9 @@ import os
 import shutil
 import sys
 from dataclasses import dataclass, field
-from itertools import combinations
+from itertools import combinations, permutations
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import draccus
 
@@ -264,6 +264,7 @@ from lerobot.configs import (
 )
 from lerobot.datasets import (
     LeRobotDataset,
+    check_shared_stats_inputs,
     compute_shared_stats,
     convert_image_to_video_dataset,
     delete_episodes,
@@ -802,76 +803,72 @@ def _resolve_shared_stats_targets(
         if path.is_relative_to(other_path) or other_path.is_relative_to(path):
             raise ValueError(f"The directories {path} and {other_path} overlap")
 
-    output_repo_ids = [target.repo_id for target in targets]
-    if cfg.push_to_hub and len(set(output_repo_ids)) < len(output_repo_ids):
-        raise ValueError(f"--push_to_hub needs a different output repo_id per dataset, got {output_repo_ids}")
-    return targets
-
-
-def _handle_shared_recompute_stats(cfg: EditDatasetConfig, operation: RecomputeStatsConfig) -> None:
-    targets = _resolve_shared_stats_targets(cfg, operation)
-
-    # Read and check the whole group before writing anything.
-    new_stats = compute_shared_stats(
-        [target.input_root for target in targets],
-        relative_action=operation.relative_action,
-        relative_exclude_joints=operation.relative_exclude_joints,
-        chunk_size=operation.chunk_size,
-        num_workers=operation.num_workers,
-    )
-
-    for target, stats in zip(targets, new_stats, strict=True):
-        if not target.in_place:
-            _copy_dataset(target.input_root, target.output_root)
-        write_shared_stats(stats, target.output_root, keep_original=target.in_place)
-        logging.info(f"Shared stats written to {target.output_root}")
-
     if cfg.push_to_hub:
-        for target in targets:
-            logging.info(f"Pushing to hub as {target.repo_id}...")
-            LeRobotDataset(target.repo_id, root=target.output_root).push_to_hub()
+        for (_, target), (other_repo_id, other) in permutations(zip(repo_ids, targets, strict=True), 2):
+            if target.repo_id in (other_repo_id, other.repo_id):
+                raise ValueError(
+                    f"Pushing {target.output_root} to {target.repo_id!r} would overwrite another dataset"
+                )
+    return targets
 
 
 def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
     if not isinstance(cfg.operation, RecomputeStatsConfig):
         raise ValueError("Operation config must be RecomputeStatsConfig")
 
-    if cfg.operation.is_shared:
-        _handle_shared_recompute_stats(cfg, cfg.operation)
-        return
-
-    target = _resolve_stats_target(
-        _require_repo_id(cfg), cfg.new_repo_id, cfg.root, cfg.new_root, cfg.operation.overwrite
-    )
-    if target.in_place:
-        logging.warning(
-            f"Overwriting dataset stats in-place at {target.input_root}. The original stats will be lost."
+    operation = cfg.operation
+    if operation.is_shared:
+        targets = _resolve_shared_stats_targets(cfg, operation)
+        check_shared_stats_inputs(
+            [target.input_root for target in targets],
+            operation.relative_action,
+            operation.relative_exclude_joints,
         )
     else:
-        _copy_dataset(target.input_root, target.output_root)
-    dataset = LeRobotDataset(target.repo_id, root=target.output_root)
+        targets = [
+            _resolve_stats_target(
+                _require_repo_id(cfg), cfg.new_repo_id, cfg.root, cfg.new_root, operation.overwrite
+            )
+        ]
 
-    logging.info(f"Recomputing stats for {cfg.repo_id}")
-    if cfg.operation.relative_action:
+    for target in targets:
+        if target.in_place:
+            outcome = "kept as meta/stats.original.json" if operation.is_shared else "lost"
+            logging.warning(
+                f"Overwriting dataset stats in-place at {target.input_root}. "
+                f"The original stats will be {outcome}."
+            )
+        else:
+            _copy_dataset(target.input_root, target.output_root)
+    datasets = [LeRobotDataset(target.repo_id, root=target.output_root) for target in targets]
+
+    logging.info(f"Recomputing stats for {cfg.repo_id or operation.repo_ids}")
+    if operation.relative_action:
         logging.info(
-            f"Relative action stats enabled (chunk_size={cfg.operation.chunk_size}, "
-            f"exclude_joints={cfg.operation.relative_exclude_joints})"
+            f"Relative action stats enabled (chunk_size={operation.chunk_size}, "
+            f"exclude_joints={operation.relative_exclude_joints})"
         )
 
-    recompute_stats(
-        dataset,
-        skip_image_video=cfg.operation.skip_image_video,
-        relative_action=cfg.operation.relative_action,
-        relative_exclude_joints=cfg.operation.relative_exclude_joints,
-        chunk_size=cfg.operation.chunk_size,
-        num_workers=cfg.operation.num_workers,
-    )
-
-    logging.info(f"Stats written to {dataset.root}")
+    options: dict[str, Any] = {
+        "relative_action": operation.relative_action,
+        "relative_exclude_joints": operation.relative_exclude_joints,
+        "chunk_size": operation.chunk_size,
+        "num_workers": operation.num_workers,
+    }
+    if operation.is_shared:
+        # The stats of the whole group must be valid before the first dataset is updated.
+        stats = compute_shared_stats(datasets, **options)
+        for target in targets:
+            write_shared_stats(stats, target.output_root, keep_original=target.in_place)
+            logging.info(f"Shared stats written to {target.output_root}")
+    else:
+        recompute_stats(datasets[0], skip_image_video=operation.skip_image_video, **options)
+        logging.info(f"Stats written to {datasets[0].root}")
 
     if cfg.push_to_hub:
-        logging.info(f"Pushing to hub as {dataset.repo_id}...")
-        dataset.push_to_hub()
+        for dataset in datasets:
+            logging.info(f"Pushing to hub as {dataset.repo_id}...")
+            dataset.push_to_hub()
 
 
 def handle_reencode_videos(cfg: EditDatasetConfig) -> None:

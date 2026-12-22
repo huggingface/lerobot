@@ -40,6 +40,7 @@ from lerobot.datasets.dataset_tools import (
     merge_datasets,
     modify_features,
     modify_tasks,
+    recompute_stats,
     reencode_dataset,
     remove_feature,
     split_dataset,
@@ -1904,7 +1905,8 @@ def _make_stats_dataset(root, frames, names):
         dataset.add_frame({ACTION: np.float32(action), OBS_STATE: np.float32(state), "task": "task"})
     dataset.save_episode()
     dataset.finalize()
-    stats = _read_stats(root) | {"observation.images.depth": {"mean": [[[0.5]]], "count": [3]}}
+    depth_stats = {"count": [3]} | dict.fromkeys(("min", "max", "mean", "std"), [[[0.5]]])
+    stats = _read_stats(root) | {"observation.images.depth": depth_stats}
     (root / "meta" / "stats.json").write_text(json.dumps(stats))
     return root
 
@@ -1935,7 +1937,10 @@ def test_shared_absolute_stats(tmp_path, monkeypatch):
     ]
     before = {root: (_read_stats(root), _read_files(root)) for root in roots}
     in_place_path = roots[3] / "meta" / "stats.json"
-    in_place_path.chmod(0o664)
+    merged = merge_datasets(
+        [LeRobotDataset(f"org/{root.name}", root=root) for root in roots], "org/merged", tmp_path / "merged"
+    )
+    expected_stats = recompute_stats(merged).meta.stats
     pushed = []
     monkeypatch.setattr(LeRobotDataset, "push_to_hub", lambda self: pushed.append(self.repo_id))
 
@@ -1947,15 +1952,13 @@ def test_shared_absolute_stats(tmp_path, monkeypatch):
         original_stats, original_files = before[root]
         stats = _read_stats(new_root)
         for key in (ACTION, OBS_STATE):
-            assert stats[key] == _read_stats(new_roots[0])[key]
             np.testing.assert_allclose((stats[key]["mean"][0], stats[key]["std"][0]), (7, 21**0.5))
-            assert stats[key]["count"] == [8]
+            for name, value in expected_stats[key].items():
+                np.testing.assert_allclose(stats[key][name], value)
             assert stats.pop(key) != original_stats.pop(key)
         assert stats == original_stats
         if new_root != root:
             assert _read_files(root) == original_files
-    # The in-place update keeps the original file and its permissions.
-    assert in_place_path.stat().st_mode & 0o777 == 0o664
     assert in_place_path.with_name("stats.original.json").read_bytes() == before[roots[3]][1][in_place_path]
     assert pushed == ["org/a_recomputed_stats", "org/b_recomputed_stats", "org/c_recomputed_stats", "org/d"]
 
@@ -1988,8 +1991,8 @@ def test_shared_relative_stats(tmp_path):
     [
         (["a", "new_b"], 1, {}, "in-place"),
         (["new", "new/b"], 1, {}, "overlap"),
-        (["new_a", "new_b"], np.nan, {}, "non-finite"),
-        (["new_a", "new_b"], 1, {"relative_action": True, "chunk_size": 3}, "chunk_size=3"),
+        (["a", "b"], np.nan, {"overwrite": True}, "finite"),
+        (["a", "b"], 1, {"overwrite": True, "relative_action": True, "chunk_size": 3}, "chunk_size=3"),
     ],
 )
 def test_shared_stats_failure_writes_nothing(tmp_path, new_names, second_action, kwargs, match):
