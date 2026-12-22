@@ -76,6 +76,7 @@ from lerobot.configs import FeatureType, PolicyFeature, parser
 from lerobot.configs.eval import EvalPipelineConfig
 from lerobot.datasets import LeRobotDataset
 from lerobot.envs import (
+    EnvConfig,
     check_env_attributes_and_types,
     close_envs,
     descriptor_features,
@@ -98,7 +99,7 @@ from lerobot.utils.device_utils import get_safe_torch_device
 from lerobot.utils.eval_stats import success_summary
 from lerobot.utils.import_utils import _peft_available, register_third_party_plugins, require_package
 from lerobot.utils.io_utils import write_video
-from lerobot.utils.random_utils import set_seed
+from lerobot.utils.random_utils import get_rng_state, set_rng_state, set_seed
 from lerobot.utils.utils import init_logging, inside_slurm
 
 if TYPE_CHECKING or _peft_available:
@@ -855,10 +856,69 @@ def _compile_episode_data(
     return data_dict
 
 
+def _add_control_metrics(info: dict, control: dict) -> None:
+    """Pair tasks by identity (parallel completion order can vary) and episodes by seed."""
+
+    def add_summary(result: dict, baseline: dict) -> None:
+        result["n_success_control"] = baseline["n_success"]
+        result["pc_success_control"] = baseline["pc_success"]
+        result["pc_success_control_ci95"] = baseline["pc_success_ci95"]
+
+    controls = {(t["task_group"], t["task_id"]): t for t in control["per_task"]}
+    for task in info["per_task"]:
+        key = (task["task_group"], task["task_id"])
+        matched = controls.pop(key, None)
+        if matched is None:
+            raise ValueError(f"Missing control task {key}.")
+        episodes = task["metrics"]["per_episode"]
+        baseline = matched["metrics"]["per_episode"]
+        by_seed = {ep["seed"]: ep["success"] for ep in baseline}
+        seeds = {ep["seed"] for ep in episodes}
+        if (
+            None in seeds
+            or len(seeds) != len(episodes)
+            or len(by_seed) != len(baseline)
+            or seeds != by_seed.keys()
+        ):
+            raise ValueError(f"Expected matching, unique control seeds for task {key}.")
+        for episode in episodes:
+            episode["success_control"] = by_seed[episode["seed"]]
+        add_summary(task, matched)
+    if controls:
+        raise ValueError(f"Unexpected control tasks: {list(controls)}")
+    for group, summary in info["per_group"].items():
+        add_summary(summary, control["per_group"][group])
+    add_summary(info["overall"], control["overall"])
+
+
 @parser.wrap()
 def eval_main(cfg: EvalPipelineConfig) -> None:
     logging.info(pformat(asdict(cfg)))
+    if cfg.output_dir is None:
+        raise ValueError("EvalPipelineConfig.output_dir is not set.")
 
+    output_dir = Path(cfg.output_dir)
+    info, policy, rng_state = _evaluate_env(cfg, cfg.env, output_dir)
+    if cfg.control_env is not None:
+        logging.info("Evaluating the control environment with the same policy and seeds.")
+        control, _, _ = _evaluate_env(cfg, cfg.control_env, None, policy=policy, rng_state=rng_state)
+        _add_control_metrics(info, control)
+        logger.info("Control success rate %.1f%%", info["overall"]["pc_success_control"])
+
+    with open(output_dir / "eval_info.json", "w") as f:
+        json.dump(info, f, indent=2)
+    logging.info("End of eval")
+
+
+def _evaluate_env(
+    cfg: EvalPipelineConfig,
+    env_cfg: EnvConfig,
+    output_dir: Path | None,
+    *,
+    policy: PreTrainedPolicy | None = None,
+    rng_state: dict[str, Any] | None = None,
+) -> tuple[dict, PreTrainedPolicy, dict[str, Any] | None]:
+    """Run one environment, optionally reusing a policy and omitting recordings and videos."""
     if cfg.policy is None:
         raise ValueError(
             "Evaluation requires a policy: pass --policy.path=<pretrained_dir> or --policy.type=<name>."
@@ -866,10 +926,6 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
     if cfg.policy.device is None:
         # PreTrainedConfig.__post_init__ always resolves the device, so reaching this is a programming error.
         raise ValueError("Policy config has no device set.")
-    if cfg.output_dir is None:
-        # EvalPipelineConfig.__post_init__ always assigns a default output_dir.
-        raise ValueError("EvalPipelineConfig.output_dir is not set.")
-
     # Check device is available
     device = get_safe_torch_device(cfg.policy.device, log=True)
 
@@ -879,18 +935,19 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         torch.backends.cudnn.allow_tf32 = cfg.tf32
     set_seed(cfg.seed)
 
-    logging.info(colored("Output dir:", "yellow", attrs=["bold"]) + f" {cfg.output_dir}")
+    if output_dir is not None:
+        logging.info(colored("Output dir:", "yellow", attrs=["bold"]) + f" {output_dir}")
 
     logging.info(f"Making environment (batch_size={cfg.eval.batch_size}, async={cfg.eval.use_async_envs}).")
     envs = make_env(
-        cfg.env,
+        env_cfg,
         n_envs=cfg.eval.batch_size,
         use_async_envs=cfg.eval.use_async_envs,
     )
 
     # Environment-specific preprocessor and postprocessor (e.g. for LIBERO environments), built before
     # admission: a checkpoint is admitted on the observation and the action they produce.
-    env_preprocessor, env_postprocessor = make_env_pre_post_processors(env_cfg=cfg.env, policy_cfg=cfg.policy)
+    env_preprocessor, env_postprocessor = make_env_pre_post_processors(env_cfg=env_cfg, policy_cfg=cfg.policy)
 
     # Check the checkpoint against the sim before loading the policy. Hub-only and native-batch envs have
     # no descriptor.
@@ -898,7 +955,7 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
     descriptor = getattr(first_env, "descriptor", None)
     if descriptor is not None:
         # The policy and the recording datasets take the env's features; envs without a descriptor declare them.
-        cfg.env.features = descriptor_features(descriptor)
+        env_cfg.features = descriptor_features(descriptor)
         validate_checkpoint(
             descriptor,
             cfg.policy,
@@ -907,12 +964,9 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
             env_postprocessor=env_postprocessor,
         )
 
-    logging.info("Making policy.")
-    policy = make_policy(
-        cfg=cfg.policy,
-        env_cfg=cfg.env,
-        rename_map=cfg.rename_map,
-    )
+    if policy is None:
+        logging.info("Making policy.")
+        policy = make_policy(cfg=cfg.policy, env_cfg=env_cfg, rename_map=cfg.rename_map)
 
     policy.eval()
 
@@ -929,9 +983,15 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         preprocessor_overrides=preprocessor_overrides,
     )
 
-    recording_dir = Path(cfg.output_dir) / "recordings" if cfg.eval.recording else None
-    max_episodes_rendered = 0 if cfg.eval.recording else 10
-    videos_dir = None if cfg.eval.recording else Path(cfg.output_dir) / "videos"
+    recording_dir = output_dir / "recordings" if output_dir is not None and cfg.eval.recording else None
+    videos_dir = output_dir / "videos" if output_dir is not None and not cfg.eval.recording else None
+
+    # Model initialization consumes randomness only on the first pass. Preserve
+    # the ordinary run and start the control at the same point in the RNG stream.
+    if rng_state is not None:
+        set_rng_state(rng_state)
+    elif cfg.control_env is not None:
+        rng_state = get_rng_state()
 
     with torch.no_grad(), torch.autocast(device_type=device.type) if cfg.policy.use_amp else nullcontext():
         info = eval_policy_all(
@@ -942,14 +1002,14 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
             preprocessor=preprocessor,
             postprocessor=postprocessor,
             n_episodes=cfg.eval.n_episodes,
-            max_episodes_rendered=max_episodes_rendered,
+            max_episodes_rendered=10 if videos_dir is not None else 0,
             videos_dir=videos_dir,
             return_episode_data=False,
             start_seed=cfg.seed,
-            max_parallel_tasks=cfg.env.max_parallel_tasks,
+            max_parallel_tasks=env_cfg.max_parallel_tasks,
             recording_dir=recording_dir,
-            env_features=cfg.env.features if cfg.eval.recording else None,
-            recording_repo_id=cfg.eval.recording_repo_id,
+            env_features=env_cfg.features if recording_dir is not None else None,
+            recording_repo_id=cfg.eval.recording_repo_id if recording_dir is not None else None,
             recording_private=cfg.eval.recording_private,
             max_episode_steps=cfg.eval.max_episode_steps,
         )
@@ -979,14 +1039,9 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         for task_id, env in tasks.items()
         if getattr(env, "latest", None) is not None
     }
-    if descriptions:
-        (Path(cfg.output_dir) / "task_descriptions.json").write_text(json.dumps(descriptions, indent=2))
-
-    # Save info
-    with open(Path(cfg.output_dir) / "eval_info.json", "w") as f:
-        json.dump(info, f, indent=2)
-
-    logging.info("End of eval")
+    if descriptions and output_dir is not None:
+        (output_dir / "task_descriptions.json").write_text(json.dumps(descriptions, indent=2))
+    return info, policy, rng_state
 
 
 # ---- typed payload returned by one task eval ----
