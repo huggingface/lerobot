@@ -42,7 +42,7 @@ uv pip install -e ".[reki]"
 For fast GPU training and inference, install [`flash-linear-attention`](https://github.com/fla-org/flash-linear-attention) so Qwen3.5's 18 Gated-DeltaNet linear-attention layers use fused Triton kernels over packed sequences instead of Transformers' pure-PyTorch fallback:
 
 ```bash
-uv pip install flash-linear-attention
+uv pip install "flash-linear-attention==0.6.0"    # for torch 2.15 / triton 3.9; ">=0.4.2,<0.5" on torch < 2.15 (0.5+ uses TF32)
 ```
 
 </Tip>
