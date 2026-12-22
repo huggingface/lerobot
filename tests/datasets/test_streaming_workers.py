@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import shutil
 from collections import Counter
-from itertools import islice
+from itertools import accumulate, islice
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,11 +30,15 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 import datasets  # noqa: E402
 
+from lerobot.configs.default import DatasetConfig
+from lerobot.configs.train import TrainPipelineConfig
+from lerobot.datasets import EpisodeAwareSampler, make_dataset
 from lerobot.datasets.streaming_dataset import (  # noqa: E402
     StreamingLeRobotDataset,
     _balanced_episode_shards,
     _batches_per_worker,
 )
+from lerobot.rewards.sarm.configuration_sarm import SARMConfig
 from lerobot.utils.utils import cycle  # noqa: E402
 from tests.fixtures.constants import DUMMY_REPO_ID  # noqa: E402
 
@@ -80,6 +84,48 @@ def root(tmp_path: Path, root_template: Path) -> Path:
 def _dataset(root: Path, **kwargs) -> StreamingLeRobotDataset:
     kwargs.setdefault("seed", 7)
     return StreamingLeRobotDataset(DUMMY_REPO_ID, root=root, **kwargs)
+
+
+def test_streaming_sarm_matches_map_style_anchors(root: Path) -> None:
+    sarm = SARMConfig(device="cpu", n_obs_steps=2, frame_gap=1, max_rewind_steps=0)
+    cfg = TrainPipelineConfig(
+        dataset=DatasetConfig(repo_id=DUMMY_REPO_ID, root=str(root), streaming=True, video_backend="pyav"),
+        reward_model=sarm,
+        rename_map={"state": "observation.state"},
+    )
+    stream = make_dataset(cfg)
+    bounds = list(accumulate(LENGTHS, initial=0))
+    sampler = EpisodeAwareSampler(bounds[:-1], bounds[1:], drop_n_last_frames=sarm.drop_n_last_frames)
+
+    assert stream.num_frames == len(sampler)
+    rows = list(islice(stream, len(sampler)))
+    assert sorted(int(row["index"]) for row in rows) == sorted(sampler)
+    # The excluded last frame is still available as the next observation.
+    assert all(not row["pad.time.state"][-1] for row in rows)
+
+
+def test_streaming_drops_count_only_eligible_frames_for_sharding_and_resume(root: Path) -> None:
+    # Episode 2 has just three frames and contributes no samples.
+    kwargs = {"episodes": [2, 0, 1], "drop_n_first_frames": 1, "drop_n_last_frames": 2}
+    stream = _dataset(root, **kwargs)
+    assert stream.num_episodes == 2
+    assert stream.num_frames == 8
+    assert sorted(stream.num_frames_for_rank(rank, 2, 0) for rank in range(2)) == [2, 6]
+    indices = [int(row["index"]) for row in stream]
+    assert sorted(indices) == [1, 2, 6, 7, 8, 9, 10, 11]
+
+    resumed = _dataset(root, **kwargs)
+    resumed.load_state_dict({"epoch": 0, "offset": 3, "batch_size": 1})
+    assert [int(row["index"]) for row in resumed] == indices[3:]
+
+
+def test_streaming_rejects_empty_or_negative_frame_ranges(root: Path) -> None:
+    with pytest.raises(ValueError, match="No valid frames"):
+        _dataset(root, episodes=[2], drop_n_last_frames=3)
+    with pytest.raises(ValueError, match="drop_n_first_frames"):
+        _dataset(root, drop_n_first_frames=-1)
+    with pytest.raises(ValueError, match="drop_n_last_frames"):
+        _dataset(root, drop_n_last_frames=-1)
 
 
 def _batches(
