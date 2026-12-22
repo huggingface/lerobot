@@ -404,3 +404,43 @@ def test_eval_policy_recording_across_batches(tmp_path: Path, n_envs, n_episodes
         assert dataset.meta.total_frames == expected * 3
     if n_envs > 1:
         assert len(list(recording_dir.iterdir())) == len(expected_per_env)
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_eval_policy_restores_mode_when_recording_finalize_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, training: bool
+) -> None:
+    policy = make_dummy_policy().train(training)
+    original_finalize = LeRobotDataset.finalize
+    finalized: list[Path] = []
+
+    def fail_after_finalize(dataset: LeRobotDataset) -> None:
+        original_finalize(dataset)
+        finalized.append(dataset.root)
+        raise OSError("recording finalization failed")
+
+    monkeypatch.setattr(LeRobotDataset, "finalize", fail_after_finalize)
+    env = gym.vector.SyncVectorEnv([lambda: DummyCountingEnv(max_steps=3)])
+    pipeline = PolicyProcessorPipeline([])
+    root = tmp_path / "recordings"
+    try:
+        with pytest.raises(OSError, match="recording finalization failed"):
+            eval_policy(
+                env,
+                policy,
+                pipeline,
+                pipeline,
+                pipeline,
+                _action_postprocessor(),
+                n_episodes=1,
+                recording_dir=root,
+                env_features=_make_dummy_env_features(),
+            )
+    finally:
+        env.close()
+
+    assert policy.training is training
+    assert finalized == [root]
+    recorded = LeRobotDataset("eval_recording", root=str(root))
+    assert recorded.num_episodes == 1
+    assert len(recorded) == 3
