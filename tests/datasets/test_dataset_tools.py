@@ -46,6 +46,7 @@ from lerobot.datasets.dataset_tools import (
 )
 from lerobot.datasets.io_utils import load_episodes, load_info
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.video_utils import VideoDecoderCache
 from tests.datasets.test_video_encoding import require_h264, require_hevc, require_libsvtav1
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_DEPTH_FEATURES, DUMMY_DEPTH_KEY, DUMMY_REPO_ID
 from tests.fixtures.dataset_factories import add_frames
@@ -1620,6 +1621,7 @@ def test_convert_image_to_video_dataset(tmp_path):
     with (
         patch("lerobot.datasets.dataset_metadata.get_safe_version") as mock_get_safe_version,
         patch("lerobot.datasets.dataset_metadata.snapshot_download") as mock_snapshot_download,
+        patch("lerobot.datasets.video_utils._default_decoder_cache", new_callable=VideoDecoderCache) as cache,
     ):
         mock_get_safe_version.return_value = "v3.0"
         mock_snapshot_download.return_value = str(output_dir)
@@ -1661,13 +1663,13 @@ def test_convert_image_to_video_dataset(tmp_path):
         # Verify we can load the dataset and access it
         assert len(video_dataset) == video_dataset.meta.total_frames
 
-        # Test that we can actually get an item from the video dataset
-        item = video_dataset[0]
+        # Release this test's MP4 handle before removing the output directory on Windows.
+        try:
+            item = video_dataset[0]
+        finally:
+            cache.clear()
         assert "observation.image" in item
         assert "action" in item
-
-        # Cleanup
-        import shutil
 
         if output_dir.exists():
             shutil.rmtree(output_dir)
