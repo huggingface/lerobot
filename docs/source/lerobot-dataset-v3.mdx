@@ -135,17 +135,12 @@ for batch in data_loader:
 
 ### Set timestep offsets for nonstandard feature keys
 
-LeRobot uses the model's default offsets for `observation.*`, `action` and `next.reward`. For other feature keys in `dataset.meta.features`, set `dataset.delta_indices` in frames relative to the current step (`0`).
+LeRobot uses the model's default offsets for `observation.*`, `action` and `next.reward`. For nonstandard feature keys, pass `--dataset.delta_indices` to `lerobot-train` using the keys in `dataset.meta.features`.
 
-For example, [RoboMME](./robomme) stores actions under `actions`. Use that key to request SmolVLA's action chunk, even if `rename_map` later maps it to `action`.
+For example, if your camera key is `image`, this argument loads the two previous frames (`-2`, `-1`) and the current frame (`0`).
 
-```python
-from lerobot.configs import DatasetConfig
-from lerobot.policies import SmolVLAConfig
-
-policy_cfg = SmolVLAConfig()
-dataset_cfg = DatasetConfig(repo_id="lerobot/robomme")
-dataset_cfg.delta_indices["actions"] = policy_cfg.action_delta_indices
+```bash
+--dataset.delta_indices='{"image": [-2, -1, 0]}'
 ```
 
 ## Dataset scores
