@@ -50,7 +50,7 @@ DATASET_PLUGIN_PREFIX = "lerobot_dataset_"
 # ``image_transforms``, ``tolerance_s``, ``revision``, ``return_uint8``,
 # ``depth_output_unit`` and ``token``, plus ``video_decoder_cache_size`` when
 # the caller sets it) and a ``localize_root`` hook for object-store roots.
-# The built-in Lance reader also receives ``video_backend``.
+# Modules declaring ``SUPPORTS_VIDEO_BACKEND = True`` also receive ``video_backend``.
 # Non-empty ``storage_options`` are forwarded to both the reader and the hook
 # when supplied by the caller.
 _DATASET_READER_MODULES: dict[str, str] = {}
@@ -191,7 +191,10 @@ def make_dataset_reader(storage_format: str, **kwargs) -> BaseDatasetReader:
         from .dataset_reader import DatasetReader  # noqa: PLC0415  (import cycle)
 
         return DatasetReader(**kwargs)
-    return _reader_module(storage_format).DATASET_READER(**kwargs)
+    module = _reader_module(storage_format)
+    if not getattr(module, "SUPPORTS_VIDEO_BACKEND", False):
+        kwargs.pop("video_backend", None)
+    return module.DATASET_READER(**kwargs)
 
 
 def localize_remote_root(
