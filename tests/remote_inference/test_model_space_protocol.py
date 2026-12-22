@@ -192,6 +192,60 @@ def test_plain_chunks_do_not_require_rtc_model_space_or_return_model_values(work
 
 
 @pytest.mark.parametrize("worker", [True], indirect=True)
+@pytest.mark.parametrize("chunk_merge", ["append", "aligned"])
+def test_plain_chunk_followup_with_queued_canonical_actions_omits_continuation(worker, chunk_merge):
+    """Issue #5781: follow-up chunk requests with queued actions must not send canonical actions as model continuation."""
+    client = client_for(worker, mode="chunk", chunk_merge=chunk_merge)
+    admit(client)
+    published = []
+    original_publish = client.transport.publish
+
+    def record_publish(key, payload):
+        published.append(decode_message(payload))
+        original_publish(key, payload)
+
+    client.transport.publish = record_publish
+
+    initial = action_request(mode=ExecutionMode.CHUNK)
+    if chunk_merge == "aligned":
+        initial = replace(initial, observation=replace(initial.observation, action_cursor=0))
+    first = client.infer(initial)
+    assert first.canonical_actions.shape == (3, 3)
+    assert first.model_actions is None
+
+    # Simulate ChunkRuntime.accept() storing canonical actions in both queues for plain CHUNK mode.
+    queued = first.canonical_actions[-2:]
+    obs = replace(observation(), action_cursor=1)
+    followup = ChunkRequest(
+        obs,
+        QueueSnapshot(
+            generation=0,
+            cursor=1,
+            index=1,
+            model_actions=queued,
+            canonical_actions=queued,
+            provenance=(first.provenance,) * 2,
+        ),
+        uuid4().hex,
+        0,
+        ExecutionMode.CHUNK,
+        0,
+        time.monotonic(),
+    )
+    second = client.infer(followup)
+    assert second.canonical_actions.shape == (3, 3)
+    assert second.model_actions is None
+
+    sent = published[-1].body
+    assert sent["model_continuation"] is None
+    assert sent["canonical_continuation"] is None
+    assert sent["cursor"] == 1
+    if chunk_merge == "aligned":
+        assert sent["observation_cursor"] == 1
+    client.close()
+
+
+@pytest.mark.parametrize("worker", [True], indirect=True)
 @pytest.mark.parametrize("space,width", [("model_actions", 3), ("canonical_actions", 6)])
 def test_reply_width_mismatch_is_rejected_by_client(worker, space, width):
     client = client_for(worker)
