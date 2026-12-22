@@ -53,23 +53,23 @@ def resolve_delta_timestamps(
     """
     features = ds_meta.features
     overrides = dataset_cfg.delta_indices
+
     if unknown := overrides.keys() - features.keys():
         raise ValueError(f"Unknown dataset keys in delta_indices: {sorted(unknown)}")
 
     defaults = model_cfg.get_delta_indices(features)
     timestamps = {}
+
     for key, feature in features.items():
         indices = overrides[key] if key in overrides else defaults.get(key)
         if indices is None:
             continue
+
         if not isinstance(indices, list) or not indices or any(type(i) is not int for i in indices):
             raise ValueError(f"delta_indices for {key!r} must be a nonempty list of integers or None.")
-        if key in ("timestamp", "task_index"):
-            raise ValueError(
-                f"delta_indices cannot window {key!r}, which identifies the current frame or task."
-            )
-        if feature.get("dtype") in ("language", "string"):
-            raise ValueError(f"delta_indices cannot request a time window for text column {key!r}.")
+        if key in ("timestamp", "task_index") or feature.get("dtype") in ("language", "string"):
+            raise ValueError(f"delta_indices cannot request a time window for column {key!r}.")
+
         timestamps[key] = [i / ds_meta.fps for i in indices]
 
     return timestamps or None
