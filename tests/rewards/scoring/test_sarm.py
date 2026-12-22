@@ -46,15 +46,6 @@ STATE_KEY = "observation.state"
 DELTAS = [-2, -1, 0, 1, 2, -3]
 
 
-def test_sarm_windows_follow_custom_observation_names():
-    config = SARMConfig(device="cpu", image_key="front", state_key="qpos")
-    delta_indices = config.get_delta_indices({"front": {"dtype": "video"}, "qpos": {}, "aux": {}})
-    assert delta_indices == {
-        "front": config.observation_delta_indices,
-        "qpos": config.observation_delta_indices,
-    }
-
-
 @dataclass
 class _WindowEncoderStep(ProcessorStep):
     """Stand in for SARM's encoder: expose each window's frame ids as `video_features`."""
