@@ -617,6 +617,95 @@ def test_goosefs_resume_and_crash_orphan_cleanup(tmp_path: Path) -> None:
     assert len(reloaded) == 12
 
 
+def _add_video_episode(ds: LeRobotDataset, episode_index: int, frames: int = 3) -> None:
+    for step in range(frames):
+        ds.add_frame(
+            {
+                "observation.state": np.full((4,), float(episode_index), dtype=np.float32),
+                "action": np.full((4,), float(episode_index), dtype=np.float32),
+                "observation.images.cam_high": np.full(
+                    (48, 64, 3), (episode_index * 40 + step) % 255, dtype=np.uint8
+                ),
+                "task": f"task_{episode_index}",
+            }
+        )
+    ds.save_episode()
+
+
+def test_goosefs_resume_keep_staging_rolls_committed_videos(tmp_path: Path) -> None:
+    """Resume with retained staging must not rewrite an already uploaded MP4."""
+    video_rel = "videos/observation.images.cam_high/chunk-000/file-000.mp4"
+    next_video_rel = "videos/observation.images.cam_high/chunk-000/file-001.mp4"
+
+    def _resume_and_append(remote_dir: Path, uri: str, extra_options: dict[str, str]) -> None:
+        orig_bytes = (remote_dir / video_rel).read_bytes()
+        staging = tmp_path / f"staging_resume_{remote_dir.name}"
+        cfg = GoosefsStorageConfig.from_uri(
+            uri,
+            storage_options={
+                "goosefs_staging_dir": str(staging),
+                "goosefs_keep_staging": "true",
+                **extra_options,
+            },
+        )
+        store = FakeRemoteDatasetStore(remote_dir, cfg)
+        ds = LeRobotDataset.resume(repo_id="test/resume_vid", root=uri, _remote_store=store)
+        assert (ds.root / video_rel).is_file()
+        _add_video_episode(ds, 1)
+        ds.finalize()
+        assert store.read_bytes(video_rel) == orig_bytes
+        assert store.exists(next_video_rel)
+        reloaded = LeRobotDataset("test/resume_vid", root=remote_dir)
+        assert reloaded.num_episodes == 2
+        assert len(reloaded) == 6
+
+    finalized_remote = tmp_path / "remote_resume_finalized"
+    finalized_uri = "gfs://10.0.0.1:9200/datasets/resume_vid_final"
+    finalized_cfg = GoosefsStorageConfig.from_uri(
+        finalized_uri,
+        storage_options={
+            "goosefs_staging_dir": str(tmp_path / "staging_finalized"),
+            "goosefs_keep_staging": "true",
+        },
+    )
+    finalized_store = FakeRemoteDatasetStore(finalized_remote, finalized_cfg)
+    finalized_ds = LeRobotDataset.create(
+        repo_id="test/resume_vid",
+        fps=10,
+        features=_video_features(),
+        root=finalized_uri,
+        use_videos=True,
+        _remote_store=finalized_store,
+    )
+    _add_video_episode(finalized_ds, 0)
+    finalized_ds.finalize()
+    _resume_and_append(finalized_remote, finalized_uri, {})
+
+    ckpt_remote = tmp_path / "remote_resume_ckpt"
+    ckpt_uri = "gfs://10.0.0.1:9200/datasets/resume_vid_ckpt"
+    ckpt_cfg = GoosefsStorageConfig.from_uri(
+        ckpt_uri,
+        storage_options={
+            "goosefs_staging_dir": str(tmp_path / "staging_ckpt_video"),
+            "goosefs_keep_staging": "true",
+            "goosefs_meta_sync_interval": "1",
+        },
+    )
+    ckpt_store = FakeRemoteDatasetStore(ckpt_remote, ckpt_cfg)
+    ckpt_ds = LeRobotDataset.create(
+        repo_id="test/resume_vid",
+        fps=10,
+        features=_video_features(),
+        root=ckpt_uri,
+        use_videos=True,
+        _remote_store=ckpt_store,
+    )
+    _add_video_episode(ckpt_ds, 0)
+    assert ckpt_store.exists(INFO_REL_PATH)
+    assert json.loads(ckpt_store.read_bytes(INFO_REL_PATH))["total_episodes"] == 1
+    _resume_and_append(ckpt_remote, ckpt_uri, {"goosefs_meta_sync_interval": "1"})
+
+
 # ── 4. Fault Injection, Periodic Checkpoint, __del__, Config Validation ───────
 
 

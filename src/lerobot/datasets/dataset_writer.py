@@ -166,6 +166,16 @@ class DatasetWriter:
         self._last_encoded_video: dict[str, tuple[int, int, float]] = {}
         self._force_new_video_keys: set[str] = set()
         self._episodes_since_meta_sync: int = 0
+        # Uploaded GooseFS MP4s are immutable. Resume must open a new video shard
+        # instead of concatenating onto a committed file that keep_staging restored.
+        if (
+            meta._remote_store is not None
+            and meta.episodes is not None
+            and len(meta.episodes) > 0
+            and meta.video_keys
+            and not meta.is_reference_video_mode
+        ):
+            self._force_new_video_keys.update(meta.video_keys)
 
         # Reference-mode MP4 index cache and optional remote video_root store
         self._mp4_index_cache: dict[str, Mp4Index] = {}
