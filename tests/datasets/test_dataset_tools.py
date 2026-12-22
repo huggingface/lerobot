@@ -1892,3 +1892,75 @@ def test_remove_camera_then_split_dataset(sample_dataset, tmp_path):
             assert not any(column.startswith(f"stats/{camera}/") for column in pq.read_schema(path).names)
     assert camera in sample_dataset.meta.features
     assert camera in sample_dataset.meta.stats
+
+
+@pytest.mark.parametrize(
+    ("operation", "images"),
+    [
+        ("add", False),
+        ("add", True),
+        ("split", False),
+        ("split", True),
+        ("modify_tasks", False),
+        pytest.param("image_to_video", True, marks=require_libsvtav1),
+    ],
+)
+def test_edits_preserve_episode_row_groups(tmp_path: Path, operation: str, images: bool) -> None:
+    """Edited shards remain prunable by episode without changing frame values."""
+    features = {"state": {"dtype": "float32", "shape": (2,), "names": None}}
+    key = "observation.images.rgb"
+    # image_to_video encodes these frames, and SVT-AV1 aborts on tiny ones (e.g. 8 x 6).
+    shape = (64, 64, 3)
+    if images:
+        features[key] = {"dtype": "image", "shape": shape, "names": ["height", "width", "channels"]}
+    ds = LeRobotDataset.create(
+        "local/rowgroups", root=tmp_path / "source", fps=10, use_videos=False, features=features
+    )
+    for ep, length in enumerate([2, 3, 4]):
+        for i in range(length):
+            frame = {"state": np.array([ep, i], dtype=np.float32), "task": "move"}
+            if images:
+                frame[key] = np.full(shape, 50 * ep + i, dtype=np.uint8)
+            ds.add_frame(frame)
+        ds.save_episode()
+    ds.finalize()
+    ds = LeRobotDataset(ds.repo_id, root=ds.root)
+    # Read before editing: modify_tasks rewrites the source in place.
+    originals = [ds[i] for i in range(len(ds))]
+    task = "move"
+    if operation == "add":
+        result = add_features(
+            ds,
+            {"extra": (np.arange(9, dtype=np.float32), {"dtype": "float32", "shape": (1,), "names": None})},
+            output_dir=tmp_path / "edited",
+            repo_id="local/edited",
+        )
+        indices = list(range(9))
+    elif operation == "split":
+        result = split_dataset(ds, {"selected": [0, 2]}, output_dir=tmp_path / "edited")["selected"]
+        indices = [0, 1, 5, 6, 7, 8]
+    elif operation == "modify_tasks":
+        task = "place"
+        result = modify_tasks(ds, new_task=task)
+        indices = list(range(9))
+    else:
+        result = convert_image_to_video_dataset(ds, output_dir=tmp_path / "edited", repo_id="local/edited")
+        indices = list(range(9))
+    for i, original in enumerate(indices):
+        np.testing.assert_array_equal(result[i]["state"], originals[original]["state"])
+        assert result[i]["task"] == task
+        assert result[i]["index"] == i
+        if operation == "add":
+            assert result[i]["extra"] == i
+        if images and operation != "image_to_video":  # video frames are lossy
+            np.testing.assert_array_equal(result[i][key], originals[original][key])
+    observed = []
+    for path in sorted((result.root / "data").glob("*/*.parquet")):
+        f = pq.ParquetFile(path)
+        groups = [
+            f.read_row_group(i, columns=["episode_index"]).column(0).to_pylist()
+            for i in range(f.num_row_groups)
+        ]
+        observed.extend(groups)
+    assert len(observed) == result.num_episodes
+    assert all(len(set(group)) == 1 for group in observed)
