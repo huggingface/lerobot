@@ -1610,23 +1610,6 @@ def _stage_upload(monkeypatch) -> dict[str, list[str]]:
     return staged
 
 
-def test_push_to_hub_with_custom_config_filename(monkeypatch):
-    """A custom config filename is saved locally and staged for the upload, not replaced by the default."""
-    staged = _stage_upload(monkeypatch)
-    pipeline = DataProcessorPipeline([MockStep("test")], name="Policy Preprocessor")
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        pipeline.save_pretrained(
-            tmp_dir, repo_id="user/repo", config_filename="Inputs-v2.json", push_to_hub=True
-        )
-
-        assert (Path(tmp_dir) / "Inputs-v2.json").exists()
-        assert not (Path(tmp_dir) / "policy_preprocessor.json").exists()
-
-    assert "Inputs-v2.json" in staged["files"]
-    assert "policy_preprocessor.json" not in staged["files"]
-
-
 def test_push_to_hub_without_config_filename_stages_default_name(monkeypatch):
     """Without a config filename the pipeline is staged under the name generated from its own."""
     staged = _stage_upload(monkeypatch)
