@@ -569,8 +569,8 @@ def _resolve_feature_names_from_dataset_meta(dataset_meta: Any | None, feature_k
     return list(names) if names is not None else None
 
 
-def _resolve_action_feature_names_from_dataset_meta(dataset_meta: Any | None) -> list[str] | None:
-    return _resolve_feature_names_from_dataset_meta(dataset_meta, ACTION)
+def _resolve_action_feature_names(config: GrootConfig, dataset_meta: Any | None) -> list[str] | None:
+    return config.action_feature_names or _resolve_feature_names_from_dataset_meta(dataset_meta, ACTION)
 
 
 def _resolve_visual_modality_keys_from_dataset_meta(dataset_meta: Any | None) -> list[str] | None:
@@ -833,7 +833,7 @@ def _make_relative_action_training_stats_from_dataset_meta(
     return _make_relative_action_training_stats(
         dataset,
         exclude_joints=list(config.relative_exclude_joints or []),
-        action_names=_resolve_action_feature_names_from_dataset_meta(dataset_meta),
+        action_names=_resolve_feature_names_from_dataset_meta(dataset_meta, ACTION),
         preserve_action_horizon=True,
     )
 
@@ -966,7 +966,7 @@ def _build_n1_7_relative_action_processor_assets(
     except Exception:
         return None
 
-    action_names = _resolve_action_feature_names_from_dataset_meta(dataset_meta)
+    action_names = _resolve_action_feature_names(config, dataset_meta)
     if not action_names:
         return None
 
@@ -1244,7 +1244,7 @@ def make_groot_pre_post_processors(
         relative_step = RelativeActionsProcessorStep(
             enabled=True,
             exclude_joints=list(config.relative_exclude_joints or []),
-            action_names=_resolve_action_feature_names_from_dataset_meta(dataset_meta),
+            action_names=_resolve_action_feature_names(config, dataset_meta),
         )
         input_steps.insert(2, relative_step)
 

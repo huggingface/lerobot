@@ -337,6 +337,7 @@ class GrootConfig(PreTrainedConfig):
     # default every dimension is treated as relative, including the gripper -- set e.g. ["gripper"] to
     # keep the gripper absolute, matching the Isaac-GR00T single-arm + absolute-gripper convention.
     relative_exclude_joints: list[str] = field(default_factory=list)
+    action_feature_names: list[str] | None = None
 
     # Training parameters
     optimizer_lr: float = 1e-4
