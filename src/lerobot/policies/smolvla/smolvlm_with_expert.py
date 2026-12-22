@@ -52,17 +52,15 @@ def apply_rope(x, positions, max_wavelength=10_000):
     timescale = max_wavelength**freq_exponents
     radians = positions[..., None].to(torch.float32) / timescale[None, None, :].to(torch.float32)
 
-    radians = radians[..., None, :]
+    radians = torch.cat((radians, radians), dim=-1)[..., None, :]
 
     sin = torch.sin(radians)  # .to(dtype=dtype)
     cos = torch.cos(radians)  # .to(dtype=dtype)
 
     x1, x2 = x.split(d_half, dim=-1)
-    res = torch.empty_like(x)
-    res[..., :d_half] = x1 * cos - x2 * sin
-    res[..., d_half:] = x2 * cos + x1 * sin
-
-    return res.to(dtype)
+    # ExecuTorch with OpenVINO 2026.5 gets other forms wrong: two slice writes (openvinotoolkit/openvino#41110),
+    # and for one token also `cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin))`.
+    return (x * cos + torch.cat((-x2, x1), dim=-1) * sin).to(dtype)
 
 
 def get_intermediate_size(hidden_dim, ffn_dim_multiplier=4, multiple_of=256):
