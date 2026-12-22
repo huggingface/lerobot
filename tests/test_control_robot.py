@@ -296,6 +296,45 @@ def test_record_loop_without_a_teleoperator_paces_and_terminates():
     assert 1 <= calls <= 6
 
 
+@pytest.mark.parametrize("device", ["phone", "keyboard"])
+def test_record_loop_empty_input(device):
+    # A phone can lose tracking for a tick. A keyboard with no keys down
+    # still needs to send a stop command through its processor.
+    robot = Mock(spec=Robot, record_sent_action=False)
+    robot.name = "mock_robot"
+    robot.get_observation.return_value = {}
+    teleop = Mock(spec=Teleoperator)
+    teleop.name = device
+    events = {"exit_early": False}
+
+    def read_action():
+        if teleop.get_action.call_count == 1:
+            return {}
+        events["exit_early"] = True
+        return {"theta.vel": 1.0}
+
+    teleop.get_action.side_effect = read_action
+    process = Mock(side_effect=lambda pair: pair[0] or {"theta.vel": 0.0})
+    _, action_processor, observation_processor = make_default_processors()
+    dataset = Mock(fps=30, features={"action": {"dtype": "float32", "shape": (1,), "names": ["theta.vel"]}})
+    record_loop(
+        robot=robot,
+        events=events,
+        fps=30,
+        teleop=teleop,
+        dataset=dataset,
+        teleop_action_processor=process,
+        robot_action_processor=action_processor,
+        robot_observation_processor=observation_processor,
+        control_time_s=1.0,
+    )
+
+    expected = [1.0] if device == "phone" else [0.0, 1.0]
+    assert process.call_count == len(expected)
+    assert [call.args[0]["theta.vel"] for call in robot.send_action.call_args_list] == expected
+    assert [call.args[0]["action"].item() for call in dataset.add_frame.call_args_list] == expected
+
+
 def test_lekiwi_keyboard_cli_drives_the_base_and_holds_the_arm() -> None:
     cfg = draccus.parse(
         TeleoperateConfig,

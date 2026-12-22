@@ -302,10 +302,13 @@ def record_loop(
                 if robot.name == "unitree_g1":
                     teleop.send_feedback(obs)
 
-                # Applies a pipeline to the raw teleop action, default is IdentityProcessor
-                act_processed_teleop = teleop_action_processor((act, obs))
-                action_values = act_processed_teleop
-                robot_action_to_send = robot_action_processor((act_processed_teleop, obs))
+                # A phone returns {} when tracking is unavailable. Other devices
+                # (e.g. a keyboard with no keys down) can have valid empty inputs.
+                if not act and teleop.name == "phone":
+                    robot_action_to_send = None
+                else:
+                    action_values = teleop_action_processor((act, obs))
+                    robot_action_to_send = robot_action_processor((action_values, obs))
 
             else:
                 robot_action_to_send = None
