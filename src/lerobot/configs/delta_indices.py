@@ -18,7 +18,7 @@ from lerobot.utils.constants import ACTION, OBS_PREFIX, REWARD
 
 
 class DeltaIndicesMixin:
-    """Default frame windows shared by policy and reward model configurations."""
+    """Define default frame offsets for observations, actions and rewards."""
 
     @property
     def observation_delta_indices(self) -> list[int] | None:
@@ -33,20 +33,17 @@ class DeltaIndicesMixin:
         return None
 
     def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
-        """Return default frame offsets for the supplied feature names.
+        """Return the model's default frame offsets by feature key.
 
-        The default uses the observation, action and reward properties and skips text columns.
-        Call `super().get_delta_indices(features)` to customize individual windows while
-        keeping the other model defaults. The dataset can override these defaults by
-        original column name through `DatasetConfig.delta_indices`.
+        To customize a window, call `super().get_delta_indices(features)` and update the desired key.
 
         Args:
             features (`dict[str, dict[str, Any]]`):
-                When sampling a dataset, these are the original features from its metadata.
+                Feature definitions by key, such as `ds_meta.features`. Text features are skipped.
 
         Returns:
-            `dict[str, list[int] | None]`: Independent lists of frame offsets by feature name. An omitted key
-            or `None` reads the current frame without a window. `[0]` also requests a time mask.
+            `dict[str, list[int] | None]`: Frame offsets relative to the current frame.
+            Omit a key or use `None` for the current frame alone. Use `[0]` to include a time mask.
 
         Example:
             ```python

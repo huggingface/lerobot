@@ -117,19 +117,13 @@ dataset = LeRobotDataset("lerobot/robomme")
 
 The env wrapper exposes its cameras under `pixels/<camera_name>`, named by `RoboMMEEnvConfig.front_camera_name` and `RoboMMEEnvConfig.wrist_camera_name` (`camera1` and `camera2` by default). The policy receives them as `observation.images.camera1` and `observation.images.camera2`, and the state (`agent_pos`) as `observation.state`.
 
-The dataset's raw columns do not match those policy keys, so pass a `--rename_map` when fine-tuning:
+When fine-tuning, use `--rename_map` to map RoboMME's feature keys to the keys the policy expects.
 
 ```bash
 --rename_map='{"image": "observation.images.camera1", "wrist_image": "observation.images.camera2", "state": "observation.state", "actions": "action"}'
 ```
 
-Sampling uses the original column names. Set `dataset.delta_indices` explicitly for the columns that need multiple frames. For example, a policy with a four-step action chunk and three observations spaced five frames apart would use the following additional argument.
-
-```bash
---dataset.delta_indices='{"image": [-10, -5, 0], "wrist_image": [-10, -5, 0], "state": [-10, -5, 0], "actions": [0, 1, 2, 3]}'
-```
-
-Match the action offsets to the checkpoint's chunk length. Omit the history entries for cameras or state that only need the current frame.
+Use RoboMME's feature keys in [`dataset.delta_indices`](./lerobot-dataset-v3#set-timestep-offsets-for-nonstandard-feature-keys). For SmolVLA's default 50-step action chunk, set the offsets for `actions` to the integers from `0` through `49`. The training loop applies `--rename_map` after sampling.
 
 Override `--env.front_camera_name` / `--env.wrist_camera_name` if you train against different key names, so evaluation observations match the keys the policy was trained on.
 

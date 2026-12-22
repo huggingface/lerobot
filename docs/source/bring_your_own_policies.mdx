@@ -95,9 +95,15 @@ class MyPolicyConfig(PreTrainedConfig):
 
 The string you pass to `@register_subclass` must match `MyPolicy.name` (next section) and is what users supply as `--policy.type` on the CLI. Default to `AdamW` from `lerobot.optim` for `get_optimizer_preset` unless you genuinely need otherwise. `PreTrainedConfig` already declares `dtype: torch.dtype | None`; to give your policy a default precision, redeclare it with a `torch.dtype` value (e.g. `dtype: torch.dtype | None = torch.bfloat16`).
 
-#### Different frame windows by input
+#### Fine-grained control over timestep offsets
 
-The dataset factory calls `get_delta_indices(features)` on the policy or reward configuration. The three properties above provide defaults for observations, actions and rewards. To specialize a subset of inputs, override the method on your configuration and keep the other defaults with `super()`.
+`PreTrainedConfig` inherits three properties from `DeltaIndicesMixin` for setting default timestep offsets.
+
+- `observation_delta_indices` applies to non-text `observation.*` features.
+- `action_delta_indices` applies to `action`.
+- `reward_delta_indices` applies to `next.reward`.
+
+To set offsets for individual feature keys, override `get_delta_indices` in your policy config. Call `super().get_delta_indices(features)` to get the defaults, then update the keys you want to change.
 
 ```python
 def get_delta_indices(self, features):
@@ -107,9 +113,9 @@ def get_delta_indices(self, features):
     return delta_indices
 ```
 
-The dataset factory passes the original column names to `get_delta_indices`. Checkpoint aliases in `rename_map` do not affect sampling. A dataset can override the result by original column name with [`dataset.delta_indices`](./lerobot-dataset-v3#override-frame-windows-for-training). Setting a window to `None` cancels it. Use `[0]` to request a single step with a time mask.
+Here, `[-2, -1, 0]` selects the two previous frames and the current frame for `observation.force`. All other features keep their default offsets.
 
-If you previously supplied `image_observation_delta_indices` or `state_observation_delta_indices`, move that logic into `get_delta_indices`. A dataset can override each default independently. Document which frames your policy needs for training. Keep inference requirements in `chunk_inference_spec()` when the policy uses temporal training targets but serves current observations.
+If your training dataset uses nonstandard feature keys, [set their timestep offsets in `dataset.delta_indices`](./lerobot-dataset-v3#set-timestep-offsets-for-nonstandard-feature-keys).
 
 ### Policy class
 

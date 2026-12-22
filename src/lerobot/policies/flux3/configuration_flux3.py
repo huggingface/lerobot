@@ -94,8 +94,7 @@ class Flux3Config(PreTrainedConfig):
             caption-length batching and gradient checkpointing is not measured yet.
     """
 
-    # Conditioning and action representation are independent of the robot name.
-    # Independent snapshot/future encoding, including a single current snapshot.
+    # Use "history" for multiple observations or "frame" for the current observation only.
     conditioning: str = "history"
     packer: str | None = None
     condition_on_past_actions: bool = False
@@ -374,12 +373,12 @@ class Flux3Config(PreTrainedConfig):
 
     @property
     def observation_delta_indices(self) -> list[int]:
-        """Keep the video training window for observations other than robot state."""
+        """Include `chunk_size` future frames in the default observation window."""
         start = 1 - self.n_obs_steps if self.conditioning == "history" else 0
         return list(range(start, self.chunk_size + 1))
 
     def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
-        """Condition on robot state through the current frame only."""
+        """Use the last `n_obs_steps` robot states, including the current state."""
         delta_indices = super().get_delta_indices(features)
         if OBS_STATE in delta_indices:
             delta_indices[OBS_STATE] = list(range(1 - self.n_obs_steps, 1))
@@ -387,7 +386,7 @@ class Flux3Config(PreTrainedConfig):
 
     @property
     def action_delta_indices(self) -> list[int]:
-        # Extra preceding command establishes the first history delta.
+        # In history mode, include the action just before the first observation.
         return (
             list(range(-self.n_obs_steps, self.chunk_size))
             if self.conditioning == "history"

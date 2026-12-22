@@ -261,11 +261,11 @@ class LaWAMConfig(PreTrainedConfig):
 
     @property
     def observation_delta_indices(self) -> list[int]:
-        """Return the current timestep for non-visual observations."""
+        """Use the current frame by default."""
         return [0]
 
     def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
-        """Sample the LAM teacher frames across the action horizon."""
+        """Sample `num_video_frames` images per camera across the action horizon."""
         delta_indices = super().get_delta_indices(features)
         if self.num_video_frames > 1:
             frames = [
@@ -279,10 +279,10 @@ class LaWAMConfig(PreTrainedConfig):
 
     @property
     def action_delta_indices(self) -> list[int]:
-        """Return action indices covering the configured prediction horizon."""
+        """Sample `action_horizon` actions starting at the current frame."""
         return list(range(self.action_horizon))
 
     @property
     def reward_delta_indices(self) -> None:
-        """Indicate that LaWAM does not request reward history from datasets."""
+        """LaWAM does not request a reward window."""
         return None

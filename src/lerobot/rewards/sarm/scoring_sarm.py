@@ -109,9 +109,7 @@ class SARMFrameScorer:
         return descriptors
 
     def _get_preprocessor(self) -> PolicyProcessorPipeline[dict[str, Any], dict[str, Any]]:
-        # Normalize state with the statistics SARM was trained with, saved next to the checkpoint,
-        # as `lerobot-eval` does for policies: the scored dataset's statistics change when episodes
-        # are appended, which would change the scores of unchanged episodes.
+        # Normalize state with the statistics saved in the SARM checkpoint.
         if self._preprocessor is None:
             config = self.model.config
             if config.pretrained_path is None:
@@ -143,7 +141,6 @@ class SARMFrameScorer:
         positions = [
             index if mapping is None else mapping[index] for index in range(episode_start, episode_end)
         ]
-        # One pass over the episode, so each frame is decoded once for both the image and the state.
         task = ""
         frame_list: list[torch.Tensor] = []
         state_list: list[torch.Tensor] = []
@@ -173,7 +170,7 @@ class SARMFrameScorer:
         with torch.inference_mode():
             for start in range(0, len(query_frames), self.batch_size):
                 chunk = query_frames[start : start + self.batch_size]
-                # Windows are clamped to the episode, as `LeRobotDataset` does for `delta_timestamps`.
+                # Repeat the first or last frame for offsets outside the episode.
                 windows = torch.tensor([delta_window(frame, indices, 0, num_frames)[0] for frame in chunk])
                 batch: dict[str, Any] = {
                     config.image_key: frames[windows],

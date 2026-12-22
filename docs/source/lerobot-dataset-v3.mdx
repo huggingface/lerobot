@@ -133,23 +133,20 @@ for batch in data_loader:
     # model.forward(batch)
 ```
 
-### Override frame windows for training
+### Set timestep offsets for nonstandard feature keys
 
-The policy or reward model supplies default frame offsets through `get_delta_indices(features)`. To change only selected columns, set `dataset.delta_indices` in your training configuration. Use the original names in `dataset.meta.features`. The factory resolves the windows before checkpoint renaming. If a raw column such as `actions` becomes `action` through `rename_map`, specify its offsets under `actions`.
+LeRobot uses the model's default offsets for `observation.*`, `action` and `next.reward`. For other feature keys in `dataset.meta.features`, set `dataset.delta_indices` in frames relative to the current step (`0`).
 
-```yaml
-dataset:
-  repo_id: lerobot/pusht
-  delta_indices:
-    observation.state: [-2, 0]
-    observation.image: null
+For example, [RoboMME](./robomme) stores actions under `actions`. Use that key to request SmolVLA's action chunk, even if `rename_map` later maps it to `action`.
+
+```python
+from lerobot.configs import DatasetConfig
+from lerobot.policies import SmolVLAConfig
+
+policy_cfg = SmolVLAConfig()
+dataset_cfg = DatasetConfig(repo_id="lerobot/robomme")
+dataset_cfg.delta_indices["actions"] = policy_cfg.action_delta_indices
 ```
-
-Here `observation.state` reads two frames, the image uses the current frame only, and `action` keeps its model default. Offsets are in frames at the dataset's own fps. The factory preserves their order and any repetitions, then converts them to seconds for the reader. Choose offsets that match the model's training objective. For example, `[0, 1, 2]` has the same length as `[-2, -1, 0]` but supplies future frames instead of history.
-
-Omitting a key inherits its default. An explicit `null` cancels a window and its time mask. `[0]` requests a one-frame window with a `pad.time.<key>` mask, even when a video reader squeezes the frame dimension. Use nonempty integer lists on existing tensor columns. Keep `timestamp` and `task_index` at the current frame for video and task lookup. Direct `LeRobotDataset` calls still take `delta_timestamps` in seconds.
-
-For Python callers, pass the model config, dataset config and metadata to `resolve_delta_timestamps(model_cfg, dataset_cfg, ds_meta)`. Move any per-column overrides to `dataset_cfg.delta_indices`. The resolver no longer accepts `rename_map`.
 
 ## Dataset scores
 

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""This script demonstrates how to train Diffusion Policy on the PushT environment."""
+"""Train Diffusion Policy on the PushT dataset."""
 
 from pathlib import Path
 
@@ -26,45 +26,33 @@ from lerobot.utils.feature_utils import dataset_to_policy_features
 
 
 def main():
-    # Create a directory to store the training checkpoint.
     output_directory = Path("outputs/train/example_pusht_diffusion")
     output_directory.mkdir(parents=True, exist_ok=True)
 
-    # # Select your device
-    device = torch.device("cuda")
+    device = torch.device("cuda")  # or "mps" or "cpu"
 
-    # Number of offline training steps (we'll only do offline training for this example.)
-    # Adjust as you prefer. 5000 steps are needed to get something worth evaluating.
     training_steps = 5000
     log_freq = 1
 
-    # When starting from scratch (i.e. not from a pretrained policy), we need to specify 2 things before
-    # creating the policy:
-    #   - input/output shapes: to properly size the policy
-    #   - dataset stats: for normalization and denormalization of input/outputs
+    # Use the dataset features to define the policy inputs and action targets.
     dataset_cfg = DatasetConfig(repo_id="lerobot/pusht")
     dataset_metadata = LeRobotDatasetMetadata(dataset_cfg.repo_id)
     features = dataset_to_policy_features(dataset_metadata.features)
     output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}
     input_features = {key: ft for key, ft in features.items() if key not in output_features}
 
-    # Policies are initialized with a configuration class, in this case `DiffusionConfig`. For this example,
-    # we'll just use the defaults and so no arguments other than input/output features need to be passed.
     model_cfg = DiffusionConfig(input_features=input_features, output_features=output_features)
-
-    # We can now instantiate our policy with this config and the dataset stats.
     policy = DiffusionPolicy(model_cfg)
     policy.train()
     policy.to(device)
+
+    # Use the dataset statistics to normalize inputs and denormalize actions.
     preprocessor, postprocessor = make_pre_post_processors(model_cfg, dataset_stats=dataset_metadata.stats)
 
-    # Resolve the policy's frame offsets at this dataset's frame rate.
+    # Set dataset_cfg.delta_indices to override frame offsets by feature key.
     delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, dataset_metadata)
-
-    # We can then instantiate the dataset with these delta_timestamps configuration.
     dataset = LeRobotDataset(dataset_cfg.repo_id, delta_timestamps=delta_timestamps)
 
-    # Then we create our optimizer and dataloader for offline training.
     optimizer = torch.optim.Adam(policy.parameters(), lr=1e-4)
     dataloader = torch.utils.data.DataLoader(
         dataset,
@@ -75,7 +63,6 @@ def main():
         drop_last=True,
     )
 
-    # Run training loop.
     step = 0
     done = False
     while not done:
@@ -93,7 +80,7 @@ def main():
                 done = True
                 break
 
-    # Save a policy checkpoint.
+    # Save both processors with the policy.
     policy.save_pretrained(output_directory)
     preprocessor.save_pretrained(output_directory)
     postprocessor.save_pretrained(output_directory)
