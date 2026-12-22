@@ -301,7 +301,7 @@ class OrbbecCamera(Camera):
         """Blocks until at least one valid frame has been captured by the background thread.
 
         Raises:
-            ConnectionError: If no frame arrives before ``warmup_s`` elapses.
+            TimeoutError: If no frame arrives before ``warmup_s`` elapses.
         """
         # Like RealSense, Orbbec cameras need a bit of time before delivering the first frames.
         self.warmup_s = max(self.warmup_s, 1)
@@ -334,8 +334,8 @@ class OrbbecCamera(Camera):
 
         Raises:
             DeviceAlreadyConnectedError: If the camera is already connected.
-            ConnectionError: If the camera fails to open, no profile matches the requested
-                settings, or no frame is captured during warmup.
+            ConnectionError: If the camera fails to open or no profile matches the requested settings.
+            TimeoutError: If no frame is captured during warmup.
         """
         self._open_pipeline()
 
