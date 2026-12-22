@@ -2,7 +2,7 @@
 
 When you train, evaluate, or record with a robot policy, your **dataset** or **environment** provides observations under one set of keys (e.g. `observation.images.front`, `observation.images.eagle`), while your **policy** expects another (e.g. `observation.images.image`, `observation.images.image2`). The **rename map** bridges that gap without changing the policy or data source.
 
-> During training, `rename_map` can align observations and actions with checkpoint keys. It does not select frames. Configure [frame offsets](./lerobot-dataset-v3#override-frame-windows-for-training) on the original dataset columns before renaming.
+> **Scope:** The rename map only renames **observation** keys (images and state). Action keys are not affected.
 
 ## Why observation keys don't always match
 
@@ -11,7 +11,7 @@ Policies have a fixed set of **input feature names** baked into their pretrained
 - [pi0fast-libero](https://huggingface.co/lerobot/pi0fast-libero) expects `observation.images.base_0_rgb` and `observation.images.left_wrist_0_rgb`.
 - [xvla-base](https://huggingface.co/lerobot/xvla-base) expects `observation.images.image`, `observation.images.image2`, and `observation.images.image3`.
 
-Your dataset might use different names entirely (e.g. `observation.images.front`, `observation.images.eagle`, `observation.images.glove`), and your eval environment might use yet another set. Rather than editing the policy config or renaming columns in the dataset, you pass a **rename map**: a JSON dictionary that maps source keys to the keys the policy expects. The training loop renames the batch and its time masks before passing them to the preprocessor.
+Your dataset might use different names entirely (e.g. `observation.images.front`, `observation.images.eagle`, `observation.images.glove`), and your eval environment might use yet another set. Rather than editing the policy config or renaming columns in the dataset, you pass a **rename map**: a JSON dictionary that maps source keys to the keys the policy expects. Renaming happens inside the preprocessor pipeline, so the policy always sees its expected keys.
 
 ## Using the rename map
 
