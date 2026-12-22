@@ -99,7 +99,9 @@ def _resolve_missing_episode_tasks(
     missing_ep_indices = [
         int(ep_idx)
         for ep_idx in episode_indices
-        if tasks_col is None or not isinstance(tasks_col[int(ep_idx)], (list, tuple, np.ndarray))
+        if tasks_col is None
+        or not isinstance(tasks_col[int(ep_idx)], (list, tuple, np.ndarray))
+        or len(tasks_col[int(ep_idx)]) == 0
     ]
     if not missing_ep_indices:
         return {}

@@ -225,10 +225,11 @@ def update_meta_data(
         pd.DataFrame: Updated DataFrame with adjusted indices and timestamps.
     """
 
-    # Capture source episode locations before remapping indices so task_index stats can fall back
-    # to per-frame task_index when an episode omits the optional `tasks` column.
+    # Capture source episode locations before remapping indices so missing/empty `tasks`
+    # metadata and task_index stats can fall back to per-frame task_index in data files.
+    has_task_index_stats = any(c.startswith("stats/task_index/") for c in df.columns)
     orig_data_locs: list[tuple[int, int, int]] | None = None
-    if any(c.startswith("stats/task_index/") for c in df.columns):
+    if has_task_index_stats or src_meta is not None:
         orig_data_locs = [
             (int(ep), int(chunk), int(file))
             for ep, chunk, file in zip(
@@ -357,12 +358,11 @@ def update_meta_data(
                 df[col] = df[col] + offset
 
     if orig_data_locs is not None:
-        quantiles = {"q01": 0.01, "q10": 0.10, "q50": 0.50, "q90": 0.90, "q99": 0.99}
         raw_tasks_col = df["tasks"].tolist() if "tasks" in df.columns else [None] * len(df)
         missing_ep_files = {
             ep: (chunk, file)
             for (ep, chunk, file), tasks in zip(orig_data_locs, raw_tasks_col, strict=True)
-            if not isinstance(tasks, (list, tuple, np.ndarray))
+            if not isinstance(tasks, (list, tuple, np.ndarray)) or len(tasks) == 0
         }
         fallback_tasks: dict[int, list[str]] = {}
         if missing_ep_files:
@@ -374,33 +374,39 @@ def update_meta_data(
                 src_meta.root, missing_ep_files, src_meta.tasks, unique=False
             )
         row_tasks = [
-            tasks if isinstance(tasks, (list, tuple, np.ndarray)) else fallback_tasks[ep]
+            tasks if isinstance(tasks, (list, tuple, np.ndarray)) and len(tasks) > 0 else fallback_tasks[ep]
             for (ep, _, _), tasks in zip(orig_data_locs, raw_tasks_col, strict=True)
         ]
-        ids_per_row = [
-            np.array([dst_meta.tasks.loc[t, "task_index"] for t in tasks], dtype=np.float64)
-            for tasks in row_tasks
-        ]
+        if missing_ep_files:
+            # Write deduplicated task names back so mixed-source shards share a consistent `tasks` schema.
+            df["tasks"] = [list(dict.fromkeys(tasks)) for tasks in row_tasks]
 
-        def _task_stat(ids, stat):
-            if stat == "min":
-                return ids.min()
-            if stat == "max":
-                return ids.max()
-            if stat == "std":
-                return ids.std()
-            if stat in quantiles:
-                return np.quantile(ids, quantiles[stat])
-            return ids.mean()
+        if has_task_index_stats:
+            quantiles = {"q01": 0.01, "q10": 0.10, "q50": 0.50, "q90": 0.90, "q99": 0.99}
+            ids_per_row = [
+                np.array([dst_meta.tasks.loc[t, "task_index"] for t in tasks], dtype=np.float64)
+                for tasks in row_tasks
+            ]
 
-        for stat in ("min", "max", "mean", "std", *quantiles):
-            col = f"stats/task_index/{stat}"
-            if col in df.columns:
-                # np.full_like preserves each cell container and dtype so the parquet schema is unchanged.
-                df[col] = [
-                    np.full_like(orig, _task_stat(ids, stat))
-                    for orig, ids in zip(df[col], ids_per_row, strict=True)
-                ]
+            def _task_stat(ids, stat):
+                if stat == "min":
+                    return ids.min()
+                if stat == "max":
+                    return ids.max()
+                if stat == "std":
+                    return ids.std()
+                if stat in quantiles:
+                    return np.quantile(ids, quantiles[stat])
+                return ids.mean()
+
+            for stat in ("min", "max", "mean", "std", *quantiles):
+                col = f"stats/task_index/{stat}"
+                if col in df.columns:
+                    # np.full_like preserves each cell container and dtype so the parquet schema is unchanged.
+                    df[col] = [
+                        np.full_like(orig, _task_stat(ids, stat))
+                        for orig, ids in zip(df[col], ids_per_row, strict=True)
+                    ]
 
     return df
 

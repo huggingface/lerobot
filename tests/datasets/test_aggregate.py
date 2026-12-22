@@ -1176,3 +1176,57 @@ def test_update_meta_data_without_tasks_requires_src_meta(tmp_path):
             {"chunk": 0, "file": 0},
             {},
         )
+
+
+def test_aggregate_datasets_mixed_tasks_across_rotated_shards(tmp_path, monkeypatch):
+    """Mixed sources across rotated episode shards write a consistent `tasks` column."""
+    s0 = _make_task_dataset(tmp_path, "s0", [["a"] * 4])
+    s1 = _make_task_dataset(tmp_path, "s1", [["b"] * 4])
+    _strip_episode_tasks_column(s0.root)
+    monkeypatch.setattr("lerobot.datasets.aggregate.DEFAULT_DATA_FILE_SIZE_IN_MB", 0)
+
+    aggr_root = tmp_path / "aggr_rotated"
+    aggregate_datasets(
+        repo_ids=[s0.repo_id, s1.repo_id],
+        roots=[s0.root, s1.root],
+        aggr_repo_id=f"{DUMMY_REPO_ID}_aggr_rotated",
+        aggr_root=aggr_root,
+    )
+
+    shards = sorted((aggr_root / EPISODES_DIR).rglob("*.parquet"))
+    assert len(shards) >= 2
+    for shard in shards:
+        assert "tasks" in pd.read_parquet(shard).columns
+
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version", return_value="v3.0"),
+        patch("lerobot.datasets.dataset_metadata.snapshot_download", return_value=str(aggr_root)),
+    ):
+        aggr = LeRobotDataset(f"{DUMMY_REPO_ID}_aggr_rotated", root=aggr_root)
+
+    assert [aggr.meta.episodes[ep]["tasks"] for ep in range(2)] == [["a"], ["b"]]
+
+
+def test_aggregate_datasets_empty_episode_tasks_list(tmp_path):
+    """Empty `tasks` lists fall back to per-frame task_index instead of crashing on reduction."""
+    s0 = _make_task_dataset(tmp_path, "s0", [["a"] * 4, ["b"] * 4])
+    for shard in sorted((s0.root / EPISODES_DIR).rglob("*.parquet")):
+        df = pd.read_parquet(shard)
+        df["tasks"] = [[] for _ in range(len(df))]
+        df.to_parquet(shard, index=False)
+
+    aggr_root = tmp_path / "aggr_empty_tasks"
+    aggregate_datasets(
+        repo_ids=[s0.repo_id],
+        roots=[s0.root],
+        aggr_repo_id=f"{DUMMY_REPO_ID}_aggr_empty_tasks",
+        aggr_root=aggr_root,
+    )
+
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version", return_value="v3.0"),
+        patch("lerobot.datasets.dataset_metadata.snapshot_download", return_value=str(aggr_root)),
+    ):
+        aggr = LeRobotDataset(f"{DUMMY_REPO_ID}_aggr_empty_tasks", root=aggr_root)
+
+    assert [aggr.meta.episodes[ep]["tasks"] for ep in range(2)] == [["a"], ["b"]]

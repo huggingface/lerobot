@@ -1991,3 +1991,23 @@ def test_delete_episodes_mixed_episode_tasks_with_nulls(sample_dataset, tmp_path
         ["task_1"],
         ["task_0"],
     ]
+
+
+def test_delete_episodes_empty_episode_tasks_list(sample_dataset, tmp_path):
+    """Empty list entries in an existing `tasks` column fall back to per-frame task_index."""
+    shard = next((sample_dataset.root / "meta" / "episodes").rglob("*.parquet"))
+    df = pd.read_parquet(shard)
+    df["tasks"] = [
+        [] if ep in (1, 3) else row for ep, row in zip(df["episode_index"], df["tasks"], strict=True)
+    ]
+    df.to_parquet(shard, index=False)
+
+    ds = LeRobotDataset(sample_dataset.repo_id, root=sample_dataset.root)
+    result = delete_episodes(ds, episode_indices=[0], output_dir=tmp_path / "deleted_empty_tasks")
+
+    assert [result.meta.episodes[ep]["tasks"] for ep in range(4)] == [
+        ["task_1"],
+        ["task_0"],
+        ["task_1"],
+        ["task_0"],
+    ]
