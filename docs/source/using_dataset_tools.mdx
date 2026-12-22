@@ -326,6 +326,49 @@ To re-encode only one stream type and leave the other untouched, use the Python 
 > [!NOTE]
 > When re-encoding depth videos, the existing depth quantization parameters (`depth_min`, `depth_max`, `shift`, `use_log`) and the `is_depth_map` flag are **preserved** — re-encoding only changes the codec/quality of the stored stream, not how depth is dequantized on load.
 
+#### Recompute Stats
+
+Recompute the numeric entries of `meta/stats.json` from the data files. The result goes to a copy of the dataset, unless the output is the dataset itself and `overwrite` is set. See [Action Representations](./action_representations) for the stats of relative actions.
+
+```bash
+lerobot-edit-dataset \
+    --repo_id lerobot/pusht \
+    --new_repo_id lerobot/pusht_new_stats \
+    --operation.type recompute_stats
+```
+
+Datasets whose actions and states have the same meaning, order and units can share one normalization. Pass them together to compute the stats of `action` and `observation.state` once, over all their frames, and write them to each dataset. The other stats, and the frames, do not change.
+
+```bash
+# Write a copy of each dataset, named <repo_id>_recomputed_stats
+lerobot-edit-dataset \
+    --operation.type recompute_stats \
+    --operation.repo_ids '["org/a", "org/b"]'
+
+# Two folders of the same repository, with an explicit output for each
+lerobot-edit-dataset \
+    --operation.type recompute_stats \
+    --operation.repo_ids '["org/demo", "org/demo"]' \
+    --operation.roots '["/data/demo/history", "/data/demo/corrections"]' \
+    --operation.new_roots '["/out/history", "/out/corrections"]'
+
+# Update the datasets in place
+lerobot-edit-dataset \
+    --operation.type recompute_stats \
+    --operation.repo_ids '["org/a", "org/b"]' \
+    --operation.new_repo_ids '["org/a", "org/b"]' \
+    --operation.overwrite true
+```
+
+**Parameters:**
+
+- `relative_action`, `chunk_size`, `relative_exclude_joints`: Compute the action stats on relative action chunks. Use the same values for training (default: `false`, `50`, `["gripper"]`).
+- `num_workers`: Number of threads for relative action stats (default: `0`).
+- `overwrite`: Allow updating a dataset in place (default: `false`).
+- `repo_ids`, `roots`, `new_repo_ids`, `new_roots`: Lists matched by position that replace `--repo_id`, `--root`, `--new_repo_id` and `--new_root` when datasets share their stats.
+
+**Note:** Every frame has the same weight, so a larger dataset has more influence on shared stats. All datasets are read and checked before anything is written. The tool compares shapes and dimension names, but it cannot check units. An in-place update of several datasets keeps the first original file of each one as `meta/stats.original.json`.
+
 ### Show the information of datasets
 
 Show the information of datasets such as number of episode, number of frame, File size and so on.

@@ -201,6 +201,25 @@ Recompute stats for relative actions and push to hub:
         --operation.num_workers 4 \
         --push_to_hub true
 
+Compute the action and state stats of several datasets together and write them to a copy of each one:
+    lerobot-edit-dataset \
+        --operation.type recompute_stats \
+        --operation.repo_ids '["org/a", "org/b"]'
+
+Same for two folders, choosing where the copies go:
+    lerobot-edit-dataset \
+        --operation.type recompute_stats \
+        --operation.repo_ids '["org/demo", "org/demo"]' \
+        --operation.roots '["/data/demo/history", "/data/demo/corrections"]' \
+        --operation.new_roots '["/out/history", "/out/corrections"]'
+
+Same in-place (keeps the first original stats of each dataset in meta/stats.original.json):
+    lerobot-edit-dataset \
+        --operation.type recompute_stats \
+        --operation.repo_ids '["org/a", "org/b"]' \
+        --operation.new_repo_ids '["org/a", "org/b"]' \
+        --operation.overwrite true
+
 Re-encode all videos in a dataset (saves to lerobot/pusht_reencoded by default):
     lerobot-edit-dataset \
         --repo_id lerobot/pusht \
@@ -244,7 +263,9 @@ import os
 import shutil
 import sys
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
+from typing import NamedTuple
 
 import draccus
 
@@ -257,6 +278,7 @@ from lerobot.configs import (
 )
 from lerobot.datasets import (
     LeRobotDataset,
+    compute_shared_stats,
     convert_image_to_video_dataset,
     delete_episodes,
     merge_datasets,
@@ -265,8 +287,9 @@ from lerobot.datasets import (
     reencode_dataset,
     remove_feature,
     split_dataset,
+    write_shared_stats,
 )
-from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.utils.constants import HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE
 from lerobot.utils.utils import init_logging
 
 
@@ -334,6 +357,17 @@ class RecomputeStatsConfig(OperationConfig):
     chunk_size: int = 50
     num_workers: int = 0
     overwrite: bool = False
+    # Compute the action and observation.state stats of several datasets together, instead of the stats of
+    # --repo_id. The lists are matched by position and replace --repo_id, --root, --new_repo_id and --new_root.
+    repo_ids: list[str] | None = None
+    roots: list[str] | None = None
+    new_repo_ids: list[str] | None = None
+    new_roots: list[str] | None = None
+
+    @property
+    def is_shared(self) -> bool:
+        lists = (self.repo_ids, self.roots, self.new_repo_ids, self.new_roots)
+        return any(values is not None for values in lists)
 
 
 @OperationConfig.register_subclass("reencode_videos")
@@ -356,7 +390,7 @@ class InfoConfig(OperationConfig):
 class EditDatasetConfig:
     # Operation configuration.
     operation: OperationConfig
-    # Input dataset identifier. Always required unless for Merge operation.
+    # Input dataset identifier. Always required unless for Merge operation, or RecomputeStats with operation.repo_ids.
     repo_id: str | None = None
     # Root directory where the input dataset is stored. If not specified, defaults to $HF_LEROBOT_HOME/repo_id.
     root: str | None = None
@@ -693,44 +727,155 @@ def handle_convert_image_to_video(cfg: EditDatasetConfig) -> None:
         logging.info("Dataset saved locally (not pushed to hub)")
 
 
-def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
-    if not isinstance(cfg.operation, RecomputeStatsConfig):
-        raise ValueError("Operation config must be RecomputeStatsConfig")
+class _StatsTarget(NamedTuple):
+    """Where recompute_stats reads and writes one dataset."""
 
-    repo_id = _require_repo_id(cfg)
-    # Determine whether this is an in-place operation
+    repo_id: str
+    input_root: Path
+    output_root: Path
+    in_place: bool
+
+
+def _resolve_stats_target(
+    repo_id: str, new_repo_id: str | None, root: str | None, new_root: str | None, overwrite: bool
+) -> _StatsTarget:
+    """Resolve the output of recompute_stats, refusing an in-place update unless ``overwrite`` is set."""
     output_repo_id, input_root, output_root = _resolve_io_paths(
         repo_id,
-        cfg.new_repo_id,
-        cfg.root,
-        cfg.new_root,
+        new_repo_id,
+        root,
+        new_root,
         default_new_repo_id=f"{repo_id}_recomputed_stats",
     )
     in_place = _is_in_place(input_root, output_root)
 
-    if in_place and not cfg.operation.overwrite:
+    if in_place and not overwrite:
         raise ValueError(
             f"recompute_stats would overwrite the dataset in-place at {input_root}. "
             "Pass --operation.overwrite true to allow in-place modification, "
-            "or use --new_repo_id / --new_root to write to a different location. "
-            f"Default output repo_id when neither is set: '{cfg.repo_id}_recomputed_stats'."
+            "or use --new_repo_id / --new_root (--operation.new_repo_ids / --operation.new_roots for "
+            "several datasets) to write to a different location. "
+            f"Default output repo_id when neither is set: '{repo_id}_recomputed_stats'."
         )
+    return _StatsTarget(repo_id if in_place else output_repo_id, input_root, output_root, in_place)
 
-    if in_place:
-        logging.warning(
-            f"Overwriting dataset stats in-place at {input_root}. The original stats will be lost."
+
+def _copy_dataset(input_root: Path, output_root: Path) -> None:
+    """Copy a dataset, first moving an existing output directory to ``<output_root>_old``."""
+    logging.info(f"Copying dataset from {input_root} to {output_root}")
+    if output_root.exists():
+        backup_path = output_root.with_name(output_root.name + "_old")
+        logging.warning(f"Output directory {output_root} already exists. Moving to {backup_path}")
+        if backup_path.exists():
+            shutil.rmtree(backup_path)
+        shutil.move(output_root, backup_path)
+    shutil.copytree(input_root, output_root)
+
+
+def _resolve_shared_stats_targets(
+    cfg: EditDatasetConfig, operation: RecomputeStatsConfig
+) -> list[_StatsTarget]:
+    """Resolve every dataset of a shared recompute_stats and check that the whole group can be written."""
+    if cfg.repo_id or cfg.root or cfg.new_repo_id or cfg.new_root:
+        raise ValueError(
+            "--repo_id, --root, --new_repo_id and --new_root select a single dataset and cannot be combined "
+            "with --operation.repo_ids, --operation.roots, --operation.new_repo_ids and --operation.new_roots"
         )
-        dataset = LeRobotDataset(repo_id, root=input_root)
+    repo_ids = operation.repo_ids or []
+    if len(repo_ids) < 2:
+        raise ValueError(f"--operation.repo_ids needs at least two datasets to share stats, got {repo_ids}")
+    optional_lists = (operation.new_repo_ids, operation.roots, operation.new_roots)
+    if any(values is not None and len(values) != len(repo_ids) for values in optional_lists):
+        raise ValueError(
+            "--operation.roots, --operation.new_repo_ids and --operation.new_roots need one value per "
+            f"dataset in --operation.repo_ids ({len(repo_ids)})"
+        )
+    unset: list[str | None] = [None] * len(repo_ids)
+    targets = [
+        _resolve_stats_target(repo_id, new_repo_id, root, new_root, operation.overwrite)
+        for repo_id, new_repo_id, root, new_root in zip(
+            repo_ids, *(values or unset for values in optional_lists), strict=True
+        )
+    ]
+
+    used_paths = []
+    for target in targets:
+        if not (target.input_root / "meta" / "info.json").is_file():
+            raise FileNotFoundError(f"No local LeRobot dataset found at {target.input_root}")
+        if target.output_root.is_relative_to(HF_LEROBOT_HUB_CACHE.resolve()):
+            raise ValueError(
+                f"{target.output_root} is in the read-only Hub snapshot cache; write to another directory"
+            )
+        written_path = target.output_root / "meta" if target.in_place else target.output_root.parent
+        existing_path = next(path for path in (written_path, *written_path.parents) if path.exists())
+        if not os.access(existing_path, os.W_OK):
+            raise PermissionError(f"Cannot write to {existing_path}")
+
+        used_paths.append(target.input_root)
+        if not target.in_place:
+            # An existing output is moved to "_old", which deletes the previous one.
+            old_path = target.output_root.with_name(target.output_root.name + "_old")
+            used_paths += [target.output_root, old_path]
+    for path, other_path in combinations(used_paths, 2):
+        if path.is_relative_to(other_path) or other_path.is_relative_to(path):
+            raise ValueError(
+                f"recompute_stats needs separate directories, but {path} and {other_path} overlap"
+            )
+
+    output_repo_ids = [target.repo_id for target in targets]
+    if cfg.push_to_hub and len(set(output_repo_ids)) < len(output_repo_ids):
+        raise ValueError(f"--push_to_hub needs a different output repo_id per dataset, got {output_repo_ids}")
+    return targets
+
+
+def _handle_shared_recompute_stats(cfg: EditDatasetConfig, operation: RecomputeStatsConfig) -> None:
+    targets = _resolve_shared_stats_targets(cfg, operation)
+
+    # One unusable dataset invalidates the stats of the whole group: read everything before writing anything.
+    stats = compute_shared_stats(
+        [target.input_root for target in targets],
+        relative_action=operation.relative_action,
+        relative_exclude_joints=operation.relative_exclude_joints,
+        chunk_size=operation.chunk_size,
+        num_workers=operation.num_workers,
+    )
+
+    written_roots: list[str] = []
+    try:
+        for target in targets:
+            if not target.in_place:
+                _copy_dataset(target.input_root, target.output_root)
+            write_shared_stats(stats, target.output_root, keep_original=target.in_place)
+            written_roots.append(str(target.output_root))
+            logging.info(f"Shared stats written to {target.output_root}")
+    except BaseException:
+        logging.error(f"Interrupted: only these datasets have the shared stats: {written_roots}")
+        raise
+
+    if cfg.push_to_hub:
+        for target in targets:
+            logging.info(f"Pushing to hub as {target.repo_id}...")
+            LeRobotDataset(target.repo_id, root=target.output_root).push_to_hub()
+
+
+def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
+    if not isinstance(cfg.operation, RecomputeStatsConfig):
+        raise ValueError("Operation config must be RecomputeStatsConfig")
+
+    if cfg.operation.is_shared:
+        _handle_shared_recompute_stats(cfg, cfg.operation)
+        return
+
+    target = _resolve_stats_target(
+        _require_repo_id(cfg), cfg.new_repo_id, cfg.root, cfg.new_root, cfg.operation.overwrite
+    )
+    if target.in_place:
+        logging.warning(
+            f"Overwriting dataset stats in-place at {target.input_root}. The original stats will be lost."
+        )
     else:
-        logging.info(f"Copying dataset from {input_root} to {output_root}")
-        if output_root.exists():
-            backup_path = output_root.with_name(output_root.name + "_old")
-            logging.warning(f"Output directory {output_root} already exists. Moving to {backup_path}")
-            if backup_path.exists():
-                shutil.rmtree(backup_path)
-            shutil.move(output_root, backup_path)
-        shutil.copytree(input_root, output_root)
-        dataset = LeRobotDataset(output_repo_id, root=output_root)
+        _copy_dataset(target.input_root, target.output_root)
+    dataset = LeRobotDataset(target.repo_id, root=target.output_root)
 
     logging.info(f"Recomputing stats for {cfg.repo_id}")
     if cfg.operation.relative_action:
@@ -859,7 +1004,7 @@ def handle_info(cfg: EditDatasetConfig) -> None:
 def _validate_config(cfg: EditDatasetConfig) -> None:
     if isinstance(cfg.operation, MergeConfig):
         _require_new_repo_id(cfg)
-    else:
+    elif not (isinstance(cfg.operation, RecomputeStatsConfig) and cfg.operation.is_shared):
         _require_repo_id(cfg)
 
 

@@ -709,6 +709,53 @@ def _compute_relative_chunk_batch(
     return chunks.reshape(-1, all_actions.shape[1])
 
 
+def _get_relative_action_mask(action_feature: dict, exclude_joints: list[str]) -> np.ndarray:
+    """Return a float mask over the action dimensions: 1 where the state is subtracted, 0 where excluded."""
+    mask_step = RelativeActionsProcessorStep(
+        enabled=True,
+        exclude_joints=exclude_joints,
+        action_names=flatten_feature_names(action_feature.get("names")),
+    )
+    return np.array(mask_step._build_mask(action_feature["shape"][0]), dtype=np.float32)
+
+
+def _update_relative_action_stats(
+    running_stats: RunningQuantileStats,
+    valid_starts: np.ndarray,
+    all_actions: np.ndarray,
+    all_states: np.ndarray,
+    chunk_size: int,
+    relative_mask: np.ndarray,
+    num_workers: int = 0,
+) -> None:
+    """Add the relative-action chunks starting at ``valid_starts`` to ``running_stats``."""
+    batch_size = 50_000
+    batches = [valid_starts[i : i + batch_size] for i in range(0, len(valid_starts), batch_size)]
+
+    if num_workers > 1:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        with ThreadPoolExecutor(max_workers=num_workers) as pool:
+            futures = [
+                pool.submit(
+                    _compute_relative_chunk_batch,
+                    batch,
+                    all_actions,
+                    all_states,
+                    chunk_size,
+                    relative_mask,
+                )
+                for batch in batches
+            ]
+            for future in as_completed(futures):
+                running_stats.update(future.result())
+    else:
+        for batch in batches:
+            running_stats.update(
+                _compute_relative_chunk_batch(batch, all_actions, all_states, chunk_size, relative_mask)
+            )
+
+
 def compute_relative_action_stats(
     hf_dataset,
     features: dict,
@@ -744,14 +791,7 @@ def compute_relative_action_stats(
     if exclude_joints is None:
         exclude_joints = []
 
-    action_dim = features[ACTION]["shape"][0]
-    action_names = flatten_feature_names(features.get(ACTION, {}).get("names"))
-    mask_step = RelativeActionsProcessorStep(
-        enabled=True,
-        exclude_joints=exclude_joints,
-        action_names=action_names,
-    )
-    relative_mask = np.array(mask_step._build_mask(action_dim), dtype=np.float32)
+    relative_mask = _get_relative_action_mask(features[ACTION], exclude_joints)
 
     logger.info("Loading action/state data for relative action stats...")
     all_actions = np.array(hf_dataset[ACTION], dtype=np.float32)
@@ -770,34 +810,10 @@ def compute_relative_action_stats(
         f"(chunk_size={chunk_size}, workers={effective_workers})"
     )
 
-    batch_size = 50_000
-    batches = [valid_starts[i : i + batch_size] for i in range(0, len(valid_starts), batch_size)]
-
     running_stats = RunningQuantileStats()
-
-    if num_workers > 1:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        with ThreadPoolExecutor(max_workers=num_workers) as pool:
-            futures = [
-                pool.submit(
-                    _compute_relative_chunk_batch,
-                    batch,
-                    all_actions,
-                    all_states,
-                    chunk_size,
-                    relative_mask,
-                )
-                for batch in batches
-            ]
-            for future in as_completed(futures):
-                running_stats.update(future.result())
-    else:
-        for batch in batches:
-            running_stats.update(
-                _compute_relative_chunk_batch(batch, all_actions, all_states, chunk_size, relative_mask)
-            )
-
+    _update_relative_action_stats(
+        running_stats, valid_starts, all_actions, all_states, chunk_size, relative_mask, num_workers
+    )
     stats = running_stats.get_statistics()
 
     excluded_dims = int(len(relative_mask) - relative_mask.sum())
