@@ -70,7 +70,9 @@ def test_make_policy_keeps_peft_adapter_and_base_revisions_separate(monkeypatch,
         SimpleNamespace(from_pretrained=peft_model_from_pretrained),
     )
 
-    policy = policy_factory.make_policy(cfg, ds_meta=dataset_meta, defer_weight_load=defer_weight_load)
+    policy = policy_factory.make_policy(
+        cfg, schema=dataset_meta, dataset_meta=dataset_meta, defer_weight_load=defer_weight_load
+    )
 
     assert policy is adapted_policy
     require_package.assert_called_once_with("peft", extra="peft")
@@ -144,7 +146,7 @@ def test_make_policy_reads_action_names(monkeypatch, action_key, raw_names, expe
 
     result = policy_factory.make_policy(
         cfg,
-        ds_meta=dataset_meta,
+        schema=dataset_meta,
         rename_map={action_key: ACTION} if action_key != ACTION else None,
     )
 
@@ -176,10 +178,10 @@ def test_make_policy_refuses_a_rename_onto_an_existing_action(monkeypatch):
     monkeypatch.setattr(policy_factory, "get_policy_class", lambda _: MagicMock(return_value=policy))
 
     with pytest.raises(ValueError, match="are named 'action' after rename_map"):
-        policy_factory.make_policy(cfg, ds_meta=dataset_meta, rename_map={"action.cartesian": ACTION})
+        policy_factory.make_policy(cfg, schema=dataset_meta, rename_map={"action.cartesian": ACTION})
 
     rename_map = {"action.cartesian": ACTION, ACTION: "action.joint"}
-    policy_factory.make_policy(cfg, ds_meta=dataset_meta, rename_map=rename_map)
+    policy_factory.make_policy(cfg, schema=dataset_meta, rename_map=rename_map)
     assert cfg.action_feature_names == list("xyzrpwg")
     assert cfg.output_features[ACTION].shape == (7,)
 
@@ -213,7 +215,7 @@ def test_make_policy_loads_resume_weights_and_keeps_the_parent(monkeypatch):
 
     policy = policy_factory.make_policy(
         cfg,
-        ds_meta=SimpleNamespace(features={}, stats={}),
+        schema=SimpleNamespace(features={}, stats={}),
         pretrained_path="run/checkpoints/000002/pretrained_model",
     )
 

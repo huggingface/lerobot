@@ -20,7 +20,7 @@ from typing import Any
 
 from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import EnvTransition, TransitionKey
-from lerobot.utils.constants import PAD_TIME
+from lerobot.utils.constants import PAD_PREFIX
 
 from .pipeline import ProcessorStep, ProcessorStepRegistry
 
@@ -36,7 +36,7 @@ class RenameObservationsProcessorStep(ProcessorStep):
     other downstream components.
 
     The name of an observation is a key in two parts of a transition: the observation, and the
-    complementary data, which holds the `pad.time.` key of the observation. Both are renamed.
+    complementary data, which holds the `pad.` keys of the observation. Both are renamed.
 
     Attributes:
         rename_map: A dictionary mapping from old key names to new key names.
@@ -71,7 +71,9 @@ class RenameObservationsProcessorStep(ProcessorStep):
         return new_features
 
 
-def rename_stats(stats: dict[str, dict[str, Any]], rename_map: dict[str, str]) -> dict[str, dict[str, Any]]:
+def rename_stats(
+    stats: dict[str, dict[str, Any]] | None, rename_map: dict[str, str]
+) -> dict[str, dict[str, Any]]:
     """
     Renames the top-level keys in a statistics dictionary using a provided mapping.
 
@@ -97,12 +99,14 @@ def rename_stats(stats: dict[str, dict[str, Any]], rename_map: dict[str, str]) -
 
 
 def _rename_key_with_metadata(key: str, rename_map: dict[str, str]) -> str:
-    """Rename a feature key, also inside its `pad.time.` key and its `_padding_mask` key."""
+    """Rename a feature key, also inside its `pad.<kind>.` keys and its `_padding_mask` key."""
     if key in rename_map:
         return rename_map[key]
-    prefix, suffix = f"{PAD_TIME}.", "_padding_mask"
-    if key.startswith(prefix) and key.removeprefix(prefix) in rename_map:
-        return prefix + rename_map[key.removeprefix(prefix)]
+    if key.startswith(PAD_PREFIX):
+        kind, sep, feature_key = key.removeprefix(PAD_PREFIX).partition(".")
+        if kind and sep and feature_key in rename_map:
+            return f"{PAD_PREFIX}{kind}.{rename_map[feature_key]}"
+    suffix = "_padding_mask"
     if key.endswith(suffix) and key.removesuffix(suffix) in rename_map:
         return rename_map[key.removesuffix(suffix)] + suffix
     return key
@@ -116,7 +120,7 @@ def rename_batch_keys(batch: dict[str, Any], rename_map: dict[str, str] | None) 
 
 
 def rename_keys[V](mapping: Mapping[str, V], rename_map: dict[str, str] | None) -> dict[str, V]:
-    """Rename the keys of `mapping` (and their temporal padding keys) with `rename_map`.
+    """Rename the keys of `mapping` (and their `pad.` keys) with `rename_map`.
 
     Raises:
         ValueError: Two keys get the same name, e.g. `{"action.cartesian": "action"}` on data that

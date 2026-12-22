@@ -18,7 +18,7 @@ import io
 import os
 import warnings
 from collections import deque
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing, suppress
 from dataclasses import dataclass
@@ -38,12 +38,14 @@ from lerobot.streaming import (
     ExactCoveragePool,
     StorageLocation,
 )
+from lerobot.transforms import DatasetTransform, DatasetTransformPipeline
 from lerobot.utils.constants import HF_LEROBOT_HOME, LANGUAGE_COLUMNS, PAD_TIME
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .feature_utils import check_delta_timestamps, get_delta_indices, get_hf_features_from_features
 from .io_utils import hf_transform_to_torch
+from .schema import DatasetSchema
 from .storage import is_bucket_root
 from .streaming_sidecar import (
     ensure_dataset_mp4_sidecar,
@@ -206,6 +208,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
     # Set in __init__; class defaults keep partially built instances (tests) on the one-worker path.
     _worker_pool_size: int | None = None
     _explicit_decoder_cache_size: int | None = None
+    _transform_pipeline: DatasetTransformPipeline | None = None
     # Logical worker offset of DataLoader worker 0 for the current iterator (see `_worker_share`).
     _worker_rotation = 0
 
@@ -234,6 +237,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         byte_budget_gb: float = 8.0,
         repeat: bool = False,
         *,
+        transforms: Sequence[DatasetTransform] = (),
         repo_type: Literal["dataset", "bucket"] = "dataset",
         token: str | bool | None = None,
         decode_threads: int = 2,
@@ -257,6 +261,9 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 Episode indices to select; None selects the complete dataset.
             image_transforms (`Callable[[torch.Tensor], torch.Tensor] | None`, *optional*):
                 Transform applied to decoded RGB images in planned sample order.
+            transforms (`Sequence[DatasetTransform]`, *optional*):
+                Deterministic steps applied to each sample after image transforms. `schema` describes
+                the resulting samples.
             delta_timestamps (`dict[str, list[float]] | None`, *optional*):
                 Per-feature history or future offsets in seconds, padded at episode boundaries.
             tolerance_s (`float`, *optional*, defaults to `1e-4`):
@@ -405,6 +412,12 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self.root = self.meta.root
         self.revision = self.meta.revision
         self.meta.rescale_depth_stats(self._depth_output_unit)
+        self.transforms = list(transforms)
+        self._transform_pipeline = (
+            DatasetTransformPipeline(self.transforms, self.meta.features, self.schema.features)
+            if self.transforms
+            else None
+        )
         # Check version
         check_version_compatibility(self.repo_id, self.meta._version, CODEBASE_VERSION)
         self.video_decoder_cache_size = (
@@ -473,6 +486,11 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
     def fps(self) -> int:
         """Return the dataset's recording frame rate."""
         return self.meta.fps
+
+    @property
+    def schema(self) -> DatasetSchema:
+        """Schema of the samples that this dataset returns."""
+        return self.meta.schema.transform(self.transforms)
 
     @property
     def depth_output_unit(self) -> str:
@@ -601,13 +619,16 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 frame_index: int,
             ) -> dict[str, Any]:
                 """Assemble a planned sample after its episode table is ready."""
-                return self._make_episode_item(
+                item = self._make_episode_item(
                     episode_future.result(),
                     episode_index,
                     frame_index,
                     video_cache=video_cache,
                     apply_transforms=not transform_on_consumer,
                 )
+                if not transform_on_consumer and self._transform_pipeline is not None:
+                    item = self._transform_pipeline(item)
+                return item
 
             def update_frontier() -> None:
                 """Release drained episodes and schedule newly admitted or prefetched episodes."""
@@ -670,6 +691,8 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 item = decoded_futures.popleft().result()
                 if transform_on_consumer:
                     self._apply_image_transforms(item)
+                    if self._transform_pipeline is not None:
+                        item = self._transform_pipeline(item)
                 self._state_offset += 1
                 yield item
             self._active_epoch = epoch + 1 if self.shuffle else 0

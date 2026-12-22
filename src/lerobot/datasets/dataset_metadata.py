@@ -49,6 +49,7 @@ from .io_utils import (
     write_tasks,
 )
 from .language import DEFAULT_TOOLS
+from .schema import DatasetSchema
 from .storage import DEFAULT_STORAGE_FORMAT, dataset_location
 from .utils import (
     DEFAULT_EPISODES_PATH,
@@ -419,6 +420,11 @@ class LeRobotDatasetMetadata:
     def features(self) -> dict[str, dict]:
         """All features contained in the dataset."""
         return self.info.features
+
+    @property
+    def schema(self) -> DatasetSchema:
+        """Schema of the samples stored in the files."""
+        return DatasetSchema(self.features, self.stats)
 
     @property
     def image_keys(self) -> list[str]:

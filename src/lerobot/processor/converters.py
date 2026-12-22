@@ -39,7 +39,7 @@ from lerobot.utils.constants import (
     INFO,
     MESSAGES_RENDERED,
     OBS_PREFIX,
-    PAD_TIME,
+    PAD_PREFIX,
     PREDICTION,
     QUERY_KIND,
     QUERY_TEXT,
@@ -195,11 +195,11 @@ _COMPLEMENTARY_KEYS = (
 def _extract_complementary_data(batch: dict[str, Any]) -> dict[str, Any]:
     """Extract complementary data from a batch dictionary.
 
-    Includes padding flags (the ``pad.time.`` keys) plus the fixed
-    set of metadata / language keys defined in ``_COMPLEMENTARY_KEYS`` —
+    Includes padding markers (the ``pad.`` keys) plus the fixed
+    set of metadata / language keys defined in ``_COMPLEMENTARY_KEYS``,
     each only when present in ``batch``.
     """
-    pad_keys = {k: v for k, v in batch.items() if k.startswith(f"{PAD_TIME}.")}
+    pad_keys = {k: v for k, v in batch.items() if k.startswith(PAD_PREFIX)}
     extras = {k: batch[k] for k in _COMPLEMENTARY_KEYS if k in batch}
     return {**pad_keys, **extras}
 

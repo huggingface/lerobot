@@ -165,7 +165,7 @@ def build_blueprint_from_dataset(dataset: LeRobotDataset, score_names: list[str]
     import rerun as rr
     import rerun.blueprint as rrb
 
-    views = [rrb.Spatial2DView(origin=key, name=key) for key in dataset.meta.camera_keys]
+    views = [rrb.Spatial2DView(origin=key, name=key) for key in dataset.schema.camera_keys]
 
     # Style multi-dimensional signals (action, state) with per-dimension names.
     for origin, key in ((ACTION, ACTION), ("state", OBS_STATE)):
@@ -282,9 +282,10 @@ def visualize_dataset(
     depth_meter = 1000.0 if dataset.depth_output_unit == DEPTH_MILLIMETER_UNIT else 1.0
 
     # Use the dataset's q01/q99 depth statistics for robust depth range bounds
+    schema = dataset.schema
     depth_ranges = {}
-    for key in dataset.meta.depth_keys:
-        stats = (dataset.meta.stats or {}).get(key)
+    for key in schema.depth_keys:
+        stats = (schema.stats or {}).get(key)
         if not stats:
             continue
         lo = stats["q01"] if "q01" in stats else stats["min"]
@@ -303,8 +304,8 @@ def visualize_dataset(
             rr.set_time("timestamp", timestamp=batch["timestamp"][i].item())
 
             # display each camera image (or depth map)
-            for key in dataset.meta.camera_keys:
-                if key in dataset.meta.depth_keys:
+            for key in schema.camera_keys:
+                if key in schema.depth_keys:
                     depth = to_hwc_float32_numpy(batch[key][i])
                     depth_entity = rr.DepthImage(
                         depth,
