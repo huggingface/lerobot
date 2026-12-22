@@ -443,12 +443,6 @@ def make_fineart_vla_pre_post_processors(
     Falls through to π0.5's stock pipeline when ``recipe_path`` is unset. ``dataset_meta``
     (forwarded by the policy factory) supplies the dataset source for FAST tokenizer fitting.
     """
-    # ``make_policy`` attaches the training dataset's metadata to the config.
-    dataset_meta = dataset_meta or getattr(config, "_runtime_dataset_meta", None)
-    if dataset_meta is not None:
-        dataset_repo_id = dataset_repo_id or getattr(dataset_meta, "repo_id", None)
-        dataset_root = dataset_root or getattr(dataset_meta, "root", None)
-        dataset_revision = dataset_revision or getattr(dataset_meta, "revision", None)
     if config.recipe is None:
         if getattr(config, "enable_fast_action_loss", False):
             raise ValueError("FineART-VLA FAST action loss requires recipe_path to build action supervision.")
@@ -486,16 +480,21 @@ def make_fineart_vla_pre_post_processors(
 
     # Add FAST action-token supervision only when explicitly enabled.
     if getattr(config, "enable_fast_action_loss", False):
+        if config.auto_fit_fast_tokenizer:
+            dataset_meta = dataset_meta or getattr(config, "_runtime_dataset_meta", None)
+            dataset_repo_id = dataset_repo_id or getattr(dataset_meta, "repo_id", None)
+            dataset_root = dataset_root or getattr(dataset_meta, "root", None)
+            dataset_revision = dataset_revision or getattr(dataset_meta, "revision", None)
         input_steps.append(
             ActionTokenizerProcessorStep(
                 action_tokenizer_name=resolve_fast_tokenizer(
                     config,
-                    dataset_repo_id,
-                    dataset_root,
-                    dataset_stats,
-                    dataset_revision,
-                    episodes,
-                    exclude_episodes,
+                    dataset_repo_id=dataset_repo_id,
+                    dataset_root=dataset_root,
+                    dataset_stats=dataset_stats,
+                    dataset_revision=dataset_revision,
+                    episodes=episodes,
+                    exclude_episodes=exclude_episodes,
                 ),
                 trust_remote_code=config.trust_remote_code,
                 max_action_tokens=config.max_action_tokens,

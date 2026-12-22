@@ -530,6 +530,19 @@ def _feature_names_from_meta(dataset_meta: Any | None, feature_key: str) -> list
     if dataset_meta is None:
         return None
 
+    for container in (
+        getattr(dataset_meta, "features", None),
+        getattr(getattr(dataset_meta, "info", None), "features", None),
+    ):
+        if not isinstance(container, dict):
+            continue
+        feature = container.get(feature_key)
+        if not isinstance(feature, dict):
+            continue
+        names = _flatten_feature_names(feature.get("names"))
+        if names:
+            return names
+
     root = getattr(dataset_meta, "root", None)
     candidate_roots = []
     if root is not None:
@@ -548,19 +561,6 @@ def _feature_names_from_meta(dataset_meta: Any | None, feature_key: str) -> list
                     return names
             except (OSError, json.JSONDecodeError, AttributeError):
                 pass
-
-    for container in (
-        getattr(getattr(dataset_meta, "info", None), "features", None),
-        getattr(dataset_meta, "features", None),
-    ):
-        if not isinstance(container, dict):
-            continue
-        feature = container.get(feature_key)
-        if not isinstance(feature, dict):
-            continue
-        names = _flatten_feature_names(feature.get("names"))
-        if names:
-            return names
     return None
 
 

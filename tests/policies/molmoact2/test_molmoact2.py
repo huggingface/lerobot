@@ -1738,7 +1738,11 @@ def test_molmoact2_normalize_gripper_true_keeps_all_dims_normalized(tmp_path):
     assert masked_stats[ACTION]["mask"] == [True, True]
 
 
-def test_molmoact2_uses_supplied_stats_with_repo_scoped_names(tmp_path):
+@pytest.mark.parametrize(
+    "features, expected_mask",
+    [({}, [True, False]), ({ACTION: {"names": ["gripper", "x"]}}, [False, True])],
+)
+def test_molmoact2_prefers_in_memory_names_over_repo_scoped_names(tmp_path, features, expected_mask):
     repo_root = tmp_path / "test-org" / "libero"
     (repo_root / "meta").mkdir(parents=True)
     (repo_root / "meta" / "info.json").write_text(
@@ -1749,13 +1753,13 @@ def test_molmoact2_uses_supplied_stats_with_repo_scoped_names(tmp_path):
 
     masked_stats = _add_gripper_masks_to_stats(
         base_stats,
-        SimpleNamespace(root=tmp_path, repo_id="test-org/libero"),
+        SimpleNamespace(root=tmp_path, repo_id="test-org/libero", features=features),
         normalize_gripper=False,
     )
 
     assert masked_stats is not None
     assert masked_stats[ACTION]["q01"] == [0.0, 0.0]
-    assert masked_stats[ACTION]["mask"] == [True, False]
+    assert masked_stats[ACTION]["mask"] == expected_mask
 
 
 def test_molmoact2_uses_config_feature_names_without_dataset_meta():
