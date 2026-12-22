@@ -27,6 +27,7 @@ from .optimizers import (
     PraxisAdamWConfig as PraxisAdamWConfig,
     SGDConfig as SGDConfig,
     XVLAAdamWConfig as XVLAAdamWConfig,
+    ZipSRAdamWConfig as ZipSRAdamWConfig,
     load_optimizer_state,
     save_optimizer_state,
 )
