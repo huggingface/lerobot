@@ -27,7 +27,7 @@ from torch.optim.lr_scheduler import LambdaLR
 
 from lerobot.configs import NormalizationMode, PreTrainedConfig
 from lerobot.optim import AdamWConfig, LRSchedulerConfig
-from lerobot.utils.feature_utils import is_image_feature_key
+from lerobot.utils.constants import OBS_IMAGE, OBS_IMAGES
 
 
 @LRSchedulerConfig.register_subclass("lawam_cosine_with_min_lr")
@@ -273,7 +273,7 @@ class LaWAMConfig(PreTrainedConfig):
                 for i in range(self.num_video_frames)
             ]
             for key in delta_indices:
-                if is_image_feature_key(key):
+                if key == OBS_IMAGE or key.startswith(f"{OBS_IMAGES}."):
                     delta_indices[key] = frames.copy()
         return delta_indices
 

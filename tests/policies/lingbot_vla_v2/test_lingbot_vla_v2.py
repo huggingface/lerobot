@@ -192,7 +192,8 @@ def test_align_query_tokens(tiny_backbone, monkeypatch):
             return {name: torch.randn(2, 8, 16) for name in names}
 
     monkeypatch.setattr(modeling, "DistillationTeachers", Teachers)
-    assert cfg.get_delta_indices({CAMERA: {}})[CAMERA] == [0, CHUNK - 1]
+    delta_indices = cfg.get_delta_indices({CAMERA: {}, "observation.image": {}})
+    assert delta_indices[CAMERA] == delta_indices["observation.image"] == [0, CHUNK - 1]
     batch = _raw_batch(7)
     batch[CAMERA] = torch.stack([batch[CAMERA], batch[CAMERA].flip(-1)], dim=1)  # current, future
     policy.train()

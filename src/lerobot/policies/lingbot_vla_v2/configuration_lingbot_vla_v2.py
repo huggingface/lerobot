@@ -22,8 +22,8 @@ from lerobot.optim import (
     AdamWConfig,
     CosineDecayWithWarmupSchedulerConfig,
 )
-from lerobot.utils.constants import ACTION, OBS_STATE
-from lerobot.utils.feature_utils import dataset_to_policy_features, is_image_feature_key
+from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_IMAGES, OBS_STATE
+from lerobot.utils.feature_utils import dataset_to_policy_features
 
 from ..rtc.configuration_rtc import RTCConfig
 
@@ -350,7 +350,7 @@ class LingbotVLAV2Config(PreTrainedConfig):
         delta_indices = super().get_delta_indices(features)
         if self.align_params:
             for key in delta_indices:
-                if is_image_feature_key(key):
+                if key == OBS_IMAGE or key.startswith(f"{OBS_IMAGES}."):
                     delta_indices[key] = [0, self.chunk_size - 1]
         return delta_indices
 

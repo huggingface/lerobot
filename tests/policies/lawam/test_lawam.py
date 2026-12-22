@@ -658,13 +658,14 @@ def test_natural_time_grid_uses_dataset_frequency() -> None:
     assert torch.allclose(grid, torch.tensor([[0.0, 0.05, 0.1], [0.0, 0.04, 0.08]]))
 
 
-def test_dataset_sampling_uses_the_configured_action_horizon() -> None:
+@pytest.mark.parametrize("camera_key", ["observation.image", "observation.images.front"])
+def test_dataset_sampling_uses_the_configured_action_horizon(camera_key: str) -> None:
     model_cfg = make_config()
     model_cfg.chunk_size = 50
     model_cfg.action_horizon = 10
     dataset_meta = SimpleNamespace(
         fps=25,
-        features={ACTION: {}, "observation.images.front": {}},
+        features={ACTION: {}, camera_key: {}},
     )
 
     dataset_cfg = DatasetConfig(repo_id="test/lawam")
@@ -673,9 +674,9 @@ def test_dataset_sampling_uses_the_configured_action_horizon() -> None:
     assert delta_timestamps is not None
     assert len(delta_timestamps[ACTION]) == 10
     assert delta_timestamps[ACTION][-1] == pytest.approx(9 / 25)
-    assert delta_timestamps["observation.images.front"] == pytest.approx([0.0, 9 / 25])
+    assert delta_timestamps[camera_key] == pytest.approx([0.0, 9 / 25])
     model_cfg.num_video_frames = 1
-    assert model_cfg.get_delta_indices(dataset_meta.features)["observation.images.front"] == [0]
+    assert model_cfg.get_delta_indices(dataset_meta.features)[camera_key] == [0]
 
 
 def test_flow_uses_padded_horizon_and_returns_only_effective_actions(monkeypatch) -> None:

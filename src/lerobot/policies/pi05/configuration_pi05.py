@@ -21,8 +21,7 @@ import torch
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
-from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
-from lerobot.utils.feature_utils import is_image_feature_key
+from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_IMAGES, OBS_STATE
 
 from ..rtc.configuration_rtc import RTCConfig
 
@@ -206,9 +205,8 @@ class PI05Config(PreTrainedConfig):
         delta_indices = super().get_delta_indices(features)
         history = [i * self.memory_stride for i in range(1 - self.memory_frames, 1)]
         for key in delta_indices:
-            if (is_image_feature_key(key) and self.use_visual_memory) or (
-                key == OBS_STATE and self.use_proprioceptive_memory
-            ):
+            is_image = key == OBS_IMAGE or key.startswith(f"{OBS_IMAGES}.")
+            if (self.use_visual_memory and is_image) or (self.use_proprioceptive_memory and key == OBS_STATE):
                 delta_indices[key] = history.copy()
         return delta_indices
 

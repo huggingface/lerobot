@@ -259,11 +259,12 @@ def test_custom_windows_can_extend_and_cancel_inherited_defaults():
 
 
 @pytest.mark.parametrize("config_cls", [Cosmos3NanoConfig, Cosmos3EdgeConfig])
-def test_cosmos3_video_targets_are_camera_only(config_cls):
+@pytest.mark.parametrize("camera_key", ["observation.image", "observation.images.front"])
+def test_cosmos3_video_targets_are_camera_only(config_cls, camera_key):
     cfg = config_cls(device="cpu")
-    features = {"observation.images.front": {"dtype": "video"}, "observation.state": {}, "action": {}}
+    features = {camera_key: {"dtype": "video"}, "observation.state": {}, "action": {}}
     delta_indices = cfg.get_delta_indices(features)
-    assert delta_indices["observation.images.front"] == list(range(cfg.chunk_size + 1))
+    assert delta_indices[camera_key] == list(range(cfg.chunk_size + 1))
     assert delta_indices["observation.state"] is None
     assert delta_indices["action"] == list(range(cfg.chunk_size))
 
@@ -290,7 +291,7 @@ def test_only_canonical_image_names_receive_visual_memory():
             "observation.images.wrist",
             "observation.image_quality",
             "observation.images",
-            "observation.images.",
+            "observation.images_aux",
         )
     }
     delta_indices = cfg.get_delta_indices(features)
