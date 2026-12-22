@@ -26,6 +26,8 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.scripts.convert_dataset_v21_to_v30 import convert_episodes_metadata
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_REPO_ID
 
+pytestmark = pytest.mark.dataset
+
 
 def test_convert_episodes_metadata_with_image_named_numeric_feature(tmp_path):
     """A numeric feature is not a picture just because its name contains "image"."""
