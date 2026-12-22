@@ -170,18 +170,44 @@ def test_native_delta_indices_override_model_defaults(fps):
         {"state": []},
         {"state": [0.5]},
         {"state": [True]},
+        {"state": [None]},
+        {"state": {0, 1}},
         {"caption": [0]},
+        {"events": [0]},
         {"task_index": [0, 1]},
         {"timestamp": [-1, 0]},
     ],
 )
 def test_invalid_native_delta_indices(overrides):
     meta = SimpleNamespace(
-        fps=10, features={"state": {}, "caption": {"dtype": "string"}, "task_index": {}, "timestamp": {}}
+        fps=10,
+        features={
+            "state": {},
+            "caption": {"dtype": "string"},
+            "events": {"dtype": "language"},
+            "task_index": {},
+            "timestamp": {},
+        },
     )
     dataset_cfg = DatasetConfig(repo_id="test/native", delta_indices=overrides)
     with pytest.raises(ValueError, match="delta_indices"):
         resolve_delta_timestamps(RewardModelConfig(device="cpu"), dataset_cfg, meta)
+
+
+@pytest.mark.parametrize(("key", "indices"), [("state", []), ("task_index", [0]), ("caption", [0])])
+def test_invalid_model_window_can_be_cancelled(key, indices):
+    class CustomConfig(RewardModelConfig):
+        def get_delta_indices(self, features):
+            return {key: indices}
+
+    model_cfg = CustomConfig(device="cpu")
+    meta = SimpleNamespace(fps=10, features={"state": {}, "task_index": {}, "caption": {"dtype": "string"}})
+    dataset_cfg = DatasetConfig(repo_id="test/native")
+    with pytest.raises(ValueError, match=key):
+        resolve_delta_timestamps(model_cfg, dataset_cfg, meta)
+
+    dataset_cfg.delta_indices[key] = None
+    assert resolve_delta_timestamps(model_cfg, dataset_cfg, meta) is None
 
 
 @pytest.mark.parametrize("indices", [None, [0], [-1, 0]])
