@@ -1010,7 +1010,9 @@ def train(cfg: TrainPipelineConfig) -> None:
                 if trackio_logger:
                     metrics_to_log = {**eval_tracker.to_dict(), **eval_info}
                     trackio_logger.log_dict(metrics_to_log, step, mode="eval")
-                    trackio_logger.log_video(eval_info["overall"]["video_paths"][0], step, mode="eval")
+                    # Empty when the env has no RGB observation to render.
+                    if video_paths := eval_info["overall"]["video_paths"]:
+                        trackio_logger.log_video(video_paths[0], step, mode="eval")
 
             accelerator.wait_for_everyone()
 
