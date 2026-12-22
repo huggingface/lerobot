@@ -40,16 +40,18 @@ def resolve_delta_timestamps(
     dataset_cfg: DatasetConfig,
     ds_meta: LeRobotDatasetMetadata,
 ) -> dict[str, list[float]] | None:
-    """Resolve frame offsets on the original dataset columns before any renaming.
+    """Apply dataset overrides to the model's default frame offsets.
 
     Args:
-        model_cfg: Policy or reward model configuration supplying default frame offsets.
-        dataset_cfg: Dataset configuration with optional per-column overrides in `delta_indices`.
-            An explicit `None` cancels a window. `[0]` requests the current frame with a padding mask.
-        ds_meta: Source dataset metadata, including its features and frame rate.
+        model_cfg (`PreTrainedConfig | RewardModelConfig`):
+            Policy or reward model configuration that supplies the defaults.
+        dataset_cfg (`DatasetConfig`):
+            In `delta_indices`, set a feature key to a list of offsets or `None` to cancel its window.
+        ds_meta (`LeRobotDatasetMetadata`):
+            Dataset feature definitions and frame rate.
 
     Returns:
-        Offsets in seconds keyed by native column name, or `None` if no windows are requested.
+        `dict[str, list[float]] | None`: Offsets in seconds by feature key, or `None` for no windows.
     """
     features = ds_meta.features
     overrides = dataset_cfg.delta_indices

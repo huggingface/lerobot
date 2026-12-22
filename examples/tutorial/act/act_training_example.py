@@ -1,4 +1,4 @@
-"""This script demonstrates how to train ACT Policy on a real-world dataset."""
+"""Train ACT on a pick-and-place dataset."""
 
 from pathlib import Path
 
@@ -15,12 +15,10 @@ def main():
     output_directory = Path("outputs/robot_learning_tutorial/act")
     output_directory.mkdir(parents=True, exist_ok=True)
 
-    # Select your device
     device = torch.device("mps")  # or "cuda" or "cpu"
 
+    # Use the dataset features to define the policy inputs and action targets.
     dataset_cfg = DatasetConfig(repo_id="lerobot/svla_so101_pickplace")
-
-    # This specifies the inputs the model will be expecting and the outputs it will produce
     dataset_metadata = LeRobotDatasetMetadata(dataset_cfg.repo_id)
     features = dataset_to_policy_features(dataset_metadata.features)
 
@@ -34,13 +32,10 @@ def main():
     policy.train()
     policy.to(device)
 
-    # Resolve the policy's frame offsets at this dataset's frame rate.
+    # Set chunk_size in ACTConfig to choose how many actions to load per observation.
     delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, dataset_metadata)
-
-    # Instantiate the dataset
     dataset = LeRobotDataset(dataset_cfg.repo_id, delta_timestamps=delta_timestamps)
 
-    # Create the optimizer and dataloader for offline training
     optimizer = model_cfg.get_optimizer_preset().build(policy.parameters())
     batch_size = 32
     dataloader = torch.utils.data.DataLoader(
@@ -51,11 +46,10 @@ def main():
         drop_last=True,
     )
 
-    # Number of training steps and logging frequency
+    # Increase training_steps to train beyond this one-step example.
     training_steps = 1
     log_freq = 1
 
-    # Run training loop
     step = 0
     done = False
     while not done:
@@ -73,12 +67,12 @@ def main():
                 done = True
                 break
 
-    # Save the policy checkpoint, alongside the pre/post processors
+    # Save both processors with the policy.
     policy.save_pretrained(output_directory)
     preprocessor.save_pretrained(output_directory)
     postprocessor.save_pretrained(output_directory)
 
-    # Save all assets to the Hub
+    # Replace <user> with your Hub username.
     policy.push_to_hub("<user>/robot_learning_tutorial_act")
     preprocessor.push_to_hub("<user>/robot_learning_tutorial_act")
     postprocessor.push_to_hub("<user>/robot_learning_tutorial_act")

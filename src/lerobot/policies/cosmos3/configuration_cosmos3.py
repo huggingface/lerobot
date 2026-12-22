@@ -329,8 +329,7 @@ class Cosmos3Config(PreTrainedConfig):
     """
 
     # LeRobot policy settings
-    # Observation steps, the current one and the past states as history actions. Only 1 is supported.
-    n_obs_steps: int = 1
+    n_obs_steps: int = 1  # Cosmos3 supports only the current observation as input.
     chunk_size: int = 16  # Number of action steps predicted per denoising call
     n_action_steps: int = 16  # Number of action steps to execute
     # Actions are zero padded to this width, the width of the action projections.
@@ -546,7 +545,7 @@ class Cosmos3Config(PreTrainedConfig):
         )
 
     def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
-        """Read the conditioning frame and the video frames reached by the action chunk."""
+        """Sample the current frame and the next `chunk_size` frames for each camera."""
         delta_indices = super().get_delta_indices(features)
         frames = list(range(self.chunk_size + 1))
         for key in delta_indices:

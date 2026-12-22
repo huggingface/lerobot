@@ -39,19 +39,11 @@ class PI05Config(PreTrainedConfig):
     chunk_size: int = 50  # Number of action steps to predict, in openpi called "action_horizon"
     n_action_steps: int = 50  # Number of action steps to execute
 
-    # MEM short-horizon observation memory (https://arxiv.org/abs/2603.03596).
-    # Historical image tokens are fused inside SigLIP and dropped before the
-    # language backbone. Historical proprioceptive states become one continuous
-    # backbone token per frame. Both paths are opt-in and independent.
-    #
-    # MEM pre-trains on six observations spaced one second apart. `memory_stride` is
-    # counted in dataset frames, so the default matches that spacing only at 30 fps,
-    # the usual LeRobot recording rate. Scale it with the dataset: a 10 fps dataset
-    # such as `lerobot/robomme` needs `memory_stride=10` for the same one second.
+    # Enable image and state history independently for MEM (https://arxiv.org/abs/2603.03596).
     use_visual_memory: bool = False
     use_proprioceptive_memory: bool = False
-    memory_frames: int = 6
-    memory_stride: int = 30
+    memory_frames: int = 6  # Includes the current frame.
+    memory_stride: int = 30  # Set to the dataset fps for one-second intervals.
     memory_temporal_attention_every: int = 4
 
     # Shorter state and action vectors will be padded to these dimensions
@@ -201,7 +193,7 @@ class PI05Config(PreTrainedConfig):
         )
 
     def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
-        """Sample visual and proprioceptive memory independently at the configured stride."""
+        """Sample image and state histories every `memory_stride` frames when enabled."""
         delta_indices = super().get_delta_indices(features)
         history = [i * self.memory_stride for i in range(1 - self.memory_frames, 1)]
         for key in delta_indices:

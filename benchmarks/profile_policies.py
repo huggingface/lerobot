@@ -132,8 +132,7 @@ def write_result(path: Path, row: dict[str, Any]) -> None:
 
 
 def profile_sample_indices(policy_cfg: Any, batch_size: int) -> list[int]:
-    # FLUX3 history includes the command preceding the first observation. At frame zero
-    # that command is padded and FLUX3 intentionally returns a zero-loss no-op.
+    # Start profiling FLUX3 once the full action history is available.
     start = (
         policy_cfg.n_obs_steps if policy_cfg.type == "flux3" and policy_cfg.conditioning == "history" else 0
     )
@@ -141,7 +140,7 @@ def profile_sample_indices(policy_cfg: Any, batch_size: int) -> list[int]:
 
 
 def current_observation(batch: dict[str, Any], dataset: Any, rename_map: dict[str, str]) -> dict[str, Any]:
-    """Select the anchor from the windows actually read, before applying checkpoint aliases."""
+    """Select the frame at offset zero from each observation window for inference."""
     observation = {}
     for key, value in batch.items():
         name = rename_map.get(key, key)
@@ -151,7 +150,7 @@ def current_observation(batch: dict[str, Any], dataset: Any, rename_map: dict[st
         if offsets and name.startswith("observation."):
             if 0.0 not in offsets:
                 raise ValueError(f"Inference profiling needs offset 0 in the window for {key!r}.")
-            # The video reader may squeeze a singleton time axis.
+            # A single video frame can already have shape [B, C, H, W].
             if key not in dataset.meta.video_keys or value.ndim == 5:
                 value = value[:, offsets.index(0.0)]
         observation[key] = value

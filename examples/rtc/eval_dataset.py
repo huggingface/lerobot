@@ -244,22 +244,18 @@ class RTCEvaluator:
         self.cfg = cfg
         self.device = cfg.device
 
-        # Load dataset with proper delta_timestamps based on policy configuration
         logging.info(f"Loading dataset: {cfg.dataset.repo_id}")
 
-        # Get dataset metadata to extract FPS
+        # Use --dataset.delta_indices to override the policy's frame offsets by feature key.
         ds_meta = LeRobotDatasetMetadata(cfg.dataset.repo_id)
-
         delta_timestamps = resolve_delta_timestamps(cfg.policy, cfg.dataset, ds_meta)
 
-        # Create dataset with calculated delta_timestamps
         self.dataset = LeRobotDataset(
             cfg.dataset.repo_id,
             delta_timestamps=delta_timestamps,
         )
         logging.info(f"Dataset loaded: {len(self.dataset)} samples, {self.dataset.num_episodes} episodes")
 
-        # Create preprocessor/postprocessor
         self.preprocessor, self.postprocessor = make_pre_post_processors(
             policy_cfg=cfg.policy,
             pretrained_path=cfg.policy.pretrained_path,

@@ -66,13 +66,9 @@ class SARMConfig(RewardModelConfig):
     """
 
     annotation_mode: str = "single_stage"  # "single_stage", "dense_only", or "dual"
-    n_obs_steps: int = 8  # Number of observation history steps
-    frame_gap: int = 30  # Frame gap between frames (at 30 fps = 1 second)
-    max_rewind_steps: int = 4  # Maximum rewind steps for temporal augmentation
-
-    # Total frames = 1 + n_obs_steps + max_rewind_steps (computed in property)
-    # During training with rewind: [obs_frames] + [rewind_frames]
-    # During inference: [obs_frames] only
+    n_obs_steps: int = 8  # Split evenly before and after the target frame.
+    frame_gap: int = 30  # Interval between observations in dataset frames.
+    max_rewind_steps: int = 4  # Maximum number of rewind frames for augmentation.
 
     # Architecture params
     image_dim: int = 512
@@ -230,11 +226,7 @@ class SARMConfig(RewardModelConfig):
 
     @property
     def num_frames(self) -> int:
-        """Total number of frames in sequence.
-
-        For training: 1 + n_obs_steps + max_rewind_steps
-        The sequence is: [obs_frames (n_obs_steps + 1)] + [rewind_frames (max_rewind_steps)]
-        """
+        """Number of training frames, including the target and rewind frames."""
         return 1 + self.n_obs_steps + self.max_rewind_steps
 
     @property
@@ -243,27 +235,19 @@ class SARMConfig(RewardModelConfig):
 
     @property
     def observation_delta_indices(self) -> list[int]:
-        """Bidirectional frame sampling centered on target frame.
-
-        Example with n_obs_steps=8, gap=30:
-        Before: [-120, -90, -60, -30]  (4 frames)
-        Current: [0]                   (1 frame)
-        After:  [30, 60, 90, 120]      (4 frames)
-        Total: 9 frames
-        """
+        """Sample every `frame_gap` frames around the target, then append the rewind offsets."""
         half_steps = self.n_obs_steps // 2
 
         past_deltas = [-self.frame_gap * i for i in range(half_steps, 0, -1)]
         future_deltas = [self.frame_gap * i for i in range(1, half_steps + 1)]
         obs_deltas = past_deltas + [0] + future_deltas
 
-        # Rewind placeholders
         rewind_deltas = [-self.frame_gap * (i + 1) for i in range(self.max_rewind_steps)]
 
         return obs_deltas + rewind_deltas
 
     def get_delta_indices(self, features: dict[str, dict[str, Any]]) -> dict[str, list[int] | None]:
-        """Use the shared training and scoring window even with custom image and state names."""
+        """Use the same observation window for `image_key` and `state_key`."""
         delta_indices = super().get_delta_indices(features)
         for key in (self.image_key, self.state_key):
             if (
@@ -276,7 +260,7 @@ class SARMConfig(RewardModelConfig):
 
     @property
     def action_delta_indices(self) -> None:
-        """SARM is a reward model, not an action policy."""
+        """SARM does not request an action window."""
         return None
 
     @property

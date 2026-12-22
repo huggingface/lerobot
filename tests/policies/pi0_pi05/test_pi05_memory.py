@@ -120,7 +120,6 @@ def test_visual_memory_resolves_only_matching_image_keys():
     model_cfg = PI05Config(device="cpu", use_visual_memory=True, memory_frames=3, memory_stride=5)
     dataset_cfg = DatasetConfig(repo_id="test/visual-memory")
 
-    # Singular `observation.image` is a valid LeRobot convention and must get history.
     singular = SimpleNamespace(fps=10, features={"observation.image": {}, "action": {}})
     assert resolve_delta_timestamps(model_cfg, dataset_cfg, singular)["observation.image"] == [
         -1.0,
@@ -128,7 +127,6 @@ def test_visual_memory_resolves_only_matching_image_keys():
         0.0,
     ]
 
-    # The reader can resolve a partial schema before transforms or model binding.
     stateless = SimpleNamespace(fps=10, features={"observation.state": {}, "action": {}})
     assert set(resolve_delta_timestamps(model_cfg, dataset_cfg, stateless)) == {"action"}
 
