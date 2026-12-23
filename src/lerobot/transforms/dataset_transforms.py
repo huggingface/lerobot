@@ -333,20 +333,33 @@ class UseImagenetStatsTransform(DatasetTransform):
         return features, {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
 
 
+def _has_ndim(item: dict[str, Any], key: str, ndim: int) -> bool:
+    """Whether ``item[key]`` is a tensor of a feature with ``ndim`` dimensions, not counting a time window."""
+    if key.startswith(f"{PAD_TIME}.") or not isinstance(item[key], torch.Tensor):
+        return False
+    return item[key].ndim == ndim + (f"{PAD_TIME}.{key}" in item)
+
+
 class DatasetTransformPipeline:
     """An ordered sequence of transforms, applied as one.
 
-    It holds no information about a dataset, so the same pipeline can serve several datasets. Numeric
-    tensors have their declared feature shape on the way in and out, including the ``(1,)`` of a scalar.
+    It holds no information about a dataset, so the same pipeline can serve several datasets.
     """
 
     def __init__(self, steps: Sequence[DatasetTransform] = ()):
         self.steps = list(steps)
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Transform a sample of a dataset."""
+        if not self.steps:
+            return item
+        # Datasets return features of shape (1,) without that dimension. The steps get it back, because they
+        # could not tell a window of T scalars from a vector of length T.
+        item = {key: value.unsqueeze(-1) if _has_ndim(item, key, 0) else value for key, value in item.items()}
         for step in self.steps:
             item = step(item)
-        return item
+        # `squeeze(-1)` only removes a dimension of size 1.
+        return {key: value.squeeze(-1) if _has_ndim(item, key, 1) else value for key, value in item.items()}
 
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict]

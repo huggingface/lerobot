@@ -44,7 +44,7 @@ from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .feature_utils import check_delta_timestamps, get_delta_indices, get_hf_features_from_features
-from .io_utils import apply_transforms, hf_transform_to_torch
+from .io_utils import hf_transform_to_torch
 from .schema import LeRobotDatasetSchema
 from .storage import is_bucket_root
 from .streaming_sidecar import (
@@ -617,7 +617,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                     apply_transforms=not transform_on_consumer,
                 )
                 if not transform_on_consumer:
-                    item = apply_transforms(item, self.transforms, self.meta.features, self.schema.features)
+                    item = self.transforms(item)
                 return item
 
             def update_frontier() -> None:
@@ -681,7 +681,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 item = decoded_futures.popleft().result()
                 if transform_on_consumer:
                     self._apply_image_transforms(item)
-                    item = apply_transforms(item, self.transforms, self.meta.features, self.schema.features)
+                    item = self.transforms(item)
                 self._state_offset += 1
                 yield item
             self._active_epoch = epoch + 1 if self.shuffle else 0

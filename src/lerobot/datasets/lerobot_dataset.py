@@ -33,7 +33,6 @@ from lerobot.utils.import_utils import get_safe_default_video_backend
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader, DatasetReader
 from .dataset_writer import DatasetWriter
-from .io_utils import apply_transforms
 from .schema import LeRobotDatasetSchema
 from .storage import (
     DEFAULT_STORAGE_FORMAT,
@@ -642,15 +641,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if isinstance(idx, slice):
             return [self[item_idx] for item_idx in range(*idx.indices(len(self)))]
 
-        item = self._ensure_reader().get_item(idx)
-        return apply_transforms(item, self.transforms, self.meta.features, self.schema.features)
+        return self.transforms(self._ensure_reader().get_item(idx))
 
     def __getitems__(self, indices: list[int]) -> list[dict]:
-        items = self._ensure_reader().get_items(list(indices))
-        return [
-            apply_transforms(item, self.transforms, self.meta.features, self.schema.features)
-            for item in items
-        ]
+        return [self.transforms(item) for item in self._ensure_reader().get_items(list(indices))]
 
     def select_columns(self, column_names: str | list[str]):
         """Select specific columns from the underlying dataset.
