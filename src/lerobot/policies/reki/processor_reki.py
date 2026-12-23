@@ -452,7 +452,7 @@ class RekiPreprocessorStep(ComplementaryDataProcessorStep):
     fps: float = 10.0
     control_mode: str = ""
     camera_dropout_prob: float = 0.0
-    pin_overhead_camera: bool = False
+    pin_overhead_camera: bool = True
     shuffle_cameras: bool = False
     embodiment_dropout_prob: float = 0.0
     fps_dropout_prob: float = 0.0

@@ -215,7 +215,7 @@ class RekiConfig(PreTrainedConfig):
             learns the null bias of `state_adaln_proj`.
         camera_dropout_prob (`float`, *optional*, defaults to `0.2`):
             Per-camera dropout probability during training when multiple cameras are present.
-        pin_overhead_camera (`bool`, *optional*, defaults to `False`):
+        pin_overhead_camera (`bool`, *optional*, defaults to `True`):
             Whether to exempt the overhead camera from `camera_dropout_prob`.
         shuffle_cameras (`bool`, *optional*, defaults to `True`):
             Whether to randomize camera presentation order per training group.
@@ -318,7 +318,7 @@ class RekiConfig(PreTrainedConfig):
 
     state_dropout_prob: float = 0.2
     camera_dropout_prob: float = 0.2
-    pin_overhead_camera: bool = False
+    pin_overhead_camera: bool = True
     shuffle_cameras: bool = True
     max_cameras: int | None = 4
     embodiment_dropout_prob: float = 0.15

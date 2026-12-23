@@ -1163,3 +1163,31 @@ def test_fresh_policy_from_saved_config_loads_pretrained_vlm_not_random(
     policy2 = RekiPolicy(saved_cfg)
     for k, v1 in policy1.model.vlm_with_expert.vlm.state_dict().items():
         torch.testing.assert_close(policy2.model.vlm_with_expert.vlm.state_dict()[k], v1, rtol=0, atol=0)
+
+
+def test_pin_overhead_camera_defaults_to_true(tiny_vlm_bundle: tuple[Path, dict[str, Any]]) -> None:
+    assert RekiConfig(fps=10.0).pin_overhead_camera is True
+
+    cfg = _make_tiny_reki_config(
+        tiny_vlm_bundle,
+        camera_dropout_prob=1.0,
+        shuffle_cameras=False,
+    )
+    assert cfg.pin_overhead_camera is True
+    pre, _ = make_reki_pre_post_processors(cfg, dataset_stats=_identity_stats())
+    reki_step = next(s for s in pre.steps if isinstance(s, RekiPreprocessorStep))
+    assert reki_step.pin_overhead_camera is True
+
+    # Even with `camera_dropout_prob=1.0`, the overhead camera is always kept while wrist is dropped.
+    keys, roles, _ = reki_step._select_group_cameras(is_training=True)
+    assert keys == ["observation.images.top"]
+    assert roles == ["overhead"]
+
+    # When `pin_overhead_camera=False` (LIBERO override), overhead is subject to dropout like other cameras.
+    reki_step.pin_overhead_camera = False
+    reki_step.camera_dropout_prob = 0.5
+    seen_without_overhead = any(
+        "observation.images.top" not in reki_step._select_group_cameras(is_training=True)[0]
+        for _ in range(100)
+    )
+    assert seen_without_overhead

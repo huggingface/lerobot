@@ -127,6 +127,7 @@ lerobot-train \
   --policy.robot_type=franka \
   --policy.control_mode="delta end-effector" \
   --policy.camera_map='{"observation.images.image": "camera_top", "observation.images.image2": "camera_wrist_left"}' \
+  --policy.pin_overhead_camera=false \
   --policy.state_slice="[0, 1, 2, 3, 4, 5, null, 6]" \
   --policy.state_euler_blocks="[[3, 6]]" \
   --policy.state_recenter_roll=true \
