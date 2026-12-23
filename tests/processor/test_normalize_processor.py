@@ -2136,3 +2136,63 @@ def test_stats_reconstruction_after_load_state_dict():
         new_result[TransitionKey.OBSERVATION][OBS_STATE],
     )
     torch.testing.assert_close(original_result[TransitionKey.ACTION], new_result[TransitionKey.ACTION])
+
+
+def _make_state_action_normalizer(state_mode=NormalizationMode.MEAN_STD):
+    # Fractional stats: casting them to an integer dtype would truncate them to zero.
+    return NormalizerProcessorStep(
+        features={
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(2,)),
+            ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(2,)),
+        },
+        norm_map={FeatureType.STATE: state_mode, FeatureType.ACTION: NormalizationMode.MEAN_STD},
+        stats={
+            OBS_STATE: {"mean": [0.75, 0.25], "std": [0.5, 0.5]},
+            ACTION: {"mean": [0.75, 0.25], "std": [0.5, 0.5]},
+        },
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int8, torch.uint8, torch.bool])
+def test_non_float_inputs_normalize_like_float(dtype):
+    values = torch.tensor([[1, 0]])
+
+    def normalize(value):
+        transition = create_transition(observation={OBS_STATE: value}, action=value)
+        return _make_state_action_normalizer()(transition)
+
+    result = normalize(values.to(dtype))
+    expected = normalize(values.float())
+
+    torch.testing.assert_close(
+        result[TransitionKey.OBSERVATION][OBS_STATE], expected[TransitionKey.OBSERVATION][OBS_STATE]
+    )
+    torch.testing.assert_close(result[TransitionKey.ACTION], expected[TransitionKey.ACTION])
+
+
+def test_integer_action_keeps_float_stats():
+    normalizer = _make_state_action_normalizer()
+    expected = {key: value.clone() for key, value in normalizer.state_dict().items()}
+
+    normalizer(
+        create_transition(
+            observation={OBS_STATE: torch.zeros(1, 2)}, action=torch.ones(1, 2, dtype=torch.int64)
+        )
+    )
+
+    state_dict = normalizer.state_dict()
+    assert state_dict.keys() == expected.keys()
+    for key, value in expected.items():
+        torch.testing.assert_close(state_dict[key], value)
+
+
+def test_identity_feature_keeps_integer_dtype():
+    normalizer = _make_state_action_normalizer(state_mode=NormalizationMode.IDENTITY)
+    state = torch.tensor([[1, 0]])
+
+    result = normalizer(create_transition(observation={OBS_STATE: state}))[TransitionKey.OBSERVATION][
+        OBS_STATE
+    ]
+
+    assert result.dtype == torch.int64
+    assert torch.equal(result, state)
