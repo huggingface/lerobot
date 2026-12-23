@@ -174,26 +174,25 @@ class PluginLoadError(Exception):
 
 
 def load_plugin(plugin_path: str) -> None:
-    """Load and initialize a plugin from a given Python package or module path.
+    """Load and initialize a plugin from a given Python package path.
 
-    This function attempts to load a plugin by importing its module or package, plus any
-    submodules when the target is a package. Plugin registration is expected to happen during
-    import, so config and transform classes register with their parents using the
-    `register_subclass` decorator.
+    This function attempts to load a plugin by importing its package and any submodules.
+    Plugin registration is expected to happen during package initialization, i.e. when
+    the package is imported the gym environment should be registered and the config classes
+    registered with their parents using the `register_subclass` decorator.
 
     Args:
-        plugin_path (str): The Python module or package path to the plugin
-            (e.g. "mypackage.plugins.myplugin").
+        plugin_path (str): The Python package path to the plugin (e.g. "mypackage.plugins.myplugin")
 
     Raises:
-        PluginLoadError: If the plugin cannot be loaded due to import errors or if the path is invalid.
+        PluginLoadError: If the plugin cannot be loaded due to import errors or if the package path is invalid.
 
     Examples:
-        >>> load_plugin("external_plugin.core")  # Loads plugin from external package or module
+        >>> load_plugin("external_plugin.core")  # Loads plugin from external package
 
     Notes:
-        - The plugin module or package should handle its own registration during import
-        - If the target is a package, all immediate submodules in it will be imported
+        - The plugin package should handle its own registration during import
+        - All submodules in the plugin package will be imported
         - Implementation follows the plugin discovery pattern from Python packaging guidelines
 
     See Also:
@@ -205,9 +204,6 @@ def load_plugin(plugin_path: str) -> None:
         raise PluginLoadError(
             f"Failed to load plugin '{plugin_path}'. Verify the path and installation: {str(e)}"
         ) from e
-
-    if not hasattr(package_module, "__path__"):
-        return
 
     def iter_namespace(ns_pkg: ModuleType) -> Iterable[ModuleInfo]:
         return pkgutil.iter_modules(ns_pkg.__path__, ns_pkg.__name__ + ".")
