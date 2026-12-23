@@ -162,6 +162,24 @@ def _migrate_legacy_imagenet_stats(config: dict[str, Any]) -> dict[str, Any] | N
     return {**config, "dataset": {**dataset, "transforms": [*dataset.get("transforms", []), *imagenet]}}
 
 
+def _migrate_legacy_depth_output_unit(config: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the payload without ``dataset.depth_output_unit``, or None if absent.
+
+    It cannot become a ``convert_depth_unit`` step, which only takes the depth cameras in the other unit, and
+    only the dataset knows them.
+    """
+    dataset = config.get("dataset")
+    if not isinstance(dataset, dict) or "depth_output_unit" not in dataset:
+        return None
+    dataset = dict(dataset)
+    unit = dataset.pop("depth_output_unit")
+    logging.warning(
+        f"Dropped `dataset.depth_output_unit={unit}` of a legacy {TRAIN_CONFIG_NAME}. Depth cameras "
+        "recorded in another unit need a `convert_depth_unit` step in `dataset.transforms`."
+    )
+    return {**config, "dataset": dataset}
+
+
 @dataclass
 class TrainPipelineConfig(HubMixin):
     dataset: DatasetConfig
@@ -558,6 +576,7 @@ class TrainPipelineConfig(HubMixin):
                 _migrate_legacy_wandb_section,
                 _migrate_legacy_tolerance_s,
                 _migrate_legacy_imagenet_stats,
+                _migrate_legacy_depth_output_unit,
             ):
                 migrated_config = migrate(config)
                 if migrated_config is not None:
