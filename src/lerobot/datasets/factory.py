@@ -18,7 +18,12 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
-from lerobot.transforms import DatasetTransformPipeline, ImageTransforms
+from lerobot.transforms import (
+    ConvertDepthUnitTransform,
+    DatasetTransform,
+    DatasetTransformPipeline,
+    ImageTransforms,
+)
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
@@ -149,6 +154,39 @@ def _load_metadata(dataset_cfg: DatasetConfig) -> LeRobotDatasetMetadata:
     return ds_meta
 
 
+def resolve_transforms(
+    dataset_cfg: DatasetConfig, ds_meta: LeRobotDatasetMetadata
+) -> DatasetTransformPipeline:
+    """Build the transform pipeline of one dataset.
+
+    The depth cameras recorded in another unit than `depth_output_unit` are converted first, then the
+    configured `transforms` run.
+
+    Args:
+        dataset_cfg (`DatasetConfig`):
+            Dataset configuration that supplies `transforms` and `depth_output_unit`.
+        ds_meta (`LeRobotDatasetMetadata`):
+            Metadata of the stored dataset.
+
+    Returns:
+        `DatasetTransformPipeline`: The steps applied to each sample, its features and its statistics.
+    """
+    steps: list[DatasetTransform] = []
+    for key in ds_meta.depth_keys:
+        unit = (ds_meta.features[key].get("info") or {}).get("depth_unit")
+        if unit is None:
+            logger.warning(
+                f"Depth feature {key!r} has no 'depth_unit' in its info (meta/info.json). Its frames and "
+                f"stats are not converted to {dataset_cfg.depth_output_unit!r}."
+            )
+        elif unit != dataset_cfg.depth_output_unit:
+            steps.append(
+                ConvertDepthUnitTransform([key], from_unit=unit, to_unit=dataset_cfg.depth_output_unit)
+            )
+    steps.extend(dataset_cfg.transforms)
+    return DatasetTransformPipeline(steps)
+
+
 def _make_image_transforms(dataset_cfg: DatasetConfig) -> ImageTransforms | None:
     """Create the augmentations that run in the DataLoader workers.
 
@@ -179,10 +217,9 @@ def _make_single_dataset(
         "subfolder": dataset_cfg.subfolder,
         "delta_timestamps": delta_timestamps,
         "tolerance_s": dataset_cfg.tolerance_s,
-        "transforms": DatasetTransformPipeline(dataset_cfg.transforms),
+        "transforms": resolve_transforms(dataset_cfg, ds_meta),
         "video_backend": dataset_cfg.video_backend,
         "video_decoder_cache_size": dataset_cfg.video_decoder_cache_size,
-        "depth_output_unit": dataset_cfg.depth_output_unit,
         "return_uint8": True,
     }
     if dataset_cfg.streaming:

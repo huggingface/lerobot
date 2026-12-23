@@ -42,7 +42,7 @@ import numpy as np
 import pyarrow as pa
 import torch
 
-from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
+from lerobot.configs import DepthEncoderConfig
 from lerobot.streaming import hf_dataset_uri
 from lerobot.utils.constants import PAD_TIME
 from lerobot.utils.errors import HubRateLimitError  # noqa: F401
@@ -79,7 +79,7 @@ from .lance_utils import (
     to_lance_column,
 )
 from .utils import resolve_episode_indices
-from .video_utils import FrameTimestampError, decode_video_frames_pyav, resolve_video_backend
+from .video_utils import FrameTimestampError, decode_video_frames_pyav, depth_units, resolve_video_backend
 
 # Per-call limits for multi-sample RGB decoding within each DataLoader worker.
 # Concurrent file decodes have independent budgets; final sample outputs,
@@ -315,8 +315,6 @@ class LanceDatasetReader(BaseDatasetReader):
         tolerance_s: Timestamp synchronization tolerance in seconds.
         revision: Hub revision, as passed to :class:`LeRobotDataset`.
         return_uint8: Return RGB frames as raw uint8 instead of normalized float32.
-        depth_output_unit: Unit depth features dequantize to (``'mm'`` or ``'m'``).
-            Depth decodes through pyav (16-bit planes torchcodec cannot emit).
         video_backend: RGB decoder, ``'torchcodec'`` or ``'pyav'``. ``None`` uses
             torchcodec when it can load FFmpeg and pyav otherwise. An explicitly
             requested torchcodec that cannot decode on this platform fails at open.
@@ -337,7 +335,6 @@ class LanceDatasetReader(BaseDatasetReader):
         tolerance_s: float = 1e-4,
         revision: str | None = None,
         return_uint8: bool = False,
-        depth_output_unit: str = DEFAULT_DEPTH_UNIT,
         video_backend: str | None = None,
         storage_options: dict[str, str] | None = None,
         video_decoder_cache_size: int | None = None,
@@ -370,8 +367,9 @@ class LanceDatasetReader(BaseDatasetReader):
                 "video_backend='torchcodec' was requested, but TorchCodec cannot decode videos "
                 "on this platform. Pass video_backend='pyav' to decode RGB video with PyAV."
             )
-        # Depth videos decode through pyav over the same prefetched sources.
-        self._depth_output_unit = depth_output_unit
+        # Depth videos decode through pyav (torchcodec cannot emit 16-bit planes) over the same
+        # prefetched sources.
+        self._depth_units = depth_units(self.meta)
         self._depth_encoder_configs = {
             key: DepthEncoderConfig.from_video_info(self.meta.features[key].get("info"))
             for key in self.meta.depth_keys
@@ -944,7 +942,7 @@ class LanceDatasetReader(BaseDatasetReader):
             depth_max=config.depth_max,
             shift=config.shift,
             use_log=config.use_log,
-            output_unit=self._depth_output_unit,
+            output_unit=self._depth_units[file_key[0]],
         )
 
     def _decode_depth_file_requests(

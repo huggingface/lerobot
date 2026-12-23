@@ -161,7 +161,7 @@ def inference_observation(
     cfg: ProfileConfig, dataset: Any, indices: list[int], raw_batch: dict[str, Any]
 ) -> dict[str, Any]:
     """Prepare a fixed observation outside the timed inference loop."""
-    if not dataset.transforms.steps:
+    if not cfg.dataset.transforms:
         return current_observation(deepcopy(raw_batch), dataset, cfg.rename_map)
 
     # A transformed column may combine several native windows. Read the anchor before
@@ -169,6 +169,7 @@ def inference_observation(
     anchors = factory._make_single_dataset(
         cfg.dataset,
         None,
+        dataset.transforms,
         episodes=dataset.episodes,
         image_transforms=dataset.image_transforms,
     )

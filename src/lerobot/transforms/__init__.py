@@ -14,6 +14,7 @@
 
 from .dataset_transforms import (
     ConcatVectorsTransform,
+    ConvertDepthUnitTransform,
     CropImageTransform,
     DatasetTransform,
     DatasetTransformPipeline,
@@ -84,6 +85,7 @@ __all__ = [
     "BatchedTransform",
     "CoarseDropout",
     "ConcatVectorsTransform",
+    "ConvertDepthUnitTransform",
     "CropImageTransform",
     "DatasetTransform",
     "DatasetTransformPipeline",

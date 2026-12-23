@@ -30,7 +30,7 @@ import datasets
 import numpy as np
 import torch
 
-from lerobot.configs import DEFAULT_DEPTH_UNIT, StreamingSamplingStrategy
+from lerobot.configs import StreamingSamplingStrategy
 from lerobot.streaming import (
     EpisodeByteCache,
     EpisodeParquetReader,
@@ -60,11 +60,10 @@ from .utils import (
 )
 from .video_utils import (
     apply_rgb_transforms,
-    convert_image_depth_units,
     decode_video_frames_pyav,
     depth_encoder_configs,
+    depth_units,
     dequantize_depth_frames,
-    image_depth_units,
     normalize_rgb_frames,
 )
 
@@ -228,7 +227,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         rng: np.random.Generator | None = None,
         shuffle: bool = True,
         return_uint8: bool = False,
-        depth_output_unit: str = DEFAULT_DEPTH_UNIT,
         video_backend: str | None = None,
         data_root: str | Path | None = None,
         episode_pool_size: int | None = None,
@@ -288,8 +286,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 Advance the seeded sample plan between epochs; False replays the same plan.
             return_uint8 (`bool`, *optional*, defaults to `False`):
                 Return RGB pixels as uint8 instead of float32 values in [0, 1].
-            depth_output_unit (`str`, *optional*):
-                Physical output unit for depth maps: "mm" by default, or "m".
             video_backend (`str | None`, *optional*):
                 RGB decoder backend. None uses the platform-safe default; TorchCodec failures
                 fall back to PyAV. Depth videos use PyAV.
@@ -368,7 +364,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self.buffer_size = buffer_size
         self.max_num_shards = max_num_shards
         self._return_uint8 = return_uint8
-        self._depth_output_unit = depth_output_unit
         self._streaming_io_token = None if self.streaming_from_local else token
         self._video_backend = video_backend if video_backend is not None else get_safe_default_video_backend()
         if self._video_backend == "video_reader":
@@ -411,7 +406,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self.root = self.meta.root
         self.revision = self.meta.revision
         self.transforms = transforms if transforms is not None else DatasetTransformPipeline()
-        self.schema = LeRobotDatasetSchema(self.meta, self.transforms, self._depth_output_unit)
+        self.schema = LeRobotDatasetSchema(self.meta, self.transforms)
         # Check version
         check_version_compatibility(self.repo_id, self.meta._version, CODEBASE_VERSION)
         self.video_decoder_cache_size = (
@@ -422,7 +417,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self._explicit_decoder_cache_size = video_decoder_cache_size
 
         self._depth_encoder_configs = depth_encoder_configs(self.meta)
-        self._image_depth_units = image_depth_units(self.meta)
+        self._depth_units = depth_units(self.meta)
 
         resolved_episodes = resolve_episode_indices(episodes, self.meta.total_episodes)
         # Each episode is owned once: duplicates would double-count frames in the coverage plan.
@@ -480,11 +475,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
     def fps(self) -> int:
         """Return the dataset's recording frame rate."""
         return self.meta.fps
-
-    @property
-    def depth_output_unit(self) -> str:
-        """Physical unit (``"m"`` or ``"mm"``) depth maps are returned in on read."""
-        return self._depth_output_unit
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         """Yield rank-local samples for one coverage epoch, or repeat when configured."""
@@ -941,7 +931,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                         is_depth=True,
                     )
                     frames = dequantize_depth_frames(
-                        frames, self._depth_encoder_configs[video_key], self._depth_output_unit
+                        frames, self._depth_encoder_configs[video_key], self._depth_units[video_key]
                     )
                 else:
                     frames = normalize_rgb_frames(
@@ -952,7 +942,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         # In a DataLoader worker this runs on the decode thread, in parallel with decoding.
         if apply_transforms:
             self._apply_image_transforms(item)
-        convert_image_depth_units(item, self._image_depth_units, self._depth_output_unit)
         item["task"] = self._task_names[episode_data.row_int("task_index", frame_index, item)]
         if episode_data.row_int("episode_index", frame_index, item) != episode_index:
             raise RuntimeError(f"Episode reader returned episode {item['episode_index']} for {episode_index}")

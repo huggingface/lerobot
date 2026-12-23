@@ -59,8 +59,8 @@ class DatasetConfig:
     # When True, RGB video frames are returned as uint8 tensors (0-255) instead of float32 (0.0-1.0).
     # This reduces memory and speeds up DataLoader IPC. The training pipeline handles the conversion.
     return_uint8: bool = False
-    # Physical unit depth maps are dequantized to at load time: "mm" (millimeters) or "m" (metres).
-    # Has no effect on datasets without depth cameras.
+    # Unit of the depth maps and their statistics: "mm" (millimeters) or "m" (metres). Cameras recorded
+    # in the other unit get a `convert_depth_unit` transform before `transforms`.
     depth_output_unit: str = DEFAULT_DEPTH_UNIT
     # Tolerance in seconds to check that timestamps, decoded video frames and `delta_timestamps`
     # are in sync with the fps of the dataset.
