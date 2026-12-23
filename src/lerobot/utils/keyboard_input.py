@@ -235,6 +235,12 @@ class TerminalKeyListener:
                 return "esc"
             if ch2 in ("[", "O"):
                 ch3 = self._read_char(timeout=0.02)
+                if ch2 == "[" and ch3 and " " <= ch3 <= "?":
+                    # Consume CSI parameter and intermediate bytes (0x20-0x3f) and the final
+                    # byte together so a modified key's suffix cannot trigger a shortcut.
+                    while self._running and ch3 and " " <= ch3 <= "?":
+                        ch3 = self._read_char(timeout=0.02)
+                    return None
                 return _ARROW_FINAL_BYTES.get(ch3 or "")
             # Some other escape sequence (e.g. Alt+key); ignore it.
             return None

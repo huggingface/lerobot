@@ -161,6 +161,9 @@ def _drive(listener, byte_seq):
     [
         (["\x1b", "[", "C"], ["right"]),  # CSI arrow
         (["\x1b", "O", "D"], ["left"]),  # SS3 arrow (e.g. over SSH/tmux)
+        (list("\x1b[1;2Q"), []),  # Shift+F2 must not dispatch Q (stop recording)
+        (list("\x1b[1;2Rn"), ["n"]),  # ignore Shift+F3 but keep the next key
+        (list("\x1b[3~"), []),  # Delete
         (["\x1b"], ["esc"]),  # bare ESC
         (["\x1b", "[", "A"], ["up"]),  # decoded even though the record handler ignores it
         (["n"], ["n"]),  # letter passthrough
