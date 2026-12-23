@@ -49,6 +49,8 @@ from .parallelism import ParallelismConfig
 from .policies import PreTrainedConfig
 from .rewards import RewardModelConfig
 
+logger = logging.getLogger(__name__)
+
 
 class CheckpointFormat(str, Enum):
     """Model-artifact format inside training checkpoints.
@@ -395,6 +397,30 @@ class TrainPipelineConfig(HubMixin):
             raise ValueError("save_checkpoint_to_hub requires --policy.repo_id on a policy training run.")
 
         self._validate_distributed()
+        self._warn_policy_use_amp()
+
+    def _warn_policy_use_amp(self) -> None:
+        """Warn when `policy.use_amp=True` is ignored or conflicts with `accelerator.mixed_precision`."""
+        if self.policy is None or not getattr(self.policy, "use_amp", False):
+            return
+        if os.environ.get("RANK", "0") != "0":
+            return
+
+        mixed_precision = self.accelerator.mixed_precision
+        uses_amp_in_training = getattr(self.policy, "_uses_amp_in_training", False)
+        if not uses_amp_in_training and mixed_precision == "no":
+            logger.warning(
+                "`policy.use_amp=True` is ignored during `lerobot-train` (it only applies to "
+                "standalone evaluation `lerobot-eval` and inference) and "
+                "`accelerator.mixed_precision` is 'no'. Pass `--accelerator.mixed_precision=bf16` "
+                "(or `fp16`) to enable mixed-precision training."
+            )
+        elif uses_amp_in_training and mixed_precision != "no":
+            logger.warning(
+                "`policy.use_amp=True` enables internal autocast inside this policy during training, "
+                f"which may conflict with `--accelerator.mixed_precision={mixed_precision}`. "
+                "Disable one of them (e.g. `--accelerator.mixed_precision=no` or `--policy.use_amp=false`)."
+            )
 
     def _validate_distributed(self) -> None:
         """Fail-fasts for the distributed-training scope.
