@@ -31,6 +31,28 @@ logger = logging.getLogger(__name__)
 DEFAULT_QUANTILES = [0.01, 0.10, 0.50, 0.90, 0.99]
 
 
+def _build_quantile_keys(quantile_list: Sequence[float]) -> list[str]:
+    """Build unique stats dictionary keys (e.g. ``'q29'``) for ``quantile_list``.
+
+    Rounds ``q * 100`` to 9 decimal places before integer truncation so binary
+    floating-point representation artifacts (e.g. ``0.29 * 100 == 28.999999999999996``)
+    do not shift whole percentiles down by 1, while preserving truncation for
+    fractional percentages such as ``0.005`` (``'q00'``) and ``0.995`` (``'q99'``).
+    Raises ``ValueError`` if two entries map to the same key.
+    """
+    keys: list[str] = []
+    seen: dict[str, float] = {}
+    for q in quantile_list:
+        key = f"q{int(round(q * 100, 9)):02d}"
+        if key in seen:
+            raise ValueError(
+                f"Quantile key collision for '{key}': quantiles {seen[key]} and {q} both map to the same key."
+            )
+        seen[key] = q
+        keys.append(key)
+    return keys
+
+
 class RunningQuantileStats:
     """
     Maintains running statistics for batches of vectors, including mean,
@@ -53,7 +75,7 @@ class RunningQuantileStats:
         self._num_quantile_bins = num_quantile_bins
 
         self._quantile_list = quantile_list if quantile_list is not None else DEFAULT_QUANTILES
-        self._quantile_keys = [f"q{int(q * 100):02d}" for q in self._quantile_list]
+        self._quantile_keys = _build_quantile_keys(self._quantile_list)
 
     def update(self, batch: np.ndarray) -> None:
         """Update the running statistics with a batch of vectors.
@@ -433,7 +455,7 @@ def _compute_basic_stats(
     """
     if quantile_list is None:
         quantile_list = DEFAULT_QUANTILES
-    quantile_list_keys = [f"q{int(q * 100):02d}" for q in quantile_list]
+    quantile_list_keys = _build_quantile_keys(quantile_list)
 
     stats = {
         "min": np.min(array, axis=0),
