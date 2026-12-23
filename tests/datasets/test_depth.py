@@ -312,7 +312,7 @@ class TestDepthUnitMetadata:
 
         steps = []
         if output_unit == DEPTH_MILLIMETER_UNIT:
-            steps = [ConvertDepthUnitTransform([DEPTH_KEY], DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT)]
+            steps = [ConvertDepthUnitTransform(keys=[DEPTH_KEY], to_unit=output_unit)]
         transforms = DatasetTransformPipeline(steps)
         read_dataset = LeRobotDataset(repo_id=DUMMY_REPO_ID, root=tmp_path / "ds", transforms=transforms)
         assert read_dataset.schema.features[DEPTH_KEY]["info"]["depth_unit"] == output_unit

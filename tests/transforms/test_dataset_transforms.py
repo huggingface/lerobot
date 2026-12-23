@@ -274,7 +274,7 @@ def check_transform(
         ResizeImagesTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bilinear"),
         ResizeImagesTransform(keys=["observation.images.top"], size=(12, 10), interpolation="nearest"),
         ResizeImagesTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
-        ConvertDepthUnitTransform(keys=["observation.images.depth"], from_unit="m", to_unit="mm"),
+        ConvertDepthUnitTransform(keys=["observation.images.depth"], to_unit="m"),
         UseImagenetStatsTransform(),
     ],
 )
@@ -369,13 +369,15 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
     assert OBS_STATE not in schema.stats
 
 
-@pytest.mark.parametrize(("from_unit", "to_unit", "expected"), [("m", "mm", 1500.0), ("mm", "m", 0.0015)])
-def test_convert_depth_unit_covers_frames_features_and_stats(from_unit, to_unit, expected) -> None:
+@pytest.mark.parametrize(
+    ("recorded_unit", "to_unit", "expected"), [("m", "mm", 1500.0), ("mm", "m", 0.0015), (None, "m", 0.0015)]
+)
+def test_convert_depth_unit_covers_frames_features_and_stats(recorded_unit, to_unit, expected) -> None:
     key = "observation.images.depth"
     features = {key: {"dtype": "image", "shape": (1, 1, 1), "names": None}}
-    features[key]["info"] = {"is_depth_map": True, "depth_unit": from_unit}
+    features[key]["info"] = {"is_depth_map": True, "depth_unit": recorded_unit}
     stats = {key: {"mean": np.array([1.5]), "count": np.array([4])}}
-    transform = ConvertDepthUnitTransform(keys=[key], from_unit=from_unit, to_unit=to_unit)
+    transform = ConvertDepthUnitTransform(keys=[key], to_unit=to_unit)
 
     schema, apply = _bind([transform], features, stats)
 
@@ -383,7 +385,7 @@ def test_convert_depth_unit_covers_frames_features_and_stats(from_unit, to_unit,
     assert schema.features[key]["info"] == {"is_depth_map": True, "depth_unit": to_unit}
     assert schema.stats[key]["mean"].item() == pytest.approx(expected)
     assert schema.stats[key]["count"].item() == 4
-    with pytest.raises(ValueError, match="not in"):
+    with pytest.raises(ValueError, match="already in"):
         _bind([transform, transform], features)
 
 

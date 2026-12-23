@@ -302,17 +302,10 @@ class ResizeImagesTransform(DatasetTransform):
 @DatasetTransform.register_subclass("convert_depth_unit")
 @dataclass
 class ConvertDepthUnitTransform(DatasetTransform):
-    """Convert depth features and their statistics between metres (``"m"``) and millimetres (``"mm"``)."""
+    """Convert depth cameras and their statistics to metres (``"m"``) or millimetres (``"mm"``)."""
 
     keys: list[str]
-    from_unit: str
-    to_unit: str
-
-    def __post_init__(self) -> None:
-        if {self.from_unit, self.to_unit} != {"m", "mm"}:
-            raise ValueError(
-                f"convert_depth_unit converts between 'm' and 'mm', got {self.from_unit!r} to {self.to_unit!r}."
-            )
+    to_unit: Literal["m", "mm"]
 
     def _convert(self, depth: torch.Tensor) -> torch.Tensor:
         return depth * 1000.0 if self.to_unit == "mm" else depth / 1000.0
@@ -326,9 +319,9 @@ class ConvertDepthUnitTransform(DatasetTransform):
         features = dict(features)
         for key in self.keys:
             info = features[key].get("info") or {}
-            unit = info.get("depth_unit") or self.from_unit
-            if unit != self.from_unit:
-                raise ValueError(f"Depth feature {key!r} is in {unit!r}, not in {self.from_unit!r}.")
+            # Datasets that do not store the unit are read as millimetres.
+            if (info.get("depth_unit") or "mm") == self.to_unit:
+                raise ValueError(f"{key!r} is already in {self.to_unit!r}.")
             features[key] = {**features[key], "info": {**info, "depth_unit": self.to_unit}}
         return features, map_stats(stats, self.keys, self._convert)
 
