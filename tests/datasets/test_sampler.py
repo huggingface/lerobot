@@ -191,6 +191,14 @@ def test_deterministic_sampler_resume_mid_epoch():
         assert list(resumed) == epoch_1
 
 
+@pytest.mark.parametrize("start_index", [-1, 4])
+def test_sampler_rejects_out_of_bounds_resume_offset(start_index):
+    sampler = EpisodeAwareSampler([0], [3])
+    with pytest.raises(ValueError, match="start_index"):
+        sampler.load_state_dict({"epoch": 2, "start_index": start_index})
+    assert sampler.state_dict() == {"epoch": 0, "start_index": 0}
+
+
 def test_deterministic_sampler_construction_stores_only_boundaries():
     # Construction is O(num_episodes), not O(num_frames): a million-frame single episode
     # instantiates from just its boundaries without materializing a per-frame index list.
