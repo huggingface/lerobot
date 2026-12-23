@@ -640,11 +640,11 @@ class TestConcatenateVideoFiles:
         assert info["video.pix_fmt"] == "yuv420p"
 
     @staticmethod
-    def _stream_copy_to_90khz(src_path, dst_path):
-        """Stream-copy ``src_path`` into ``dst_path`` with a 1/90000 video time base."""
+    def _stream_copy_with_timescale(src_path, dst_path, timescale=90000):
+        """Stream-copy ``src_path`` into ``dst_path`` with a 1/``timescale`` video time base."""
         with (
             av.open(str(src_path)) as src,
-            av.open(str(dst_path), mode="w", options={"video_track_timescale": "90000"}) as dst,
+            av.open(str(dst_path), mode="w", options={"video_track_timescale": str(timescale)}) as dst,
         ):
             out_stream = dst.add_stream_from_template(template=src.streams.video[0], opaque=True)
             for packet in src.demux(video=0):
@@ -653,7 +653,7 @@ class TestConcatenateVideoFiles:
                 packet.stream = out_stream
                 dst.mux(packet)
         with av.open(str(dst_path)) as container:
-            assert container.streams.video[0].time_base == Fraction(1, 90000)
+            assert container.streams.video[0].time_base == Fraction(1, timescale)
 
     @staticmethod
     def _record_mkdtemp(monkeypatch):
@@ -672,8 +672,24 @@ class TestConcatenateVideoFiles:
         """A later input with another time base keeps correct timestamps (#5576)."""
         inputs = [TEST_ARTIFACTS_DIR / "clip_6frames.mp4", TEST_ARTIFACTS_DIR / "clip_4frames.mp4"]
         retimed = tmp_path / "retimed.mp4"
-        self._stream_copy_to_90khz(inputs[retimed_index], retimed)
+        self._stream_copy_with_timescale(inputs[retimed_index], retimed)
         inputs[retimed_index] = retimed
+
+        out = tmp_path / "out.mp4"
+        concatenate_video_files(inputs, out)
+
+        with av.open(str(out)) as container:
+            frames = list(container.decode(video=0))
+        assert len(frames) == 10
+        assert [frame.time for frame in frames] == pytest.approx([i / 30 for i in range(10)], abs=1e-3)
+
+    @pytest.mark.parametrize("timescales", [(600, 90000), (90000, 600)])
+    def test_inputs_with_coarse_time_base(self, tmp_path, timescales):
+        """The muxer raises timescales below 10000 by default, which must not shift a remuxed input."""
+        inputs = []
+        for name, timescale in zip(("clip_6frames", "clip_4frames"), timescales, strict=True):
+            inputs.append(tmp_path / f"{name}_{timescale}.mp4")
+            self._stream_copy_with_timescale(TEST_ARTIFACTS_DIR / f"{name}.mp4", inputs[-1], timescale)
 
         out = tmp_path / "out.mp4"
         concatenate_video_files(inputs, out)
@@ -686,7 +702,7 @@ class TestConcatenateVideoFiles:
     def test_remux_dir_removed_when_later_input_is_invalid(self, tmp_path, monkeypatch):
         created = self._record_mkdtemp(monkeypatch)
         retimed = tmp_path / "retimed.mp4"
-        self._stream_copy_to_90khz(TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed)
+        self._stream_copy_with_timescale(TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed)
         invalid = tmp_path / "invalid.mp4"
         invalid.write_bytes(b"not a video")
         inputs = [TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed, invalid]
@@ -708,7 +724,7 @@ class TestConcatenateVideoFiles:
 
         monkeypatch.setattr(video_utils, "_remux_with_time_bases", failing_remux)
         retimed = tmp_path / "retimed.mp4"
-        self._stream_copy_to_90khz(TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed)
+        self._stream_copy_with_timescale(TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed)
         inputs = [TEST_ARTIFACTS_DIR / "clip_6frames.mp4", retimed]
 
         with pytest.raises(OSError, match="disk full"):
@@ -729,7 +745,7 @@ class TestConcatenateVideoFiles:
 
         monkeypatch.setattr(video_utils.shutil, "move", failing_move)
         retimed = tmp_path / "retimed.mp4"
-        self._stream_copy_to_90khz(TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed)
+        self._stream_copy_with_timescale(TEST_ARTIFACTS_DIR / "clip_4frames.mp4", retimed)
         inputs = [TEST_ARTIFACTS_DIR / "clip_6frames.mp4", retimed]
 
         with pytest.raises(OSError, match="disk full"):

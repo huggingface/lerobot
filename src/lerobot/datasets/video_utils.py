@@ -698,20 +698,29 @@ def _remux_with_time_bases(input_path: Path | str, output_path: Path, time_bases
 
     Streams whose index is not in ``time_bases`` keep their own time base.
     """
-    with av.open(str(input_path)) as input_container, av.open(str(output_path), mode="w") as output_container:
-        stream_map = {}
-        for input_stream in input_container.streams:
-            if input_stream.type in _CONCAT_STREAM_TYPES:
-                output_stream = output_container.add_stream_from_template(template=input_stream, opaque=True)
-                output_stream.time_base = time_bases.get(input_stream.index, input_stream.time_base)
-                stream_map[input_stream.index] = output_stream
+    with av.open(str(input_path)) as input_container:
+        options = {}
+        for stream in input_container.streams.video:
+            if stream.index in time_bases:
+                # Without an explicit timescale, the MP4 muxer raises video timescales below 10000.
+                options["video_track_timescale"] = str(time_bases[stream.index].denominator)
 
-        for packet in input_container.demux():
-            if packet.stream.index not in stream_map or packet.dts is None:
-                continue
-            # The muxer rescales the packet from its source time base to the output stream time base.
-            packet.stream = stream_map[packet.stream.index]
-            output_container.mux(packet)
+        with av.open(str(output_path), mode="w", options=options) as output_container:
+            stream_map = {}
+            for input_stream in input_container.streams:
+                if input_stream.type in _CONCAT_STREAM_TYPES:
+                    output_stream = output_container.add_stream_from_template(
+                        template=input_stream, opaque=True
+                    )
+                    output_stream.time_base = time_bases.get(input_stream.index, input_stream.time_base)
+                    stream_map[input_stream.index] = output_stream
+
+            for packet in input_container.demux():
+                if packet.stream.index not in stream_map or packet.dts is None:
+                    continue
+                # The muxer rescales the packet from its source time base to the output stream time base.
+                packet.stream = stream_map[packet.stream.index]
+                output_container.mux(packet)
 
 
 def concatenate_video_files(
