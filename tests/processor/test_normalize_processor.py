@@ -1740,6 +1740,39 @@ def test_dtype_adaptation_bfloat16_input_float32_normalizer():
     assert torch.allclose(output_tensor, expected, atol=1e-2)  # bfloat16 has lower precision
 
 
+def test_integer_and_bool_inputs_normalize_in_float_without_casting_stats():
+    """Integer and bool inputs must be normalized in float and must not truncate or recast the stats."""
+    features = {
+        OBS_STATE: PolicyFeature(FeatureType.STATE, (1,)),
+        ACTION: PolicyFeature(FeatureType.ACTION, (1,)),
+    }
+    norm_map = {
+        FeatureType.STATE: NormalizationMode.MEAN_STD,
+        FeatureType.ACTION: NormalizationMode.MEAN_STD,
+    }
+    stats = {
+        OBS_STATE: {"mean": [0.75], "std": [0.5]},
+        ACTION: {"mean": [0.75], "std": [0.5]},
+    }
+
+    for dtype in (torch.int64, torch.bool):
+        normalizer = NormalizerProcessorStep(features=features, norm_map=norm_map, stats=stats)
+        out = normalizer._normalize_observation({OBS_STATE: torch.ones(1, 1, dtype=dtype)}, inverse=False)
+        assert out[OBS_STATE].dtype == torch.float32
+        assert torch.allclose(out[OBS_STATE], torch.full((1, 1), 0.5))
+
+    # Normalizing an integer action must not recast the stats to int64 (which would truncate them).
+    normalizer = NormalizerProcessorStep(features=features, norm_map=norm_map, stats=stats)
+    normalizer._normalize_action(torch.ones(1, 1, dtype=torch.int64), inverse=False)
+    state = normalizer.state_dict()
+    for key in (f"{OBS_STATE}.mean", f"{OBS_STATE}.std", f"{ACTION}.mean", f"{ACTION}.std"):
+        assert state[key].dtype == torch.float32
+    assert torch.allclose(state[f"{OBS_STATE}.mean"], torch.tensor([0.75]))
+    assert torch.allclose(state[f"{OBS_STATE}.std"], torch.tensor([0.5]))
+    assert torch.allclose(state[f"{ACTION}.mean"], torch.tensor([0.75]))
+    assert torch.allclose(state[f"{ACTION}.std"], torch.tensor([0.5]))
+
+
 def test_stats_override_preservation_in_load_state_dict():
     """
     Test that explicitly provided stats are preserved during load_state_dict.
