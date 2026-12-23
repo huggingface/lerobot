@@ -14,7 +14,6 @@
 
 from .dataset_transforms import (
     ConcatVectorsTransform,
-    ConvertDepthUnitTransform,
     DatasetTransform,
     DatasetTransformPipeline,
     RenameFeaturesTransform,
@@ -81,7 +80,6 @@ __all__ = [
     "BatchedTransform",
     "CoarseDropout",
     "ConcatVectorsTransform",
-    "ConvertDepthUnitTransform",
     "DatasetTransform",
     "DatasetTransformPipeline",
     "GammaCorrection",

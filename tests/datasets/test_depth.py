@@ -30,13 +30,10 @@ from lerobot.configs.video import (
     DEPTH_MILLIMETER_UNIT,
     DEPTH_QMAX,
 )
-from lerobot.datasets.dataset_tools import recompute_stats
 from lerobot.datasets.depth_utils import dequantize_depth, quantize_depth
 from lerobot.datasets.image_writer import image_array_to_pil_image, write_image
-from lerobot.datasets.io_utils import load_stats
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
-from lerobot.transforms import ConvertDepthUnitTransform, DatasetTransformPipeline
 from lerobot.utils.constants import DEFAULT_FEATURES
 from lerobot.utils.feature_utils import hw_to_dataset_features
 from tests.fixtures.constants import (
@@ -301,32 +298,24 @@ class TestDepthUnitMetadata:
         ("output_unit", "expected"),
         [(DEPTH_MILLIMETER_UNIT, 2000.0), (DEPTH_METER_UNIT, 2.0)],
     )
-    def test_convert_depth_unit_converts_frames_and_stats(
+    def test_read_honors_output_unit_for_frames_and_stats(
         self, tmp_path, features_factory, use_videos, output_unit, expected
     ):
-        """A dataset returns the recorded unit. A transform converts the frames and stats and keeps the count."""
+        """Reloading with a ``depth_output_unit`` converts metre frames (image mode) and rescales stats while preserving count."""
         dataset = self._record(tmp_path / "ds", features_factory, np.float32, 2.0, use_videos=use_videos)
         dataset.save_episode()
         count = float(np.asarray(dataset.meta.stats[DEPTH_KEY]["count"]).reshape(-1)[0])
         dataset.finalize()
 
-        steps = []
-        if output_unit == DEPTH_MILLIMETER_UNIT:
-            steps = [ConvertDepthUnitTransform(keys=[DEPTH_KEY], to_unit=output_unit)]
-        transforms = DatasetTransformPipeline(steps)
-        read_dataset = LeRobotDataset(repo_id=DUMMY_REPO_ID, root=tmp_path / "ds", transforms=transforms)
-        assert read_dataset.schema.features[DEPTH_KEY]["info"]["depth_unit"] == output_unit
-        stats = read_dataset.schema.stats[DEPTH_KEY]
+        read_dataset = LeRobotDataset(
+            repo_id=DUMMY_REPO_ID, root=tmp_path / "ds", depth_output_unit=output_unit
+        )
+        stats = read_dataset.meta.stats[DEPTH_KEY]
         np.testing.assert_allclose(float(np.asarray(stats["mean"]).reshape(-1)[0]), expected, rtol=0.05)
         np.testing.assert_allclose(float(np.asarray(stats["count"]).reshape(-1)[0]), count)
 
-        # The stored stats keep the recorded unit, also after they are written back.
-        recompute_stats(read_dataset)
-        stored = load_stats(tmp_path / "ds")[DEPTH_KEY]["mean"]
-        np.testing.assert_allclose(float(stored.reshape(-1)[0]), 2.0, rtol=0.05)
-
         stream_dataset = StreamingLeRobotDataset(
-            repo_id=DUMMY_REPO_ID, root=tmp_path / "ds", transforms=transforms
+            repo_id=DUMMY_REPO_ID, root=tmp_path / "ds", depth_output_unit=output_unit
         )
         stream_item = next(iter(stream_dataset))
         stream_depth = stream_item[DEPTH_KEY]
