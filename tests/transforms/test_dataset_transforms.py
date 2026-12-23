@@ -16,9 +16,7 @@
 
 import copy
 import pickle
-from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
@@ -32,7 +30,6 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
 from lerobot.datasets import LeRobotDatasetSchema
-from lerobot.datasets.io_utils import apply_transforms
 from lerobot.processor import NormalizerProcessorStep, UnnormalizerProcessorStep
 from lerobot.processor.converters import batch_to_transition, transition_to_batch
 from lerobot.transforms import (
@@ -62,17 +59,11 @@ def _bind(
     transforms: list[DatasetTransform],
     features: dict[str, dict[str, Any]],
     stats: dict[str, dict[str, Any]] | None = None,
-) -> tuple[LeRobotDatasetSchema, Callable[[dict[str, Any]], dict[str, Any]]]:
-    """Schema and sample function of a dataset with these stored features and stats."""
+) -> tuple[LeRobotDatasetSchema, DatasetTransformPipeline]:
+    """Schema and pipeline of a dataset with these stored features and stats."""
     pipeline = DatasetTransformPipeline(transforms)
     schema = LeRobotDatasetSchema(SimpleNamespace(features=features, stats=stats, depth_keys=[]), pipeline)
-    apply = partial(
-        apply_transforms,
-        transforms=pipeline,
-        stored_features=features,
-        returned_features=schema.features,
-    )
-    return schema, apply
+    return schema, pipeline
 
 
 def _sample_features(*, chw_camera: bool = False) -> dict[str, dict[str, Any]]:
@@ -363,6 +354,23 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
 
     with pytest.raises(ValueError, match="already has a feature"):
         _bind([ConcatVectorsTransform(keys=[OBS_STATE], output_key=ACTION)], features)
+
+
+@pytest.mark.parametrize("window", [(), (1,), (4,)])
+def test_pipeline_restores_the_dimension_of_scalars_for_the_steps(window: tuple[int, ...]) -> None:
+    item = {"j0": torch.rand(window), "j1": torch.rand(window)}
+    if window:
+        item |= {f"{PAD_TIME}.{key}": torch.zeros(window, dtype=torch.bool) for key in ("j0", "j1")}
+    concat = ConcatVectorsTransform(keys=["j0", "j1"], output_key="pair")
+    select = SelectVectorDimsTransform(keys=["pair"], indices=[1])
+
+    torch.testing.assert_close(
+        DatasetTransformPipeline([concat])(item)["pair"], torch.stack([item["j0"], item["j1"]], dim=-1)
+    )
+    # A single dimension is returned like a stored scalar, and the mask keeps its shape.
+    out = DatasetTransformPipeline([concat, select])(item)
+    torch.testing.assert_close(out["pair"], item["j1"])
+    assert not window or out[f"{PAD_TIME}.pair"].shape == window
 
 
 @pytest.mark.parametrize("chw_camera", [False, True])
