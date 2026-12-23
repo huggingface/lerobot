@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Sequence
 
 import numpy as np
@@ -34,8 +35,8 @@ DEFAULT_QUANTILES = [0.01, 0.10, 0.50, 0.90, 0.99]
 def _quantile_key(quantile: float) -> str:
     percent = quantile * 100
     nearest = round(percent)
-    # Correct float multiplication at whole percentiles without rounding fractional percentiles.
-    percentile = nearest if quantile == nearest / 100 else int(percent)
+    # Computed percentiles such as (1 - 0.34) * 100 can fall just below a whole number.
+    percentile = nearest if math.isclose(percent, nearest, rel_tol=0, abs_tol=1e-9) else int(percent)
     return f"q{percentile:02d}"
 
 
@@ -480,6 +481,9 @@ def get_feature_stats(
             - (1,): For computing across features
             - None: For global statistics over entire array
         keepdims: If True, reduced axes are kept as dimensions with size 1
+        quantile_list: Quantile probabilities. Keys truncate fractional percentiles except within
+            1e-9 percentage points of a whole percentile. Compute probabilities in double precision:
+            float32 rounding errors can exceed this tolerance and cause key collisions.
 
     Returns:
         Dictionary containing:
@@ -488,7 +492,7 @@ def get_feature_stats(
             - 'mean': Mean values
             - 'std': Standard deviation
             - 'count': Number of samples (always shape (1,))
-            - 'q01', 'q10', 'q50', 'q90', 'q99': Quantile values
+            - 'q01', 'q10', 'q50', 'q90', 'q99': Quantile values for the default probabilities
 
     """
     if quantile_list is None:
@@ -526,6 +530,7 @@ def compute_episode_stats(
             - For images/videos: list of file paths
             - For numerical data: numpy arrays
         features: Dictionary describing each feature's dtype and shape
+        quantile_list: Quantile probabilities passed to ``get_feature_stats``.
 
     Returns:
         Dictionary mapping feature names to their statistics dictionaries.
@@ -539,6 +544,10 @@ def compute_episode_stats(
         The count represents all episode frames, so sampled image/video estimates
         are weighted by episode length when aggregated. Existing saved statistics
         are not retroactively updated.
+
+        Older episode metadata shards may have only ``q28`` for a request of both the 28th
+        and 29th percentiles. The key alone cannot identify which value survived. Appending
+        shards with both ``q28`` and ``q29`` can cause a Parquet schema mismatch on reload.
     """
     if quantile_list is None:
         quantile_list = DEFAULT_QUANTILES
