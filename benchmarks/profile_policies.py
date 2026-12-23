@@ -157,15 +157,10 @@ def current_observation(batch: dict[str, Any], dataset: Any, rename_map: dict[st
     return observation
 
 
-def inference_observation(
-    cfg: ProfileConfig, dataset: Any, indices: list[int], raw_batch: dict[str, Any]
-) -> dict[str, Any]:
+def inference_observation(cfg: ProfileConfig, dataset: Any, indices: list[int]) -> dict[str, Any]:
     """Prepare a fixed observation outside the timed inference loop."""
-    if not cfg.dataset.transforms:
-        return current_observation(deepcopy(raw_batch), dataset, cfg.rename_map)
-
-    # A transformed column may combine several native windows. Read the anchor before
-    # the transforms instead of inferring the source of an output key.
+    # A transformed column may combine several native windows. Read the anchor frames without
+    # windows instead of inferring the source of an output key.
     anchors = factory._make_single_dataset(
         cfg.dataset,
         None,
@@ -403,17 +398,12 @@ def main(cfg: ProfileConfig) -> None:
         indices = profile_sample_indices(cfg.policy, cfg.batch_size)
         if cfg.policy.type == "flux3":
             row["sample_indices"] = indices
-        raw_batch = (
-            {}
-            if cfg.profile_mode == "inference" and dataset.transforms
-            else default_collate([dataset[i] for i in indices])
-        )
         for mode in ("inference", "training"):
             if cfg.profile_mode not in (mode, "both"):
                 continue
             try:
                 if mode == "inference":
-                    batch = preprocess(inference_observation(cfg, dataset, indices, raw_batch))
+                    batch = preprocess(inference_observation(cfg, dataset, indices))
 
                     def step(batch: dict[str, Any]) -> Any:
                         # Every sample computes a fresh action, including chunk generation.
@@ -423,7 +413,7 @@ def main(cfg: ProfileConfig) -> None:
                             return policy.select_action(batch)
                 else:
                     policy.reset()
-                    batch = preprocess(deepcopy(raw_batch))
+                    batch = preprocess(default_collate([dataset[i] for i in indices]))
                     step = make_training_step(cfg, policy, dataset, preprocess, accelerator)
                 row[mode] = measure(
                     step,
