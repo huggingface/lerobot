@@ -153,7 +153,12 @@ class MetaworldEnv(gym.Env):
         if self._env is not None:
             return
         mt1 = metaworld.MT1(self._env_name, seed=42)
-        env = mt1.train_classes[self._env_name](render_mode="rgb_array", camera_name=self.camera_name)
+        env = mt1.train_classes[self._env_name](
+            render_mode="rgb_array",
+            camera_name=self.camera_name,
+            width=self.observation_width,
+            height=self.observation_height,
+        )
         env.set_task(mt1.train_tasks[0])
         if self.camera_name == "corner2":
             env.model.cam_pos[2] = [0.75, 0.075, 0.7]
