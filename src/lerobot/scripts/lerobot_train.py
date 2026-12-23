@@ -618,7 +618,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             logging.info("Creating policy")
         policy = make_policy(
             cfg=active_cfg,
-            schema=schema,
+            dataset_schema=schema,
             dataset_meta=dataset.meta,
             rename_map=cfg.rename_map,
             defer_weight_load=defer_weight_load,
@@ -1031,7 +1031,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             preprocessor,
             postprocessor,
             dataset.meta,
-            schema=dataset.schema,
+            dataset_schema=dataset.schema,
             peft_model=unwrapped if peft_model is not None else None,
             ema=ema,
         )

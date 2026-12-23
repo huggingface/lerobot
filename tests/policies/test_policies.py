@@ -181,7 +181,7 @@ def test_policy(ds_repo_id, env_name, env_kwargs, policy_name, policy_kwargs):
     # Check that we can make the policy object.
     dataset, _ = make_train_eval_datasets(train_cfg)
     preprocessor, _ = make_pre_post_processors(train_cfg.policy, None)
-    policy = make_policy(train_cfg.policy, schema=dataset.schema, dataset_meta=dataset.meta)
+    policy = make_policy(train_cfg.policy, dataset_schema=dataset.schema, dataset_meta=dataset.meta)
     assert isinstance(policy, PreTrainedPolicy)
 
     # Check that we run select_actions and get the appropriate output.
@@ -266,7 +266,7 @@ def test_act_backbone_lr():
 
     dataset, _ = make_train_eval_datasets(cfg)
     preprocessor, _ = make_pre_post_processors(cfg.policy, None)
-    policy = make_policy(cfg.policy, schema=dataset.schema, dataset_meta=dataset.meta)
+    policy = make_policy(cfg.policy, dataset_schema=dataset.schema, dataset_meta=dataset.meta)
     optimizer, _ = make_optimizer_and_scheduler(cfg, policy)
     assert len(optimizer.param_groups) == 2
     assert optimizer.param_groups[0]["lr"] == cfg.policy.optimizer_lr

@@ -698,7 +698,7 @@ def publish_trained_model(
     postprocessor: PolicyProcessorPipeline | None,
     dataset_meta: "LeRobotDatasetMetadata | None",
     *,
-    schema: "LeRobotDatasetSchema | None" = None,
+    dataset_schema: "LeRobotDatasetSchema | None" = None,
     peft_model: Any | None = None,
     ema: EMA | None = None,
 ) -> None:
@@ -725,7 +725,7 @@ def publish_trained_model(
             alongside the model, if any.
         dataset_meta (LeRobotDatasetMetadata | None): Dataset metadata for the model card, if
             available.
-        schema (LeRobotDatasetSchema | None): Schema of the training samples, which supplies the
+        dataset_schema (LeRobotDatasetSchema | None): Schema of the training samples, which supplies the
             cameras of the model card. Defaults to None.
         peft_model (Any | None): The PEFT wrapper when training adapters; its adapter weights
             replace the full model weights in the published repo. Defaults to None.
@@ -735,15 +735,19 @@ def publish_trained_model(
         ValueError: If the model config carries no repo id (`--policy.repo_id`).
     """
     if ema is None:
-        commit_info = _push_bundle(cfg, model, preprocessor, postprocessor, dataset_meta, schema, peft_model)
+        commit_info = _push_bundle(
+            cfg, model, preprocessor, postprocessor, dataset_meta, dataset_schema, peft_model
+        )
     else:
         with ema.average_parameters(model if peft_model is None else peft_model):
             commit_info = _push_bundle(
-                cfg, model, preprocessor, postprocessor, dataset_meta, schema, peft_model
+                cfg, model, preprocessor, postprocessor, dataset_meta, dataset_schema, peft_model
             )
         if dist.is_initialized():
             dist.barrier()
-        _push_bundle(cfg, model, preprocessor, postprocessor, dataset_meta, schema, peft_model, branch="live")
+        _push_bundle(
+            cfg, model, preprocessor, postprocessor, dataset_meta, dataset_schema, peft_model, branch="live"
+        )
     if commit_info is not None:
         # Contract: lerobot.jobs.hf.submit_to_hf watches for this exact "Model pushed to <url>"
         # line to end a remote run early. Keep the wording and URL format in sync.
@@ -759,7 +763,7 @@ def _push_bundle(
     preprocessor: PolicyProcessorPipeline | None,
     postprocessor: PolicyProcessorPipeline | None,
     dataset_meta: "LeRobotDatasetMetadata | None",
-    schema: "LeRobotDatasetSchema | None",
+    dataset_schema: "LeRobotDatasetSchema | None",
     peft_model: Any | None,
     branch: str | None = None,
 ) -> CommitInfo | None:
@@ -796,7 +800,9 @@ def _push_bundle(
             repo_id = api.create_repo(repo_id=repo_id, private=model_cfg.private, exist_ok=True).repo_id
             if peft_model is not None:
                 model.config.save_pretrained(saved_path)  # PEFT cannot write the policy config
-            card = generate_model_card(model_cfg, cfg=cfg, dataset_meta=dataset_meta, schema=schema)
+            card = generate_model_card(
+                model_cfg, cfg=cfg, dataset_meta=dataset_meta, dataset_schema=dataset_schema
+            )
             card.save(str(saved_path / "README.md"))
             cfg.save_pretrained(saved_path)  # train_config.json
             return api.upload_folder(
@@ -819,7 +825,7 @@ def _push_bundle(
 def build_card_context(
     cfg: TrainPipelineConfig | None,
     dataset_meta: "LeRobotDatasetMetadata | None",
-    schema: "LeRobotDatasetSchema | None",
+    dataset_schema: "LeRobotDatasetSchema | None",
     input_features: dict[str, PolicyFeature] | None,
     output_features: dict[str, PolicyFeature] | None,
 ) -> dict[str, Any]:
@@ -835,7 +841,7 @@ def build_card_context(
             if available.
         dataset_meta (LeRobotDatasetMetadata | None): Dataset metadata supplying the dataset and
             robot-type sections, if available.
-        schema (LeRobotDatasetSchema | None): Schema of the training samples supplying the
+        dataset_schema (LeRobotDatasetSchema | None): Schema of the training samples supplying the
             cameras, if available.
         input_features (dict[str, PolicyFeature] | None): The policy's input feature
             declarations, if any.
@@ -876,8 +882,8 @@ def build_card_context(
             "tasks": [str(task) for task in dataset_meta.tasks.index],
         }
         context["robot_type"] = dataset_meta.robot_type
-    if schema is not None:
-        context["cameras"] = [key.split(".")[-1] for key in schema.camera_keys]
+    if dataset_schema is not None:
+        context["cameras"] = [key.split(".")[-1] for key in dataset_schema.camera_keys]
 
     return context
 
@@ -906,7 +912,7 @@ def generate_model_card(
     model_cfg: PreTrainedConfig | RewardModelConfig,
     cfg: TrainPipelineConfig | None = None,
     dataset_meta: "LeRobotDatasetMetadata | None" = None,
-    schema: "LeRobotDatasetSchema | None" = None,
+    dataset_schema: "LeRobotDatasetSchema | None" = None,
 ) -> ModelCard:
     """Render the LeRobot model card for a trained policy or reward model.
 
@@ -924,7 +930,7 @@ def generate_model_card(
             dataset card sections. Defaults to None.
         dataset_meta (LeRobotDatasetMetadata | None, optional): Dataset metadata for the
             dataset card sections. Defaults to None.
-        schema (LeRobotDatasetSchema | None, optional): Schema of the training samples for the
+        dataset_schema (LeRobotDatasetSchema | None, optional): Schema of the training samples for the
             cameras of the card. Defaults to None.
 
     Returns:
@@ -951,7 +957,7 @@ def generate_model_card(
             files("lerobot.templates").joinpath("lerobot_modelcard_template.md").read_text("utf-8")
         )
         context = build_card_context(
-            cfg, dataset_meta, schema, model_cfg.input_features, model_cfg.output_features
+            cfg, dataset_meta, dataset_schema, model_cfg.input_features, model_cfg.output_features
         )
         # Used by the template to pre-fill commands and the "Fine-tuned from" line.
         context["policy_repo_id"] = model_cfg.repo_id

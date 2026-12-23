@@ -44,7 +44,7 @@ The script:
 from lerobot.policies import make_policy, make_pre_post_processors
 
 # Load model and processors separately
-policy = make_policy(config, schema=dataset.schema)
+policy = make_policy(config, dataset_schema=dataset.schema)
 preprocessor, postprocessor = make_pre_post_processors(
     policy_cfg=config,
     dataset_stats=dataset.schema.stats

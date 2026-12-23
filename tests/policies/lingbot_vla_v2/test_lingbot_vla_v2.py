@@ -147,7 +147,7 @@ def test_train_and_select_action(tiny_backbone):
     """7-D robot (arm 0-6, gripper 6-7, canonical ``end.position`` unmapped): train step + inference."""
     cfg = _tiny_config(tiny_backbone, **_slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]))
     meta = _ds_meta(7)
-    policy = make_policy(cfg, schema=meta, dataset_meta=meta)
+    policy = make_policy(cfg, dataset_schema=meta, dataset_meta=meta)
     preprocessor, postprocessor = make_pre_post_processors(cfg, dataset_stats=meta.stats)
 
     loss, _ = policy.forward(preprocessor(_raw_batch(7)))
@@ -173,8 +173,8 @@ def test_align_query_tokens(tiny_backbone, monkeypatch):
     align["video"] = {**head, **shared, "dim_out": 16, "use_current_patch_loss": True}
     slots, meta = _slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]), _ds_meta(7)
     cfg = _tiny_config(tiny_backbone, align_params=align, **slots)
-    policy = make_policy(cfg, schema=meta, dataset_meta=meta)
-    plain = make_policy(_tiny_config(tiny_backbone, **slots), schema=meta, dataset_meta=meta)
+    policy = make_policy(cfg, dataset_schema=meta, dataset_meta=meta)
+    plain = make_policy(_tiny_config(tiny_backbone, **slots), dataset_schema=meta, dataset_meta=meta)
     preprocessor, postprocessor = make_pre_post_processors(cfg, dataset_stats=meta.stats)
 
     images, img_masks, tokens, masks, _, grid = policy._extract_model_inputs(preprocessor(_raw_batch(7)))
@@ -244,7 +244,7 @@ def test_finetune_save_reload_select_action(tiny_backbone, tmp_path, device):
     base_dir, finetuned_dir = tmp_path / "base", tmp_path / "finetuned"
     base_cfg = _tiny_config(tiny_backbone, device=device, **_slot_kwargs(arm=[[0, 6]], effector=[[6, 7]]))
     base_meta = _ds_meta(7)
-    base = make_policy(base_cfg, schema=base_meta, dataset_meta=base_meta)
+    base = make_policy(base_cfg, dataset_schema=base_meta, dataset_meta=base_meta)
     for obj in (base, *make_pre_post_processors(base_cfg, dataset_stats=base_meta.stats)):
         obj.save_pretrained(base_dir)
 
@@ -255,7 +255,7 @@ def test_finetune_save_reload_select_action(tiny_backbone, tmp_path, device):
     cfg.state_slots, cfg.action_slots = _slot_kwargs(arm=[[0, 5]], effector=[[5, 6]]).values()
     cfg.tokenizer_max_length = 24  # --policy.tokenizer_max_length, applied over the saved processor's 16
     meta = _ds_meta(6)
-    policy = make_policy(cfg, schema=meta, dataset_meta=meta)
+    policy = make_policy(cfg, dataset_schema=meta, dataset_meta=meta)
     preprocessor, postprocessor = make_pre_post_processors(
         cfg,
         pretrained_path=base_dir,
@@ -292,7 +292,7 @@ def test_finetune_save_reload_select_action(tiny_backbone, tmp_path, device):
     # lerobot-eval / lerobot-rollout: everything comes from the fine-tuned checkpoint.
     cfg = PreTrainedConfig.from_pretrained(finetuned_dir)
     cfg.pretrained_path = finetuned_dir
-    policy = make_policy(cfg, schema=meta, dataset_meta=meta)
+    policy = make_policy(cfg, dataset_schema=meta, dataset_meta=meta)
     preprocessor, postprocessor = make_pre_post_processors(cfg, pretrained_path=finetuned_dir)
     action = _select_action(policy, preprocessor, postprocessor, 6, device)
     assert action.shape == (2, 6)

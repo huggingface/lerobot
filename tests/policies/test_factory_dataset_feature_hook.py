@@ -55,7 +55,7 @@ def _make_policy_with_hook(monkeypatch, rename_map):
     monkeypatch.setattr(
         policy_factory, "get_policy_class", lambda _: MagicMock(return_value=torch.nn.Linear(1, 1))
     )
-    policy_factory.make_policy(cfg, schema=schema, rename_map=rename_map)
+    policy_factory.make_policy(cfg, dataset_schema=schema, rename_map=rename_map)
     return seen["features"], schema
 
 

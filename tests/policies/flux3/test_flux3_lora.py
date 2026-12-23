@@ -623,7 +623,7 @@ def test_two_camera_base_supports_scene_only_peft_and_reload(tmp_path, monkeypat
     }
     monkeypatch.setattr(factory, "dataset_to_policy_features", lambda _: features)
     metadata = SimpleNamespace(features={}, stats={})
-    policy = factory.make_policy(cfg, schema=metadata).wrap_with_peft(
+    policy = factory.make_policy(cfg, dataset_schema=metadata).wrap_with_peft(
         peft_cli_overrides={"method_type": "LORA", "r": 2, "lora_alpha": 2}
     )
     pre, post = factory.make_pre_post_processors(cfg, pretrained_path=base)
@@ -647,7 +647,7 @@ def test_two_camera_base_supports_scene_only_peft_and_reload(tmp_path, monkeypat
     post.save_pretrained(adapter)
     restored_cfg = Flux3Config.from_pretrained(adapter)
     restored_cfg.pretrained_path = str(adapter)
-    restored = factory.make_policy(restored_cfg, schema=metadata)
+    restored = factory.make_policy(restored_cfg, dataset_schema=metadata)
     restored_pre, restored_post = factory.make_pre_post_processors(restored_cfg, pretrained_path=adapter)
     restored_normalizer = next(
         step for step in restored_pre.steps if isinstance(step, ObservationHistoryNormalizerProcessorStep)
