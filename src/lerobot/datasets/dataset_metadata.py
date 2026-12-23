@@ -30,13 +30,18 @@ from huggingface_hub.constants import DEFAULT_REVISION
 from huggingface_hub.utils import WeakFileLock
 
 from lerobot.configs import DEPTH_METER_UNIT, VideoEncoderConfig, is_depth_map
-from lerobot.utils.constants import DEFAULT_FEATURES, HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE, LANGUAGE_COLUMNS
+from lerobot.utils.constants import (
+    DEFAULT_FEATURES,
+    HF_LEROBOT_HOME,
+    HF_LEROBOT_HUB_CACHE,
+    LANGUAGE_COLUMNS,
+    MM_PER_METRE,
+)
 from lerobot.utils.feature_utils import _validate_feature_names
 from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.utils import flatten_dict
 
 from .compute_stats import aggregate_stats
-from .depth_utils import MM_PER_METRE
 from .feature_utils import canonicalize_depth_marker, create_empty_dataset_info
 from .io_utils import (
     get_file_size_in_mb,
