@@ -550,55 +550,6 @@ class ResizeImageTransform(DatasetTransform):
         return features
 
 
-@DatasetTransform.register_subclass("crop_image")
-@dataclass
-class CropImageTransform(DatasetTransform):
-    """Crop camera features to the rectangle starting at ``(top, left)`` with size ``(height, width)``."""
-
-    keys: list[str]
-    top: int
-    left: int
-    height: int
-    width: int
-
-    def __post_init__(self) -> None:
-        if self.top < 0 or self.left < 0 or self.height <= 0 or self.width <= 0:
-            raise ValueError(
-                f"crop_image requires non-negative top/left and positive height/width, got "
-                f"top={self.top}, left={self.left}, height={self.height}, width={self.width}."
-            )
-
-    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        cropped = {}
-        for key in self.keys:
-            img = item[key]
-            height, width = img.shape[-2:]
-            if self.top + self.height > height or self.left + self.width > width:
-                raise ValueError(
-                    f"Crop box (top={self.top}, left={self.left}, height={self.height}, width={self.width}) "
-                    f"exceeds image {key!r} of size {(height, width)}."
-                )
-            # Clone to release the uncropped parent storage before DataLoader IPC.
-            cropped[key] = img[
-                ..., self.top : self.top + self.height, self.left : self.left + self.width
-            ].clone()
-        return {**item, **cropped}
-
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        features = dict(features)
-        for key in self.keys:
-            if "unpadded_size" in features[key]:
-                raise ValueError(f"Crop {key!r} before `pad_image`, not after.")
-            height, width, _ = _image_hwc(features[key])
-            if self.top + self.height > height or self.left + self.width > width:
-                raise ValueError(
-                    f"Crop box (top={self.top}, left={self.left}, height={self.height}, width={self.width}) "
-                    f"exceeds camera {key!r} of size {(height, width)}."
-                )
-            features[key] = _with_image_hw(features[key], self.height, self.width)
-        return features
-
-
 @DatasetTransform.register_subclass("convert_depth_unit")
 @dataclass
 class ConvertDepthUnitTransform(DatasetTransform):

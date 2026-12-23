@@ -28,13 +28,13 @@ from lerobot.datasets.storage import is_bucket_root
 from lerobot.datasets.streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
 from lerobot.policies import PI05Config
 from lerobot.transforms import (
-    CropImageTransform,
     DatasetTransformPipeline,
     FillMissingFeatureLikeTransform,
     ImageTransformsConfig,
     PadImageTransform,
     PadVectorTransform,
     RenameFeaturesTransform,
+    ResizeImageTransform,
     ScaleVectorTransform,
     SliceVectorTransform,
     UseImagenetStatsTransform,
@@ -393,7 +393,7 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
         SliceVectorTransform(key="observation.state", indices=[0, 2, 4]),
         ScaleVectorTransform(key="observation.state", scale=[-2.0, 1.0, 0.5]),
         PadVectorTransform(key="observation.state", size=5),
-        CropImageTransform(keys=["observation.images.main"], top=4, left=8, height=32, width=48),
+        ResizeImageTransform(keys=["observation.images.main"], size=(32, 48)),
         PadImageTransform(keys=["observation.images.main"], size=(40, 64)),
         FillMissingFeatureLikeTransform(key="observation.images.aux", like="observation.images.wrist"),
         UseImagenetStatsTransform(),
@@ -573,7 +573,7 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
         RenameFeaturesTransform(
             rename_map={"laptop": "observation.images.main", "state": "observation.state"}
         ),
-        CropImageTransform(keys=["observation.images.main"], top=0, left=0, height=20, width=30),
+        ResizeImageTransform(keys=["observation.images.main"], size=(20, 30)),
         PadVectorTransform(key="observation.state", size=8),
     ]
     dataset = StreamingLeRobotDataset(
@@ -613,7 +613,7 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
         pad_dim = batch[f"{PAD_DIM}.observation.state"][0]
 
     assert img.shape == (3, 20, 30)
-    # _FillValueImageTransform wrote 0.5 on raw "laptop" before RenameFeaturesTransform + CropImageTransform.
+    # _FillValueImageTransform wrote 0.5 on raw "laptop" before RenameFeaturesTransform + ResizeImageTransform.
     torch.testing.assert_close(img, torch.full((3, 20, 30), 0.5))
     assert state.shape == (8,)
     torch.testing.assert_close(pad_dim, torch.tensor([False, False, False, False, False, False, True, True]))

@@ -15,7 +15,6 @@
 from .dataset_transforms import (
     ConcatVectorsTransform,
     ConvertDepthUnitTransform,
-    CropImageTransform,
     DatasetTransform,
     DatasetTransformPipeline,
     FillMissingFeatureLikeTransform,
@@ -87,7 +86,6 @@ __all__ = [
     "CoarseDropout",
     "ConcatVectorsTransform",
     "ConvertDepthUnitTransform",
-    "CropImageTransform",
     "DatasetTransform",
     "DatasetTransformPipeline",
     "FillMissingFeatureLikeTransform",
