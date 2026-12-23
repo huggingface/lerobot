@@ -36,11 +36,6 @@ from lerobot.utils.constants import (
 
 RESERVED_KEYS = (*DEFAULT_FEATURES, "task", *LANGUAGE_COLUMNS)
 CAMERA_DTYPES = ("video", "image")
-_INTERPOLATION_MODES: dict[str, InterpolationMode] = {
-    "nearest": InterpolationMode.NEAREST,
-    "bilinear": InterpolationMode.BILINEAR,
-    "bicubic": InterpolationMode.BICUBIC,
-}
 
 
 @dataclass
@@ -111,20 +106,6 @@ def _feature_key(key: str) -> str:
     return key.removeprefix(f"{PAD_TIME}.")
 
 
-def _rename_mapping(mapping: dict[str, Any], rename_map: dict[str, str]) -> dict[str, Any]:
-    renamed: dict[str, Any] = {}
-    sources: dict[str, str] = {}
-    for key, value in mapping.items():
-        feature = _feature_key(key)
-        prefix = key[: len(key) - len(feature)]
-        new_key = prefix + rename_map.get(feature, feature)
-        if new_key in sources:
-            raise ValueError(f"Both {sources[new_key]!r} and {key!r} map to {new_key!r} under rename_map.")
-        renamed[new_key] = value
-        sources[new_key] = key
-    return renamed
-
-
 def _flatten_dim_names(names: Any, size: int) -> list[str | None] | None:
     if names is None:
         return None
@@ -142,13 +123,10 @@ def _is_chw_feature(feature: dict[str, Any]) -> bool:
 
 
 def _image_hwc(feature: dict[str, Any]) -> tuple[int, int, int]:
-    shape = tuple(feature["shape"])
-    if len(shape) != 3:
-        raise ValueError(f"Expected 3D camera feature shape, got {shape}.")
     if _is_chw_feature(feature):
-        channels, height, width = shape
-        return height, width, channels
-    height, width, channels = shape
+        channels, height, width = feature["shape"]
+    else:
+        height, width, channels = feature["shape"]
     return height, width, channels
 
 
@@ -165,13 +143,23 @@ class RenameFeaturesTransform(DatasetTransform):
 
     rename_map: dict[str, str]
 
+    def _rename(self, mapping: dict[str, Any]) -> dict[str, Any]:
+        renamed = {}
+        for key, value in mapping.items():
+            feature = _feature_key(key)
+            prefix = key.removesuffix(feature)
+            renamed[prefix + self.rename_map.get(feature, feature)] = value
+        if len(renamed) != len(mapping):
+            raise ValueError(f"{self.rename_map} gives several features the same key.")
+        return renamed
+
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        return _rename_mapping(item, self.rename_map)
+        return self._rename(item)
 
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict]
     ) -> tuple[dict[str, dict], dict[str, dict]]:
-        return _rename_mapping(features, self.rename_map), _rename_mapping(stats, self.rename_map)
+        return self._rename(features), self._rename(stats)
 
 
 @DatasetTransform.register_subclass("select_features")
@@ -213,9 +201,6 @@ class SliceVectorTransform(DatasetTransform):
     ) -> tuple[dict[str, dict], dict[str, dict]]:
         feature = features[self.key]
         dim = feature["shape"][-1]
-        for idx in self.indices:
-            if not -dim <= idx < dim:
-                raise IndexError(f"Index {idx} out of bounds for feature {self.key!r} of size {dim}.")
         sliced: dict[str, Any] = {**feature, "shape": (*feature["shape"][:-1], len(self.indices))}
         flat_names = _flatten_dim_names(feature.get("names"), dim)
         sliced["names"] = [flat_names[i] for i in self.indices] if flat_names is not None else None
@@ -234,10 +219,6 @@ class ConcatVectorsTransform(DatasetTransform):
     keys: list[str]
     output_key: str
 
-    def __post_init__(self) -> None:
-        if not self.keys:
-            raise ValueError("concat_vectors requires at least one input key.")
-
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         item = dict(item)
         time_pads = [item.pop(f"{PAD_TIME}.{key}") for key in self.keys if f"{PAD_TIME}.{key}" in item]
@@ -252,10 +233,7 @@ class ConcatVectorsTransform(DatasetTransform):
         features, stats = dict(features), dict(stats)
         parts = [features.pop(key) for key in self.keys]
         if self.output_key in features:
-            raise ValueError(f"concat_vectors output_key {self.output_key!r} already exists in features.")
-        prefix_shapes = {tuple(part["shape"][:-1]) for part in parts}
-        if len(prefix_shapes) != 1:
-            raise ValueError(f"concat_vectors inputs {self.keys} have incompatible shapes.")
+            raise ValueError(f"The dataset already has a feature {self.output_key!r}.")
         sizes = [part["shape"][-1] for part in parts]
         flat_names = [
             _flatten_dim_names(part.get("names"), size) for part, size in zip(parts, sizes, strict=True)
@@ -298,10 +276,6 @@ class ScaleVectorTransform(DatasetTransform):
     scale: float | list[float]
     indices: list[int] | None = None
 
-    def __post_init__(self) -> None:
-        if isinstance(self.scale, list) and self.indices is not None and len(self.scale) != len(self.indices):
-            raise ValueError(f"scale_vector got {len(self.scale)} scales for {len(self.indices)} indices.")
-
     def _scale(self, value: torch.Tensor) -> torch.Tensor:
         value = value.clone()
         idx: slice | list[int] = slice(None) if self.indices is None else self.indices
@@ -314,19 +288,6 @@ class ScaleVectorTransform(DatasetTransform):
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict]
     ) -> tuple[dict[str, dict], dict[str, dict]]:
-        feature = features[self.key]
-        dim = feature["shape"][-1]
-        if self.indices is not None:
-            for idx in self.indices:
-                if not -dim <= idx < dim:
-                    raise IndexError(f"Index {idx} out of bounds for feature {self.key!r} of size {dim}.")
-            resolved = [idx % dim for idx in self.indices]
-            if len(set(resolved)) != len(resolved):
-                raise ValueError(f"scale_vector received duplicate indices for {self.key!r}: {self.indices}.")
-        elif isinstance(self.scale, list) and len(self.scale) != dim:
-            raise ValueError(
-                f"scale_vector got {len(self.scale)} scales for feature {self.key!r} of size {dim}."
-            )
         return features, map_stats(stats, [self.key], self._scale)
 
 
@@ -339,23 +300,9 @@ class ResizeImageTransform(DatasetTransform):
     size: tuple[int, int]
     interpolation: Literal["nearest", "bilinear", "bicubic"] = "bilinear"
 
-    def __post_init__(self) -> None:
-        if len(self.size) != 2 or self.size[0] <= 0 or self.size[1] <= 0:
-            raise ValueError(f"resize_image size must be positive (height, width), got {self.size}.")
-        if self.interpolation not in _INTERPOLATION_MODES:
-            raise ValueError(
-                f"Unsupported interpolation {self.interpolation!r}. "
-                f"Expected one of {sorted(_INTERPOLATION_MODES)}."
-            )
-
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        mode = _INTERPOLATION_MODES[self.interpolation]
-        antialias = self.interpolation != "nearest"
-        resized = {
-            key: F.resize(item[key], list(self.size), interpolation=mode, antialias=antialias)
-            for key in self.keys
-        }
-        return {**item, **resized}
+        size, mode = list(self.size), InterpolationMode(self.interpolation)
+        return {**item, **{key: F.resize(item[key], size, interpolation=mode) for key in self.keys}}
 
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict]
@@ -441,5 +388,9 @@ class DatasetTransformPipeline:
     ) -> tuple[dict[str, dict], dict[str, dict]]:
         """Return the features of the transformed samples and the statistics to normalize them with."""
         for step in self.steps:
-            features, stats = step.transform_schema(features, stats)
+            try:
+                features, stats = step.transform_schema(features, stats)
+            except Exception as error:
+                error.add_note(f"Raised by {step} for the features {sorted(features)}.")
+                raise
         return features, stats
