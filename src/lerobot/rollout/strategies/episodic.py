@@ -41,7 +41,7 @@ from lerobot.common.control_utils import (
 from lerobot.configs import parser
 from lerobot.datasets import LeRobotDataset, VideoEncodingManager
 from lerobot.processor import transition_to_robot_action
-from lerobot.robots.utils import episode_ended
+from lerobot.robots import episode_ended
 from lerobot.teleoperators import Teleoperator
 from lerobot.utils.constants import ACTION, OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
@@ -162,6 +162,8 @@ class EpisodicStrategy(RolloutStrategy):
                         log_say("Reset the environment", play_sounds)
 
                         if teleop:
+                            # The policy moved the robot: drop targets held from the previous reset.
+                            ctx.processors.teleop_action_processor.reset()
                             # Smooth handover so the transition to teleop control is jerk-free.
                             # For actuated teleops: drive the leader arm to the follower's current
                             # position so the operator takes over without fighting the arm.

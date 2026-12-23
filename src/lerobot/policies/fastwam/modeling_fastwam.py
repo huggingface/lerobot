@@ -24,11 +24,11 @@ from torch import Tensor
 
 from lerobot.configs import PreTrainedConfig
 from lerobot.lerobot_types import PolicyOutput
-from lerobot.policies.checkpoint import SafetensorsCheckpoint
-from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION, OBS_STATE, PREDICTION
 from lerobot.utils.import_utils import require_package
 
+from ..checkpoint import SafetensorsCheckpoint
+from ..pretrained import PreTrainedPolicy
 from .configuration_fastwam import FastWAMConfig
 from .wan import (
     ActionDiT,
@@ -265,6 +265,10 @@ class FastWAMPolicy(PreTrainedPolicy):
         sample = dict(batch)
         if "video" not in sample:
             sample["video"] = _stack_video_from_images(batch, self.config)
+            if "image_is_pad" not in sample:
+                image_is_pad = _image_is_pad_from_cameras(batch)
+                if image_is_pad is not None:
+                    sample["image_is_pad"] = image_is_pad
         if "context" not in sample or "context_mask" not in sample:
             prompt = _prompt_from_batch(batch=batch, config=self.config)
             if prompt is None:
@@ -288,7 +292,7 @@ class FastWAMPolicy(PreTrainedPolicy):
             batch (dict[str, Tensor]): Batch containing FastWAM-ready keys
                 (`video`, `action`, `context`, `context_mask`) or LeRobot keys
                 that can be adapted (`observation.images.*`, `observation.state`,
-                `action`, `action_is_pad`).
+                `action`, `pad.time.action`).
             reduction (str): "mean" returns the scalar loss (default); "none" returns per-sample
                 losses of shape (B,) for sample weighting (RA-BC).
 
@@ -578,9 +582,7 @@ def _resize_frames(frames: Tensor, size: tuple[int, int]) -> Tensor:
 
 
 def _stack_video_from_images(batch: dict[str, Tensor], config: FastWAMConfig) -> Tensor:
-    # Exclude the `*_is_pad` companion tensors that delta-timestamp loading adds alongside
-    # each camera (shape [B, T]); they share the `observation.images.` prefix but are not frames.
-    image_keys = sorted(k for k in batch if k.startswith("observation.images.") and not k.endswith("_is_pad"))
+    image_keys = sorted(k for k in batch if k.startswith("observation.images."))
     if not image_keys:
         raise KeyError("FastWAM batch must contain `video` or `observation.images.*` keys.")
     per_cam = (int(config.image_size[0]), int(config.image_size[1]) // len(image_keys))
@@ -596,6 +598,17 @@ def _stack_video_from_images(batch: dict[str, Tensor], config: FastWAMConfig) ->
     else:
         raise ValueError(f"Expected image batch [B,C,H,W] or temporal [B,T,C,H,W], got {tuple(image.shape)}.")
     return image
+
+
+def _image_is_pad_from_cameras(batch: dict[str, Tensor]) -> Tensor | None:
+    """Per-frame padding of the stacked video `[B, T]`: a frame is padding when its cameras are (past the
+    end of the episode, from delta-timestamp loading). None when the batch has no camera `pad.time.*` keys
+    or they are not per-frame (a single-frame batch)."""
+    pad_keys = sorted(k for k in batch if k.startswith("pad.time.observation.images."))
+    pads = [batch[key] for key in pad_keys]
+    if not pads or any(pad.ndim != 2 for pad in pads):
+        return None
+    return torch.stack([pad.bool() for pad in pads]).any(dim=0)
 
 
 def _input_image_from_batch(batch: dict[str, Tensor], config: FastWAMConfig) -> Tensor:

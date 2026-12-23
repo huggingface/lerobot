@@ -39,9 +39,12 @@ from typing import Any, cast
 import torch
 from torch import Tensor, nn
 
-from lerobot.policies.checkpoint import SafetensorsCheckpoint
-from lerobot.policies.flux3.configuration_flux3 import Flux3Config
-from lerobot.policies.flux3.f3 import (
+from lerobot.utils.constants import ACTION, OBS_STATE
+
+from ..checkpoint import SafetensorsCheckpoint
+from ..pretrained import PreTrainedPolicy
+from .configuration_flux3 import Flux3Config
+from .f3 import (
     REQUIRED_CONTENT_STREAMS,
     VEC_DIM,
     JointSingleSeq,
@@ -62,10 +65,7 @@ from lerobot.policies.flux3.f3 import (
     times_to_ids,
     unused_content_key,
 )
-from lerobot.policies.flux3.processor_flux3 import PAST_ACTIONS
-from lerobot.policies.pretrained import PreTrainedPolicy
-from lerobot.utils.constants import ACTION, OBS_STATE
-
+from .processor_flux3 import PAST_ACTIONS
 from .utils import resolve_weights
 
 logger = logging.getLogger(__name__)
@@ -380,12 +380,12 @@ class Flux3Policy(PreTrainedPolicy):
 
     @staticmethod
     def _valid_windows(batch: dict[str, Any], batch_size: int, device: torch.device) -> Tensor:
-        """Windows that reach past the episode end carry ``*_is_pad`` flags; those samples are excluded."""
+        """Windows that reach past the episode end carry ``pad.time.*`` flags; those samples are excluded."""
         keep = torch.ones(batch_size, dtype=torch.bool, device=device)
         for key, value in batch.items():
             if (
                 isinstance(key, str)
-                and key.endswith("_is_pad")
+                and key.startswith("pad.time.")
                 and isinstance(value, Tensor)
                 and value.dtype == torch.bool
                 and value.ndim >= 1

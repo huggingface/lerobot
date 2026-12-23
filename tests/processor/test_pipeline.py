@@ -34,6 +34,7 @@ from lerobot.datasets.pipeline_features import aggregate_pipeline_dataset_featur
 from lerobot.processor import (
     DataProcessorPipeline,
     EnvTransition,
+    IdentityProcessorStep,
     ProcessorStep,
     ProcessorStepRegistry,
     TransitionKey,
@@ -396,6 +397,55 @@ def test_indexing():
     assert isinstance(sub_pipeline, DataProcessorPipeline)
     assert len(sub_pipeline) == 1
     assert sub_pipeline[0] is step1
+
+
+def test_step_lookup_by_type():
+    """get_step / get_steps / has_step match steps by type, including base classes."""
+    step1 = MockStep("step1")
+    step2 = MockStep("step2")
+    registered = RegisteredMockStep()
+    pipeline = DataProcessorPipeline([step1, registered, step2])
+
+    assert pipeline.get_step(MockStep) is step1
+    assert pipeline.get_steps(MockStep) == [step1, step2]
+    assert pipeline.get_step(RegisteredMockStep) is registered
+    assert pipeline.has_step(RegisteredMockStep)
+
+    # Base classes match via isinstance.
+    assert pipeline.get_steps(ProcessorStep) == [step1, registered, step2]
+
+    # Absent types return None / [] / False rather than raising.
+    assert pipeline.get_step(IdentityProcessorStep) is None
+    assert pipeline.get_steps(IdentityProcessorStep) == []
+    assert not pipeline.has_step(IdentityProcessorStep)
+
+
+def test_step_lookup_by_name():
+    """get_step / get_steps / has_step accept a registry name or class name."""
+    step = MockStep("step")
+    registered = RegisteredMockStep()
+    pipeline = DataProcessorPipeline([step, registered])
+
+    assert pipeline.get_step("registered_mock_step") is registered
+    assert pipeline.get_step("RegisteredMockStep") is registered
+    assert pipeline.get_step("MockStep") is step
+    assert pipeline.has_step("registered_mock_step")
+    assert not pipeline.has_step("does_not_exist")
+    assert pipeline.get_steps("does_not_exist") == []
+
+
+def test_step_index():
+    """index returns the position of the first matching step, and raises like list.index."""
+    step1 = MockStep("step1")
+    step2 = MockStep("step2")
+    registered = RegisteredMockStep()
+    pipeline = DataProcessorPipeline([step1, registered, step2])
+
+    assert pipeline.index(MockStep) == 0
+    assert pipeline.index(RegisteredMockStep) == 1
+    assert pipeline.index("registered_mock_step") == 1
+    with pytest.raises(ValueError, match="IdentityProcessorStep"):
+        pipeline.index(IdentityProcessorStep)
 
 
 def test_hooks():
@@ -2544,3 +2594,54 @@ def test_artifact_download_pattern_matches_directories_and_files(
 
     assert config["steps"][0]["config"]["asset"] == str(config_dir / artifact)
     assert (config_dir / filename).read_text() == "contents"
+
+
+@pytest.mark.parametrize(
+    "base, hook, key",
+    [
+        ("ObservationProcessorStep", "observation", TransitionKey.OBSERVATION),
+        ("ActionProcessorStep", "action", TransitionKey.ACTION),
+        ("RobotActionProcessorStep", "action", TransitionKey.ACTION),
+        ("PolicyActionProcessorStep", "action", TransitionKey.ACTION),
+        ("RewardProcessorStep", "reward", TransitionKey.REWARD),
+        ("DoneProcessorStep", "done", TransitionKey.DONE),
+        ("TruncatedProcessorStep", "truncated", TransitionKey.TRUNCATED),
+        ("InfoProcessorStep", "info", TransitionKey.INFO),
+        ("ComplementaryDataProcessorStep", "complementary_data", TransitionKey.COMPLEMENTARY_DATA),
+    ],
+)
+@pytest.mark.parametrize("skip_if_missing", [False, True])
+def test_skip_if_missing(base, hook, key, skip_if_missing):
+    import lerobot.processor as processor
+
+    step_cls = type(
+        f"Test{base}",
+        (getattr(processor, base),),
+        {hook: lambda self, value: value, "transform_features": lambda self, features: features},
+    )
+    step_cls.skip_if_missing = skip_if_missing
+
+    if skip_if_missing:
+        assert step_cls()({}).get(key) is None
+    else:
+        with pytest.raises(ValueError):
+            step_cls()({})
+
+
+@pytest.mark.parametrize(
+    "registry_name, replacement",
+    [
+        ("gym_hil_adapter_processor", "GymHILInfoAdapterStep"),
+        ("forward_kinematics_joints_to_ee", "ForwardKinematicsJointsToEEAction"),
+        ("inverse_kinematics_rl_step", "AddIKSolutionStep"),
+    ],
+)
+def test_removed_steps_raise_with_their_replacement(tmp_path, registry_name, replacement):
+    # Registers the kinematics stubs, which live outside `lerobot.processor`.
+    import lerobot.robots.so_follower.robot_kinematic_processor  # noqa: F401
+
+    (tmp_path / "processor.json").write_text(
+        json.dumps({"name": "saved", "steps": [{"registry_name": registry_name, "config": {}}]})
+    )
+    with pytest.raises(ValueError, match=replacement):
+        DataProcessorPipeline.from_pretrained(tmp_path, config_filename="processor.json")
