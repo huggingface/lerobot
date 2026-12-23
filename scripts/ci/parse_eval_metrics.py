@@ -69,6 +69,8 @@ def _extract_metrics(info: dict) -> tuple[float | None, int | None, float | None
         if key not in info:
             continue
         agg = info[key]
+        if not isinstance(agg, dict):
+            raise ValueError(f"Expected a JSON object for {key}")
         pc = _safe_float(agg.get("pc_success"))
         if pc is not None:
             return (
