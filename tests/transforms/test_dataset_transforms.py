@@ -363,11 +363,6 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
     np.testing.assert_allclose(schema.stats[OBS_STATE]["mean"], [1.0, -2.0, 3.0, 4.0, 0.5])
     assert "observation.gripper" not in schema.stats
 
-    # The statistics of some dimensions do not describe the whole vector.
-    del stats["observation.gripper"]
-    schema, _ = _bind([tf], features, stats)
-    assert OBS_STATE not in schema.stats
-
 
 @pytest.mark.parametrize(
     ("recorded_unit", "to_unit", "expected"), [("m", "mm", 1500.0), ("mm", "m", 0.0015), (None, "m", 0.0015)]
@@ -471,6 +466,20 @@ def test_transforms_compose_and_leave_stored_stats_unchanged() -> None:
     # Mutating transformed stats never mutates raw stats.
     schema.stats["action.arm"]["mean"][0] = 999.0
     np.testing.assert_array_equal(stats[ACTION]["mean"], orig_mean)
+
+
+def test_concat_vectors_warns_when_only_some_inputs_have_stats(caplog: pytest.LogCaptureFixture) -> None:
+    features, stats = _sample_features(), _sample_stats()
+    tf = ConcatVectorsTransform(keys=[OBS_STATE, "observation.gripper"], output_key="observation.full_state")
+
+    _bind([tf], features, stats)
+    _bind([tf], features)  # no statistics at all, as for a dataset without `meta/stats.json`
+    assert not caplog.records
+
+    del stats["observation.gripper"]
+    schema, _ = _bind([tf], features, stats)
+    assert schema.stats.keys() == {ACTION, "observation.images.top"}
+    assert "['observation.gripper'] have no statistics" in caplog.text
 
 
 def test_rescale_vectors_flips_a_gripper_and_updates_stats() -> None:

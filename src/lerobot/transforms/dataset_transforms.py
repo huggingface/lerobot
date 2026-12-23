@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import abc
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -33,6 +34,8 @@ from lerobot.utils.constants import (
     LANGUAGE_COLUMNS,
     PAD_TIME,
 )
+
+logger = logging.getLogger(__name__)
 
 _RESERVED_KEYS = (*DEFAULT_FEATURES, "task", *LANGUAGE_COLUMNS)
 
@@ -198,6 +201,8 @@ class SelectVectorDimsTransform(DatasetTransform):
 class ConcatVectorsTransform(DatasetTransform):
     """Concatenate vector features along their last dimension into ``output_key``.
 
+    The output only has statistics when all inputs have them.
+
     Give all inputs the same ordered frame offsets in ``DatasetConfig.delta_indices`` when needed.
     Equal tensor shapes alone do not imply that the time steps match.
     """
@@ -227,9 +232,9 @@ class ConcatVectorsTransform(DatasetTransform):
             "names": names if any(names) else None,
         }
 
-        # The statistics of some dimensions do not describe the whole vector.
+        missing = [key for key in self.keys if key not in stats]
         part_stats = [stats.pop(key) for key in self.keys if key in stats]
-        if len(part_stats) == len(self.keys):
+        if not missing:
             merged = {
                 name: np.concatenate([np.atleast_1d(part[name]) for part in part_stats], axis=-1)
                 for name in part_stats[0]
@@ -238,6 +243,10 @@ class ConcatVectorsTransform(DatasetTransform):
             if "count" in part_stats[0]:
                 merged["count"] = part_stats[0]["count"]
             stats[self.output_key] = merged
+        elif part_stats:
+            logger.warning(
+                f"{missing} have no statistics, so {self.output_key!r} has none and will not be normalized."
+            )
         return features, stats
 
 
