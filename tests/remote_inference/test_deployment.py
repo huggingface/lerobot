@@ -210,8 +210,16 @@ def test_artifact_pin_distinguishes_effective_tf32_settings(deployment):
         # None leaves the process precision settings unchanged.
         _, inherited_identity = serving.load_deployment(deployment)
         assert inherited_identity == disabled_identity
+
         cudnn.allow_tf32 = True
-        _, mixed_identity = serving.load_deployment(deployment)
-        assert mixed_identity not in {enabled_identity, disabled_identity}
+        _, cudnn_only = serving.load_deployment(deployment)
+        matmul.allow_tf32 = True
+        cudnn.allow_tf32 = False
+        _, matmul_only = serving.load_deployment(deployment)
+        assert len({enabled_identity, disabled_identity, cudnn_only, matmul_only}) == 4
+
+        cudnn.allow_tf32 = True
+        _, inherited_enabled = serving.load_deployment(deployment)
+        assert inherited_enabled == enabled_identity
     finally:
         matmul.allow_tf32, cudnn.allow_tf32 = original
