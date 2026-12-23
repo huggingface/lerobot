@@ -41,8 +41,8 @@ from lerobot.transforms import (
     DatasetTransform,
     DatasetTransformPipeline,
     RenameFeaturesTransform,
+    RescaleVectorsTransform,
     ResizeImageTransform,
-    ScaleVectorTransform,
     SelectFeaturesTransform,
     SliceVectorTransform,
     UseImagenetStatsTransform,
@@ -270,7 +270,7 @@ def check_transform(
         SelectFeaturesTransform(keys=[OBS_STATE, ACTION]),
         SliceVectorTransform(key=OBS_STATE, indices=[3, 0, -2]),
         ConcatVectorsTransform(keys=[OBS_STATE, "observation.gripper"], output_key="observation.full_state"),
-        ScaleVectorTransform(key=OBS_STATE, scale=[10.0, -2.0], indices=[0, 2]),
+        RescaleVectorsTransform(keys=[OBS_STATE, ACTION], scale=10.0, offset=-2.0, indices=[0, 2]),
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bilinear"),
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="nearest"),
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
@@ -369,26 +369,6 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
     assert OBS_STATE not in schema.stats
 
 
-def test_scale_vector_negative_scales_swap_bounds_and_scale_std_by_abs() -> None:
-    features = _sample_features()
-    sample = _sample_item(time_steps=2)
-    stats = _sample_stats()
-    tf = ScaleVectorTransform(key=OBS_STATE, scale=[-2.0, 0.5], indices=[0, 3])
-    schema, out = check_transform(tf, sample, features, stats)
-
-    expected_state = torch.tensor([-2.0, -2.0, 3.0, 2.0]).unsqueeze(0).expand(2, -1)
-    torch.testing.assert_close(out[OBS_STATE], expected_state)
-    np.testing.assert_allclose(schema.stats[OBS_STATE]["mean"], [-2.0, -2.0, 3.0, 2.0])
-    np.testing.assert_allclose(schema.stats[OBS_STATE]["std"], [1.0, 1.5, 2.0, 0.125])
-    # Dim 0 flipped sign (-2.0 * [-1, 3] -> [-6, 2]), dim 3 stayed ordered (0.5 * [2, 6] -> [1, 3]).
-    np.testing.assert_allclose(schema.stats[OBS_STATE]["min"], [-6.0, -5.0, 0.0, 1.0])
-    np.testing.assert_allclose(schema.stats[OBS_STATE]["max"], [2.0, 1.0, 6.0, 3.0])
-    np.testing.assert_allclose(schema.stats[OBS_STATE]["q01"], [-5.6, -4.5, 0.2, 1.1])
-    np.testing.assert_allclose(schema.stats[OBS_STATE]["q99"], [1.6, 0.5, 5.8, 2.9])
-    np.testing.assert_allclose(schema.stats[OBS_STATE]["q10"], [-4.4, -3.5, 1.0, 1.5])
-    np.testing.assert_allclose(schema.stats[OBS_STATE]["q90"], [0.4, -0.5, 5.0, 2.5])
-
-
 @pytest.mark.parametrize(("from_unit", "to_unit", "expected"), [("m", "mm", 1500.0), ("mm", "m", 0.0015)])
 def test_convert_depth_unit_covers_frames_features_and_stats(from_unit, to_unit, expected) -> None:
     key = "observation.images.depth"
@@ -440,7 +420,8 @@ def test_transformed_stats_with_normalizer_processor_step(mode: NormalizationMod
     schema, pipeline = _bind(
         [
             SliceVectorTransform(key=OBS_STATE, indices=[0, 2]),
-            ScaleVectorTransform(key=OBS_STATE, scale=[-2.0, 0.5]),
+            RescaleVectorsTransform(keys=[OBS_STATE], scale=-2.0, offset=1.0, indices=[0]),
+            RescaleVectorsTransform(keys=[OBS_STATE], scale=0.5, indices=[1]),
         ],
         features,
         stats,
@@ -490,12 +471,44 @@ def test_transforms_compose_and_leave_stored_stats_unchanged() -> None:
     np.testing.assert_array_equal(stats[ACTION]["mean"], orig_mean)
 
 
+def test_rescale_vectors_flips_a_gripper_and_updates_stats() -> None:
+    key = "observation.gripper"
+    stats = _sample_stats()
+    tf = RescaleVectorsTransform(keys=[key], scale=-1.0, offset=1.0)
+    schema, out = check_transform(tf, _sample_item(time_steps=2), _sample_features(), stats)
+
+    torch.testing.assert_close(out[key], torch.tensor([0.25, 0.25]))
+    expected = {
+        "mean": 0.5,
+        "std": 0.2,
+        "min": 0.0,
+        "q01": 0.02,
+        "q10": 0.1,
+        "q50": 0.5,
+        "q90": 0.9,
+        "q99": 0.98,
+    }
+    for name, value in expected.items():
+        np.testing.assert_allclose(schema.stats[key][name], [value], err_msg=name)
+    assert schema.stats[key]["count"] == stats[key]["count"]
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "bool"])
+def test_rescale_vectors_returns_floats_for_integers(dtype: str) -> None:
+    features = {ACTION: {"dtype": dtype, "shape": (2,), "names": None}}
+    schema, apply = _bind([RescaleVectorsTransform(keys=[ACTION], scale=0.5, indices=[1])], features)
+    out = apply({ACTION: torch.tensor([1, 1], dtype=getattr(torch, dtype))})
+    torch.testing.assert_close(out[ACTION], torch.tensor([1.0, 0.5]))
+    assert schema.features[ACTION]["dtype"] == "float32"
+
+
 @pytest.mark.parametrize(
     "step",
     [
         SliceVectorTransform(key="observation.typo", indices=[0]),
         SliceVectorTransform(key=OBS_STATE, indices=[4]),
-        ScaleVectorTransform(key=OBS_STATE, scale=2.0, indices=[4]),
+        RescaleVectorsTransform(keys=["observation.typo"], scale=2.0),
+        RescaleVectorsTransform(keys=[OBS_STATE], scale=2.0, indices=[4]),
         ConcatVectorsTransform(keys=[OBS_STATE], output_key=ACTION),
     ],
 )
@@ -518,7 +531,8 @@ def _measure_stats(values: torch.Tensor) -> dict[str, np.ndarray]:
         SelectFeaturesTransform(keys=[OBS_STATE]),
         SliceVectorTransform(key=OBS_STATE, indices=[3, 0, -2]),
         ConcatVectorsTransform(keys=[ACTION, OBS_STATE], output_key="observation.all"),
-        ScaleVectorTransform(key=OBS_STATE, scale=-2.0, indices=[0, 2]),
+        RescaleVectorsTransform(keys=[OBS_STATE], scale=-2.0, indices=[0, 2]),
+        RescaleVectorsTransform(keys=[OBS_STATE, ACTION], scale=-1.0, offset=1.0),
     ],
 )
 def test_transform_schema_agrees_with_the_transformed_samples(transform: DatasetTransform) -> None:
