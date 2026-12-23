@@ -392,6 +392,8 @@ class MetaworldEnvConfig(EnvConfig):
     fps: int = 80
     obs_type: str = "pixels_agent_pos"
     render_mode: str = "rgb_array"
+    observation_height: int = 480
+    observation_width: int = 480
 
     def __post_init__(self):
         if self.obs_type not in ("pixels", "pixels_agent_pos"):
@@ -402,6 +404,8 @@ class MetaworldEnvConfig(EnvConfig):
         return {
             "obs_type": self.obs_type,
             "render_mode": self.render_mode,
+            "observation_height": self.observation_height,
+            "observation_width": self.observation_width,
         }
 
     def sim_settings(self) -> dict[str, Any]:
