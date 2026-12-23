@@ -101,7 +101,7 @@ def _droid_batch(b: int, frames: int | None, pad_second: bool) -> dict:
         pad = torch.zeros(b, 32, dtype=torch.bool)
         if pad_second and b > 1:
             pad[1, -1] = True
-        batch["action_is_pad"] = pad
+        batch["pad.time.action"] = pad
     return batch
 
 
@@ -519,17 +519,17 @@ def test_frozen_warmup_constant_scheduler():
 def test_valid_windows_stay_on_batch_device(device):
     device = torch.device(device)
     batch = {
-        "action_is_pad": torch.tensor([[False, False], [False, True], [False, False]], device=device),
-        "observation.images.top_is_pad": torch.tensor([False, False, True], device=device),
-        "observation.state_is_pad": torch.zeros(3, 1, dtype=torch.bool),
+        "pad.time.action": torch.tensor([[False, False], [False, True], [False, False]], device=device),
+        "pad.time.observation.images.top": torch.tensor([False, False, True], device=device),
+        "pad.time.observation.state": torch.zeros(3, 1, dtype=torch.bool),
         "unrelated": torch.ones(3, dtype=torch.bool, device=device),
-        "wrong_dtype_is_pad": torch.ones(3, device=device),
-        "wrong_batch_is_pad": torch.ones(2, dtype=torch.bool, device=device),
+        "pad.time.wrong_dtype": torch.ones(3, device=device),
+        "pad.time.wrong_batch": torch.ones(2, dtype=torch.bool, device=device),
     }
     keep = Flux3Policy._valid_windows(batch, 3, device)
-    assert keep.device == batch["action_is_pad"].device and keep.tolist() == [True, False, False]
+    assert keep.device == batch["pad.time.action"].device and keep.tolist() == [True, False, False]
     keep = Flux3Policy._valid_windows({}, 3, device)
-    assert keep.device == batch["action_is_pad"].device and keep.tolist() == [True, True, True]
+    assert keep.device == batch["pad.time.action"].device and keep.tolist() == [True, True, True]
 
 
 @pytest.mark.parametrize(
@@ -565,7 +565,7 @@ def test_grouped_training_keeps_gradients_and_aggregates_metrics(fake_vae, monke
         "observation.images.top": torch.rand(4, cfg.window_frames, 3, 64, 96, device=device),
         OBS_STATE: torch.rand(4, 1, 6, device=device),
         ACTION: torch.rand(4, cfg.chunk_size, 6, device=device),
-        "action_is_pad": torch.tensor([False, False, False, True], device=device),
+        "pad.time.action": torch.tensor([False, False, False, True], device=device),
         "task": ["short", "long", "short", "padded"],
     }
     loss, metrics = policy(batch)
@@ -578,7 +578,7 @@ def test_grouped_training_keeps_gradients_and_aggregates_metrics(fake_vae, monke
     grads = [p.grad for p in policy.parameters() if p.grad is not None]
     assert grads and all(g.device.type == device and torch.isfinite(g).all() for g in grads)
     assert any(g.count_nonzero() for g in grads)
-    batch["action_is_pad"].fill_(True)
+    batch["pad.time.action"].fill_(True)
     zero, metrics = policy(batch)
     assert zero.device.type == device and zero.requires_grad and zero.item() == 0
     assert metrics == {"video_mse": 0.0, "action_mse": 0.0, "n_valid_windows": 0}
@@ -771,15 +771,20 @@ def test_compile_model_wraps_the_inference_dit_forward_only(fake_vae, monkeypatc
     assert eager._compiled_dit is None and len(compiled_fns) == 1  # flag off: torch.compile never called
 
 
-def test_save_load_round_trip_excludes_frozen_components(fake_vae, tmp_path):
+@pytest.mark.parametrize("sharded", [False, True])
+def test_save_load_round_trip_excludes_frozen_components(fake_vae, tmp_path, monkeypatch, sharded):
+    if sharded:
+        monkeypatch.setattr(Flux3Policy, "_max_shard_size", "1MB")
     cfg = droid_config()
     policy = Flux3Policy(cfg)
     with torch.no_grad():
         policy.dit.emb_in["action"].weight.fill_(1.25)
     policy.save_pretrained(tmp_path)
-    assert (tmp_path / "model.safetensors").exists()
-    with safe_open(tmp_path / "model.safetensors", framework="pt") as f:
-        keys = list(f.keys())
+    assert (tmp_path / "model.safetensors.index.json").exists() is sharded
+    keys = []
+    for file in Flux3Policy._resolve_weight_files(str(tmp_path)):
+        with safe_open(file, framework="pt") as f:
+            keys.extend(f.keys())
     assert keys and all(k.startswith("dit.") for k in keys)
     assert not any("video_vae" in k or "text_encoder" in k for k in keys)
     loaded = Flux3Policy.from_pretrained(tmp_path)

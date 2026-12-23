@@ -17,6 +17,7 @@ import json
 import logging
 import shutil
 import tempfile
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -61,13 +62,13 @@ def write_json(data: JsonLike, fpath: Path) -> None:
         temporary_path.replace(fpath)
 
 
-def write_video(video_path: str | Path, stacked_frames: list, fps: int) -> None:
+def write_video(video_path: str | Path, stacked_frames: list, fps: float) -> None:
     """Write a sequence of RGB frames to an MP4 video file using libx264.
 
     Args:
         video_path: Output file path.
         stacked_frames: List of HWC uint8 numpy arrays (RGB).
-        fps: Frames per second for the output video.
+        fps: Frames per second for the output video. It can be fractional, e.g. 2.5.
     """
     from .import_utils import require_package
 
@@ -87,7 +88,8 @@ def write_video(video_path: str | Path, stacked_frames: list, fps: int) -> None:
                 width,
                 height,
             )
-        stream = container.add_stream("libx264", rate=fps)
+        # PyAV takes an int or a Fraction as the rate, not a float.
+        stream = container.add_stream("libx264", rate=Fraction(fps).limit_denominator(1000))
         stream.width = width
         stream.height = height
         stream.pix_fmt = "yuv420p"

@@ -84,6 +84,7 @@ def test_busy_admission_releases_connected_hardware_before_propagating(remote_se
     robot = SimpleNamespace(
         name="test_position_robot",
         supports_position_hold=True,
+        supports_command_hold=False,
         action_features=features,
         observation_features=features,
         robot_type="test_position_robot",
@@ -101,7 +102,7 @@ def test_busy_admission_releases_connected_hardware_before_propagating(remote_se
     )
     monkeypatch.setattr("lerobot.rollout.context.RemoteClient.connect", lambda _: rejected)
     monkeypatch.setattr("lerobot.rollout.context.make_robot_from_config", lambda _: robot)
-    monkeypatch.setattr("lerobot.rollout.context.make_teleoperator_from_config", lambda _: teleop)
+    monkeypatch.setattr("lerobot.rollout.context.make_teleoperator_from_config", lambda _, **kwargs: teleop)
     monkeypatch.setattr("lerobot.rollout.configs.parser.get_path_arg", lambda _: None)
     cfg = RolloutConfig(
         robot=SimpleNamespace(type="test_position_robot"),
@@ -177,6 +178,7 @@ def test_remote_context_without_weights_dispatches_and_holds_fake_robot(remote_s
 
     class FakeRobot:
         supports_position_hold = True
+        supports_command_hold = False
         action_features = {f"joint_{index}.pos": float for index in range(3)}
         observation_features = action_features
         name = "fake_position_robot"
