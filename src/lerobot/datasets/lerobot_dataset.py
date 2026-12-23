@@ -514,8 +514,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
     @property
     def features(self) -> dict[str, dict]:
-        """Features of the samples, a shortcut for ``schema.features``."""
-        return self.schema.features
+        """Feature specification dict mapping feature names to their type/shape metadata."""
+        return self.meta.features
 
     @property
     def hf_dataset(self) -> datasets.Dataset:
@@ -608,7 +608,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
             return
         if self.writer is not None:
             self.writer.finalize()
-            self.schema = LeRobotDatasetSchema(self.meta, self.transforms)
         self._is_finalized = True
 
     # ── Core Dataset methods ──────────────────────────────────────────
@@ -928,7 +927,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._video_backend = video_backend if video_backend is not None else get_safe_default_video_backend()
         obj._return_uint8 = False
         obj._depth_output_unit = DEFAULT_DEPTH_UNIT
-        obj.schema = LeRobotDatasetSchema(obj.meta, obj.transforms)
         obj._batch_encoding_size = batch_encoding_size
         obj._encoder_threads = encoder_threads
         obj._storage_root = None
@@ -1063,7 +1061,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._storage_root = None
         obj.root = obj.meta.root
         obj.transforms = DatasetTransformPipeline()
-        obj.schema = LeRobotDatasetSchema(obj.meta, obj.transforms)
         obj.revision = obj.meta.revision
 
         # Reader is lazily created on first access (write-only mode)

@@ -309,7 +309,7 @@ The steps run in the given order, and each one uses the names that the previous 
 
 The default is `use_imagenet_stats` alone, which only matters for policies that normalize images with a mean and std, such as ACT and Diffusion Policy. Your list replaces the default, so repeat the step to keep it, and pass `[]` to use the statistics of the dataset.
 
-`dataset.meta` describes the stored files, and `dataset.schema` the features and statistics of the transformed samples:
+`dataset.meta` and `dataset.features` describe the stored files, and `dataset.schema` the features and statistics of the transformed samples:
 
 ```python
 from lerobot.datasets import LeRobotDataset
