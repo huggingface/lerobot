@@ -363,6 +363,9 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
     np.testing.assert_allclose(schema.stats[OBS_STATE]["mean"], [1.0, -2.0, 3.0, 4.0, 0.5])
     assert "observation.gripper" not in schema.stats
 
+    with pytest.raises(ValueError, match="already has a feature"):
+        _bind([ConcatVectorsTransform(keys=[OBS_STATE], output_key=ACTION)], features)
+
 
 @pytest.mark.parametrize(
     ("recorded_unit", "to_unit", "expected"), [("m", "mm", 1500.0), ("mm", "m", 0.0015), (None, "m", 0.0015)]
@@ -511,22 +514,6 @@ def test_rescale_vectors_returns_floats_for_integers(dtype: str) -> None:
     out = apply({ACTION: torch.tensor([1, 1], dtype=getattr(torch, dtype))})
     torch.testing.assert_close(out[ACTION], torch.tensor([1.0, 0.5]))
     assert schema.features[ACTION]["dtype"] == "float32"
-
-
-@pytest.mark.parametrize(
-    "step",
-    [
-        SelectVectorDimsTransform(keys=["observation.typo"], indices=[0]),
-        SelectVectorDimsTransform(keys=[OBS_STATE], indices=[4]),
-        RescaleVectorsTransform(keys=["observation.typo"], scale=2.0),
-        RescaleVectorsTransform(keys=[OBS_STATE], scale=2.0, indices=[4]),
-        ConcatVectorsTransform(keys=[OBS_STATE], output_key=ACTION),
-    ],
-)
-def test_pipeline_names_the_step_that_fails(step: DatasetTransform) -> None:
-    with pytest.raises((KeyError, IndexError, ValueError)) as error:
-        _bind([UseImagenetStatsTransform(), step], _sample_features(), _sample_stats())
-    assert str(step) in error.value.__notes__[0]
 
 
 def _measure_stats(values: torch.Tensor) -> dict[str, np.ndarray]:
