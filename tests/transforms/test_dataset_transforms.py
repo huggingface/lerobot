@@ -40,10 +40,6 @@ from lerobot.transforms import (
     ConvertDepthUnitTransform,
     DatasetTransform,
     DatasetTransformPipeline,
-    FillMissingFeatureLikeTransform,
-    FillMissingFeatureWithShapeTransform,
-    PadImageTransform,
-    PadVectorTransform,
     RenameFeaturesTransform,
     ResizeImageTransform,
     ScaleVectorTransform,
@@ -56,9 +52,6 @@ from lerobot.utils.constants import (
     DEFAULT_FEATURES,
     LANGUAGE_PERSISTENT,
     OBS_STATE,
-    PAD_DIM,
-    PAD_KEY,
-    PAD_SIZE,
     PAD_TIME,
 )
 
@@ -276,16 +269,12 @@ def check_transform(
         SelectFeaturesTransform(keys=[OBS_STATE, ACTION]),
         SliceVectorTransform(key=OBS_STATE, indices=[3, 0, -2]),
         ConcatVectorsTransform(keys=[OBS_STATE, "observation.gripper"], output_key="observation.full_state"),
-        PadVectorTransform(key=ACTION, size=6),
         ScaleVectorTransform(key=OBS_STATE, scale=[10.0, -2.0], indices=[0, 2]),
-        PadImageTransform(keys=["observation.images.top"], size=(24, 32)),
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bilinear"),
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="nearest"),
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
         ConvertDepthUnitTransform(keys=["observation.images.depth"], from_unit="m", to_unit="mm"),
         UseImagenetStatsTransform(),
-        FillMissingFeatureLikeTransform(key="observation.images.wrist", like="observation.images.top"),
-        FillMissingFeatureWithShapeTransform(key="observation.extra", shape=[5], dtype="float32"),
     ],
 )
 @pytest.mark.parametrize("chw_camera", [False, True])
@@ -299,7 +288,7 @@ def test_builtin_transforms_contract(
     _, out = check_transform(transform, sample, features, stats)
 
     # Image transforms preserve input dtype.
-    if isinstance(transform, (PadImageTransform, ResizeImageTransform)):
+    if isinstance(transform, ResizeImageTransform):
         expected_dtype = torch.uint8 if uint8_images else torch.float32
         assert out["observation.images.top"].dtype == expected_dtype
 
@@ -380,21 +369,10 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
     np.testing.assert_allclose(schema.stats[OBS_STATE]["mean"], [1.0, -2.0, 3.0, 4.0, 0.5])
     assert "observation.gripper" not in schema.stats
 
-    # Concatenating a filled feature marks its dims in pad.dim and drops incomplete stats.
-    filled, filled_pipe = _bind(
-        [
-            FillMissingFeatureWithShapeTransform(key="observation.extra", shape=[2], time_steps=3),
-            ConcatVectorsTransform(keys=[OBS_STATE, "observation.extra"], output_key=OBS_STATE),
-        ],
-        features,
-        stats,
-    )
-    filled_out = filled_pipe(sample)
-    assert filled_out[OBS_STATE].shape == (3, 6)
-    torch.testing.assert_close(
-        filled_out[f"{PAD_DIM}.{OBS_STATE}"], torch.tensor([False, False, False, False, True, True])
-    )
-    assert filled.stats is not None and OBS_STATE not in filled.stats
+    # The statistics of some dimensions do not describe the whole vector.
+    del stats["observation.gripper"]
+    schema, _ = _bind([tf], features, stats)
+    assert schema.stats is not None and OBS_STATE not in schema.stats
 
 
 def test_scale_vector_negative_scales_swap_bounds_and_scale_std_by_abs() -> None:
@@ -423,23 +401,6 @@ def test_scale_vector_negative_scales_swap_bounds_and_scale_std_by_abs() -> None
         ScaleVectorTransform(key=OBS_STATE, scale=[1.0, 2.0], indices=[0])
 
 
-def test_pad_image_marks_the_image_and_rejects_a_later_resize() -> None:
-    features = _sample_features(chw_camera=True)
-    sample = _sample_item(time_steps=2, uint8_images=True)
-
-    # Pad records original (H, W) in pad.size even on CHW camera features.
-    pad = PadImageTransform(keys=["observation.images.top"], size=(24, 32))
-    padded, pad_out = check_transform(pad, sample, features)
-    assert padded.features["observation.images.top"]["shape"] == (3, 24, 32)
-    torch.testing.assert_close(pad_out[f"{PAD_SIZE}.observation.images.top"], torch.tensor([16, 20]))
-    assert (pad_out["observation.images.top"][..., 16:, :] == 0).all()
-    assert (pad_out["observation.images.top"][..., :, 20:] == 0).all()
-
-    # Resize is rejected after pad_image so pad.size stays valid.
-    with pytest.raises(ValueError, match="before `pad_image`"):
-        _bind([pad, ResizeImageTransform(keys=["observation.images.top"], size=(12, 12))], features)
-
-
 @pytest.mark.parametrize(("from_unit", "to_unit", "expected"), [("m", "mm", 1500.0), ("mm", "m", 0.0015)])
 def test_convert_depth_unit_covers_frames_features_and_stats(from_unit, to_unit, expected) -> None:
     key = "observation.images.depth"
@@ -463,9 +424,10 @@ def test_convert_depth_unit_covers_frames_features_and_stats(from_unit, to_unit,
 def test_use_imagenet_stats_covers_rgb_cameras_only(chw_camera: bool) -> None:
     top, wrist, depth = (f"observation.images.{name}" for name in ("top", "wrist", "depth"))
     stats = {**_sample_stats(), depth: {"mean": np.array([[[1.2]]]), "std": np.array([[[0.3]]])}}
-    steps = [FillMissingFeatureLikeTransform(key=wrist, like=top), UseImagenetStatsTransform()]
+    features = _sample_features(chw_camera=chw_camera)
+    features[wrist] = features[top]  # a camera without statistics
 
-    schema, _ = _bind(steps, _sample_features(chw_camera=chw_camera), stats)
+    schema, _ = _bind([UseImagenetStatsTransform()], features, stats)
 
     assert schema.stats is not None
     for key in (top, wrist):
@@ -473,34 +435,6 @@ def test_use_imagenet_stats_covers_rgb_cameras_only(chw_camera: bool) -> None:
     assert schema.stats[top]["count"].item() == 100
     assert schema.stats[depth] == stats[depth]
     assert schema.stats[ACTION] == stats[ACTION]
-
-
-def test_fill_missing_transforms_and_pad_key_markers() -> None:
-    features = _sample_features()
-    sample = _sample_item(time_steps=3)
-
-    # Fill like a depth camera preserves depth info and emits pad.key + pad.time.
-    like_tf = FillMissingFeatureLikeTransform(
-        key="observation.images.depth_wrist", like="observation.images.depth"
-    )
-    filled, like_out = check_transform(like_tf, sample, features)
-    assert filled.features["observation.images.depth_wrist"]["info"] == {"is_depth_map": True}
-    assert like_out[f"{PAD_KEY}.observation.images.depth_wrist"].item() is True
-    assert (like_out["observation.images.depth_wrist"] == 0).all()
-
-    # Fill with shape on a (1,) scalar squeezes on exit and emits pad.time when time_steps is set.
-    shape_tf = FillMissingFeatureWithShapeTransform(
-        key="next.reward", shape=[1], dtype="float32", time_steps=3
-    )
-    _, shape_out = check_transform(shape_tf, sample, features)
-    assert shape_out["next.reward"].shape == (3,)
-    assert shape_out[f"{PAD_TIME}.next.reward"].shape == (3,)
-    assert shape_out[f"{PAD_KEY}.next.reward"].item() is True
-
-    # Existing key is left unchanged and gets no pad.key marker.
-    unchanged, noop_pipe = _bind([FillMissingFeatureWithShapeTransform(key=ACTION, shape=[9])], features)
-    assert unchanged.features[ACTION]["shape"] == (3,)
-    assert f"{PAD_KEY}.{ACTION}" not in noop_pipe(sample)
 
 
 @pytest.mark.parametrize(
@@ -521,14 +455,13 @@ def test_transformed_stats_with_normalizer_processor_step(mode: NormalizationMod
         [
             SliceVectorTransform(key=OBS_STATE, indices=[0, 2]),
             ScaleVectorTransform(key=OBS_STATE, scale=[-2.0, 0.5]),
-            PadVectorTransform(key=OBS_STATE, size=4),
         ],
         features,
         stats,
     )
     out = pipeline(sample)
 
-    policy_features = {OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(4,))}
+    policy_features = {OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(2,))}
     norm_map = {FeatureType.STATE: mode}
     normalizer = NormalizerProcessorStep(features=policy_features, norm_map=norm_map, stats=schema.stats)
     unnormalizer = UnnormalizerProcessorStep(features=policy_features, norm_map=norm_map, stats=schema.stats)
@@ -537,8 +470,14 @@ def test_transformed_stats_with_normalizer_processor_step(mode: NormalizationMod
     norm_batch = transition_to_batch(normalizer(batch_to_transition(batch)))
     unnorm_batch = transition_to_batch(unnormalizer(batch_to_transition(norm_batch)))
 
-    # Padded dimensions 2 and 3 must map 0.0 -> 0.0 in every normalization mode.
-    torch.testing.assert_close(norm_batch[OBS_STATE][0, 2:], torch.zeros(2), atol=1e-6, rtol=0)
+    # Transforming the samples and their statistics leaves the size of the normalized values unchanged.
+    raw_normalizer = NormalizerProcessorStep(
+        features={OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(4,))},
+        norm_map=norm_map,
+        stats=stats,
+    )
+    raw = transition_to_batch(raw_normalizer(batch_to_transition({OBS_STATE: sample[OBS_STATE][None]})))
+    torch.testing.assert_close(norm_batch[OBS_STATE], raw[OBS_STATE][:, [0, 2]] * torch.tensor([-1.0, 1.0]))
     torch.testing.assert_close(unnorm_batch[OBS_STATE], batch[OBS_STATE], atol=1e-5, rtol=1e-5)
 
 
@@ -550,54 +489,20 @@ def test_transforms_compose_and_leave_stored_stats_unchanged() -> None:
 
     schema, pipeline = _bind(
         [
-            PadVectorTransform(key=ACTION, size=5),
-            RenameFeaturesTransform(rename_map={ACTION: "action.padded"}),
+            SliceVectorTransform(key=ACTION, indices=[0, 1]),
+            RenameFeaturesTransform(rename_map={ACTION: "action.arm"}),
         ],
         features,
         stats,
     )
     out = pipeline(sample)
-    assert f"{PAD_DIM}.action.padded" in out
-    assert f"{PAD_DIM}.{ACTION}" not in out
-    torch.testing.assert_close(
-        out[f"{PAD_DIM}.action.padded"], torch.tensor([False, False, False, True, True])
-    )
+    assert ACTION not in out
+    torch.testing.assert_close(out["action.arm"], sample[ACTION][:2])
 
     # Mutating transformed stats never mutates raw stats.
     assert schema.stats is not None
-    schema.stats["action.padded"]["mean"][0] = 999.0
+    schema.stats["action.arm"]["mean"][0] = 999.0
     np.testing.assert_array_equal(stats[ACTION]["mean"], orig_mean)
-
-
-def test_noop_and_sliced_away_padding_suppresses_spurious_pad_markers() -> None:
-    features = _sample_features()
-    sample = _sample_item()
-
-    # No-op pad_vector emits no pad.dim marker.
-    _, noop_vec = _bind([PadVectorTransform(key=ACTION, size=3)], features)
-    assert f"{PAD_DIM}.{ACTION}" not in noop_vec(sample)
-
-    # Slicing away all padded dims suppresses pad.dim.
-    _, pad_then_slice = _bind(
-        [
-            PadVectorTransform(key=ACTION, size=5),
-            SliceVectorTransform(key=ACTION, indices=[0, 1, 2]),
-        ],
-        features,
-    )
-    assert f"{PAD_DIM}.{ACTION}" not in pad_then_slice(sample)
-
-    # No-op pad_image emits no pad.size marker and does not block a later resize.
-    _, noop_img_then_resize = _bind(
-        [
-            PadImageTransform(keys=["observation.images.top"], size=(16, 20)),
-            ResizeImageTransform(keys=["observation.images.top"], size=(8, 10)),
-        ],
-        features,
-    )
-    resized = noop_img_then_resize(sample)
-    assert f"{PAD_SIZE}.observation.images.top" not in resized
-    assert resized["observation.images.top"].shape == (3, 8, 10)
 
 
 def test_third_party_register_subclass_and_draccus_round_trip() -> None:

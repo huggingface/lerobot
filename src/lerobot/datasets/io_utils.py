@@ -30,7 +30,7 @@ from numpy.typing import DTypeLike
 from PIL import Image as PILImage
 from torchvision import transforms
 
-from lerobot.transforms import DatasetTransformPipeline, pad_markers
+from lerobot.transforms import DatasetTransformPipeline
 from lerobot.utils.constants import LANGUAGE_COLUMNS
 from lerobot.utils.io_utils import load_json, write_json
 from lerobot.utils.utils import SuppressProgressBars, flatten_dict, unflatten_dict
@@ -385,4 +385,4 @@ def apply_transforms(
     item = {**item, **{key: item[key].unsqueeze(-1) for key in _scalar_keys(stored_features) if key in item}}
     item = transforms(item)
     squeezed = {key: item[key].squeeze(-1) for key in _scalar_keys(returned_features) if key in item}
-    return {**item, **squeezed, **pad_markers(returned_features)}
+    return {**item, **squeezed}

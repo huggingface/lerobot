@@ -29,17 +29,14 @@ from lerobot.datasets.streaming_dataset import DEFAULT_STREAMING_SEED, Streaming
 from lerobot.policies import PI05Config
 from lerobot.transforms import (
     DatasetTransformPipeline,
-    FillMissingFeatureLikeTransform,
     ImageTransformsConfig,
-    PadImageTransform,
-    PadVectorTransform,
     RenameFeaturesTransform,
     ResizeImageTransform,
     ScaleVectorTransform,
     SliceVectorTransform,
     UseImagenetStatsTransform,
 )
-from lerobot.utils.constants import IMAGENET_STATS, PAD_DIM, PAD_KEY, PAD_SIZE, PAD_TIME
+from lerobot.utils.constants import IMAGENET_STATS, PAD_TIME
 from tests.fixtures.constants import DUMMY_REPO_ID
 
 pytestmark = pytest.mark.dataset
@@ -361,13 +358,12 @@ def test_single_dataset_uses_configured_transforms(tmp_path, lerobot_dataset_fac
         repo_id=DUMMY_REPO_ID,
         root=str(root),
         streaming=streaming,
-        transforms=[PadVectorTransform(key="state", size=8)],
+        transforms=[SliceVectorTransform(key="state", indices=[5, 0])],
     )
 
     dataset = factory._make_single_dataset(cfg, None, episodes=None, image_transforms=None)
     sample = next(iter(dataset)) if streaming else dataset[0]
-    assert dataset.schema.features["state"]["shape"] == sample["state"].shape == (8,)
-    assert sample["pad.dim.state"].tolist() == [False] * 6 + [True] * 2
+    assert dataset.schema.features["state"]["shape"] == sample["state"].shape == (2,)
 
 
 def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
@@ -392,10 +388,7 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
         ),
         SliceVectorTransform(key="observation.state", indices=[0, 2, 4]),
         ScaleVectorTransform(key="observation.state", scale=[-2.0, 1.0, 0.5]),
-        PadVectorTransform(key="observation.state", size=5),
         ResizeImageTransform(keys=["observation.images.main"], size=(32, 48)),
-        PadImageTransform(keys=["observation.images.main"], size=(40, 64)),
-        FillMissingFeatureLikeTransform(key="observation.images.aux", like="observation.images.wrist"),
         UseImagenetStatsTransform(),
     ]
 
@@ -446,42 +439,32 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
 
     # The schema describes the transformed samples.
     assert "observation.state" in train_dataset.schema.features
-    assert train_dataset.schema.features["observation.state"]["shape"] == (5,)
-    assert train_dataset.schema.features["observation.images.main"]["shape"] == (40, 64, 3)
+    assert train_dataset.schema.features["observation.state"]["shape"] == (3,)
+    assert train_dataset.schema.features["observation.images.main"]["shape"] == (32, 48, 3)
     assert set(train_dataset.schema.camera_keys) == {
         "observation.images.main",
         "observation.images.wrist",
-        "observation.images.aux",
     }
     assert train_dataset.schema.depth_keys == []
     assert train_dataset.schema.has_language_columns is False
     assert train_dataset.schema.stats is not None
-    assert train_dataset.schema.stats["observation.state"]["mean"].shape == (5,)
-    np.testing.assert_allclose(train_dataset.schema.stats["observation.state"]["mean"][3:], [0.0, 0.0])
-    np.testing.assert_allclose(train_dataset.schema.stats["observation.state"]["std"][3:], [1.0, 1.0])
-    # The last step covers the renamed and the filled cameras.
+    assert train_dataset.schema.stats["observation.state"]["mean"].shape == (3,)
+    # The last step covers the renamed cameras.
     for key in train_dataset.schema.camera_keys:
         torch.testing.assert_close(
             train_dataset.schema.stats[key]["mean"], torch.tensor(IMAGENET_STATS["mean"], dtype=torch.float32)
         )
 
-    # __getitem__ and __getitems__ produce identical transformed samples and pad markers.
+    # __getitem__ and __getitems__ produce identical transformed samples.
     single = train_dataset[0]
     batched = train_dataset.__getitems__([0, 1])
-    assert single["observation.state"].shape == (2, 5)
+    assert single["observation.state"].shape == (2, 3)
     assert single["action"].shape == (2, 6)
-    assert single["observation.images.main"].shape == (2, 3, 40, 64)
+    assert single["observation.images.main"].shape == (2, 3, 32, 48)
     assert single["pad.time.observation.state"].tolist() == [True, False]
     assert single["pad.time.observation.images.main"].tolist() == [True, False]
     assert "pad.time.state" not in single and "pad.time.laptop" not in single
-    assert single["observation.images.aux"].shape == single["observation.images.wrist"].shape
-    assert (single["observation.images.aux"] == 0).all()
     assert f"{PAD_TIME}.action" in single
-    torch.testing.assert_close(
-        single[f"{PAD_DIM}.observation.state"], torch.tensor([False, False, False, True, True])
-    )
-    torch.testing.assert_close(single[f"{PAD_SIZE}.observation.images.main"], torch.tensor([32, 48]))
-    assert single[f"{PAD_KEY}.observation.images.aux"].item() is True
     for key in single:
         if isinstance(single[key], torch.Tensor):
             assert torch.equal(single[key], batched[0][key])
@@ -494,7 +477,7 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
         transforms=DatasetTransformPipeline(transforms),
     )
     windowed_sample = windowed[0]
-    assert windowed_sample["observation.state"].shape == (2, 5)
+    assert windowed_sample["observation.state"].shape == (2, 3)
     assert f"{PAD_TIME}.observation.state" in windowed_sample
 
     # Spawn DataLoader pickling works with transforms enabled.
@@ -505,12 +488,9 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
         multiprocessing_context="spawn",
     )
     batch = next(iter(loader))
-    assert batch["observation.state"].shape == (2, 2, 5)
+    assert batch["observation.state"].shape == (2, 2, 3)
     assert batch["action"].shape == (2, 2, 6)
-    assert batch["observation.images.main"].shape == (2, 2, 3, 40, 64)
-    assert batch[f"{PAD_DIM}.observation.state"].shape == (2, 5)
-    assert batch[f"{PAD_SIZE}.observation.images.main"].shape == (2, 2)
-    assert batch[f"{PAD_KEY}.observation.images.aux"].shape == (2,)
+    assert batch["observation.images.main"].shape == (2, 2, 3, 32, 48)
 
     for write_params in ({"batch_encoding_size": 2}, {"streaming_encoding": True}):
         with pytest.raises(ValueError, match="only supported when reading"):
@@ -574,7 +554,7 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
             rename_map={"laptop": "observation.images.main", "state": "observation.state"}
         ),
         ResizeImageTransform(keys=["observation.images.main"], size=(20, 30)),
-        PadVectorTransform(key="observation.state", size=8),
+        SliceVectorTransform(key="observation.state", indices=[5, 0]),
     ]
     dataset = StreamingLeRobotDataset(
         DUMMY_REPO_ID,
@@ -591,7 +571,7 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
     assert "observation.images.main" in dataset.schema.camera_keys
     assert dataset.schema.features["observation.images.main"]["shape"] == (20, 30, 3)
     assert dataset.schema.stats is not None and dataset.schema.stats["observation.state"]["mean"].shape == (
-        8,
+        2,
     )
     assert dataset.meta.stats["state"]["mean"].shape == (6,)
 
@@ -599,7 +579,6 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
         sample = next(iter(dataset))
         img = sample["observation.images.main"]
         state = sample["observation.state"]
-        pad_dim = sample[f"{PAD_DIM}.observation.state"]
     else:
         loader = torch.utils.data.DataLoader(
             dataset,
@@ -610,10 +589,8 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
         batch = next(iter(loader))
         img = batch["observation.images.main"][0]
         state = batch["observation.state"][0]
-        pad_dim = batch[f"{PAD_DIM}.observation.state"][0]
 
     assert img.shape == (3, 20, 30)
     # _FillValueImageTransform wrote 0.5 on raw "laptop" before RenameFeaturesTransform + ResizeImageTransform.
     torch.testing.assert_close(img, torch.full((3, 20, 30), 0.5))
-    assert state.shape == (8,)
-    torch.testing.assert_close(pad_dim, torch.tensor([False, False, False, False, False, False, True, True]))
+    assert state.shape == (2,)
