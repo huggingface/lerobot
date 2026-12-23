@@ -509,11 +509,12 @@ A backend is a module exposing two names:
 - `DATASET_READER` — a class implementing
   [`BaseDatasetReader`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/datasets/dataset_reader.py),
   constructed with the keyword arguments `meta`, `root`, `episodes`, `delta_timestamps`,
-  `image_transforms`, `tolerance_s`, `revision`, `return_uint8`, `depth_output_unit` and `token`.
+  `image_transforms`, `tolerance_s`, `revision`, `return_uint8` and `token`.
   It must also accept `video_decoder_cache_size` when the caller sets it, and `storage_options`
   when the caller supplies a nonempty dictionary of connection settings (such as credentials or
   an endpoint).
-  It must be picklable, so `DataLoader` workers can reopen their own connections.
+  It returns depth maps in the unit recorded in `meta/info.json` (`depth_unit`), millimetres when it is
+  missing, and must be picklable, so `DataLoader` workers can reopen their own connections.
 - `localize_root(repo_id, root, revision, token=..., force_cache_sync=..., storage_options=...)` — materializes
   `meta/` locally for an object-store root and returns the directory holding it. Raise
   `FileNotFoundError` if the root is not yours, or `ImportError` if your optional dependencies

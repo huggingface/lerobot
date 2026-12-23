@@ -581,6 +581,48 @@ class CropImageTransform(DatasetTransform):
         return features
 
 
+@DatasetTransform.register_subclass("convert_depth_unit")
+@dataclass
+class ConvertDepthUnitTransform(DatasetTransform):
+    """Convert depth features and their statistics between metres (``"m"``) and millimetres (``"mm"``)."""
+
+    keys: list[str]
+    from_unit: str
+    to_unit: str
+
+    def __post_init__(self) -> None:
+        if {self.from_unit, self.to_unit} != {"m", "mm"}:
+            raise ValueError(
+                f"convert_depth_unit converts between 'm' and 'mm', got {self.from_unit!r} to {self.to_unit!r}."
+            )
+
+    def _convert(self, depth: Any) -> Any:
+        return depth * 1000.0 if self.to_unit == "mm" else depth / 1000.0
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        return {**item, **{key: self._convert(item[key]) for key in self.keys}}
+
+    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        features = dict(features)
+        for key in self.keys:
+            info = features[key].get("info") or {}
+            unit = info.get("depth_unit") or self.from_unit
+            if unit != self.from_unit:
+                raise ValueError(f"Depth feature {key!r} is in {unit!r}, not in {self.from_unit!r}.")
+            features[key] = {**features[key], "info": {**info, "depth_unit": self.to_unit}}
+        return features
+
+    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        stats = dict(stats)
+        for key in self.keys:
+            if key in stats:
+                stats[key] = {
+                    name: value if name == "count" else self._convert(value)
+                    for name, value in stats[key].items()
+                }
+        return stats
+
+
 @DatasetTransform.register_subclass("fill_missing_feature_like")
 @dataclass
 class FillMissingFeatureLikeTransform(DatasetTransform):

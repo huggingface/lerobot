@@ -18,7 +18,12 @@ import math
 from typing import TYPE_CHECKING, cast
 
 from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
-from lerobot.transforms import DatasetTransformPipeline, ImageTransforms
+from lerobot.transforms import (
+    ConvertDepthUnitTransform,
+    DatasetTransform,
+    DatasetTransformPipeline,
+    ImageTransforms,
+)
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
@@ -143,9 +148,43 @@ def _load_metadata(dataset_cfg: DatasetConfig) -> LeRobotDatasetMetadata:
     return ds_meta
 
 
+def resolve_transforms(
+    dataset_cfg: DatasetConfig, ds_meta: LeRobotDatasetMetadata
+) -> DatasetTransformPipeline:
+    """Build the transform pipeline of one dataset.
+
+    The depth cameras recorded in another unit than `depth_output_unit` are converted first, then the
+    configured `transforms` run.
+
+    Args:
+        dataset_cfg (`DatasetConfig`):
+            Dataset configuration that supplies `transforms` and `depth_output_unit`.
+        ds_meta (`LeRobotDatasetMetadata`):
+            Metadata of the stored dataset.
+
+    Returns:
+        `DatasetTransformPipeline`: The steps applied to each sample, its features and its statistics.
+    """
+    steps: list[DatasetTransform] = []
+    for key in ds_meta.depth_keys:
+        unit = (ds_meta.features[key].get("info") or {}).get("depth_unit")
+        if unit is None:
+            logger.warning(
+                f"Depth feature {key!r} has no 'depth_unit' in its info (meta/info.json). Its frames and "
+                f"stats are not converted to {dataset_cfg.depth_output_unit!r}."
+            )
+        elif unit != dataset_cfg.depth_output_unit:
+            steps.append(
+                ConvertDepthUnitTransform([key], from_unit=unit, to_unit=dataset_cfg.depth_output_unit)
+            )
+    steps.extend(dataset_cfg.transforms)
+    return DatasetTransformPipeline(steps)
+
+
 def _make_single_dataset(
     dataset_cfg: DatasetConfig,
     delta_timestamps: dict[str, list[float]] | None,
+    transforms: DatasetTransformPipeline,
     *,
     episodes: list[int] | None,
     image_transforms: ImageTransforms | None,
@@ -153,7 +192,6 @@ def _make_single_dataset(
     num_workers: int = 0,
 ) -> LeRobotDataset | StreamingLeRobotDataset:
     """Build a map-style or streaming dataset from `dataset_cfg`."""
-    transforms = DatasetTransformPipeline(dataset_cfg.transforms)
     dataset: LeRobotDataset | StreamingLeRobotDataset
     if not dataset_cfg.streaming:
         dataset = LeRobotDataset(
@@ -165,7 +203,6 @@ def _make_single_dataset(
             revision=dataset_cfg.revision,
             video_backend=dataset_cfg.video_backend,
             return_uint8=True,
-            depth_output_unit=dataset_cfg.depth_output_unit,
             tolerance_s=dataset_cfg.tolerance_s,
             transforms=transforms,
             repo_type=dataset_cfg.repo_type,
@@ -189,7 +226,6 @@ def _make_single_dataset(
             max_num_shards=max(1, num_workers),
             tolerance_s=dataset_cfg.tolerance_s,
             return_uint8=True,
-            depth_output_unit=dataset_cfg.depth_output_unit,
             video_backend=dataset_cfg.video_backend,
             episode_pool_size=dataset_cfg.streaming_episode_pool_size,
             sampling_strategy=dataset_cfg.streaming_sampling_strategy,
@@ -223,6 +259,7 @@ def make_train_eval_datasets(
     dataset_cfg = cfg.dataset
     ds_meta = _load_metadata(dataset_cfg)
     delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, ds_meta)
+    transforms = resolve_transforms(dataset_cfg, ds_meta)
     episodes = resolve_episode_indices(
         dataset_cfg.episodes, ds_meta.total_episodes, dataset_cfg.exclude_episodes
     )
@@ -239,6 +276,7 @@ def make_train_eval_datasets(
     train_dataset = _make_single_dataset(
         dataset_cfg,
         delta_timestamps,
+        transforms,
         episodes=train_episodes,
         image_transforms=train_image_transforms,
         seed=seed,
@@ -254,6 +292,7 @@ def make_train_eval_datasets(
     eval_dataset = _make_single_dataset(
         dataset_cfg,
         delta_timestamps,
+        transforms,
         episodes=eval_episodes,
         image_transforms=None,
     )

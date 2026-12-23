@@ -1892,7 +1892,7 @@ def recompute_stats(
 
     write_stats(new_stats, dataset.root)
     dataset.meta.stats = new_stats
-    dataset.schema = LeRobotDatasetSchema(dataset.meta, dataset.transforms, dataset._depth_output_unit)
+    dataset.schema = LeRobotDatasetSchema(dataset.meta, dataset.transforms)
 
     logger.info("Stats recomputed successfully")
     return dataset

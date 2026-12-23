@@ -97,7 +97,7 @@ import torch
 import torch.utils.data
 import tqdm
 
-from lerobot.configs import DEPTH_MILLIMETER_UNIT
+from lerobot.configs import DEFAULT_DEPTH_UNIT, DEPTH_MILLIMETER_UNIT
 from lerobot.datasets import LeRobotDataset, load_episode_scores
 from lerobot.utils.constants import ACTION, DONE, OBS_STATE, REWARD, SUCCESS, TASK
 from lerobot.utils.utils import init_logging
@@ -278,13 +278,13 @@ def visualize_dataset(
 
     logging.info("Logging to Rerun")
 
-    # Depth frames and stats are dequantized to the dataset's depth_output_unit on load.
-    depth_meter = 1000.0 if dataset.depth_output_unit == DEPTH_MILLIMETER_UNIT else 1.0
-
     # Use the dataset's q01/q99 depth statistics for robust depth range bounds
     schema = dataset.schema
+    depth_meters = {}
     depth_ranges = {}
     for key in schema.depth_keys:
+        unit = (schema.features[key].get("info") or {}).get("depth_unit") or DEFAULT_DEPTH_UNIT
+        depth_meters[key] = 1000.0 if unit == DEPTH_MILLIMETER_UNIT else 1.0
         stats = (schema.stats or {}).get(key)
         if not stats:
             continue
@@ -309,7 +309,7 @@ def visualize_dataset(
                     depth = to_hwc_float32_numpy(batch[key][i])
                     depth_entity = rr.DepthImage(
                         depth,
-                        meter=depth_meter,
+                        meter=depth_meters[key],
                         colormap=rr.components.Colormap.Viridis,
                         depth_range=depth_ranges.get(key),
                     )

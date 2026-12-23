@@ -91,6 +91,7 @@ def test_factory_wires_production_streaming_settings(
 
     monkeypatch.setattr(factory, "load_dataset_metadata", load_metadata)
     monkeypatch.setattr(factory, "resolve_delta_timestamps", lambda *args, **kwargs: {"action": [0.0]})
+    monkeypatch.setattr(factory, "resolve_transforms", lambda *args: DatasetTransformPipeline())
     monkeypatch.setattr(factory, "StreamingLeRobotDataset", DummyStreamingDataset)
     dataset_config = DatasetConfig(
         repo_id="owner/dataset",
@@ -187,6 +188,7 @@ def test_factory_passes_train_seed_to_streaming_dataset(
         lambda *args, **kwargs: SimpleNamespace(storage_format="lerobot", total_episodes=1),
     )
     monkeypatch.setattr(factory, "resolve_delta_timestamps", lambda *args, **kwargs: None)
+    monkeypatch.setattr(factory, "resolve_transforms", lambda *args: DatasetTransformPipeline())
     monkeypatch.setattr(factory, "StreamingLeRobotDataset", DummyStreamingDataset)
 
     _, eval_dataset = factory.make_train_eval_datasets(_streaming_cfg(None, cfg_seed))
@@ -363,7 +365,8 @@ def test_single_dataset_uses_configured_transforms(tmp_path, lerobot_dataset_fac
         transforms=[PadVectorTransform(key="state", size=8)],
     )
 
-    dataset = factory._make_single_dataset(cfg, None, episodes=None, image_transforms=None)
+    transforms = DatasetTransformPipeline(cfg.transforms)
+    dataset = factory._make_single_dataset(cfg, None, transforms, episodes=None, image_transforms=None)
     sample = next(iter(dataset)) if streaming else dataset[0]
     assert dataset.schema.features["state"]["shape"] == sample["state"].shape == (8,)
     assert sample["pad.dim.state"].tolist() == [False] * 6 + [True] * 2

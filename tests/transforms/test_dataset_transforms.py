@@ -37,6 +37,7 @@ from lerobot.processor import NormalizerProcessorStep, UnnormalizerProcessorStep
 from lerobot.processor.converters import batch_to_transition, transition_to_batch
 from lerobot.transforms import (
     ConcatVectorsTransform,
+    ConvertDepthUnitTransform,
     CropImageTransform,
     DatasetTransform,
     DatasetTransformPipeline,
@@ -282,6 +283,7 @@ def check_transform(
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="nearest"),
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
         CropImageTransform(keys=["observation.images.top"], top=2, left=4, height=10, width=12),
+        ConvertDepthUnitTransform(keys=["observation.images.depth"], from_unit="m", to_unit="mm"),
         FillMissingFeatureLikeTransform(key="observation.images.wrist", like="observation.images.top"),
         FillMissingFeatureWithShapeTransform(key="observation.extra", shape=[5], dtype="float32"),
     ],
@@ -452,6 +454,25 @@ def test_image_transforms_pad_resize_crop_and_ordering_guards() -> None:
             [pad, CropImageTransform(keys=["observation.images.top"], top=0, left=0, height=8, width=8)],
             features,
         )
+
+
+@pytest.mark.parametrize(("from_unit", "to_unit", "expected"), [("m", "mm", 1500.0), ("mm", "m", 0.0015)])
+def test_convert_depth_unit_covers_frames_features_and_stats(from_unit, to_unit, expected) -> None:
+    key = "observation.images.depth"
+    features = {key: {"dtype": "image", "shape": (1, 1, 1), "names": None}}
+    features[key]["info"] = {"is_depth_map": True, "depth_unit": from_unit}
+    stats = {key: {"mean": np.array([1.5]), "count": np.array([4])}}
+    transform = ConvertDepthUnitTransform(keys=[key], from_unit=from_unit, to_unit=to_unit)
+
+    schema, apply = _bind([transform], features, stats)
+
+    assert apply({key: torch.full((1, 1, 1), 1.5)})[key].item() == pytest.approx(expected)
+    assert schema.features[key]["info"] == {"is_depth_map": True, "depth_unit": to_unit}
+    assert schema.stats is not None
+    assert schema.stats[key]["mean"].item() == pytest.approx(expected)
+    assert schema.stats[key]["count"].item() == 4
+    with pytest.raises(ValueError, match="not in"):
+        _bind([transform, transform], features)
 
 
 def test_fill_missing_transforms_and_pad_key_markers() -> None:
