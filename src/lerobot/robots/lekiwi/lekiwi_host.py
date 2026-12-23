@@ -69,7 +69,7 @@ def main(cfg: LeKiwiServerConfig) -> None:
     logging.info("Starting HostAgent")
     host = LeKiwiHost(cfg.host)
 
-    last_cmd_time = time.time()
+    last_cmd_time = time.perf_counter()
     watchdog_active = False
     logging.info("Waiting for commands...")
     try:
@@ -77,12 +77,12 @@ def main(cfg: LeKiwiServerConfig) -> None:
         start = time.perf_counter()
         duration = 0.0
         while duration < host.connection_time_s:
-            loop_start_time = time.time()
+            loop_start_time = time.perf_counter()
             try:
                 msg = host.zmq_cmd_socket.recv_string(zmq.NOBLOCK)
                 data = dict(json.loads(msg))
                 _action_sent = robot.send_action(data)
-                last_cmd_time = time.time()
+                last_cmd_time = time.perf_counter()
                 watchdog_active = False
             except zmq.Again:
                 if not watchdog_active:
@@ -90,7 +90,7 @@ def main(cfg: LeKiwiServerConfig) -> None:
             except Exception as e:
                 logging.error("Message fetching failed: %s", e)
 
-            now = time.time()
+            now = time.perf_counter()
             if (now - last_cmd_time > host.watchdog_timeout_ms / 1000) and not watchdog_active:
                 logging.warning(
                     f"Command not received for more than {host.watchdog_timeout_ms} milliseconds. Stopping the base."
@@ -121,7 +121,7 @@ def main(cfg: LeKiwiServerConfig) -> None:
                 logging.info("Dropping observation, no client connected")
 
             # Ensure a short sleep to avoid overloading the CPU.
-            elapsed = time.time() - loop_start_time
+            elapsed = time.perf_counter() - loop_start_time
 
             time.sleep(max(1 / host.max_loop_freq_hz - elapsed, 0))
             duration = time.perf_counter() - start

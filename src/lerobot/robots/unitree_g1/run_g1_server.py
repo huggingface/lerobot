@@ -113,7 +113,7 @@ def state_forward_loop(
         if msg is None:
             continue
 
-        now = time.time()
+        now = time.perf_counter()
         # optional downsampling (if robot dds rate > state_period)
         if now - last_state_time >= state_period:
             # Convert to dict and serialize with JSON
