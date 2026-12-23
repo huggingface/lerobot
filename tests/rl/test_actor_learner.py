@@ -16,15 +16,14 @@
 
 import socket
 import threading
-import time
+from queue import Queue
+from threading import Event
 
 import pytest
 import torch
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 pytest.importorskip("grpc")
-
-from torch.multiprocessing import Event, Queue
 
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.gaussian_actor.configuration_gaussian_actor import GaussianActorConfig
@@ -136,23 +135,17 @@ def test_end_to_end_transitions_flow(cfg):
 
     input_transitions = create_test_transitions(count=5)
 
-    push_transitions_to_transport_queue(input_transitions, transitions_actor_queue)
-
-    # Wait for learner to start
-    time.sleep(0.1)
-
-    shutdown_event.set()
-
-    # Wait for learner to receive transitions
-    learner_thread.join()
-    send_transitions_thread.join()
-    channel.close()
-
-    received_transitions = []
-    while not transitions_learner_queue.empty():
-        received_transitions.extend(bytes_to_transitions(transitions_learner_queue.get()))
+    try:
+        push_transitions_to_transport_queue(input_transitions, transitions_actor_queue)
+        received_transitions = bytes_to_transitions(transitions_learner_queue.get(timeout=5))
+    finally:
+        shutdown_event.set()
+        learner_thread.join()
+        send_transitions_thread.join()
+        channel.close()
 
     assert len(received_transitions) == len(input_transitions)
+    assert transitions_learner_queue.empty()
     for i, transition in enumerate(received_transitions):
         assert_transitions_equal(transition, input_transitions[i])
 
@@ -203,24 +196,20 @@ def test_end_to_end_interactions_flow(cfg):
 
     # Create and push test interactions to the actor's queue
     input_interactions = create_test_interactions(count=5)
-    for interaction in input_interactions:
-        interactions_actor_queue.put(python_object_to_bytes(interaction))
-
-    # Wait for the communication to happen
-    time.sleep(0.1)
-
-    # Signal shutdown and wait for threads to complete
-    shutdown_event.set()
-    learner_thread.join()
-    send_interactions_thread.join()
-    channel.close()
-
-    # Verify that the learner received the interactions
-    received_interactions = []
-    while not interactions_learner_queue.empty():
-        received_interactions.append(bytes_to_python_object(interactions_learner_queue.get()))
+    try:
+        for interaction in input_interactions:
+            interactions_actor_queue.put(python_object_to_bytes(interaction))
+        received_interactions = [
+            bytes_to_python_object(interactions_learner_queue.get(timeout=5)) for _ in input_interactions
+        ]
+    finally:
+        shutdown_event.set()
+        learner_thread.join()
+        send_interactions_thread.join()
+        channel.close()
 
     assert len(received_interactions) == len(input_interactions)
+    assert interactions_learner_queue.empty()
 
     # Sort by a unique key to handle potential reordering in queues
     received_interactions.sort(key=lambda x: x["step"])
@@ -285,20 +274,14 @@ def test_end_to_end_parameters_flow(cfg, data_size):
         # CHUNK_SIZE is 2MB, so this tensor (4MB) will force chunking
         input_params = {"large_layer.weight": torch.randn(1024, 1024)}
 
-    # Simulate learner having new parameters to send
-    parameters_learner_queue.put(state_to_bytes(input_params))
-
-    # Wait for the actor to receive the parameters
-    time.sleep(0.1)
-
-    # Signal shutdown and wait for threads to complete
-    shutdown_event.set()
-    learner_thread.join()
-    receive_params_thread.join()
-    channel.close()
-
-    # Verify that the actor received the parameters correctly
-    received_params = bytes_to_state_dict(parameters_actor_queue.get())
+    try:
+        parameters_learner_queue.put(state_to_bytes(input_params))
+        received_params = bytes_to_state_dict(parameters_actor_queue.get(timeout=5))
+    finally:
+        shutdown_event.set()
+        learner_thread.join()
+        receive_params_thread.join()
+        channel.close()
 
     assert received_params.keys() == input_params.keys()
     for key in input_params:

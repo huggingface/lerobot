@@ -15,8 +15,9 @@
 # limitations under the License.
 
 import io
-from multiprocessing import Event, Queue
 from pickle import UnpicklingError
+from queue import Queue
+from threading import Event
 
 import pytest
 import torch
@@ -153,7 +154,7 @@ def test_receive_bytes_in_chunks_single_chunk():
 
     receive_bytes_in_chunks(iter(chunks), queue, shutdown_event)
 
-    assert queue.get(timeout=0.01) == data
+    assert queue.get_nowait() == data
     assert queue.empty()
 
 
@@ -195,7 +196,7 @@ def test_receive_bytes_in_chunks_multiple_chunks():
 
     receive_bytes_in_chunks(iter(chunks), queue, shutdown_event)
 
-    assert queue.get(timeout=0.01) == b"First Middle Last"
+    assert queue.get_nowait() == b"First Middle Last"
     assert queue.empty()
 
 
@@ -229,9 +230,9 @@ def test_receive_bytes_in_chunks_multiple_messages():
     receive_bytes_in_chunks(iter(chunks), queue, shutdown_event)
 
     # Should have three messages in queue
-    assert queue.get(timeout=0.01) == b"Message1"
-    assert queue.get(timeout=0.01) == b"Start2 Middle2 End2"
-    assert queue.get(timeout=0.01) == b"Message3"
+    assert queue.get_nowait() == b"Message1"
+    assert queue.get_nowait() == b"Start2 Middle2 End2"
+    assert queue.get_nowait() == b"Message3"
     assert queue.empty()
 
 
@@ -298,7 +299,7 @@ def test_receive_bytes_in_chunks_missing_begin():
     receive_bytes_in_chunks(iter(chunks), queue, shutdown_event)
 
     # The implementation continues from where it is, so we should get partial data
-    assert queue.get(timeout=0.01) == b"MiddleEnd"
+    assert queue.get_nowait() == b"MiddleEnd"
     assert queue.empty()
 
 
