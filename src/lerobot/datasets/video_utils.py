@@ -47,9 +47,10 @@ from lerobot.configs import (
     depth_encoder_defaults,
     rgb_encoder_defaults,
 )
+from lerobot.utils.constants import MM_PER_METRE
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
-from .depth_utils import MM_PER_METRE, dequantize_depth, quantize_depth
+from .depth_utils import dequantize_depth, quantize_depth
 from .pyav_utils import get_pix_fmt_channels
 
 if TYPE_CHECKING:
