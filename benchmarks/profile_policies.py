@@ -343,9 +343,7 @@ def main(cfg: ProfileConfig) -> None:
         dataset, _ = make_train_eval_datasets(cfg)
         schema = dataset.schema
         prepare_policy_config(cfg, dataset)
-        policy = make_policy(
-            cfg.policy, dataset_schema=schema, dataset_meta=dataset.meta, rename_map=cfg.rename_map
-        )
+        policy = make_policy(cfg.policy, ds_schema=schema, ds_meta=dataset.meta, rename_map=cfg.rename_map)
         cfg.save_pretrained(cfg.output_dir)
         saved = json.loads((cfg.output_dir / "train_config.json").read_text())
         row["configuration"] = {key: saved.get(key) for key in ("policy", "optimizer", "accelerator")}
