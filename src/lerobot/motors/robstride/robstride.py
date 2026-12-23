@@ -304,7 +304,11 @@ class RobstrideMotorsBus(MotorsBusBase):
         if missing_motors or faulted_motors:
             details = []
             if missing_motors:
-                details.append(f"did not respond: {missing_motors}")
+                details.append(
+                    f"did not respond: {missing_motors} (check power, wiring, bitrate and motor IDs; this bus "
+                    "only speaks the MIT protocol, so a motor still in Robstride's private protocol stays "
+                    "silent until it is switched to MIT mode and power-cycled)"
+                )
             if faulted_motors:
                 details.append(f"reported fault: {faulted_motors}")
             raise ConnectionError("Handshake failed. " + "; ".join(details))
