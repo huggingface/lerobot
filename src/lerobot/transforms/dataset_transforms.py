@@ -165,31 +165,32 @@ class SelectFeaturesTransform(DatasetTransform):
         return self._select(features), self._select(stats)
 
 
-@DatasetTransform.register_subclass("slice_vector")
+@DatasetTransform.register_subclass("select_vector_dims")
 @dataclass
-class SliceVectorTransform(DatasetTransform):
-    """Keep the dimensions ``indices`` of a vector feature, in the given order."""
+class SelectVectorDimsTransform(DatasetTransform):
+    """Keep the dimensions ``indices`` of vector features, in the given order."""
 
-    key: str
+    keys: list[str]
     indices: list[int]
 
-    def _slice(self, value: torch.Tensor) -> torch.Tensor:
+    def _select(self, value: torch.Tensor) -> torch.Tensor:
         return value[..., self.indices]
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        return {**item, self.key: self._slice(item[self.key])}
+        return {**item, **{key: self._select(item[key]) for key in self.keys}}
 
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict]
     ) -> tuple[dict[str, dict], dict[str, dict]]:
-        feature = features[self.key]
-        names = _dim_names(feature)
-        sliced = {
-            **feature,
-            "shape": (*feature["shape"][:-1], len(self.indices)),
-            "names": names and [names[i] for i in self.indices],
-        }
-        return {**features, self.key: sliced}, map_stats(stats, [self.key], self._slice)
+        features = dict(features)
+        for key in self.keys:
+            names = _dim_names(features[key])
+            features[key] = {
+                **features[key],
+                "shape": (*features[key]["shape"][:-1], len(self.indices)),
+                "names": names and [names[i] for i in self.indices],
+            }
+        return features, map_stats(stats, self.keys, self._select)
 
 
 @DatasetTransform.register_subclass("concat_vectors")
@@ -273,10 +274,10 @@ class RescaleVectorsTransform(DatasetTransform):
         return features, map_stats(stats, self.keys, self._rescale)
 
 
-@DatasetTransform.register_subclass("resize_image")
+@DatasetTransform.register_subclass("resize_images")
 @dataclass
-class ResizeImageTransform(DatasetTransform):
-    """Resize camera features to ``size`` = (height, width)."""
+class ResizeImagesTransform(DatasetTransform):
+    """Resize cameras to ``size`` = (height, width)."""
 
     keys: list[str]
     size: tuple[int, int]
