@@ -106,23 +106,12 @@ def map_stats(
     return stats
 
 
-def _feature_key(key: str) -> str:
-    """Return the feature name that ``key`` belongs to, stripping any ``pad.time.`` prefix."""
-    return key.removeprefix(f"{PAD_TIME}.")
-
-
 def _dim_names(feature: dict[str, Any]) -> list[str | None] | None:
     """One name per value of a vector feature. Grouped names such as ``{"motors": [...]}`` are flattened."""
     names = feature.get("names")
     if isinstance(names, dict) and all(isinstance(group, list) for group in names.values()):
         names = [name for group in names.values() for name in group]
     return names if isinstance(names, list) and len(names) == feature["shape"][-1] else None
-
-
-def _channel_axis(feature: dict[str, Any]) -> int:
-    """Position of the channels in the shape of a camera feature, which is (H, W, C) or (C, H, W)."""
-    names = feature.get("names")
-    return 0 if names and names[0] in ("channel", "channels") else 2
 
 
 @DatasetTransform.register_subclass("rename_features")
@@ -135,7 +124,7 @@ class RenameFeaturesTransform(DatasetTransform):
     def _rename(self, mapping: dict[str, Any]) -> dict[str, Any]:
         renamed = {}
         for key, value in mapping.items():
-            feature = _feature_key(key)
+            feature = key.removeprefix(f"{PAD_TIME}.")
             prefix = key.removesuffix(feature)
             renamed[prefix + self.rename_map.get(feature, feature)] = value
         if len(renamed) != len(mapping):
@@ -160,7 +149,7 @@ class SelectFeaturesTransform(DatasetTransform):
 
     def _select(self, mapping: dict[str, Any]) -> dict[str, Any]:
         kept = (*self.keys, *_RESERVED_KEYS)
-        return {key: value for key, value in mapping.items() if _feature_key(key) in kept}
+        return {key: value for key, value in mapping.items() if key.removeprefix(f"{PAD_TIME}.") in kept}
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         return self._select(item)
@@ -306,10 +295,10 @@ class ResizeImagesTransform(DatasetTransform):
     ) -> tuple[dict[str, dict], dict[str, dict]]:
         features = dict(features)
         for key in self.keys:
-            axis = _channel_axis(features[key])
-            shape = list(self.size)
-            shape.insert(axis, features[key]["shape"][axis])
-            features[key] = {**features[key], "shape": tuple(shape)}
+            names, shape = features[key].get("names"), features[key]["shape"]
+            channels_first = names and names[0] in ("channel", "channels")
+            shape = (shape[0], *self.size) if channels_first else (*self.size, shape[2])
+            features[key] = {**features[key], "shape": shape}
         return features, stats
 
 
@@ -328,7 +317,7 @@ class UseImagenetStatsTransform(DatasetTransform):
         rgb_keys = [
             key
             for key, ft in features.items()
-            if ft["dtype"] in ("video", "image") and ft["shape"][_channel_axis(ft)] == 3
+            if ft["dtype"] in ("video", "image") and 3 in (ft["shape"][0], ft["shape"][-1])
         ]
         return features, {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
 
