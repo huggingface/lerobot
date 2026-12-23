@@ -60,9 +60,9 @@ class _NormalizationMixin:
 
         dataset = LeRobotDataset("my_dataset")
         pipeline = DataProcessorPipeline.from_pretrained(
-            "model_path", overrides={"normalizer_processor": {"stats": dataset.meta.stats}}
+            "model_path", overrides={"normalizer_processor": {"stats": dataset.schema.stats}}
         )
-        # dataset.meta.stats will be used, not the stats from the saved model
+        # dataset.schema.stats will be used, not the stats from the saved model
 
         # Custom stats override
         custom_stats = {"action": {"mean": [0.0], "std": [1.0]}}
@@ -463,7 +463,7 @@ class NormalizerProcessorStep(_NormalizationMixin, ProcessorStep):
         return cls(
             features=features,
             norm_map=norm_map,
-            stats=dataset.meta.stats,
+            stats=dataset.schema.stats,
             normalize_observation_keys=normalize_observation_keys,
             eps=eps,
             device=device,
@@ -531,7 +531,7 @@ class UnnormalizerProcessorStep(_NormalizationMixin, ProcessorStep):
         Returns:
             A new instance of `UnnormalizerProcessorStep`.
         """
-        return cls(features=features, norm_map=norm_map, stats=dataset.meta.stats, device=device)
+        return cls(features=features, norm_map=norm_map, stats=dataset.schema.stats, device=device)
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         new_transition = transition.copy()
