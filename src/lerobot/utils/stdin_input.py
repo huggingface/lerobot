@@ -75,13 +75,13 @@ class StdinCommandListener:
         Callbacks fire on the reader thread — except with a missing stream
         (``sys.stdin`` is ``None``), where ``on_eof`` fires synchronously here.
         """
-        if self._thread is not None:
+        if self._running:
             return
+        self._running = True
         if self._stream is None:
             logger.warning("No stdin available for command input — treating as EOF")
             self._emit_eof()
             return
-        self._running = True
         self._thread = Thread(target=self._run, daemon=True, name="StdinCommandListener")
         self._thread.start()
         if not self._use_select:
