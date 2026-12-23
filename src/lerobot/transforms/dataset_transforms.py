@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import abc
-import copy
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -32,9 +31,6 @@ from lerobot.utils.constants import (
     DEFAULT_FEATURES,
     IMAGENET_STATS,
     LANGUAGE_COLUMNS,
-    PAD_DIM,
-    PAD_KEY,
-    PAD_SIZE,
     PAD_TIME,
 )
 
@@ -44,19 +40,6 @@ _INTERPOLATION_MODES: dict[str, InterpolationMode] = {
     "nearest": InterpolationMode.NEAREST,
     "bilinear": InterpolationMode.BILINEAR,
     "bicubic": InterpolationMode.BICUBIC,
-}
-# Values for zero-padded vector dimensions that map 0.0 to 0.0 across MEAN_STD,
-# MIN_MAX, QUANTILES, and QUANTILE10 normalization modes.
-_PAD_STAT_FILL: dict[str, float] = {
-    "mean": 0.0,
-    "std": 1.0,
-    "min": -1.0,
-    "max": 1.0,
-    "q01": -1.0,
-    "q10": -1.0,
-    "q50": 0.0,
-    "q90": 1.0,
-    "q99": 1.0,
 }
 
 
@@ -146,19 +129,6 @@ def _with_image_hw(feature: dict[str, Any], height: int, width: int) -> dict[str
     return {**feature, "shape": new_shape}
 
 
-def pad_markers(features: dict[str, dict[str, Any]]) -> dict[str, torch.Tensor]:
-    """The constant ``pad.*`` entries of every sample, read from the features."""
-    markers = {}
-    for key, feature in features.items():
-        if any(feature.get("dim_is_pad", ())):
-            markers[f"{PAD_DIM}.{key}"] = torch.tensor(feature["dim_is_pad"], dtype=torch.bool)
-        if "unpadded_size" in feature and tuple(feature["unpadded_size"]) != _image_hwc(feature)[:2]:
-            markers[f"{PAD_SIZE}.{key}"] = torch.tensor(tuple(feature["unpadded_size"]), dtype=torch.int64)
-        if feature.get("is_filled"):
-            markers[f"{PAD_KEY}.{key}"] = torch.tensor(True, dtype=torch.bool)
-    return markers
-
-
 @DatasetTransform.register_subclass("rename_features")
 @dataclass
 class RenameFeaturesTransform(DatasetTransform):
@@ -221,8 +191,6 @@ class SliceVectorTransform(DatasetTransform):
         sliced: dict[str, Any] = {**feature, "shape": (*feature["shape"][:-1], len(self.indices))}
         flat_names = _flatten_dim_names(feature.get("names"), dim)
         sliced["names"] = [flat_names[i] for i in self.indices] if flat_names is not None else None
-        if isinstance(feature.get("dim_is_pad"), list):
-            sliced["dim_is_pad"] = [feature["dim_is_pad"][i] for i in self.indices]
         return {**features, self.key: sliced}
 
     def transform_stats(
@@ -285,20 +253,11 @@ class ConcatVectorsTransform(DatasetTransform):
             if any(part_names is not None for part_names in flat_names)
             else None
         )
-        merged: dict[str, Any] = {
+        features[self.output_key] = {
             "dtype": parts[0]["dtype"],
             "shape": (*parts[0]["shape"][:-1], sum(sizes)),
             "names": names,
         }
-        # Dimensions originating from a filled feature count as padded dimensions of the merged vector.
-        dim_is_pad = [
-            p
-            for part, size in zip(parts, sizes, strict=True)
-            for p in part.get("dim_is_pad", [bool(part.get("is_filled"))] * size)
-        ]
-        if any(dim_is_pad) or any("dim_is_pad" in part for part in parts):
-            merged["dim_is_pad"] = dim_is_pad
-        features[self.output_key] = merged
         return features
 
     def transform_stats(
@@ -322,72 +281,6 @@ class ConcatVectorsTransform(DatasetTransform):
             )
         out[self.output_key] = merged
         return out
-
-
-@DatasetTransform.register_subclass("pad_vector")
-@dataclass
-class PadVectorTransform(DatasetTransform):
-    """Pad the last dimension of a vector feature with zeros up to ``size``."""
-
-    key: str
-    size: int
-
-    def __post_init__(self) -> None:
-        if self.size < 0:
-            raise ValueError(f"pad_vector size must be non-negative, got {self.size}.")
-
-    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        value = item[self.key]
-        added = self.size - value.shape[-1]
-        if added < 0:
-            raise ValueError(
-                f"Cannot pad {self.key!r} of size {value.shape[-1]} to the smaller size {self.size}."
-            )
-        return {**item, self.key: torch.nn.functional.pad(value, (0, added))}
-
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        feature = features[self.key]
-        dim = feature["shape"][-1]
-        added = self.size - dim
-        if added < 0:
-            raise ValueError(f"Cannot pad {self.key!r} of size {dim} to the smaller size {self.size}.")
-        if added == 0 and "dim_is_pad" not in feature:
-            return features
-        flat_names = _flatten_dim_names(feature.get("names"), dim)
-        names = [*flat_names, *[None] * added] if flat_names is not None else None
-        dim_is_pad = [*feature.get("dim_is_pad", [False] * dim), *[True] * added]
-        return {
-            **features,
-            self.key: {
-                **feature,
-                "shape": (*feature["shape"][:-1], self.size),
-                "names": names,
-                "dim_is_pad": dim_is_pad,
-            },
-        }
-
-    def transform_stats(
-        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]]:
-        if self.key not in stats:
-            return stats
-        src = stats[self.key]
-        out: dict[str, Any] = {}
-        for stat_name, value in src.items():
-            if stat_name == "count":
-                out[stat_name] = value
-                continue
-            arr = np.atleast_1d(np.asarray(value))
-            added = self.size - arr.shape[-1]
-            if added < 0:
-                raise ValueError(
-                    f"Cannot pad stats for {self.key!r} of size {arr.shape[-1]} to the smaller size {self.size}."
-                )
-            fill_value = _PAD_STAT_FILL.get(stat_name, 0.0)
-            out_dtype = arr.dtype if np.issubdtype(arr.dtype, np.floating) else np.dtype(np.float64)
-            pad_arr = np.full((*arr.shape[:-1], added), fill_value, dtype=out_dtype)
-            out[stat_name] = np.concatenate([arr.astype(out_dtype, copy=False), pad_arr], axis=-1)
-        return {**stats, self.key: out}
 
 
 @DatasetTransform.register_subclass("scale_vector")
@@ -471,49 +364,6 @@ class ScaleVectorTransform(DatasetTransform):
         return {**stats, self.key: out}
 
 
-@DatasetTransform.register_subclass("pad_image")
-@dataclass
-class PadImageTransform(DatasetTransform):
-    """Place camera features in the top-left corner of a zero-filled canvas of ``size`` = (height, width)."""
-
-    keys: list[str]
-    size: tuple[int, int]
-
-    def __post_init__(self) -> None:
-        if len(self.size) != 2 or self.size[0] <= 0 or self.size[1] <= 0:
-            raise ValueError(f"pad_image size must be positive (height, width), got {self.size}.")
-
-    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        padded = {}
-        for key in self.keys:
-            height, width = item[key].shape[-2:]
-            if height > self.size[0] or width > self.size[1]:
-                raise ValueError(
-                    f"Camera {key!r} is {(height, width)}, larger than the canvas {tuple(self.size)}."
-                )
-            padded[key] = torch.nn.functional.pad(
-                item[key], (0, self.size[1] - width, 0, self.size[0] - height)
-            )
-        return {**item, **padded}
-
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        features = dict(features)
-        for key in self.keys:
-            height, width, _ = _image_hwc(features[key])
-            if height > self.size[0] or width > self.size[1]:
-                raise ValueError(
-                    f"Camera {key!r} is {(height, width)}, larger than the canvas {tuple(self.size)}."
-                )
-            if (height, width) == tuple(self.size) and "unpadded_size" not in features[key]:
-                continue
-            unpadded_size = features[key].get("unpadded_size", (height, width))
-            features[key] = {
-                **_with_image_hw(features[key], self.size[0], self.size[1]),
-                "unpadded_size": unpadded_size,
-            }
-        return features
-
-
 @DatasetTransform.register_subclass("resize_image")
 @dataclass
 class ResizeImageTransform(DatasetTransform):
@@ -544,8 +394,6 @@ class ResizeImageTransform(DatasetTransform):
     def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         features = dict(features)
         for key in self.keys:
-            if "unpadded_size" in features[key]:
-                raise ValueError(f"Resize {key!r} before `pad_image`, not after.")
             features[key] = _with_image_hw(features[key], self.size[0], self.size[1])
         return features
 
@@ -613,73 +461,6 @@ class UseImagenetStatsTransform(DatasetTransform):
             key for key, ft in features.items() if ft["dtype"] in CAMERA_DTYPES and _image_hwc(ft)[2] == 3
         ]
         return {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
-
-
-@DatasetTransform.register_subclass("fill_missing_feature_like")
-@dataclass
-class FillMissingFeatureLikeTransform(DatasetTransform):
-    """Add zero-filled feature ``key`` matching the layout of ``like`` when ``key`` is absent."""
-
-    key: str
-    like: str
-
-    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        if self.key in item:
-            return item
-        filled: dict[str, Any] = {self.key: torch.zeros_like(item[self.like])}
-        if f"{PAD_TIME}.{self.like}" in item:
-            filled[f"{PAD_TIME}.{self.key}"] = torch.zeros_like(item[f"{PAD_TIME}.{self.like}"])
-        return {**item, **filled}
-
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        if self.key in features:
-            return features
-        like = features[self.like]
-        filled: dict[str, Any] = {
-            "dtype": like["dtype"],
-            "shape": tuple(like["shape"]),
-            "names": like.get("names"),
-            "is_filled": True,
-        }
-        if "info" in like:
-            filled["info"] = copy.deepcopy(like["info"])
-        if "video_info" in like:
-            filled["video_info"] = copy.deepcopy(like["video_info"])
-        return {**features, self.key: filled}
-
-
-@DatasetTransform.register_subclass("fill_missing_feature_with_shape")
-@dataclass
-class FillMissingFeatureWithShapeTransform(DatasetTransform):
-    """Add zero-filled feature ``key`` with explicit ``shape`` and ``dtype`` when ``key`` is absent."""
-
-    key: str
-    shape: list[int]
-    dtype: str = "float32"
-    time_steps: int | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(getattr(torch, self.dtype, None), torch.dtype):
-            raise ValueError(f"Unsupported torch dtype {self.dtype!r} for fill_missing_feature_with_shape.")
-        if self.time_steps is not None and self.time_steps <= 0:
-            raise ValueError(f"time_steps must be positive, got {self.time_steps}.")
-
-    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        if self.key in item:
-            return item
-        window = [] if self.time_steps is None else [self.time_steps]
-        filled: dict[str, Any] = {
-            self.key: torch.zeros((*window, *self.shape), dtype=getattr(torch, self.dtype))
-        }
-        if self.time_steps is not None:
-            filled[f"{PAD_TIME}.{self.key}"] = torch.zeros(self.time_steps, dtype=torch.bool)
-        return {**item, **filled}
-
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        if self.key in features:
-            return features
-        filled = {"dtype": self.dtype, "shape": tuple(self.shape), "names": None, "is_filled": True}
-        return {**features, self.key: filled}
 
 
 class DatasetTransformPipeline:
