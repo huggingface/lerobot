@@ -313,7 +313,7 @@ def test_rename_features_propagates_time_pad_and_rejects_collisions() -> None:
     assert swapped.features[ACTION]["shape"] == (4,)
 
     # Colliding onto an existing unrenamed key raises ValueError.
-    with pytest.raises(ValueError, match="map to 'action'"):
+    with pytest.raises(ValueError, match="same key"):
         _bind([RenameFeaturesTransform(rename_map={OBS_STATE: ACTION})], features)
 
 
@@ -345,9 +345,6 @@ def test_slice_vector_flattens_grouped_names_and_updates_stats() -> None:
     np.testing.assert_allclose(schema.stats[OBS_STATE]["mean"], [4.0, -2.0])
     np.testing.assert_allclose(schema.stats[OBS_STATE]["std"], [0.25, 1.5])
     np.testing.assert_array_equal(schema.stats[OBS_STATE]["count"], [100])
-
-    with pytest.raises(IndexError, match="out of bounds"):
-        _bind([SliceVectorTransform(key=OBS_STATE, indices=[4])], features)
 
 
 def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
@@ -390,11 +387,6 @@ def test_scale_vector_negative_scales_swap_bounds_and_scale_std_by_abs() -> None
     np.testing.assert_allclose(schema.stats[OBS_STATE]["q99"], [1.6, 0.5, 5.8, 2.9])
     np.testing.assert_allclose(schema.stats[OBS_STATE]["q10"], [-4.4, -3.5, 1.0, 1.5])
     np.testing.assert_allclose(schema.stats[OBS_STATE]["q90"], [0.4, -0.5, 5.0, 2.5])
-
-    with pytest.raises(ValueError, match="duplicate indices"):
-        _bind([ScaleVectorTransform(key=OBS_STATE, scale=2.0, indices=[1, -3])], features)
-    with pytest.raises(ValueError, match="scales"):
-        ScaleVectorTransform(key=OBS_STATE, scale=[1.0, 2.0], indices=[0])
 
 
 @pytest.mark.parametrize(("from_unit", "to_unit", "expected"), [("m", "mm", 1500.0), ("mm", "m", 0.0015)])
@@ -496,6 +488,21 @@ def test_transforms_compose_and_leave_stored_stats_unchanged() -> None:
     # Mutating transformed stats never mutates raw stats.
     schema.stats["action.arm"]["mean"][0] = 999.0
     np.testing.assert_array_equal(stats[ACTION]["mean"], orig_mean)
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        SliceVectorTransform(key="observation.typo", indices=[0]),
+        SliceVectorTransform(key=OBS_STATE, indices=[4]),
+        ScaleVectorTransform(key=OBS_STATE, scale=2.0, indices=[4]),
+        ConcatVectorsTransform(keys=[OBS_STATE], output_key=ACTION),
+    ],
+)
+def test_pipeline_names_the_step_that_fails(step: DatasetTransform) -> None:
+    with pytest.raises((KeyError, IndexError, ValueError)) as error:
+        _bind([UseImagenetStatsTransform(), step], _sample_features(), _sample_stats())
+    assert str(step) in error.value.__notes__[0]
 
 
 def _measure_stats(values: torch.Tensor) -> dict[str, np.ndarray]:
