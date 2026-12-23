@@ -38,7 +38,6 @@ from lerobot.processor.converters import batch_to_transition, transition_to_batc
 from lerobot.transforms import (
     ConcatVectorsTransform,
     ConvertDepthUnitTransform,
-    CropImageTransform,
     DatasetTransform,
     DatasetTransformPipeline,
     FillMissingFeatureLikeTransform,
@@ -283,7 +282,6 @@ def check_transform(
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bilinear"),
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="nearest"),
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
-        CropImageTransform(keys=["observation.images.top"], top=2, left=4, height=10, width=12),
         ConvertDepthUnitTransform(keys=["observation.images.depth"], from_unit="m", to_unit="mm"),
         UseImagenetStatsTransform(),
         FillMissingFeatureLikeTransform(key="observation.images.wrist", like="observation.images.top"),
@@ -301,7 +299,7 @@ def test_builtin_transforms_contract(
     _, out = check_transform(transform, sample, features, stats)
 
     # Image transforms preserve input dtype.
-    if isinstance(transform, (PadImageTransform, ResizeImageTransform, CropImageTransform)):
+    if isinstance(transform, (PadImageTransform, ResizeImageTransform)):
         expected_dtype = torch.uint8 if uint8_images else torch.float32
         assert out["observation.images.top"].dtype == expected_dtype
 
@@ -425,20 +423,9 @@ def test_scale_vector_negative_scales_swap_bounds_and_scale_std_by_abs() -> None
         ScaleVectorTransform(key=OBS_STATE, scale=[1.0, 2.0], indices=[0])
 
 
-def test_image_transforms_pad_resize_crop_and_ordering_guards() -> None:
+def test_pad_image_marks_the_image_and_rejects_a_later_resize() -> None:
     features = _sample_features(chw_camera=True)
     sample = _sample_item(time_steps=2, uint8_images=True)
-
-    # Crop extracts exact pixels and clones storage.
-    crop = CropImageTransform(keys=["observation.images.top"], top=3, left=5, height=8, width=10)
-    cropped, crop_out = check_transform(crop, sample, features)
-    assert cropped.features["observation.images.top"]["shape"] == (3, 8, 10)
-    torch.testing.assert_close(
-        crop_out["observation.images.top"], sample["observation.images.top"][..., 3:11, 5:15]
-    )
-    assert crop_out["observation.images.top"].untyped_storage().size() < (
-        sample["observation.images.top"].untyped_storage().size()
-    )
 
     # Pad records original (H, W) in pad.size even on CHW camera features.
     pad = PadImageTransform(keys=["observation.images.top"], size=(24, 32))
@@ -448,14 +435,9 @@ def test_image_transforms_pad_resize_crop_and_ordering_guards() -> None:
     assert (pad_out["observation.images.top"][..., 16:, :] == 0).all()
     assert (pad_out["observation.images.top"][..., :, 20:] == 0).all()
 
-    # Resize and crop are rejected after pad_image so pad.size stays valid.
+    # Resize is rejected after pad_image so pad.size stays valid.
     with pytest.raises(ValueError, match="before `pad_image`"):
         _bind([pad, ResizeImageTransform(keys=["observation.images.top"], size=(12, 12))], features)
-    with pytest.raises(ValueError, match="before `pad_image`"):
-        _bind(
-            [pad, CropImageTransform(keys=["observation.images.top"], top=0, left=0, height=8, width=8)],
-            features,
-        )
 
 
 @pytest.mark.parametrize(("from_unit", "to_unit", "expected"), [("m", "mm", 1500.0), ("mm", "m", 0.0015)])
@@ -605,17 +587,17 @@ def test_noop_and_sliced_away_padding_suppresses_spurious_pad_markers() -> None:
     )
     assert f"{PAD_DIM}.{ACTION}" not in pad_then_slice(sample)
 
-    # No-op pad_image emits no pad.size marker and does not block a later crop or resize.
-    _, noop_img_then_crop = _bind(
+    # No-op pad_image emits no pad.size marker and does not block a later resize.
+    _, noop_img_then_resize = _bind(
         [
             PadImageTransform(keys=["observation.images.top"], size=(16, 20)),
-            CropImageTransform(keys=["observation.images.top"], top=0, left=0, height=8, width=10),
+            ResizeImageTransform(keys=["observation.images.top"], size=(8, 10)),
         ],
         features,
     )
-    cropped = noop_img_then_crop(sample)
-    assert f"{PAD_SIZE}.observation.images.top" not in cropped
-    assert cropped["observation.images.top"].shape == (3, 8, 10)
+    resized = noop_img_then_resize(sample)
+    assert f"{PAD_SIZE}.observation.images.top" not in resized
+    assert resized["observation.images.top"].shape == (3, 8, 10)
 
 
 def test_third_party_register_subclass_and_draccus_round_trip() -> None:
