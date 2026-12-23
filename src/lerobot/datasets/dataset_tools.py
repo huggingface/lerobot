@@ -68,6 +68,7 @@ from .io_utils import (
     write_tasks,
 )
 from .lerobot_dataset import LeRobotDataset
+from .schema import LeRobotDatasetSchema
 from .utils import (
     DATA_DIR,
     DEFAULT_CHUNK_SIZE,
@@ -1891,6 +1892,7 @@ def recompute_stats(
 
     write_stats(new_stats, dataset.root)
     dataset.meta.stats = new_stats
+    dataset.schema = LeRobotDatasetSchema(dataset.meta, dataset.transforms, dataset._depth_output_unit)
 
     logger.info("Stats recomputed successfully")
     return dataset

@@ -16,7 +16,10 @@
 
 import copy
 import pickle
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
+from types import SimpleNamespace
 from typing import Any
 
 import draccus
@@ -28,7 +31,8 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
-from lerobot.datasets import DatasetSchema
+from lerobot.datasets import LeRobotDatasetSchema
+from lerobot.datasets.io_utils import apply_transforms
 from lerobot.processor import NormalizerProcessorStep, UnnormalizerProcessorStep
 from lerobot.processor.converters import batch_to_transition, transition_to_batch
 from lerobot.transforms import (
@@ -64,10 +68,17 @@ def _bind(
     transforms: list[DatasetTransform],
     features: dict[str, dict[str, Any]],
     stats: dict[str, dict[str, Any]] | None = None,
-) -> tuple[DatasetSchema, DatasetTransformPipeline]:
-    """Output schema and sample pipeline of a dataset with these stored features and stats."""
-    schema = DatasetSchema(features, stats).transform(transforms)
-    return schema, DatasetTransformPipeline(transforms, features, schema.features)
+) -> tuple[LeRobotDatasetSchema, Callable[[dict[str, Any]], dict[str, Any]]]:
+    """Schema and sample function of a dataset with these stored features and stats."""
+    pipeline = DatasetTransformPipeline(transforms)
+    schema = LeRobotDatasetSchema(SimpleNamespace(features=features, stats=stats, depth_keys=[]), pipeline)
+    apply = partial(
+        apply_transforms,
+        transforms=pipeline,
+        stored_features=features,
+        returned_features=schema.features,
+    )
+    return schema, apply
 
 
 def _sample_features(*, chw_camera: bool = False) -> dict[str, dict[str, Any]]:
@@ -195,7 +206,7 @@ def check_transform(
     sample: dict[str, Any],
     features: dict[str, dict[str, Any]],
     stats: dict[str, dict[str, Any]] | None = None,
-) -> tuple[DatasetSchema, dict[str, Any]]:
+) -> tuple[LeRobotDatasetSchema, dict[str, Any]]:
     """Verify the full DatasetTransform contract on one built-in or custom transform."""
     features_before = copy.deepcopy(features)
     sample_before = copy.deepcopy(sample)
@@ -543,7 +554,6 @@ def test_noop_and_sliced_away_padding_suppresses_spurious_pad_markers() -> None:
 
     # No-op pad_vector emits no pad.dim marker.
     _, noop_vec = _bind([PadVectorTransform(key=ACTION, size=3)], features)
-    assert f"{PAD_DIM}.{ACTION}" not in noop_vec.pad_markers
     assert f"{PAD_DIM}.{ACTION}" not in noop_vec(sample)
 
     # Slicing away all padded dims suppresses pad.dim.
@@ -554,7 +564,6 @@ def test_noop_and_sliced_away_padding_suppresses_spurious_pad_markers() -> None:
         ],
         features,
     )
-    assert f"{PAD_DIM}.{ACTION}" not in pad_then_slice.pad_markers
     assert f"{PAD_DIM}.{ACTION}" not in pad_then_slice(sample)
 
     # No-op pad_image emits no pad.size marker and does not block a later crop or resize.
@@ -565,7 +574,6 @@ def test_noop_and_sliced_away_padding_suppresses_spurious_pad_markers() -> None:
         ],
         features,
     )
-    assert f"{PAD_SIZE}.observation.images.top" not in noop_img_then_crop.pad_markers
     cropped = noop_img_then_crop(sample)
     assert f"{PAD_SIZE}.observation.images.top" not in cropped
     assert cropped["observation.images.top"].shape == (3, 8, 10)

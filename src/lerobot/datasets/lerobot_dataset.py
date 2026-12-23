@@ -15,7 +15,7 @@
 # limitations under the License.
 import contextlib
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
@@ -26,14 +26,15 @@ from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.errors import RevisionNotFoundError
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig, RGBEncoderConfig
-from lerobot.transforms import DatasetTransform, DatasetTransformPipeline
+from lerobot.transforms import DatasetTransformPipeline
 from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader, DatasetReader
 from .dataset_writer import DatasetWriter
-from .schema import DatasetSchema
+from .io_utils import apply_transforms
+from .schema import LeRobotDatasetSchema
 from .storage import (
     DEFAULT_STORAGE_FORMAT,
     dataset_location,
@@ -73,7 +74,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
         *,
-        transforms: Sequence[DatasetTransform] = (),
+        transforms: DatasetTransformPipeline | None = None,
         repo_type: Literal["dataset", "bucket"] = "dataset",
         token: str | bool | None = None,
         video_decoder_cache_size: int | None = None,
@@ -181,7 +182,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 conversion. This works for both image-backed and video-backed observations and can later be
                 updated with `set_image_transforms()` or cleared with `clear_image_transforms()`.
                 Defaults to None.
-            transforms (Sequence[DatasetTransform], optional):
+            transforms (DatasetTransformPipeline, optional):
                 Deterministic steps applied to each sample after image transforms. `schema` describes
                 the resulting samples.
             delta_timestamps (dict[list[float]] | None, optional): _description_. Defaults to None.
@@ -295,14 +296,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
             )
         self.root = self.meta.root
         self.revision = self.meta.revision
-        self.meta.rescale_depth_stats(self._depth_output_unit)
-
-        self.transforms = list(transforms)
-        self._transform_pipeline = (
-            DatasetTransformPipeline(self.transforms, self.meta.features, self.schema.features)
-            if self.transforms
-            else None
-        )
+        self.transforms = transforms if transforms is not None else DatasetTransformPipeline()
+        self.schema = LeRobotDatasetSchema(self.meta, self.transforms, self._depth_output_unit)
 
         if episodes is not None and any(
             episode >= self.meta.total_episodes or episode < 0 for episode in episodes
@@ -386,7 +381,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         # Detect write-mode params for backward compatibility
         _has_write_params = streaming_encoding or batch_encoding_size != 1
         if _has_write_params:
-            if transforms:
+            if self.transforms.steps:
                 raise ValueError("`transforms` are only supported when reading a dataset.")
 
             import warnings
@@ -515,11 +510,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
         return self.reader.num_episodes
 
     @property
-    def schema(self) -> DatasetSchema:
-        """Schema of the samples that this dataset returns."""
-        return self.meta.schema.transform(self.transforms)
-
-    @property
     def features(self) -> dict[str, dict]:
         """Features of the samples, a shortcut for ``schema.features``."""
         return self.schema.features
@@ -615,6 +605,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             return
         if self.writer is not None:
             self.writer.finalize()
+            self.schema = LeRobotDatasetSchema(self.meta, self.transforms, self._depth_output_unit)
         self._is_finalized = True
 
     # ── Core Dataset methods ──────────────────────────────────────────
@@ -651,13 +642,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
             return [self[item_idx] for item_idx in range(*idx.indices(len(self)))]
 
         item = self._ensure_reader().get_item(idx)
-        return item if self._transform_pipeline is None else self._transform_pipeline(item)
+        return apply_transforms(item, self.transforms, self.meta.features, self.schema.features)
 
     def __getitems__(self, indices: list[int]) -> list[dict]:
         items = self._ensure_reader().get_items(list(indices))
-        if self._transform_pipeline is None:
-            return items
-        return [self._transform_pipeline(item) for item in items]
+        return [
+            apply_transforms(item, self.transforms, self.meta.features, self.schema.features)
+            for item in items
+        ]
 
     def select_columns(self, column_names: str | list[str]):
         """Select specific columns from the underlying dataset.
@@ -929,8 +921,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.repo_id = obj.meta.repo_id
         obj._requested_root = obj.meta._requested_root
         obj.root = obj.meta.root
-        obj.transforms = []
-        obj._transform_pipeline = None
+        obj.transforms = DatasetTransformPipeline()
         obj.revision = None
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
@@ -939,6 +930,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._video_backend = video_backend if video_backend is not None else get_safe_default_video_backend()
         obj._return_uint8 = False
         obj._depth_output_unit = DEFAULT_DEPTH_UNIT
+        obj.schema = LeRobotDatasetSchema(obj.meta, obj.transforms, obj._depth_output_unit)
         obj._batch_encoding_size = batch_encoding_size
         obj._encoder_threads = encoder_threads
         obj._storage_root = None
@@ -1072,8 +1064,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._encoder_threads = encoder_threads
         obj._storage_root = None
         obj.root = obj.meta.root
-        obj.transforms = []
-        obj._transform_pipeline = None
+        obj.transforms = DatasetTransformPipeline()
+        obj.schema = LeRobotDatasetSchema(obj.meta, obj.transforms, obj._depth_output_unit)
         obj.revision = obj.meta.revision
 
         # Reader is lazily created on first access (write-only mode)

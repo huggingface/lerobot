@@ -140,7 +140,7 @@ def _with_image_hw(feature: dict[str, Any], height: int, width: int) -> dict[str
     return {**feature, "shape": new_shape}
 
 
-def _pad_markers(features: dict[str, dict[str, Any]]) -> dict[str, torch.Tensor]:
+def pad_markers(features: dict[str, dict[str, Any]]) -> dict[str, torch.Tensor]:
     """The constant ``pad.*`` entries of every sample, read from the features."""
     markers = {}
     for key, feature in features.items():
@@ -151,11 +151,6 @@ def _pad_markers(features: dict[str, dict[str, Any]]) -> dict[str, torch.Tensor]
         if feature.get("is_filled"):
             markers[f"{PAD_KEY}.{key}"] = torch.tensor(True, dtype=torch.bool)
     return markers
-
-
-def _scalar_keys(features: dict[str, dict[str, Any]]) -> list[str]:
-    non_numeric = ("language", "string", *CAMERA_DTYPES)
-    return [k for k, ft in features.items() if tuple(ft["shape"]) == (1,) and ft["dtype"] not in non_numeric]
 
 
 @DatasetTransform.register_subclass("rename_features")
@@ -654,27 +649,30 @@ class FillMissingFeatureWithShapeTransform(DatasetTransform):
 
 
 class DatasetTransformPipeline:
-    """Run transforms on the samples of a dataset, given its features before and after them.
+    """An ordered sequence of transforms, applied as one.
 
-    Datasets return numeric features of shape ``(1,)`` without their trailing dimension. The pipeline
-    unsqueezes those features on entry and squeezes them back on exit so individual transforms do not
-    need to distinguish a time window of ``T`` scalars from a vector of length ``T``.
+    It holds no information about a dataset, so the same pipeline can serve several datasets. Numeric
+    tensors have their declared feature shape on the way in and out, including the ``(1,)`` of a scalar.
     """
 
-    def __init__(
-        self,
-        transforms: Sequence[DatasetTransform],
-        input_features: dict[str, dict[str, Any]],
-        output_features: dict[str, dict[str, Any]],
-    ):
-        self.transforms = list(transforms)
-        self._scalar_inputs = _scalar_keys(input_features)
-        self._scalar_outputs = _scalar_keys(output_features)
-        self.pad_markers = _pad_markers(output_features)
+    def __init__(self, steps: Sequence[DatasetTransform] = ()):
+        self.steps = list(steps)
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        item = {**item, **{key: item[key].unsqueeze(-1) for key in self._scalar_inputs if key in item}}
-        for transform in self.transforms:
-            item = transform(item)
-        squeezed = {key: item[key].squeeze(-1) for key in self._scalar_outputs if key in item}
-        return {**item, **squeezed, **self.pad_markers}
+        for step in self.steps:
+            item = step(item)
+        return item
+
+    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """Features of the transformed samples."""
+        for step in self.steps:
+            features = step.transform_features(features)
+        return features
+
+    def transform_stats(self, stats: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]] | None:
+        """Statistics of the transformed samples."""
+        if stats is None:
+            return None
+        for step in self.steps:
+            stats = step.transform_stats(stats)
+        return stats

@@ -29,6 +29,7 @@ from lerobot.datasets.streaming_dataset import DEFAULT_STREAMING_SEED, Streaming
 from lerobot.policies import PI05Config
 from lerobot.transforms import (
     CropImageTransform,
+    DatasetTransformPipeline,
     FillMissingFeatureLikeTransform,
     ImageTransformsConfig,
     PadImageTransform,
@@ -424,8 +425,8 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
     assert isinstance(eval_dataset, LeRobotDataset)
 
     # Both train and eval receive the deterministic transforms, while eval skips image_transforms.
-    assert train_dataset.transforms == transforms
-    assert eval_dataset.transforms == transforms
+    assert train_dataset.transforms.steps == transforms
+    assert eval_dataset.transforms.steps == transforms
     assert train_dataset.schema.features == eval_dataset.schema.features
     assert (
         train_dataset.schema.features["observation.state"]
@@ -495,7 +496,7 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
         DUMMY_REPO_ID,
         root=root,
         delta_timestamps={"state": [-0.1, 0.0]},
-        transforms=tuple(transforms),
+        transforms=DatasetTransformPipeline(transforms),
     )
     windowed_sample = windowed[0]
     assert windowed_sample["observation.state"].shape == (2, 5)
@@ -518,7 +519,9 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
 
     for write_params in ({"batch_encoding_size": 2}, {"streaming_encoding": True}):
         with pytest.raises(ValueError, match="only supported when reading"):
-            LeRobotDataset(DUMMY_REPO_ID, root=root, transforms=transforms, **write_params)
+            LeRobotDataset(
+                DUMMY_REPO_ID, root=root, transforms=DatasetTransformPipeline(transforms), **write_params
+            )
 
 
 def test_create_and_resume_initialize_empty_transform_state(tmp_path: Path) -> None:
@@ -533,7 +536,8 @@ def test_create_and_resume_initialize_empty_transform_state(tmp_path: Path) -> N
         root=root,
         use_videos=False,
     )
-    assert created.transforms == []
+    assert created.transforms.steps == []
+    assert created.schema.stats is None
     assert created.schema.camera_keys == []
     assert created.schema.depth_keys == []
     assert created.schema.has_language_columns is False
@@ -546,9 +550,10 @@ def test_create_and_resume_initialize_empty_transform_state(tmp_path: Path) -> N
     )
     created.save_episode()
     created.finalize()
+    assert created.schema.stats is not None and created.schema.stats.keys() == created.meta.stats.keys()
 
     resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root)
-    assert resumed.transforms == []
+    assert resumed.transforms.steps == []
     assert resumed.schema.camera_keys == []
     assert resumed.schema.depth_keys == []
     assert resumed.schema.has_language_columns is False
@@ -580,7 +585,7 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
         DUMMY_REPO_ID,
         root=root,
         image_transforms=_FillValueImageTransform(fill_value=0.5),
-        transforms=transforms,
+        transforms=DatasetTransformPipeline(transforms),
         video_backend="pyav",
         episode_pool_size=2,
         shuffle=False,

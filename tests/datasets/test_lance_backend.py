@@ -54,7 +54,7 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import localize_remote_root
 from lerobot.datasets.video_utils import FrameTimestampError
 from lerobot.policies.factory import make_policy_config
-from lerobot.transforms import RenameFeaturesTransform
+from lerobot.transforms import DatasetTransformPipeline, RenameFeaturesTransform
 from lerobot.utils.constants import LANGUAGE_EVENTS, LANGUAGE_PERSISTENT
 from tests.fixtures.constants import (
     DUMMY_CAMERA_FEATURES_WITH_DEPTH,
@@ -135,7 +135,9 @@ def test_lance_stays_read_only_with_encoding_options(dataset_roots):
         DUMMY_REPO_ID,
         root=lance_root,
         batch_encoding_size=2,
-        transforms=[RenameFeaturesTransform(rename_map={"state": "observation.state"})],
+        transforms=DatasetTransformPipeline(
+            [RenameFeaturesTransform(rename_map={"state": "observation.state"})]
+        ),
     )
     assert dataset.writer is None
     assert "observation.state" in dataset[0]

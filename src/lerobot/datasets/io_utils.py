@@ -30,6 +30,7 @@ from numpy.typing import DTypeLike
 from PIL import Image as PILImage
 from torchvision import transforms
 
+from lerobot.transforms import DatasetTransformPipeline, pad_markers
 from lerobot.utils.constants import LANGUAGE_COLUMNS
 from lerobot.utils.io_utils import load_json, write_json
 from lerobot.utils.utils import SuppressProgressBars, flatten_dict, unflatten_dict
@@ -361,3 +362,27 @@ def item_to_torch(item: dict) -> dict:
             # Convert numpy arrays and lists to torch tensors
             item[key] = torch.tensor(val)
     return item
+
+
+def _scalar_keys(features: dict[str, dict[str, Any]]) -> list[str]:
+    non_numeric = ("language", "string", "image", "video")
+    return [k for k, ft in features.items() if tuple(ft["shape"]) == (1,) and ft["dtype"] not in non_numeric]
+
+
+def apply_transforms(
+    item: dict[str, Any],
+    transforms: DatasetTransformPipeline,
+    stored_features: dict[str, dict[str, Any]],
+    returned_features: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Run ``transforms`` on a sample.
+
+    Readers return features of shape ``(1,)`` without that dimension. Restore it for the transforms,
+    which could not tell a window of T scalars from a vector of length T, and remove it afterwards.
+    """
+    if not transforms.steps:
+        return item
+    item = {**item, **{key: item[key].unsqueeze(-1) for key in _scalar_keys(stored_features) if key in item}}
+    item = transforms(item)
+    squeezed = {key: item[key].squeeze(-1) for key in _scalar_keys(returned_features) if key in item}
+    return {**item, **squeezed, **pad_markers(returned_features)}
