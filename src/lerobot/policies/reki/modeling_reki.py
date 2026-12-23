@@ -169,7 +169,13 @@ def _discover_checkpoint_state_banks(checkpoint: SafetensorsCheckpoint) -> dict[
 class RekiFlowModel(nn.Module):
     """Core REKI flow-matching model wrapping `Qwen3_5VLMWithExpert` and fp32 flow/proprio heads."""
 
-    def __init__(self, config: RekiConfig, *, load_vlm_weights: bool = True) -> None:
+    def __init__(
+        self,
+        config: RekiConfig,
+        *,
+        load_vlm_weights: bool = True,
+        skip_vlm_init: bool = False,
+    ) -> None:
         super().__init__()
         self.config = config
         self.dtype = config.dtype if config.dtype is not None else torch.bfloat16
@@ -189,6 +195,7 @@ class RekiFlowModel(nn.Module):
             adarms_cond_dim=config.action_expert_hidden_size,
             action_expert_num_registers=config.action_expert_num_registers,
             load_vlm_weights=load_vlm_weights,
+            skip_vlm_init=skip_vlm_init,
         )
         self.vlm_with_expert.gradient_checkpointing = config.gradient_checkpointing
 
@@ -498,7 +505,11 @@ class RekiPolicy(PreTrainedPolicy):
     def __init__(self, config: RekiConfig, **kwargs: Any) -> None:
         super().__init__(config)
         require_package("transformers", extra="reki")
-        load_vlm_weights = bool(kwargs.pop("_load_vlm_weights", True))
+        skip_vlm_init = bool(kwargs.pop("_skip_vlm_init", False))
+        if "_load_vlm_weights" in kwargs:
+            load_vlm_weights = bool(kwargs.pop("_load_vlm_weights"))
+        else:
+            load_vlm_weights = config.load_vlm_weights
         available_banks: dict[str, int] | None = kwargs.pop("_available_state_banks", None)
         dataset_meta = kwargs.pop("dataset_meta", None) or getattr(config, "_runtime_dataset_meta", None)
         config.sync_with_dataset_meta(dataset_meta)
@@ -511,12 +522,13 @@ class RekiPolicy(PreTrainedPolicy):
         if config.state_encoding == "adaln" and active_banks:
             config.state_mlp_embodiments = active_banks
 
-        self.model = RekiFlowModel(config, load_vlm_weights=load_vlm_weights)
-        if load_vlm_weights and config.use_camera_role_tokens:
+        self.model = RekiFlowModel(
+            config,
+            load_vlm_weights=load_vlm_weights,
+            skip_vlm_init=skip_vlm_init,
+        )
+        if not skip_vlm_init and config.use_camera_role_tokens:
             self._init_camera_role_embeddings()
-
-        if self.config.vlm_config is None:
-            self.config.vlm_config = self.model.vlm_with_expert.vlm.config.to_dict()
 
         assert self.config.n_action_steps is not None
         self._action_queue: deque[Tensor] = deque(maxlen=self.config.n_action_steps)
@@ -554,10 +566,14 @@ class RekiPolicy(PreTrainedPolicy):
         self._expert_compiled = True
 
     def _save_pretrained(self, save_directory: Path) -> None:
-        """Embed the VLM config dict into `config.json` before delegating to `PreTrainedPolicy`."""
-        if self.config.vlm_config is None:
-            self.config.vlm_config = self.model.vlm_with_expert.vlm.config.to_dict()
-        super()._save_pretrained(save_directory)
+        """Embed the VLM config dict into `config.json` without mutating `self.config`."""
+        prev_vlm_config = self.config.vlm_config
+        try:
+            if prev_vlm_config is None:
+                self.config.vlm_config = self.model.vlm_with_expert.vlm.config.to_dict()
+            super()._save_pretrained(save_directory)
+        finally:
+            self.config.vlm_config = prev_vlm_config
 
     @classmethod
     def from_pretrained(
@@ -611,7 +627,7 @@ class RekiPolicy(PreTrainedPolicy):
 
         instance = cls(
             config,
-            _load_vlm_weights=False,
+            _skip_vlm_init=True,
             _available_state_banks=ckpt_banks or None,
             **kwargs,
         )

@@ -272,6 +272,7 @@ def _make_tiny_reki_config(
         "dtype": torch.float32,
         "vlm_model_id": str(vlm_dir),
         "vlm_config": vlm_cfg_dict,
+        "load_vlm_weights": False,
         "chunk_size": TINY_CHUNK_SIZE,
         "n_action_steps": None,
         "max_action_dim": TINY_MAX_ACTION_DIM,
@@ -1115,3 +1116,50 @@ def test_batch_size_gt1_register_cache_isolation(
     assert len(policy._register_caches) == 2
     assert all(c.n_frames == 2 for c in policy._register_caches)
     assert torch.isfinite(out1).all()
+
+
+def test_fresh_policy_from_saved_config_loads_pretrained_vlm_not_random(
+    tiny_vlm_bundle: tuple[Path, dict[str, Any]], tmp_path: Path
+) -> None:
+    """`RekiPolicy` neither leaks `vlm_config` onto `self.config` nor falls back to random VLM init when `vlm_config` is set."""
+    from transformers import AutoModelForImageTextToText
+
+    from lerobot.configs.policies import PreTrainedConfig
+
+    vlm_dir, vlm_cfg_dict = tiny_vlm_bundle
+    pretrained_vlm_dir = tmp_path / "pretrained_tiny_qwen"
+    torch.manual_seed(999)
+    base_vlm = AutoModelForImageTextToText.from_config(Qwen3_5Config.from_dict(vlm_cfg_dict))
+    with torch.no_grad():
+        base_vlm.get_input_embeddings().weight.fill_(0.42)
+    base_vlm.save_pretrained(pretrained_vlm_dir)
+
+    cfg1 = _make_tiny_reki_config(
+        tiny_vlm_bundle,
+        vlm_model_id=str(pretrained_vlm_dir),
+        vlm_config=None,
+        load_vlm_weights=True,
+    )
+    policy1 = RekiPolicy(cfg1)
+    assert policy1.config.vlm_config is None
+    torch.testing.assert_close(
+        policy1.model.vlm_with_expert.vlm.get_input_embeddings().weight,
+        torch.full_like(policy1.model.vlm_with_expert.vlm.get_input_embeddings().weight, 0.42),
+    )
+
+    # Saving embeds `vlm_config` into the checkpoint's `config.json` without mutating `policy1.config` (`train_config.json`).
+    ckpt_dir = tmp_path / "saved_ckpt"
+    policy1.save_pretrained(ckpt_dir)
+    assert policy1.config.vlm_config is None
+    assert json.loads((ckpt_dir / "config.json").read_text())["vlm_config"] is not None
+
+    # Starting a brand-new `RekiPolicy` from a saved config that already has `vlm_config` populated
+    # still loads the pretrained VLM weights rather than falling into random `from_config` init.
+    torch.manual_seed(12345)
+    saved_cfg = PreTrainedConfig.from_pretrained(ckpt_dir)
+    assert isinstance(saved_cfg, RekiConfig)
+    assert saved_cfg.vlm_config is not None
+    assert saved_cfg.load_vlm_weights is True
+    policy2 = RekiPolicy(saved_cfg)
+    for k, v1 in policy1.model.vlm_with_expert.vlm.state_dict().items():
+        torch.testing.assert_close(policy2.model.vlm_with_expert.vlm.state_dict()[k], v1, rtol=0, atol=0)

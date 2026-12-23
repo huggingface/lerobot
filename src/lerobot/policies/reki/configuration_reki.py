@@ -88,6 +88,10 @@ class RekiConfig(PreTrainedConfig):
         vlm_config (`dict[str, Any]` or `None`, *optional*, defaults to `None`):
             Serialized Hugging Face VLM configuration dictionary embedded into saved checkpoints
             so pretrained REKI policies reload offline without querying `vlm_model_id`.
+        load_vlm_weights (`bool`, *optional*, defaults to `True`):
+            Whether to load pretrained `vlm_model_id` weights when constructing a fresh `RekiPolicy`.
+            Set to `False` for random VLM initialization (e.g. offline unit tests). Ignored by
+            `RekiPolicy.from_pretrained`, which loads all weights from the REKI checkpoint.
         n_obs_steps (`int`, *optional*, defaults to `1`):
             Number of observation steps passed per environment tick at inference time. Multi-second
             temporal memory at inference is carried inside the expert's `RegisterCache`.
@@ -254,6 +258,7 @@ class RekiConfig(PreTrainedConfig):
     vlm_model_id: str = DEFAULT_VLM_MODEL_ID
     vlm_revision: str | None = None
     vlm_config: dict[str, Any] | None = None
+    load_vlm_weights: bool = True
 
     n_obs_steps: int = 1
     dtype: torch.dtype | None = torch.bfloat16

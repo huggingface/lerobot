@@ -1288,12 +1288,25 @@ class Qwen3_5VLMWithExpert(Qwen3_5ExpertInference, nn.Module):  # noqa: N801
         adarms_cond_dim: int,
         action_expert_num_registers: int,
         load_vlm_weights: bool = True,
+        skip_vlm_init: bool = False,
     ) -> Qwen3_5VLMWithExpert:
         """Instantiate the Qwen3.5 VLM (from pretrained weights or config) and fresh action expert."""
         require_package("transformers", extra="reki")
         attn_implementation = {"text_config": TEXT_VARLEN_ATTENTION, "vision_config": "sdpa"}
 
-        if load_vlm_weights and vlm_config_dict is None:
+        if skip_vlm_init:
+            hf_cfg = (
+                Qwen3_5Config.from_dict(vlm_config_dict)
+                if vlm_config_dict is not None
+                else AutoConfig.from_pretrained(model_id, revision=vlm_revision)
+            )
+            with no_init_weights():
+                vlm = AutoModelForImageTextToText.from_config(
+                    hf_cfg, dtype=dtype, attn_implementation=attn_implementation
+                )
+            vlm.tie_weights()
+            fold_patch_weights = False
+        elif load_vlm_weights:
             vlm = AutoModelForImageTextToText.from_pretrained(
                 model_id,
                 revision=vlm_revision,
@@ -1308,19 +1321,10 @@ class Qwen3_5VLMWithExpert(Qwen3_5ExpertInference, nn.Module):  # noqa: N801
                 if vlm_config_dict is not None
                 else AutoConfig.from_pretrained(model_id, revision=vlm_revision)
             )
-            if load_vlm_weights:
-                # Offline tiny-model construction for unit tests: keep PyTorch random init.
-                vlm = AutoModelForImageTextToText.from_config(
-                    hf_cfg, dtype=dtype, attn_implementation=attn_implementation
-                )
-                fold_patch_weights = True
-            else:
-                with no_init_weights():
-                    vlm = AutoModelForImageTextToText.from_config(
-                        hf_cfg, dtype=dtype, attn_implementation=attn_implementation
-                    )
-                vlm.tie_weights()
-                fold_patch_weights = False
+            vlm = AutoModelForImageTextToText.from_config(
+                hf_cfg, dtype=dtype, attn_implementation=attn_implementation
+            )
+            fold_patch_weights = True
 
         vlm = cast(PreTrainedModel, vlm)
         linearize_vision_patch_embed(vlm, fold_weights=fold_patch_weights)
