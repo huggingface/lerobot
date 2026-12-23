@@ -46,10 +46,9 @@ DATASET_PLUGIN_PREFIX = "lerobot_dataset_"
 # each must expose a ``DATASET_READER`` class implementing
 # :class:`~lerobot.datasets.dataset_reader.BaseDatasetReader` (constructed with
 # the keyword arguments ``meta``, ``root``, ``episodes``, ``delta_timestamps``,
-# ``image_transforms``, ``tolerance_s``, ``revision``, ``return_uint8`` and
-# ``token``, plus ``video_decoder_cache_size`` when the caller sets it) and a
-# ``localize_root`` hook for object-store roots. Depth features are returned in
-# the unit recorded in ``meta``, millimetres when it is missing.
+# ``image_transforms``, ``tolerance_s``, ``revision``, ``return_uint8``,
+# ``depth_output_unit`` and ``token``, plus ``video_decoder_cache_size`` when
+# the caller sets it) and a ``localize_root`` hook for object-store roots.
 # Non-empty ``storage_options`` are forwarded to both the reader and the hook
 # when supplied by the caller.
 _DATASET_READER_MODULES: dict[str, str] = {}

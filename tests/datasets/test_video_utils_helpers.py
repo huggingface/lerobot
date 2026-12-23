@@ -13,6 +13,7 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 from lerobot.datasets.video_utils import (  # noqa: E402
     apply_rgb_transforms,
+    convert_image_depth_units,
     normalize_rgb_frames,
 )
 
@@ -34,3 +35,15 @@ def test_apply_rgb_transforms_skips_depth_and_missing_transforms():
     apply_rgb_transforms(item, lambda image: image * 2, ["rgb", "depth"], ["depth"])
     assert item["rgb"].item() == 2
     assert item["depth"].item() == 1
+
+
+def test_convert_image_depth_units():
+    item = {
+        "metres": torch.tensor([1.5]),
+        "millimetres": torch.tensor([1500.0]),
+        "unknown": torch.tensor([7.0]),
+    }
+    convert_image_depth_units(item, {"metres": "m", "millimetres": "mm", "unknown": None}, output_unit="mm")
+    assert item["metres"].item() == 1500.0
+    assert item["millimetres"].item() == 1500.0
+    assert item["unknown"].item() == 7.0

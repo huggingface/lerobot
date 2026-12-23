@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, TypedDict
 import numpy as np
 import torch
 
-from lerobot.configs import DepthEncoderConfig
+from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
 from lerobot.streaming import hf_dataset_uri
 from lerobot.utils.constants import PAD_TIME
 from lerobot.utils.import_utils import _lancedb_available, require_package
@@ -76,7 +76,7 @@ from .lance_utils import (  # noqa: F401
     to_lance_column,
 )
 from .utils import resolve_episode_indices
-from .video_utils import FrameTimestampError, decode_video_frames_pyav, depth_units
+from .video_utils import FrameTimestampError, decode_video_frames_pyav
 
 # Per-call limits for multi-sample RGB decoding within each DataLoader worker.
 # Concurrent file decodes have independent budgets; final sample outputs,
@@ -194,6 +194,8 @@ class LanceDatasetReader(BaseDatasetReader):
         tolerance_s: Timestamp synchronization tolerance in seconds.
         revision: Hub revision, as passed to :class:`LeRobotDataset`.
         return_uint8: Return RGB frames as raw uint8 instead of normalized float32.
+        depth_output_unit: Unit depth features dequantize to (``'mm'`` or ``'m'``).
+            Depth decodes through pyav (16-bit planes torchcodec cannot emit).
         storage_options: Extra options forwarded to ``lancedb.connect``.
         video_decoder_cache_size: Max open video decoders per worker (default 256, also
             bounded by a 2 GiB per-worker byte budget). Each cached decoder costs a few MB, so
@@ -211,6 +213,7 @@ class LanceDatasetReader(BaseDatasetReader):
         tolerance_s: float = 1e-4,
         revision: str | None = None,
         return_uint8: bool = False,
+        depth_output_unit: str = DEFAULT_DEPTH_UNIT,
         storage_options: dict[str, str] | None = None,
         video_decoder_cache_size: int | None = None,
         token: str | bool | None = None,
@@ -239,9 +242,8 @@ class LanceDatasetReader(BaseDatasetReader):
                     "on this platform. Video lance datasets cannot be read here; the default "
                     "storage format supports video_backend='pyav'."
                 ) from error
-        # Depth videos decode through pyav (torchcodec cannot emit 16-bit planes) over the same
-        # prefetched sources.
-        self._depth_units = depth_units(self.meta)
+        # Depth videos decode through pyav over the same prefetched sources.
+        self._depth_output_unit = depth_output_unit
         self._depth_encoder_configs = {
             key: DepthEncoderConfig.from_video_info(self.meta.features[key].get("info"))
             for key in self.meta.depth_keys
@@ -787,7 +789,7 @@ class LanceDatasetReader(BaseDatasetReader):
             depth_max=config.depth_max,
             shift=config.shift,
             use_log=config.use_log,
-            output_unit=self._depth_units[file_key[0]],
+            output_unit=self._depth_output_unit,
         )
 
     def _decode_depth_file_requests(

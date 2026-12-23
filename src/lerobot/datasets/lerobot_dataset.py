@@ -25,7 +25,7 @@ import torch.utils
 from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.errors import RevisionNotFoundError
 
-from lerobot.configs import DepthEncoderConfig, RGBEncoderConfig
+from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig, RGBEncoderConfig
 from lerobot.transforms import DatasetTransformPipeline
 from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE
 from lerobot.utils.import_utils import get_safe_default_video_backend
@@ -66,6 +66,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         download_videos: bool = True,
         video_backend: str | None = None,
         return_uint8: bool = False,
+        depth_output_unit: str = DEFAULT_DEPTH_UNIT,
         batch_encoding_size: int = 1,
         rgb_encoder: RGBEncoderConfig | None = None,
         depth_encoder: DepthEncoderConfig | None = None,
@@ -271,6 +272,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self.tolerance_s = tolerance_s
         self._video_backend = video_backend if video_backend else get_safe_default_video_backend()
         self._return_uint8 = return_uint8
+        self._depth_output_unit = depth_output_unit
         self._batch_encoding_size = batch_encoding_size
         self._encoder_threads = encoder_threads
 
@@ -294,6 +296,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             )
         self.root = self.meta.root
         self.revision = self.meta.revision
+        self.meta.rescale_depth_stats(self._depth_output_unit)
         self.transforms = transforms if transforms is not None else DatasetTransformPipeline()
         self.schema = LeRobotDatasetSchema(self.meta, self.transforms)
 
@@ -334,6 +337,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 "image_transforms": image_transforms,
                 "tolerance_s": tolerance_s,
                 "return_uint8": return_uint8,
+                "depth_output_unit": depth_output_unit,
                 "revision": revision,
                 "token": token,
             }
@@ -364,6 +368,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             delta_timestamps=delta_timestamps,
             image_transforms=image_transforms,
             return_uint8=return_uint8,
+            depth_output_unit=depth_output_unit,
         )
         self.reader = reader
 
@@ -453,6 +458,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 delta_timestamps=self.delta_timestamps,
                 image_transforms=self.image_transforms,
                 return_uint8=self._return_uint8,
+                depth_output_unit=self._depth_output_unit,
             )
         return self.reader
 
@@ -480,6 +486,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
     def fps(self) -> int:
         """Frames per second used during data collection."""
         return self.meta.fps
+
+    @property
+    def depth_output_unit(self) -> str:
+        """Physical unit (``"m"`` or ``"mm"``) depth maps and statistics are returned in on read."""
+        return self._depth_output_unit
 
     @property
     def num_frames(self) -> int:
@@ -919,6 +930,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.episodes = None
         obj._video_backend = video_backend if video_backend is not None else get_safe_default_video_backend()
         obj._return_uint8 = False
+        obj._depth_output_unit = DEFAULT_DEPTH_UNIT
         obj.schema = LeRobotDatasetSchema(obj.meta, obj.transforms)
         obj._batch_encoding_size = batch_encoding_size
         obj._encoder_threads = encoder_threads
@@ -1037,6 +1049,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.episodes = None
         obj._video_backend = video_backend if video_backend else get_safe_default_video_backend()
         obj._return_uint8 = False
+        obj._depth_output_unit = DEFAULT_DEPTH_UNIT
         obj._batch_encoding_size = batch_encoding_size
 
         # Load metadata (revision-safe when root is not provided)

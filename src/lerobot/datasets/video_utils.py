@@ -24,7 +24,7 @@ import tempfile
 import threading
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -40,7 +40,7 @@ from datasets.features.features import register_feature
 from PIL import Image
 
 from lerobot.configs import (
-    DEFAULT_DEPTH_UNIT,
+    DEPTH_METER_UNIT,
     DepthEncoderConfig,
     RGBEncoderConfig,
     VideoEncoderConfig,
@@ -49,7 +49,7 @@ from lerobot.configs import (
 )
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
-from .depth_utils import dequantize_depth, quantize_depth
+from .depth_utils import MM_PER_METRE, dequantize_depth, quantize_depth
 from .pyav_utils import get_pix_fmt_channels
 
 if TYPE_CHECKING:
@@ -65,24 +65,38 @@ def depth_encoder_configs(meta: "LeRobotDatasetMetadata") -> dict[str, DepthEnco
     }
 
 
-def depth_units(meta: "LeRobotDatasetMetadata") -> dict[str, str]:
-    """Recorded unit of every depth feature, millimetres for datasets that do not store it."""
+def image_depth_units(meta: "LeRobotDatasetMetadata") -> dict[str, str | None]:
+    """Stored physical unit of each depth feature saved as raw images rather than video."""
     return {
-        key: (meta.features[key].get("info") or {}).get("depth_unit") or DEFAULT_DEPTH_UNIT
+        key: (meta.features[key].get("info") or {}).get("depth_unit")
         for key in meta.depth_keys
+        if key in meta.image_keys
     }
 
 
-def dequantize_depth_frames(frames: torch.Tensor, encoder: DepthEncoderConfig, unit: str) -> torch.Tensor:
-    """Turn decoded depth-video codes back into physical depth in ``unit``."""
+def dequantize_depth_frames(
+    frames: torch.Tensor, encoder: DepthEncoderConfig, output_unit: str
+) -> torch.Tensor:
+    """Turn decoded depth-video codes back into physical depth in ``output_unit``."""
     return dequantize_depth(
         frames,
         depth_min=encoder.depth_min,
         depth_max=encoder.depth_max,
         shift=encoder.shift,
         use_log=encoder.use_log,
-        output_unit=unit,
+        output_unit=output_unit,
     )
+
+
+def convert_image_depth_units(
+    item: dict[str, Any], stored_units: Mapping[str, str | None], output_unit: str
+) -> None:
+    """Rescale raw-image depth features in place from their stored unit to ``output_unit``."""
+    for key, stored_unit in stored_units.items():
+        if key in item and stored_unit is not None and stored_unit != output_unit:
+            item[key] = (
+                item[key] * MM_PER_METRE if stored_unit == DEPTH_METER_UNIT else item[key] / MM_PER_METRE
+            )
 
 
 def normalize_rgb_frames(frames: torch.Tensor, return_uint8: bool) -> torch.Tensor:

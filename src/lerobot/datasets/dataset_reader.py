@@ -23,6 +23,7 @@ from pathlib import Path
 import datasets
 import torch
 
+from lerobot.configs import DEFAULT_DEPTH_UNIT
 from lerobot.utils.constants import LANGUAGE_COLUMNS, PAD_TIME
 
 from .dataset_metadata import LeRobotDatasetMetadata
@@ -38,10 +39,11 @@ from .io_utils import (
 from .utils import delta_window, resolve_episode_indices, shift_timestamps, task_name
 from .video_utils import (
     apply_rgb_transforms,
+    convert_image_depth_units,
     decode_video_frames,
     depth_encoder_configs,
-    depth_units,
     dequantize_depth_frames,
+    image_depth_units,
 )
 
 
@@ -123,6 +125,7 @@ class DatasetReader(BaseDatasetReader):
         delta_timestamps: dict[str, list[float]] | None,
         image_transforms: Callable | None,
         return_uint8: bool = False,
+        depth_output_unit: str = DEFAULT_DEPTH_UNIT,
     ):
         """Initialize the reader with metadata, filtering, and transform config.
 
@@ -142,6 +145,8 @@ class DatasetReader(BaseDatasetReader):
                 visual features.
             return_uint8: If True, return RGB video frames as raw uint8 tensors
                 instead of normalized float32.
+            depth_output_unit: Physical unit depth maps are dequantized to
+                (``"m"`` or ``"mm"``). Defaults to ``"mm"``.
         """
         self._meta = meta
         self.root = root
@@ -150,6 +155,7 @@ class DatasetReader(BaseDatasetReader):
         self._video_backend = video_backend
         self.set_image_transforms(image_transforms)
         self._return_uint8 = return_uint8
+        self._depth_output_unit = depth_output_unit
 
         self.hf_dataset: datasets.Dataset | None = None
         self._absolute_to_relative_idx: dict[int, int] | None = None
@@ -164,7 +170,7 @@ class DatasetReader(BaseDatasetReader):
             self.delta_indices = get_delta_indices(delta_timestamps, meta.fps)
 
         self._depth_encoder_configs = depth_encoder_configs(meta)
-        self._depth_units = depth_units(meta)
+        self._image_depth_units = image_depth_units(meta)
 
     def try_load(self) -> bool:
         """Attempt to load from local cache. Returns True if data is sufficient."""
@@ -441,7 +447,7 @@ class DatasetReader(BaseDatasetReader):
             )
             if vid_key in self._meta.depth_keys:
                 frames = dequantize_depth_frames(
-                    frames, self._depth_encoder_configs[vid_key], self._depth_units[vid_key]
+                    frames, self._depth_encoder_configs[vid_key], self._depth_output_unit
                 )
             return vid_key, frames.squeeze(0)
 
@@ -520,6 +526,7 @@ class DatasetReader(BaseDatasetReader):
 
         for item in items:
             apply_rgb_transforms(item, self._image_transforms, self._meta.camera_keys, self._meta.depth_keys)
+            convert_image_depth_units(item, self._image_depth_units, self._depth_output_unit)
             item["task"] = task_name(self._meta.tasks, item["task_index"])
 
         return items
