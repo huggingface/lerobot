@@ -348,8 +348,6 @@ def main(cfg: ProfileConfig) -> None:
         set_seed(cfg.seed or 0)
         dataset, _ = make_train_eval_datasets(cfg)
         schema = dataset.schema
-        if cfg.dataset.use_imagenet_stats:
-            schema = schema.with_imagenet_stats()
         prepare_policy_config(cfg, dataset)
         policy = make_policy(cfg.policy, schema=schema, dataset_meta=dataset.meta, rename_map=cfg.rename_map)
         cfg.save_pretrained(cfg.output_dir)

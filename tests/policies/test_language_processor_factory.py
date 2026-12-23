@@ -91,7 +91,7 @@ def _run_training_until_processors(monkeypatch, cfg, stats, *, main_process=Fals
     cfg.tf32 = True
     cfg.checkpoint_format = CheckpointFormat.SAFETENSORS
     cfg.peft = None
-    cfg.dataset = SimpleNamespace(image_transforms=ImageTransformsConfig(), use_imagenet_stats=False)
+    cfg.dataset = SimpleNamespace(image_transforms=ImageTransformsConfig())
     accelerator = SimpleNamespace(
         num_processes=1, process_index=0, device=torch.device("cpu"), wait_for_everyone=lambda: None
     )

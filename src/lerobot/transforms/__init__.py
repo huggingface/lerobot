@@ -27,6 +27,7 @@ from .dataset_transforms import (
     ScaleVectorTransform,
     SelectFeaturesTransform,
     SliceVectorTransform,
+    UseImagenetStatsTransform,
     pad_markers,
 )
 from .deprecated import (
@@ -111,6 +112,7 @@ __all__ = [
     "SelectFeaturesTransform",
     "SharpnessJitter",
     "SliceVectorTransform",
+    "UseImagenetStatsTransform",
     "make_batched_transform_from_config",
     "make_transform_from_config",
     "pad_markers",

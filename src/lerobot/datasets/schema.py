@@ -15,13 +15,10 @@
 # limitations under the License.
 from __future__ import annotations
 
-from copy import copy
 from typing import TYPE_CHECKING, Any
 
-import torch
-
 from lerobot.configs import is_depth_map
-from lerobot.utils.constants import IMAGENET_STATS, LANGUAGE_COLUMNS
+from lerobot.utils.constants import LANGUAGE_COLUMNS
 
 if TYPE_CHECKING:
     from lerobot.transforms import DatasetTransformPipeline
@@ -58,13 +55,3 @@ class LeRobotDatasetSchema:
     @property
     def has_language_columns(self) -> bool:
         return any(column in self.features for column in LANGUAGE_COLUMNS)
-
-    def with_imagenet_stats(self) -> LeRobotDatasetSchema:
-        """Schema with the ImageNet mean and std for the RGB cameras. Depth cameras keep their own."""
-        if self.stats is None:
-            return self
-        imagenet = {name: torch.tensor(value, dtype=torch.float32) for name, value in IMAGENET_STATS.items()}
-        rgb_keys = [key for key in self.camera_keys if key not in self.depth_keys]
-        schema = copy(self)
-        schema.stats = {**self.stats, **{key: {**self.stats.get(key, {}), **imagenet} for key in rgb_keys}}
-        return schema

@@ -38,7 +38,7 @@ def get_policy_stats(ds_repo_id: str, policy_name: str, policy_kwargs: dict):
     train_cfg.validate()  # Needed for auto-setting some parameters
 
     dataset, _ = make_train_eval_datasets(train_cfg)
-    schema = dataset.schema.with_imagenet_stats()
+    schema = dataset.schema
     policy = make_policy(train_cfg.policy, schema=schema, dataset_meta=dataset.meta)
     preprocessor, postprocessor = make_pre_post_processors(train_cfg.policy, dataset_stats=schema.stats)
     policy.train()

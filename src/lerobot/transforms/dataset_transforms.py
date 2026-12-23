@@ -30,6 +30,7 @@ from torchvision.transforms import InterpolationMode
 
 from lerobot.utils.constants import (
     DEFAULT_FEATURES,
+    IMAGENET_STATS,
     LANGUAGE_COLUMNS,
     PAD_DIM,
     PAD_KEY,
@@ -84,7 +85,7 @@ class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
         return features
 
     def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        """Analytically update dataset normalization stats. Defaults to a no-op."""
+        """Statistics to normalize the transformed samples with. Defaults to a no-op."""
         return stats
 
 
@@ -623,6 +624,21 @@ class ConvertDepthUnitTransform(DatasetTransform):
         return stats
 
 
+@DatasetTransform.register_subclass("use_imagenet_stats")
+@dataclass
+class UseImagenetStatsTransform(DatasetTransform):
+    """Normalize camera features with the ImageNet mean and std. The samples are unchanged."""
+
+    keys: list[str]
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        return item
+
+    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        imagenet = {name: torch.tensor(value, dtype=torch.float32) for name, value in IMAGENET_STATS.items()}
+        return {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in self.keys}}
+
+
 @DatasetTransform.register_subclass("fill_missing_feature_like")
 @dataclass
 class FillMissingFeatureLikeTransform(DatasetTransform):
@@ -712,7 +728,7 @@ class DatasetTransformPipeline:
         return features
 
     def transform_stats(self, stats: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]] | None:
-        """Statistics of the transformed samples."""
+        """Statistics to normalize the transformed samples with."""
         if stats is None:
             return None
         for step in self.steps:

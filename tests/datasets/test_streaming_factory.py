@@ -37,6 +37,7 @@ from lerobot.transforms import (
     RenameFeaturesTransform,
     ScaleVectorTransform,
     SliceVectorTransform,
+    UseImagenetStatsTransform,
 )
 from lerobot.utils.constants import IMAGENET_STATS, PAD_DIM, PAD_KEY, PAD_SIZE, PAD_TIME
 from tests.fixtures.constants import DUMMY_REPO_ID
@@ -428,8 +429,10 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
     assert isinstance(eval_dataset, LeRobotDataset)
 
     # Both train and eval receive the deterministic transforms, while eval skips image_transforms.
-    assert train_dataset.transforms.steps == transforms
-    assert eval_dataset.transforms.steps == transforms
+    # The ImageNet statistics come last and cover the renamed and the filled cameras.
+    rgb_keys = ["observation.images.main", "observation.images.wrist", "observation.images.aux"]
+    assert train_dataset.transforms.steps == [*transforms, UseImagenetStatsTransform(rgb_keys)]
+    assert eval_dataset.transforms.steps == train_dataset.transforms.steps
     assert train_dataset.schema.features == eval_dataset.schema.features
     assert (
         train_dataset.schema.features["observation.state"]
@@ -461,17 +464,10 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
     assert train_dataset.schema.stats["observation.state"]["mean"].shape == (5,)
     np.testing.assert_allclose(train_dataset.schema.stats["observation.state"]["mean"][3:], [0.0, 0.0])
     np.testing.assert_allclose(train_dataset.schema.stats["observation.state"]["std"][3:], [1.0, 1.0])
-    # The ImageNet statistics are chosen by the caller and change neither the dataset nor its metadata.
-    imagenet = train_dataset.schema.with_imagenet_stats()
-    assert imagenet.stats is not None
-    torch.testing.assert_close(
-        imagenet.stats["observation.images.main"]["mean"],
-        torch.tensor(IMAGENET_STATS["mean"], dtype=torch.float32),
-    )
-    np.testing.assert_array_equal(
-        train_dataset.schema.stats["observation.images.main"]["mean"],
-        train_dataset.meta.stats["laptop"]["mean"],
-    )
+    for key in rgb_keys:
+        torch.testing.assert_close(
+            train_dataset.schema.stats[key]["mean"], torch.tensor(IMAGENET_STATS["mean"], dtype=torch.float32)
+        )
 
     # __getitem__ and __getitems__ produce identical transformed samples and pad markers.
     single = train_dataset[0]
