@@ -23,7 +23,6 @@ from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .types import StreamingSamplingStrategy
-from .video import DEFAULT_DEPTH_UNIT, DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT
 
 logger = logging.getLogger(__name__)
 
@@ -59,9 +58,6 @@ class DatasetConfig:
     # When True, RGB video frames are returned as uint8 tensors (0-255) instead of float32 (0.0-1.0).
     # This reduces memory and speeds up DataLoader IPC. The training pipeline handles the conversion.
     return_uint8: bool = False
-    # Unit of the depth maps and their statistics: "mm" (millimeters) or "m" (metres). Cameras recorded
-    # in the other unit get a `convert_depth_unit` transform before `transforms`.
-    depth_output_unit: str = DEFAULT_DEPTH_UNIT
     # Tolerance in seconds to check that timestamps, decoded video frames and `delta_timestamps`
     # are in sync with the fps of the dataset.
     tolerance_s: float = 1e-4
@@ -122,10 +118,6 @@ class DatasetConfig:
         if self.eval_split != 0.0 and self.streaming:
             raise ValueError(
                 "eval_split requires map-style datasets and is not supported with dataset.streaming=true."
-            )
-        if self.depth_output_unit not in (DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT):
-            raise ValueError(
-                f"depth_output_unit must be '{DEPTH_METER_UNIT}' or '{DEPTH_MILLIMETER_UNIT}', got {self.depth_output_unit!r}"
             )
         if not (0.0 <= self.eval_split < 1.0):
             raise ValueError(f"eval_split must be in [0.0, 1.0), got {self.eval_split}")

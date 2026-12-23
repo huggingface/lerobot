@@ -18,13 +18,7 @@ import math
 from typing import TYPE_CHECKING, cast
 
 from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
-from lerobot.transforms import (
-    ConvertDepthUnitTransform,
-    DatasetTransform,
-    DatasetTransformPipeline,
-    ImageTransforms,
-    UseImagenetStatsTransform,
-)
+from lerobot.transforms import DatasetTransformPipeline, ImageTransforms, UseImagenetStatsTransform
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
@@ -155,32 +149,19 @@ def resolve_transforms(
 ) -> DatasetTransformPipeline:
     """Build the transform pipeline of one dataset.
 
-    The configured `transforms` run between two steps that depend on the dataset. `depth_output_unit`
-    first converts the depth cameras recorded in another unit. `use_imagenet_stats` comes last, so that
-    it covers every RGB camera of the transformed samples.
+    `use_imagenet_stats` adds a step after the configured `transforms`, so that it covers every RGB
+    camera of the transformed samples.
 
     Args:
         dataset_cfg (`DatasetConfig`):
-            Dataset configuration that supplies `transforms`, `depth_output_unit` and `use_imagenet_stats`.
+            Dataset configuration that supplies `transforms` and `use_imagenet_stats`.
         ds_meta (`LeRobotDatasetMetadata`):
             Metadata of the stored dataset.
 
     Returns:
         `DatasetTransformPipeline`: The steps applied to each sample, its features and its statistics.
     """
-    steps: list[DatasetTransform] = []
-    for key in ds_meta.depth_keys:
-        unit = (ds_meta.features[key].get("info") or {}).get("depth_unit")
-        if unit is None:
-            logger.warning(
-                f"Depth feature {key!r} has no 'depth_unit' in its info (meta/info.json). Its frames and "
-                f"stats are not converted to {dataset_cfg.depth_output_unit!r}."
-            )
-        elif unit != dataset_cfg.depth_output_unit:
-            steps.append(
-                ConvertDepthUnitTransform([key], from_unit=unit, to_unit=dataset_cfg.depth_output_unit)
-            )
-    steps.extend(dataset_cfg.transforms)
+    steps = list(dataset_cfg.transforms)
     if dataset_cfg.use_imagenet_stats:
         schema = LeRobotDatasetSchema(ds_meta, DatasetTransformPipeline(steps))
         rgb_keys = [key for key in schema.camera_keys if key not in schema.depth_keys]
