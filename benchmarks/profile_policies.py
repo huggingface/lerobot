@@ -36,7 +36,7 @@ from torch.utils.data import default_collate
 from lerobot.configs import parser
 from lerobot.configs.parallelism import world_size_from_env
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.datasets import DatasetSchema, factory, make_train_eval_datasets
+from lerobot.datasets import LeRobotDatasetSchema, factory, make_train_eval_datasets
 from lerobot.datasets.compute_stats import RunningQuantileStats
 from lerobot.distributed.factory import make_accelerator
 from lerobot.optim.factory import make_optimizer_and_scheduler
@@ -161,7 +161,7 @@ def inference_observation(
     cfg: ProfileConfig, dataset: Any, indices: list[int], raw_batch: dict[str, Any]
 ) -> dict[str, Any]:
     """Prepare a fixed observation outside the timed inference loop."""
-    if not dataset.transforms:
+    if not dataset.transforms.steps:
         return current_observation(deepcopy(raw_batch), dataset, cfg.rename_map)
 
     # A transformed column may combine several native windows. Read the anchor before
@@ -175,7 +175,7 @@ def inference_observation(
     return current_observation(default_collate([anchors[i] for i in indices]), anchors, cfg.rename_map)
 
 
-def profiling_stats(cfg: ProfileConfig, policy: Any, dataset: Any, schema: DatasetSchema) -> dict:
+def profiling_stats(cfg: ProfileConfig, policy: Any, dataset: Any, schema: LeRobotDatasetSchema) -> dict:
     stats = deepcopy(rename_stats(schema.stats, cfg.rename_map))
     if cfg.compute_missing_quantiles:
         features = {**policy.config.input_features, **policy.config.output_features}

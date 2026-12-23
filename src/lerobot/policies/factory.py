@@ -30,7 +30,7 @@ from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError
 
 if TYPE_CHECKING:
-    from lerobot.datasets import DatasetSchema, LeRobotDatasetMetadata
+    from lerobot.datasets import LeRobotDatasetMetadata, LeRobotDatasetSchema
 
 from lerobot.configs import FeatureType, PreTrainedConfig
 from lerobot.envs import EnvConfig, env_to_policy_features
@@ -262,7 +262,7 @@ def has_peft_adapter_config(
 
 def make_policy(
     cfg: PreTrainedConfig,
-    schema: DatasetSchema | None = None,
+    schema: LeRobotDatasetSchema | None = None,
     env_cfg: EnvConfig | None = None,
     rename_map: dict[str, str] | None = None,
     defer_weight_load: bool = False,
@@ -274,13 +274,13 @@ def make_policy(
 
     This factory function handles the logic of creating a policy, which requires
     determining the input and output feature shapes. These shapes can be derived
-    either from a `DatasetSchema` or an `EnvConfig` object. The function
+    either from a `LeRobotDatasetSchema` or an `EnvConfig` object. The function
     can either initialize a new policy from scratch or load a pretrained one.
 
     Args:
         cfg (PreTrainedConfig): The configuration for the policy to be created. If
             `cfg.pretrained_path` is set, the policy will be loaded with weights from that path.
-        schema (DatasetSchema | None): Schema of the training samples, used to infer feature shapes and
+        schema (LeRobotDatasetSchema | None): Schema of the training samples, used to infer feature shapes and
             types. Also provides statistics for normalization layers.
         env_cfg (EnvConfig | None): Environment configuration used to infer feature shapes and
             types. One of `schema` or `env_cfg` must be provided.

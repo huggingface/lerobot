@@ -18,7 +18,7 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
-from lerobot.transforms import ImageTransforms
+from lerobot.transforms import DatasetTransformPipeline, ImageTransforms
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
@@ -179,7 +179,7 @@ def _make_single_dataset(
         "subfolder": dataset_cfg.subfolder,
         "delta_timestamps": delta_timestamps,
         "tolerance_s": dataset_cfg.tolerance_s,
-        "transforms": dataset_cfg.transforms,
+        "transforms": DatasetTransformPipeline(dataset_cfg.transforms),
         "video_backend": dataset_cfg.video_backend,
         "video_decoder_cache_size": dataset_cfg.video_decoder_cache_size,
         "depth_output_unit": dataset_cfg.depth_output_unit,

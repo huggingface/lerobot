@@ -30,8 +30,10 @@ from lerobot.configs.video import (
     DEPTH_MILLIMETER_UNIT,
     DEPTH_QMAX,
 )
+from lerobot.datasets.dataset_tools import recompute_stats
 from lerobot.datasets.depth_utils import dequantize_depth, quantize_depth
 from lerobot.datasets.image_writer import image_array_to_pil_image, write_image
+from lerobot.datasets.io_utils import load_stats
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
 from lerobot.utils.constants import DEFAULT_FEATURES
@@ -310,9 +312,14 @@ class TestDepthUnitMetadata:
         read_dataset = LeRobotDataset(
             repo_id=DUMMY_REPO_ID, root=tmp_path / "ds", depth_output_unit=output_unit
         )
-        stats = read_dataset.meta.stats[DEPTH_KEY]
+        stats = read_dataset.schema.stats[DEPTH_KEY]
         np.testing.assert_allclose(float(np.asarray(stats["mean"]).reshape(-1)[0]), expected, rtol=0.05)
         np.testing.assert_allclose(float(np.asarray(stats["count"]).reshape(-1)[0]), count)
+
+        # The stored stats keep the recorded unit, also after they are written back.
+        recompute_stats(read_dataset)
+        stored = load_stats(tmp_path / "ds")[DEPTH_KEY]["mean"]
+        np.testing.assert_allclose(float(stored.reshape(-1)[0]), 2.0, rtol=0.05)
 
         stream_dataset = StreamingLeRobotDataset(
             repo_id=DUMMY_REPO_ID, root=tmp_path / "ds", depth_output_unit=output_unit

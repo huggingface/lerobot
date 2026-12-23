@@ -26,6 +26,7 @@ from .dataset_transforms import (
     ScaleVectorTransform,
     SelectFeaturesTransform,
     SliceVectorTransform,
+    pad_markers,
 )
 from .deprecated import (
     CoarseDropout,
@@ -110,4 +111,5 @@ __all__ = [
     "SliceVectorTransform",
     "make_batched_transform_from_config",
     "make_transform_from_config",
+    "pad_markers",
 ]

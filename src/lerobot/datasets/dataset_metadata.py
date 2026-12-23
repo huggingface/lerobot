@@ -29,14 +29,13 @@ from huggingface_hub import snapshot_download, sync_bucket
 from huggingface_hub.constants import DEFAULT_REVISION
 from huggingface_hub.utils import WeakFileLock
 
-from lerobot.configs import DEPTH_METER_UNIT, VideoEncoderConfig, is_depth_map
+from lerobot.configs import VideoEncoderConfig, is_depth_map
 from lerobot.utils.constants import DEFAULT_FEATURES, HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE, LANGUAGE_COLUMNS
 from lerobot.utils.feature_utils import _validate_feature_names
 from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.utils import flatten_dict
 
 from .compute_stats import aggregate_stats
-from .depth_utils import MM_PER_METRE
 from .feature_utils import canonicalize_depth_marker, create_empty_dataset_info
 from .io_utils import (
     get_file_size_in_mb,
@@ -49,7 +48,6 @@ from .io_utils import (
     write_tasks,
 )
 from .language import DEFAULT_TOOLS
-from .schema import DatasetSchema
 from .storage import DEFAULT_STORAGE_FORMAT, dataset_location
 from .utils import (
     DEFAULT_EPISODES_PATH,
@@ -422,11 +420,6 @@ class LeRobotDatasetMetadata:
         return self.info.features
 
     @property
-    def schema(self) -> DatasetSchema:
-        """Schema of the samples stored in the files."""
-        return DatasetSchema(self.features, self.stats)
-
-    @property
     def image_keys(self) -> list[str]:
         """Keys to access visual modalities stored as images."""
         return [key for key, ft in self.features.items() if ft["dtype"] == "image"]
@@ -445,35 +438,6 @@ class LeRobotDatasetMetadata:
         """
 
         return [key for key, ft in self.features.items() if is_depth_map(ft)]
-
-    def rescale_depth_stats(self, output_unit: str) -> None:
-        """Rescale depth feature stats in place from their recorded unit to ``output_unit``.
-
-        Depth stats are stored in the unit the frames were recorded in
-        (``features[key]["info"]["depth_unit"]``), while frames are returned in
-        ``output_unit`` on read. This converts the unit-bearing stat entries so
-        stats match the frames consumers see.
-        """
-        missing_unit_keys = [
-            key for key in self.depth_keys if (self.features[key].get("info") or {}).get("depth_unit") is None
-        ]
-        if missing_unit_keys:
-            logger.warning(
-                f"Depth feature(s) {missing_unit_keys} have no recorded 'depth_unit' in their info. "
-                f"Depth maps and stats for these keys will be returned AS IS, with no unit conversion "
-                f"to the requested output unit {output_unit!r}. Re-record the dataset or set 'depth_unit' "
-                f"in the feature info (meta/info.json) to enable conversion."
-            )
-        if self.stats is None:
-            return
-        for key in self.depth_keys:
-            stored_unit = (self.features[key].get("info") or {}).get("depth_unit")
-            if stored_unit is None or stored_unit == output_unit or key not in self.stats:
-                continue
-            factor = MM_PER_METRE if stored_unit == DEPTH_METER_UNIT else 1.0 / MM_PER_METRE
-            self.stats[key] = {
-                stat: value if stat == "count" else value * factor for stat, value in self.stats[key].items()
-            }
 
     @property
     def camera_keys(self) -> list[str]:
