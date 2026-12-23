@@ -34,8 +34,7 @@ from lerobot.utils.constants import (
     PAD_TIME,
 )
 
-RESERVED_KEYS = (*DEFAULT_FEATURES, "task", *LANGUAGE_COLUMNS)
-CAMERA_DTYPES = ("video", "image")
+_RESERVED_KEYS = (*DEFAULT_FEATURES, "task", *LANGUAGE_COLUMNS)
 
 
 @dataclass
@@ -106,34 +105,18 @@ def _feature_key(key: str) -> str:
     return key.removeprefix(f"{PAD_TIME}.")
 
 
-def _flatten_dim_names(names: Any, size: int) -> list[str | None] | None:
-    if names is None:
-        return None
-    if isinstance(names, list):
-        return names if len(names) == size else None
-    if isinstance(names, dict) and all(isinstance(v, (list, tuple)) for v in names.values()):
-        flat = [name for group in names.values() for name in group]
-        return flat if len(flat) == size else None
-    return None
-
-
-def _is_chw_feature(feature: dict[str, Any]) -> bool:
+def _dim_names(feature: dict[str, Any]) -> list[str | None] | None:
+    """One name per value of a vector feature. Grouped names such as ``{"motors": [...]}`` are flattened."""
     names = feature.get("names")
-    return isinstance(names, (list, tuple)) and len(names) == 3 and names[0] in ("channel", "channels")
+    if isinstance(names, dict) and all(isinstance(group, list) for group in names.values()):
+        names = [name for group in names.values() for name in group]
+    return names if isinstance(names, list) and len(names) == feature["shape"][-1] else None
 
 
-def _image_hwc(feature: dict[str, Any]) -> tuple[int, int, int]:
-    if _is_chw_feature(feature):
-        channels, height, width = feature["shape"]
-    else:
-        height, width, channels = feature["shape"]
-    return height, width, channels
-
-
-def _with_image_hw(feature: dict[str, Any], height: int, width: int) -> dict[str, Any]:
-    _, _, channels = _image_hwc(feature)
-    new_shape = (channels, height, width) if _is_chw_feature(feature) else (height, width, channels)
-    return {**feature, "shape": new_shape}
+def _channel_axis(feature: dict[str, Any]) -> int:
+    """Position of the channels in the shape of a camera feature, which is (H, W, C) or (C, H, W)."""
+    names = feature.get("names")
+    return 0 if names and names[0] in ("channel", "channels") else 2
 
 
 @DatasetTransform.register_subclass("rename_features")
@@ -170,7 +153,7 @@ class SelectFeaturesTransform(DatasetTransform):
     keys: list[str]
 
     def _select(self, mapping: dict[str, Any]) -> dict[str, Any]:
-        kept = (*self.keys, *RESERVED_KEYS)
+        kept = (*self.keys, *_RESERVED_KEYS)
         return {key: value for key, value in mapping.items() if _feature_key(key) in kept}
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
@@ -200,10 +183,12 @@ class SliceVectorTransform(DatasetTransform):
         self, features: dict[str, dict], stats: dict[str, dict]
     ) -> tuple[dict[str, dict], dict[str, dict]]:
         feature = features[self.key]
-        dim = feature["shape"][-1]
-        sliced: dict[str, Any] = {**feature, "shape": (*feature["shape"][:-1], len(self.indices))}
-        flat_names = _flatten_dim_names(feature.get("names"), dim)
-        sliced["names"] = [flat_names[i] for i in self.indices] if flat_names is not None else None
+        names = _dim_names(feature)
+        sliced = {
+            **feature,
+            "shape": (*feature["shape"][:-1], len(self.indices)),
+            "names": names and [names[i] for i in self.indices],
+        }
         return {**features, self.key: sliced}, map_stats(stats, [self.key], self._slice)
 
 
@@ -234,23 +219,11 @@ class ConcatVectorsTransform(DatasetTransform):
         parts = [features.pop(key) for key in self.keys]
         if self.output_key in features:
             raise ValueError(f"The dataset already has a feature {self.output_key!r}.")
-        sizes = [part["shape"][-1] for part in parts]
-        flat_names = [
-            _flatten_dim_names(part.get("names"), size) for part, size in zip(parts, sizes, strict=True)
-        ]
-        names = (
-            [
-                name
-                for part_names, size in zip(flat_names, sizes, strict=True)
-                for name in (part_names or [None] * size)
-            ]
-            if any(part_names is not None for part_names in flat_names)
-            else None
-        )
+        names = [name for part in parts for name in _dim_names(part) or [None] * part["shape"][-1]]
         features[self.output_key] = {
             "dtype": parts[0]["dtype"],
-            "shape": (*parts[0]["shape"][:-1], sum(sizes)),
-            "names": names,
+            "shape": (*parts[0]["shape"][:-1], len(names)),
+            "names": names if any(names) else None,
         }
 
         # The statistics of some dimensions do not describe the whole vector.
@@ -309,7 +282,10 @@ class ResizeImageTransform(DatasetTransform):
     ) -> tuple[dict[str, dict], dict[str, dict]]:
         features = dict(features)
         for key in self.keys:
-            features[key] = _with_image_hw(features[key], self.size[0], self.size[1])
+            axis = _channel_axis(features[key])
+            shape = list(self.size)
+            shape.insert(axis, features[key]["shape"][axis])
+            features[key] = {**features[key], "shape": tuple(shape)}
         return features, stats
 
 
@@ -363,7 +339,9 @@ class UseImagenetStatsTransform(DatasetTransform):
     ) -> tuple[dict[str, dict], dict[str, dict]]:
         imagenet = {name: torch.tensor(value, dtype=torch.float32) for name, value in IMAGENET_STATS.items()}
         rgb_keys = [
-            key for key, ft in features.items() if ft["dtype"] in CAMERA_DTYPES and _image_hwc(ft)[2] == 3
+            key
+            for key, ft in features.items()
+            if ft["dtype"] in ("video", "image") and ft["shape"][_channel_axis(ft)] == 3
         ]
         return features, {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
 
