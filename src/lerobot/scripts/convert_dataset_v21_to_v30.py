@@ -193,8 +193,9 @@ def convert_tasks(root, new_root):
 def concat_data_files(paths_to_cat, new_root, chunk_idx, file_idx, image_keys):
     # TODO(rcadene): to save RAM use Dataset.from_parquet(file) and concatenate_datasets
     # Concatenate in Arrow: a pandas round trip breaks on fixed-shape ArrayND columns (datasets' pandas
-    # extension dtype cannot be compared by pd.concat).
-    table = pa.concat_tables([pq.read_table(file) for file in paths_to_cat])
+    # extension dtype cannot be compared by pd.concat). "permissive" keeps what pd.concat accepted: columns
+    # matched by name and numeric widths promoted when episode files disagree.
+    table = pa.concat_tables([pq.read_table(file) for file in paths_to_cat], promote_options="permissive")
 
     path = new_root / DEFAULT_DATA_PATH.format(chunk_index=chunk_idx, file_index=file_idx)
     path.parent.mkdir(parents=True, exist_ok=True)

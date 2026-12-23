@@ -22,6 +22,7 @@ import pytest
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 pytest.importorskip("jsonlines", reason="jsonlines is required (install lerobot[dataset])")
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 from datasets import Array3D, Dataset, Features, Image, Value
 from PIL import Image as PILImage
@@ -108,3 +109,45 @@ def test_concat_data_files_casts_raw_images_alongside_arraynd(tmp_path):
         np.testing.assert_array_equal(
             np.asarray(row["observation.image"]), np.full((4, 4, 3), 30 + 100 * ep, dtype=np.uint8)
         )
+
+
+def test_concat_data_files_promotes_mixed_float_width(tmp_path):
+    # pd.concat upcast float32 + float64 episodes to float64; a strict Arrow concat raises ArrowInvalid.
+    first = tmp_path / "episode_000000.parquet"
+    second = tmp_path / "episode_000001.parquet"
+    pq.write_table(pa.table({"action": pa.array([0.5, 1.5], type=pa.float32()), "index": [0, 1]}), first)
+    pq.write_table(pa.table({"action": pa.array([2.5, 3.5], type=pa.float64()), "index": [2, 3]}), second)
+
+    concat_data_files([first, second], tmp_path / "new", 0, 0, image_keys=[])
+
+    table = pq.read_table(tmp_path / "new" / DEFAULT_DATA_PATH.format(chunk_index=0, file_index=0))
+    assert table.schema.field("action").type == pa.float64()
+    assert table["action"].to_pylist() == [0.5, 1.5, 2.5, 3.5]
+    assert table["index"].to_pylist() == [0, 1, 2, 3]
+
+
+def test_concat_data_files_aligns_reordered_columns(tmp_path):
+    # pd.concat matched columns by name; a strict Arrow concat rejects a different column order.
+    first = tmp_path / "episode_000000.parquet"
+    second = tmp_path / "episode_000001.parquet"
+    features = Features(
+        {"observation.depth": Array3D(shape=(2, 2, 1), dtype="float32"), "index": Value("int64")}
+    )
+    Dataset.from_dict(
+        {"observation.depth": np.zeros((2, 2, 2, 1), dtype=np.float32), "index": [0, 1]}, features=features
+    ).to_parquet(first)
+    reordered = Features(
+        {"index": Value("int64"), "observation.depth": Array3D(shape=(2, 2, 1), dtype="float32")}
+    )
+    Dataset.from_dict(
+        {"index": [2, 3], "observation.depth": np.ones((2, 2, 2, 1), dtype=np.float32)}, features=reordered
+    ).to_parquet(second)
+
+    concat_data_files([first, second], tmp_path / "new", 0, 0, image_keys=[])
+
+    table = pq.read_table(tmp_path / "new" / DEFAULT_DATA_PATH.format(chunk_index=0, file_index=0))
+    assert table.column_names == ["observation.depth", "index"]
+    assert table["index"].to_pylist() == [0, 1, 2, 3]
+    depth = np.asarray(table["observation.depth"].to_pylist(), dtype=np.float32)
+    assert depth.shape == (4, 2, 2, 1)
+    assert depth[:2].sum() == 0 and depth[2:].sum() == 8
