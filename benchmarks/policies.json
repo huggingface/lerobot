@@ -182,7 +182,8 @@
       "args": [
         "--dataset.repo_id=lerobot/libero_plus",
         "--compute_missing_quantiles=true",
-        "--policy.chunk_size=10"
+        "--policy.fps=20",
+        "--policy.chunk_size=20"
       ]
     },
     "smolvla": {
