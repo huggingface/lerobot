@@ -577,7 +577,7 @@ def serve_foxglove_dataset_playback(
     # Dataset-wide q01/q99 depth bounds (fallback min/max) used to normalize depth to [0, 1].
     depth_ranges: dict[str, tuple[float, float]] = {}
     for key in schema.depth_keys:
-        stats = (schema.stats or {}).get(key)
+        stats = schema.stats.get(key)
         if not stats:
             continue
         lo = stats["q01"] if "q01" in stats else stats["min"]
