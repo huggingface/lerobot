@@ -18,11 +18,10 @@ import math
 from typing import TYPE_CHECKING, cast
 
 from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
-from lerobot.transforms import DatasetTransformPipeline, ImageTransforms, UseImagenetStatsTransform
+from lerobot.transforms import DatasetTransformPipeline, ImageTransforms
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
-from .schema import LeRobotDatasetSchema
 from .storage import DEFAULT_STORAGE_FORMAT, is_bucket_root, load_dataset_metadata
 from .streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
 from .utils import resolve_episode_indices
@@ -144,36 +143,9 @@ def _load_metadata(dataset_cfg: DatasetConfig) -> LeRobotDatasetMetadata:
     return ds_meta
 
 
-def resolve_transforms(
-    dataset_cfg: DatasetConfig, ds_meta: LeRobotDatasetMetadata
-) -> DatasetTransformPipeline:
-    """Build the transform pipeline of one dataset.
-
-    `use_imagenet_stats` adds a step after the configured `transforms`, so that it covers every RGB
-    camera of the transformed samples.
-
-    Args:
-        dataset_cfg (`DatasetConfig`):
-            Dataset configuration that supplies `transforms` and `use_imagenet_stats`.
-        ds_meta (`LeRobotDatasetMetadata`):
-            Metadata of the stored dataset.
-
-    Returns:
-        `DatasetTransformPipeline`: The steps applied to each sample, its features and its statistics.
-    """
-    steps = list(dataset_cfg.transforms)
-    if dataset_cfg.use_imagenet_stats:
-        schema = LeRobotDatasetSchema(ds_meta, DatasetTransformPipeline(steps))
-        rgb_keys = [key for key in schema.camera_keys if key not in schema.depth_keys]
-        if rgb_keys:
-            steps.append(UseImagenetStatsTransform(rgb_keys))
-    return DatasetTransformPipeline(steps)
-
-
 def _make_single_dataset(
     dataset_cfg: DatasetConfig,
     delta_timestamps: dict[str, list[float]] | None,
-    transforms: DatasetTransformPipeline,
     *,
     episodes: list[int] | None,
     image_transforms: ImageTransforms | None,
@@ -181,6 +153,7 @@ def _make_single_dataset(
     num_workers: int = 0,
 ) -> LeRobotDataset | StreamingLeRobotDataset:
     """Build a map-style or streaming dataset from `dataset_cfg`."""
+    transforms = DatasetTransformPipeline(dataset_cfg.transforms)
     dataset: LeRobotDataset | StreamingLeRobotDataset
     if not dataset_cfg.streaming:
         dataset = LeRobotDataset(
@@ -248,7 +221,6 @@ def make_train_eval_datasets(
     dataset_cfg = cfg.dataset
     ds_meta = _load_metadata(dataset_cfg)
     delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, ds_meta)
-    transforms = resolve_transforms(dataset_cfg, ds_meta)
     episodes = resolve_episode_indices(
         dataset_cfg.episodes, ds_meta.total_episodes, dataset_cfg.exclude_episodes
     )
@@ -265,7 +237,6 @@ def make_train_eval_datasets(
     train_dataset = _make_single_dataset(
         dataset_cfg,
         delta_timestamps,
-        transforms,
         episodes=train_episodes,
         image_transforms=train_image_transforms,
         seed=seed,
@@ -281,7 +252,6 @@ def make_train_eval_datasets(
     eval_dataset = _make_single_dataset(
         dataset_cfg,
         delta_timestamps,
-        transforms,
         episodes=eval_episodes,
         image_transforms=None,
     )

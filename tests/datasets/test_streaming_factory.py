@@ -92,7 +92,6 @@ def test_factory_wires_production_streaming_settings(
 
     monkeypatch.setattr(factory, "load_dataset_metadata", load_metadata)
     monkeypatch.setattr(factory, "resolve_delta_timestamps", lambda *args, **kwargs: {"action": [0.0]})
-    monkeypatch.setattr(factory, "resolve_transforms", lambda *args: DatasetTransformPipeline())
     monkeypatch.setattr(factory, "StreamingLeRobotDataset", DummyStreamingDataset)
     dataset_config = DatasetConfig(
         repo_id="owner/dataset",
@@ -189,7 +188,6 @@ def test_factory_passes_train_seed_to_streaming_dataset(
         lambda *args, **kwargs: SimpleNamespace(storage_format="lerobot", total_episodes=1),
     )
     monkeypatch.setattr(factory, "resolve_delta_timestamps", lambda *args, **kwargs: None)
-    monkeypatch.setattr(factory, "resolve_transforms", lambda *args: DatasetTransformPipeline())
     monkeypatch.setattr(factory, "StreamingLeRobotDataset", DummyStreamingDataset)
 
     _, eval_dataset = factory.make_train_eval_datasets(_streaming_cfg(None, cfg_seed))
@@ -366,8 +364,7 @@ def test_single_dataset_uses_configured_transforms(tmp_path, lerobot_dataset_fac
         transforms=[PadVectorTransform(key="state", size=8)],
     )
 
-    transforms = DatasetTransformPipeline(cfg.transforms)
-    dataset = factory._make_single_dataset(cfg, None, transforms, episodes=None, image_transforms=None)
+    dataset = factory._make_single_dataset(cfg, None, episodes=None, image_transforms=None)
     sample = next(iter(dataset)) if streaming else dataset[0]
     assert dataset.schema.features["state"]["shape"] == sample["state"].shape == (8,)
     assert sample["pad.dim.state"].tolist() == [False] * 6 + [True] * 2
@@ -399,6 +396,7 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
         CropImageTransform(keys=["observation.images.main"], top=4, left=8, height=32, width=48),
         PadImageTransform(keys=["observation.images.main"], size=(40, 64)),
         FillMissingFeatureLikeTransform(key="observation.images.aux", like="observation.images.wrist"),
+        UseImagenetStatsTransform(),
     ]
 
     cfg = SimpleNamespace(
@@ -406,7 +404,6 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
             repo_id=DUMMY_REPO_ID,
             root=str(root),
             eval_split=0.25,
-            use_imagenet_stats=True,
             transforms=transforms,
             delta_indices={"state": [-1, 0], "laptop": [-1, 0], "phone": [-1, 0]},
         ),
@@ -429,10 +426,8 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
     assert isinstance(eval_dataset, LeRobotDataset)
 
     # Both train and eval receive the deterministic transforms, while eval skips image_transforms.
-    # The ImageNet statistics come last and cover the renamed and the filled cameras.
-    rgb_keys = ["observation.images.main", "observation.images.wrist", "observation.images.aux"]
-    assert train_dataset.transforms.steps == [*transforms, UseImagenetStatsTransform(rgb_keys)]
-    assert eval_dataset.transforms.steps == train_dataset.transforms.steps
+    assert train_dataset.transforms.steps == transforms
+    assert eval_dataset.transforms.steps == transforms
     assert train_dataset.schema.features == eval_dataset.schema.features
     assert (
         train_dataset.schema.features["observation.state"]
@@ -464,7 +459,8 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
     assert train_dataset.schema.stats["observation.state"]["mean"].shape == (5,)
     np.testing.assert_allclose(train_dataset.schema.stats["observation.state"]["mean"][3:], [0.0, 0.0])
     np.testing.assert_allclose(train_dataset.schema.stats["observation.state"]["std"][3:], [1.0, 1.0])
-    for key in rgb_keys:
+    # The last step covers the renamed and the filled cameras.
+    for key in train_dataset.schema.camera_keys:
         torch.testing.assert_close(
             train_dataset.schema.stats[key]["mean"], torch.tensor(IMAGENET_STATS["mean"], dtype=torch.float32)
         )

@@ -169,7 +169,6 @@ def inference_observation(
     anchors = factory._make_single_dataset(
         cfg.dataset,
         None,
-        dataset.transforms,
         episodes=dataset.episodes,
         image_transforms=dataset.image_transforms,
     )

@@ -84,8 +84,13 @@ class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
         """Describe the effect on feature metadata. Override when keys, shapes, dtypes, or names change."""
         return features
 
-    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        """Statistics to normalize the transformed samples with. Defaults to a no-op."""
+    def transform_stats(
+        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """Statistics to normalize the transformed samples with. Defaults to a no-op.
+
+        ``features`` describes the samples before this step.
+        """
         return stats
 
 
@@ -167,7 +172,9 @@ class RenameFeaturesTransform(DatasetTransform):
     def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         return _rename_mapping(features, self.rename_map)
 
-    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_stats(
+        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
         return _rename_mapping(stats, self.rename_map)
 
 
@@ -188,7 +195,9 @@ class SelectFeaturesTransform(DatasetTransform):
     def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         return {key: feature for key, feature in features.items() if self._keep(key)}
 
-    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_stats(
+        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
         return {key: value for key, value in stats.items() if self._keep(key)}
 
 
@@ -216,7 +225,9 @@ class SliceVectorTransform(DatasetTransform):
             sliced["dim_is_pad"] = [feature["dim_is_pad"][i] for i in self.indices]
         return {**features, self.key: sliced}
 
-    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_stats(
+        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
         if self.key not in stats:
             return stats
         src = stats[self.key]
@@ -290,7 +301,9 @@ class ConcatVectorsTransform(DatasetTransform):
         features[self.output_key] = merged
         return features
 
-    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_stats(
+        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
         if not any(key in stats for key in self.keys):
             return stats
         out = dict(stats)
@@ -353,7 +366,9 @@ class PadVectorTransform(DatasetTransform):
             },
         }
 
-    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_stats(
+        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
         if self.key not in stats:
             return stats
         src = stats[self.key]
@@ -426,7 +441,9 @@ class ScaleVectorTransform(DatasetTransform):
             )
         return features
 
-    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_stats(
+        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
         if self.key not in stats:
             return stats
         src = stats[self.key]
@@ -613,7 +630,9 @@ class ConvertDepthUnitTransform(DatasetTransform):
             features[key] = {**features[key], "info": {**info, "depth_unit": self.to_unit}}
         return features
 
-    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_stats(
+        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
         stats = dict(stats)
         for key in self.keys:
             if key in stats:
@@ -627,16 +646,22 @@ class ConvertDepthUnitTransform(DatasetTransform):
 @DatasetTransform.register_subclass("use_imagenet_stats")
 @dataclass
 class UseImagenetStatsTransform(DatasetTransform):
-    """Normalize camera features with the ImageNet mean and std. The samples are unchanged."""
+    """Normalize every RGB camera with the ImageNet mean and std. The samples are unchanged.
 
-    keys: list[str]
+    Put it after the steps that add cameras, so that it covers them.
+    """
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         return item
 
-    def transform_stats(self, stats: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_stats(
+        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
         imagenet = {name: torch.tensor(value, dtype=torch.float32) for name, value in IMAGENET_STATS.items()}
-        return {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in self.keys}}
+        rgb_keys = [
+            key for key, ft in features.items() if ft["dtype"] in CAMERA_DTYPES and _image_hwc(ft)[2] == 3
+        ]
+        return {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
 
 
 @DatasetTransform.register_subclass("fill_missing_feature_like")
@@ -727,10 +752,13 @@ class DatasetTransformPipeline:
             features = step.transform_features(features)
         return features
 
-    def transform_stats(self, stats: dict[str, dict[str, Any]] | None) -> dict[str, dict[str, Any]] | None:
-        """Statistics to normalize the transformed samples with."""
+    def transform_stats(
+        self, stats: dict[str, dict[str, Any]] | None, features: dict[str, dict[str, Any]]
+    ) -> dict[str, dict[str, Any]] | None:
+        """Statistics to normalize the transformed samples with, from the stored ``stats`` and ``features``."""
         if stats is None:
             return None
         for step in self.steps:
-            stats = step.transform_stats(stats)
+            stats = step.transform_stats(stats, features)
+            features = step.transform_features(features)
         return stats

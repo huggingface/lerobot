@@ -182,7 +182,7 @@ def main() -> None:
                 "--policy.train_expert_only=false",
                 "--dataset.repo_id=lerobot/libero",
                 "--dataset.episodes=[0]",
-                "--dataset.use_imagenet_stats=false",
+                "--dataset.transforms=[]",
                 "--env.type=libero",
                 f"--env.task={entry['task']}",
                 "--env.server.endpoint=tcp/sim:7448",
