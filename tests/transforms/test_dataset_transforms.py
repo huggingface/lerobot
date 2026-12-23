@@ -50,6 +50,7 @@ from lerobot.transforms import (
     ScaleVectorTransform,
     SelectFeaturesTransform,
     SliceVectorTransform,
+    UseImagenetStatsTransform,
 )
 from lerobot.utils.constants import (
     ACTION,
@@ -284,6 +285,7 @@ def check_transform(
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
         CropImageTransform(keys=["observation.images.top"], top=2, left=4, height=10, width=12),
         ConvertDepthUnitTransform(keys=["observation.images.depth"], from_unit="m", to_unit="mm"),
+        UseImagenetStatsTransform(keys=["observation.images.top"]),
         FillMissingFeatureLikeTransform(key="observation.images.wrist", like="observation.images.top"),
         FillMissingFeatureWithShapeTransform(key="observation.extra", shape=[5], dtype="float32"),
     ],

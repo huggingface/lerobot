@@ -23,10 +23,12 @@ from lerobot.transforms import (
     DatasetTransform,
     DatasetTransformPipeline,
     ImageTransforms,
+    UseImagenetStatsTransform,
 )
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
+from .schema import LeRobotDatasetSchema
 from .storage import DEFAULT_STORAGE_FORMAT, is_bucket_root, load_dataset_metadata
 from .streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
 from .utils import resolve_episode_indices
@@ -153,12 +155,13 @@ def resolve_transforms(
 ) -> DatasetTransformPipeline:
     """Build the transform pipeline of one dataset.
 
-    The depth cameras recorded in another unit than `depth_output_unit` are converted first, then the
-    configured `transforms` run.
+    The configured `transforms` run between two steps that depend on the dataset. `depth_output_unit`
+    first converts the depth cameras recorded in another unit. `use_imagenet_stats` comes last, so that
+    it covers every RGB camera of the transformed samples.
 
     Args:
         dataset_cfg (`DatasetConfig`):
-            Dataset configuration that supplies `transforms` and `depth_output_unit`.
+            Dataset configuration that supplies `transforms`, `depth_output_unit` and `use_imagenet_stats`.
         ds_meta (`LeRobotDatasetMetadata`):
             Metadata of the stored dataset.
 
@@ -178,6 +181,11 @@ def resolve_transforms(
                 ConvertDepthUnitTransform([key], from_unit=unit, to_unit=dataset_cfg.depth_output_unit)
             )
     steps.extend(dataset_cfg.transforms)
+    if dataset_cfg.use_imagenet_stats:
+        schema = LeRobotDatasetSchema(ds_meta, DatasetTransformPipeline(steps))
+        rgb_keys = [key for key in schema.camera_keys if key not in schema.depth_keys]
+        if rgb_keys:
+            steps.append(UseImagenetStatsTransform(rgb_keys))
     return DatasetTransformPipeline(steps)
 
 

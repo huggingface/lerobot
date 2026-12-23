@@ -581,8 +581,6 @@ def train(cfg: TrainPipelineConfig) -> None:
         dataset, eval_dataset = make_train_eval_datasets(cfg)
 
     schema = dataset.schema
-    if cfg.dataset.use_imagenet_stats:
-        schema = schema.with_imagenet_stats()
 
     # --- policy (weight source decided by the resume rule) -------------------------------------
     # On resume, cfg was parsed FROM the checkpoint's train_config.json, so cfg.checkpoint_format
