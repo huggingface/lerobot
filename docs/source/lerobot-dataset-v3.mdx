@@ -148,7 +148,7 @@ Dataset transforms run after reading. If you rename `state` to `observation.stat
 By default, `--dataset.transforms` holds one step, `use_imagenet_stats`, which normalizes the RGB cameras with the ImageNet mean and std instead of those of the dataset. This only matters for policies that normalize images with a mean and std, such as ACT and Diffusion Policy. A list on the command line replaces the default, so repeat the step to keep it, and pass `[]` to use the statistics of the dataset:
 
 ```bash
---dataset.transforms='[{"type": "resize_image", "keys": ["observation.images.top"], "size": [224, 224]}, {"type": "use_imagenet_stats"}]'
+--dataset.transforms='[{"type": "resize_images", "keys": ["observation.images.top"], "size": [224, 224]}, {"type": "use_imagenet_stats"}]'
 ```
 
 ## Dataset scores

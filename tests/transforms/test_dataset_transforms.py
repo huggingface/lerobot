@@ -42,9 +42,9 @@ from lerobot.transforms import (
     DatasetTransformPipeline,
     RenameFeaturesTransform,
     RescaleVectorsTransform,
-    ResizeImageTransform,
+    ResizeImagesTransform,
     SelectFeaturesTransform,
-    SliceVectorTransform,
+    SelectVectorDimsTransform,
     UseImagenetStatsTransform,
     map_stats,
 )
@@ -268,12 +268,12 @@ def check_transform(
             rename_map={"observation.images.top": "observation.images.main", OBS_STATE: "observation.proprio"}
         ),
         SelectFeaturesTransform(keys=[OBS_STATE, ACTION]),
-        SliceVectorTransform(key=OBS_STATE, indices=[3, 0, -2]),
+        SelectVectorDimsTransform(keys=[OBS_STATE], indices=[3, 0, -2]),
         ConcatVectorsTransform(keys=[OBS_STATE, "observation.gripper"], output_key="observation.full_state"),
         RescaleVectorsTransform(keys=[OBS_STATE, ACTION], scale=10.0, offset=-2.0, indices=[0, 2]),
-        ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bilinear"),
-        ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="nearest"),
-        ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
+        ResizeImagesTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bilinear"),
+        ResizeImagesTransform(keys=["observation.images.top"], size=(12, 10), interpolation="nearest"),
+        ResizeImagesTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
         ConvertDepthUnitTransform(keys=["observation.images.depth"], from_unit="m", to_unit="mm"),
         UseImagenetStatsTransform(),
     ],
@@ -289,7 +289,7 @@ def test_builtin_transforms_contract(
     _, out = check_transform(transform, sample, features, stats)
 
     # Image transforms preserve input dtype.
-    if isinstance(transform, ResizeImageTransform):
+    if isinstance(transform, ResizeImagesTransform):
         expected_dtype = torch.uint8 if uint8_images else torch.float32
         assert out["observation.images.top"].dtype == expected_dtype
 
@@ -333,11 +333,11 @@ def test_select_features_keeps_reserved_keys_and_drops_others() -> None:
     assert list(schema.stats) == [ACTION]
 
 
-def test_slice_vector_flattens_grouped_names_and_updates_stats() -> None:
+def test_select_vector_dims_flattens_grouped_names_and_updates_stats() -> None:
     features = _sample_features()
     sample = _sample_item()
     stats = _sample_stats()
-    tf = SliceVectorTransform(key=OBS_STATE, indices=[3, 1])
+    tf = SelectVectorDimsTransform(keys=[OBS_STATE], indices=[3, 1])
     schema, out = check_transform(tf, sample, features, stats)
 
     assert schema.features[OBS_STATE]["names"] == ["g0", "j1"]
@@ -419,7 +419,7 @@ def test_transformed_stats_with_normalizer_processor_step(mode: NormalizationMod
 
     schema, pipeline = _bind(
         [
-            SliceVectorTransform(key=OBS_STATE, indices=[0, 2]),
+            SelectVectorDimsTransform(keys=[OBS_STATE], indices=[0, 2]),
             RescaleVectorsTransform(keys=[OBS_STATE], scale=-2.0, offset=1.0, indices=[0]),
             RescaleVectorsTransform(keys=[OBS_STATE], scale=0.5, indices=[1]),
         ],
@@ -456,7 +456,7 @@ def test_transforms_compose_and_leave_stored_stats_unchanged() -> None:
 
     schema, pipeline = _bind(
         [
-            SliceVectorTransform(key=ACTION, indices=[0, 1]),
+            SelectVectorDimsTransform(keys=[ACTION], indices=[0, 1]),
             RenameFeaturesTransform(rename_map={ACTION: "action.arm"}),
         ],
         features,
@@ -505,8 +505,8 @@ def test_rescale_vectors_returns_floats_for_integers(dtype: str) -> None:
 @pytest.mark.parametrize(
     "step",
     [
-        SliceVectorTransform(key="observation.typo", indices=[0]),
-        SliceVectorTransform(key=OBS_STATE, indices=[4]),
+        SelectVectorDimsTransform(keys=["observation.typo"], indices=[0]),
+        SelectVectorDimsTransform(keys=[OBS_STATE], indices=[4]),
         RescaleVectorsTransform(keys=["observation.typo"], scale=2.0),
         RescaleVectorsTransform(keys=[OBS_STATE], scale=2.0, indices=[4]),
         ConcatVectorsTransform(keys=[OBS_STATE], output_key=ACTION),
@@ -529,7 +529,7 @@ def _measure_stats(values: torch.Tensor) -> dict[str, np.ndarray]:
     [
         RenameFeaturesTransform(rename_map={OBS_STATE: "observation.proprio"}),
         SelectFeaturesTransform(keys=[OBS_STATE]),
-        SliceVectorTransform(key=OBS_STATE, indices=[3, 0, -2]),
+        SelectVectorDimsTransform(keys=[OBS_STATE], indices=[3, 0, -2]),
         ConcatVectorsTransform(keys=[ACTION, OBS_STATE], output_key="observation.all"),
         RescaleVectorsTransform(keys=[OBS_STATE], scale=-2.0, indices=[0, 2]),
         RescaleVectorsTransform(keys=[OBS_STATE, ACTION], scale=-1.0, offset=1.0),

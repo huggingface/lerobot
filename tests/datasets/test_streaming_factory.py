@@ -32,8 +32,8 @@ from lerobot.transforms import (
     ImageTransformsConfig,
     RenameFeaturesTransform,
     RescaleVectorsTransform,
-    ResizeImageTransform,
-    SliceVectorTransform,
+    ResizeImagesTransform,
+    SelectVectorDimsTransform,
     UseImagenetStatsTransform,
 )
 from lerobot.utils.constants import IMAGENET_STATS, PAD_TIME
@@ -358,7 +358,7 @@ def test_single_dataset_uses_configured_transforms(tmp_path, lerobot_dataset_fac
         repo_id=DUMMY_REPO_ID,
         root=str(root),
         streaming=streaming,
-        transforms=[SliceVectorTransform(key="state", indices=[5, 0])],
+        transforms=[SelectVectorDimsTransform(keys=["state"], indices=[5, 0])],
     )
 
     dataset = factory._make_single_dataset(cfg, None, episodes=None, image_transforms=None)
@@ -386,9 +386,9 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
                 "phone": "observation.images.wrist",
             }
         ),
-        SliceVectorTransform(key="observation.state", indices=[0, 2, 4]),
+        SelectVectorDimsTransform(keys=["observation.state"], indices=[0, 2, 4]),
         RescaleVectorsTransform(keys=["observation.state"], scale=-2.0, offset=1.0, indices=[0]),
-        ResizeImageTransform(keys=["observation.images.main"], size=(32, 48)),
+        ResizeImagesTransform(keys=["observation.images.main"], size=(32, 48)),
         UseImagenetStatsTransform(),
     ]
 
@@ -552,8 +552,8 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
         RenameFeaturesTransform(
             rename_map={"laptop": "observation.images.main", "state": "observation.state"}
         ),
-        ResizeImageTransform(keys=["observation.images.main"], size=(20, 30)),
-        SliceVectorTransform(key="observation.state", indices=[5, 0]),
+        ResizeImagesTransform(keys=["observation.images.main"], size=(20, 30)),
+        SelectVectorDimsTransform(keys=["observation.state"], indices=[5, 0]),
     ]
     dataset = StreamingLeRobotDataset(
         DUMMY_REPO_ID,
@@ -588,6 +588,6 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
         state = batch["observation.state"][0]
 
     assert img.shape == (3, 20, 30)
-    # _FillValueImageTransform wrote 0.5 on raw "laptop" before RenameFeaturesTransform + ResizeImageTransform.
+    # _FillValueImageTransform wrote 0.5 on raw "laptop" before RenameFeaturesTransform + ResizeImagesTransform.
     torch.testing.assert_close(img, torch.full((3, 20, 30), 0.5))
     assert state.shape == (2,)
