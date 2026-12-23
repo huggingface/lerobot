@@ -182,7 +182,6 @@ def _make_single_dataset(
         "transforms": DatasetTransformPipeline(dataset_cfg.transforms),
         "video_backend": dataset_cfg.video_backend,
         "video_decoder_cache_size": dataset_cfg.video_decoder_cache_size,
-        "depth_output_unit": dataset_cfg.depth_output_unit,
         "return_uint8": True,
     }
     if dataset_cfg.streaming:

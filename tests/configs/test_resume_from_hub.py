@@ -73,6 +73,17 @@ def test_from_pretrained_migrates_legacy_imagenet_stats(tmp_path, use_imagenet_s
     assert TrainPipelineConfig.from_pretrained(tmp_path).dataset.transforms == expected
 
 
+def test_from_pretrained_drops_legacy_depth_output_unit(tmp_path, caplog):
+    tc.draccus.parse(TrainPipelineConfig, args=["--dataset.repo_id", "u/d"])._save_pretrained(tmp_path)
+    cfg_file = tmp_path / "train_config.json"
+    payload = json.loads(cfg_file.read_text())
+    payload["dataset"]["depth_output_unit"] = "mm"
+    cfg_file.write_text(json.dumps(payload))
+
+    assert TrainPipelineConfig.from_pretrained(tmp_path).dataset.repo_id == "u/d"
+    assert "depth_output_unit=mm" in caplog.text
+
+
 def test_from_pretrained_raises_when_no_root_config_and_no_checkpoints(monkeypatch):
     """No root config AND no checkpoints → a clear FileNotFoundError, not the raw HTTP error."""
 
