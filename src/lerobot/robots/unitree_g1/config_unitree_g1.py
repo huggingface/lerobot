@@ -69,6 +69,9 @@ class UnitreeG1Config(RobotConfig):
     # SonicWholeBodyController. None disables it.
     controller: str | None = None
 
+    # A stick or button that send_action() has not sent for this long, in seconds, counts as released.
+    input_timeout_s: float = 0.5
+
     embodiment: str = "g1_29"
 
     def __post_init__(self):
