@@ -687,7 +687,7 @@ def test_six_dimensional_dataset_trains_through_factory_and_saved_processors(
         base, cli_overrides=[f"--camera_key_mapping={json.dumps(cameras)}"]
     )
     config.pretrained_path = base
-    policy = make_policy(config, schema=dataset.schema)
+    policy = make_policy(config, dataset_schema=dataset.schema)
     assert config.input_features[OBS_STATE].shape == (6,)
     assert config.action_feature.shape == (6,)
     assert set(config.image_features) == set(cameras)
@@ -733,7 +733,7 @@ def test_six_dimensional_dataset_trains_through_factory_and_saved_processors(
     torch.testing.assert_close(post2(output), post(output))
     # Sharded resume constructs from config before DCP supplies the weights.
     restored.config.pretrained_path = tmp_path / "weights-restored-later"
-    deferred = make_policy(restored.config, schema=dataset.schema, defer_weight_load=True)
+    deferred = make_policy(restored.config, dataset_schema=dataset.schema, defer_weight_load=True)
     assert deferred.model.model.embed_tokens.weight.shape == restored.model.model.embed_tokens.weight.shape
 
 

@@ -213,7 +213,7 @@ def test_cli_backbone_conversion_loads_weights_and_trains(offline_components, tm
         },
         stats={},
     )
-    policy = make_policy(cfg.policy, schema=meta)
+    policy = make_policy(cfg.policy, dataset_schema=meta)
     original_state = original.state_dict()
     for key, value in policy.state_dict().items():
         if key != "model.mot.lite_kv_fusion.logits":

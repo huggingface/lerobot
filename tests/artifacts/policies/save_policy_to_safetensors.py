@@ -39,7 +39,7 @@ def get_policy_stats(ds_repo_id: str, policy_name: str, policy_kwargs: dict):
 
     dataset, _ = make_train_eval_datasets(train_cfg)
     schema = dataset.schema
-    policy = make_policy(train_cfg.policy, schema=schema, dataset_meta=dataset.meta)
+    policy = make_policy(train_cfg.policy, dataset_schema=schema, dataset_meta=dataset.meta)
     preprocessor, postprocessor = make_pre_post_processors(train_cfg.policy, dataset_stats=schema.stats)
     policy.train()
 

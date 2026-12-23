@@ -915,7 +915,7 @@ def test_peft_requires_saved_base_and_round_trips(fake_vae, tmp_path, monkeypatc
     )
     features = {**cfg.input_features, **cfg.output_features}
     monkeypatch.setattr(factory, "dataset_to_policy_features", lambda _: features)
-    restored = factory.make_policy(cfg, schema=SimpleNamespace(features={}, stats={}))
+    restored = factory.make_policy(cfg, dataset_schema=SimpleNamespace(features={}, stats={}))
     # The trainer chooses processor files from the caller's config after loading the model.
     pre, post = make_pre_post_processors(cfg, pretrained_path=cfg.pretrained_path)
     torch.testing.assert_close(pre({OBS_STATE: torch.full((6,), 4.0)})[OBS_STATE], torch.ones(1, 6))

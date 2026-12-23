@@ -102,7 +102,9 @@ class TestPublishTrainedModel:
         pre, post = RecordingProcessor(), RecordingProcessor()
         schema = SimpleNamespace(camera_keys=["observation.images.top"])
         with caplog.at_level(logging.INFO):
-            publish_trained_model(make_cfg(), policy, pre, post, dataset_meta=None, schema=schema, ema=ema)
+            publish_trained_model(
+                make_cfg(), policy, pre, post, dataset_meta=None, dataset_schema=schema, ema=ema
+            )
 
         # with EMA, main gets the averages, then a `live` branch created from main gets the live weights
         branches = [None, "live"] if with_ema else [None]
