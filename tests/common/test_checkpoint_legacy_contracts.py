@@ -235,6 +235,24 @@ class TestShardedOptimizerLazyState:
         renamed_optimizer = torch.optim.AdamW(renamed.parameters())
         with pytest.raises(KeyError, match="no entry for parameters"):
             load_sharded_optimizer(accelerator, renamed_optimizer, renamed, tmp_path)
+        assert len(renamed_optimizer.state) == 0
+
+    def test_sharded_optimizer_resumes_stateless_optimizer(self, tmp_path, accelerate_state):
+        """Stateless optimizers (e.g. momentum-free SGD) resume with empty state."""
+        accelerator = sharded_passthrough_accelerator()
+        model = torch.nn.Linear(4, 2)
+        optimizer = torch.optim.SGD(model.parameters(), lr=1e-2, momentum=0.0)
+        model(torch.ones(1, 4)).sum().backward()
+        optimizer.step()
+        optimizer.zero_grad()
+        assert len(optimizer.state) == 0
+        save_sharded_optimizer(accelerator, optimizer, model, tmp_path)
+
+        resumed = torch.nn.Linear(4, 2)
+        resumed.load_state_dict(model.state_dict())
+        resumed_optimizer = torch.optim.SGD(resumed.parameters(), lr=1e-2, momentum=0.0)
+        load_sharded_optimizer(accelerator, resumed_optimizer, resumed, tmp_path)
+        assert len(resumed_optimizer.state) == 0
 
 
 class TestConverterEquivalence:
