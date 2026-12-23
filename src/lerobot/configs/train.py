@@ -156,7 +156,7 @@ def _migrate_legacy_dataset_options(config: dict[str, Any]) -> dict[str, Any] | 
     """Return the payload with two ``dataset`` options turned into dataset transforms, or None if absent.
 
     ``use_imagenet_stats`` becomes the step of the same name. ``depth_output_unit`` is dropped, because a
-    ``convert_depth_unit`` step needs the recorded unit, which only the dataset knows.
+    ``convert_depth_unit`` step only takes the depth cameras in the other unit, which only the dataset knows.
     """
     dataset = config.get("dataset")
     if not isinstance(dataset, dict) or not {"use_imagenet_stats", "depth_output_unit"} & dataset.keys():

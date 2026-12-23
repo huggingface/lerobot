@@ -182,12 +182,12 @@ Depth features are flagged with `"is_depth_map": true` in `meta/info.json`, and 
 
 ### Unit at load time
 
-`depth_encoder` is a **record-time** concern. A dataset returns depth maps in the unit they were recorded in, stored as `depth_unit` in `meta/info.json` (`"m"` or `"mm"`), so that they match its statistics. To use another unit, convert the depth maps and their statistics with the `convert_depth_unit` dataset transform:
+`depth_encoder` is a **record-time** concern. A dataset returns depth maps in the unit they were recorded in, stored as `depth_unit` in `meta/info.json` (`"m"` or `"mm"`), so that they match its statistics. To use another unit, convert the depth maps and their statistics with the `convert_depth_unit` dataset transform. It fails for a camera that is already in that unit:
 
 ```bash
 lerobot-train \
     --dataset.repo_id=<my_username>/<my_dataset_name> \
-    --dataset.transforms='[{"type": "convert_depth_unit", "keys": ["observation.images.depth"], "from_unit": "m", "to_unit": "mm"}]' \
+    --dataset.transforms='[{"type": "convert_depth_unit", "keys": ["observation.images.depth"], "to_unit": "mm"}]' \
     --policy.type=act
 ```
 
@@ -197,7 +197,7 @@ In Python:
 from lerobot.datasets import LeRobotDataset
 from lerobot.transforms import ConvertDepthUnitTransform, DatasetTransformPipeline
 
-to_millimetres = ConvertDepthUnitTransform(keys=["observation.images.depth"], from_unit="m", to_unit="mm")
+to_millimetres = ConvertDepthUnitTransform(keys=["observation.images.depth"], to_unit="mm")
 dataset = LeRobotDataset(repo_id, transforms=DatasetTransformPipeline([to_millimetres]))
 ```
 
