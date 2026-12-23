@@ -14,16 +14,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import subprocess
+from unittest.mock import patch
+
 import pytest
 import torch
 
 import lerobot.utils.logging_utils as logging_utils
+from lerobot.utils import utils
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
 
 
 @pytest.fixture
 def mock_metrics():
     return {"loss": AverageMeter("loss", ":.3f"), "accuracy": AverageMeter("accuracy", ":.2f")}
+
+
+def test_log_say_warns_on_failed_blocking_speech_command(caplog):
+    error = subprocess.CalledProcessError(1, ["speech"])
+    with patch("lerobot.utils.utils.subprocess.run", side_effect=error):
+        utils.log_say("Stop recording", blocking=True)
+
+    assert "Text-to-speech command failed" in caplog.text
 
 
 def test_average_meter_initialization():
