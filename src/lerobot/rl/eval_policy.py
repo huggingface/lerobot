@@ -64,8 +64,8 @@ def main(cfg: TrainRLServerPipelineConfig):
     policy = make_policy(
         cfg=cfg.policy,
         # env_cfg=cfg.env,
-        dataset_schema=dataset.schema,
-        dataset_meta=dataset_meta,
+        ds_schema=dataset.schema,
+        ds_meta=dataset_meta,
     )
     policy = policy.from_pretrained(env_cfg.pretrained_policy_name_or_path)
     policy.eval()

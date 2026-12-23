@@ -618,8 +618,8 @@ def train(cfg: TrainPipelineConfig) -> None:
             logging.info("Creating policy")
         policy = make_policy(
             cfg=active_cfg,
-            dataset_schema=schema,
-            dataset_meta=dataset.meta,
+            ds_schema=schema,
+            ds_meta=dataset.meta,
             rename_map=cfg.rename_map,
             defer_weight_load=defer_weight_load,
             pretrained_path=resume_pretrained_dir,
