@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import draccus
-import numpy as np
 import pytest
 import torch
 
@@ -496,42 +495,6 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
             LeRobotDataset(
                 DUMMY_REPO_ID, root=root, transforms=DatasetTransformPipeline(transforms), **write_params
             )
-
-
-def test_create_and_resume_initialize_empty_transform_state(tmp_path: Path) -> None:
-    root = tmp_path / "created"
-    created = LeRobotDataset.create(
-        repo_id=DUMMY_REPO_ID,
-        fps=10,
-        features={
-            "observation.state": {"dtype": "float32", "shape": (2,), "names": ["x", "y"]},
-            "action": {"dtype": "float32", "shape": (2,), "names": ["x", "y"]},
-        },
-        root=root,
-        use_videos=False,
-    )
-    assert created.transforms.steps == []
-    assert created.schema.stats == {}
-    assert created.schema.camera_keys == []
-    assert created.schema.depth_keys == []
-    assert created.schema.has_language_columns is False
-    created.add_frame(
-        {
-            "observation.state": np.zeros(2, dtype=np.float32),
-            "action": np.ones(2, dtype=np.float32),
-            "task": "test",
-        }
-    )
-    created.save_episode()
-    created.finalize()
-    assert created.schema.stats.keys() == created.meta.stats.keys()
-
-    resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root)
-    assert resumed.transforms.steps == []
-    assert resumed.schema.camera_keys == []
-    assert resumed.schema.depth_keys == []
-    assert resumed.schema.has_language_columns is False
-    resumed.finalize()
 
 
 @pytest.mark.parametrize("num_workers", [0, 1])

@@ -113,7 +113,7 @@ def get_feature_names(dataset: LeRobotDataset, key: str) -> list[str]:
 
     Only flat-list ``names`` metadata is used. Dict-style ``names`` and missing names fall back to ``{key}_{i}`` indices.
     """
-    feature = dataset.features[key]
+    feature = dataset.schema.features[key]
     dim = feature["shape"][-1]
 
     names = feature.get("names")
@@ -169,12 +169,12 @@ def build_blueprint_from_dataset(dataset: LeRobotDataset, score_names: list[str]
 
     # Style multi-dimensional signals (action, state) with per-dimension names.
     for origin, key in ((ACTION, ACTION), ("state", OBS_STATE)):
-        if key in dataset.features:
+        if key in dataset.schema.features:
             names = get_feature_names(dataset, key)
             styling = rr.SeriesLines(names=names)
             views.append(rrb.TimeSeriesView(origin=origin, name=origin, overrides={origin: styling}))
     for key in (DONE, REWARD, SUCCESS):
-        if key in dataset.features:
+        if key in dataset.schema.features:
             views.append(rrb.TimeSeriesView(origin=key, name=key))
     for name in score_names or []:
         views.append(rrb.TimeSeriesView(origin=f"scores/{name}", name=name))
