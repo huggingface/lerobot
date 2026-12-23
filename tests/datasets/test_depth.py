@@ -22,7 +22,7 @@ import numpy as np
 import PIL.Image
 import torch
 
-from lerobot.configs import DatasetConfig, DepthEncoderConfig
+from lerobot.configs import DepthEncoderConfig
 from lerobot.configs.video import (
     DEFAULT_DEPTH_MAX,
     DEFAULT_DEPTH_MIN,
@@ -32,11 +32,11 @@ from lerobot.configs.video import (
 )
 from lerobot.datasets.dataset_tools import recompute_stats
 from lerobot.datasets.depth_utils import dequantize_depth, quantize_depth
-from lerobot.datasets.factory import resolve_transforms
 from lerobot.datasets.image_writer import image_array_to_pil_image, write_image
 from lerobot.datasets.io_utils import load_stats
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
+from lerobot.transforms import ConvertDepthUnitTransform, DatasetTransformPipeline
 from lerobot.utils.constants import DEFAULT_FEATURES
 from lerobot.utils.feature_utils import hw_to_dataset_features
 from tests.fixtures.constants import (
@@ -301,21 +301,19 @@ class TestDepthUnitMetadata:
         ("output_unit", "expected"),
         [(DEPTH_MILLIMETER_UNIT, 2000.0), (DEPTH_METER_UNIT, 2.0)],
     )
-    def test_depth_output_unit_converts_frames_and_stats(
+    def test_convert_depth_unit_converts_frames_and_stats(
         self, tmp_path, features_factory, use_videos, output_unit, expected
     ):
-        """``depth_output_unit`` converts frames recorded in metres and their stats, while the count is preserved."""
+        """A dataset returns the recorded unit. A transform converts the frames and stats and keeps the count."""
         dataset = self._record(tmp_path / "ds", features_factory, np.float32, 2.0, use_videos=use_videos)
         dataset.save_episode()
         count = float(np.asarray(dataset.meta.stats[DEPTH_KEY]["count"]).reshape(-1)[0])
         dataset.finalize()
 
-        # Without a transform, a dataset returns the recorded unit.
-        recorded = LeRobotDataset(repo_id=DUMMY_REPO_ID, root=tmp_path / "ds")
-        assert torch.allclose(recorded[0][DEPTH_KEY], torch.tensor(2.0), rtol=0.05)
-
-        cfg = DatasetConfig(repo_id=DUMMY_REPO_ID, depth_output_unit=output_unit)
-        transforms = resolve_transforms(cfg, recorded.meta)
+        steps = []
+        if output_unit == DEPTH_MILLIMETER_UNIT:
+            steps = [ConvertDepthUnitTransform([DEPTH_KEY], DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT)]
+        transforms = DatasetTransformPipeline(steps)
         read_dataset = LeRobotDataset(repo_id=DUMMY_REPO_ID, root=tmp_path / "ds", transforms=transforms)
         assert read_dataset.schema.features[DEPTH_KEY]["info"]["depth_unit"] == output_unit
         stats = read_dataset.schema.stats[DEPTH_KEY]

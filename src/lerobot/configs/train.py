@@ -152,6 +152,24 @@ def _migrate_legacy_tolerance_s(config: dict[str, Any]) -> dict[str, Any] | None
     return migrated_config
 
 
+def _migrate_legacy_dataset_options(config: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the payload without ``dataset.depth_output_unit``, or None if absent.
+
+    It is a dataset transform now. A ``convert_depth_unit`` step needs the recorded unit, which only the
+    dataset knows, so the option is dropped and not converted.
+    """
+    dataset = config.get("dataset")
+    if not isinstance(dataset, dict) or "depth_output_unit" not in dataset:
+        return None
+    dataset = dict(dataset)
+    unit = dataset.pop("depth_output_unit")
+    logging.warning(
+        f"Dropped `dataset.depth_output_unit={unit}` of a legacy {TRAIN_CONFIG_NAME}. Depth cameras recorded "
+        "in another unit need a `convert_depth_unit` step in `dataset.transforms`."
+    )
+    return {**config, "dataset": dataset}
+
+
 @dataclass
 class TrainPipelineConfig(HubMixin):
     dataset: DatasetConfig
@@ -532,7 +550,7 @@ class TrainPipelineConfig(HubMixin):
                 )
 
         cli_args = kwargs.pop("cli_args", [])
-        # Legacy migrations (RA-BC fields, pre-Trackio `wandb` section, `tolerance_s`) only apply
+        # Legacy migrations (RA-BC fields, pre-Trackio `wandb` section, dataset options) only apply
         # to framework-saved checkpoints (always JSON). Hand-written YAML/TOML configs are expected to use
         # the current schema.
         if config_file is not None and config_file.endswith(".json"):
@@ -547,6 +565,7 @@ class TrainPipelineConfig(HubMixin):
                 _migrate_legacy_rabc_fields,
                 _migrate_legacy_wandb_section,
                 _migrate_legacy_tolerance_s,
+                _migrate_legacy_dataset_options,
             ):
                 migrated_config = migrate(config)
                 if migrated_config is not None:
