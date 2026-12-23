@@ -45,6 +45,7 @@ from lerobot.processor import (
     make_policy_processor_pipelines,
 )
 from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
 from lerobot.utils.language import normalize_semantic_messages, semantic_message_content_text
 
@@ -97,10 +98,9 @@ class WallOSS05TokenizerStep(ProcessorStep):
         if self._processor is not None:
             return self._processor
         require_package("transformers", extra="wall_oss_05")
+        repo_id, revision = split_hub_reference(self.processor_name, self.revision)
         self._processor = Qwen2_5_VLProcessor.from_pretrained(
-            self.processor_name,
-            revision=self.revision,
-            fix_mistral_regex=True,
+            repo_id, fix_mistral_regex=True, revision=revision, code_revision=revision
         )
         self._processor.tokenizer.add_tokens([WALL_OSS_PROPRIO_TOKEN, WALL_OSS_ACTION_TOKEN])
         self._processor.tokenizer.padding_side = "left"
@@ -429,29 +429,22 @@ class WallOSS05PadStateProcessorStep(ObservationProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="wall_oss_05_pad_action")
-class WallOSS05PadActionProcessorStep(ProcessorStep):
+class WallOSS05PadActionProcessorStep(PolicyActionProcessorStep):
     """Zero-pad normalized training actions to the fixed 26D Wall-OSS contract."""
+
+    skip_if_missing = True
 
     max_action_dim: int = 26
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        action = transition.get(TransitionKey.ACTION)
-        if action is None:
-            return transition
-        if not isinstance(action, torch.Tensor):
-            raise ValueError(f"Wall-OSS-0.5 action should be a PolicyAction tensor, got {type(action)}.")
+    def action(self, action: PolicyAction) -> PolicyAction:
         action_dim = action.shape[-1]
         if action_dim > self.max_action_dim:
             raise ValueError(
                 f"Wall-OSS-0.5 action has {action_dim} dims, which exceeds max_action_dim={self.max_action_dim}."
             )
         if action_dim == self.max_action_dim:
-            return transition
-        new_transition = transition.copy()
-        new_transition[TransitionKey.ACTION] = torch.nn.functional.pad(
-            action, (0, self.max_action_dim - action_dim)
-        )
-        return new_transition
+            return action
+        return torch.nn.functional.pad(action, (0, self.max_action_dim - action_dim))
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
@@ -530,44 +523,39 @@ def reconcile_wall_oss_05_processors(
     if config.action_feature is None:
         raise ValueError("Wall-OSS-0.5 requires an action output feature.")
     action_dim = config.action_feature.shape[-1]
-    pre_steps = [
+    preprocessor.steps = [
         step
         for step in preprocessor.steps
         if not isinstance(step, (WallOSS05PadStateProcessorStep, WallOSS05PadActionProcessorStep))
     ]
-    for step in pre_steps:
+    for step in preprocessor.steps:
         if isinstance(step, NormalizerProcessorStep):
             _configure_wall_quantile_eps(step)
         if isinstance(step, WallOSS05TokenizerStep):
             step.action_dim = action_dim
             step.camera_key_mapping = dict(config.camera_key_mapping)
-    insert_idx = next(
-        (
-            idx + 1
-            for idx, step in enumerate(pre_steps)
-            if isinstance(step, WallOSS05ClampNormalizedProcessorStep)
-        ),
-        next(idx + 1 for idx, step in enumerate(pre_steps) if isinstance(step, NormalizerProcessorStep)),
+    anchor = (
+        WallOSS05ClampNormalizedProcessorStep
+        if preprocessor.has_step(WallOSS05ClampNormalizedProcessorStep)
+        else NormalizerProcessorStep
     )
-    pre_steps[insert_idx:insert_idx] = [
+    pad_idx = preprocessor.index(anchor) + 1
+    preprocessor.steps[pad_idx:pad_idx] = [
         WallOSS05PadStateProcessorStep(max_state_dim=config.max_state_dim),
         WallOSS05PadActionProcessorStep(max_action_dim=config.max_action_dim),
     ]
-    preprocessor.steps = pre_steps
 
-    post_steps = [
+    postprocessor.steps = [
         step for step in postprocessor.steps if not isinstance(step, WallOSS05CropActionProcessorStep)
     ]
-    for step in post_steps:
-        if isinstance(step, UnnormalizerProcessorStep):
-            _configure_wall_quantile_eps(step)
-    crop_idx = next(idx for idx, step in enumerate(post_steps) if isinstance(step, UnnormalizerProcessorStep))
-    post_steps.insert(crop_idx, WallOSS05CropActionProcessorStep(action_dim=action_dim))
+    for step in postprocessor.get_steps(UnnormalizerProcessorStep):
+        _configure_wall_quantile_eps(step)
+    crop_idx = postprocessor.index(UnnormalizerProcessorStep)
+    postprocessor.steps.insert(crop_idx, WallOSS05CropActionProcessorStep(action_dim=action_dim))
     if config.postprocess_action_dim is not None:
-        post_steps.insert(
+        postprocessor.steps.insert(
             crop_idx + 2, WallOSS05CropActionProcessorStep(action_dim=config.postprocess_action_dim)
         )
-    postprocessor.steps = post_steps
     return preprocessor, postprocessor
 
 
@@ -596,6 +584,7 @@ def make_wall_oss_05_pre_post_processors_from_pretrained(
         postprocessor_overrides=postprocessor_overrides,
         preprocessor_config_filename=preprocessor_config_filename,
         postprocessor_config_filename=postprocessor_config_filename,
+        trust_remote_code=config.trust_remote_code,
     )
     return reconcile_wall_oss_05_processors(config, preprocessor, postprocessor)
 
@@ -614,7 +603,7 @@ def make_wall_oss_05_pre_post_processors(
     _configure_wall_quantile_eps(steps.unnormalize)
     recipe = None
     if config.recipe is not None:
-        from lerobot.datasets.recipe import TrainingRecipe
+        from lerobot.datasets import TrainingRecipe
 
         recipe = TrainingRecipe.from_dict(config.recipe)
     render_training = config.recipe is not None and bool(config.use_language_recipe or config.recipe_path)

@@ -16,12 +16,14 @@
 
 import copy
 import json
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
-from lerobot.utils.io_utils import deserialize_json_into_object
+from lerobot.utils.io_utils import deserialize_json_into_object, write_video
 
 
 @pytest.fixture
@@ -89,6 +91,18 @@ def test_list_length_mismatch_raises(tmp_json_file):
     obj = {"nums": [0, 0]}
     with pytest.raises(ValueError):
         deserialize_json_into_object(json_path, obj)
+
+
+@pytest.mark.parametrize("fps", [20, 20.0, 2.5])
+def test_write_video_keeps_the_frame_rate(tmp_path, fps):
+    av = pytest.importorskip("av")
+    video_path = tmp_path / "episode.mp4"
+
+    write_video(video_path, [np.zeros((64, 64, 3), dtype=np.uint8)] * 5, fps)
+
+    with av.open(str(video_path)) as container:
+        assert container.streams.video[0].average_rate == Fraction(fps)
+        assert len(list(container.decode(video=0))) == 5
 
 
 @pytest.mark.parametrize(

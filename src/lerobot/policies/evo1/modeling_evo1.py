@@ -23,10 +23,10 @@ from typing import Any, Unpack
 import torch
 from torch import Tensor
 
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.policies.pretrained import PreTrainedPolicy, RTCActionSelectKwargs, T
+from lerobot.configs import PreTrainedConfig
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
+from ..pretrained import PreTrainedPolicy, RTCActionSelectKwargs, T
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_evo1 import Evo1Config
 from .evo1_model import Evo1Model
@@ -302,7 +302,7 @@ class Evo1Policy(PreTrainedPolicy):
 
         # Timesteps beyond the episode end hold fabricated (repeated) actions; exclude them from
         # the loss like the other chunked policies do.
-        action_is_pad = batch.get("action_is_pad")
+        action_is_pad = batch.get("pad.time.action")
         if action_is_pad is not None:
             if action_is_pad.shape != (batch_size, horizon):
                 raise ValueError(
