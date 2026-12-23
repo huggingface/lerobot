@@ -46,6 +46,7 @@ from lerobot.transforms import (
     SelectFeaturesTransform,
     SliceVectorTransform,
     UseImagenetStatsTransform,
+    map_stats,
 )
 from lerobot.utils.constants import (
     ACTION,
@@ -303,9 +304,7 @@ def test_rename_features_propagates_time_pad_and_rejects_collisions() -> None:
     assert "observation.proprio" in schema.features and OBS_STATE not in schema.features
     assert "observation.proprio" in out and OBS_STATE not in out
     assert f"{PAD_TIME}.observation.proprio" in out and f"{PAD_TIME}.{OBS_STATE}" not in out
-    assert (
-        schema.stats is not None and "observation.proprio" in schema.stats and OBS_STATE not in schema.stats
-    )
+    assert "observation.proprio" in schema.stats and OBS_STATE not in schema.stats
 
     # Swapping two keys works without collision.
     swap = RenameFeaturesTransform(rename_map={OBS_STATE: ACTION, ACTION: OBS_STATE})
@@ -331,7 +330,7 @@ def test_select_features_keeps_reserved_keys_and_drops_others() -> None:
     assert "task" in out and LANGUAGE_PERSISTENT in out
     for reserved in DEFAULT_FEATURES:
         assert reserved in out and reserved in schema.features
-    assert schema.stats is not None and list(schema.stats) == [ACTION]
+    assert list(schema.stats) == [ACTION]
 
 
 def test_slice_vector_flattens_grouped_names_and_updates_stats() -> None:
@@ -343,7 +342,6 @@ def test_slice_vector_flattens_grouped_names_and_updates_stats() -> None:
 
     assert schema.features[OBS_STATE]["names"] == ["g0", "j1"]
     torch.testing.assert_close(out[OBS_STATE], torch.tensor([4.0, -2.0]))
-    assert schema.stats is not None
     np.testing.assert_allclose(schema.stats[OBS_STATE]["mean"], [4.0, -2.0])
     np.testing.assert_allclose(schema.stats[OBS_STATE]["std"], [0.25, 1.5])
     np.testing.assert_array_equal(schema.stats[OBS_STATE]["count"], [100])
@@ -365,14 +363,13 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
     # Temporal pad is the logical OR of the two input pads: [False, False, True] | [True, False, False].
     torch.testing.assert_close(out[f"{PAD_TIME}.{OBS_STATE}"], torch.tensor([True, False, True]))
     assert schema.features[OBS_STATE]["names"] == ["j0", "j1", "j2", "g0", "g"]
-    assert schema.stats is not None
     np.testing.assert_allclose(schema.stats[OBS_STATE]["mean"], [1.0, -2.0, 3.0, 4.0, 0.5])
     assert "observation.gripper" not in schema.stats
 
     # The statistics of some dimensions do not describe the whole vector.
     del stats["observation.gripper"]
     schema, _ = _bind([tf], features, stats)
-    assert schema.stats is not None and OBS_STATE not in schema.stats
+    assert OBS_STATE not in schema.stats
 
 
 def test_scale_vector_negative_scales_swap_bounds_and_scale_std_by_abs() -> None:
@@ -384,7 +381,6 @@ def test_scale_vector_negative_scales_swap_bounds_and_scale_std_by_abs() -> None
 
     expected_state = torch.tensor([-2.0, -2.0, 3.0, 2.0]).unsqueeze(0).expand(2, -1)
     torch.testing.assert_close(out[OBS_STATE], expected_state)
-    assert schema.stats is not None
     np.testing.assert_allclose(schema.stats[OBS_STATE]["mean"], [-2.0, -2.0, 3.0, 2.0])
     np.testing.assert_allclose(schema.stats[OBS_STATE]["std"], [1.0, 1.5, 2.0, 0.125])
     # Dim 0 flipped sign (-2.0 * [-1, 3] -> [-6, 2]), dim 3 stayed ordered (0.5 * [2, 6] -> [1, 3]).
@@ -413,7 +409,6 @@ def test_convert_depth_unit_covers_frames_features_and_stats(from_unit, to_unit,
 
     assert apply({key: torch.full((1, 1, 1), 1.5)})[key].item() == pytest.approx(expected)
     assert schema.features[key]["info"] == {"is_depth_map": True, "depth_unit": to_unit}
-    assert schema.stats is not None
     assert schema.stats[key]["mean"].item() == pytest.approx(expected)
     assert schema.stats[key]["count"].item() == 4
     with pytest.raises(ValueError, match="not in"):
@@ -429,7 +424,6 @@ def test_use_imagenet_stats_covers_rgb_cameras_only(chw_camera: bool) -> None:
 
     schema, _ = _bind([UseImagenetStatsTransform()], features, stats)
 
-    assert schema.stats is not None
     for key in (top, wrist):
         assert schema.stats[key]["mean"].flatten().tolist() == pytest.approx([0.485, 0.456, 0.406])
     assert schema.stats[top]["count"].item() == 100
@@ -500,9 +494,54 @@ def test_transforms_compose_and_leave_stored_stats_unchanged() -> None:
     torch.testing.assert_close(out["action.arm"], sample[ACTION][:2])
 
     # Mutating transformed stats never mutates raw stats.
-    assert schema.stats is not None
     schema.stats["action.arm"]["mean"][0] = 999.0
     np.testing.assert_array_equal(stats[ACTION]["mean"], orig_mean)
+
+
+def _measure_stats(values: torch.Tensor) -> dict[str, np.ndarray]:
+    x = values.numpy()
+    quantiles = {f"q{q:02d}": np.quantile(x, q / 100, axis=0) for q in (1, 10, 50, 90, 99)}
+    return {"min": x.min(0), "max": x.max(0), "mean": x.mean(0), "std": x.std(0), **quantiles}
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        RenameFeaturesTransform(rename_map={OBS_STATE: "observation.proprio"}),
+        SelectFeaturesTransform(keys=[OBS_STATE]),
+        SliceVectorTransform(key=OBS_STATE, indices=[3, 0, -2]),
+        ConcatVectorsTransform(keys=[ACTION, OBS_STATE], output_key="observation.all"),
+        ScaleVectorTransform(key=OBS_STATE, scale=-2.0, indices=[0, 2]),
+    ],
+)
+def test_transform_schema_agrees_with_the_transformed_samples(transform: DatasetTransform) -> None:
+    features: dict[str, dict[str, Any]] = {
+        OBS_STATE: {"dtype": "float64", "shape": (4,), "names": None},
+        ACTION: {"dtype": "float64", "shape": (3,), "names": None},
+    }
+    rng = torch.Generator().manual_seed(0)
+    samples = {
+        key: 1.0 + torch.randn(1000, *feature["shape"], dtype=torch.float64, generator=rng)
+        for key, feature in features.items()
+    }
+
+    schema, stats = transform.transform_schema(features, {k: _measure_stats(v) for k, v in samples.items()})
+    outputs = transform(samples)
+
+    assert outputs.keys() == schema.keys() == stats.keys()
+    for key, output in outputs.items():
+        assert tuple(output.shape[1:]) == schema[key]["shape"]
+        for name, value in _measure_stats(output).items():
+            np.testing.assert_allclose(stats[key][name], value, atol=1e-9, err_msg=f"{name} of {key}")
+
+
+def test_map_stats_does_not_mix_up_estimated_quantiles() -> None:
+    # Quantiles are estimated from a histogram, so the stored q01 can be slightly below min.
+    stats = {ACTION: {"min": [0.0], "q01": [-1e-10], "q50": [0.5], "q99": [1.0 + 1e-10], "max": [1.0]}}
+    mapped = map_stats(stats, [ACTION], lambda value: value * 2.0)[ACTION]
+    assert {name: value.item() for name, value in mapped.items()} == {
+        n: v[0] * 2 for n, v in stats[ACTION].items()
+    }
 
 
 def test_third_party_register_subclass_and_draccus_round_trip() -> None:
@@ -515,12 +554,17 @@ def test_third_party_register_subclass_and_draccus_round_trip() -> None:
         def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
             return {**item, self.key: item[self.key] + self.offset}
 
+        def transform_schema(self, features: dict[str, dict], stats: dict[str, dict]) -> tuple[dict, dict]:
+            return features, map_stats(stats, [self.key], lambda value: value + self.offset)
+
     try:
         features = _sample_features()
         sample = _sample_item()
         tf = AddConstantVectorTransform(key=ACTION, offset=2.5)
-        _, pipeline = _bind([tf], features)
+        schema, pipeline = _bind([tf], features, _sample_stats())
         torch.testing.assert_close(pipeline(sample)[ACTION], sample[ACTION] + 2.5)
+        np.testing.assert_allclose(schema.stats[ACTION]["mean"], [3.0, 1.0, 5.0])
+        np.testing.assert_allclose(schema.stats[ACTION]["std"], [0.4, 0.8, 1.2])
 
         cfg = DatasetConfig(repo_id="user/repo", transforms=[tf])
         restored = draccus.decode(DatasetConfig, draccus.encode(cfg))

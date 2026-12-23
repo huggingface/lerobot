@@ -447,7 +447,6 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
     }
     assert train_dataset.schema.depth_keys == []
     assert train_dataset.schema.has_language_columns is False
-    assert train_dataset.schema.stats is not None
     assert train_dataset.schema.stats["observation.state"]["mean"].shape == (3,)
     # The last step covers the renamed cameras.
     for key in train_dataset.schema.camera_keys:
@@ -512,7 +511,7 @@ def test_create_and_resume_initialize_empty_transform_state(tmp_path: Path) -> N
         use_videos=False,
     )
     assert created.transforms.steps == []
-    assert created.schema.stats is None
+    assert created.schema.stats == {}
     assert created.schema.camera_keys == []
     assert created.schema.depth_keys == []
     assert created.schema.has_language_columns is False
@@ -525,7 +524,7 @@ def test_create_and_resume_initialize_empty_transform_state(tmp_path: Path) -> N
     )
     created.save_episode()
     created.finalize()
-    assert created.schema.stats is not None and created.schema.stats.keys() == created.meta.stats.keys()
+    assert created.schema.stats.keys() == created.meta.stats.keys()
 
     resumed = LeRobotDataset.resume(repo_id=DUMMY_REPO_ID, root=root)
     assert resumed.transforms.steps == []
@@ -570,9 +569,7 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
     assert "laptop" in dataset.meta.camera_keys
     assert "observation.images.main" in dataset.schema.camera_keys
     assert dataset.schema.features["observation.images.main"]["shape"] == (20, 30, 3)
-    assert dataset.schema.stats is not None and dataset.schema.stats["observation.state"]["mean"].shape == (
-        2,
-    )
+    assert dataset.schema.stats["observation.state"]["mean"].shape == (2,)
     assert dataset.meta.stats["state"]["mean"].shape == (6,)
 
     if num_workers == 0:

@@ -285,7 +285,7 @@ def visualize_dataset(
     for key in schema.depth_keys:
         unit = (schema.features[key].get("info") or {}).get("depth_unit") or DEFAULT_DEPTH_UNIT
         depth_meters[key] = 1000.0 if unit == DEPTH_MILLIMETER_UNIT else 1.0
-        stats = (schema.stats or {}).get(key)
+        stats = schema.stats.get(key)
         if not stats:
             continue
         lo = stats["q01"] if "q01" in stats else stats["min"]

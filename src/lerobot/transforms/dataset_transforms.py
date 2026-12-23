@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -52,6 +52,9 @@ class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
     deterministic, picklable for ``spawn`` workers, and non-mutating: its methods return new dicts and
     leave their input unchanged.
 
+    A step describes its effect twice: ``__call__`` on a sample, and ``transform_schema`` on the features and
+    statistics of the dataset. Policies and processors are built from the latter before any sample is read.
+
     Inside a :class:`DatasetTransformPipeline`:
     - Every numeric tensor ends with its declared feature shape, including ``(1,)`` scalars.
     - A native time window adds ``pad.time.{key}`` and usually a leading axis ``T``. Video readers
@@ -63,18 +66,44 @@ class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         """Transform one sample dict and return a new dict."""
 
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        """Describe the effect on feature metadata. Override when keys, shapes, dtypes, or names change."""
-        return features
+    @abc.abstractmethod
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        """Return the features of the transformed samples and the statistics to normalize them with.
 
-    def transform_stats(
-        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]]:
-        """Statistics to normalize the transformed samples with. Defaults to a no-op.
-
-        ``features`` describes the samples before this step.
+        ``stats`` may lack any feature. Return both unchanged when the step does not affect them.
         """
-        return stats
+
+
+def map_stats(
+    stats: dict[str, dict], keys: Sequence[str], fn: Callable[[torch.Tensor], torch.Tensor]
+) -> dict[str, dict]:
+    """Statistics of the features ``keys`` after ``fn`` was applied to their values.
+
+    ``fn`` is the function that ``__call__`` applies to the samples. It has to select, reorder, scale or
+    shift dimensions, because only then the statistics of its outputs follow from those of its inputs.
+    """
+    stats = dict(stats)
+    for key in keys:
+        if key not in stats:
+            continue
+        values = {
+            name: torch.as_tensor(np.atleast_1d(np.asarray(value, dtype=np.float64)))
+            for name, value in stats[key].items()
+            if name != "count"
+        }
+        mapped = {name: fn(value) for name, value in values.items()}
+        if "std" in values:
+            # An offset does not change the std, and a negative scale does not make it negative.
+            mapped["std"] = (mapped["std"] - fn(torch.zeros_like(values["std"]))).abs()
+        for low, high in (("min", "max"), ("q01", "q99"), ("q10", "q90")):
+            if low in mapped and high in mapped:
+                # A negative scale swaps the two.
+                bounds = torch.stack([mapped[low], mapped[high]])
+                mapped[low], mapped[high] = bounds.amin(dim=0), bounds.amax(dim=0)
+        stats[key] = {**stats[key], **{name: value.numpy() for name, value in mapped.items()}}
+    return stats
 
 
 def _feature_key(key: str) -> str:
@@ -139,13 +168,10 @@ class RenameFeaturesTransform(DatasetTransform):
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         return _rename_mapping(item, self.rename_map)
 
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        return _rename_mapping(features, self.rename_map)
-
-    def transform_stats(
-        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]]:
-        return _rename_mapping(stats, self.rename_map)
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        return _rename_mapping(features, self.rename_map), _rename_mapping(stats, self.rename_map)
 
 
 @DatasetTransform.register_subclass("select_features")
@@ -155,20 +181,17 @@ class SelectFeaturesTransform(DatasetTransform):
 
     keys: list[str]
 
-    def _keep(self, key: str) -> bool:
-        feature = _feature_key(key)
-        return feature in self.keys or feature in RESERVED_KEYS
+    def _select(self, mapping: dict[str, Any]) -> dict[str, Any]:
+        kept = (*self.keys, *RESERVED_KEYS)
+        return {key: value for key, value in mapping.items() if _feature_key(key) in kept}
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        return {key: value for key, value in item.items() if self._keep(key)}
+        return self._select(item)
 
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        return {key: feature for key, feature in features.items() if self._keep(key)}
-
-    def transform_stats(
-        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]]:
-        return {key: value for key, value in stats.items() if self._keep(key)}
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        return self._select(features), self._select(stats)
 
 
 @DatasetTransform.register_subclass("slice_vector")
@@ -179,10 +202,15 @@ class SliceVectorTransform(DatasetTransform):
     key: str
     indices: list[int]
 
-    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        return {**item, self.key: item[self.key][..., self.indices]}
+    def _slice(self, value: torch.Tensor) -> torch.Tensor:
+        return value[..., self.indices]
 
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        return {**item, self.key: self._slice(item[self.key])}
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
         feature = features[self.key]
         dim = feature["shape"][-1]
         for idx in self.indices:
@@ -191,21 +219,7 @@ class SliceVectorTransform(DatasetTransform):
         sliced: dict[str, Any] = {**feature, "shape": (*feature["shape"][:-1], len(self.indices))}
         flat_names = _flatten_dim_names(feature.get("names"), dim)
         sliced["names"] = [flat_names[i] for i in self.indices] if flat_names is not None else None
-        return {**features, self.key: sliced}
-
-    def transform_stats(
-        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]]:
-        if self.key not in stats:
-            return stats
-        src = stats[self.key]
-        out: dict[str, Any] = {}
-        for stat_name, value in src.items():
-            if stat_name == "count":
-                out[stat_name] = value
-            else:
-                out[stat_name] = np.atleast_1d(np.asarray(value))[..., self.indices]
-        return {**stats, self.key: out}
+        return {**features, self.key: sliced}, map_stats(stats, [self.key], self._slice)
 
 
 @DatasetTransform.register_subclass("concat_vectors")
@@ -232,8 +246,10 @@ class ConcatVectorsTransform(DatasetTransform):
             item[f"{PAD_TIME}.{self.output_key}"] = torch.stack(time_pads).any(dim=0)
         return item
 
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        features = dict(features)
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        features, stats = dict(features), dict(stats)
         parts = [features.pop(key) for key in self.keys]
         if self.output_key in features:
             raise ValueError(f"concat_vectors output_key {self.output_key!r} already exists in features.")
@@ -258,29 +274,19 @@ class ConcatVectorsTransform(DatasetTransform):
             "shape": (*parts[0]["shape"][:-1], sum(sizes)),
             "names": names,
         }
-        return features
 
-    def transform_stats(
-        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]]:
-        if not any(key in stats for key in self.keys):
-            return stats
-        out = dict(stats)
-        if not all(key in out for key in self.keys):
-            for key in self.keys:
-                out.pop(key, None)
-            return out
-        parts = [out.pop(key) for key in self.keys]
-        common_stat_keys = [k for k in parts[0] if k != "count" and all(k in part for part in parts[1:])]
-        merged: dict[str, Any] = {}
-        if "count" in parts[0]:
-            merged["count"] = parts[0]["count"]
-        for stat_name in common_stat_keys:
-            merged[stat_name] = np.concatenate(
-                [np.atleast_1d(np.asarray(part[stat_name])) for part in parts], axis=-1
-            )
-        out[self.output_key] = merged
-        return out
+        # The statistics of some dimensions do not describe the whole vector.
+        part_stats = [stats.pop(key) for key in self.keys if key in stats]
+        if len(part_stats) == len(self.keys):
+            merged = {
+                name: np.concatenate([np.atleast_1d(part[name]) for part in part_stats], axis=-1)
+                for name in part_stats[0]
+                if name != "count" and all(name in part for part in part_stats)
+            }
+            if "count" in part_stats[0]:
+                merged["count"] = part_stats[0]["count"]
+            stats[self.output_key] = merged
+        return features, stats
 
 
 @DatasetTransform.register_subclass("scale_vector")
@@ -296,29 +302,18 @@ class ScaleVectorTransform(DatasetTransform):
         if isinstance(self.scale, list) and self.indices is not None and len(self.scale) != len(self.indices):
             raise ValueError(f"scale_vector got {len(self.scale)} scales for {len(self.indices)} indices.")
 
-    def _factor(self, dim: int, dtype: np.dtype[Any]) -> np.ndarray:
-        out_dtype = dtype if np.issubdtype(dtype, np.floating) else np.dtype(np.float64)
-        factor: np.ndarray = np.ones(dim, dtype=out_dtype)
-        if isinstance(self.scale, list) and self.indices is None and len(self.scale) != dim:
-            raise ValueError(
-                f"scale_vector got {len(self.scale)} scales for feature {self.key!r} of size {dim}."
-            )
+    def _scale(self, value: torch.Tensor) -> torch.Tensor:
+        value = value.clone()
         idx: slice | list[int] = slice(None) if self.indices is None else self.indices
-        factor[idx] = self.scale
-        return factor
+        value[..., idx] *= torch.tensor(self.scale, dtype=value.dtype, device=value.device)
+        return value
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        value = item[self.key].clone()
-        idx: slice | list[int] = slice(None) if self.indices is None else self.indices
-        scale: float | torch.Tensor = (
-            torch.tensor(self.scale, dtype=value.dtype, device=value.device)
-            if isinstance(self.scale, list)
-            else self.scale
-        )
-        value[..., idx] *= scale
-        return {**item, self.key: value}
+        return {**item, self.key: self._scale(item[self.key])}
 
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
         feature = features[self.key]
         dim = feature["shape"][-1]
         if self.indices is not None:
@@ -332,36 +327,7 @@ class ScaleVectorTransform(DatasetTransform):
             raise ValueError(
                 f"scale_vector got {len(self.scale)} scales for feature {self.key!r} of size {dim}."
             )
-        return features
-
-    def transform_stats(
-        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]]:
-        if self.key not in stats:
-            return stats
-        src = stats[self.key]
-        sample_arr = next((np.atleast_1d(np.asarray(v)) for k, v in src.items() if k != "count"), None)
-        if sample_arr is None:
-            return stats
-        factor = self._factor(sample_arr.shape[-1], sample_arr.dtype)
-        out: dict[str, Any] = {}
-        if "count" in src:
-            out["count"] = src["count"]
-        for name in ("mean", "q50"):
-            if name in src:
-                out[name] = np.atleast_1d(np.asarray(src[name])) * factor
-        if "std" in src:
-            out["std"] = np.atleast_1d(np.asarray(src["std"])) * np.abs(factor)
-        for lo_key, hi_key in (("min", "max"), ("q01", "q99"), ("q10", "q90")):
-            if lo_key in src and hi_key in src:
-                a = np.atleast_1d(np.asarray(src[lo_key])) * factor
-                b = np.atleast_1d(np.asarray(src[hi_key])) * factor
-                out[lo_key], out[hi_key] = np.minimum(a, b), np.maximum(a, b)
-            elif lo_key in src and np.all(factor >= 0):
-                out[lo_key] = np.atleast_1d(np.asarray(src[lo_key])) * factor
-            elif hi_key in src and np.all(factor >= 0):
-                out[hi_key] = np.atleast_1d(np.asarray(src[hi_key])) * factor
-        return {**stats, self.key: out}
+        return features, map_stats(stats, [self.key], self._scale)
 
 
 @DatasetTransform.register_subclass("resize_image")
@@ -391,11 +357,13 @@ class ResizeImageTransform(DatasetTransform):
         }
         return {**item, **resized}
 
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
         features = dict(features)
         for key in self.keys:
             features[key] = _with_image_hw(features[key], self.size[0], self.size[1])
-        return features
+        return features, stats
 
 
 @DatasetTransform.register_subclass("convert_depth_unit")
@@ -413,13 +381,15 @@ class ConvertDepthUnitTransform(DatasetTransform):
                 f"convert_depth_unit converts between 'm' and 'mm', got {self.from_unit!r} to {self.to_unit!r}."
             )
 
-    def _convert(self, depth: Any) -> Any:
+    def _convert(self, depth: torch.Tensor) -> torch.Tensor:
         return depth * 1000.0 if self.to_unit == "mm" else depth / 1000.0
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         return {**item, **{key: self._convert(item[key]) for key in self.keys}}
 
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
         features = dict(features)
         for key in self.keys:
             info = features[key].get("info") or {}
@@ -427,19 +397,7 @@ class ConvertDepthUnitTransform(DatasetTransform):
             if unit != self.from_unit:
                 raise ValueError(f"Depth feature {key!r} is in {unit!r}, not in {self.from_unit!r}.")
             features[key] = {**features[key], "info": {**info, "depth_unit": self.to_unit}}
-        return features
-
-    def transform_stats(
-        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]]:
-        stats = dict(stats)
-        for key in self.keys:
-            if key in stats:
-                stats[key] = {
-                    name: value if name == "count" else self._convert(value)
-                    for name, value in stats[key].items()
-                }
-        return stats
+        return features, map_stats(stats, self.keys, self._convert)
 
 
 @DatasetTransform.register_subclass("use_imagenet_stats")
@@ -453,14 +411,14 @@ class UseImagenetStatsTransform(DatasetTransform):
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         return item
 
-    def transform_stats(
-        self, stats: dict[str, dict[str, Any]], features: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]]:
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
         imagenet = {name: torch.tensor(value, dtype=torch.float32) for name, value in IMAGENET_STATS.items()}
         rgb_keys = [
             key for key, ft in features.items() if ft["dtype"] in CAMERA_DTYPES and _image_hwc(ft)[2] == 3
         ]
-        return {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
+        return features, {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
 
 
 class DatasetTransformPipeline:
@@ -478,19 +436,10 @@ class DatasetTransformPipeline:
             item = step(item)
         return item
 
-    def transform_features(self, features: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        """Features of the transformed samples."""
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        """Return the features of the transformed samples and the statistics to normalize them with."""
         for step in self.steps:
-            features = step.transform_features(features)
-        return features
-
-    def transform_stats(
-        self, stats: dict[str, dict[str, Any]] | None, features: dict[str, dict[str, Any]]
-    ) -> dict[str, dict[str, Any]] | None:
-        """Statistics to normalize the transformed samples with, from the stored ``stats`` and ``features``."""
-        if stats is None:
-            return None
-        for step in self.steps:
-            stats = step.transform_stats(stats, features)
-            features = step.transform_features(features)
-        return stats
+            features, stats = step.transform_schema(features, stats)
+        return features, stats

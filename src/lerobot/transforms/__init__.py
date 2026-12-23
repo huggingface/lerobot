@@ -23,6 +23,7 @@ from .dataset_transforms import (
     SelectFeaturesTransform,
     SliceVectorTransform,
     UseImagenetStatsTransform,
+    map_stats,
 )
 from .deprecated import (
     CoarseDropout,
@@ -104,4 +105,5 @@ __all__ = [
     "UseImagenetStatsTransform",
     "make_batched_transform_from_config",
     "make_transform_from_config",
+    "map_stats",
 ]
