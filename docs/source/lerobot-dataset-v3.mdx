@@ -145,6 +145,12 @@ For example, if your camera key is `image`, this argument loads the two previous
 
 Dataset transforms run after reading. If you rename `state` to `observation.state`, set the window on `state`. If you concatenate two sources, give them the same ordered frame offsets. Selecting a subset of columns after reading does not prevent the reader from loading other columns. `dataset.meta` describes the stored columns, and `dataset.schema` describes the features and statistics of the samples after the transforms.
 
+By default, `--dataset.transforms` holds one step, `use_imagenet_stats`, which normalizes the RGB cameras with the ImageNet mean and std instead of those of the dataset. This only matters for policies that normalize images with a mean and std, such as ACT and Diffusion Policy. A list on the command line replaces the default, so repeat the step to keep it, and pass `[]` to use the statistics of the dataset:
+
+```bash
+--dataset.transforms='[{"type": "resize_image", "keys": ["observation.images.top"], "size": [224, 224]}, {"type": "use_imagenet_stats"}]'
+```
+
 ## Dataset scores
 
 A score holds values computed for frames, such as a reward model's progress prediction. Each

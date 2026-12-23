@@ -18,11 +18,10 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
-from lerobot.transforms import DatasetTransformPipeline, ImageTransforms, UseImagenetStatsTransform
+from lerobot.transforms import DatasetTransformPipeline, ImageTransforms
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
-from .schema import LeRobotDatasetSchema
 from .storage import DEFAULT_STORAGE_FORMAT, is_bucket_root, load_dataset_metadata
 from .streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
 from .utils import resolve_episode_indices
@@ -150,32 +149,6 @@ def _load_metadata(dataset_cfg: DatasetConfig) -> LeRobotDatasetMetadata:
     return ds_meta
 
 
-def resolve_transforms(
-    dataset_cfg: DatasetConfig, ds_meta: LeRobotDatasetMetadata
-) -> DatasetTransformPipeline:
-    """Build the transform pipeline of one dataset.
-
-    `use_imagenet_stats` adds a step after the configured `transforms`, so that it covers every RGB
-    camera of the transformed samples.
-
-    Args:
-        dataset_cfg (`DatasetConfig`):
-            Dataset configuration that supplies `transforms` and `use_imagenet_stats`.
-        ds_meta (`LeRobotDatasetMetadata`):
-            Metadata of the stored dataset.
-
-    Returns:
-        `DatasetTransformPipeline`: The steps applied to each sample, its features and its statistics.
-    """
-    steps = list(dataset_cfg.transforms)
-    if dataset_cfg.use_imagenet_stats:
-        schema = LeRobotDatasetSchema(ds_meta, DatasetTransformPipeline(steps))
-        rgb_keys = [key for key in schema.camera_keys if key not in schema.depth_keys]
-        if rgb_keys:
-            steps.append(UseImagenetStatsTransform(rgb_keys))
-    return DatasetTransformPipeline(steps)
-
-
 def _make_image_transforms(dataset_cfg: DatasetConfig) -> ImageTransforms | None:
     """Create the augmentations that run in the DataLoader workers.
 
@@ -206,7 +179,7 @@ def _make_single_dataset(
         "subfolder": dataset_cfg.subfolder,
         "delta_timestamps": delta_timestamps,
         "tolerance_s": dataset_cfg.tolerance_s,
-        "transforms": resolve_transforms(dataset_cfg, ds_meta),
+        "transforms": DatasetTransformPipeline(dataset_cfg.transforms),
         "video_backend": dataset_cfg.video_backend,
         "video_decoder_cache_size": dataset_cfg.video_decoder_cache_size,
         "return_uint8": True,

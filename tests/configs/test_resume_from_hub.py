@@ -19,6 +19,7 @@ import pytest
 
 import lerobot.configs.train as tc
 from lerobot.configs.train import TrainPipelineConfig
+from lerobot.transforms import UseImagenetStatsTransform
 
 
 class _FakeHTTPError(tc.HfHubHTTPError):
@@ -58,14 +59,18 @@ def test_from_pretrained_falls_back_to_latest_checkpoint_config(tmp_path, monkey
     assert calls == ["train_config.json", "checkpoints/000010/pretrained_model/train_config.json"]
 
 
-def test_from_pretrained_migrates_legacy_dataset_options(tmp_path, caplog):
+@pytest.mark.parametrize(
+    ("use_imagenet_stats", "expected"), [(True, [UseImagenetStatsTransform()]), (False, [])]
+)
+def test_from_pretrained_migrates_legacy_dataset_options(tmp_path, caplog, use_imagenet_stats, expected):
     tc.draccus.parse(TrainPipelineConfig, args=["--dataset.repo_id", "u/d"])._save_pretrained(tmp_path)
     cfg_file = tmp_path / "train_config.json"
     payload = json.loads(cfg_file.read_text())
-    payload["dataset"]["depth_output_unit"] = "mm"
+    del payload["dataset"]["transforms"]
+    payload["dataset"] |= {"use_imagenet_stats": use_imagenet_stats, "depth_output_unit": "mm"}
     cfg_file.write_text(json.dumps(payload))
 
-    assert TrainPipelineConfig.from_pretrained(tmp_path).dataset.repo_id == "u/d"
+    assert TrainPipelineConfig.from_pretrained(tmp_path).dataset.transforms == expected
     assert "depth_output_unit=mm" in caplog.text
 
 

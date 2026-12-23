@@ -153,20 +153,24 @@ def _migrate_legacy_tolerance_s(config: dict[str, Any]) -> dict[str, Any] | None
 
 
 def _migrate_legacy_dataset_options(config: dict[str, Any]) -> dict[str, Any] | None:
-    """Return the payload without ``dataset.depth_output_unit``, or None if absent.
+    """Return the payload with two ``dataset`` options turned into dataset transforms, or None if absent.
 
-    It is a dataset transform now. A ``convert_depth_unit`` step needs the recorded unit, which only the
-    dataset knows, so the option is dropped and not converted.
+    ``use_imagenet_stats`` becomes the step of the same name. ``depth_output_unit`` is dropped, because a
+    ``convert_depth_unit`` step needs the recorded unit, which only the dataset knows.
     """
     dataset = config.get("dataset")
-    if not isinstance(dataset, dict) or "depth_output_unit" not in dataset:
+    if not isinstance(dataset, dict) or not {"use_imagenet_stats", "depth_output_unit"} & dataset.keys():
         return None
     dataset = dict(dataset)
-    unit = dataset.pop("depth_output_unit")
-    logging.warning(
-        f"Dropped `dataset.depth_output_unit={unit}` of a legacy {TRAIN_CONFIG_NAME}. Depth cameras recorded "
-        "in another unit need a `convert_depth_unit` step in `dataset.transforms`."
-    )
+    if "use_imagenet_stats" in dataset:
+        imagenet = [{"type": "use_imagenet_stats"}] if dataset.pop("use_imagenet_stats") else []
+        dataset["transforms"] = [*dataset.get("transforms", []), *imagenet]
+    if "depth_output_unit" in dataset:
+        unit = dataset.pop("depth_output_unit")
+        logging.warning(
+            f"Dropped `dataset.depth_output_unit={unit}` of a legacy {TRAIN_CONFIG_NAME}. Depth cameras "
+            "recorded in another unit need a `convert_depth_unit` step in `dataset.transforms`."
+        )
     return {**config, "dataset": dataset}
 
 

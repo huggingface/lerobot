@@ -285,7 +285,7 @@ def check_transform(
         ResizeImageTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
         CropImageTransform(keys=["observation.images.top"], top=2, left=4, height=10, width=12),
         ConvertDepthUnitTransform(keys=["observation.images.depth"], from_unit="m", to_unit="mm"),
-        UseImagenetStatsTransform(keys=["observation.images.top"]),
+        UseImagenetStatsTransform(),
         FillMissingFeatureLikeTransform(key="observation.images.wrist", like="observation.images.top"),
         FillMissingFeatureWithShapeTransform(key="observation.extra", shape=[5], dtype="float32"),
     ],
@@ -475,6 +475,22 @@ def test_convert_depth_unit_covers_frames_features_and_stats(from_unit, to_unit,
     assert schema.stats[key]["count"].item() == 4
     with pytest.raises(ValueError, match="not in"):
         _bind([transform, transform], features)
+
+
+@pytest.mark.parametrize("chw_camera", [False, True])
+def test_use_imagenet_stats_covers_rgb_cameras_only(chw_camera: bool) -> None:
+    top, wrist, depth = (f"observation.images.{name}" for name in ("top", "wrist", "depth"))
+    stats = {**_sample_stats(), depth: {"mean": np.array([[[1.2]]]), "std": np.array([[[0.3]]])}}
+    steps = [FillMissingFeatureLikeTransform(key=wrist, like=top), UseImagenetStatsTransform()]
+
+    schema, _ = _bind(steps, _sample_features(chw_camera=chw_camera), stats)
+
+    assert schema.stats is not None
+    for key in (top, wrist):
+        assert schema.stats[key]["mean"].flatten().tolist() == pytest.approx([0.485, 0.456, 0.406])
+    assert schema.stats[top]["count"].item() == 100
+    assert schema.stats[depth] == stats[depth]
+    assert schema.stats[ACTION] == stats[ACTION]
 
 
 def test_fill_missing_transforms_and_pad_key_markers() -> None:

@@ -41,8 +41,8 @@ class LeRobotDatasetSchema:
         self.features: dict[str, dict[str, Any]] = meta.features
         self.stats: dict[str, dict[str, Any]] | None = meta.stats
         if transforms is not None:
-            self.features = transforms.transform_features(self.features)
-            self.stats = transforms.transform_stats(self.stats)
+            self.features = transforms.transform_features(meta.features)
+            self.stats = transforms.transform_stats(meta.stats, meta.features)
 
     @property
     def camera_keys(self) -> list[str]:
