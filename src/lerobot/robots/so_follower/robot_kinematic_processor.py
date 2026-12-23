@@ -16,14 +16,14 @@
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 
 from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
 from lerobot.model import RobotKinematics
 from lerobot.processor import (
-    EnvTransition,
+    ComplementaryDataProcessorStep,
     ObservationProcessorStep,
     ProcessorStep,
     ProcessorStepRegistry,
@@ -132,9 +132,9 @@ class EEReferenceAndDelta(RobotActionProcessorStep):
                 ],
                 dtype=float,
             )
-            r_abs = Rotation.from_rotvec([wx, wy, wz]).as_matrix()
+            r_abs = Rotation.from_rotvec(np.array([wx, wy, wz])).as_matrix()
             desired = np.eye(4, dtype=float)
-            desired[:3, :3] = ref[:3, :3] @ r_abs
+            desired[:3, :3] = r_abs @ ref[:3, :3]
             desired[:3, 3] = ref[:3, 3] + delta_p
 
             self._command_when_disabled = desired.copy()
@@ -335,7 +335,7 @@ class InverseKinematicsEEToJoints(RobotActionProcessorStep):
 
         # Build desired 4x4 transform from pos + rotvec (twist)
         t_des = np.eye(4, dtype=float)
-        t_des[:3, :3] = Rotation.from_rotvec([wx, wy, wz]).as_matrix()
+        t_des[:3, :3] = Rotation.from_rotvec(np.array([wx, wy, wz])).as_matrix()
         t_des[:3, 3] = [x, y, z]
 
         # Compute inverse kinematics
@@ -369,6 +369,30 @@ class InverseKinematicsEEToJoints(RobotActionProcessorStep):
     def reset(self):
         """Resets the initial guess for the IK solver."""
         self.q_curr = None
+
+
+@ProcessorStepRegistry.register("add_ik_solution")
+@dataclass
+class AddIKSolutionStep(ComplementaryDataProcessorStep):
+    """Copy the IK solution of `ik_step` into ``complementary_data["IK_solution"]``.
+
+    Args:
+        ik_step (`InverseKinematicsEEToJoints`):
+            The IK step whose solution state is recorded.
+    """
+
+    ik_step: InverseKinematicsEEToJoints
+
+    def complementary_data(self, complementary_data: dict[str, Any]) -> dict[str, Any]:
+        if self.ik_step.q_curr is None:
+            return complementary_data
+        complementary_data["IK_solution"] = self.ik_step.q_curr.copy()
+        return complementary_data
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        return features
 
 
 @ProcessorStepRegistry.register("gripper_velocity_to_joint")
@@ -526,126 +550,27 @@ class ForwardKinematicsJointsToEEAction(RobotActionProcessorStep):
 
 
 @ProcessorStepRegistry.register(name="forward_kinematics_joints_to_ee")
-@dataclass
 class ForwardKinematicsJointsToEE(ProcessorStep):
-    kinematics: RobotKinematics
-    motor_names: list[str]
+    """Removed: split into `ForwardKinematicsJointsToEEAction` and `ForwardKinematicsJointsToEEObservation`."""
 
-    def __post_init__(self):
-        self.joints_to_ee_action_processor = ForwardKinematicsJointsToEEAction(
-            kinematics=self.kinematics, motor_names=self.motor_names
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        raise RuntimeError(
+            "ForwardKinematicsJointsToEE was removed: use "
+            "ForwardKinematicsJointsToEEAction(kinematics=..., motor_names=...) followed by "
+            "ForwardKinematicsJointsToEEObservation(kinematics=..., motor_names=...). In a saved pipeline, replace "
+            "'forward_kinematics_joints_to_ee' with 'forward_kinematics_joints_to_ee_action' and "
+            "'forward_kinematics_joints_to_ee_observation'."
         )
-        self.joints_to_ee_observation_processor = ForwardKinematicsJointsToEEObservation(
-            kinematics=self.kinematics, motor_names=self.motor_names
-        )
-
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        if transition.get(TransitionKey.ACTION) is not None:
-            transition = self.joints_to_ee_action_processor(transition)
-        if transition.get(TransitionKey.OBSERVATION) is not None:
-            transition = self.joints_to_ee_observation_processor(transition)
-        return transition
-
-    def transform_features(
-        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
-    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
-        if features[PipelineFeatureType.ACTION] is not None:
-            features = self.joints_to_ee_action_processor.transform_features(features)
-        if features[PipelineFeatureType.OBSERVATION] is not None:
-            features = self.joints_to_ee_observation_processor.transform_features(features)
-        return features
 
 
 @ProcessorStepRegistry.register("inverse_kinematics_rl_step")
-@dataclass
 class InverseKinematicsRLStep(ProcessorStep):
-    """
-    Computes desired joint positions from a target end-effector pose using inverse kinematics (IK).
+    """Removed: use `InverseKinematicsEEToJoints` followed by `AddIKSolutionStep`."""
 
-    This is modified from the InverseKinematicsEEToJoints step to be used in the RL pipeline.
-    """
-
-    kinematics: RobotKinematics
-    motor_names: list[str]
-    q_curr: np.ndarray | None = field(default=None, init=False, repr=False)
-    initial_guess_current_joints: bool = True
-
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        new_transition = transition.copy()
-        action = new_transition.get(TransitionKey.ACTION)
-        if action is None:
-            raise ValueError("Action is required for InverseKinematicsEEToJoints")
-        action = dict(action)
-
-        x = action.pop("ee.x")
-        y = action.pop("ee.y")
-        z = action.pop("ee.z")
-        wx = action.pop("ee.wx")
-        wy = action.pop("ee.wy")
-        wz = action.pop("ee.wz")
-        gripper_pos = action.pop("ee.gripper_pos")
-
-        if None in (x, y, z, wx, wy, wz, gripper_pos):
-            raise ValueError(
-                "Missing required end-effector pose components: ee.x, ee.y, ee.z, ee.wx, ee.wy, ee.wz, ee.gripper_pos must all be present in action"
-            )
-
-        raw_observation = new_transition.get(TransitionKey.OBSERVATION)
-        if raw_observation is None:
-            raise ValueError("Joints observation is require for computing robot kinematics")
-
-        observation = raw_observation.copy()
-
-        q_raw = np.array(
-            [float(v) for k, v in observation.items() if isinstance(k, str) and k.endswith(".pos")],
-            dtype=float,
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        raise RuntimeError(
+            "InverseKinematicsRLStep was removed: use "
+            "ik_step = InverseKinematicsEEToJoints(kinematics=..., motor_names=...) followed by "
+            "AddIKSolutionStep(ik_step=ik_step). In a saved pipeline, replace 'inverse_kinematics_rl_step' with "
+            "'inverse_kinematics_ee_to_joints' and 'add_ik_solution'."
         )
-        if q_raw is None:
-            raise ValueError("Joints observation is require for computing robot kinematics")
-
-        if self.initial_guess_current_joints:  # Use current joints as initial guess
-            self.q_curr = q_raw
-        else:  # Use previous ik solution as initial guess
-            if self.q_curr is None:
-                self.q_curr = q_raw
-
-        # Build desired 4x4 transform from pos + rotvec (twist)
-        t_des = np.eye(4, dtype=float)
-        t_des[:3, :3] = Rotation.from_rotvec([wx, wy, wz]).as_matrix()
-        t_des[:3, 3] = [x, y, z]
-
-        # Compute inverse kinematics
-        q_target = self.kinematics.inverse_kinematics(self.q_curr, t_des)
-        self.q_curr = q_target
-
-        # TODO: This is sentitive to order of motor_names = q_target mapping
-        for i, name in enumerate(self.motor_names):
-            if name != "gripper":
-                action[f"{name}.pos"] = float(q_target[i])
-            else:
-                action["gripper.pos"] = float(gripper_pos)
-
-        new_transition[TransitionKey.ACTION] = action
-        complementary_data = new_transition.get(TransitionKey.COMPLEMENTARY_DATA)
-        if complementary_data is None:
-            complementary_data = {}
-        complementary_data["IK_solution"] = q_target
-        new_transition[TransitionKey.COMPLEMENTARY_DATA] = complementary_data
-        return new_transition
-
-    def transform_features(
-        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
-    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
-        for feat in ["x", "y", "z", "wx", "wy", "wz", "gripper_pos"]:
-            features[PipelineFeatureType.ACTION].pop(f"ee.{feat}", None)
-
-        for name in self.motor_names:
-            features[PipelineFeatureType.ACTION][f"{name}.pos"] = PolicyFeature(
-                type=FeatureType.ACTION, shape=(1,)
-            )
-
-        return features
-
-    def reset(self):
-        """Resets the initial guess for the IK solver."""
-        self.q_curr = None

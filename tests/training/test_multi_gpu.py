@@ -39,7 +39,7 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-pytestmark = pytest.mark.multigpu
+pytestmark = [pytest.mark.dataset, pytest.mark.multigpu]
 
 
 def get_num_available_gpus() -> int:
@@ -96,6 +96,7 @@ def run_accelerate_training(
         f"--num_processes={num_processes}",
         "-m",
         "lerobot.scripts.lerobot_train",
+        "--trackio.enable=false",
     ] + config_args
 
     result = subprocess.run(

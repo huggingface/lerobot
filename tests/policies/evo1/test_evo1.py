@@ -585,8 +585,8 @@ def test_evo1_forward_masks_padded_action_timesteps(monkeypatch):
     # Give the padded (past-episode-end) timestep a huge value: if it leaked into the loss, the
     # loss would blow up far beyond 1.0.
     batch[ACTION][:, -1, :] = 100.0
-    batch["action_is_pad"] = torch.zeros(2, CHUNK_SIZE, dtype=torch.bool)
-    batch["action_is_pad"][:, -1] = True
+    batch["pad.time.action"] = torch.zeros(2, CHUNK_SIZE, dtype=torch.bool)
+    batch["pad.time.action"][:, -1] = True
 
     loss, metrics = policy.forward(batch)
 
@@ -634,6 +634,24 @@ def test_evo1_rtc_processor_wiring(monkeypatch):
     # RTC drives predict_action_chunk directly; the select_action queue path is unsupported.
     with pytest.raises(AssertionError, match="select_action"):
         policy.select_action(make_batch(include_action=False))
+
+
+def test_flowmatching_head_takes_the_starting_noise():
+    head = make_flowmatching_head().eval()
+    fused = torch.randn(2, 4, EMBED_DIM)
+    state = torch.randn(2, STATE_DIM)
+    action_mask = torch.ones(2, ACTION_DIM, dtype=torch.bool)
+    noise = torch.rand(2, CHUNK_SIZE, ACTION_DIM) * 2 - 1
+    given = noise.clone()
+
+    torch.manual_seed(0)
+    first = head.get_action(fused, state=state, action_mask=action_mask, noise=noise)
+    torch.manual_seed(1)
+    second = head.get_action(fused, state=state, action_mask=action_mask, noise=noise)
+    torch.testing.assert_close(first, second)
+    torch.testing.assert_close(noise, given)
+    with pytest.raises(ValueError, match="noise must have shape"):
+        head.get_action(fused, state=state, action_mask=action_mask, noise=noise.flatten(1))
 
 
 def test_flowmatching_rtc_guidance_pulls_prefix_toward_previous_chunk():

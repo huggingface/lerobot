@@ -18,9 +18,7 @@ import logging
 import time
 
 from lerobot.lerobot_types import RobotAction
-from lerobot.motors import Motor, MotorCalibration, MotorNormMode
-from lerobot.motors.damiao import DamiaoMotorsBus
-from lerobot.motors.damiao.damiao import MotorState
+from lerobot.motors import DamiaoMotorsBus, Motor, MotorCalibration, MotorNormMode, MotorState
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
 from ..teleoperator import Teleoperator
@@ -100,15 +98,10 @@ class OpenArmLeader(Teleoperator):
 
         # Run calibration if needed
         if not self.is_calibrated and calibrate:
-            logger.info(
-                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
-            )
+            logger.info(f"No calibration file found for {self.id}, running calibration")
             self.calibrate()
 
         self.configure()
-
-        if self.is_calibrated:
-            self.bus.set_zero_position()
 
         logger.info(f"{self} connected.")
 
