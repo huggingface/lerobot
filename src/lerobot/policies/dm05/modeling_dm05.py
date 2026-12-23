@@ -38,7 +38,6 @@ from ..common.vla_utils import pad_vector
 from ..pretrained import ActionSelectKwargs, PreTrainedPolicy, T
 from .configuration_dm05 import DM05Config
 from .core.adapter import (
-    flatten_feature_names,
     import_dm05_core,
 )
 from .core.utils import build_action_prefix_mask, validate_action_prefill_pair
@@ -204,14 +203,6 @@ class DM05Policy(PreTrainedPolicy):
         super().__init__(config)
         config.validate_features()
         is_lerobot_checkpoint = _has_dm05_core_config_payload(config)
-        if (
-            config.action_feature_names is None
-            and dataset_meta is not None
-            and hasattr(dataset_meta, "features")
-        ):
-            config.action_feature_names = flatten_feature_names(
-                dataset_meta.features.get(ACTION, {}).get("names")
-            )
 
         raw_source = config.pretrained_name_or_path
         if not is_lerobot_checkpoint and not raw_source:
