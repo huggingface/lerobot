@@ -380,9 +380,5 @@ class DatasetTransformPipeline:
     ) -> tuple[dict[str, dict], dict[str, dict]]:
         """Return the features of the transformed samples and the statistics to normalize them with."""
         for step in self.steps:
-            try:
-                features, stats = step.transform_schema(features, stats)
-            except Exception as error:
-                error.add_note(f"Raised by {step} for the features {sorted(features)}.")
-                raise
+            features, stats = step.transform_schema(features, stats)
         return features, stats
