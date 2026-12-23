@@ -1031,6 +1031,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             preprocessor,
             postprocessor,
             dataset.meta,
+            schema=dataset.schema,
             peft_model=unwrapped if peft_model is not None else None,
             ema=ema,
         )

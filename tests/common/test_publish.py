@@ -50,6 +50,7 @@ class FakeHfApi:
 
     def upload_folder(self, *, repo_id, folder_path, commit_message, **kwargs):
         weights = Path(folder_path) / "model.safetensors"
+        card = Path(folder_path) / "README.md"
         FakeHfApi.calls.append(
             {
                 "repo_id": repo_id,
@@ -58,6 +59,7 @@ class FakeHfApi:
                 "ignore_patterns": kwargs.get("ignore_patterns"),
                 "revision": kwargs.get("revision"),
                 "weights": load_file(weights) if weights.is_file() else None,
+                "card": card.read_text() if card.is_file() else None,
             }
         )
         return SimpleNamespace(repo_url=SimpleNamespace(url=f"https://huggingface.co/{repo_id}"))
@@ -98,8 +100,9 @@ class TestPublishTrainedModel:
         if ema is not None:
             torch._foreach_add_(list(ema.averages.values()), 1.0)
         pre, post = RecordingProcessor(), RecordingProcessor()
+        schema = SimpleNamespace(camera_keys=["observation.images.top"])
         with caplog.at_level(logging.INFO):
-            publish_trained_model(make_cfg(), policy, pre, post, dataset_meta=None, ema=ema)
+            publish_trained_model(make_cfg(), policy, pre, post, dataset_meta=None, schema=schema, ema=ema)
 
         # with EMA, main gets the averages, then a `live` branch created from main gets the live weights
         branches = [None, "live"] if with_ema else [None]
@@ -118,6 +121,7 @@ class TestPublishTrainedModel:
         # commit 4: the bundle sidecar
         bundle = mocked_hub.calls[-1]
         assert {"README.md", "train_config.json"} <= set(bundle["files"])
+        assert "**Cameras:** `top`" in bundle["card"]
         # the exact line lerobot.jobs.hf watches to end remote runs early, once, after every commit
         assert [m for m in caplog.messages if m.startswith("Model pushed to")] == caplog.messages[-1:]
         assert caplog.messages[-1].startswith("Model pushed to https://huggingface.co/user/policy")
