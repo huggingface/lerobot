@@ -240,28 +240,37 @@ class ConcatVectorsTransform(DatasetTransform):
         return features, stats
 
 
-@DatasetTransform.register_subclass("scale_vector")
+@DatasetTransform.register_subclass("rescale_vectors")
 @dataclass
-class ScaleVectorTransform(DatasetTransform):
-    """Multiply selected dimensions (or all dimensions) of a vector feature by ``scale``."""
+class RescaleVectorsTransform(DatasetTransform):
+    """Map values to ``value * scale + offset``, for all dimensions or for ``indices``.
 
-    key: str
-    scale: float | list[float]
+    It converts between units and conventions, for example degrees to radians, or a gripper where 1 means open
+    to one where 1 means closed (``scale=-1, offset=1``). Integers and booleans become float32.
+    """
+
+    keys: list[str]
+    scale: float = 1.0
+    offset: float = 0.0
     indices: list[int] | None = None
 
-    def _scale(self, value: torch.Tensor) -> torch.Tensor:
-        value = value.clone()
-        idx: slice | list[int] = slice(None) if self.indices is None else self.indices
-        value[..., idx] *= torch.tensor(self.scale, dtype=value.dtype, device=value.device)
+    def _rescale(self, value: torch.Tensor) -> torch.Tensor:
+        dims: slice | list[int] = slice(None) if self.indices is None else self.indices
+        value = value * 1.0  # a copy, with integers and booleans as float32
+        value[..., dims] = value[..., dims] * self.scale + self.offset
         return value
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        return {**item, self.key: self._scale(item[self.key])}
+        return {**item, **{key: self._rescale(item[key]) for key in self.keys}}
 
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict]
     ) -> tuple[dict[str, dict], dict[str, dict]]:
-        return features, map_stats(stats, [self.key], self._scale)
+        features = dict(features)
+        for key in self.keys:
+            if not features[key]["dtype"].startswith("float"):
+                features[key] = {**features[key], "dtype": "float32"}
+        return features, map_stats(stats, self.keys, self._rescale)
 
 
 @DatasetTransform.register_subclass("resize_image")

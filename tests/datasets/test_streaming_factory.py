@@ -31,8 +31,8 @@ from lerobot.transforms import (
     DatasetTransformPipeline,
     ImageTransformsConfig,
     RenameFeaturesTransform,
+    RescaleVectorsTransform,
     ResizeImageTransform,
-    ScaleVectorTransform,
     SliceVectorTransform,
     UseImagenetStatsTransform,
 )
@@ -387,7 +387,7 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
             }
         ),
         SliceVectorTransform(key="observation.state", indices=[0, 2, 4]),
-        ScaleVectorTransform(key="observation.state", scale=[-2.0, 1.0, 0.5]),
+        RescaleVectorsTransform(keys=["observation.state"], scale=-2.0, offset=1.0, indices=[0]),
         ResizeImageTransform(keys=["observation.images.main"], size=(32, 48)),
         UseImagenetStatsTransform(),
     ]
