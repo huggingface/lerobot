@@ -178,11 +178,12 @@ def _get_pi_gemma_decoder_layer_base():
             cache_position: torch.LongTensor | None = None,
             position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
             adarms_cond: torch.Tensor | None = None,
+            output_attentions: bool = False,
             **kwargs,
-        ) -> torch.Tensor:
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
             residual = hidden_states
             hidden_states, gate = self.input_layernorm(hidden_states, cond=adarms_cond)
-            hidden_states, _ = self.self_attn(
+            hidden_states, self_attn_weights = self.self_attn(
                 hidden_states,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
@@ -190,6 +191,7 @@ def _get_pi_gemma_decoder_layer_base():
                 use_cache=use_cache,
                 cache_position=cache_position,
                 position_embeddings=position_embeddings,
+                output_attentions=output_attentions,
                 **kwargs,
             )
 
@@ -199,6 +201,8 @@ def _get_pi_gemma_decoder_layer_base():
             hidden_states, gate = self.post_attention_layernorm(hidden_states, cond=adarms_cond)
             hidden_states = self.mlp(hidden_states)
             hidden_states = _gated_residual(residual, hidden_states, gate)
+            if output_attentions:
+                return hidden_states, self_attn_weights
             return hidden_states
 
     return _PiGemmaDecoderLayerBase
@@ -320,10 +324,11 @@ class PiGemmaModel(GemmaModel):
                 **kwargs,
             )
 
-            hidden_states = layer_outputs
-
             if all_self_attns is not None:
-                all_self_attns += (layer_outputs[1],)
+                hidden_states, self_attn_weights = layer_outputs
+                all_self_attns += (self_attn_weights,)
+            else:
+                hidden_states = layer_outputs
 
         hidden_states, _ = self.norm(hidden_states, adarms_cond)
 
