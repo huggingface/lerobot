@@ -42,21 +42,23 @@ _RESERVED_KEYS = (*DEFAULT_FEATURES, "task", *LANGUAGE_COLUMNS)
 
 @dataclass
 class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
-    """One deterministic, stateless step applied to each sample of a dataset on CPU workers.
+    """A step that brings the samples of a dataset into the format of the robot or environment of the policy.
 
-    Subclasses are dataclasses whose fields form their JSON/YAML configuration and whose registered
-    ``type`` selects the class via ``draccus.ChoiceRegistry``. Every transform must be stateless,
-    deterministic, picklable for ``spawn`` workers, and non-mutating: its methods return new dicts and
-    leave their input unchanged.
+    Datasets name, order and measure the same quantities differently. Dataset transforms remove these
+    differences and only run on datasets, because the robot already returns the right format. An operation that
+    the deployment also needs, such as normalization or cropping, is a processor step, which is saved with the
+    policy.
 
-    A step describes its effect twice: ``__call__`` on a sample, and ``transform_schema`` on the features and
-    statistics of the dataset. Policies and processors are built from the latter before any sample is read.
+    A subclass is a dataclass, registered with ``DatasetTransform.register_subclass``, whose fields are its
+    configuration. ``__call__`` transforms a sample, and ``transform_schema`` the features and statistics from
+    which policies and processors are built before any sample is read. Both return new dicts and leave their
+    input unchanged. A step has no state and no randomness, and it is pickled for the DataLoader workers.
 
-    Inside a :class:`DatasetTransformPipeline`:
-    - Every numeric tensor ends with its declared feature shape, including ``(1,)`` scalars.
-    - A native time window adds ``pad.time.{key}`` and usually a leading axis ``T``. Video readers
-      squeeze a singleton window. Choose aligned frame offsets for columns combined by a step.
-    - Camera tensors have trailing shape ``(C, H, W)`` (or ``(T, C, H, W)``) and preserve input dtype.
+    The values of a sample are tensors with these shapes:
+
+    - A vector ends with the shape of its feature, which is ``(1,)`` for a scalar.
+    - A camera ends with ``(C, H, W)``, as uint8 or float. Image augmentation comes before the steps.
+    - A feature with a time window has a leading axis and a mask ``pad.time.{key}``.
     """
 
     @abc.abstractmethod
@@ -69,7 +71,8 @@ class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
     ) -> tuple[dict[str, dict], dict[str, dict]]:
         """Return the features of the transformed samples and the statistics to normalize them with.
 
-        ``stats`` may lack any feature. Return both unchanged when the step does not affect them.
+        ``stats`` may lack any feature. Return both unchanged when the step does not affect them. Statistics
+        that no longer describe the values have to be updated, see ``map_stats``, or removed.
         """
 
 
@@ -202,9 +205,8 @@ class ConcatVectorsTransform(DatasetTransform):
     """Concatenate vector features along their last dimension into ``output_key``.
 
     The output only has statistics when all inputs have them.
-
-    Give all inputs the same ordered frame offsets in ``DatasetConfig.delta_indices`` when needed.
-    Equal tensor shapes alone do not imply that the time steps match.
+    Inputs with a time window need the same offsets in ``DatasetConfig.delta_indices``. Equal shapes do not
+    imply equal time steps.
     """
 
     keys: list[str]
@@ -286,7 +288,10 @@ class RescaleVectorsTransform(DatasetTransform):
 @DatasetTransform.register_subclass("resize_images")
 @dataclass
 class ResizeImagesTransform(DatasetTransform):
-    """Resize cameras to ``size`` = (height, width)."""
+    """Resize cameras to ``size`` = (height, width).
+
+    The policy or its processor has to resize the images at deployment.
+    """
 
     keys: list[str]
     size: tuple[int, int]
@@ -338,10 +343,7 @@ class ConvertDepthUnitTransform(DatasetTransform):
 @DatasetTransform.register_subclass("use_imagenet_stats")
 @dataclass
 class UseImagenetStatsTransform(DatasetTransform):
-    """Normalize every RGB camera with the ImageNet mean and std. The samples are unchanged.
-
-    Put it after the steps that add cameras, so that it covers them.
-    """
+    """Normalize every RGB camera with the ImageNet mean and std. The samples are unchanged."""
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         return item

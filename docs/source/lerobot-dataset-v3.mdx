@@ -143,13 +143,7 @@ For example, if your camera key is `image`, this argument loads the two previous
 --dataset.delta_indices='{"image": [-2, -1, 0]}'
 ```
 
-Dataset transforms run after reading. If you rename `state` to `observation.state`, set the window on `state`. If you concatenate two sources, give them the same ordered frame offsets. Selecting a subset of columns after reading does not prevent the reader from loading other columns. `dataset.meta` describes the stored columns, and `dataset.schema` describes the features and statistics of the samples after the transforms.
-
-By default, `--dataset.transforms` holds one step, `use_imagenet_stats`, which normalizes the RGB cameras with the ImageNet mean and std instead of those of the dataset. This only matters for policies that normalize images with a mean and std, such as ACT and Diffusion Policy. A list on the command line replaces the default, so repeat the step to keep it, and pass `[]` to use the statistics of the dataset:
-
-```bash
---dataset.transforms='[{"type": "resize_images", "keys": ["observation.images.top"], "size": [224, 224]}, {"type": "use_imagenet_stats"}]'
-```
+If you use [dataset transforms](#dataset-transforms), the keys are those before the transforms.
 
 ## Dataset scores
 
@@ -281,6 +275,91 @@ lerobot-train \
   --dataset.root=/path/to/my-datasets \
   --policy.path=my-org/my-policy \
   --policy.push_to_hub=false
+```
+
+## Dataset transforms
+
+Datasets name, order and measure the same quantities differently. Dataset transforms bring the samples into the format that your robot or environment returns, so that the policy gets the same input during training and at deployment. They run on each sample after it is read, after the image augmentation, and do not change the files.
+
+> [!IMPORTANT]
+> Dataset transforms only run on datasets, not at deployment. If the robot data needs the same operation, for example normalization or cropping, use a [processor step](./introduction_processors), which is saved with the policy. This also applies to `resize_images`: use it to make training faster when the policy or its processor resizes the images as well.
+
+For example, this dataset has other camera and state names than the robot, joint angles in degrees instead of radians, and a gripper where 1 means open instead of closed:
+
+```bash
+--dataset.transforms='[
+    {"type": "rename_features", "rename_map": {"cam_high": "observation.images.top", "state": "observation.state"}},
+    {"type": "rescale_vectors", "keys": ["observation.state", "action"], "scale": 0.0174533, "indices": [0, 1, 2, 3, 4, 5]},
+    {"type": "rescale_vectors", "keys": ["observation.state", "action"], "scale": -1, "offset": 1, "indices": [6]},
+    {"type": "use_imagenet_stats"}
+]'
+```
+
+The steps run in the given order, and each one uses the names that the previous steps produced.
+
+| `type`               | Parameters                           | Effect                                                                             |
+| -------------------- | ------------------------------------ | ---------------------------------------------------------------------------------- |
+| `rename_features`    | `rename_map`                         | Renames features                                                                   |
+| `select_features`    | `keys`                               | Keeps these features, the task, the language columns and the indices               |
+| `select_vector_dims` | `keys`, `indices`                    | Keeps these dimensions of vectors, in the given order                              |
+| `concat_vectors`     | `keys`, `output_key`                 | Joins several vectors into one                                                     |
+| `rescale_vectors`    | `keys`, `scale`, `offset`, `indices` | Computes `value * scale + offset`, for all dimensions if `indices` is not given    |
+| `resize_images`      | `keys`, `size`, `interpolation`      | Resizes cameras to `[height, width]`                                               |
+| `convert_depth_unit` | `keys`, `to_unit`                    | Converts depth cameras to `"m"` or `"mm"`                                          |
+| `use_imagenet_stats` |                                      | Normalizes the RGB cameras with the ImageNet mean and std instead of the dataset's |
+
+The default is `use_imagenet_stats` alone, which only matters for policies that normalize images with a mean and std, such as ACT and Diffusion Policy. Your list replaces the default, so repeat the step to keep it, and pass `[]` to use the statistics of the dataset.
+
+`dataset.meta` describes the stored files, and `dataset.schema` the features and statistics of the transformed samples:
+
+```python
+from lerobot.datasets import LeRobotDataset
+from lerobot.transforms import DatasetTransformPipeline, SelectVectorDimsTransform
+
+arm_only = SelectVectorDimsTransform(keys=["observation.state", "action"], indices=[0, 1, 2, 3, 4, 5])
+dataset = LeRobotDataset(repo_id, transforms=DatasetTransformPipeline([arm_only]))
+print(dataset.meta.features["action"]["shape"])  # (7,)
+print(dataset.schema.features["action"]["shape"])  # (6,)
+```
+
+Time windows are read before the transforms, so `--dataset.delta_indices` uses the stored names. Features that you concatenate need the same offsets.
+
+### Write your own dataset transform
+
+A step has two methods. `__call__` transforms a sample, and `transform_schema` declares the features and statistics of the result:
+
+```python
+from dataclasses import dataclass
+
+from lerobot.transforms import DatasetTransform
+
+
+@DatasetTransform.register_subclass("binarize")
+@dataclass
+class BinarizeTransform(DatasetTransform):
+    """Map values above ``threshold`` to 1 and the others to 0."""
+
+    key: str
+    threshold: float = 0.5
+
+    def __call__(self, item):
+        return {**item, self.key: (item[self.key] > self.threshold).float()}
+
+    def transform_schema(self, features, stats):
+        # The statistics of the original values do not describe 0 and 1. Without them, the values are not normalized.
+        return features, {key: value for key, value in stats.items() if key != self.key}
+```
+
+If your step selects, reorders, scales or shifts dimensions, `lerobot.transforms.map_stats(stats, keys, fn)` updates the statistics with the function that you apply to the samples.
+
+Put the step in a package and pass its name to load it from the command line:
+
+```bash
+lerobot-train \
+    --dataset.repo_id=<my_username>/<my_dataset_name> \
+    --dataset.discover_packages_path=my_package \
+    --dataset.transforms='[{"type": "binarize", "key": "observation.gripper"}]' \
+    --policy.type=act
 ```
 
 ## Image transforms
