@@ -621,6 +621,43 @@ def test_get_feature_stats_custom_quantile_list():
     np.testing.assert_allclose(stats["q95"], np.quantile(data, 0.95, axis=0), atol=0.05)
 
 
+@pytest.mark.parametrize("num_samples", [1, 501])
+def test_get_feature_stats_adjacent_percentile_keys(num_samples: int):
+    data = np.arange(num_samples, dtype=np.float32)
+
+    stats = get_feature_stats(data, axis=0, keepdims=True, quantile_list=[0.015, 0.28, 0.29])
+
+    assert {key for key in stats if key.startswith("q")} == {"q01", "q28", "q29"}
+
+
+@pytest.mark.parametrize("num_samples", [1, 501])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_get_feature_stats_computed_percentile_keys(num_samples: int, reverse: bool) -> None:
+    data = np.arange(num_samples, dtype=np.float32)
+    percentiles = range(1, 100)
+    quantiles = [1 - p / 100 for p in percentiles]
+    if reverse:
+        quantiles.reverse()
+
+    stats = get_feature_stats(data, axis=0, keepdims=True, quantile_list=quantiles)
+
+    assert {key for key in stats if key.startswith("q")} == {f"q{p:02d}" for p in percentiles}
+    for p in percentiles:
+        # Allow for histogram approximation, but not a shift to the adjacent percentile.
+        np.testing.assert_allclose(stats[f"q{p:02d}"], np.quantile(data, p / 100), atol=0.11)
+
+
+@pytest.mark.parametrize("num_samples", [1, 501])
+def test_get_feature_stats_fractional_percentile_keys(num_samples: int) -> None:
+    data = np.arange(num_samples, dtype=np.float32)
+    # The third probability is 1e-8 percentage points below 90, outside the absolute tolerance.
+    quantiles = [0.015, 0.659999, 0.90 - 1e-10, 0.995]
+
+    stats = get_feature_stats(data, axis=0, keepdims=True, quantile_list=quantiles)
+
+    assert {key for key in stats if key.startswith("q")} == {"q01", "q65", "q89", "q99"}
+
+
 def test_get_feature_stats_unsupported_axis_error():
     """Test error for unsupported axis configuration."""
     data = np.random.normal(0, 1, (10, 5))
