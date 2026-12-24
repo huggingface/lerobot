@@ -61,10 +61,11 @@ def main():
     print("\n3. Adding features...")
 
     reward_values = np.random.randn(dataset.meta.total_frames).astype(np.float32)
+    episode_lengths = list(dataset.meta.episodes["length"])
 
-    def compute_success(row_dict, episode_index, frame_index):
-        episode_length = 10
-        return float(frame_index >= episode_length - 10)
+    def compute_success(row_dict: dict, episode_index: int, frame_index: int) -> float:
+        # For this example, mark the last ten frames of each episode as successful.
+        return float(frame_index >= episode_lengths[int(episode_index)] - 10)
 
     dataset_with_features = add_features(
         dataset,
