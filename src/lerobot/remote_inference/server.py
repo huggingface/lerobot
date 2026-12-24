@@ -85,6 +85,7 @@ def _remember(mapping: OrderedDict, key: Any, value: Any, capacity: int = 128) -
 class _Session:
     identity: str
     generation: int = 0
+    pending_generation: int = 0
     mode: ExecutionMode = ExecutionMode.CHUNK
     chunk_settings: dict[str, Any] = field(default_factory=default_chunk_settings)
     busy: bool = False
@@ -347,10 +348,17 @@ class SessionWorker:
                             _remember(
                                 self._closed_controls, (message.session_id, message.request_id), future, 32
                             )
+                        elif (
+                            operation in {"reset", "invalidate"}
+                            and message.generation > session.pending_generation
+                        ):
+                            session.pending_generation = message.generation
                         _remember(self._controls, message.request_id, future, 32)
                     elif message.message_type in {MessageType.OBSERVATION, MessageType.LANGUAGE_REQUEST}:
                         if not session.ready or session.closing or session.faulted:
                             raise ProtocolError(ErrorCode.STALE, "Session is not accepting inference")
+                        if message.generation < session.pending_generation:
+                            raise ProtocolError(ErrorCode.STALE, "Motion generation invalidated")
                         if message.generation != session.generation:
                             raise ProtocolError(ErrorCode.STALE, "Generation has not been acknowledged")
                         if message.request_id in self._seen:
@@ -527,21 +535,45 @@ class SessionWorker:
                     self._session.faulted = True
             raise RuntimeError(self._failure) from exc
 
-    def _execute(self, message: Envelope) -> Envelope:
+    def _fault_session(self, session_id: str | None) -> None:
+        """Mark the current session faulted if it matches ``session_id`` (or unconditionally for OPEN)."""
+        with self._lock:
+            if self._session is not None and (session_id is None or self._session.identity == session_id):
+                self._session.faulted = True
+
+    def _inference_rejection_locked(self, message: Envelope) -> Envelope | None:
+        """Return an execution or stale error if an inference request is no longer eligible."""
         if self._failure is not None:
             return message.error(ErrorCode.EXECUTION, self._failure)
         session = self._session
+        if session is None:
+            return message.error(ErrorCode.STALE, "Session closed")
+        if message.session_id != session.identity:
+            return message.error(ErrorCode.STALE, "Session ownership changed before execution")
+        if (
+            session.faulted
+            or session.closing
+            or message.generation != session.generation
+            or message.generation < session.pending_generation
+        ):
+            return message.error(ErrorCode.STALE, "Motion generation invalidated")
+        return None
+
+    def _execute(self, message: Envelope) -> Envelope:
+        with self._lock:
+            failure = self._failure
+            session = self._session
+        if failure is not None:
+            return message.error(ErrorCode.EXECUTION, failure)
         if session is None:
             return message.error(ErrorCode.STALE, "Session closed")
         if message.message_type is not MessageType.OPEN and message.session_id != session.identity:
             return message.error(ErrorCode.STALE, "Session ownership changed before execution")
         if message.message_type is MessageType.OPEN:
             self._reset_runner(full=True)
-            session.ready = True
             self._recent_operations.clear()
             self._reset_summary(time.monotonic())
-            logger.info("Session admitted instance=%s session=%s", self.instance_id, session.identity)
-            return Envelope(
+            response = Envelope(
                 MessageType.ACCEPTED,
                 self.instance_id,
                 session.identity,
@@ -549,6 +581,10 @@ class SessionWorker:
                 message.request_id,
                 {**self.descriptor, "mode": session.mode.value, "chunk_settings": session.chunk_settings},
             )
+            with self._lock:
+                session.ready = True
+            logger.info("Session admitted instance=%s session=%s", self.instance_id, session.identity)
+            return response
         if message.message_type is MessageType.CONTROL:
             operation = message.body["operation"]
             if operation != "close" and message.generation < session.generation:
@@ -559,7 +595,10 @@ class SessionWorker:
                 operation in {"reset", "invalidate"} and message.generation > session.generation
             ):
                 self._reset_runner(full=operation != "invalidate")
-                session.generation = message.generation
+                with self._lock:
+                    session.generation = message.generation
+                    if session.pending_generation < message.generation:
+                        session.pending_generation = message.generation
             response = message.reply(
                 MessageType.ACK, {"operation": operation, "applied_generation": session.generation}
             )
@@ -576,8 +615,10 @@ class SessionWorker:
                     session.cleanup_reason,
                 )
             return response
-        if session.faulted or session.closing or message.generation != session.generation:
-            return message.error(ErrorCode.STALE, "Motion generation invalidated")
+        with self._lock:
+            rejected = self._inference_rejection_locked(message)
+        if rejected is not None:
+            return rejected
         body = message.body
         observation = ObservationSnapshot(
             body["features"], body["capture_time"], body["task"], body["task_version"], body["observation_id"]
@@ -656,10 +697,23 @@ class SessionWorker:
                 else self.action_deadline_s
             )
             try:
-                if inference_operation and started - queued_at > deadline:
-                    response = message.error(ErrorCode.TIMEOUT, "Policy worker queue deadline exceeded")
-                    if self._session is not None:
-                        self._session.faulted = True
+                if inference_operation:
+                    # Check staleness and apply any queue-wait timeout fault atomically so a
+                    # concurrent control invalidation cannot be faulted by an obsolete request.
+                    with self._lock:
+                        rejected = self._inference_rejection_locked(message)
+                        if rejected is not None:
+                            response: Envelope | None = rejected
+                        elif started - queued_at > deadline:
+                            response = message.error(
+                                ErrorCode.TIMEOUT, "Policy worker queue deadline exceeded"
+                            )
+                            if self._session is not None and self._session.identity == message.session_id:
+                                self._session.faulted = True
+                        else:
+                            response = None
+                    if response is None:
+                        response = self._execute(message)
                 else:
                     response = self._execute(message)
             except Exception as exc:
@@ -669,12 +723,12 @@ class SessionWorker:
                     message.session_id,
                     message.request_id,
                 )
-                timed_out = time.monotonic() - queued_at > deadline
+                timed_out = inference_operation and time.monotonic() - queued_at > deadline
                 response = message.error(ErrorCode.TIMEOUT if timed_out else ErrorCode.EXECUTION, str(exc))
-                if (
-                    timed_out or message.message_type is not MessageType.LANGUAGE_REQUEST
-                ) and self._session is not None:
-                    self._session.faulted = True
+                if timed_out or message.message_type is not MessageType.LANGUAGE_REQUEST:
+                    self._fault_session(
+                        None if message.message_type is MessageType.OPEN else message.session_id
+                    )
             finished = time.monotonic()
             if response.message_type is MessageType.ACK and operation in {"invalidate", "reset"}:
                 if operation == "invalidate":
@@ -683,16 +737,16 @@ class SessionWorker:
                     self._resets_since_summary += 1
                 self._control_wait_max = max(self._control_wait_max, finished - queued_at)
             if inference_operation:
-                if finished - queued_at > deadline:
-                    response = message.error(ErrorCode.TIMEOUT, "Policy operation deadline exceeded")
-                    if self._session is not None:
-                        self._session.faulted = True
-                elif response.message_type in {MessageType.ACTION, MessageType.LANGUAGE_RESULT}:
-                    response.body["server_durations"] = {
-                        **response.body.get("server_durations", {}),
-                        "queue": started - queued_at,
-                        "worker": finished - started,
-                    }
+                if response.message_type in {MessageType.ACTION, MessageType.LANGUAGE_RESULT}:
+                    if finished - queued_at > deadline:
+                        response = message.error(ErrorCode.TIMEOUT, "Policy operation deadline exceeded")
+                        self._fault_session(message.session_id)
+                    else:
+                        response.body["server_durations"] = {
+                            **response.body.get("server_durations", {}),
+                            "queue": started - queued_at,
+                            "worker": finished - started,
+                        }
                 logger.debug(
                     "Policy operation deployment=%s instance=%s session=%s generation=%s request=%s type=%s outcome=%s queue_s=%.6f worker_s=%.6f",
                     self.deployment,
@@ -760,7 +814,11 @@ class SessionWorker:
                     )
             with self._lock:
                 self._active_operation = None
-                if self._session is not None and inference_operation:
+                if (
+                    self._session is not None
+                    and self._session.identity == message.session_id
+                    and inference_operation
+                ):
                     self._session.busy = False
             future.set_result(response)
 
