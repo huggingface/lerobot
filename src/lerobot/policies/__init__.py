@@ -51,6 +51,7 @@ from .gaussian_actor.modeling_gaussian_actor import (
 )
 from .groot.configuration_groot import GrootConfig as GrootConfig
 from .lawam.configuration_lawam import LaWAMConfig as LaWAMConfig
+from .lightnav.configuration_lightnav import LightNavConfig as LightNavConfig
 from .lingbot_va.configuration_lingbot_va import LingBotVAConfig as LingBotVAConfig
 from .lingbot_vla_v2.configuration_lingbot_vla_v2 import LingbotVLAV2Config as LingbotVLAV2Config
 from .longwam.configuration_longwam import LongWAMConfig as LongWAMConfig
@@ -109,6 +110,7 @@ __all__ = [
     "NATVLAConfig",
     "LingbotVLAV2Config",
     "LongWAMConfig",
+    "LightNavConfig",
     "MolmoAct2Config",
     "MultiTaskDiTConfig",
     "PI0Config",

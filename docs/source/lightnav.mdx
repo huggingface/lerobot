@@ -1,0 +1,62 @@
+# LightNav-0 model adapter
+
+[LightNav-0](https://github.com/lightorigins/LightNav-0) predicts navigation waypoints from RGB observations and a language instruction. `LightNavPolicy` adapts its local Hugging Face model backend to the LeRobot policy interface. It calls upstream's `build_tracking_agent`, which loads the checkpoint, prepares images and prompts, maintains visual history, and decodes trajectory tokens.
+
+This integration contains the model adapter and identity-normalization processors. Remote inference, rollout, waypoint-to-velocity conversion, and robot command dispatch are separate work. The policy has no transport, background worker, or timed playback.
+
+## Runtime and checkpoint requirements
+
+The adapter targets the upstream Python API at [revision `3015508`](https://github.com/lightorigins/LightNav-0/tree/3015508b70fb6e30bbd66701e94c9b916dcb8df8). It requires the `lightnav` runtime in the same process and a local checkpoint directory containing the model, tokenizer, `eval_config.json`, and the flat trajectory vocabulary or RVQ action decoder referenced by that configuration. Upstream resolves decoder assets and checkpoint preprocessing; the adapter does not replace them.
+
+**Dependency compatibility is not yet resolved.** At that revision, upstream requires Python `>=3.11,<3.12` and Transformers `5.8.0`, while this LeRobot checkout requires Python `>=3.12` and uses Transformers `5.22.x`. Consequently, this PR does not advertise an installable `lerobot[lightnav]` extra. Running the actual model requires a compatible upstream runtime; resolving and validating those dependencies remains outstanding. The CPU source-level contract test described below does not establish full-model compatibility.
+
+## Policy interface
+
+Once a compatible runtime and checkpoint are available:
+
+```python
+from lerobot.policies import LightNavConfig, get_policy_class, make_pre_post_processors
+
+config = LightNavConfig(
+    model_path="/path/to/lightnav/checkpoint",
+    device="cuda",
+    chunk_size=10,  # Must match the checkpoint's decoded trajectory horizon.
+)
+policy = get_policy_class("lightnav")(config)
+preprocess, postprocess = make_pre_post_processors(config)
+
+# rgb_batches is supplied by the caller: (1, 3, H, W) RGB floats in [0, 1].
+# Sample at policy.observation_fps to preserve the checkpoint's history timestamps.
+for image in rgb_batches:
+    batch = preprocess({
+        config.camera_key: image,
+        "task": ["Go to the chair ahead and stop."],
+    })
+    waypoints = postprocess(policy.predict_action_chunk(batch))
+    # Shape: (1, chunk_size, 3). Pass to an appropriate navigation controller.
+
+policy.reset()  # Start a new episode with empty visual history and caches.
+```
+
+Each waypoint contains `[forward_m, lateral_m, yaw_rad]`, with lateral positive to the left and yaw positive counter-clockwise. Every row is a cumulative pose relative to the robot at the current image. These values are not joint targets or velocity commands. Identity normalization preserves the model's physical units, including radians.
+
+`predict_action_chunk()` observes one frame and performs synchronous inference. `select_action()` also performs fresh inference and returns only the first waypoint, shaped `(1, 3)`; it does not queue the rest of the trajectory. Model and decoding errors propagate to the caller. A decoded zero trajectory remains zero; the adapter does not latch a goal-completion state.
+
+One instance owns one episode. Call it serially and call `reset()` at episode boundaries. Changing the instruction also resets upstream history. `drop_queued_actions()` preserves history because this adapter has no action queue. The caller must handle frame sampling at `observation_fps`; the adapter does not manufacture frames or compensate for missed capture times.
+
+The policy declares that current-observation-only inference is insufficient. The existing remote runner therefore rejects it until temporal observation handling is integrated. Training, RTC, and direct `lerobot-rollout` use are outside this adapter's scope.
+
+## Saving adapter configuration
+
+`policy.save_pretrained(path)` saves the LeRobot adapter configuration, including the resolved `model_path`. `LightNavPolicy.from_pretrained(path)` reloads that configuration and constructs the referenced local upstream model. This does **not** copy or export the model weights, tokenizer, or action decoder. Keep the upstream checkpoint available; update `model_path` when moving the configuration to another machine.
+
+## Validation
+
+CPU tests cover local loader arguments, RGB conversion, waypoint units and shapes, history/reset behavior, model registration, processors, and configuration round-trips. An optional source-level test exercises the real upstream loader, history buffer, and flat trajectory decoder while replacing only model construction and token generation with a small test double:
+
+```bash
+# LIGHTNAV_SOURCE points to a checkout of the upstream revision above.
+PYTHONPATH="$LIGHTNAV_SOURCE/src:$PWD/src" uv run --no-sync pytest tests/policies/lightnav -q
+```
+
+Without the upstream source/runtime, that conformance test skips; the other adapter tests still run. Full checkpoint inference, GPU execution, and hardware behavior have not been validated.
