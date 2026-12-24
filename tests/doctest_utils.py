@@ -63,7 +63,9 @@ _CUDA_PATTERN = re.compile(r"cuda|to\(0\)|device=0")
 _HARDWARE_PATTERN = re.compile(r"/dev/tty|/dev/video|COM\d|\.connect\(|find_cameras\(|find_port\(")
 
 # Anything that reaches the Hub over the network.
-_HUB_PATTERN = re.compile(r"from_pretrained\(|push_to_hub\(|snapshot_download\(|load_dataset\(")
+_HUB_PATTERN = re.compile(
+    r"from_pretrained\(|push_to_hub\(|snapshot_download\(|hf_hub_download\(|load_dataset\("
+)
 
 
 def preprocess_string(string: str, skip_cuda_tests: bool, skip_hardware_tests: bool) -> str:
