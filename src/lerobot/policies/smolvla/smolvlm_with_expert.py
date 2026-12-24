@@ -449,12 +449,24 @@ class SmolVLMWithExpertModel(nn.Module):
         # RMSNorm
         num_layers = self.num_vlm_layers
         head_dim = self.vlm.config.text_config.head_dim
+        multiple_of = self.num_vlm_layers // self.num_expert_layers
         for layer_idx in range(num_layers):
-            if (
-                fill_kv_cache
-                or "cross" not in self.attention_mode
-                or (self.self_attn_every_n_layers > 0 and layer_idx % self.self_attn_every_n_layers == 0)
+            if all(
+                hidden_states is None or model_layers[i][layer_idx] is None
+                for i, hidden_states in enumerate(inputs_embeds)
             ):
+                continue
+            expert_layer = model_layers[1][layer_idx]
+            if fill_kv_cache or "cross" not in self.attention_mode or expert_layer is None:
+                use_self_attn = True
+            else:
+                # __init__ interleaves self- and cross-attention by expert-layer index, not VLM-layer index.
+                expert_layer_idx = layer_idx // multiple_of
+                use_self_attn = (
+                    self.self_attn_every_n_layers > 0
+                    and expert_layer_idx % self.self_attn_every_n_layers == 0
+                )
+            if use_self_attn:
                 att_outputs, past_key_values = self.forward_attn_layer(
                     model_layers,
                     inputs_embeds,
