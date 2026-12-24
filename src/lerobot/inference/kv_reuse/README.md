@@ -6,7 +6,7 @@ are all unchanged is not rebuilt.
 
 **Note**: this is not a policy. It is an opt-in wrapper around one, and it is off unless you ask
 for it. User guide, measured numbers, threshold calibration and the roadmap for the other VLA
-families: **[docs/source/kv_reuse.mdx](../../../../docs/source/kv_reuse.mdx)**. Supported today: π₀.₅.
+families: **[docs/source/kv_reuse.mdx](../../../../docs/source/kv_reuse.mdx)**. Supported today: π₀.₅ and SmolVLA.
 
 ```python
 from lerobot.inference import KVReuseConfig, KVReusePolicy

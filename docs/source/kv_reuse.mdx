@@ -9,7 +9,7 @@ prefix whose every input is unchanged is replayed instead of rebuilt.
 It is an inference-time wrapper, not a policy, and it is **off unless you ask for it**. It changes
 nothing about training, checkpoints or the processor pipeline.
 
-Currently supported: [π₀.₅](./pi05). The other VLA families and the order they are planned in are
+Currently supported: [π₀.₅](./pi05) and [SmolVLA](./smolvla). The other VLA families and the order they are planned in are
 in [Supported policies and roadmap](#supported-policies-and-roadmap); adding one is described in
 [Supporting another policy](#supporting-another-policy).
 
@@ -74,8 +74,9 @@ it, expect the backend's own noise floor rather than exact equality.
 
 `L1` rather than `L0` is the common case for π₀.₅, because it formats its discretised robot state
 into the prompt string: the state therefore sits inside the bidirectional prefix, and a moving robot
-invalidates every prefix layer while leaving the image tokens intact. Architectures that feed state
-only to the action expert reach `L0` on a moving robot.
+invalidates every prefix layer while leaving the image tokens intact. SmolVLA reaches the same
+place by a different route: its state is projected to a prefix token of its own, so a state change
+is again `L1`. Architectures that feed state only to the action expert reach `L0` on a moving robot.
 
 Reuse is per _call_, not per camera: one camera that moved re-encodes all of them. A VLA runs its
 vision tower as a single batched call over every camera, because one 224×224 image underfills an
@@ -202,8 +203,8 @@ test against its own unmodified forward pass. Status by family:
 
 | Family                                               | Policies                                                                 | Status                 |
 | ---------------------------------------------------- | ------------------------------------------------------------------------ | ---------------------- |
-| PaliGemma / SmolVLM prefix + flow-matching expert    | π₀.₅                                                                     | **supported**          |
-|                                                      | π₀, SmolVLA                                                              | planned, this PR       |
+| PaliGemma / SmolVLM prefix + flow-matching expert    | π₀.₅, SmolVLA                                                            | **supported**          |
+|                                                      | π₀                                                                       | planned, this PR       |
 | Qwen-VL backbone + action head                       | WALL-OSS, WALL-X, EO-1, LingBot-VLA v2, GR00T, Cosmos3, VLA-JEPA, LaWAM  | one adapter in this PR |
 | Florence-2 / InternVL / Molmo backbone + action head | X-VLA, Evo-1, MolmoAct2                                                  | follow-up              |
 | Gemma 3 / Qwen3.5 backbone + action head             | DM05, G0.5                                                               | follow-up              |
@@ -212,9 +213,10 @@ test against its own unmodified forward pass. Status by family:
 
 The plan, in order:
 
-1. **This PR:** generalise the adapter protocol (comparison frames separate from tower inputs,
-   non-integer prefix inputs, per-camera token counts) and ship adapters for π₀.₅, SmolVLA and one
-   Qwen-VL policy, each pinned by a bit-identity test.
+1. **This PR:** adapters for π₀.₅ and SmolVLA, each pinned by a bit-identity test; then the
+   protocol generalisation the Qwen-VL family needs — comparison frames separate from tower inputs
+   and a per-channel level scale, for backbones that normalise per channel — and one Qwen-VL
+   adapter. SmolVLA needed no protocol change: a float in `prefix_ids` was already exact.
 2. **Follow-up per family:** the remaining Qwen-VL policies; the Florence-2, InternVL and Molmo
    group; the Gemma 3 and Qwen3.5 group; the autoregressive decoders π₀-FAST and NAT-VLA.
 3. **Separate design PR:** video-input models, where a frame is no longer the unit of reuse, and
@@ -237,7 +239,11 @@ register_kv_reuse_adapter("my_policy", MyPolicyKVReuseAdapter)
 Delegate each stage to the policy's own methods rather than reimplementing them. A hand-rolled
 reference path that is slower than the one the policy ships would inflate every speedup, and
 `"exact"` mode has to be bit-identical to no reuse at all — sharing the primitives is the only
-reliable way to get that.
+reliable way to get that. The two shipped adapters,
+[`adapters/pi05.py`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/inference/kv_reuse/adapters/pi05.py)
+and
+[`adapters/smolvla.py`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/inference/kv_reuse/adapters/smolvla.py),
+are the worked examples; each is paired with a bit-identity test under `tests/policies/`.
 
 Two attributes carry the model-specific facts the machinery cannot infer: `state_in_prefix`
 (whether a state change invalidates the prefix KV) and `image_level_scale` (the multiplier taking

@@ -58,11 +58,14 @@ class Observation:
             shaped ``(B, C, H, W)``. These are what the frame check compares, so they have to be
             the tensors the vision tower actually consumes: comparing the pre-resize frames would
             measure a different image than the one the cached features came from.
-        prefix_ids: Every non-image input the prefix KV depends on, as one exactly comparable
-            integer tensor. A change invalidates the prefix KV but not the cached vision features,
-            which is the ``L1`` path. For pi0.5 this is the language token ids and their mask,
-            because the discretised state is formatted into the prompt string; that makes it a
-            superset signal, since a task-text change lands here too.
+        prefix_ids: Every non-image input the prefix KV depends on, as one tensor compared for
+            exact equality (``torch.equal``), so integer ids and float inputs are both fine as
+            long as nothing is rounded on the way in. A change invalidates the prefix KV but not
+            the cached vision features, which is the ``L1`` path. For pi0.5 this is the language
+            token ids and their mask, because the discretised state is formatted into the prompt
+            string; that makes it a superset signal, since a task-text change lands here too. For
+            SmolVLA it is the tokens, their mask and the float state, which has a prefix token of
+            its own.
         task_ids: Task identity per batch element. A change is treated as an episode-level event
             and forces a full recompute. Plain strings, compared with ``==``.
         raw: The original batch, untouched, for the reference path.
@@ -83,7 +86,8 @@ class KVReuseAdapter(Protocol):
     """Whether a state change invalidates the prefix KV.
 
     ``True`` for pi0.5, which formats its discretised state into the prompt and so into the
-    bidirectional prefix; ``False`` for architectures that feed state only to the action expert.
+    bidirectional prefix, and for SmolVLA, which projects the state to a prefix token of its own;
+    ``False`` for architectures that feed state only to the action expert.
     The planner branches on this, and getting it wrong the permissive way reuses a prefix that no
     longer describes the robot.
     """
@@ -204,6 +208,7 @@ class KVReuseAdapter(Protocol):
 # call time so a policy's optional dependencies stay optional. Mirrors `policies.factory`.
 _BUILTIN_ADAPTERS: dict[str, str] = {
     "pi05": "lerobot.inference.kv_reuse.adapters.pi05:PI05KVReuseAdapter",
+    "smolvla": "lerobot.inference.kv_reuse.adapters.smolvla:SmolVLAKVReuseAdapter",
 }
 
 _ADAPTERS: dict[str, Callable[[Any], KVReuseAdapter]] = {}

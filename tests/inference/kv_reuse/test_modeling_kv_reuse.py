@@ -415,7 +415,7 @@ def test_an_adapter_can_be_registered_for_any_policy_type(monkeypatch):
 
 
 def test_an_unsupported_policy_says_what_is_supported_and_how_to_extend_it():
-    with pytest.raises(NotImplementedError, match="pi05"):
+    with pytest.raises(NotImplementedError, match=r"\['pi05', 'smolvla'\]"):
         adapter_module.make_kv_reuse_adapter(_UnregisteredPolicy())
 
 
