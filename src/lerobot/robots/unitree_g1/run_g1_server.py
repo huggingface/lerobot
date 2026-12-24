@@ -105,7 +105,7 @@ def state_forward_loop(
     shutdown_event: threading.Event,
 ) -> None:
     """Read observation from DDS and forward to ZMQ clients."""
-    last_state_time = 0.0
+    last_state_time = float("-inf")  # the first state always goes out
 
     while not shutdown_event.is_set():
         # read from DDS
