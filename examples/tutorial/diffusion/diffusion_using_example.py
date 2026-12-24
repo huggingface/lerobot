@@ -43,6 +43,12 @@ def main():
     robot.connect()
 
     for _ in range(MAX_EPISODES):
+        # Clear the policy's queued actions and the processors' state, so a new episode
+        # does not replay actions predicted from the previous episode's observations
+        model.reset()
+        preprocess.reset()
+        postprocess.reset()
+
         for _ in range(MAX_STEPS_PER_EPISODE):
             obs = robot.get_observation()
             obs_frame = build_inference_frame(
