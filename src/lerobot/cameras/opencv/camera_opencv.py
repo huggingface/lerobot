@@ -618,6 +618,32 @@ class OpenCVCamera(Camera):
 
         return frame
 
+    @check_if_not_connected
+    def read_latest_with_timestamp(self, max_age_ms: int = 500) -> tuple[NDArray[Any], float]:
+        """Return the most recent frame and its capture timestamp.
+
+        Identical to :meth:`read_latest` but also returns the monotonic timestamp
+        at which the returned frame was captured, so callers can pair the frame
+        with joint angles read at the same instant (eye-hand synchronization).
+        """
+        if self.thread is None or not self.thread.is_alive():
+            raise RuntimeError(f"{self} read thread is not running.")
+
+        with self.frame_lock:
+            frame = self.latest_frame
+            timestamp = self.latest_timestamp
+
+        if frame is None or timestamp is None:
+            raise RuntimeError(f"{self} has not captured any frames yet.")
+
+        age_ms = (time.perf_counter() - timestamp) * 1e3
+        if age_ms > max_age_ms:
+            raise TimeoutError(
+                f"{self} latest frame is too old: {age_ms:.1f} ms (max allowed: {max_age_ms} ms)."
+            )
+
+        return frame, timestamp
+
     def disconnect(self) -> None:
         """
         Disconnects from the camera and cleans up resources.
