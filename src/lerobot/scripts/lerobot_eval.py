@@ -93,7 +93,8 @@ from lerobot.processor import (
     policy_output_to_transition,
     transition_to_policy_action,
 )
-from lerobot.utils.constants import ACTION, DONE, OBS_IMAGE, OBS_IMAGES, OBS_STR, REWARD
+from lerobot.sim import EnvDescriptor
+from lerobot.utils.constants import ACTION, DONE, OBS_IMAGE, OBS_IMAGES, OBS_STATE, OBS_STR, REWARD
 from lerobot.utils.device_utils import get_safe_torch_device
 from lerobot.utils.eval_stats import success_summary
 from lerobot.utils.import_utils import _peft_available, register_third_party_plugins, require_package
@@ -110,8 +111,10 @@ else:
 logger = logging.getLogger(__name__)
 
 
-def _env_features_to_dataset_features(env_features: dict[str, PolicyFeature]) -> dict[str, dict[str, Any]]:
-    """Convert EnvConfig.features to the dict format expected by LeRobotDataset.create()."""
+def _recording_schema(
+    env: gym.vector.VectorEnv, env_features: dict[str, PolicyFeature]
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Build the dataset features and robot type for an evaluation recording."""
     features: dict[str, dict[str, Any]] = {}
     for key, ft in env_features.items():
         shape = tuple(ft.shape)
@@ -122,7 +125,26 @@ def _env_features_to_dataset_features(env_features: dict[str, PolicyFeature]) ->
     features["next.reward"] = {"dtype": "float32", "shape": (1,), "names": None}
     features["next.success"] = {"dtype": "bool", "shape": (1,), "names": None}
     features["next.done"] = {"dtype": "bool", "shape": (1,), "names": None}
-    return features
+
+    # lerobot/pusht stores the agent's x/y coordinates under legacy motor names.
+    # Keep those aliases local to the recording, leaving the policy's axes unchanged.
+    descriptor = getattr(env, "descriptor", None)
+    if (
+        isinstance(descriptor, EnvDescriptor)
+        and descriptor.semantics == "pusht-position-v1"
+        and "PushT-v0" in descriptor.tasks
+    ):
+        for spec in (*descriptor.features, descriptor.action_feature):
+            feature = features.get(spec.name)
+            if (
+                feature is not None
+                and spec.name in (OBS_STATE, ACTION)
+                and spec.names == ("agent.x", "agent.y")
+                and feature["shape"] == spec.shape
+            ):
+                feature["names"] = {"motors": ["motor_0", "motor_1"]}
+        return features, descriptor.robot_type or "unknown"
+    return features, None
 
 
 def _build_raw_frame(
@@ -138,7 +160,7 @@ def _build_raw_frame(
     """Build a dataset frame from raw env observations for one env index.
 
     Keys in the frame match the keys in env_features so they align with the
-    dataset schema created by _env_features_to_dataset_features().
+    dataset schema created by _recording_schema().
     """
     frame: dict[str, Any] = {}
     for key in env_features:
@@ -250,7 +272,7 @@ def rollout(
     raw_observation = None
     task_desc = ""
     if recording_datasets is None and recording_dir is not None and env_features is not None:
-        features = _env_features_to_dataset_features(env_features)
+        features, robot_type = _recording_schema(env, env_features)
         fps = env.unwrapped.metadata.get("render_fps", 30)
         recording_datasets = []
         multi_env = env.num_envs > 1
@@ -263,6 +285,7 @@ def rollout(
                     repo_id=repo_id,
                     fps=fps,
                     features=features,
+                    robot_type=robot_type,
                     root=root,
                     use_videos=True,
                 )
@@ -579,7 +602,7 @@ def eval_policy(
 
     recording_datasets: list[LeRobotDataset] | None = None
     if recording_dir is not None and env_features is not None:
-        features = _env_features_to_dataset_features(env_features)
+        features, robot_type = _recording_schema(env, env_features)
         fps = env.unwrapped.metadata.get("render_fps", 30)
         recording_datasets = []
         multi_env = env.num_envs > 1
@@ -592,6 +615,7 @@ def eval_policy(
                     repo_id=repo_id,
                     fps=fps,
                     features=features,
+                    robot_type=robot_type,
                     root=root,
                     use_videos=True,
                 )
