@@ -137,6 +137,8 @@ def quantize_depth(
         _validate_log_quant_params(depth_min, shift)
         log_min = math.log(float(depth_min_u + shift_u))
         log_max = math.log(float(depth_max_u + shift_u))
+        # Clamp before taking the log so zero readings are safe even with shift=0.
+        np.maximum(depth_f, depth_min_u, out=depth_f)
         norm = (np.log(depth_f + shift_u) - log_min) / (log_max - log_min)
     else:
         norm = (depth_f - depth_min_u) / (depth_max_u - depth_min_u)

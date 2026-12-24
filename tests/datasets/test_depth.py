@@ -143,6 +143,22 @@ class TestQuantizeDequantize:
         tol = (DEFAULT_DEPTH_MAX - DEFAULT_DEPTH_MIN) / DEPTH_QMAX + 1e-3
         np.testing.assert_allclose(recovered[0], depth, atol=tol)
 
+    @pytest.mark.parametrize(
+        "depth",
+        [
+            np.array([[0, 50], [100, 1000]], dtype=np.uint16),
+            np.array([[-0.1, 0.05], [0.1, 1.0]], dtype=np.float32),
+        ],
+    )
+    def test_log_quantization_clips_below_minimum_before_log(self, depth):
+        original = depth.copy()
+        with np.errstate(divide="raise", invalid="raise"):
+            codes = quantize_depth(
+                depth, depth_min=0.1, depth_max=1.0, shift=0.0, use_log=True, video_backend=None
+            )
+        np.testing.assert_array_equal(codes, [[0, 0], [0, DEPTH_QMAX]])
+        np.testing.assert_array_equal(depth, original)
+
     def test_invalid_log_params_raises(self):
         with pytest.raises(ValueError, match=r"depth_min \+ shift must be positive"):
             quantize_depth(_depth_metres_ramp(), depth_min=1.0, shift=-2.0, use_log=True, video_backend=None)
