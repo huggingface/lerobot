@@ -73,8 +73,11 @@ class FakePolicyConfig:
 
 
 class FakePolicy:
-    def __init__(self):
+    def __init__(self, *, draw_noise=False):
         self.config = FakePolicyConfig()
+        # A real policy draws fresh noise when the caller passes none. Off by default so the
+        # existing tests stay deterministic; on for the tests about sharing that draw.
+        self.draw_noise = draw_noise
         self.resets = 0
         self.drops = 0
         self.chunk_calls = 0
@@ -108,6 +111,8 @@ class FakePolicy:
 
     def predict_action_chunk(self, batch, *, noise=None):
         self.chunk_calls += 1
+        if noise is None and self.draw_noise:
+            noise = torch.randn(batch["state"].shape[0], CHUNK, ACTION_DIM)
         views = {camera: _tokens(batch[camera]) for camera in CAMERAS}
         return _actions_from(_prefix_of(views, batch["state"]), noise)
 
@@ -128,6 +133,7 @@ class FakeAdapter:
         self.build_prefix_calls = 0
         self.run_action_calls = 0
         self.full_calls = 0
+        self.sample_noise_calls = 0
 
     def cameras(self):
         return self._cameras + self._padded
@@ -156,8 +162,14 @@ class FakeAdapter:
         self.build_prefix_calls += 1
         return _prefix_of(views, obs.meta["state"])
 
+    def sample_noise(self, obs):
+        self.sample_noise_calls += 1
+        return torch.randn(obs.meta["state"].shape[0], CHUNK, ACTION_DIM)
+
     def run_action(self, prefix, obs, noise):
         self.run_action_calls += 1
+        if noise is None and self.policy.draw_noise:
+            noise = torch.randn(obs.meta["state"].shape[0], CHUNK, ACTION_DIM)
         return _actions_from(prefix, noise)
 
     def full(self, obs, noise):
@@ -167,8 +179,8 @@ class FakeAdapter:
 
 @pytest.fixture
 def make_wrapped():
-    def _make(config=None, **adapter_kwargs):
-        policy = FakePolicy()
+    def _make(config=None, *, draw_noise=False, **adapter_kwargs):
+        policy = FakePolicy(draw_noise=draw_noise)
         adapter = FakeAdapter(policy, **adapter_kwargs)
         return KVReusePolicy(policy, config, adapter=adapter)
 

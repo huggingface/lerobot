@@ -123,7 +123,6 @@ class PI05KVReuseAdapter:
         self.policy = policy
         self.model = policy.model
         self.paligemma_with_expert = policy.model.paligemma_with_expert
-        self.device = next(policy.parameters()).device
         self._action_dim = config.output_features[ACTION].shape[0]
 
         # Camera order has to match ``_preprocess_images``: the cameras present in the batch, in
@@ -134,6 +133,16 @@ class PI05KVReuseAdapter:
 
         vision_config = self.paligemma_with_expert.paligemma.config.vision_config
         self._expected_tokens = (vision_config.image_size // vision_config.patch_size) ** 2
+
+    @property
+    def device(self) -> torch.device:
+        """The device the policy lives on right now.
+
+        Resolved per call rather than captured at construction, because
+        :meth:`~lerobot.policies.kv_reuse.modeling_kv_reuse.KVReusePolicy.to` moves the policy
+        after the adapter exists.
+        """
+        return next(self.policy.parameters()).device
 
     def cameras(self) -> list[str]:
         """Return the camera names in prefix order.
@@ -237,6 +246,21 @@ class PI05KVReuseAdapter:
         )
 
     @torch.no_grad()
+    def sample_noise(self, obs: Observation) -> Tensor:
+        """Draw the denoising loop's starting sample the way ``sample_actions`` does.
+
+        Args:
+            obs: The observation.
+
+        Returns:
+            Noise shaped ``(B, chunk_size, max_action_dim)`` on the policy's device.
+        """
+        config = self.policy.config
+        batch_size = obs.meta["tokens"].shape[0]
+        shape = (batch_size, config.chunk_size, config.max_action_dim)
+        return self.model.sample_noise(shape, self.device)
+
+    @torch.no_grad()
     def run_action(self, prefix: PI05Prefix, obs: Observation, noise: Tensor | None) -> Tensor:
         """Run the denoising loop over a prefix, exactly as ``sample_actions`` runs it.
 
@@ -259,12 +283,13 @@ class PI05KVReuseAdapter:
         del obs
         config = self.policy.config
         batch_size = prefix.pad_masks.shape[0]
+        device = prefix.pad_masks.device
 
         if noise is None:
             shape = (batch_size, config.chunk_size, config.max_action_dim)
-            noise = self.model.sample_noise(shape, self.device)
+            noise = self.model.sample_noise(shape, device)
         else:
-            noise = noise.to(device=self.device, dtype=torch.float32)
+            noise = noise.to(device=device, dtype=torch.float32)
 
         actions = euler_integrate(
             lambda x_t, timestep: self.model.denoise_step(
