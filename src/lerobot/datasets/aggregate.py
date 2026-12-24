@@ -39,6 +39,7 @@ from .feature_utils import (
 from .io_utils import (
     get_file_size_in_mb,
     get_parquet_file_size_in_mb,
+    resolve_episode_task_names,
     to_parquet_one_row_group_per_episode,
     to_parquet_with_hf_images,
     write_info,
@@ -203,6 +204,7 @@ def update_meta_data(
     meta_idx: IndexState,
     data_idx: IndexState,
     videos_idx: VideoIndexState,
+    src_meta: LeRobotDatasetMetadata | None = None,
 ) -> pd.DataFrame:
     """Updates metadata DataFrame with new chunk, file, and timestamp indices.
 
@@ -222,6 +224,21 @@ def update_meta_data(
     Returns:
         pd.DataFrame: Updated DataFrame with adjusted indices and timestamps.
     """
+
+    # Capture source episode locations before remapping indices so missing/empty `tasks`
+    # metadata and task_index stats can fall back to per-frame task_index in data files.
+    has_task_index_stats = any(c.startswith("stats/task_index/") for c in df.columns)
+    orig_data_locs: list[tuple[int, int, int]] | None = None
+    if has_task_index_stats or src_meta is not None:
+        orig_data_locs = [
+            (int(ep), int(chunk), int(file))
+            for ep, chunk, file in zip(
+                df["episode_index"],
+                df["data/chunk_index"],
+                df["data/file_index"],
+                strict=True,
+            )
+        ]
 
     df["meta/episodes/chunk_index"] = df["meta/episodes/chunk_index"] + meta_idx["chunk"]
     df["meta/episodes/file_index"] = df["meta/episodes/file_index"] + meta_idx["file"]
@@ -340,32 +357,56 @@ def update_meta_data(
             if col in df.columns:
                 df[col] = df[col] + offset
 
-    if any(c.startswith("stats/task_index/") for c in df.columns):
-        quantiles = {"q01": 0.01, "q10": 0.10, "q50": 0.50, "q90": 0.90, "q99": 0.99}
-        ids_per_row = [
-            np.array([dst_meta.tasks.loc[t, "task_index"] for t in tasks], dtype=np.float64)
-            for tasks in df["tasks"]
+    if orig_data_locs is not None:
+        raw_tasks_col = df["tasks"].tolist() if "tasks" in df.columns else [None] * len(df)
+        missing_ep_files = {
+            ep: (chunk, file)
+            for (ep, chunk, file), tasks in zip(orig_data_locs, raw_tasks_col, strict=True)
+            if not isinstance(tasks, (list, tuple, np.ndarray)) or len(tasks) == 0
+        }
+        fallback_tasks: dict[int, list[str]] = {}
+        if missing_ep_files:
+            if src_meta is None:
+                raise ValueError(
+                    "Episodes metadata is missing 'tasks' values; pass src_meta to resolve task_index stats from data files."
+                )
+            fallback_tasks = resolve_episode_task_names(
+                src_meta.root, missing_ep_files, src_meta.tasks, unique=False
+            )
+        row_tasks = [
+            tasks if isinstance(tasks, (list, tuple, np.ndarray)) and len(tasks) > 0 else fallback_tasks[ep]
+            for (ep, _, _), tasks in zip(orig_data_locs, raw_tasks_col, strict=True)
         ]
+        if missing_ep_files:
+            # Write deduplicated task names back so mixed-source shards share a consistent `tasks` schema.
+            df["tasks"] = [list(dict.fromkeys(tasks)) for tasks in row_tasks]
 
-        def _task_stat(ids, stat):
-            if stat == "min":
-                return ids.min()
-            if stat == "max":
-                return ids.max()
-            if stat == "std":
-                return ids.std()
-            if stat in quantiles:
-                return np.quantile(ids, quantiles[stat])
-            return ids.mean()
+        if has_task_index_stats:
+            quantiles = {"q01": 0.01, "q10": 0.10, "q50": 0.50, "q90": 0.90, "q99": 0.99}
+            ids_per_row = [
+                np.array([dst_meta.tasks.loc[t, "task_index"] for t in tasks], dtype=np.float64)
+                for tasks in row_tasks
+            ]
 
-        for stat in ("min", "max", "mean", "std", *quantiles):
-            col = f"stats/task_index/{stat}"
-            if col in df.columns:
-                # np.full_like preserves each cell container and dtype so the parquet schema is unchanged.
-                df[col] = [
-                    np.full_like(orig, _task_stat(ids, stat))
-                    for orig, ids in zip(df[col], ids_per_row, strict=True)
-                ]
+            def _task_stat(ids, stat):
+                if stat == "min":
+                    return ids.min()
+                if stat == "max":
+                    return ids.max()
+                if stat == "std":
+                    return ids.std()
+                if stat in quantiles:
+                    return np.quantile(ids, quantiles[stat])
+                return ids.mean()
+
+            for stat in ("min", "max", "mean", "std", *quantiles):
+                col = f"stats/task_index/{stat}"
+                if col in df.columns:
+                    # np.full_like preserves each cell container and dtype so the parquet schema is unchanged.
+                    df[col] = [
+                        np.full_like(orig, _task_stat(ids, stat))
+                        for orig, ids in zip(df[col], ids_per_row, strict=True)
+                    ]
 
     return df
 
@@ -714,6 +755,7 @@ def aggregate_metadata(
             meta_idx,
             data_idx,
             videos_idx,
+            src_meta=src_meta,
         )
 
         meta_idx, _ = append_or_create_parquet_file(
