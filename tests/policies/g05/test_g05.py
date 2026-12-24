@@ -2280,3 +2280,38 @@ def test_recipe_training_uses_the_rendered_task_rephrasing():
 
     assert rephrased["command"] == "gather every cube in the blue square"
     assert canonical["command"] == "operator task"
+
+
+@pytest.mark.parametrize("merge_size", [1, 2])
+def test_g05_patchify_preserves_rgb_channels_and_merge_order(merge_size: int):
+    """_patchify must expand temporal_patch_size on dim 1 (N, T, C, H, W) and preserve merge-block spatial order."""
+    patch_size = 2
+    temporal_patch_size = 2
+    # Distinct values per (frame, channel, y, x) so any (C, T) or spatial merge-block scramble is caught.
+    images = torch.arange(2 * 3 * 8 * 8, dtype=torch.float32).reshape(2, 3, 8, 8)
+
+    patches = G05NativeBackend._patchify(
+        images,
+        patch_size=patch_size,
+        temporal_patch_size=temporal_patch_size,
+        merge_size=merge_size,
+    )
+    # Qwen3_5VisionPatchEmbed reshapes each patch row to (in_channels=3, temporal_patch_size=2, patch_size, patch_size).
+    conv_in = patches.view(-1, 3, temporal_patch_size, patch_size, patch_size)
+
+    grid_h, grid_w = 8 // patch_size, 8 // patch_size
+    expected_rows = []
+    for n in range(images.shape[0]):
+        for gh in range(grid_h // merge_size):
+            for gw in range(grid_w // merge_size):
+                for mh in range(merge_size):
+                    for mw in range(merge_size):
+                        y0 = (gh * merge_size + mh) * patch_size
+                        x0 = (gw * merge_size + mw) * patch_size
+                        spatial_patch = images[n, :, y0 : y0 + patch_size, x0 : x0 + patch_size]
+                        # Each temporal slice duplicates the exact same spatial (C, patch_size, patch_size) patch.
+                        expected_rows.append(
+                            spatial_patch.unsqueeze(1).expand(-1, temporal_patch_size, -1, -1)
+                        )
+    expected = torch.stack(expected_rows, dim=0)
+    torch.testing.assert_close(conv_in, expected, rtol=0, atol=0)
