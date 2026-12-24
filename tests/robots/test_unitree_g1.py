@@ -828,6 +828,38 @@ class TestControllerInput:
 
         assert robot.controller_input["remote.lx"] == 0.5
 
+    def test_sticks_center_once_the_caller_goes_quiet(self, make_robot):
+        """The sticks are velocities: nobody sends any while an episode is saved, so they have to center."""
+        factory, _ = make_robot
+        controller, seen = LocomotionOnlyController(), []
+        robot = factory(controller=controller)
+        robot._lowstate = SimpleNamespace()
+        robot.publish_lowcmd = MagicMock()
+
+        def run_step(action, lowstate):
+            seen.append(action)
+            robot._shutdown_event.set()  # one tick per _controller_loop() call
+            return {}
+
+        controller.run_step = run_step
+        clock = MagicMock(return_value=100.0)
+        with patch("lerobot.robots.unitree_g1.unitree_g1.time.monotonic", clock):
+            for now, sticks in [
+                (100.0, {"remote.ly": 0.5, "remote.button.0": 1.0}),
+                (100.4, {}),
+                (100.6, {}),
+                (100.7, {"remote.ly": 0.5}),
+                (101.3, {"remote.button.0": 1.0}),  # a button must not keep an old stick alive
+            ]:
+                clock.return_value = now
+                robot.send_action({**sticks, "arm.q": now})
+                robot._shutdown_event.clear()
+                robot._controller_loop()
+
+        assert [action["remote.ly"] for action in seen] == [0.5, 0.5, 0.0, 0.5, 0.0]
+        assert [action["remote.button.0"] for action in seen] == [1.0, 1.0, 0.0, 0.0, 1.0]
+        assert [action["arm.q"] for action in seen] == [100.0, 100.4, 100.6, 100.7, 101.3]
+
     def test_partial_update_keeps_keys(self, make_robot):
         """The controller thread reads a snapshot; stale axes must not be dropped."""
         factory, _ = make_robot
