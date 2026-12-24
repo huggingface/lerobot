@@ -982,3 +982,20 @@ def test_aggregate_stats_incremental_resume():
     # Bounds should widen monotonically
     np.testing.assert_allclose(cumulative2["action"]["q01"], np.array([-25.0, -18.0]))
     np.testing.assert_allclose(cumulative2["action"]["q99"], np.array([35.0, 22.0]))
+
+
+def test_aggregate_stats_uses_dtype_to_identify_images():
+    """With the features given, only image and video features need image-shaped stats."""
+    flat = {key: np.array([0.5]) for key in ("min", "max", "mean", "std")}
+    stats = [{"image_quality": {**flat, "count": np.array([10])}}]
+
+    result = aggregate_stats(stats, features={"image_quality": {"dtype": "float32"}})
+    assert result["image_quality"]["count"].item() == 10
+
+    for dtype in ("image", "video"):
+        with pytest.raises(ValueError, match="must be \\(3,1,1\\)"):
+            aggregate_stats(stats, features={"image_quality": {"dtype": dtype}})
+
+    # Without type information the name is all there is to go on.
+    with pytest.raises(ValueError, match="must be \\(3,1,1\\)"):
+        aggregate_stats(stats)

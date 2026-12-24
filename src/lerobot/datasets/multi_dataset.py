@@ -97,7 +97,10 @@ class MultiLeRobotDataset(torch.utils.data.Dataset):
         # TODO(rcadene, aliberts): We should not perform this aggregation for datasets
         # with multiple robots of different ranges. Instead we should have one normalization
         # per robot.
-        self.stats = aggregate_stats([dataset.meta.stats for dataset in self._datasets])
+        self.stats = aggregate_stats(
+            [dataset.meta.stats for dataset in self._datasets],
+            {key: ft for dataset in self._datasets for key, ft in dataset.meta.features.items()},
+        )
         self.set_image_transforms(image_transforms)
 
     def set_image_transforms(self, image_transforms: Callable | None) -> None:

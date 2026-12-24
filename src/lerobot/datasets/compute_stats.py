@@ -569,7 +569,7 @@ def compute_episode_stats(
     return ep_stats
 
 
-def _validate_stat_value(value: np.ndarray, key: str, feature_key: str) -> None:
+def _validate_stat_value(value: np.ndarray, key: str, feature_key: str, dtype: str | None = None) -> None:
     """Validate a single statistic value."""
     if not isinstance(value, np.ndarray):
         raise ValueError(
@@ -583,13 +583,16 @@ def _validate_stat_value(value: np.ndarray, key: str, feature_key: str) -> None:
     if key == "count" and value.shape != (1,):
         raise ValueError(f"Shape of 'count' must be (1), but is {value.shape} instead.")
 
-    if "image" in feature_key and key != "count" and value.shape not in ((3, 1, 1), (1, 1, 1)):
+    is_image = "image" in feature_key if dtype is None else dtype in ("image", "video")
+    if is_image and key != "count" and value.shape not in ((3, 1, 1), (1, 1, 1)):
         raise ValueError(
             f"Shape of quantile '{key}' must be (3,1,1) or (1,1,1) but is {value.shape} instead."
         )
 
 
-def _assert_type_and_shape(stats_list: list[dict[str, dict[str, np.ndarray]]]) -> None:
+def _assert_type_and_shape(
+    stats_list: list[dict[str, dict[str, np.ndarray]]], features: dict[str, dict] | None = None
+) -> None:
     """Validate that all statistics have correct types and shapes.
 
     Args:
@@ -601,7 +604,8 @@ def _assert_type_and_shape(stats_list: list[dict[str, dict[str, np.ndarray]]]) -
     for stats in stats_list:
         for feature_key, feature_stats in stats.items():
             for stat_key, stat_value in feature_stats.items():
-                _validate_stat_value(stat_value, stat_key, feature_key)
+                dtype = (features or {}).get(feature_key, {}).get("dtype")
+                _validate_stat_value(stat_value, stat_key, feature_key, dtype)
 
 
 def aggregate_feature_stats(stats_ft_list: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
@@ -651,7 +655,9 @@ def aggregate_feature_stats(stats_ft_list: list[dict[str, np.ndarray]]) -> dict[
     return aggregated
 
 
-def aggregate_stats(stats_list: list[dict[str, dict[str, np.ndarray]]]) -> dict[str, dict[str, np.ndarray]]:
+def aggregate_stats(
+    stats_list: list[dict[str, dict[str, np.ndarray]]], features: dict[str, dict] | None = None
+) -> dict[str, dict[str, np.ndarray]]:
     """Aggregate stats from multiple compute_stats outputs into a single set of stats.
 
     The final stats will have the union of all data keys from each of the stats dicts.
@@ -661,9 +667,12 @@ def aggregate_stats(stats_list: list[dict[str, dict[str, np.ndarray]]]) -> dict[
     - new_max = max(max_dataset_0, max_dataset_1, ...)
     - new_mean = (mean of all data, weighted by counts)
     - new_std = (std of all data)
+
+    `features` is the dataset's feature dictionary. Its dtypes say which stats belong to images;
+    without it, that is guessed from the feature name.
     """
 
-    _assert_type_and_shape(stats_list)
+    _assert_type_and_shape(stats_list, features)
 
     data_keys = {key for stats in stats_list for key in stats}
     aggregated_stats: dict[str, dict[str, np.ndarray]] = {key: {} for key in data_keys}
