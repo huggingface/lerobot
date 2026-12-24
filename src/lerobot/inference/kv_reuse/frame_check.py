@@ -123,7 +123,7 @@ def check_camera(
         prev_img: The frame the cached vision tokens were computed from, ``(C, H, W)``, or
             ``None`` when nothing is cached for this camera.
         cur_img: This call's frame, ``(C, H, W)``.
-        mode: A :data:`~lerobot.policies.kv_reuse.configuration_kv_reuse.KVReuseMode`.
+        mode: A :data:`~lerobot.inference.kv_reuse.configuration_kv_reuse.KVReuseMode`.
         tau: Threshold in uint8 levels. Only read in ``"strict"`` mode.
         patch: Side of the pooling window, in pixels.
         level_scale: Multiplier taking ``cur_img``'s encoding into uint8 levels.

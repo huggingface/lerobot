@@ -44,6 +44,7 @@ from .factory import (
     SyncInferenceConfig,
     create_inference_engine,
 )
+from .kv_reuse import KVReuseConfig, KVReuseMode, KVReusePolicy, KVReuseStats, ReuseLevel
 from .policy_runner import PolicyRunner
 from .prediction import ChunkPrediction, chunk_inference_context, predict_chunk
 from .rtc import RTCInferenceEngine, supports_rtc_inference, validate_local_chunk_policy
@@ -65,6 +66,14 @@ __all__ = [
     "InferenceEngine",
     "InferenceEngineConfig",
     "InferenceRobot",
+    # Inter-frame KV reuse: the wrapper and what it reports. Writing an adapter needs
+    # `KVReuseAdapter`, `Observation`, `register_kv_reuse_adapter` and `patch_delta`, which are
+    # deliberately left out of this namespace; import them from `lerobot.inference.kv_reuse`.
+    "KVReuseConfig",
+    "KVReuseMode",
+    "KVReusePolicy",
+    "KVReuseStats",
+    "ReuseLevel",
     "ObservationSnapshot",
     "PlannerReply",
     "PolicyCapabilities",

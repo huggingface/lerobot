@@ -17,7 +17,7 @@
 import pytest
 import torch
 
-from lerobot.policies.kv_reuse.frame_check import (
+from lerobot.inference.kv_reuse.frame_check import (
     UINT8_LEVEL_SCALE,
     CameraDecision,
     check_camera,

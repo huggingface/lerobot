@@ -16,7 +16,7 @@
 
 import pytest
 
-from lerobot.policies.kv_reuse.planner import ReuseLevel, plan_level
+from lerobot.inference.kv_reuse.planner import ReuseLevel, plan_level
 
 TOP = "observation.images.top"
 WRIST = "observation.images.wrist"

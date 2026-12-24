@@ -16,7 +16,7 @@
 
 import torch
 
-from lerobot.policies.kv_reuse.cache import ReuseCache, ViewEntry
+from lerobot.inference.kv_reuse.cache import ReuseCache, ViewEntry
 
 
 def _entry(value):

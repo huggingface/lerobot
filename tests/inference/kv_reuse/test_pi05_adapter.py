@@ -25,7 +25,7 @@ import pytest
 import torch
 
 from lerobot.configs.types import FeatureType, PolicyFeature
-from lerobot.policies.kv_reuse.adapters.pi05 import PI05KVReuseAdapter, _task_identity
+from lerobot.inference.kv_reuse.adapters.pi05 import PI05KVReuseAdapter, _task_identity
 from lerobot.policies.pi05.configuration_pi05 import PI05Config
 from lerobot.utils.constants import ACTION
 

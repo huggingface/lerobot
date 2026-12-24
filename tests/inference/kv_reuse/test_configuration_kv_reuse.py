@@ -18,7 +18,7 @@ import dataclasses
 
 import pytest
 
-from lerobot.policies.kv_reuse.configuration_kv_reuse import KVReuseConfig
+from lerobot.inference.kv_reuse.configuration_kv_reuse import KVReuseConfig
 
 
 def test_the_default_configuration_never_approximates():

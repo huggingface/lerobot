@@ -19,10 +19,10 @@ import json
 import pytest
 import torch
 
-from lerobot.policies.kv_reuse import adapter as adapter_module
-from lerobot.policies.kv_reuse.configuration_kv_reuse import KVReuseConfig
-from lerobot.policies.kv_reuse.modeling_kv_reuse import KVReuseStats
-from lerobot.policies.kv_reuse.planner import ReuseLevel
+from lerobot.inference.kv_reuse import adapter as adapter_module
+from lerobot.inference.kv_reuse.configuration_kv_reuse import KVReuseConfig
+from lerobot.inference.kv_reuse.modeling_kv_reuse import KVReuseStats
+from lerobot.inference.kv_reuse.planner import ReuseLevel
 
 TOP = "observation.images.top"
 WRIST = "observation.images.wrist"

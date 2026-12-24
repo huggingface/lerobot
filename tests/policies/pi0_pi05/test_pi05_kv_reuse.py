@@ -34,7 +34,7 @@ import torch
 pytest.importorskip("transformers")
 
 from lerobot.configs.types import FeatureType, PolicyFeature  # noqa: E402
-from lerobot.policies.kv_reuse import KVReuseConfig, KVReusePolicy, ReuseLevel  # noqa: E402
+from lerobot.inference.kv_reuse import KVReuseConfig, KVReusePolicy, ReuseLevel  # noqa: E402
 from lerobot.policies.pi05.configuration_pi05 import PI05Config  # noqa: E402
 from lerobot.policies.pi05.modeling_pi05 import PI05Policy  # noqa: E402
 from lerobot.utils.constants import (  # noqa: E402
