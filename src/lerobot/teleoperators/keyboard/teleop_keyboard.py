@@ -20,6 +20,7 @@ from queue import Queue
 from typing import TYPE_CHECKING, Any, cast
 
 from lerobot.lerobot_types import RobotAction
+from lerobot.robots.tello import TELLO_ACTION_KEYS
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 from lerobot.utils.import_utils import _pynput_available, require_package
 from lerobot.utils.keyboard_input import pynput_can_capture
@@ -30,6 +31,7 @@ from .configuration_keyboard import (
     KeyboardEndEffectorTeleopConfig,
     KeyboardRoverTeleopConfig,
     KeyboardTeleopConfig,
+    KeyboardTelloTeleopConfig,
 )
 
 PYNPUT_AVAILABLE = _pynput_available
@@ -438,3 +440,55 @@ class KeyboardRoverTeleop(KeyboardTeleop):
             "linear_velocity": linear_velocity,
             "angular_velocity": angular_velocity,
         }
+
+
+# (positive key, negative key) per action. Arrows arrive as pynput key names. None of these keys is a recording
+# control (n, r, q, left, right, esc), so `lerobot-record` keeps its episode keys while flying.
+TELLO_KEY_BINDINGS = {
+    "forward.vel": ("w", "s"),
+    "right.vel": ("d", "a"),
+    "up.vel": ("up", "down"),
+    "yaw.vel": ("x", "z"),
+}
+
+
+class KeyboardTelloTeleop(KeyboardTeleop):
+    """Keyboard teleoperator for the Tello drone.
+
+    Holding a key commands its axis at full scale; opposite keys cancel out. The drone's `max_speed` sets what
+    full scale means.
+
+    Keyboard Controls:
+        - W / S: forward / backward
+        - D / A: right / left
+        - Up / Down arrows: climb / descend
+        - X / Z: turn clockwise / counter-clockwise
+        - ESC: disconnect the teleoperator; the drone then hovers
+    """
+
+    config_class = KeyboardTelloTeleopConfig
+    name = "keyboard_tello"
+
+    @property
+    def action_features(self) -> dict:
+        return dict.fromkeys(TELLO_ACTION_KEYS, float)
+
+    def get_action(self) -> RobotAction:
+        # Esc disconnects the keyboard; command a hover instead of erroring in the control loop.
+        if not self.is_connected:
+            return dict.fromkeys(TELLO_ACTION_KEYS, 0.0)
+        before_read_t = time.perf_counter()
+        self._drain_pressed_keys()
+        pressed = {self._key_name(key) for key, is_pressed in self.current_pressed.items() if is_pressed}
+        action = {
+            axis: float((positive in pressed) - (negative in pressed))
+            for axis, (positive, negative) in TELLO_KEY_BINDINGS.items()
+        }
+        self.logs["read_pos_dt_s"] = time.perf_counter() - before_read_t
+        return action
+
+    @staticmethod
+    def _key_name(key: Any) -> str | None:
+        # Letters arrive as characters, arrows as pynput `Key` members named "up" and "down".
+        name = getattr(key, "name", key)
+        return name.lower() if isinstance(name, str) else None

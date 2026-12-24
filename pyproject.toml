@@ -214,6 +214,9 @@ yam = [
     "lerobot[motorbridge-dep]",
     "lerobot[placo-dep]",
 ]
+# DJITelloPy requires opencv-python, which installs the same `cv2` module as opencv-python-headless. The cap
+# mirrors the headless one, so that `cv2` stays in the supported range.
+tello = ["djitellopy>=2.5.0,<3.0.0", "opencv-python<4.15.0"]
 kinematics = ["lerobot[placo-dep]"]
 intelrealsense = [
     "pyrealsense2>=2.55.1.6486,<2.57.0 ; sys_platform != 'darwin'",
@@ -357,6 +360,7 @@ all = [
     "lerobot[rebot]",
     "lerobot[yam]",
     "lerobot[metal]",
+    "lerobot[tello]",
     "lerobot[kinematics]",
     "lerobot[intelrealsense]",
     "lerobot[diffusion]",

@@ -1,0 +1,106 @@
+# Tello
+
+The [DJI Ryze Tello](https://www.ryzerobotics.com/tello) is a small indoor quadcopter with a front camera, a downward time-of-flight (ToF) sensor and an open SDK. LeRobot flies it over the drone's own Wi-Fi network through [DJITelloPy](https://github.com/damiafuentes/DJITelloPy): you can fly it from the keyboard, record datasets and replay them, like any other LeRobot robot.
+
+For an example of what a policy trained on such data can do, see [a Tello flying an XVLA policy](https://www.youtube.com/watch?v=gGXjwsLXmiQ).
+
+## What You Need
+
+- A Tello or Tello EDU with a charged battery
+- A computer with Wi-Fi and Python 3.12 or newer
+- Enough free space to fly indoors
+
+## Install LeRobot
+
+Follow the [Installation Guide](./installation), then install the dependencies for robot workflows and the Tello:
+
+```bash
+pip install -e ".[core_scripts,tello]"
+```
+
+## Connect to the Drone
+
+1. Switch the drone on.
+2. Join the drone's Wi-Fi network, named `TELLO-XXXXXX`, from your computer.
+
+While connected to the drone, your computer has no internet through that Wi-Fi network. To push datasets to the Hub while recording, keep a second connection, such as Ethernet. Otherwise record with `--dataset.push_to_hub=false` and [upload the dataset later](./il_robots).
+
+## How It Works
+
+| Feature                  | Key                                                        | Description                                                                  |
+| ------------------------ | ---------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Front camera             | `observation.images.camera_front`                          | 480x640 RGB frames, resized from the drone's 960x720 stream                  |
+| Height                   | `observation.state` (`height`)                             | ToF distance to the ground, in centimeters                                   |
+| Velocity sticks (action) | `action` (`forward.vel`, `right.vel`, `up.vel`, `yaw.vel`) | Normalized commands in [-1, 1]; positive is forward, right, up and clockwise |
+
+`--robot.max_speed` (default `25`) sets the stick value, out of 100, sent for an action of 1.0. Higher values fly faster.
+
+The drone needs no calibration.
+
+### Safety
+
+- The drone only takes off when you pass `--robot.takeoff=true`, and only with at least `--robot.min_battery` percent of battery (default `20`). Without it the drone stays on the ground and streams video, which is useful to check your setup.
+- The drone repeats its last command until it receives a new one. If no action arrives for `--robot.command_timeout_s` seconds (default `0.25`), for example while an episode is saved, LeRobot sends neutral sticks and the drone hovers in place.
+- The drone lands when the program exits, including after `Ctrl+C` or an error.
+
+## Keyboard Controls
+
+Use `--teleop.type=keyboard_tello`. Hold a key to fly in that direction; release it to stop.
+
+| Key       | Action                                                            |
+| --------- | ----------------------------------------------------------------- |
+| `W` / `S` | Forward / backward                                                |
+| `D` / `A` | Right / left                                                      |
+| `↑` / `↓` | Climb / descend                                                   |
+| `X` / `Z` | Turn clockwise / anticlockwise                                    |
+| `Esc`     | Disconnect the keyboard; the drone hovers until the program stops |
+
+No flight key is an episode control of `lerobot-record`, so `→`, `←` and `Esc` keep their usual meaning there.
+
+> [!TIP]
+> Keyboard teleoperation needs an X11 session on Linux. On macOS, give your terminal permission under System Settings > Privacy & Security > Input Monitoring.
+
+## Fly the Drone
+
+```bash
+lerobot-teleoperate \
+    --robot.type=tello \
+    --robot.takeoff=true \
+    --teleop.type=keyboard_tello \
+    --fps=25 \
+    --display_data=true
+```
+
+## Record a Dataset
+
+Log in to Hugging Face as described in [Imitation Learning on Real-World Robots](./il_robots), then record:
+
+```bash
+lerobot-record \
+    --robot.type=tello \
+    --robot.takeoff=true \
+    --teleop.type=keyboard_tello \
+    --dataset.repo_id=${HF_USER}/tello_wall_scan \
+    --dataset.single_task="Scan the wall" \
+    --dataset.fps=25 \
+    --dataset.num_episodes=10 \
+    --dataset.episode_time_s=30 \
+    --dataset.reset_time_s=10 \
+    --dataset.streaming_encoding=true \
+    --dataset.push_to_hub=false
+```
+
+Fly the episode, then use the reset time to bring the drone back to its start position. `--dataset.streaming_encoding=true` keeps the pause between episodes short, so the drone hovers for less time while each episode is saved.
+
+## Replay an Episode
+
+```bash
+lerobot-replay \
+    --robot.type=tello \
+    --robot.takeoff=true \
+    --dataset.repo_id=${HF_USER}/tello_wall_scan_YYYYMMDD_HHMMSS \
+    --dataset.episode=0 \
+    --dataset.fps=25
+```
+
+Replay sends the recorded velocity commands without feedback, so the drone drifts from the recorded path. Start it from the same position as the episode.

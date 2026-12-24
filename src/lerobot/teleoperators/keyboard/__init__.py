@@ -18,8 +18,14 @@ from .configuration_keyboard import (
     KeyboardEndEffectorTeleopConfig,
     KeyboardRoverTeleopConfig,
     KeyboardTeleopConfig,
+    KeyboardTelloTeleopConfig,
 )
-from .teleop_keyboard import KeyboardEndEffectorTeleop, KeyboardRoverTeleop, KeyboardTeleop
+from .teleop_keyboard import (
+    KeyboardEndEffectorTeleop,
+    KeyboardRoverTeleop,
+    KeyboardTeleop,
+    KeyboardTelloTeleop,
+)
 
 __all__ = [
     "KeyboardTeleopConfig",
@@ -28,4 +34,6 @@ __all__ = [
     "KeyboardEndEffectorTeleop",
     "KeyboardRoverTeleopConfig",
     "KeyboardRoverTeleop",
+    "KeyboardTelloTeleopConfig",
+    "KeyboardTelloTeleop",
 ]
