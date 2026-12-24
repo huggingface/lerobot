@@ -32,6 +32,7 @@ import torch.utils.checkpoint
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.utils.rnn import pad_sequence
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.configuration_utils import PretrainedConfig
@@ -54,6 +55,7 @@ from transformers.utils import (
     TransformersKwargs,
     can_return_tuple,
     logging,
+    torch_compilable_check,
 )
 
 from .configuration_molmoact2 import (
@@ -198,14 +200,13 @@ class ActionExpertRMSNorm(nn.Module):
             self.register_parameter("weight", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        with torch.autocast(enabled=False, device_type=x.device.type):
-            dtype = x.dtype
-            x_float = x.to(torch.float32)
-            variance = x_float.pow(2).mean(dim=-1, keepdim=True)
-            out = x_float * torch.rsqrt(variance + self.eps)
-            if self.weight is not None:
-                out = out * self.weight.to(dtype=torch.float32)
-            return out.to(dtype)
+        dtype = x.dtype
+        x_float = x.to(torch.float32)
+        variance = x_float.pow(2).mean(dim=-1, keepdim=True)
+        out = x_float * torch.rsqrt(variance + self.eps)
+        if self.weight is not None:
+            out = out * self.weight.to(dtype=torch.float32)
+        return out.to(dtype)
 
     def reset_parameters(self) -> None:
         if self.weight is not None:
@@ -792,7 +793,9 @@ class ActionExpert(nn.Module):
         *,
         cache_key: tuple[Any, ...] | None = None,
     ) -> Sequence[ActionExpertStepModulation]:
-        if self.training or cache_key is None:
+        # Export must not turn modulations cached by an eager call into constants of the program, and older
+        # torch releases leave traced tensors in the cache after export.
+        if self.training or cache_key is None or torch.compiler.is_exporting():
             return self.prepare_modulation_cache(timesteps)
         if self._modulation_cache_key == cache_key and self._modulation_cache_value is not None:
             return self._modulation_cache_value
@@ -1869,7 +1872,11 @@ class MolmoAct2VisionBackbone(nn.Module):
 
         # MLP layer to map the feature.
         pooled_features = self.image_projector(pooled_features)
-        return pooled_features.view(-1, pooled_features.shape[-1])[valid_token.flatten()]
+        pooled_features = pooled_features.view(-1, pooled_features.shape[-1])
+        if batch_size == 1:
+            # Only batching adds all-padding rows: every processor pooling window holds a patch.
+            return pooled_features
+        return pooled_features[valid_token.flatten()]
 
 
 # Copied from transformers.models.llama.modeling_llama.rotate_half
@@ -1906,13 +1913,12 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     del position_ids
     q_dtype = q.dtype
     k_dtype = k.dtype
-    with torch.autocast(device_type=q.device.type, enabled=False):
-        q_float = q.to(dtype=torch.float32)
-        k_float = k.to(dtype=torch.float32)
-        cos_float = cos.to(dtype=torch.float32).unsqueeze(unsqueeze_dim)
-        sin_float = sin.to(dtype=torch.float32).unsqueeze(unsqueeze_dim)
-        q_embed = (q_float * cos_float) + (rotate_half(q_float) * sin_float)
-        k_embed = (k_float * cos_float) + (rotate_half(k_float) * sin_float)
+    q_float = q.to(dtype=torch.float32)
+    k_float = k.to(dtype=torch.float32)
+    cos_float = cos.to(dtype=torch.float32).unsqueeze(unsqueeze_dim)
+    sin_float = sin.to(dtype=torch.float32).unsqueeze(unsqueeze_dim)
+    q_embed = (q_float * cos_float) + (rotate_half(q_float) * sin_float)
+    k_embed = (k_float * cos_float) + (rotate_half(k_float) * sin_float)
     return q_embed.to(dtype=q_dtype), k_embed.to(dtype=k_dtype)
 
 
@@ -2063,13 +2069,12 @@ class MolmoAct2RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        with torch.autocast(enabled=False, device_type=x.device.type):
-            dtype = x.dtype
-            x = x.to(torch.float32)
-            variance = x.pow(2).mean(-1, keepdim=True)
-            x = x * torch.rsqrt(variance + self.eps)
-            x = self.weight.to(dtype=torch.float32) * x
-            return x.to(dtype)
+        dtype = x.dtype
+        x = x.to(torch.float32)
+        variance = x.pow(2).mean(-1, keepdim=True)
+        x = x * torch.rsqrt(variance + self.eps)
+        x = self.weight.to(dtype=torch.float32) * x
+        return x.to(dtype)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
@@ -2825,28 +2830,18 @@ class MolmoAct2Model(MolmoAct2PreTrainedModel):
         return kv_states
 
     @staticmethod
-    def _mask_discrete_output_span(
-        row_ids: torch.Tensor,
-        row_mask: torch.Tensor,
+    def _mask_discrete_output_spans(
+        input_ids: torch.Tensor,
+        mask: torch.Tensor,
         start_id: int | None,
         end_id: int | None,
-    ) -> None:
+    ) -> torch.Tensor:
         if start_id is None or end_id is None:
-            return
-        start_positions = (row_ids == start_id).nonzero(as_tuple=False).flatten().tolist()
-        if not start_positions:
-            return
-        end_positions = (row_ids == end_id).nonzero(as_tuple=False).flatten().tolist()
-        end_ptr = 0
-        for start_pos in start_positions:
-            while end_ptr < len(end_positions) and end_positions[end_ptr] < start_pos:
-                end_ptr += 1
-            if end_ptr >= len(end_positions):
-                row_mask[start_pos:] = False
-                break
-            end_pos = end_positions[end_ptr]
-            row_mask[start_pos : end_pos + 1] = False
-            end_ptr += 1
+            return mask
+        # A position is inside a span while more starts than earlier ends were seen.
+        starts = (input_ids == start_id).cumsum(-1)
+        is_end = (input_ids == end_id) & (starts > 0)
+        return mask & (starts <= is_end.cumsum(-1) - is_end.long())
 
     def _get_encoder_attention_mask(
         self,
@@ -2864,14 +2859,12 @@ class MolmoAct2Model(MolmoAct2PreTrainedModel):
         eos_id = getattr(self.config, "eos_token_id", None)
         if eos_id is not None:
             mask &= input_ids != int(eos_id)
-        for batch_idx in range(input_ids.shape[0]):
-            self._mask_discrete_output_span(
-                input_ids[batch_idx],
-                mask[batch_idx],
-                self.config.action_start_token_id,
-                self.config.action_end_token_id,
-            )
-        return mask
+        return self._mask_discrete_output_spans(
+            input_ids,
+            mask,
+            self.config.action_start_token_id,
+            self.config.action_end_token_id,
+        )
 
     def _get_depth_token_mask(
         self,
@@ -3186,156 +3179,54 @@ class MolmoAct2Model(MolmoAct2PreTrainedModel):
         image_grids: torch.Tensor,
         image_num_crops: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # 1) Count the number of images in each example
-        raw_counts = (input_ids == self.config.image_end_token_id).sum(1)  # [N]
-        total_images = int(image_grids.size(0))
-        total_end_tokens = int(raw_counts.sum().item())
-        if total_images <= 0:
-            counts = raw_counts.new_zeros(raw_counts.shape)
-        elif total_end_tokens == total_images:
-            counts = raw_counts
-        elif total_end_tokens == 2 * total_images:
-            counts = raw_counts // 2
-        else:
-            raise ValueError(
-                "Could not infer image counts from image end tokens: "
-                f"end_tokens={total_end_tokens}, image_grids={total_images}."
+        device = image_token_pooling.device
+        image_grids, image_num_crops = image_grids.to(device), image_num_crops.to(device)
+        end_tokens = (input_ids == self.config.image_end_token_id).sum(1).to(device)  # one or two per image
+        num_images, num_rows = image_grids.size(0), image_token_pooling.size(0)
+        n_crops, n_patches, _ = pixel_values.shape
+        rows_per_image = image_grids[:, :2].prod(dim=1) + image_grids[:, 2:].prod(dim=1)
+        # ExecuTorch drops these checks without a word, and cannot lower the same program twice with them.
+        if not torch.compiler.is_exporting():
+            torch_compilable_check(
+                (end_tokens.sum() == num_images) | (end_tokens.sum() == 2 * num_images),
+                lambda: "Could not infer image counts from image end tokens: "
+                f"end_tokens={int(end_tokens.sum())}, image_grids={num_images}.",
             )
-        N = counts.size(0)
-        device = input_ids.device
+            torch_compilable_check(
+                image_num_crops.size(0) == num_images,
+                lambda: f"Expected {num_images} image num crops, but got {image_num_crops.size(0)}",
+            )
+            torch_compilable_check(
+                image_num_crops.sum() == n_crops,
+                lambda: f"Expected {int(image_num_crops.sum())} crops, but got {n_crops}",
+            )
+            torch_compilable_check(
+                rows_per_image.sum() == num_rows,
+                lambda: f"Expected {int(rows_per_image.sum())} pooled patches, but got {num_rows}",
+            )
 
-        # Total number of images in the batch
-        num_images = total_images
+        # Pooling indices are relative to their own image: shift each row by the patches of the images before it
+        # in its example.
+        patches_per_image = image_num_crops * n_patches
+        offsets = patches_per_image.cumsum(0) - patches_per_image
+        if input_ids.size(0) > 1:
+            images_per_example = end_tokens * num_images // end_tokens.sum().clamp_min(1)
+            first_images = images_per_example.cumsum(0) - images_per_example
+            offsets = offsets - offsets[first_images.repeat_interleave(images_per_example)]
+        rows = torch.arange(num_rows, device=device)
+        image_of_row = (rows[:, None] >= rows_per_image.cumsum(0)).sum(1)
+        shifted = image_token_pooling + offsets[image_of_row][:, None]
+        token_pooling = torch.where(image_token_pooling >= 0, shifted, image_token_pooling)
+        if input_ids.size(0) == 1:
+            return pixel_values[None], token_pooling[None]
 
-        # Sanity check
-        assert image_grids.size(0) == num_images, (
-            f"Expected {num_images} image grids, but got {image_grids.size(0)}"
+        sizes = images_per_example.tolist()
+        images = pixel_values.split([int(crops.sum()) for crops in image_num_crops.split(sizes)])
+        poolings = token_pooling.split([int(rows.sum()) for rows in rows_per_image.split(sizes)])
+        return (
+            pad_sequence(images, batch_first=True),  # no pooling row reads the padding
+            pad_sequence(poolings, batch_first=True, padding_value=-1),
         )
-        assert image_num_crops.size(0) == num_images, (
-            f"Expected {num_images} image num crops, but got {image_num_crops.size(0)}"
-        )
-
-        # 1-1) Compute per-image pooled patch count from image grids
-        with torch.no_grad():
-            first_prod = image_grids[:, :2].prod(dim=1)  # [num_images]
-            second_prod = image_grids[:, 2:].prod(dim=1)  # [num_images]
-            num_pooled_patches_per_image = (first_prod + second_prod).to(
-                image_num_crops.dtype
-            )  # [num_images]
-
-        # pixel_values: [n_crops, n_patches, pixels_per_patch]
-        n_crops, n_patches, pixels_per_patch = pixel_values.shape
-
-        # 2) Map each image index → example index
-        # Example: if counts = [2, 1, 3], then this becomes [0,0,1,2,2,2]
-        example_ids_for_image = torch.arange(N, device=device).repeat_interleave(counts)  # [num_images]
-        assert example_ids_for_image.numel() == num_images
-
-        # 2-1) Compute crops_per_example by summing per-image crop counts
-        crops_per_example = torch.zeros(N, dtype=image_num_crops.dtype, device=image_num_crops.device)
-        crops_per_example.index_add_(0, example_ids_for_image, image_num_crops)  # [N]
-
-        # 2-2) Per-image number of patches = (crops per image) * n_patches
-        patches_per_image = image_num_crops * n_patches  # [num_images]
-
-        # 2-3) Compute per-example per-image patch offsets
-        counts_list = counts.tolist()
-        index_offset_per_example_list = []
-        offset_img = 0
-        for c in counts_list:
-            per_img_patches = patches_per_image[offset_img : offset_img + c]  # [c]
-            # Offsets: [0, img0_total_patches, img0+img1_total_patches, ...]
-            index_offset = [0] + per_img_patches.cumsum(0).tolist()[:-1]
-            index_offset_per_example_list.append(index_offset)
-            offset_img += c
-
-        # 2-4) Compute num_pooled_patches_per_example
-        num_pooled_patches_per_example = torch.zeros(
-            N,
-            dtype=num_pooled_patches_per_image.dtype,
-            device=num_pooled_patches_per_image.device,
-        )
-        num_pooled_patches_per_example.index_add_(0, example_ids_for_image, num_pooled_patches_per_image)
-
-        # Sanity checks
-        total_crops = int(crops_per_example.sum().item())
-        assert total_crops == n_crops, f"Expected {total_crops} crops, but got {n_crops}"
-
-        total_num_pooled_patches = int(num_pooled_patches_per_example.sum().item())
-        assert total_num_pooled_patches == image_token_pooling.size(0), (
-            f"Expected {total_num_pooled_patches} pooled patches, but got {image_token_pooling.size(0)}"
-        )
-
-        # 3) Build images tensor filled with -1
-        M = int(crops_per_example.max().item())
-        images = torch.full(
-            (N, M, n_patches, pixels_per_patch),
-            fill_value=-1,
-            dtype=pixel_values.dtype,
-            device=pixel_values.device,
-        )
-
-        # 4) Fill images with per-example slices from pixel_values
-        offset_crop = 0
-        for i in range(N):
-            num = int(crops_per_example[i].item())
-            cur = pixel_values[offset_crop : offset_crop + num]  # [num, n_patches, pixels_per_patch]
-            images[i, :num] = cur
-            offset_crop += num
-
-        # Sanity check
-        assert offset_crop == n_crops
-
-        # 5) Build new_token_pooling tensor filled with -1
-        P = int(num_pooled_patches_per_example.max().item())
-        _, dim = image_token_pooling.shape
-        new_token_pooling = torch.full(
-            (N, P, dim),
-            fill_value=-1,
-            dtype=image_token_pooling.dtype,
-            device=image_token_pooling.device,
-        )
-
-        # 6) Fill token_pooling with per-example slices, adding per-image patch offsets
-        patch_offset = 0
-        img_offset = 0
-
-        for i, c in enumerate(counts_list):
-            num_patches = int(num_pooled_patches_per_example[i].item())
-
-            # Subsequence of pooled tokens belonging to this example
-            cur = image_token_pooling[patch_offset : patch_offset + num_patches].clone()  # [num_patches, dim]
-
-            index_offset_per_example = index_offset_per_example_list[i]  # length = c
-            per_img_pooled = num_pooled_patches_per_image[img_offset : img_offset + c]  # [c]
-
-            assert len(index_offset_per_example) == per_img_pooled.numel()
-
-            # Apply per-image offsets to the (ragged) subsequence
-            offset = 0
-            for j in range(c):
-                index_offset = int(index_offset_per_example[j])
-                n = int(per_img_pooled[j].item())
-                cur_slice = cur[offset : offset + n]
-
-                # Apply offset across all columns
-                cur[offset : offset + n] = torch.where(
-                    cur_slice >= 0,
-                    cur_slice + index_offset,
-                    cur_slice,
-                )
-                offset += n
-
-            new_token_pooling[i, :num_patches] = cur
-
-            patch_offset += num_patches
-            img_offset += c
-
-        # Final sanity checks
-        assert patch_offset == total_num_pooled_patches
-        assert img_offset == num_images
-
-        return images, new_token_pooling
 
     def build_batched_videos(
         self,
@@ -3494,13 +3385,19 @@ class MolmoAct2Model(MolmoAct2PreTrainedModel):
             # Normalize the modality boundary to the text activation dtype;
             # parameter storage and autocast can otherwise make them differ.
             image_features = self.vision_backbone(images, token_pooling).to(device=x.device, dtype=x.dtype)
-            is_image_patch = input_ids.reshape(-1) == self.config.image_patch_id
-            if is_image_patch.sum() != len(image_features):
-                raise RuntimeError(
-                    f"Expected {int(is_image_patch.sum())} image patch embeddings, got {len(image_features)}."
+            is_image_patch = input_ids.reshape(-1).to(x.device) == self.config.image_patch_id
+            if not torch.compiler.is_exporting():
+                torch_compilable_check(
+                    is_image_patch.sum() == len(image_features),
+                    lambda: f"Expected {int(is_image_patch.sum())} image patch embeddings, got {len(image_features)}.",
                 )
-            flat_x = x.reshape(-1, x.shape[-1]).clone()
-            flat_x[is_image_patch] = flat_x[is_image_patch] + image_features
+            # The k-th image patch token takes the k-th feature (patch tokens index from 1). A gather keeps
+            # every shape static, which boolean indexing does not; torch.where drops what other tokens read.
+            padded_features = F.pad(image_features, (0, 0, 1, 0))
+            flat_x = x.reshape(-1, x.shape[-1])
+            flat_x = torch.where(
+                is_image_patch[:, None], flat_x + padded_features[is_image_patch.cumsum(0)], flat_x
+            )
             x = flat_x.reshape_as(x)
 
         # shape: (batch_size, seq_len, d_model)

@@ -58,6 +58,12 @@ from lerobot.policies.molmoact2.modeling_molmoact2 import (
 from lerobot.policies.molmoact2.molmoact2_hf_model import (
     modeling_molmoact2 as hf_molmoact2_modeling,
 )
+from lerobot.policies.molmoact2.molmoact2_hf_model.configuration_molmoact2 import (
+    MolmoAct2ActionExpertConfig,
+    MolmoAct2AdapterConfig,
+    MolmoAct2TextConfig,
+    MolmoAct2VitConfig,
+)
 from lerobot.policies.molmoact2.molmoact2_hf_model.modeling_molmoact2 import (
     ActionExpert,
     ActionExpertModulation,
@@ -1889,6 +1895,25 @@ def test_cuda_graph_managers_are_inference_only():
     assert policy.model.depth_decode_cuda_graph_manager.enabled is False
 
 
+def test_action_cuda_graph_is_not_replayed_while_exporting(monkeypatch):
+    action_model = SimpleNamespace(
+        training=False, _require_action_expert=lambda: SimpleNamespace(training=False)
+    )
+    inputs = SimpleNamespace(
+        trajectory=SimpleNamespace(device=torch.device("cuda")),
+        context=SimpleNamespace(
+            kv_contexts=[], cross_mask=None, self_mask=None, valid_action=None, rope_cache=None
+        ),
+        action_dim_is_pad=None,
+        modulations=[],
+    )
+    manager = hf_molmoact2_modeling.ActionCudaGraphManager(action_model)
+    assert manager.can_use_action_flow(inputs)
+
+    monkeypatch.setattr(torch.compiler, "is_exporting", lambda: True)
+    assert not manager.can_use_action_flow(inputs)
+
+
 def test_lora_targets_exclude_action_expert():
     policy = object.__new__(MolmoAct2Policy)
     torch.nn.Module.__init__(policy)
@@ -3138,40 +3163,367 @@ def test_saved_continuous_checkpoint_forwards_outer_mask_to_hf_generation():
 
 
 def test_both_action_expert_mask_retains_checkpoint_span_masking():
-    class DummyBackbone(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.calls = 0
-
-        def _get_encoder_attention_mask(self, input_ids, attention_mask):
-            del input_ids
-            self.calls += 1
-            return attention_mask.to(dtype=torch.bool).clone()
-
-    class DummyHFModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.model = DummyBackbone()
-            self.config = SimpleNamespace(
-                eos_token_id=2,
-                action_start_token_id=3,
-                action_end_token_id=4,
-            )
-
+    backbone = object.__new__(hf_molmoact2_modeling.MolmoAct2Model)
+    torch.nn.Module.__init__(backbone)
+    backbone.config = SimpleNamespace(
+        action_mode="both", eos_token_id=2, action_start_token_id=3, action_end_token_id=4
+    )
     policy = object.__new__(MolmoAct2Policy)
     torch.nn.Module.__init__(policy)
     policy.config = SimpleNamespace(action_mode="both")
-    policy.model = DummyHFModel()
+    policy._backbone = lambda: backbone
     input_ids = torch.tensor([[2, 3, 9, 4, 7]])
-    attention_mask = torch.ones_like(input_ids)
 
     mask = policy._encoder_attention_mask_for_action_expert(
         input_ids=input_ids,
-        attention_mask=attention_mask,
+        attention_mask=torch.ones_like(input_ids),
     )
 
     assert torch.equal(mask, torch.tensor([[False, False, False, False, True]]))
-    assert policy.model.model.calls == 1
+
+
+def test_discrete_output_span_mask_exports():
+    model = object.__new__(hf_molmoact2_modeling.MolmoAct2Model)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(
+        action_mode="both", eos_token_id=None, action_start_token_id=7, action_end_token_id=9
+    )
+
+    class EncoderAttentionMask(torch.nn.Module):
+        def forward(self, input_ids):
+            return model._get_encoder_attention_mask(input_ids, None)
+
+    input_ids = torch.tensor(
+        [
+            [7, 9, 1, 7, 2, 9],  # two spans, only the token between them stays
+            [7, 7, 9, 1, 9, 3],  # a nested start extends the span to the next end
+            [1, 2, 7, 3, 3, 3],  # an unterminated span runs to the end
+            [9, 1, 7, 2, 9, 3],  # an end without its start closes nothing
+        ]
+    )
+    program = torch.export.export(EncoderAttentionMask(), (input_ids,), strict=False)
+
+    expected = torch.tensor(
+        [
+            [False, False, True, False, False, False],
+            [False, False, False, False, False, True],
+            [True, True, False, False, False, False],
+            [True, True, False, False, False, True],
+        ]
+    )
+    assert torch.equal(program.module()(input_ids), expected)
+
+    # A token that both opens and closes a span masks only itself.
+    mask = torch.ones_like(input_ids, dtype=torch.bool)
+    assert torch.equal(model._mask_discrete_output_spans(input_ids, mask, 7, 7), input_ids != 7)
+
+
+def _tiny_molmoact2_model(**config_kwargs):
+    """Return a tiny MolmoAct2 with random weights, image end token 5 and image patch token 6."""
+    torch.manual_seed(0)
+    config = hf_molmoact2_modeling.MolmoAct2Config(
+        vit_config=MolmoAct2VitConfig(
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=4,
+            image_default_input_size=(28, 28),
+            image_num_pos=4,
+        ),
+        adapter_config=MolmoAct2AdapterConfig(
+            vit_layers=(-1,),
+            hidden_size=8,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=4,
+            intermediate_size=16,
+            text_hidden_size=8,
+        ),
+        # With one text layer, the keys and values the action expert reads would not depend on token_type_ids.
+        text_config=MolmoAct2TextConfig(
+            vocab_size=16,
+            additional_vocab_size=None,
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=4,
+        ),
+        action_expert_config=MolmoAct2ActionExpertConfig(
+            hidden_size=8, num_layers=2, num_heads=2, timestep_embed_dim=8, ffn_multiple_of=8
+        ),
+        image_end_token_id=5,
+        image_patch_id=6,
+        max_action_dim=4,
+        max_action_horizon=2,
+        **config_kwargs,
+    )
+    model = hf_molmoact2_modeling.MolmoAct2Model(config).eval()
+    with torch.no_grad():
+        # With the model's own init the actions ignore the prompt, so these tests could not tell prompts apart.
+        for parameter in model.action_expert.parameters():
+            parameter.normal_(0, 0.5)
+    # The model's own init leaves the image features near 1e-9, too small for these tests to see.
+    for module in model.vision_backbone.modules():
+        if hasattr(module, "reset_parameters"):
+            module.reset_parameters()
+    return model
+
+
+def _two_image_example():
+    """Return one prompt with two images: image 0 has one crop of four patches, image 1 has two crops, and
+    each pools into two tokens."""
+    return (
+        torch.tensor([[1, 6, 6, 5, 6, 6, 5, 2]]),
+        torch.randn(3, 4, 14 * 14 * 3, generator=torch.Generator().manual_seed(0)),
+        torch.tensor([[0, 1], [2, -1], [0, 5], [7, -1]]),
+        torch.tensor([[1, 1, 1, 1], [1, 2, 0, 0]]),
+        torch.tensor([1, 2]),
+    )
+
+
+class _ImageEmbeddings(torch.nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, input_ids, pixel_values, image_token_pooling, image_grids, image_num_crops):
+        images, token_pooling = self.model.build_batched_images(
+            input_ids, pixel_values, image_token_pooling, image_grids, image_num_crops
+        )
+        return self.model.build_input_embeddings(input_ids, images, token_pooling)[0]
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")),
+    ],
+)
+def test_saved_both_checkpoint_continuous_inference_exports(device):
+    class PredictActionChunk(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            backbone = _tiny_molmoact2_model(eos_token_id=2, action_start_token_id=3, action_end_token_id=4)
+            policy = object.__new__(MolmoAct2Policy)
+            torch.nn.Module.__init__(policy)
+            policy.model = backbone
+            policy._backbone = lambda: backbone
+            policy.config = MolmoAct2Config(
+                action_mode="both",
+                inference_action_mode="continuous",
+                chunk_size=2,
+                n_action_steps=2,
+                num_inference_steps=2,
+                output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(3,))},
+            )
+            policy._checkpoint_action_mode = "both"
+            policy.rtc_processor = None
+            # As loading does: bfloat16, the default, stores most weights in bfloat16 and runs under autocast.
+            policy._apply_bfloat16_parameter_policy()
+            if device == "cuda":
+                # As MolmoAct2ForConditionalGeneration does: eager calls capture the flow loop in a CUDA graph.
+                backbone.action_cuda_graph_manager = hf_molmoact2_modeling.ActionCudaGraphManager(backbone)
+            self.policy = policy.to(device)
+
+        def forward(self, batch, noise):
+            return self.policy.predict_action_chunk(batch, noise=noise)
+
+    _, pixel_values, image_token_pooling, image_grids, image_num_crops = _two_image_example()
+    # The preprocessor pads prompts on the left (with 0 here) and adds position_ids that skip the padding.
+    with_span = torch.tensor([[0, 0, 0, 2, 3, 9, 4, 7, 6, 6, 5, 6, 6, 5]])
+    without_span = torch.tensor([[1, 8, 9, 10, 8, 9, 10, 7, 6, 6, 5, 6, 6, 5]])
+    # The robot uses 3 of the model's 4 action dimensions, so eager inference zeroes the fourth.
+    prompts = [
+        (
+            {
+                "input_ids": input_ids,
+                "attention_mask": (input_ids != 0).long(),
+                "position_ids": _position_ids_from_attention_mask(input_ids != 0),
+                "token_type_ids": (input_ids == 5) | (input_ids == 6),
+                "pixel_values": pixel_values + i,
+                "image_token_pooling": image_token_pooling,
+                "image_grids": image_grids,
+                "image_num_crops": image_num_crops,
+                "action_dim_is_pad": torch.tensor([[False, False, False, True]]),
+            },
+            torch.randn(1, 2, 4) + i,
+        )
+        for i, input_ids in enumerate((with_span, without_span))
+    ]
+    prompts = [
+        ({key: value.to(device) for key, value in batch.items()}, noise.to(device))
+        for batch, noise in prompts
+    ]
+    module = PredictActionChunk()
+
+    # Fresh instances, so `module` is first exported before any eager call. _tiny_molmoact2_model reseeds, so
+    # every instance has the same weights.
+    expected = [PredictActionChunk()(*inputs) for inputs in prompts]
+    assert not torch.allclose(expected[0], expected[1])
+    # Export first, then run eagerly: the action expert's modulation cache must not keep traced tensors.
+    first = torch.export.export(module, prompts[0], strict=False)
+    # Export slows down with the square of the autocast regions, so the norm and rotary layers must open none.
+    # The 8 are the policy's own region in 5 parts, the rope cache's, and eager attention's in both layers.
+    regions = [
+        node
+        for graph_module in first.graph_module.modules()
+        for node in graph_module.graph.nodes
+        if node.target is torch.ops.higher_order.wrap_with_autocast
+    ]
+    assert len(regions) <= 8
+    eager_after = [module(*inputs) for inputs in prompts]
+    if device == "cuda":
+        assert module.policy.model.action_cuda_graph_manager.action_flow_graph is not None
+    # Export after eager calls must not add constants: no cached modulation or CUDA graph output is baked in.
+    second = torch.export.export(module, prompts[0], strict=False)
+    assert second.constants.keys() == first.constants.keys()
+    for inputs, actions, actions_after in zip(prompts, expected, eager_after, strict=True):
+        assert torch.equal(actions_after, actions)
+        for program in (first, second):
+            torch.testing.assert_close(program.module()(*inputs), actions)
+
+
+def test_single_example_image_inputs_export():
+    end_id, patch_id = 5, 6
+    model = _tiny_molmoact2_model()
+    embed = _ImageEmbeddings(model)
+    example = _two_image_example()
+
+    images, token_pooling = model.build_batched_images(*example)
+    assert torch.equal(images, example[1][None])
+    # The pooling rows of image 1 index past the four patches of image 0.
+    assert torch.equal(token_pooling, torch.tensor([[[0, 1], [2, -1], [4, 9], [11, -1]]]))
+    program = torch.export.export(embed, example, strict=False)
+
+    for node in program.graph.nodes:
+        value = node.meta.get("val")
+        if isinstance(value, torch.Tensor):
+            assert all(isinstance(size, int) for size in value.shape), node.format_node()
+    with torch.no_grad():
+        embeddings = embed(*example)
+        # Reference: each image feature added to its image patch token, in order.
+        expected = model.transformer.wte(example[0]).reshape(-1, 8)
+        expected[example[0].flatten() == patch_id] += model.vision_backbone(images, token_pooling)
+    assert torch.equal(embeddings, expected.reshape_as(embeddings))
+
+    exported = program.module()
+    # The default crop mode closes each image with two end tokens.
+    two_end_tokens = torch.tensor([[patch_id, patch_id, end_id, end_id, patch_id, patch_id, end_id, end_id]])
+    torch.testing.assert_close(exported(two_end_tokens, *example[1:]), embed(two_end_tokens, *example[1:]))
+    # A batch of two copies lays out each copy the same way. The images of unequal_rows pool into different
+    # numbers of rows (2 and 3).
+    unequal_rows = (
+        torch.tensor([[1, patch_id, patch_id, end_id, patch_id, patch_id, patch_id, end_id]]),
+        example[1],
+        torch.cat([example[2], torch.tensor([[3, 6]])]),
+        torch.tensor([[1, 1, 1, 1], [1, 2, 1, 1]]),
+        example[4],
+    )
+    # Image 0 has two crops here, so image 1's pooling rows must skip both.
+    multi_crop_first = (
+        example[0],
+        example[1],
+        torch.tensor([[0, 5], [7, -1], [0, 1], [2, -1]]),
+        torch.tensor([[1, 2, 0, 0], [1, 1, 1, 1]]),
+        torch.tensor([2, 1]),
+    )
+    uint8_pixels = (example[0], example[1].byte(), *example[2:])
+    for single in (example, (two_end_tokens, *example[1:]), unequal_rows, multi_crop_first, uint8_pixels):
+        pair = (single[0].repeat(2, 1), *(torch.cat([t, t]) for t in single[1:]))
+        for one, two in zip(
+            model.build_batched_images(*single), model.build_batched_images(*pair), strict=True
+        ):
+            assert torch.equal(two, one.expand_as(two))
+    # A batch of examples with different image counts has all-padding pooling rows, which the backbone drops.
+    one_image = (
+        torch.tensor([[1, 1, 1, 1, patch_id, patch_id, end_id, 2]]),
+        example[1][:1],
+        example[2][:2],
+        example[3][:1],
+        example[4][:1],
+    )
+    mixed = tuple(torch.cat(parts) for parts in zip(example, one_image, strict=True))
+    text = torch.ones_like(example[0])
+    with_text = (torch.cat((example[0], text)), *example[1:])
+    with torch.no_grad():
+        torch.testing.assert_close(embed(*mixed), torch.cat([embed(*example), embed(*one_image)]))
+        torch.testing.assert_close(
+            embed(*with_text), torch.cat([embed(*example), model.transformer.wte(text)])
+        )
+
+    # Counts that do not match are refused.
+    missing_patch = example[0].clone()
+    missing_patch[0, 5] = 1
+    missing_end = example[0].clone()
+    missing_end[0, 3] = 1
+    bad_grids = torch.tensor([[1, 1, 1, 1], [1, 2, 1, 1]])
+    # A program would give the features of a pooling row without patches to the next image patch token.
+    empty_row = example[2].clone()
+    empty_row[1] = -1
+    for inputs, error in (
+        ((missing_patch, *example[1:]), "Expected 3 image patch embeddings"),
+        ((missing_patch, example[1], empty_row, *example[3:]), "Expected 3 image patch embeddings"),
+        ((missing_end, *example[1:]), "end_tokens=1, image_grids=2"),
+        ((*example[:4], torch.tensor([3])), "Expected 2 image num crops"),
+        ((*example[:4], torch.tensor([1, 1])), "Expected 2 crops"),
+        ((*example[:3], bad_grids, example[4]), "Expected 5 pooled patches"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            embed(*inputs)
+
+
+def test_embedding_gradients_match_boolean_indexing_for_one_example():
+    model = _tiny_molmoact2_model()
+    example = _two_image_example()
+    images, token_pooling = model.build_batched_images(*example)
+    embeddings = model.build_input_embeddings(example[0], images, token_pooling)[0]
+    # Reference: each image feature added to its image patch token by boolean indexing.
+    expected = model.transformer.wte(example[0]).reshape(-1, 8).clone()
+    expected[example[0].flatten() == 6] += model.vision_backbone(images, token_pooling)
+
+    parameters = [*model.vision_backbone.parameters(), *model.transformer.wte.parameters()]
+    grads = torch.autograd.grad(embeddings.sum(), parameters, allow_unused=True)
+    expected_grads = torch.autograd.grad(expected.sum(), parameters, allow_unused=True)
+    assert any(grad is not None for grad in grads)
+    for grad, expected_grad in zip(grads, expected_grads, strict=True):
+        assert (grad is None) == (expected_grad is None)
+        if grad is not None:
+            torch.testing.assert_close(grad, expected_grad)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Checks the exported program on CUDA.")
+def test_single_example_image_inputs_export_on_cuda():
+    model = _tiny_molmoact2_model()
+    example = _two_image_example()
+    with torch.no_grad():
+        embeddings = _ImageEmbeddings(model)(*example)
+    # A model split across devices can pass the pixels and pooling indices on CUDA and the rest on CPU.
+    split = (example[0], example[1].cuda(), example[2].cuda(), *example[3:])
+    for on_cpu, on_cuda in zip(
+        model.build_batched_images(*example), model.build_batched_images(*split), strict=True
+    ):
+        assert torch.equal(on_cuda.cpu(), on_cpu)
+    cuda_example = tuple(t.cuda() for t in example)
+    program = torch.export.export(_ImageEmbeddings(model.cuda()), cuda_example, strict=False).module()
+    torch.testing.assert_close(program(*cuda_example).cpu(), embeddings)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Runs the model on CUDA.")
+def test_image_features_follow_text_embeddings_device():
+    model = _tiny_molmoact2_model()
+    example = _two_image_example()
+    pair = (example[0].repeat(2, 1), *(torch.cat([t, t]) for t in example[1:]))
+    with torch.no_grad():
+        expected = [_ImageEmbeddings(model)(*inputs) for inputs in (example, pair)]
+        # Accelerate can return the text embeddings on a different device from input_ids.
+        model.cuda().transformer.wte.register_forward_hook(lambda module, args, output: output.cpu())
+        for inputs, embeddings in zip((example, pair), expected, strict=True):
+            torch.testing.assert_close(_ImageEmbeddings(model)(*(t.cuda() for t in inputs)), embeddings)
 
 
 def test_rtc_generation_uses_previous_chunk_prefix():
