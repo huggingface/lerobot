@@ -40,9 +40,10 @@ from typing import TYPE_CHECKING, Protocol
 
 import av
 import huggingface_hub
+import pyarrow as pa
 
 from lerobot.streaming import LocationKind, StorageLocation, hf_dataset_uri
-from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.utils.constants import HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE
 from lerobot.utils.import_utils import _lancedb_available, require_package
 
 if TYPE_CHECKING or _lancedb_available:
@@ -297,6 +298,33 @@ def _storage_options(
     return options
 
 
+def _is_hub_git_uri(uri: str) -> bool:
+    """True for Hub Git repository URIs (e.g. ``hf://datasets/...``), not mutable object stores."""
+    return StorageLocation.parse(uri).kind in (LocationKind.HF_DATASET, LocationKind.HF_OTHER)
+
+
+def _is_hub_snapshot_cache(path: Path) -> bool:
+    """True when ``path`` sits inside LeRobot's revision-safe Hub snapshot cache."""
+    resolved = path.resolve()
+    return resolved.is_relative_to(HF_LEROBOT_HUB_CACHE.resolve()) or resolved.is_relative_to(
+        (HF_LEROBOT_HOME / "hub").resolve()
+    )
+
+
+def assert_lance_writable(db_uri: str, local_root: Path) -> None:
+    """Fail fast before mutating a read-only Hub repo or revision-safe Hub snapshot cache."""
+    if _is_hub_git_uri(db_uri):
+        raise ValueError(
+            f"Cannot modify read-only Hub dataset {db_uri!r} in-place. "
+            "Copy the dataset to a writable local directory or object-store location first."
+        )
+    if _is_hub_snapshot_cache(local_root):
+        raise ValueError(
+            f"Cannot modify dataset inside the read-only Hub snapshot cache ({local_root}). "
+            "Copy the dataset to a writable local directory first."
+        )
+
+
 def _connect(
     db_uri: str,
     storage_options: dict[str, str] | None,
@@ -319,6 +347,13 @@ def _open_meta_table(db):
             f"Dataset has no '{META_TABLE}' table. Re-convert it with a converter that "
             "ingests meta/, or create the table in place from an existing meta/ copy."
         ) from error
+
+
+def _upsert_meta_file(table, rel_path: str, data: bytes) -> int:
+    """Atomically upsert a single ``meta/`` file row in ``meta.lance`` and return its new version."""
+    row = pa.table({"path": [rel_path], "data": [data]}, schema=table.schema)
+    table.merge_insert("path").when_matched_update_all().when_not_matched_insert_all().execute(row)
+    return int(table.version)
 
 
 def _remote_cache_root(
@@ -434,7 +469,7 @@ def resolve_lance_root(
     """Resolve a Lance dataset to its connect URI and the local root holding ``meta/``"""
     db_uri = resolve_lance_uri(repo_id, root)
     if root is not None and is_remote_uri(root):
-        if StorageLocation.parse(db_uri).kind in (LocationKind.HF_DATASET, LocationKind.HF_OTHER):
+        if _is_hub_git_uri(db_uri):
             local_root = _remote_cache_root(db_uri, storage_options, revision)
             if force_cache_sync:
                 shutil.rmtree(local_root / "meta", ignore_errors=True)

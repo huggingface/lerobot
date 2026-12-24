@@ -28,7 +28,9 @@ the public entry point is ``LeRobotDataset`` (see :mod:`lerobot.datasets.storage
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
+import logging
 import math
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -36,7 +38,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from itertools import batched
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import numpy as np
 import pyarrow as pa
@@ -44,17 +46,26 @@ import torch
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
 from lerobot.streaming import hf_dataset_uri
-from lerobot.utils.constants import PAD_TIME
+from lerobot.utils.constants import ACTION, OBS_STATE, PAD_TIME
 from lerobot.utils.import_utils import _lancedb_available, is_torchcodec_available, require_package
+
+if TYPE_CHECKING:
+    from .lerobot_dataset import LeRobotDataset
 
 if TYPE_CHECKING or _lancedb_available:
     from lancedb.permutation import Permutation
     from lancedb.table import Table
 
+from .compute_stats import (
+    aggregate_stats,
+    compute_episode_stats,
+    compute_relative_action_stats_from_arrays,
+)
 from .dataset_metadata import LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader
 from .depth_utils import dequantize_depth
 from .feature_utils import check_delta_timestamps, get_delta_indices
+from .io_utils import write_stats
 
 # Re-exported: storage.py resolves localize_root on this module; build_video_byte_index
 # and lance_mp_context are this format's public helpers (converters, DataLoader worker context).
@@ -62,22 +73,34 @@ from .lance_utils import (
     _OPEN_PROBE_BYTES,
     _RANGE_SLACK,
     FRAMES_TABLE,
+    META_TABLE,
     VIDEO_BLOB_COLUMN,
     VIDEO_INDEX_COLUMNS,
     VIDEOS_TABLE,
     _connect,
+    _materialize_meta,
     _merge_spans,
+    _open_meta_table,
     _RangeReader,
+    _remote_cache_root,
     _SparseBlobSource,
+    _upsert_meta_file,
     _VideoDecoderLRU,
+    assert_lance_writable,
     build_video_byte_index,  # noqa: F401
     lance_mp_context,  # noqa: F401
     localize_root,  # noqa: F401
     resolve_lance_uri,
     to_lance_column,
 )
-from .utils import resolve_episode_indices
+from .storage import is_remote_uri
+from .utils import STATS_PATH, resolve_episode_indices, serialize_dict
 from .video_utils import FrameTimestampError, decode_video_frames_pyav, resolve_video_backend
+
+logger = logging.getLogger(__name__)
+
+_STATS_BATCH_SIZE = 16_384
+_META_STATS_REL_PATH = Path(STATS_PATH).relative_to("meta").as_posix()
 
 # Per-call limits for multi-sample RGB decoding within each DataLoader worker.
 # Concurrent file decodes have independent budgets; final sample outputs,
@@ -346,6 +369,7 @@ class LanceDatasetReader(BaseDatasetReader):
         self.repo_id = meta.repo_id
         self.tolerance_s = tolerance_s
         self._storage_options = dict(storage_options) if storage_options is not None else None
+        self._revision = revision
         self._token = token
 
         self._db_uri = resolve_lance_uri(self.repo_id, root)
@@ -1094,6 +1118,239 @@ class LanceDatasetReader(BaseDatasetReader):
             f"  frames={self.num_frames},\n"
             f")"
         )
+
+
+def recompute_stats(
+    dataset: LeRobotDataset,
+    *,
+    skip_image_video: bool = True,
+    relative_action: bool = False,
+    relative_exclude_joints: list[str] | None = None,
+    chunk_size: int = 50,
+    num_workers: int = 0,
+) -> LeRobotDataset:
+    """Recompute ``stats.json`` directly from ``frames.lance`` using columnar projection.
+
+    Refuses to modify read-only Hub repositories or revision-safe Hub snapshot
+    caches. For writable local roots, writes ``meta/stats.json`` and performs a
+    row-level upsert on ``meta.lance`` when present. For writable remote
+    object-store roots, upserts ``stats.json`` in remote ``meta.lance`` and
+    synchronizes the versioned local metadata cache.
+    """
+    require_package("lancedb", extra="lancedb")
+    reader = dataset._ensure_reader()
+    if not isinstance(reader, LanceDatasetReader):
+        raise TypeError(f"Expected a LanceDatasetReader, got {type(reader).__name__}.")
+
+    db_uri = reader._db_uri
+    local_root = Path(dataset.root)
+    assert_lance_writable(db_uri, local_root)
+
+    features = dataset.meta.features
+    meta_keys = {"index", "episode_index", "task_index", "frame_index", "timestamp"}
+    numeric_features = {
+        k: v
+        for k, v in features.items()
+        if v["dtype"] not in ["image", "video", "string", "language"] and k not in meta_keys
+    }
+
+    if skip_image_video:
+        features_to_compute = dict(numeric_features)
+    else:
+        features_to_compute = {
+            k: v
+            for k, v in features.items()
+            if v["dtype"] not in ["string", "language"] and k not in meta_keys
+        }
+
+    compute_relative = relative_action and ACTION in features and OBS_STATE in features
+    if compute_relative:
+        if relative_exclude_joints is None:
+            relative_exclude_joints = ["gripper"]
+        features_to_compute.pop(ACTION, None)
+
+    logger.info(f"Recomputing Lance stats for features: {list(features_to_compute.keys())}")
+
+    # TODO: enable image and video stats re-computation
+    numeric_keys = [k for k, v in features_to_compute.items() if v["dtype"] not in ["image", "video"]]
+
+    db = _connect(db_uri, reader._storage_options, revision=reader._hub_revision, token=reader._token)
+    frames_table = db.open_table(FRAMES_TABLE)
+    schema_names = set(frames_table.schema.names)
+
+    ep_col = to_lance_column("episode_index")
+    if ep_col not in schema_names:
+        raise ValueError(f"'{FRAMES_TABLE}' table is missing required column '{ep_col}'.")
+
+    present_numeric_keys = [k for k in numeric_keys if to_lance_column(k) in schema_names]
+
+    projected_cols: list[str] = [ep_col]
+    for key in present_numeric_keys:
+        col = to_lance_column(key)
+        if col not in projected_cols:
+            projected_cols.append(col)
+
+    action_col = to_lance_column(ACTION)
+    state_col = to_lance_column(OBS_STATE)
+    if compute_relative:
+        for col in (action_col, state_col):
+            if col not in schema_names:
+                raise ValueError(
+                    f"'{FRAMES_TABLE}' table is missing column '{col}' required for relative_action stats."
+                )
+            if col not in projected_cols:
+                projected_cols.append(col)
+
+    all_episode_stats: list[dict[str, dict[str, np.ndarray]]] = []
+    rel_actions_chunks: list[np.ndarray] = []
+    rel_states_chunks: list[np.ndarray] = []
+    rel_episode_chunks: list[np.ndarray] = []
+
+    n_rows = frames_table.count_rows()
+    if n_rows > 0 and (present_numeric_keys or compute_relative):
+        feature_shapes = {
+            key: tuple(features[key].get("shape") or ())
+            for key in {*present_numeric_keys, *([ACTION, OBS_STATE] if compute_relative else ())}
+        }
+        perm = Permutation.identity(frames_table).select_columns(projected_cols).with_format("arrow")
+
+        pending_ep: int | None = None
+        pending_buffers: dict[str, list[np.ndarray]] = {k: [] for k in present_numeric_keys}
+        completed_episodes: set[int] = set()
+
+        def _flush_pending() -> None:
+            nonlocal pending_ep
+            if pending_ep is None:
+                return
+            episode_data: dict[str, list[str] | np.ndarray] = {
+                key: (chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0))
+                for key, chunks in pending_buffers.items()
+                if chunks
+            }
+            if episode_data:
+                all_episode_stats.append(compute_episode_stats(episode_data, features_to_compute))
+            completed_episodes.add(pending_ep)
+            for chunks in pending_buffers.values():
+                chunks.clear()
+            pending_ep = None
+
+        for batch in perm.iter(_STATS_BATCH_SIZE):
+            if batch.num_rows == 0:
+                continue
+            ep_indices = _unpack_numeric_column(
+                batch.column(ep_col), key="episode_index", expected_shape=()
+            ).reshape(-1)
+
+            unpacked: dict[str, np.ndarray] = {}
+            for key in present_numeric_keys:
+                unpacked[key] = _unpack_numeric_column(
+                    batch.column(to_lance_column(key)),
+                    key=key,
+                    expected_shape=feature_shapes[key],
+                )
+
+            if compute_relative:
+                action_arr = (
+                    unpacked[ACTION]
+                    if ACTION in unpacked
+                    else _unpack_numeric_column(
+                        batch.column(action_col), key=ACTION, expected_shape=feature_shapes[ACTION]
+                    )
+                )
+                state_arr = (
+                    unpacked[OBS_STATE]
+                    if OBS_STATE in unpacked
+                    else _unpack_numeric_column(
+                        batch.column(state_col), key=OBS_STATE, expected_shape=feature_shapes[OBS_STATE]
+                    )
+                )
+                rel_actions_chunks.append(action_arr.astype(np.float32, copy=False))
+                rel_states_chunks.append(state_arr.astype(np.float32, copy=False))
+                rel_episode_chunks.append(ep_indices)
+
+            if present_numeric_keys:
+                change_points = np.flatnonzero(ep_indices[1:] != ep_indices[:-1]) + 1
+                boundaries = (0, *change_points.tolist(), len(ep_indices))
+                for start, end in itertools.pairwise(boundaries):
+                    ep_id = int(ep_indices[start])
+                    if pending_ep is not None and ep_id != pending_ep:
+                        _flush_pending()
+                    if ep_id in completed_episodes:
+                        raise ValueError(
+                            f"Episode {ep_id} is not contiguous in '{FRAMES_TABLE}' table; "
+                            "cannot stream episode statistics."
+                        )
+                    pending_ep = ep_id
+                    for key in present_numeric_keys:
+                        pending_buffers[key].append(unpacked[key][start:end])
+
+        _flush_pending()
+
+    relative_action_stats = None
+    if compute_relative:
+        action_dim = features[ACTION]["shape"][0]
+        state_dim = features[OBS_STATE]["shape"][0]
+        all_actions = (
+            np.concatenate(rel_actions_chunks, axis=0)
+            if rel_actions_chunks
+            else np.empty((0, action_dim), dtype=np.float32)
+        )
+        all_states = (
+            np.concatenate(rel_states_chunks, axis=0)
+            if rel_states_chunks
+            else np.empty((0, state_dim), dtype=np.float32)
+        )
+        all_episode_indices = (
+            np.concatenate(rel_episode_chunks, axis=0)
+            if rel_episode_chunks
+            else np.empty((0,), dtype=np.int64)
+        )
+        relative_action_stats = compute_relative_action_stats_from_arrays(
+            all_actions=all_actions,
+            all_states=all_states,
+            episode_indices=all_episode_indices,
+            features=features,
+            chunk_size=chunk_size,
+            exclude_joints=relative_exclude_joints,
+            num_workers=num_workers,
+        )
+
+    if numeric_keys and not all_episode_stats and relative_action_stats is None:
+        logger.warning("No episode stats computed")
+        return dataset
+
+    new_stats = aggregate_stats(all_episode_stats) if all_episode_stats else {}
+
+    if relative_action_stats is not None:
+        new_stats[ACTION] = relative_action_stats
+
+    # Merge: keep existing stats for features we didn't recompute
+    if dataset.meta.stats:
+        for key, value in dataset.meta.stats.items():
+            if key not in new_stats:
+                new_stats[key] = value
+
+    serialized_stats = serialize_dict(cast(dict[str, Any], new_stats))
+    stats_bytes = json.dumps(serialized_stats, indent=4, ensure_ascii=False).encode("utf-8")
+
+    if is_remote_uri(db_uri):
+        meta_table = _open_meta_table(db)
+        new_version = _upsert_meta_file(meta_table, _META_STATS_REL_PATH, stats_bytes)
+        new_local_root = _remote_cache_root(
+            db_uri, reader._storage_options, reader._revision, meta_version=new_version
+        )
+        _materialize_meta(db, new_local_root, table=meta_table)
+        dataset.meta.root = new_local_root
+        dataset.root = new_local_root
+    else:
+        if (local_root / f"{META_TABLE}.lance").exists():
+            meta_table = _open_meta_table(db)
+            _upsert_meta_file(meta_table, _META_STATS_REL_PATH, stats_bytes)
+        write_stats(new_stats, local_root)
+
+    dataset.meta.stats = new_stats
+    logger.info("Lance stats recomputed successfully")
+    return dataset
 
 
 # The class lerobot.datasets.storage instantiates for storage_format "lance".

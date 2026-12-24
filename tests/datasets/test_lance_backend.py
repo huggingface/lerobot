@@ -19,6 +19,7 @@ items as over the default parquet/mp4 layout, through the same public class."""
 import importlib
 import json
 import pickle
+import shutil
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -44,7 +45,9 @@ from lerobot.configs.train import TrainPipelineConfig
 from lerobot.datasets import lance_backend, lance_utils
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.dataset_reader import DatasetReader
+from lerobot.datasets.dataset_tools import recompute_stats
 from lerobot.datasets.factory import make_dataset, make_train_eval_datasets
+from lerobot.datasets.io_utils import load_stats
 from lerobot.datasets.lance_backend import (
     LanceDatasetReader,
     _EpisodeSubsetIndexMapping,
@@ -61,9 +64,15 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import localize_remote_root
 from lerobot.datasets.video_utils import FrameTimestampError
 from lerobot.policies.factory import make_policy_config
+from lerobot.scripts.lerobot_edit_dataset import (
+    EditDatasetConfig,
+    RecomputeStatsConfig,
+    handle_recompute_stats,
+)
 from lerobot.utils import import_utils
 from lerobot.utils.constants import LANGUAGE_EVENTS, LANGUAGE_PERSISTENT
 from tests.fixtures.constants import (
+    DEFAULT_FPS,
     DUMMY_CAMERA_FEATURES_WITH_DEPTH,
     DUMMY_REPO_ID,
 )
@@ -1087,10 +1096,65 @@ def test_materialize_meta_rejects_escaping_paths(tmp_path):
             lance_utils._materialize_meta(db, tmp_path / f"root_{i}")
 
 
-def _update_meta_entry(table, rel_path: str, data: bytes) -> int:
-    row = pa.table({"path": [rel_path], "data": [data]}, schema=table.schema)
-    table.merge_insert("path").when_matched_update_all().when_not_matched_insert_all().execute(row)
-    return int(table.version)
+def _assert_stats_close(actual: dict, expected: dict) -> None:
+    assert set(actual) == set(expected)
+    for feature_key, expected_feature in expected.items():
+        assert set(actual[feature_key]) == set(expected_feature), feature_key
+        for stat_key, expected_val in expected_feature.items():
+            actual_arr = np.asarray(actual[feature_key][stat_key])
+            expected_arr = np.asarray(expected_val)
+            assert actual_arr.shape == expected_arr.shape, (feature_key, stat_key)
+            np.testing.assert_allclose(actual_arr, expected_arr, rtol=1e-5, atol=1e-6)
+
+
+def _create_action_state_roots(tmp_path: Path, *, with_video: bool = False) -> tuple[Path, Path]:
+    """Create deterministic parquet + converted Lance datasets with action, observation.state, and reward."""
+    rng = np.random.default_rng(42)
+    features: dict[str, dict] = {
+        "action": {
+            "dtype": "float32",
+            "shape": (4,),
+            "names": ["joint_0", "joint_1", "joint_2", "gripper"],
+        },
+        "observation.state": {
+            "dtype": "float32",
+            "shape": (4,),
+            "names": ["joint_0", "joint_1", "joint_2", "gripper"],
+        },
+        "next.reward": {"dtype": "float32", "shape": (1,), "names": None},
+    }
+    if with_video:
+        features["observation.images.cam"] = {
+            "dtype": "video",
+            "shape": (32, 32, 3),
+            "names": ["height", "width", "channels"],
+        }
+
+    src_root = tmp_path / "src_stats"
+    ds = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID,
+        fps=DEFAULT_FPS,
+        root=src_root,
+        features=features,
+        use_videos=with_video,
+    )
+    for ep_idx in range(3):
+        for step in range(12):
+            frame: dict = {
+                "action": rng.normal(loc=ep_idx * 0.5, scale=1.0, size=(4,)).astype(np.float32),
+                "observation.state": rng.normal(loc=-ep_idx * 0.25, scale=0.8, size=(4,)).astype(np.float32),
+                "next.reward": np.array([float(ep_idx * 10 + step)], dtype=np.float32),
+                "task": f"task_{ep_idx % 2}",
+            }
+            if with_video:
+                frame["observation.images.cam"] = rng.integers(0, 255, size=(32, 32, 3), dtype=np.uint8)
+            ds.add_frame(frame)
+        ds.save_episode()
+    ds.finalize()
+
+    lance_root = tmp_path / "lance_stats"
+    convert(lance_root, root=src_root)
+    return src_root, lance_root
 
 
 def test_remote_meta_cache_invalidates_on_meta_table_update(dataset_roots, tmp_path, monkeypatch) -> None:
@@ -1119,7 +1183,9 @@ def test_remote_meta_cache_invalidates_on_meta_table_update(dataset_roots, tmp_p
         meta_table = db.open_table(lance_utils.META_TABLE)
         info = json.loads((lance_root / "meta" / "info.json").read_text())
         info["fps"] = original_fps + 5
-        new_version = _update_meta_entry(meta_table, "info.json", json.dumps(info, indent=4).encode("utf-8"))
+        new_version = lance_utils._upsert_meta_file(
+            meta_table, "info.json", json.dumps(info, indent=4).encode("utf-8")
+        )
         assert new_version == 2
 
         connect_calls.clear()
@@ -1162,7 +1228,7 @@ def test_hub_git_meta_cache_keeps_revision_strategy(dataset_roots, tmp_path, mon
     db = connect(str(lance_root))
     info = json.loads((lance_root / "meta" / "info.json").read_text())
     info["fps"] = initial_fps + 7
-    _update_meta_entry(
+    lance_utils._upsert_meta_file(
         db.open_table(lance_utils.META_TABLE), "info.json", json.dumps(info, indent=4).encode("utf-8")
     )
 
@@ -1186,6 +1252,318 @@ def test_hub_git_meta_cache_keeps_revision_strategy(dataset_roots, tmp_path, mon
     assert connect_calls == [(hub_uri, "v3.0")]
     assert refreshed_v30 == local_v30
     assert json.loads((refreshed_v30 / "meta" / "info.json").read_text())["fps"] == initial_fps + 7
+
+
+def test_recompute_stats_lance_local_parity_and_row_level_update(tmp_path, monkeypatch) -> None:
+    src_root, lance_root = _create_action_state_roots(tmp_path, with_video=True)
+
+    # Corrupt numeric stats in both datasets while leaving video stats intact.
+    stale_stats = json.loads((lance_root / "meta" / "stats.json").read_text())
+    expected_video_stats = stale_stats["observation.images.cam"]
+    stale_stats["action"]["mean"] = [999.0] * 4
+    stale_stats["observation.state"]["mean"] = [-999.0] * 4
+    stale_stats["next.reward"]["mean"] = [999.0]
+    stale_bytes = json.dumps(stale_stats, indent=4).encode("utf-8")
+    (src_root / "meta" / "stats.json").write_bytes(stale_bytes)
+    (lance_root / "meta" / "stats.json").write_bytes(stale_bytes)
+
+    db = lancedb.connect(str(lance_root))
+    meta_table = db.open_table(lance_utils.META_TABLE)
+    lance_utils._upsert_meta_file(meta_table, "stats.json", stale_bytes)
+    version_before = meta_table.version
+    rows_before = meta_table.count_rows()
+    meta_data_dir = lance_root / f"{lance_utils.META_TABLE}.lance" / "data"
+    data_files_before = {
+        p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in meta_data_dir.glob("*.lance")
+    }
+
+    # Force episodes (length 12) to straddle batch boundaries during streaming recomputation.
+    monkeypatch.setattr(lance_backend, "_STATS_BATCH_SIZE", 7)
+
+    parquet_ds = LeRobotDataset(DUMMY_REPO_ID, root=src_root)
+    lance_ds = LeRobotDataset(DUMMY_REPO_ID, root=lance_root)
+    try:
+        recompute_stats(parquet_ds)
+        recompute_stats(lance_ds)
+
+        _assert_stats_close(lance_ds.meta.stats, parquet_ds.meta.stats)
+        _assert_stats_close(load_stats(lance_root), parquet_ds.meta.stats)
+        assert (
+            json.loads((lance_root / "meta" / "stats.json").read_text())["observation.images.cam"]
+            == expected_video_stats
+        )
+
+        # Row-level update: existing meta.lance fragments must stay untouched and only one version is added.
+        meta_after = db.open_table(lance_utils.META_TABLE)
+        assert meta_after.version == version_before + 1
+        assert meta_after.count_rows() == rows_before
+        data_files_after = {
+            p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in meta_data_dir.glob("*.lance")
+        }
+        for name, stat in data_files_before.items():
+            assert data_files_after[name] == stat
+
+        meta_rows = {
+            row["path"]: row["data"] for row in meta_after.search().select(["path", "data"]).to_list()
+        }
+        assert meta_rows["stats.json"] == (lance_root / "meta" / "stats.json").read_bytes()
+
+        reopened = LeRobotDataset(DUMMY_REPO_ID, root=lance_root)
+        try:
+            _assert_stats_close(reopened.meta.stats, parquet_ds.meta.stats)
+        finally:
+            reopened.reader.close()
+    finally:
+        lance_ds.reader.close()
+
+    # Local Lance root without meta.lance: writes meta/stats.json without creating meta.lance.
+    shutil.rmtree(lance_root / f"{lance_utils.META_TABLE}.lance")
+    (lance_root / "meta" / "stats.json").write_bytes(stale_bytes)
+    lance_no_meta_table = LeRobotDataset(DUMMY_REPO_ID, root=lance_root)
+    try:
+        recompute_stats(lance_no_meta_table)
+        _assert_stats_close(lance_no_meta_table.meta.stats, parquet_ds.meta.stats)
+        _assert_stats_close(load_stats(lance_root), parquet_ds.meta.stats)
+        assert not (lance_root / f"{lance_utils.META_TABLE}.lance").exists()
+    finally:
+        lance_no_meta_table.reader.close()
+
+
+def test_recompute_stats_lance_relative_action_parity(tmp_path, monkeypatch) -> None:
+    src_root, lance_root = _create_action_state_roots(tmp_path, with_video=False)
+    monkeypatch.setattr(lance_backend, "_STATS_BATCH_SIZE", 7)
+
+    parquet_ds = LeRobotDataset(DUMMY_REPO_ID, root=src_root)
+    lance_ds = LeRobotDataset(DUMMY_REPO_ID, root=lance_root)
+    try:
+        recompute_stats(
+            parquet_ds,
+            relative_action=True,
+            relative_exclude_joints=["gripper"],
+            chunk_size=5,
+            num_workers=2,
+        )
+        recompute_stats(
+            lance_ds,
+            relative_action=True,
+            relative_exclude_joints=["gripper"],
+            chunk_size=5,
+            num_workers=2,
+        )
+        _assert_stats_close(lance_ds.meta.stats, parquet_ds.meta.stats)
+        _assert_stats_close(load_stats(lance_root), parquet_ds.meta.stats)
+    finally:
+        lance_ds.reader.close()
+
+
+def test_recompute_stats_lance_remote_updates_meta_table_and_cache(tmp_path, monkeypatch) -> None:
+    src_root, lance_root = _create_action_state_roots(tmp_path, with_video=False)
+    monkeypatch.setattr(lance_utils, "HF_LEROBOT_HOME", tmp_path / "cache")
+
+    parquet_ds = LeRobotDataset(DUMMY_REPO_ID, root=src_root)
+    recompute_stats(parquet_ds)
+
+    # Seed remote meta.lance with stale stats.json.
+    db = lancedb.connect(str(lance_root))
+    stale_stats = json.loads((lance_root / "meta" / "stats.json").read_text())
+    stale_stats["action"]["mean"] = [777.0] * 4
+    stale_bytes = json.dumps(stale_stats, indent=4).encode("utf-8")
+    v_stale = lance_utils._upsert_meta_file(db.open_table(lance_utils.META_TABLE), "stats.json", stale_bytes)
+
+    remote_uri = "s3://test-bucket/stats-dataset"
+    storage_options = {"aws_endpoint": "https://s3.example.com", "aws_region": "us-east-1"}
+    connect = lancedb.connect
+
+    def connect_remote(uri, **kwargs):
+        assert uri in (remote_uri, str(lance_root))
+        assert kwargs.get("storage_options") == storage_options
+        return connect(str(lance_root), **kwargs)
+
+    monkeypatch.setattr(lancedb, "connect", connect_remote)
+
+    ds_reader_before = LeRobotDataset(DUMMY_REPO_ID, root=remote_uri, storage_options=storage_options)
+    ds = LeRobotDataset(DUMMY_REPO_ID, root=remote_uri, storage_options=storage_options)
+    try:
+        assert ds.meta.stats["action"]["mean"].tolist() == [777.0] * 4
+        recompute_stats(ds)
+
+        meta_after = connect(str(lance_root)).open_table(lance_utils.META_TABLE)
+        assert meta_after.version == v_stale + 1
+
+        _assert_stats_close(ds.meta.stats, parquet_ds.meta.stats)
+        _assert_stats_close(load_stats(ds.root), parquet_ds.meta.stats)
+        assert ds.root != ds_reader_before.root
+        # Previous reader's versioned cache remains untouched.
+        assert load_stats(ds_reader_before.root)["action"]["mean"].tolist() == [777.0] * 4
+
+        # A fresh reader on the remote URI sees the updated stats automatically (no force_cache_sync).
+        ds_fresh = LeRobotDataset(DUMMY_REPO_ID, root=remote_uri, storage_options=storage_options)
+        try:
+            assert ds_fresh.root == ds.root
+            _assert_stats_close(ds_fresh.meta.stats, parquet_ds.meta.stats)
+        finally:
+            ds_fresh.reader.close()
+    finally:
+        ds.reader.close()
+        ds_reader_before.reader.close()
+
+
+def test_recompute_stats_lance_columnar_projection_skips_unprojected_columns(
+    tmp_path, lerobot_dataset_factory, monkeypatch
+) -> None:
+    src_root = tmp_path / "src_lang"
+    lerobot_dataset_factory(
+        root=src_root, total_episodes=2, total_frames=40, use_videos=False, camera_features={}
+    )
+    add_language_columns(src_root)
+    lance_root = tmp_path / "lance_lang"
+    convert(lance_root, root=src_root)
+
+    selected_columns: list[list[str]] = []
+    orig_select = lance_backend.Permutation.select_columns
+
+    def spy_select_columns(self, columns):
+        selected_columns.append(list(columns))
+        return orig_select(self, columns)
+
+    monkeypatch.setattr(lance_backend.Permutation, "select_columns", spy_select_columns)
+
+    parquet_ds = LeRobotDataset(DUMMY_REPO_ID, root=src_root)
+    lance_ds = LeRobotDataset(DUMMY_REPO_ID, root=lance_root)
+    try:
+        recompute_stats(parquet_ds)
+        recompute_stats(lance_ds)
+
+        assert len(selected_columns) == 1
+        projected = set(selected_columns[0])
+        assert "episode_index" in projected
+        assert "action" in projected
+        assert "state" in projected
+        # Metadata and language columns must NOT be projected during numeric stats recomputation.
+        for excluded in ("index", "frame_index", "timestamp", "task_index", *LANGUAGE_COLUMNS):
+            assert excluded not in projected
+        _assert_stats_close(lance_ds.meta.stats, parquet_ds.meta.stats)
+    finally:
+        lance_ds.reader.close()
+
+
+def test_recompute_stats_lance_rejects_readonly_sources(dataset_roots, tmp_path, monkeypatch) -> None:
+    _, lance_root = dataset_roots
+    cache_home = tmp_path / "cache"
+    monkeypatch.setattr(lance_utils, "HF_LEROBOT_HOME", cache_home)
+    monkeypatch.setattr(lance_utils, "HF_LEROBOT_HUB_CACHE", cache_home / "hub")
+
+    # 1. Explicit Hub Git URI hf://datasets/... must fail fast before opening frames.lance.
+    hub_uri = "hf://datasets/user/repo"
+    connect = lancedb.connect
+    connect_after_load: list[str] = []
+    loading = True
+
+    def connect_hub(uri, **kwargs):
+        if not loading:
+            connect_after_load.append(uri)
+        return connect(str(lance_root))
+
+    monkeypatch.setattr(lancedb, "connect", connect_hub)
+    hub_ds = LeRobotDataset("user/repo", root=hub_uri, token=False)
+    try:
+        loading = False
+        with pytest.raises(ValueError, match="read-only Hub dataset"):
+            recompute_stats(hub_ds)
+        assert connect_after_load == []
+    finally:
+        hub_ds.reader.close()
+    monkeypatch.undo()
+
+    # 2. Local Lance dataset residing inside the revision-safe Hub snapshot cache ($HF_LEROBOT_HOME/hub/...).
+    monkeypatch.setattr(lance_utils, "HF_LEROBOT_HOME", cache_home)
+    monkeypatch.setattr(lance_utils, "HF_LEROBOT_HUB_CACHE", cache_home / "hub")
+    snapshot_dir = cache_home / "hub" / "datasets--user--repo" / "snapshots" / "deadbeef"
+    shutil.copytree(lance_root, snapshot_dir)
+    stats_before = (snapshot_dir / "meta" / "stats.json").read_bytes()
+
+    snapshot_ds = LeRobotDataset("user/repo", root=snapshot_dir)
+    try:
+        with pytest.raises(ValueError, match="Hub snapshot cache"):
+            recompute_stats(snapshot_ds)
+        assert (snapshot_dir / "meta" / "stats.json").read_bytes() == stats_before
+    finally:
+        snapshot_ds.reader.close()
+
+
+def test_handle_recompute_stats_lance_cli_boundaries(tmp_path, monkeypatch) -> None:
+    src_root, lance_root = _create_action_state_roots(tmp_path, with_video=False)
+    monkeypatch.setattr(lance_utils, "HF_LEROBOT_HOME", tmp_path / "cache")
+
+    parquet_ds = LeRobotDataset(DUMMY_REPO_ID, root=src_root)
+    recompute_stats(parquet_ds)
+
+    stale_stats = json.loads((lance_root / "meta" / "stats.json").read_text())
+    stale_stats["action"]["mean"] = [555.0] * 4
+    stale_bytes = json.dumps(stale_stats, indent=4).encode("utf-8")
+    (lance_root / "meta" / "stats.json").write_bytes(stale_bytes)
+    db = lancedb.connect(str(lance_root))
+    lance_utils._upsert_meta_file(db.open_table(lance_utils.META_TABLE), "stats.json", stale_bytes)
+
+    # 1. Local non-in-place copy works and leaves source untouched.
+    copy_root = tmp_path / "lance_copy"
+    handle_recompute_stats(
+        EditDatasetConfig(
+            repo_id=DUMMY_REPO_ID,
+            root=str(lance_root),
+            new_repo_id=f"{DUMMY_REPO_ID}_copy",
+            new_root=str(copy_root),
+            operation=RecomputeStatsConfig(),
+        )
+    )
+    _assert_stats_close(load_stats(copy_root), parquet_ds.meta.stats)
+    assert load_stats(lance_root)["action"]["mean"].tolist() == [555.0] * 4
+
+    # 2. Remote URI without --operation.overwrite true is rejected.
+    remote_uri = f"file://{lance_root}"
+    with pytest.raises(ValueError, match="overwrite true"):
+        handle_recompute_stats(
+            EditDatasetConfig(
+                repo_id=DUMMY_REPO_ID,
+                root=remote_uri,
+                operation=RecomputeStatsConfig(overwrite=False),
+            )
+        )
+
+    # 3. Remote URI with a different --new_root is rejected (no shutil.copytree on URIs).
+    with pytest.raises(ValueError, match="cannot copy a remote dataset"):
+        handle_recompute_stats(
+            EditDatasetConfig(
+                repo_id=DUMMY_REPO_ID,
+                root=remote_uri,
+                new_root=str(tmp_path / "other"),
+                operation=RecomputeStatsConfig(overwrite=True),
+            )
+        )
+
+    # 4. Read-only Hub Git URI is rejected even with --operation.overwrite true.
+    with pytest.raises(ValueError, match="read-only Hub dataset"):
+        handle_recompute_stats(
+            EditDatasetConfig(
+                repo_id="user/repo",
+                root="hf://datasets/user/repo",
+                operation=RecomputeStatsConfig(overwrite=True),
+            )
+        )
+
+    # 5. Remote writable URI with --operation.overwrite true updates remote meta.lance in-place.
+    handle_recompute_stats(
+        EditDatasetConfig(
+            repo_id=DUMMY_REPO_ID,
+            root=remote_uri,
+            operation=RecomputeStatsConfig(overwrite=True),
+        )
+    )
+    reopened_remote = LeRobotDataset(DUMMY_REPO_ID, root=remote_uri)
+    try:
+        _assert_stats_close(reopened_remote.meta.stats, parquet_ds.meta.stats)
+    finally:
+        reopened_remote.reader.close()
 
 
 def test_nested_fixed_size_list_2d_and_3d_roundtrip_and_delta_windows(tmp_path) -> None:
@@ -1267,6 +1645,14 @@ def test_nested_fixed_size_list_2d_and_3d_roundtrip_and_delta_windows(tmp_path) 
     )
     db = lancedb.connect(str(lance_root))
     db.create_table(lance_utils.FRAMES_TABLE, frames_table)
+    meta_files = sorted(f for f in (lance_root / "meta").rglob("*") if f.is_file())
+    db.create_table(
+        lance_utils.META_TABLE,
+        pa.Table.from_pylist(
+            [{"path": str(f.relative_to(lance_root / "meta")), "data": f.read_bytes()} for f in meta_files],
+            schema=pa.schema([("path", pa.string()), ("data", pa.large_binary())]),
+        ),
+    )
 
     ds = LeRobotDataset(DUMMY_REPO_ID, root=lance_root)
     try:
@@ -1286,6 +1672,17 @@ def test_nested_fixed_size_list_2d_and_3d_roundtrip_and_delta_windows(tmp_path) 
                 item["observation.var_vec"], torch.from_numpy(var_vec[idx]), rtol=0, atol=0
             )
             assert item["note"] == notes[idx]
+        # recompute_stats also handles nested 2D/3D FixedSizeList columns cleanly and
+        # inserts a new stats.json row into meta.lance when none existed before.
+        recompute_stats(ds)
+        assert "observation.keypoints" in ds.meta.stats
+        assert "observation.voxel" in ds.meta.stats
+        assert "note" not in ds.meta.stats
+        meta_rows = {
+            row["path"]: row["data"]
+            for row in db.open_table(lance_utils.META_TABLE).search().select(["path", "data"]).to_list()
+        }
+        assert meta_rows["stats.json"] == (lance_root / "meta" / "stats.json").read_bytes()
     finally:
         ds.reader.close()
 

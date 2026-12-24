@@ -68,6 +68,7 @@ from .io_utils import (
     write_tasks,
 )
 from .lerobot_dataset import LeRobotDataset
+from .storage import DEFAULT_STORAGE_FORMAT, recompute_storage_stats
 from .utils import (
     DATA_DIR,
     DEFAULT_CHUNK_SIZE,
@@ -1815,19 +1816,31 @@ def recompute_stats(
     Returns:
         The same dataset with updated stats.
     """
+    if dataset.meta.storage_format != DEFAULT_STORAGE_FORMAT:
+        return recompute_storage_stats(
+            dataset,
+            skip_image_video=skip_image_video,
+            relative_action=relative_action,
+            relative_exclude_joints=relative_exclude_joints,
+            chunk_size=chunk_size,
+            num_workers=num_workers,
+        )
+
     features = dataset.meta.features
     meta_keys = {"index", "episode_index", "task_index", "frame_index", "timestamp"}
     numeric_features = {
         k: v
         for k, v in features.items()
-        if v["dtype"] not in ["image", "video", "string"] and k not in meta_keys
+        if v["dtype"] not in ["image", "video", "string", "language"] and k not in meta_keys
     }
 
     if skip_image_video:
         features_to_compute = numeric_features
     else:
         features_to_compute = {
-            k: v for k, v in features.items() if v["dtype"] != "string" and k not in meta_keys
+            k: v
+            for k, v in features.items()
+            if v["dtype"] not in ["string", "language"] and k not in meta_keys
         }
 
     # When relative_action is enabled, compute action stats via chunk-based sampling
