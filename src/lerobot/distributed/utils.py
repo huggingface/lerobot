@@ -35,7 +35,7 @@ def is_main_process() -> bool:
     Returns:
         bool: True when this process is rank 0 or no process group is initialized.
     """
-    return not dist.is_initialized() or dist.get_rank() == 0
+    return not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0
 
 
 def unwrap_peft_model(model: nn.Module) -> nn.Module:
