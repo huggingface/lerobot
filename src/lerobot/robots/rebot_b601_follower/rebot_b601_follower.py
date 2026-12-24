@@ -18,6 +18,7 @@ import logging
 import math
 import time
 from functools import cached_property
+from numbers import Real
 from typing import TYPE_CHECKING, Any, cast
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
@@ -317,8 +318,16 @@ class RebotB601Follower(Robot):
         Positions are expressed in degrees. The relative action magnitude may be
         clipped depending on `max_relative_target`, so the action actually sent is
         always returned.
+
+        Raises:
+            ValueError: A known joint target is not a finite real number, either
+                in the input action or after relative limiting. No joint commands
+                are sent in this case.
         """
         goal_pos = {key.removesuffix(".pos"): val for key, val in action.items() if key.endswith(".pos")}
+        for motor_name, position_deg in goal_pos.items():
+            if motor_name in self.motors:
+                self._validate_finite_position(motor_name, position_deg)
 
         # Cap relative target when too far from the present position.
         states = None
@@ -330,6 +339,9 @@ class RebotB601Follower(Robot):
             if isinstance(relative_limits, dict):
                 relative_limits = {key: relative_limits[key] for key in goal_present_pos}
             goal_pos = ensure_safe_goal_position(goal_present_pos, relative_limits)
+            for motor_name, position_deg in goal_pos.items():
+                if motor_name in self.motors:
+                    self._validate_finite_position(motor_name, position_deg)
 
         sent_pos = {}
         for motor_name, position_deg in goal_pos.items():
@@ -338,8 +350,27 @@ class RebotB601Follower(Robot):
                 sent_pos[motor_name] = self._send_joint(motor_name, position_deg, state)
         return {f"{motor}.pos": val for motor, val in sent_pos.items()}
 
+    @staticmethod
+    def _validate_finite_position(motor_name: str, position_deg: float) -> None:
+        """Reject joint positions that are not finite real numbers.
+
+        Args:
+            motor_name: Name of the joint being validated.
+            position_deg: Target position in degrees.
+
+        Raises:
+            ValueError: The position is boolean, non-real, or non-finite.
+        """
+        if (
+            isinstance(position_deg, bool)
+            or not isinstance(position_deg, Real)
+            or not math.isfinite(position_deg)
+        ):
+            raise ValueError(f"Joint '{motor_name}' requires a finite real position, got {position_deg!r}.")
+
     def _send_joint(self, motor_name: str, position_deg: float, state: Any | None = None) -> float:
         """Send one joint command and return its clipped public position."""
+        self._validate_finite_position(motor_name, position_deg)
         motor = self.motors[motor_name]
 
         # Clip against soft joint limits.
