@@ -45,14 +45,14 @@ from pathlib import Path
 
 
 def _safe_float(v: float | int | None) -> float | None:
-    if v is None:
+    if v is None or isinstance(v, bool):
         return None
     f = float(v)
     return None if not math.isfinite(f) else f
 
 
 def _safe_int(v: float | int | None) -> int | None:
-    if v is None:
+    if v is None or isinstance(v, bool):
         return None
     f = float(v)
     return None if not math.isfinite(f) or not f.is_integer() else int(f)
