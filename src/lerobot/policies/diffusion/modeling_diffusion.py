@@ -89,6 +89,17 @@ class DiffusionPolicy(PreTrainedPolicy):
     def get_optim_params(self) -> dict:
         return self.diffusion.parameters()
 
+    def freeze(self) -> None:
+        """Freeze all parameters and switch to eval mode.
+
+        Used when the policy is a fixed base model that another algorithm steers or
+        fine-tunes around (e.g. DSRL). Frozen parameters keep ``requires_grad=False``
+        and eval mode disables training-time randomness such as random cropping.
+        """
+        for param in self.parameters():
+            param.requires_grad = False
+        self.eval()
+
     def reset(self):
         """Clear observation and action queues. Should be called on `env.reset()`"""
         self._queues = {
@@ -248,6 +259,26 @@ class DiffusionModel(nn.Module):
             self.num_inference_steps = self.noise_scheduler.config.num_train_timesteps
         else:
             self.num_inference_steps = config.num_inference_steps
+
+    def set_noise_scheduler(self, name: str) -> None:
+        """Rebuild the noise scheduler with a different type, preserving its schedule config.
+
+        The U-Net weights are shared across scheduler types, so a checkpoint trained with
+        DDPM can be denoised with DDIM at inference (and vice versa) without retraining.
+        This is used by DSRL to switch to deterministic DDIM denoising, which makes the
+        frozen policy a well-defined map from the injected initial noise to the action.
+        """
+        cfg = self.noise_scheduler.config
+        self.noise_scheduler = _make_noise_scheduler(
+            name,
+            num_train_timesteps=cfg.num_train_timesteps,
+            beta_start=cfg.beta_start,
+            beta_end=cfg.beta_end,
+            beta_schedule=cfg.beta_schedule,
+            clip_sample=cfg.clip_sample,
+            clip_sample_range=cfg.clip_sample_range,
+            prediction_type=cfg.prediction_type,
+        )
 
     # ========= inference  ============
     def conditional_sample(

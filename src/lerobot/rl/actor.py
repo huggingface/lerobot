@@ -282,6 +282,7 @@ def act_with_policy(
     )
 
     transition = reset_and_build_transition(online_env, env_processor, action_processor)
+    algorithm.reset()
 
     # NOTE: For the moment we will solely handle the case of a single environment
     sum_reward_episode = 0
@@ -307,10 +308,10 @@ def act_with_policy(
         with policy_timer:
             normalized_observation = preprocessor.process_observation(observation)
             action = transition_to_policy_action(
-                policy_output_to_transition(policy.select_action(batch=normalized_observation))
+                policy_output_to_transition(algorithm.select_action(batch=normalized_observation))
             )
             # Unnormalize only the continuous part.
-            if cfg.policy.num_discrete_actions is not None:
+            if getattr(cfg.policy, "num_discrete_actions", None) is not None:
                 continuous_action = postprocessor.process_action(action[..., :-1])
                 discrete_action = action[..., -1:].to(
                     device=continuous_action.device, dtype=continuous_action.dtype
@@ -366,7 +367,7 @@ def act_with_policy(
         list_transition_to_send_to_learner.append(
             Transition(
                 state=observation,
-                action=executed_action,
+                action=algorithm.get_transition_action(executed_action),
                 reward=reward,
                 next_state=next_observation,
                 done=done,
@@ -418,6 +419,9 @@ def act_with_policy(
             episode_total_steps = 0
 
             transition = reset_and_build_transition(online_env, env_processor, action_processor)
+            # Clear policy rollout state (e.g. diffusion observation/action queues) so the new
+            # episode is not conditioned on the previous episode's observations.
+            algorithm.reset()
 
         if cfg.env.fps is not None:
             dt_time = time.perf_counter() - start_time
