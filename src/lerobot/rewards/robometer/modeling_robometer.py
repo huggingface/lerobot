@@ -17,7 +17,7 @@
 
 Paper:         https://arxiv.org/abs/2603.02115
 Project:       https://robometer.github.io
-Original code: https://github.com/aliang8/robometer
+Original code: https://github.com/robometer/robometer
 Model:         https://huggingface.co/robometer/Robometer-4B
 
 Robometer is a general-purpose, video-language-input reward model built on
