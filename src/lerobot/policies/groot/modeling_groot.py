@@ -41,7 +41,9 @@ from lerobot.configs import FeatureType, PolicyFeature
 from lerobot.utils.constants import ACTION, OBS_IMAGES
 from lerobot.utils.import_utils import _transformers_available, require_package
 
+from ..checkpoint import SafetensorsCheckpoint
 from ..chunk import ChunkPolicySpec
+from ..common.openpi_checkpoint import load_modules, parameters_on_meta
 from ..pretrained import PreTrainedPolicy, RTCActionSelectKwargs
 from ..utils import get_device_from_parameters
 from .configuration_groot import (
@@ -75,7 +77,7 @@ class GrootPolicy(PreTrainedPolicy):
     def supports_rtc(self) -> bool:
         return True
 
-    def __init__(self, config: GrootConfig, **kwargs):
+    def __init__(self, config: GrootConfig, *, _load_base_weights: bool = True, **kwargs):
         """Initialize Groot policy wrapper."""
         require_package("transformers", extra="groot")
         super().__init__(config)
@@ -83,14 +85,18 @@ class GrootPolicy(PreTrainedPolicy):
         self.config = config
 
         # Initialize GR00T model using ported components
-        self._groot_model = self._create_groot_model()
+        self._groot_model = self._create_groot_model(_load_base_weights)
         self._action_queue_steps = self._resolve_action_queue_steps()
         self._warned_native_relative_rtc_prefix_disabled = False
 
         self.reset()
 
-    def _create_groot_model(self):
+    def _create_groot_model(self, load_weights):
         """Create and initialize the GR00T N1.7 model using the ported components."""
+        base = Path(str(self.config.base_model_path))
+        if base.is_dir() and not all((base / f).is_file() for f in ("config.json", "processor_config.json")):
+            # GR00T would silently take defaults for a missing file, so only a base with weights may lack one.
+            load_weights = True
         model_kwargs = {
             "pretrained_model_name_or_path": self.config.base_model_path,
             "tune_llm": self.config.tune_llm,
@@ -112,6 +118,7 @@ class GrootPolicy(PreTrainedPolicy):
             **model_kwargs,
             tune_vlln=self.config.tune_vlln,
             transformers_loading_kwargs={"trust_remote_code": self.config.trust_remote_code},
+            load_weights=load_weights,
         )
         backbone = getattr(model, "backbone", None)
         qwen_model = getattr(backbone, "model", None)
@@ -240,6 +247,8 @@ class GrootPolicy(PreTrainedPolicy):
                 local_files_only=local_files_only,
                 revision=revision,
                 strict=strict,
+                # A strict load takes every weight from the checkpoint, else the base fills the missing ones.
+                _load_base_weights=not strict,
                 **kwargs,
             )
 
@@ -287,6 +296,48 @@ class GrootPolicy(PreTrainedPolicy):
 
         policy.eval()
         return policy
+
+    @classmethod
+    def load_checkpoint_modules(
+        cls: builtins.type[T],
+        pretrained_name_or_path: str | Path,
+        modules: list[str],
+        *,
+        config: GrootConfig,
+        **hub_kwargs: Any,
+    ) -> T:
+        """Load only the weights of `modules` from a fine-tuned checkpoint.
+
+        For exporting one part of a policy too large for the machine's memory. The policy is built with its
+        parameters on the meta device, then each listed submodule gets its weights, in the dtype and with the
+        `requires_grad` that `from_pretrained` gives them. Every other submodule holding parameters is replaced
+        by None, as `load_modules` says.
+
+        Args:
+            pretrained_name_or_path (`str | Path`):
+                The folder or Hub repo id of a fine-tuned checkpoint.
+            modules (`list[str]`):
+                The names of the submodules to load, like `_groot_model.action_head`.
+            config (`GrootConfig`):
+                The policy's configuration. Its `trust_remote_code` decides if a backbone's custom code runs.
+            hub_kwargs (`dict[str, Any]`, *optional*):
+                Options of `hf_hub_download` for the checkpoint, like `revision` and `cache_dir`.
+
+        Returns:
+            `GrootPolicy`: The policy, in evaluation mode, on `config.device`.
+
+        Raises:
+            ValueError: If `pretrained_name_or_path` is neither a folder nor a valid repo id.
+            OSError: If the checkpoint or the base model's config is not found or cannot be downloaded.
+            AttributeError: If a listed name is not a submodule.
+            RuntimeError: As `load_modules` raises it with `strict=True`, before anything is copied.
+        """
+        with parameters_on_meta():
+            policy = cls(config, _load_base_weights=False)
+        files = cls._resolve_weight_files(str(pretrained_name_or_path), **hub_kwargs)
+        # The tensors still point into the files, so only the chosen weights are read.
+        state_dict = SafetensorsCheckpoint(files).load_state_dict()
+        return load_modules(policy, state_dict, modules, config.device, strict=True)
 
     def get_optim_params(self) -> list[dict[str, Any]]:
         """Isaac-GR00T excludes biases and normalization parameters from weight decay."""

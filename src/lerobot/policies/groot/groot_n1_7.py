@@ -50,12 +50,14 @@ if TYPE_CHECKING or _transformers_available:
         Qwen3VLForConditionalGeneration,
     )
     from transformers.feature_extraction_utils import BatchFeature
+    from transformers.initialization import no_init_weights
 else:
     AutoConfig = None
     AutoModel = None
     PretrainedConfig = object
     PreTrainedModel = object
     BatchFeature = None
+    no_init_weights = None
     Qwen3VLConfig = None
     Qwen3VLForConditionalGeneration = None
 
@@ -181,7 +183,8 @@ class CategorySpecificLinear(nn.Module):
     def __init__(self, num_categories: int, input_dim: int, hidden_dim: int):
         super().__init__()
         self.num_categories = num_categories
-        self.W = nn.Parameter(0.02 * torch.randn(num_categories, input_dim, hidden_dim))
+        self.W = nn.Parameter(torch.empty(num_categories, input_dim, hidden_dim))
+        nn.init.normal_(self.W, std=0.02)
         self.b = nn.Parameter(torch.zeros(num_categories, hidden_dim))
 
     def forward(self, x: torch.Tensor, cat_ids: torch.Tensor) -> torch.Tensor:
@@ -245,8 +248,17 @@ class MultiEmbodimentActionEncoder(nn.Module):
         if timesteps.dim() != 1 or timesteps.shape[0] != batch_size:
             raise ValueError("Expected `timesteps` to have shape (B,).")
         timesteps = timesteps.unsqueeze(1).expand(-1, horizon)
+        return self.encode(actions, self.pos_encoding(timesteps), cat_ids)
+
+    def encode(
+        self, actions: torch.Tensor, time_encoding: torch.Tensor, cat_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """The actions `(B, T, action_dim)` encoded with their sinusoidal time encoding, `(B, T, D)` or `(1, 1, D)`."""
+        # A (B, D) encoding would give step j the time of sample j.
+        if time_encoding.dim() != 3:
+            raise ValueError("Expected `time_encoding` to have shape (B, T, D) or (1, 1, D).")
         action_emb = self.W1(actions, cat_ids)
-        time_emb = self.pos_encoding(timesteps).to(dtype=action_emb.dtype)
+        time_emb = time_encoding.expand(*action_emb.shape[:2], -1).to(dtype=action_emb.dtype)
         x = swish(self.W2(torch.cat([action_emb, time_emb], dim=-1), cat_ids))
         return self.W3(x, cat_ids)
 
@@ -927,28 +939,43 @@ class GR00TN17(PreTrainedModel):
             "trust_remote_code": False
         }
         load_backbone_weights = kwargs.pop("load_backbone_weights", False)
+        load_weights = kwargs.pop("load_weights", True)
         for key in ("cache_dir", "local_files_only", "token"):
             if key in kwargs:
                 transformers_loading_kwargs.setdefault(key, kwargs[key])
 
-        try:
-            local_model_path = snapshot_download(
-                pretrained_model_name_or_path,
-                repo_type="model",
-                revision=kwargs.get("revision"),
-                cache_dir=kwargs.get("cache_dir"),
-                local_files_only=kwargs.get("local_files_only", False),
-                token=kwargs.get("token"),
-            )
-        except (HFValidationError, RepositoryNotFoundError):
-            local_model_path = pretrained_model_name_or_path
+        if load_weights:
+            try:
+                local_model_path = snapshot_download(
+                    pretrained_model_name_or_path,
+                    repo_type="model",
+                    revision=kwargs.get("revision"),
+                    cache_dir=kwargs.get("cache_dir"),
+                    local_files_only=kwargs.get("local_files_only", False),
+                    token=kwargs.get("token"),
+                )
+            except (HFValidationError, RepositoryNotFoundError):
+                local_model_path = pretrained_model_name_or_path
 
-        pretrained_model = super().from_pretrained(
-            local_model_path,
-            transformers_loading_kwargs=transformers_loading_kwargs,
-            load_backbone_weights=load_backbone_weights,
-            **kwargs,
-        )
+            pretrained_model = super().from_pretrained(
+                local_model_path,
+                transformers_loading_kwargs=transformers_loading_kwargs,
+                load_backbone_weights=load_backbone_weights,
+                **kwargs,
+            )
+        else:
+            # The caller loads a checkpoint next, so the weights are neither read nor initialized.
+            config_dict, kwargs = cls.config_class.get_config_dict(pretrained_model_name_or_path, **kwargs)
+            if not config_dict:
+                # The config class would silently take its defaults.
+                raise OSError(f"{pretrained_model_name_or_path} has no config.json.")
+            config = cls.config_class.from_dict(config_dict, **kwargs)
+            with no_init_weights():
+                pretrained_model = cls._from_config(
+                    config,
+                    transformers_loading_kwargs=transformers_loading_kwargs,
+                    load_backbone_weights=False,
+                )
         pretrained_model.backbone.set_trainable_parameters(
             tune_visual=tune_visual,
             tune_llm=tune_llm,
