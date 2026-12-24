@@ -144,6 +144,15 @@ def test_get_feature_stats_axis_1(sample_array):
         np.testing.assert_allclose(result[key], expected[key])
 
 
+@pytest.mark.parametrize("keepdims", [False, True])
+def test_get_feature_stats_integer_axis_1(keepdims):
+    actions = np.array([[0.0, 2.0, 4.0], [4.0, 6.0, 8.0]])
+    stats = get_feature_stats(actions, axis=1, keepdims=keepdims)
+
+    np.testing.assert_allclose(stats["mean"], actions.mean(axis=1, keepdims=keepdims))
+    np.testing.assert_array_equal(stats["count"], [actions.shape[1]])
+
+
 def test_get_feature_stats_no_axis(sample_array):
     expected = {
         "min": np.array(1),
