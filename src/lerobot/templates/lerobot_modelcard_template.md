@@ -71,6 +71,8 @@ NAT VLA is a vision-language-action model built on LFM2-VL that writes robot act
 > This checkpoint is a derivative work of LFM2-VL and is licensed under the [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM2-VL-450M/blob/main/LICENSE), not Apache-2.0. Commercial use is licensed only to organizations with under $10M in annual revenue, and redistributions must include a copy of the license.
 {% elif model_name == "cosmos3_nano" or model_name == "cosmos3_edge" %}
 [Cosmos3](https://research.nvidia.com/labs/cosmos-lab/cosmos3/) is a world action model for robot control, built on NVIDIA's Cosmos 3 omnimodal world models. Its Mixture-of-Transformers backbone jointly predicts the future video frames and the next robot action chunk from camera observations and a language instruction, with flow matching over the Wan2.2 VAE latents and the actions.
+{% elif model_name == "reki" %}
+[REKI](https://arxiv.org/abs/2610.22178) is a 2.2B Vision-Language-Action model from Kyutai that pairs a Qwen3.5-2B vision-language backbone with a flow-matching Diffusion Transformer action expert equipped with per-frame register memory, carrying multi-second episode history across chunks without rerunning historical frames through the VLM.
 {% else %}
 This is a **{{ model_name }}** policy trained with [LeRobot](https://github.com/huggingface/lerobot).
 {% endif %}
@@ -127,7 +129,8 @@ This policy has been trained and pushed to the Hub using [LeRobot](https://githu
   "g05": "g05",
   "nat_vla": "nat_vla",
   "cosmos3_nano": "cosmos3",
-  "cosmos3_edge": "cosmos3"
+  "cosmos3_edge": "cosmos3",
+  "reki": "reki"
 } %}
 {% if policy_docs.get(model_name) %}Learn how to train and run it in the [LeRobot {{ model_name }} guide](https://huggingface.co/docs/lerobot/main/en/{{ policy_docs[model_name] }}), or browse the [full documentation](https://huggingface.co/docs/lerobot/index).
 {% else %}See the [full LeRobot documentation](https://huggingface.co/docs/lerobot/index).
