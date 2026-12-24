@@ -548,7 +548,8 @@ def build_rollout_context(
     logger.info("Policy loaded: type=%s, device=%s", policy_config.type, cfg.device)
 
     torch_compile_active = cfg.use_torch_compile
-    if cfg.use_torch_compile and policy.type not in ("pi0", "pi05"):
+    # These policies read `compile_model` and compile their own inference path.
+    if cfg.use_torch_compile and policy.type not in ("pi0", "pi05", "ora"):
         torch_compile_active = _wrap_predict_action_chunk_with_torch_compile(
             policy,
             backend=cfg.torch_compile_backend,

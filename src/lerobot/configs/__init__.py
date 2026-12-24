@@ -17,6 +17,7 @@ Public API for lerobot configuration types and base config classes.
 """
 
 from . import parser  # registers the draccus codec of torch.dtype
+from .action_tokenizer import ActionTokenizerConfig
 from .dataset import DatasetRecordConfig
 from .default import DatasetConfig, EvalConfig, JobConfig, PeftConfig, TrackioConfig
 from .parallelism import ParallelismConfig, world_size_from_env
@@ -67,6 +68,7 @@ __all__ = [
     "RTCAttentionSchedule",
     "StreamingSamplingStrategy",
     # Config classes
+    "ActionTokenizerConfig",
     "DatasetRecordConfig",
     "DatasetConfig",
     "EvalConfig",

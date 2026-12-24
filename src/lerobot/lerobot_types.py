@@ -66,7 +66,7 @@ class PolicyPrediction(TypedDict, total=False):
 
     # Predicted future observation, by observation key ("observation.images.top" -> [B, C, H, W]).
     observation: dict[str, torch.Tensor]
-    # Predicted language, by annotation style ("subtask", "plan", "memory"), one string per env.
+    # Predicted language, by annotation style ("subtask", "plan", "memory", "cot"), one string per env.
     language: dict[str, list[str]]
     # Boxes, by the observation image key they are drawn on, one answer per env.
     boxes: dict[str, list[BboxAnswer]]
