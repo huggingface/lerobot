@@ -5,7 +5,8 @@ two consecutive decisions, cameras that did not move are not re-encoded, and a p
 are all unchanged is not rebuilt.
 
 **Note**: this is not a policy. It is an opt-in wrapper around one, and it is off unless you ask
-for it. User guide, measured numbers and threshold calibration: **[docs/source/kv_reuse.mdx](../../../../docs/source/kv_reuse.mdx)**.
+for it. User guide, measured numbers, threshold calibration and the roadmap for the other VLA
+families: **[docs/source/kv_reuse.mdx](../../../../docs/source/kv_reuse.mdx)**. Supported today: π₀.₅.
 
 ```python
 from lerobot.policies.kv_reuse import KVReuseConfig, KVReusePolicy

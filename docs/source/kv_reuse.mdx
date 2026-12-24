@@ -9,7 +9,8 @@ prefix whose every input is unchanged is replayed instead of rebuilt.
 It is an inference-time wrapper, not a policy, and it is **off unless you ask for it**. It changes
 nothing about training, checkpoints or the processor pipeline.
 
-Currently supported: [π₀.₅](./pi05). Other policies need an adapter — see
+Currently supported: [π₀.₅](./pi05). The other VLA families and the order they are planned in are
+in [Supported policies and roadmap](#supported-policies-and-roadmap); adding one is described in
 [Supporting another policy](#supporting-another-policy).
 
 ## Quick start
@@ -194,10 +195,38 @@ like the last one, which is exactly what reuse was asked to assume.
 - A camera dropping out or changing resolution mid-episode is treated as a change, never as a reuse
   hit. A change in camera _order_ is refused outright, since cached tokens are positional.
 
+## Supported policies and roadmap
+
+The reuse machinery is policy-agnostic; what each policy needs is an adapter and a bit-identity
+test against its own unmodified forward pass. Status by family:
+
+| Family                                               | Policies                                                                 | Status                 |
+| ---------------------------------------------------- | ------------------------------------------------------------------------ | ---------------------- |
+| PaliGemma / SmolVLM prefix + flow-matching expert    | π₀.₅                                                                     | **supported**          |
+|                                                      | π₀, SmolVLA                                                              | planned, this PR       |
+| Qwen-VL backbone + action head                       | WALL-OSS, WALL-X, EO-1, LingBot-VLA v2, GR00T, Cosmos3, VLA-JEPA, LaWAM  | one adapter in this PR |
+| Florence-2 / InternVL / Molmo backbone + action head | X-VLA, Evo-1, MolmoAct2                                                  | follow-up              |
+| Gemma 3 / Qwen3.5 backbone + action head             | DM05, G0.5                                                               | follow-up              |
+| Autoregressive action decoders                       | π₀-FAST, NAT-VLA                                                         | follow-up              |
+| Video-input and reasoning-first models               | multi-frame inputs; text or chain-of-thought generated before the action | separate design PR     |
+
+The plan, in order:
+
+1. **This PR:** generalise the adapter protocol (comparison frames separate from tower inputs,
+   non-integer prefix inputs, per-camera token counts) and ship adapters for π₀.₅, SmolVLA and one
+   Qwen-VL policy, each pinned by a bit-identity test.
+2. **Follow-up per family:** the remaining Qwen-VL policies; the Florence-2, InternVL and Molmo
+   group; the Gemma 3 and Qwen3.5 group; the autoregressive decoders π₀-FAST and NAT-VLA.
+3. **Separate design PR:** video-input models, where a frame is no longer the unit of reuse, and
+   reasoning models that generate text before acting, where the generated tokens join the prefix.
+
+Video-action world models (LingBot-VA, FLUX 3, Praxis, FastWAM, Long-WAM) denoise video latents
+jointly with actions and have no vision tower and prefix to split, so they are out of scope.
+
 ## Supporting another policy
 
 Write a [`KVReuseAdapter`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/policies/kv_reuse/adapter.py)
-— six methods that express the policy's own call graph in stages — and register it:
+— the policy's own call graph in stages, plus its noise draw — and register it:
 
 ```python
 from lerobot.policies.kv_reuse import register_kv_reuse_adapter
