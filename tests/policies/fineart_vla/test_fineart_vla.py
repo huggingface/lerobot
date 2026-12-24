@@ -40,6 +40,7 @@ from lerobot.policies import (  # noqa: E402
 from lerobot.policies.fineart_vla.modeling_fineart_vla import (  # noqa: E402
     FineARTVLAPolicy,
     _get_loc_tokenizer,
+    _reduce_flow_loss,
 )
 from lerobot.policies.fineart_vla.processor_fineart_vla import (  # noqa: E402
     _loc_token,
@@ -360,3 +361,28 @@ def test_loader_converts_only_pi05_format_checkpoints(tmp_path, native, sharded)
     assert policy.converted is not native
     torch.testing.assert_close(policy.model.weight, source.weight)
     torch.testing.assert_close(policy.model.bias, source.bias)
+
+
+@pytest.mark.parametrize("flow_draws", [None, 3])
+def test_flow_loss_leaves_padded_actions_out(flow_draws):
+    """Steps past the episode end (`action_is_pad`) and samples not routed to actions are left out of the
+    flow loss, averaged as PI0.5 does (over the batch, or per sample for "none"), also when
+    `flow_num_repeats` flow draws share one chunk."""
+    torch.manual_seed(0)
+    shape = (3, 5, 4) if flow_draws is None else (3, flow_draws, 5, 4)
+    flow_per_dim = torch.rand(shape)
+    is_pad = torch.zeros(3, 5, dtype=torch.bool)
+    is_pad[0, 3:] = True
+    predict_actions = torch.tensor([True, True, False])
+
+    valid_entries = [flow_per_dim[b][..., ~is_pad[b], :] for b in range(2)]
+    torch.testing.assert_close(
+        _reduce_flow_loss(flow_per_dim, is_pad, predict_actions, "mean"),
+        torch.cat([v.flatten() for v in valid_entries]).mean(),
+    )
+    torch.testing.assert_close(
+        _reduce_flow_loss(flow_per_dim, is_pad, predict_actions, "none"),
+        torch.stack([v.mean() for v in valid_entries] + [torch.tensor(0.0)]),
+    )
+    # Without padding or routing, the plain mean as before.
+    torch.testing.assert_close(_reduce_flow_loss(flow_per_dim, None, None, "mean"), flow_per_dim.mean())
