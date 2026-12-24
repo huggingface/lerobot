@@ -300,7 +300,8 @@ class Rotation:
         """Convert ``(N, 3)`` extrinsic x-y-z Euler angles to ``(N, 4)`` xyzw quaternions.
 
         The rotation is ``Rz(yaw) @ Ry(pitch) @ Rx(roll)``. The operations are those of
-        ``Rotation.from_euler("xyz", rpy)``, so the result has the same bits.
+        ``Rotation.from_euler("xyz", rpy)``, so the result has the same bits as a scipy built without
+        fused multiply-adds.
         """
         e = np.asarray(rpy, dtype=np.float64).reshape(-1, 3)
         q = np.zeros((e.shape[0], 4))
@@ -350,7 +351,8 @@ class Rotation:
         """Convert ``(..., 4)`` xyzw quaternions to ``(..., 3, 3)`` float64 matrices.
 
         The quaternion is normalized first. The operations are those of
-        ``Rotation.from_quat(q).as_matrix()``, so the result has the same bits.
+        ``Rotation.from_quat(q).as_matrix()``, so the result has the same bits as a scipy built without
+        fused multiply-adds.
         """
         return Rotation._quat_xyzw_matrix(Rotation._unit_quat_xyzw(q))
 
@@ -359,8 +361,8 @@ class Rotation:
         """Convert ``(..., 3, 3)`` rotation matrices to ``(..., 4)`` xyzw quaternions.
 
         The operations are those of ``Rotation.from_matrix(m).as_quat()`` (the largest-component
-        branch, then an exact normalization), so the result has the same bits. The sign is not made
-        canonical.
+        branch, then an exact normalization), so the result has the same bits as a scipy built without
+        fused multiply-adds. The sign is not made canonical.
         """
         m = np.asarray(m, dtype=np.float64)
         flat = m.reshape(-1, 3, 3)
