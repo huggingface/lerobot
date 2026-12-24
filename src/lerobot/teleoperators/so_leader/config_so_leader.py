@@ -35,6 +35,9 @@ class SOLeaderConfig:
     # happen on failure, so the steady-state read cost is unchanged.
     num_read_retries: int = 2
 
+    # Measure both physical wrist stops during hand calibration.
+    calibrate_wrist_roll: bool = False
+
 
 @TeleoperatorConfig.register_subclass("so101_leader")
 @TeleoperatorConfig.register_subclass("so100_leader")

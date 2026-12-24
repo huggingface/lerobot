@@ -78,6 +78,19 @@ def follower(tmp_path):
             robot.disconnect()
 
 
+@pytest.mark.parametrize("measure", [False, True])
+def test_wrist_roll_calibration_is_opt_in(follower, measure):
+    assert not follower.config.calibrate_wrist_roll
+    follower.config.calibrate_wrist_roll = measure
+    follower.bus.calibrate.return_value = {}
+    follower.calibrate()
+    follower.bus.calibrate.assert_called_once_with(
+        "position",
+        full_turn_motors=[] if measure else ["wrist_roll"],
+        centered_motors=["wrist_roll"] if measure else [],
+    )
+
+
 def test_connect_disconnect(follower):
     assert not follower.is_connected
 
