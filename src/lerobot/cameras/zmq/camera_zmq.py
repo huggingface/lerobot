@@ -26,6 +26,7 @@ following format:
 import base64
 import json
 import logging
+import math
 import time
 from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Any
@@ -46,7 +47,7 @@ from lerobot.utils.errors import DeviceNotConnectedError
 
 from ..camera import Camera
 from ..configs import ColorMode
-from .configuration_zmq import ZMQCameraConfig
+from .configuration_zmq import DEFAULT_CAMERA_NAME, ZMQCameraConfig
 
 logger = logging.getLogger(__name__)
 
@@ -183,26 +184,25 @@ class ZMQCamera(Camera):
         if not self.is_connected or self.socket is None:
             raise DeviceNotConnectedError(f"{self} is not connected.")
 
-        try:
-            message = self.socket.recv_string()
-        except zmq.Again as e:
-            raise TimeoutError(f"{self} timeout after {self.timeout_ms}ms") from e
+        # The server publishes only cameras with fresh frames. Other streams must
+        # neither stand in for the requested camera nor restart its timeout.
+        deadline = time.monotonic() + self.timeout_ms / 1000
+        while True:
+            remaining_ms = math.ceil((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0 or not self.socket.poll(remaining_ms, zmq.POLLIN):
+                raise TimeoutError(f"{self} timeout after {self.timeout_ms}ms")
 
-        # Decode JSON message
-        data = json.loads(message)
+            data = json.loads(self.socket.recv_string())
+            if "images" not in data:
+                raise RuntimeError(f"{self} invalid message: missing 'images' key")
 
-        if "images" not in data:
-            raise RuntimeError(f"{self} invalid message: missing 'images' key")
-
-        images = data["images"]
-
-        # Get image by camera name or first available
-        if self.camera_name in images:
-            img_b64 = images[self.camera_name]
-        elif images:
-            img_b64 = next(iter(images.values()))
-        else:
-            raise RuntimeError(f"{self} no images in message")
+            images = data["images"]
+            if self.camera_name in images:
+                img_b64 = images[self.camera_name]
+                break
+            if self.camera_name == DEFAULT_CAMERA_NAME and images:
+                img_b64 = next(iter(images.values()))
+                break
 
         # Decode base64 JPEG
         img_bytes = base64.b64decode(img_b64)
