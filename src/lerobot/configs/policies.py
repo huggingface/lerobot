@@ -242,13 +242,21 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
                 f"Available policy types: {cls.get_known_choices()}"
             ) from e
 
+        # delete=False so Windows can reopen the file after this handle closes.
+        # draccus only needs the path, so remove the file once parsing finishes.
         with tempfile.NamedTemporaryFile("w+", delete=False, suffix=".json") as f:
             json.dump(config, f)
             config_file = f.name
 
-        cli_overrides = policy_kwargs.pop("cli_overrides", [])
-        with draccus.config_type("json"):
-            config = draccus.parse(config_cls, config_file, args=cli_overrides)
+        try:
+            cli_overrides = policy_kwargs.pop("cli_overrides", [])
+            with draccus.config_type("json"):
+                config = draccus.parse(config_cls, config_file, args=cli_overrides)
+        finally:
+            try:
+                os.unlink(config_file)
+            except OSError as exc:
+                logger.warning("Failed to remove temporary policy config %s: %s", config_file, exc)
 
         # The serialized config.json does not carry the source path, so parsing
         # yields pretrained_path=None. Backfill it: downstream code (e.g.
