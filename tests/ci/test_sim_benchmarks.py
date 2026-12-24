@@ -41,6 +41,15 @@ def test_missing_metrics_fail(tmp_path):
     assert _parse_metrics(tmp_path).returncode == 1
 
 
+@pytest.mark.parametrize("key", ["aggregated", "overall"])
+def test_non_object_summary_still_writes_metrics(tmp_path, key):
+    (tmp_path / "eval_info.json").write_text(json.dumps({key: None}))
+    assert _parse_metrics(tmp_path).returncode == 1
+    metrics = json.loads((tmp_path / "metrics.json").read_text())
+    assert metrics["pc_success"] is None
+    assert metrics["n_episodes"] is None
+
+
 @pytest.mark.parametrize(
     "metrics,expected",
     [
