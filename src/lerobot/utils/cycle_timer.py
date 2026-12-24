@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
+import math
 import time
 from collections.abc import Callable, Iterator
 
@@ -208,8 +209,8 @@ class CycleTimer:
         records_data: bool = True,
         report: Callable[[str], None] | None = None,
     ) -> None:
-        if fps <= 0:
-            raise ValueError(f"fps must be > 0, got {fps}")
+        if not math.isfinite(fps) or fps <= 0:
+            raise ValueError(f"fps must be finite and > 0, got {fps}")
         if multiplier < 1:
             raise ValueError(f"multiplier must be >= 1, got {multiplier}")
         self.fps = fps
