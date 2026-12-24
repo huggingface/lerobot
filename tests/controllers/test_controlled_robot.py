@@ -22,6 +22,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -247,6 +248,61 @@ class TestFreshSession:
 
         assert controller.wait_steps() == TOKEN
 
+    def test_action_during_homing_is_rejected_immediately(
+        self, connected: Callable[[Controller], ControlledRobot], driver: FakeDriver
+    ) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        action = {"remote.ly": 0.75, "elbow.q": 0.9}
+
+        def home(**kwargs: Any) -> None:
+            with pytest.raises(RuntimeError, match="Reset in progress"):
+                pool.submit(robot.send_action, action).result(timeout=WAIT_S)
+            with pytest.raises(RuntimeError, match="Reset in progress"):
+                robot.send_action(action)  # A driver callback can reenter the control lock.
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(driver, "reset", side_effect=home):
+            robot.reset()
+
+        assert "direct" not in driver.kinds()
+        assert controller.wait_steps() == {}
+        fresh = {"remote.ly": 0.25, "elbow.q": 0.4}
+        assert robot.send_action(fresh) == fresh
+        assert ("direct", {"elbow.q": 0.4}) in driver.packets
+        assert controller.wait_steps() == {"remote.ly": 0.25}
+
+    @pytest.mark.parametrize("reconnect", [False, True], ids=["reset", "reconnect"])
+    def test_action_waiting_for_the_lock_cannot_cross_a_reset_or_reconnect(
+        self, connected: Callable[[Controller], ControlledRobot], driver: FakeDriver, reconnect: bool
+    ) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        sender = threading.current_thread()
+        lock = driver.control_lock
+
+        def restart() -> None:
+            if reconnect:
+                robot.disconnect()
+                robot.connect()
+            else:
+                robot.reset()
+
+        def control_lock(_: FakeDriver) -> threading.RLock:
+            # Let the other thread finish the reset before the sender acquires the lock.
+            if threading.current_thread() is sender:
+                pool.submit(restart).result(timeout=WAIT_S)
+            return lock
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            patch.object(FakeDriver, "control_lock", property(control_lock)),
+            pytest.raises(RuntimeError, match="reset or reconnected"),
+        ):
+            robot.send_action({"remote.ly": 0.75, "elbow.q": 0.9})
+
+        assert "direct" not in driver.kinds()
+        assert controller.wait_steps() == {}
+
 
 class TestShutdown:
     def test_stop_is_the_last_packet_when_inference_outlives_disconnect(self, driver: FakeDriver) -> None:
@@ -453,6 +509,11 @@ class TestControllerFailure:
         with pytest.raises(RuntimeError, match="Controller stopped") as later:
             robot.get_observation()
         assert later.value.__cause__ is error.value
+
+        robot.disconnect()
+        robot.connect()
+        robot.send_action({"remote.ly": 0.25})
+        assert controller.wait_steps() == {"remote.ly": 0.25}
 
     def test_session_after_a_failure_starts_clean(self, connected: Any) -> None:
         controller = JoystickController()

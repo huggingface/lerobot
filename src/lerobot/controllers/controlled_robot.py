@@ -194,9 +194,9 @@ class ControlledRobot(Robot):
         self._clock = clock
         # What the controller reports as its state (SONIC's token), as of the last published step.
         self._controller_state: dict[str, float] = controller.observation_state()
-        # Counts the times the joints changed hands (connect, reset, failure, disconnect). A step
-        # computed under an older count is dropped instead of published.
+        # Steps and actions are valid only in the generation in which they started.
         self._generation = 0
+        self._resetting = False
         # True from connect() to disconnect(): commands are only accepted in between.
         self._session_open = False
         self._controller_error: BaseException | None = None
@@ -441,8 +441,8 @@ class ControlledRobot(Robot):
             generation = self._generation
             command, expires_at = self._command_in_force()
         with self._stepping:
-            if generation != self._generation:
-                # reset() got in first: the controller it just cleared must not see the old command.
+            if self._resetting or generation != self._generation:
+                # Reset started or finished while this step was waiting.
                 return False
             state = self.robot.read_state()
             if state is None:
@@ -526,9 +526,21 @@ class ControlledRobot(Robot):
 
         Returns:
             The command as accepted, with the direct targets as the robot applied them.
+
+        Raises:
+            DeviceNotConnectedError: If the robot is disconnected.
+            RuntimeError: If the session has failed, a reset is in progress, or the robot was reset
+                or reconnected while the action waited for the lock.
         """
+        # Read the generation first so a reset that finishes before the flag check is still detected.
+        generation = self._generation
+        if self._resetting:
+            self._raise_if_failed()
+            raise RuntimeError("Reset in progress. Send a new action after reset() returns.")
         with self.robot.control_lock:
             self._require_session()
+            if generation != self._generation:
+                raise RuntimeError("Robot was reset or reconnected. Send a new action.")
             command, direct = self._split(action)
             with self._stop_on_failure():
                 accepted = self.robot.send_action(direct) if direct else {}
@@ -540,10 +552,9 @@ class ControlledRobot(Robot):
     def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
         """Move to the controller's home pose (or `default_positions`), then start over from its neutral command.
 
-        A step in flight is invalidated, then waited for, before anything moves: the controller is
-        never cleared while it computes, and what it computed before the reset is not published after
-        it. The last command and the controller's history are both dropped, so the next tick runs the
-        neutral command.
+        Wait for any step in progress and discard its result before moving to the home pose.
+        Clear the last command and controller history so the next step uses the neutral command.
+        Actions submitted during the reset are rejected.
 
         Raises:
             RuntimeError: When the step in flight does not return within `step_timeout_s`. The robot is
@@ -554,9 +565,9 @@ class ControlledRobot(Robot):
         with self.robot.control_lock:
             self._require_session()
             with self._stop_on_failure():
-                self._generation += 1
                 acquired = False
                 try:
+                    self._resetting = True
                     acquired = self._stepping.acquire(timeout=self._step_timeout_s)
                     if not acquired:
                         message = f"Controller step still running after {self._step_timeout_s} s"
@@ -567,6 +578,9 @@ class ControlledRobot(Robot):
                     self.controller.reset()
                     self._controller_state = self.controller.observation_state()
                 finally:
+                    # Invalidate queued steps and actions before releasing either lock.
+                    self._generation += 1
+                    self._resetting = False
                     if acquired:
                         self._stepping.release()
 

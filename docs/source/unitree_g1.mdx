@@ -475,6 +475,8 @@ writes them to the motors.
 
 `robot.reset()` repeats steps 2 and 3 while the thread waits. If a step is still running when `reset()` is called, its result is discarded.
 
+During `reset()`, `send_action()` raises `RuntimeError` immediately. A reset or reconnect also invalidates actions waiting for the control lock. LeRobot discards the entire action, including direct arm targets. Send a new action once the reset or reconnect finishes.
+
 `robot.disconnect()` ends the session before anything else. A step still in inference, or an action still waiting to be sent, can no longer reach the motors. The controller thread is then stopped, and the physical G1 publishes its final command with zero gains and zero torque, which is always the last packet of the session. The robot goes limp at that point, so support it before you disconnect.
 
 `connect()` and `disconnect()` can be called again safely:
