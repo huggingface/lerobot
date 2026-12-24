@@ -37,9 +37,10 @@ import PIL.Image
 import torch
 
 from lerobot.configs import RGBEncoderConfig
-from lerobot.datasets import decode_video_frames, reencode_video
+from lerobot.datasets import reencode_video
 
 from .reader import EpisodeRecord, snap_to_frame
+from .storage import AnnotationStorage, make_annotation_storage
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,7 @@ class VideoFrameProvider:
     _meta: Any = field(default=None, init=False, repr=False)
     _cache: dict = field(default_factory=dict, init=False, repr=False)
     _camera_keys: list[str] = field(default_factory=list, init=False, repr=False)
+    _storage: AnnotationStorage = field(init=False, repr=False)
     # Pipeline runs the three module phases under a ThreadPoolExecutor (see
     # ``ExecutorConfig.episode_parallelism``); guard the dict cache and the
     # one-shot warn flag against concurrent updates from worker threads.
@@ -159,6 +161,7 @@ class VideoFrameProvider:
         from lerobot.datasets import LeRobotDatasetMetadata  # noqa: PLC0415
 
         self._meta = LeRobotDatasetMetadata(repo_id="local", root=self.root)
+        self._storage = make_annotation_storage(self.root)
         # Only ``video_keys`` are decodable here: the clip/decode paths read
         # ``videos/<key>/from_timestamp`` from episode metadata, which exists
         # only for video-stored cameras. Image-stored cameras (also in
@@ -281,7 +284,7 @@ class VideoFrameProvider:
         encoder = RGBEncoderConfig(vcodec="h264", pix_fmt="yuv420p", g=None, crf=23, preset="ultrafast")
         try:
             reencode_video(
-                src,
+                self._storage.open_video(self._meta, record.episode_index, self.camera_key),
                 out_path,
                 video_encoder=encoder,
                 overwrite=True,
@@ -316,8 +319,8 @@ class VideoFrameProvider:
             # wall time (VLM calls dominate), so the contention is cheap.
             with self._decode_lock:
                 # Stacked ``(N, C, H, W)`` uint8 tensor; one row per timestamp.
-                decoded = decode_video_frames(
-                    video_path, shifted, self.tolerance_s, backend=self.video_backend, return_uint8=True
+                decoded = self._storage.decode_frames(
+                    self._meta, episode_index, camera_key, shifted, self.tolerance_s, self.video_backend
                 )
             return list(decoded)
         except Exception as exc:
