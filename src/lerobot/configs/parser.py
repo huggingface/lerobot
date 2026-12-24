@@ -136,22 +136,24 @@ def parse_arg(arg_name: str, args: Sequence[str] | None = None) -> str | None:
 def parse_plugin_args(plugin_arg_suffix: str, args: Sequence[str]) -> dict[str, str]:
     """Parse plugin-related arguments from command-line arguments.
 
-    This function extracts arguments from command-line arguments that match a specified suffix pattern.
-    It accepts arguments in the formats '--key=value' and '--key value' and returns them as a dictionary.
+    Keys must equal `plugin_arg_suffix` or end with `.` followed by that suffix.
+    Both `--key=value` and `--key value` formats are supported.
 
     Args:
-        plugin_arg_suffix (str): The suffix to identify plugin-related arguments.
-        cli_args (Sequence[str]): A sequence of command-line arguments to parse.
+        plugin_arg_suffix (`str`):
+            The suffix identifying plugin-related arguments.
+        args (`Sequence[str]`):
+            Command-line arguments to parse.
 
     Returns:
-        dict: A dictionary containing the parsed plugin arguments where:
-            - Keys are the argument names (with '--' prefix removed if present)
-            - Values are the corresponding argument values
+        `dict[str, str]`: Matching argument names without the `--` prefix, mapped to their values.
 
     Example:
+        ```python
         >>> args = ["--env.discover_packages_path=my_package", "--other_arg=value"]
         >>> parse_plugin_args("discover_packages_path", args)
         {'env.discover_packages_path': 'my_package'}
+        ```
     """
     plugin_args = {}
     for index, arg in enumerate(args):
@@ -159,7 +161,7 @@ def parse_plugin_args(plugin_arg_suffix: str, args: Sequence[str]) -> dict[str, 
             continue
 
         key, separator, value = arg[2:].partition("=")
-        if plugin_arg_suffix not in key:
+        if key != plugin_arg_suffix and not key.endswith(f".{plugin_arg_suffix}"):
             continue
         if not separator:
             if index + 1 >= len(args) or args[index + 1].startswith("--"):
