@@ -388,6 +388,22 @@ def test_training_parameter_and_optimizer_precision(config, tmp_path, device, mo
             torch.testing.assert_close(parameter, before[name], atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS not available")
+@pytest.mark.parametrize("shape", [(2, 4, 3), (2, 3, 4, 2, 2)])
+def test_flow_loss_matches_cpu_on_mps(config, shape):
+    policy = LongWAMPolicy(config)
+    prediction = torch.ones(shape)
+    target = torch.zeros_like(prediction)
+    padding = torch.tensor([[False, False, True, True], [True, True, True, True]])
+    time = torch.tensor([340.0, 820.0])
+
+    expected = policy._flow_loss(prediction, target, padding, time)
+    actual = policy._flow_loss(prediction.to("mps"), target.to("mps"), padding.to("mps"), time.to("mps"))
+
+    torch.testing.assert_close(actual.cpu(), expected)
+    assert actual[1].item() == 0.0
+
+
 @pytest.mark.parametrize("mode", ["idm", "cod"])
 def test_history_eviction_and_padding(config, mode):
     config.denoising, config.imagine_sigma = mode, 0 if mode == "cod" else 0.9
