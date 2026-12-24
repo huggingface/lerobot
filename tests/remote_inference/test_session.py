@@ -360,3 +360,48 @@ def test_commands_queued_behind_a_failed_reset_do_not_reenter_policy(worker, mon
         assert_error(future.result(2), ErrorCode.EXECUTION)
     assert resets == [True]
     assert worker.session_id == session
+
+
+def test_seed_restarts_action_sequence_on_full_reset_but_not_invalidation():
+    import torch
+
+    class StochasticPolicy(ConformingPolicy):
+        def predict_action_chunk(self, batch, **kwargs):
+            return torch.rand(1, 8, 3)
+
+    instance = SessionWorker(
+        runner_for(StochasticPolicy(tiny_config())),
+        deployment="test",
+        artifact_identity="artifact",
+        semantics="test-radians",
+        seed=42,
+    )
+    try:
+        session = admit_session(instance)
+
+        def predict(generation):
+            response = instance.submit(action_request(instance, session, generation)).result(2)
+            assert response.message_type is MessageType.ACTION
+            return response.body["canonical_actions"]
+
+        first = predict(0)
+        second = predict(0)
+        assert not torch.equal(first, second)
+        assert (
+            instance.submit(control_request(instance, session, 1, "reset")).result(2).message_type
+            is MessageType.ACK
+        )
+        torch.testing.assert_close(predict(1), first, rtol=0, atol=0)
+        assert (
+            instance.submit(control_request(instance, session, 2, "invalidate")).result(2).message_type
+            is MessageType.ACK
+        )
+        torch.testing.assert_close(predict(2), second, rtol=0, atol=0)
+        assert (
+            instance.submit(control_request(instance, session, 2, "close")).result(2).message_type
+            is MessageType.ACK
+        )
+        session = admit_session(instance)
+        torch.testing.assert_close(predict(0), first, rtol=0, atol=0)
+    finally:
+        instance.close()
