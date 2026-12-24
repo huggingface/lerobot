@@ -21,9 +21,10 @@ reaches the motors rather than on the wrapper's internals. No hardware, SDK or c
 import math
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -405,6 +406,53 @@ class TestControllerFailure:
             robot.send_action({"elbow.q": 0.3})
         assert err.value.__cause__ is controller.failure
         assert "direct" not in robot.robot.kinds()
+
+    def test_failed_direct_write_discards_the_pending_step(
+        self, connected: Callable[[Controller], ControlledRobot], driver: FakeDriver
+    ) -> None:
+        controller = JoystickController()
+        controller.gate.clear()
+        robot = connected(controller)
+        try:
+            assert controller.entered.wait(WAIT_S)
+            with (
+                patch.object(driver, "send_action", side_effect=OSError("write failed")),
+                pytest.raises(OSError, match="write failed") as error,
+            ):
+                robot.send_action({"elbow.q": 0.3})
+        finally:
+            controller.gate.set()
+
+        wait_for_controller_threads_to_exit()
+        assert driver.kinds() == ["stop"]
+        with pytest.raises(RuntimeError, match="Controller stopped") as later:
+            robot.send_action({"remote.ly": 0.1})
+        assert later.value.__cause__ is error.value
+
+    @pytest.mark.parametrize(
+        ("component", "failure"),
+        [("driver", OSError), ("driver", KeyboardInterrupt), ("controller", ValueError)],
+    )
+    def test_failed_reset_stops_the_session(
+        self,
+        connected: Callable[[Controller], ControlledRobot],
+        driver: FakeDriver,
+        component: str,
+        failure: type[BaseException],
+    ) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        robot.send_action({"remote.ly": 0.75})
+        controller.wait_steps()
+        target = driver if component == "driver" else controller
+        with patch.object(target, "reset", side_effect=failure), pytest.raises(failure) as error:
+            robot.reset()
+
+        wait_for_controller_threads_to_exit()
+        assert driver.kinds()[-1] == "stop"
+        with pytest.raises(RuntimeError, match="Controller stopped") as later:
+            robot.get_observation()
+        assert later.value.__cause__ is error.value
 
     def test_session_after_a_failure_starts_clean(self, connected: Any) -> None:
         controller = JoystickController()

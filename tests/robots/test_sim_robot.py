@@ -239,6 +239,7 @@ def test_sim_robot_records_the_body_its_env_declares(sim_server, tmp_path):
 @pytest.mark.dataset
 def test_sim_robot_records_scalar_state_actions_and_rgb(tmp_path):
     pytest.importorskip("datasets", reason="lerobot.rollout imports the dataset integration")
+    from lerobot.common.robot_features import aggregate_recording_features
     from lerobot.configs.dataset import DatasetRecordConfig
     from lerobot.datasets import LeRobotDataset
     from lerobot.rollout import context
@@ -250,8 +251,9 @@ def test_sim_robot_records_scalar_state_actions_and_rgb(tmp_path):
     try:
         robot.connect()
         processors = context._resolve_robot_processors(None, None, None)
-        features = context._aggregate_rollout_features(
-            processors,
+        features = aggregate_recording_features(
+            processors.teleop_action_processor,
+            processors.robot_observation_processor,
             robot.action_features,
             robot.observation_features,
             use_videos=False,

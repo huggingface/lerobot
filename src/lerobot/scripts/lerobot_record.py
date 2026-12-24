@@ -99,12 +99,11 @@ from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
 from lerobot.cameras.zmq import ZMQCameraConfig  # noqa: F401
 from lerobot.common.control_utils import sanity_check_dataset_robot_compatibility
+from lerobot.common.robot_features import aggregate_recording_features, controlled_action_layouts
 from lerobot.configs import DatasetRecordConfig, parser
 from lerobot.datasets import (
     LeRobotDataset,
     VideoEncodingManager,
-    aggregate_pipeline_dataset_features,
-    create_initial_features,
     safe_stop_image_writer,
 )
 from lerobot.processor import (
@@ -160,7 +159,7 @@ from lerobot.teleoperators import (  # noqa: F401
 )
 from lerobot.utils.constants import ACTION, OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
-from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts
+from lerobot.utils.feature_utils import build_dataset_frame
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.keyboard_input import init_keyboard_listener
 from lerobot.utils.utils import init_logging, log_say
@@ -395,19 +394,14 @@ def record(
 
     teleop_action_processor = make_default_teleop_action_processor(teleop, robot, teleop_action_processor)
 
-    dataset_features = combine_feature_dicts(
-        aggregate_pipeline_dataset_features(
-            pipeline=teleop_action_processor,
-            initial_features=create_initial_features(
-                action=robot.action_features
-            ),  # TODO(steven, pepijn): in future this should be come from teleop or policy
-            use_videos=cfg.dataset.video,
-        ),
-        aggregate_pipeline_dataset_features(
-            pipeline=robot_observation_processor,
-            initial_features=create_initial_features(observation=robot.observation_features),
-            use_videos=cfg.dataset.video,
-        ),
+    dataset_features = aggregate_recording_features(
+        teleop_action_processor,
+        robot_observation_processor,
+        robot.action_features,
+        robot.observation_features,
+        teleop=teleop,
+        action_layouts=controlled_action_layouts(robot),
+        use_videos=cfg.dataset.video,
     )
 
     dataset = None

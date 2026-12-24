@@ -18,7 +18,8 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import cached_property
 from typing import Any, Protocol, runtime_checkable
 
@@ -122,14 +123,16 @@ class ControlledRobot(Robot):
       direct joint target never extends a walking command. A step whose command ran out while it was
       computing is not published.
     - Lost feedback. A step is neither computed on nor published from a state older than the
-      controller's `feedback_timeout_s`. The session fails: the robot's `stop()` is published, and
-      nothing after it.
+      controller's `feedback_timeout_s`. The session fails and the wrapper calls `robot.stop()`.
     - Controller failure. An exception in a step, or targets that are nonfinite or incomplete, fail
       the session the same way, before any of that step's targets is written.
+    - Direct write or reset failure. The wrapper requests a stop and propagates the error.
+      A reset that times out waiting for a step raises `RuntimeError` from `TimeoutError`.
     - Invalid input. `send_action` rejects unknown keys and values that are not finite numbers, as a
       whole: the last valid command and its deadline stay as they were.
 
-    A failed session stays failed: every call raises the original error until `disconnect()`.
+    After a session failure, commands and observations raise `RuntimeError` with the original error
+    as the cause until `disconnect()`.
 
     The wrapper holds no robot state of its own: name, id, calibration and any attribute this class does
     not define (cameras, embodiment, ...) resolve to the robot's, so calibrating through the wrapper is
@@ -196,7 +199,7 @@ class ControlledRobot(Robot):
         self._generation = 0
         # True from connect() to disconnect(): commands are only accepted in between.
         self._session_open = False
-        self._controller_error: Exception | None = None
+        self._controller_error: BaseException | None = None
         self._step_timeout_s = step_timeout_s
         # Held while the controller computes, so reset() can wait for a step in flight.
         self._stepping = threading.Lock()
@@ -383,7 +386,7 @@ class ControlledRobot(Robot):
         if not self._session_open:
             raise DeviceNotConnectedError(f"{self} is not connected")
 
-    def _fail(self, error: Exception) -> None:
+    def _fail(self, error: BaseException) -> None:
         """Latch `error` and stop the robot. Call with `control_lock` held."""
         # Latch and invalidate before stopping, so the fault is recorded even if the stop fails.
         self._controller_error = error
@@ -393,6 +396,16 @@ class ControlledRobot(Robot):
             self.robot.stop()
         except Exception:
             logger.exception("Failed to stop the robot after controller failure")
+
+    @contextmanager
+    def _stop_on_failure(self) -> Iterator[None]:
+        """Stop the session if a caller's operation fails or is interrupted. Requires `control_lock`."""
+        try:
+            yield
+        except BaseException as exc:
+            if self._controller_error is None:
+                self._fail(exc)
+            raise
 
     def _loop(self, stop: threading.Event) -> None:
         control_dt = self.controller.control_dt
@@ -517,10 +530,11 @@ class ControlledRobot(Robot):
         with self.robot.control_lock:
             self._require_session()
             command, direct = self._split(action)
-            accepted = self.robot.send_action(direct) if direct else {}
-            self._command.update(command)
-            expiry = self._clock() + self.controller.command_timeout_s
-            self._command_expiry.update(dict.fromkeys(command, expiry))
+            with self._stop_on_failure():
+                accepted = self.robot.send_action(direct) if direct else {}
+                self._command.update(command)
+                expiry = self._clock() + self.controller.command_timeout_s
+                self._command_expiry.update(dict.fromkeys(command, expiry))
             return {**command, **accepted}
 
     def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
@@ -539,17 +553,22 @@ class ControlledRobot(Robot):
             default_positions = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
         with self.robot.control_lock:
             self._require_session()
-            self._generation += 1
-            if not self._stepping.acquire(timeout=self._step_timeout_s):
-                self._fail(TimeoutError(f"Controller step still running after {self._step_timeout_s} s"))
-                self._raise_if_failed()
-            try:
-                self.robot.reset(control_dt=control_dt, default_positions=default_positions)
-                self._clear_command()
-                self.controller.reset()
-                self._controller_state = self.controller.observation_state()
-            finally:
-                self._stepping.release()
+            with self._stop_on_failure():
+                self._generation += 1
+                acquired = False
+                try:
+                    acquired = self._stepping.acquire(timeout=self._step_timeout_s)
+                    if not acquired:
+                        message = f"Controller step still running after {self._step_timeout_s} s"
+                        self._fail(TimeoutError(message))
+                        self._raise_if_failed()
+                    self.robot.reset(control_dt=control_dt, default_positions=default_positions)
+                    self._clear_command()
+                    self.controller.reset()
+                    self._controller_state = self.controller.observation_state()
+                finally:
+                    if acquired:
+                        self._stepping.release()
 
     def disconnect(self) -> None:
         """End the session, stop the controller thread, then disconnect the robot.

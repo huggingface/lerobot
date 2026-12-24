@@ -32,12 +32,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from lerobot.configs import FeatureType, PreTrainedConfig
-from lerobot.datasets import (
-    LeRobotDataset,
-    aggregate_pipeline_dataset_features,
-    create_initial_features,
+from lerobot.common.robot_features import (
+    aggregate_recording_features,
+    controlled_action_layouts,
+    processed_action_names,
+    resolve_action_layout,
 )
+from lerobot.configs import FeatureType, PreTrainedConfig
+from lerobot.datasets import LeRobotDataset
 from lerobot.envs import make_env_pre_post_processors, validate_checkpoint
 from lerobot.inference import (
     FeatureSpec,
@@ -70,8 +72,8 @@ from lerobot.remote_inference import RemoteClient, RemoteInferenceEngine
 from lerobot.robots import Robot, check_control_rate, make_robot_from_config
 from lerobot.robots.sim_robot import SimRobot
 from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
-from lerobot.utils.constants import OBS_STATE
-from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features
+from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.feature_utils import hw_to_dataset_features
 from lerobot.utils.import_utils import _peft_available, require_package
 
 from .configs import RolloutConfig
@@ -403,28 +405,6 @@ def _connect_rollout_hardware(wrapper: ThreadSafeRobot, teleop: Teleoperator | N
         raise
 
 
-def _aggregate_rollout_features(
-    processors: ProcessorContext,
-    action: dict[str, type | tuple],
-    observation: dict[str, type | tuple],
-    *,
-    use_videos: bool,
-) -> dict:
-    """Apply the same robot-side feature transformations for local and remote recording."""
-    return combine_feature_dicts(
-        aggregate_pipeline_dataset_features(
-            pipeline=processors.teleop_action_processor,
-            initial_features=create_initial_features(action=action),
-            use_videos=use_videos,
-        ),
-        aggregate_pipeline_dataset_features(
-            pipeline=processors.robot_observation_processor,
-            initial_features=create_initial_features(observation=observation),
-            use_videos=use_videos,
-        ),
-    )
-
-
 def _build_rollout_dataset(cfg: RolloutConfig, robot: Robot, dataset_features: dict) -> LeRobotDataset | None:
     """Create the local recording destination independently of policy placement."""
     dataset = None
@@ -570,13 +550,13 @@ def build_rollout_context(
     hardware: HardwareContext | None = None
 
     try:
+        action_layouts = controlled_action_layouts(robot)
         # Retain position and base-velocity channels for mobile manipulators, plus cameras.
-        # Keep every state and action component of a sim robot, whatever its name.
-        keep_all = isinstance(robot, SimRobot)
-        all_obs_features = robot.observation_features
+        # Keep every state and action component of a sim or controlled robot, whatever its name.
+        keep_all = bool(action_layouts) or isinstance(robot, SimRobot)
         observation_features_hw: dict[str, type | tuple] = {
             k: v
-            for k, v in all_obs_features.items()
+            for k, v in robot.observation_features.items()
             if isinstance(v, tuple) or (v is float and (keep_all or k.endswith((".pos", ".vel"))))
         }
         policy_action_names = getattr(policy_config, "action_feature_names", None)
@@ -584,13 +564,29 @@ def build_rollout_context(
         observation_features_hw = _align_to_checkpoint_order(
             observation_features_hw, checkpoint_order, what="state"
         )
-        action_features_hw = {
-            k: v for k, v in robot.action_features.items() if keep_all or k.endswith((".pos", ".vel"))
-        }
+        action_features_hw: dict[str, type | tuple]
+        if action_layouts:
+            action = policy_config.action_feature
+            if action is None or len(action.shape) != 1:
+                raise ValueError(f"{robot.name} requires a one-dimensional '{ACTION}' output, got {action}")
+            action_features_hw = resolve_action_layout(
+                action_layouts, checkpoint_order, width=action.shape[0]
+            )
+        else:
+            action_features_hw = {
+                k: v for k, v in robot.action_features.items() if keep_all or k.endswith((".pos", ".vel"))
+            }
         action_features_hw = _align_to_checkpoint_order(action_features_hw, checkpoint_order, what="action")
 
-        dataset_features = _aggregate_rollout_features(
-            processors,
+        if action_layouts and teleop is not None:
+            cfg.strategy.validate_teleop_features(
+                lambda: processed_action_names(processors.teleop_action_processor, teleop.action_features),
+                action_features_hw.keys(),
+            )
+        dataset_features = aggregate_recording_features(
+            # A controlled robot records actions in policy dispatch order.
+            None if action_layouts else processors.teleop_action_processor,
+            processors.robot_observation_processor,
             action_features_hw,
             observation_features_hw,
             use_videos=cfg.dataset.video if cfg.dataset else True,
@@ -837,8 +833,9 @@ def build_remote_rollout_context(
         action_hw = _align_to_checkpoint_order(robot.action_features, list(action.names), what="action")
         if list(action_hw) != list(action.names):
             raise ValueError("Robot action component names differ from the deployment contract")
-        features = _aggregate_rollout_features(
-            processors,
+        features = aggregate_recording_features(
+            processors.teleop_action_processor,
+            processors.robot_observation_processor,
             action_hw,
             observation_hw,
             use_videos=cfg.dataset.video if cfg.dataset else True,

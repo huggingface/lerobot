@@ -27,12 +27,15 @@ import pytest
 
 pytest.importorskip("datasets", reason="lerobot.rollout and lerobot.datasets require the dataset extra")
 
+from lerobot.common.robot_features import (  # noqa: E402
+    aggregate_recording_features,
+    controlled_action_layouts,
+)
 from lerobot.controllers import ControlledRobot, Controller  # noqa: E402
-from lerobot.datasets import aggregate_pipeline_dataset_features, create_initial_features  # noqa: E402
 from lerobot.processor import make_default_processors  # noqa: E402
 from lerobot.rollout.robot_wrapper import ThreadSafeRobot  # noqa: E402
 from lerobot.utils.constants import ACTION, OBS_STR  # noqa: E402
-from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts  # noqa: E402
+from lerobot.utils.feature_utils import build_dataset_frame  # noqa: E402
 from tests.mocks.mock_low_level_robot import (  # noqa: E402
     ARMS,
     TOKEN,
@@ -85,17 +88,12 @@ def connected(tmp_path: Path, clock: FakeClock) -> Iterator[Any]:
 def recording_features(robot: ControlledRobot) -> dict[str, dict]:
     """The dataset features of a recording of `robot`, built the way lerobot-record builds them."""
     teleop_action_processor, _, robot_observation_processor = make_default_processors()
-    return combine_feature_dicts(
-        aggregate_pipeline_dataset_features(
-            pipeline=teleop_action_processor,
-            initial_features=create_initial_features(action=robot.action_features),
-            use_videos=True,
-        ),
-        aggregate_pipeline_dataset_features(
-            pipeline=robot_observation_processor,
-            initial_features=create_initial_features(observation=robot.observation_features),
-            use_videos=True,
-        ),
+    return aggregate_recording_features(
+        teleop_action_processor,
+        robot_observation_processor,
+        robot.action_features,
+        robot.observation_features,
+        action_layouts=controlled_action_layouts(robot),
     )
 
 

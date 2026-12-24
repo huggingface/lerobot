@@ -25,6 +25,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -45,6 +46,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
     G1_29_JointIndex,
     get_gravity_orientation,
 )
+from lerobot.utils.constants import ACTION, OBS_STATE
 
 TOKEN_DIM = 64
 
@@ -557,6 +559,186 @@ class TestPositionHold:
             wrapper.hold()
 
         send.assert_called_once_with(echo)
+
+
+# ---------------------------------------------------------------------------
+# Recording and rollout features
+# ---------------------------------------------------------------------------
+
+ARM_KEYS = tuple(f"{joint.name}.q" for joint in G1_29_JointArmIndex)
+FULL_KEYS = (*ARM_KEYS, *REMOTE_KEYS)
+
+
+@pytest.mark.dataset
+@pytest.mark.parametrize(
+    "teleop_keys,recorded_keys",
+    [
+        pytest.param(REMOTE_KEYS, REMOTE_KEYS, id="joystick-only"),
+        pytest.param(FULL_KEYS[::-1], FULL_KEYS, id="reversed-teleop"),
+    ],
+)
+def test_record_keeps_each_controller_input_under_its_name(
+    make_robot: MakeRobot, tmp_path: Path, teleop_keys: tuple[str, ...], recorded_keys: tuple[str, ...]
+) -> None:
+    """One recorded frame holds the teleoperator's values in the robot's order, whatever order it sends."""
+    pytest.importorskip("datasets")
+    from lerobot.configs import DatasetRecordConfig
+    from lerobot.scripts import lerobot_record
+    from lerobot.teleoperators import Teleoperator
+    from lerobot.teleoperators.unitree_g1 import UnitreeG1TeleoperatorConfig
+
+    factory, mocks = make_robot
+    robot = start(factory(controller=LocomotionOnlyController()), mocks)
+    # A distinct value per key, exact in float32, exposes a value recorded under another name.
+    action = {key: (FULL_KEYS.index(key) + 1) / 64 for key in teleop_keys}
+    teleop = MagicMock(spec=Teleoperator, action_features=dict.fromkeys(teleop_keys, float))
+    teleop.get_action.return_value = action
+    cfg = lerobot_record.RecordConfig(
+        robot=robot.config,
+        teleop=UnitreeG1TeleoperatorConfig(),
+        dataset=DatasetRecordConfig(
+            repo_id="test/g1",
+            root=tmp_path / "g1",
+            single_task="test",
+            num_episodes=1,
+            episode_time_s=0.001,
+            video=False,
+            push_to_hub=False,
+        ),
+        play_sounds=False,
+    )
+    events = {"exit_early": False, "rerecord_episode": False, "stop_recording": False}
+    with (
+        patch.object(lerobot_record, "make_robot_from_config", return_value=robot),
+        patch.object(lerobot_record, "make_teleoperator_from_config", return_value=teleop),
+        patch.object(lerobot_record, "init_keyboard_listener", return_value=(None, events)),
+    ):
+        dataset = lerobot_record.record(cfg)
+
+    frame = dataset.hf_dataset[0]
+    assert dataset.features[ACTION]["names"] == list(recorded_keys)
+    np.testing.assert_array_equal(frame[ACTION], [action[key] for key in recorded_keys])
+    assert dataset.features[OBS_STATE]["names"] == [f"{joint.name}.q" for joint in G1_29_JointIndex]
+    np.testing.assert_allclose(frame[OBS_STATE], per_slot(feedback_q), atol=1e-6)
+
+
+def build_g1_rollout(
+    robot: Any,
+    policy_keys: tuple[str, ...],
+    *,
+    named: bool = False,
+    strategy: str | None = None,
+    teleop_keys: tuple[str, ...] = REMOTE_KEYS,
+) -> Any:
+    """Build a local rollout context over a stub policy that outputs `policy_keys`.
+
+    With a recording `strategy`, the teleoperator sends the joystick alone and its processor adds arm targets.
+    """
+    pytest.importorskip("datasets")
+    from lerobot.configs import DatasetRecordConfig, FeatureType, PolicyFeature
+    from lerobot.policies import ACTConfig, PI05Config
+    from lerobot.processor import (
+        HoldUncommandedJointsProcessorStep,
+        PolicyProcessorPipeline,
+        make_default_teleop_action_processor,
+    )
+    from lerobot.rollout import DAggerStrategyConfig, EpisodicStrategyConfig, RolloutConfig, context
+    from lerobot.teleoperators import Teleoperator
+    from lerobot.teleoperators.unitree_g1 import UnitreeG1TeleoperatorConfig
+
+    policy_kwargs: dict[str, Any] = {
+        "device": "cpu",
+        "pretrained_path": Path("unused"),
+        "output_features": {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(len(policy_keys),))},
+    }
+    policy = (
+        PI05Config(**policy_kwargs, action_feature_names=list(policy_keys))
+        if named
+        else ACTConfig(**policy_kwargs)
+    )
+    # The teleop processor must not affect a policy-only rollout or a reset between episodes.
+    processor = make_default_teleop_action_processor()
+    processor.steps = [HoldUncommandedJointsProcessorStep(ARM_KEYS)]
+    recording: dict[str, Any] = {}
+    if strategy is not None:
+        recording = {
+            "strategy": DAggerStrategyConfig() if strategy == "dagger" else EpisodicStrategyConfig(),
+            "teleop": UnitreeG1TeleoperatorConfig(),
+            "dataset": DatasetRecordConfig(repo_id="test/rollout_g1", push_to_hub=False),
+        }
+    teleop = MagicMock(spec=Teleoperator, action_features=dict.fromkeys(teleop_keys, float))
+    teleop.name = "mock_teleop"
+    cfg = RolloutConfig(robot=robot.config, policy=policy, device="cpu", tf32=None, **recording)
+    pipelines = (PolicyProcessorPipeline([]), PolicyProcessorPipeline([]))
+    with (
+        patch.object(context, "make_robot_from_config", return_value=robot),
+        patch.object(context, "make_teleoperator_from_config", return_value=teleop),
+        patch.object(context, "_load_pretrained_policy"),
+        patch.object(context, "make_pre_post_processors", return_value=pipelines),
+        patch.object(context, "create_inference_engine"),
+        patch.object(context, "_build_rollout_dataset", return_value=None),
+    ):
+        return context.build_rollout_context(cfg, threading.Event(), teleop_action_processor=processor)
+
+
+@pytest.mark.dataset
+@pytest.mark.parametrize(
+    "policy_keys,named,strategy",
+    [
+        pytest.param(REMOTE_KEYS, False, None, id="joystick-policy"),
+        pytest.param(FULL_KEYS, False, None, id="arms-and-joystick-policy"),
+        pytest.param(FULL_KEYS[::-1], True, None, id="named-checkpoint-order"),
+        # The operator may move the arms during an unrecorded reset, even if the policy cannot.
+        pytest.param(REMOTE_KEYS, False, "episodic", id="arm-targets-only-in-reset"),
+        pytest.param(FULL_KEYS, False, "dagger", id="processed-correction-matches-policy"),
+    ],
+)
+def test_local_rollout_dispatches_and_records_the_policy_keys(
+    make_robot: MakeRobot, policy_keys: tuple[str, ...], named: bool, strategy: str | None
+) -> None:
+    pytest.importorskip("datasets")
+    import torch
+
+    from lerobot.rollout.strategies.core import send_next_action
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    factory, _ = make_robot
+    robot = factory(controller=LocomotionOnlyController())
+    with patch.object(robot, "connect") as connect:
+        ctx = build_g1_rollout(robot, policy_keys, named=named, strategy=strategy)
+
+    connect.assert_called_once()
+    assert ctx.data.dataset_features[ACTION]["names"] == list(policy_keys)
+    observation = {f"{joint.name}.q": 0.0 for joint in G1_29_JointIndex}
+    assert ctx.data.dataset_features[OBS_STATE]["names"] == list(observation)
+
+    # Check the value reaching each command, including a checkpoint in reverse order.
+    expected = {key: (i + 1) / 64 for i, key in enumerate(policy_keys)}
+    ctx.policy.inference.dispatch_allowed.return_value = True
+    ctx.policy.inference.get_action.return_value = torch.tensor(list(expected.values()))
+    with patch.object(robot, "send_action", side_effect=dict) as send:
+        send_next_action(observation, observation, ctx, ActionInterpolator(multiplier=1))
+    send.assert_called_once_with(expected)
+
+
+@pytest.mark.dataset
+@pytest.mark.parametrize(
+    "policy_keys,teleop_keys,error",
+    [
+        pytest.param(REMOTE_KEYS, REMOTE_KEYS, "unknown.*kLeftElbow", id="processor-adds-arms"),
+        pytest.param(
+            FULL_KEYS, ("action.remote.lx", *REMOTE_KEYS[1:]), "unknown.*action.remote.lx", id="prefixed-key"
+        ),
+    ],
+)
+def test_dagger_rejects_corrections_the_policy_cannot_output_before_connecting(
+    make_robot: MakeRobot, policy_keys: tuple[str, ...], teleop_keys: tuple[str, ...], error: str
+) -> None:
+    factory, _ = make_robot
+    robot = factory(controller=LocomotionOnlyController())
+    with patch.object(robot, "connect") as connect, pytest.raises(ValueError, match=error):
+        build_g1_rollout(robot, policy_keys, strategy="dagger", teleop_keys=teleop_keys)
+    connect.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
