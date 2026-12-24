@@ -28,6 +28,7 @@ import torch
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.policies.lingbot_vla_v2.configuration_lingbot_vla_v2 import LingbotVLAV2Config, SlotMapping
+from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
 from tests.policies.common.fixed_grid_checks import data_dependent_nodes, export_prediction, save_and_load
 from tests.utils import skip_if_package_missing
@@ -125,7 +126,7 @@ def _tiny_config(
         token_moe_intermediate_size=32,
         token_shared_intermediate_size=32,
         chunk_size=CHUNK,
-        n_action_steps=CHUNK,
+        n_action_steps=2,
         num_steps=2,
         tokenizer_max_length=16,
         resize_imgs_with_padding=frame_size,
@@ -369,6 +370,11 @@ def test_align_query_tokens(tiny_backbone, monkeypatch):
     prefix_len = policy.model.embed_prefix(images, img_masks, tokens, masks, grid)[0].shape[1]
     assert prefix_len == plain.model.embed_prefix(images, img_masks, tokens, masks, grid)[0].shape[1] + 8
     assert _select_action(policy, preprocessor, postprocessor, 7, "cpu").shape == (2, 7)
+    # The future frame is for the teachers, so it does not keep the policy from serving the current one.
+    assert policy.chunk_inference_spec() == PreTrainedPolicy.chunk_inference_spec(plain)
+    with monkeypatch.context() as patch, pytest.raises(ValueError, match="n_obs_steps=1"):
+        patch.setattr(policy.config, "n_obs_steps", 2)
+        policy.chunk_inference_spec()
 
     class Teachers:  # the frozen teachers' target shapes: [B, num_backbone_tokens, dim_out]
         def __init__(self, params, device):

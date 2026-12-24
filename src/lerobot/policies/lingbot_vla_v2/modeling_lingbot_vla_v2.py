@@ -35,6 +35,7 @@ from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LAN
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import require_package
 
+from ..chunk import ChunkPolicySpec, ExecutionMode
 from ..common.flow_matching import FlowConvention, make_flow_matching_inputs
 from ..common.qwen_vision import qwen_image_rope_positions
 from ..pretrained import PreTrainedPolicy
@@ -2265,6 +2266,20 @@ class LingbotVLAV2Policy(PreTrainedPolicy):
 
     def supports_rtc(self) -> bool:
         return True
+
+    def chunk_inference_spec(self) -> ChunkPolicySpec:
+        """Serve the current frame.
+
+        The chunk's last frame in `image_observation_delta_indices` is for the distillation teachers, which only
+        training runs.
+        """
+        if self.config.n_obs_steps != 1:
+            raise ValueError("LingBot-VLA v2 chunk serving requires n_obs_steps=1.")
+        return ChunkPolicySpec(
+            prediction_steps=self.config.chunk_size,
+            execution_steps=self.config.n_action_steps,
+            modes=(ExecutionMode.CHUNK, ExecutionMode.RTC_GUIDED),
+        )
 
     @torch.no_grad()
     def predict_action_chunk(
