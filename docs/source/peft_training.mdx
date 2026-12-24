@@ -73,3 +73,19 @@ ask you to pass `--peft.target_modules` explicitly, for example LingBot-VA, whos
 targets are documented in its [dedicated guide](./lingbot_va#training--fine-tuning).
 
 `--policy.use_peft=true` on its own is equivalent to `--peft.method_type=LORA` with the default settings.
+
+## Optional full-parameter 4-bit-state AdamW (`zipsr_adamw`)
+
+When you want full-parameter fine-tuning with lower optimizer state memory than FP32 AdamW, you can install the
+optional [`zipsr-adamw`](https://github.com/a2o-labs/zipsr-adamw) package (`pip install zipsr-adamw`, plus
+`pip install "zipsr-adamw[triton]"` on CUDA; on ROCm keep the Triton wheel bundled with PyTorch) and select
+`--optimizer.type=zipsr_adamw`:
+
+```bash
+lerobot-train \
+  --policy.type=diffusion \
+  --dataset.repo_id=lerobot/pusht \
+  --optimizer.type=zipsr_adamw \
+  --optimizer.mode=bf16_int8_kahan \
+  --optimizer.lr=1e-4
+```
