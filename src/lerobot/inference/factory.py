@@ -14,10 +14,11 @@
 
 """Inference engine configs and factory.
 
-Selection is explicit via ``--inference.type=sync|rtc|remote``. This factory builds
-local backends with an already loaded policy. Remote inference is dispatched by
-``build_rollout_context`` to ``build_remote_rollout_context``, which establishes
-the remote session instead of loading a local policy.
+Selection is explicit via ``--inference.type=sync|rtc|remote|duort``. This factory
+builds local backends with an already loaded policy. Remote inference is dispatched
+by ``build_rollout_context`` to ``build_remote_rollout_context``, and DuoRT loads
+checkpoint weights directly into ``duort.Engine`` without double-loading a local
+``PreTrainedPolicy``.
 """
 
 from __future__ import annotations
@@ -168,6 +169,72 @@ class RemoteInferenceConfig(InferenceEngineConfig):
                 raise ValueError(f"Remote {name} must be finite and positive")
 
 
+@InferenceEngineConfig.register_subclass("duort")
+@dataclass
+class DuoRTInferenceConfig(InferenceEngineConfig):
+    """Dual-system CUDA-Graph execution via the optional `duort` runtime.
+
+    Args:
+        log_level (`Literal["INFO", "DEBUG"]`, *optional*, defaults to `"INFO"`):
+            Console logging verbosity for the inference backend.
+        replan_steps (`int`, *optional*):
+            Number of actions dispatched per generated chunk. Defaults to `1` when
+            `async_slow=True`, or the checkpoint execution horizon when `async_slow=False`.
+        action_horizon (`int`, *optional*):
+            Flow-matching chunk horizon override, bounded by the checkpoint maximum.
+        async_slow (`bool`, *optional*, defaults to `False`):
+            Refresh VLM conditioning asynchronously in the background at `slow_rate_hz`
+            while replaying the CUDA-Graph action head on control ticks.
+        fast_precision (`Literal["bf16", "fp8", "auto"]`, *optional*, defaults to `"bf16"`):
+            Precision for the CUDA-Graph flow-matching head (`"fp8"` on SM89+ when `"auto"`).
+        compile_fast (`bool`, *optional*, defaults to `False`):
+            Compile the flow-matching head with `torch.compile` before CUDA-Graph capture.
+        slow_rate_hz (`float`, *optional*, defaults to `5.0`):
+            Target refresh frequency in Hz for background VLM conditioning.
+        max_slice_ms (`float`, *optional*):
+            Maximum CUDA time-slice budget in milliseconds for a single VLM segment.
+        embodiment_tag (`str`, *optional*):
+            Explicit embodiment statistics key for multi-embodiment checkpoints.
+    """
+
+    replan_steps: int | None = None
+    action_horizon: int | None = None
+    async_slow: bool = False
+    fast_precision: Literal["bf16", "fp8", "auto"] = "bf16"
+    compile_fast: bool = False
+    slow_rate_hz: float = 5.0
+    max_slice_ms: float | None = None
+    embodiment_tag: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate DuoRT horizon, precision, and timing parameters."""
+        super().__post_init__()
+        for field_name in ("replan_steps", "action_horizon"):
+            raw = getattr(self, field_name)
+            if raw is None:
+                continue
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise TypeError(f"DuoRT {field_name} must be a positive integer, got {type(raw).__name__}")
+            if raw < 1:
+                raise ValueError(f"DuoRT {field_name} must be >= 1, got {raw}")
+        if self.fast_precision not in {"bf16", "fp8", "auto"}:
+            raise ValueError(
+                f"DuoRT fast_precision must be 'bf16', 'fp8', or 'auto', got {self.fast_precision!r}"
+            )
+        if (
+            isinstance(self.slow_rate_hz, bool)
+            or not math.isfinite(self.slow_rate_hz)
+            or self.slow_rate_hz <= 0
+        ):
+            raise ValueError(f"DuoRT slow_rate_hz must be finite and positive, got {self.slow_rate_hz!r}")
+        if self.max_slice_ms is not None and (
+            isinstance(self.max_slice_ms, bool)
+            or not math.isfinite(self.max_slice_ms)
+            or self.max_slice_ms <= 0
+        ):
+            raise ValueError(f"DuoRT max_slice_ms must be finite and positive, got {self.max_slice_ms!r}")
+
+
 # ---------------------------------------------------------------------------
 # Factory
 # ---------------------------------------------------------------------------
@@ -227,5 +294,10 @@ def create_inference_engine(
             language_timeout_s=config.language_timeout_s,
             action_starvation_grace_s=config.action_starvation_grace_s,
             shutdown_event=shutdown_event,
+        )
+    if isinstance(config, DuoRTInferenceConfig):
+        raise ValueError(
+            "DuoRT inference loads checkpoint weights directly without a preloaded PreTrainedPolicy; "
+            "use build_rollout_context or instantiate DuoRTInferenceEngine directly"
         )
     raise ValueError(f"Unknown inference engine type: {type(config).__name__}")
