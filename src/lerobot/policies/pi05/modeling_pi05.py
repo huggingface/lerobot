@@ -489,11 +489,16 @@ class PaliGemmaWithExpertModel(
             # optimizer state to protect, so run the matmuls on tensor cores while the stored weights
             # stay float32. Autocast accumulates in float32, which lands closer to the float32 result
             # than casting the weights would.
-            vision_autocast = (
-                torch.autocast(image.device.type, dtype=torch.bfloat16)
-                if self._vision_autocast(image)
-                else nullcontext()
-            )
+            device_type = image.device.type
+            if self._vision_autocast(image):
+                vision_autocast = torch.autocast(device_type, dtype=torch.bfloat16)
+            elif torch.amp.is_autocast_available(device_type):
+                # Hold the float32 pin inside an enclosing autocast too (AMP training, `use_amp`
+                # inference): a run that asked for float32 gets float32.
+                vision_autocast = torch.autocast(device_type, enabled=False)
+            else:
+                # `torch.autocast` raises for backends such as `meta` even when disabled.
+                vision_autocast = nullcontext()
             with vision_autocast:
                 image_outputs = self.paligemma.model.get_image_features(image)
             features = image_outputs.pooler_output

@@ -154,6 +154,27 @@ def test_autocast_is_not_pinned_to_cuda(device_type):
     assert PaliGemmaWithExpertModel._vision_autocast(stub, image) is True  # noqa: SLF001
 
 
+def test_an_enclosing_autocast_does_not_leak_into_a_float32_tower():
+    # Training under `accelerator.autocast()` and `use_amp` inference wrap the whole policy call
+    # in autocast. The tower's float32 pin has to hold inside that too, so a run that asked for
+    # float32 gets float32 -- not whatever the enclosing context picked.
+    seen = {}
+
+    def get_image_features(image):
+        seen["autocast"] = torch.is_autocast_enabled(image.device.type)
+        return SimpleNamespace(pooler_output=image.flatten(1))
+
+    stub = _autocast_stub(torch.float32, training=True)
+    stub.paligemma = SimpleNamespace(model=SimpleNamespace(get_image_features=get_image_features))
+    stub._vision_autocast = PaliGemmaWithExpertModel._vision_autocast.__get__(stub)  # noqa: SLF001
+    image = torch.zeros(1, 3, 4, 4)
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        PaliGemmaWithExpertModel.embed_image(stub, image)
+
+    assert seen["autocast"] is False
+
+
 def test_autocast_is_off_for_a_backend_that_does_not_support_it():
     # ``torch.autocast`` raises for such a backend even when disabled, so the decision has to be
     # taken before the context manager is built.
