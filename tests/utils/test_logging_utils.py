@@ -19,6 +19,7 @@ import torch
 
 import lerobot.utils.logging_utils as logging_utils
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
+from lerobot.utils.utils import SuppressProgressBars
 
 
 @pytest.fixture
@@ -313,3 +314,18 @@ def test_local_meter_keeps_value_when_peer_reports_same_policy_key(monkeypatch):
     tracker.reduce_across_ranks()
     assert tracker.local.avg == 1.0
     assert tracker.peer_only.avg == 7.0
+
+
+@pytest.mark.dataset
+def test_nested_suppress_progress_bars_restores_previous_state():
+    datasets_logging = pytest.importorskip("datasets.utils.logging")
+    initially_enabled = datasets_logging.is_progress_bar_enabled()
+
+    suppress = SuppressProgressBars()
+    with suppress:
+        assert not datasets_logging.is_progress_bar_enabled()
+        with pytest.raises(RuntimeError), suppress:
+            raise RuntimeError("dataset loading failed")
+        assert not datasets_logging.is_progress_bar_enabled()
+
+    assert datasets_logging.is_progress_bar_enabled() == initially_enabled
