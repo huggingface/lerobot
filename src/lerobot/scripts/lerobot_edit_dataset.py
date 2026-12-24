@@ -416,6 +416,22 @@ def get_output_path(
     return output_repo_id, output_path, backup_path
 
 
+def _copy_dataset(input_path: Path, output_path: Path) -> None:
+    """Copy a dataset folder, moving an existing output folder to a backup.
+
+    The Hub download metadata in `.cache` is left out. LeRobotDataset takes a folder under $HF_LEROBOT_HOME
+    that has it for an outdated download, so it would skip the edited copy and load the version on the Hub.
+    """
+    logging.info(f"Copying dataset from {input_path} to {output_path}")
+    if output_path.exists():
+        backup_path = output_path.with_name(output_path.name + "_old")
+        logging.warning(f"Output directory {output_path} already exists. Moving to {backup_path}")
+        if backup_path.exists():
+            shutil.rmtree(backup_path)
+        shutil.move(output_path, backup_path)
+    shutil.copytree(input_path, output_path, ignore=shutil.ignore_patterns(".cache"))
+
+
 def _require_repo_id(cfg: EditDatasetConfig) -> str:
     """Return the input dataset identifier; every operation except merge needs one."""
     if not cfg.repo_id:
@@ -722,14 +738,7 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
         )
         dataset = LeRobotDataset(repo_id, root=input_root)
     else:
-        logging.info(f"Copying dataset from {input_root} to {output_root}")
-        if output_root.exists():
-            backup_path = output_root.with_name(output_root.name + "_old")
-            logging.warning(f"Output directory {output_root} already exists. Moving to {backup_path}")
-            if backup_path.exists():
-                shutil.rmtree(backup_path)
-            shutil.move(output_root, backup_path)
-        shutil.copytree(input_root, output_root)
+        _copy_dataset(input_root, output_root)
         dataset = LeRobotDataset(output_repo_id, root=output_root)
 
     logging.info(f"Recomputing stats for {cfg.repo_id}")
@@ -783,14 +792,7 @@ def handle_reencode_videos(cfg: EditDatasetConfig) -> None:
         )
         dataset = LeRobotDataset(repo_id, root=input_root)
     else:
-        logging.info(f"Copying dataset from {input_root} to {output_root}")
-        if output_root.exists():
-            backup_path = output_root.with_name(output_root.name + "_old")
-            logging.warning(f"Output directory {output_root} already exists. Moving to {backup_path}")
-            if backup_path.exists():
-                shutil.rmtree(backup_path)
-            shutil.move(output_root, backup_path)
-        shutil.copytree(input_root, output_root)
+        _copy_dataset(input_root, output_root)
         dataset = LeRobotDataset(output_repo_id, root=output_root)
 
     logging.info(
