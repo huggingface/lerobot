@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_STORAGE_FORMAT = "lerobot"
+LANCE_STORAGE_FORMAT = "lance"
 
 DATASET_PLUGIN_PREFIX = "lerobot_dataset_"
 
@@ -49,6 +50,7 @@ DATASET_PLUGIN_PREFIX = "lerobot_dataset_"
 # ``image_transforms``, ``tolerance_s``, ``revision``, ``return_uint8``,
 # ``depth_output_unit`` and ``token``, plus ``video_decoder_cache_size`` when
 # the caller sets it) and a ``localize_root`` hook for object-store roots.
+# The built-in Lance reader also receives ``video_backend``.
 # Non-empty ``storage_options`` are forwarded to both the reader and the hook
 # when supplied by the caller.
 _DATASET_READER_MODULES: dict[str, str] = {}
@@ -72,7 +74,7 @@ def register_dataset_reader(storage_format: str, module: str) -> None:
         _AMBIGUOUS_READER_PROVIDERS.pop(storage_format, None)
 
 
-register_dataset_reader("lance", "lerobot.datasets.lance_backend")
+register_dataset_reader(LANCE_STORAGE_FORMAT, "lerobot.datasets.lance_backend")
 
 
 def _discover_plugin_readers() -> None:
