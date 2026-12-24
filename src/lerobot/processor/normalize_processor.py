@@ -341,6 +341,11 @@ class _NormalizationMixin:
         ):
             raise ValueError(f"Unsupported normalization mode: {norm_mode}")
 
+        # Integer and bool inputs must not cast the stats to their dtype below: it would truncate them.
+        # Use at least float32, since self.dtype may be a lower precision left by a previous feature.
+        if not tensor.is_floating_point():
+            tensor = tensor.to(torch.promote_types(self.dtype, torch.float32))
+
         # For Accelerate compatibility: Ensure stats are on the same device and dtype as the input tensor
         if self._tensor_stats and key in self._tensor_stats:
             first_stat = next(iter(self._tensor_stats[key].values()))
