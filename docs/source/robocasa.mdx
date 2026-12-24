@@ -55,7 +55,7 @@ pip install -e ~/robosuite
 
 # Robocasa's runtime deps (the ones its setup.py would have pulled, minus
 # the bad lerobot pin).
-pip install numpy numba scipy mujoco pygame Pillow opencv-python \
+pip install numpy numba scipy mujoco pygame-ce Pillow opencv-python \
             pyyaml pynput tqdm termcolor imageio h5py lxml hidapi \
             tianshou gymnasium
 
@@ -68,6 +68,10 @@ python -m robocasa.scripts.download_kitchen_assets \
 # variety. Enable at eval time via --env.obj_registries (see below).
 # python -m robocasa.scripts.download_kitchen_assets --type objs_objaverse
 ```
+
+<Tip>
+`pygame-ce` still provides `import pygame`, so no code changes are needed. Avoid installing both `pygame` and `pygame-ce` in the same environment, as they write to the same module files. If you are updating an existing RoboCasa environment, uninstall `pygame` first before installing `pygame-ce`.
+</Tip>
 
 <Tip>
 RoboCasa requires MuJoCo. Set the rendering backend before training or evaluation:
