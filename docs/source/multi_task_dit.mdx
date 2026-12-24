@@ -358,7 +358,7 @@ lerobot-train \
   --dataset.image_transforms.max_num_transforms=4 \
   --dataset.image_transforms.tfs='{"brightness":{"type":"ColorJitter","kwargs":{"brightness":[0.75,1.25]}},"contrast":{"type":"ColorJitter","kwargs":{"contrast":[0.6,1.4]}},"saturation":{"type":"ColorJitter","kwargs":{"saturation":[0.8,1.2]}},"hue":{"type":"ColorJitter","kwargs":{"hue":[-0.05,0.05]}},"sharpness":{"type":"SharpnessJitter","kwargs":{"sharpness":[0.6,1.4]}},"rotation":{"type":"RandomRotation","kwargs":{"degrees":[-5,5]}},"translation":{"type":"RandomAffine","kwargs":{"degrees":0,"translate":[0.1,0.1]}}}' \
   --dataset.video_backend=torchcodec \
-  --policy.use_amp=true \
+  --accelerator.mixed_precision=bf16 \
   --policy.horizon=48 \
   --policy.n_obs_steps=2 \
   --policy.use_rope=true \

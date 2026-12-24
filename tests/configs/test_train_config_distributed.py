@@ -15,6 +15,7 @@
 # limitations under the License.
 """TrainPipelineConfig integration for the distributed fields: fail-fasts + config compat."""
 
+import logging
 from types import SimpleNamespace
 
 import draccus
@@ -25,6 +26,8 @@ from lerobot.configs.default import DatasetConfig
 from lerobot.configs.parallelism import ContextParallelConfig, ParallelismConfig
 from lerobot.configs.train import CheckpointFormat, TrainPipelineConfig
 from lerobot.optim.optimizers import AdamConfig, MultiAdamConfig
+from lerobot.policies.act.configuration_act import ACTConfig
+from lerobot.policies.evo1.configuration_evo1 import Evo1Config
 
 
 def make_cfg(**overrides) -> TrainPipelineConfig:
@@ -121,3 +124,61 @@ def test_reward_model_rejected_when_sharded():
     cfg.reward_model = object()  # any configured reward model triggers the check
     with pytest.raises(ValueError, match="Reward-model"):
         cfg._validate_distributed()
+
+
+class TestPolicyUseAmpWarnings:
+    def test_warns_when_use_amp_ignored_in_training(self, caplog, tmp_path):
+        cfg = TrainPipelineConfig(
+            dataset=DatasetConfig(repo_id="lerobot/dummy"),
+            policy=ACTConfig(use_amp=True, device="cpu", push_to_hub=False),
+            output_dir=tmp_path / "run",
+        )
+        with caplog.at_level(logging.WARNING, logger="lerobot.configs.train"):
+            caplog.clear()
+            cfg.validate()
+        assert len(caplog.records) == 1
+        assert "--accelerator.mixed_precision=bf16" in caplog.text
+        assert "_uses_amp_in_training" not in cfg.to_dict()["policy"]
+
+    @pytest.mark.parametrize("use_amp,mixed_precision", [(False, "no"), (True, "bf16")])
+    def test_silent_for_normal_policy_without_conflict(self, caplog, tmp_path, use_amp, mixed_precision):
+        cfg = TrainPipelineConfig(
+            dataset=DatasetConfig(repo_id="lerobot/dummy"),
+            policy=ACTConfig(use_amp=use_amp, device="cpu", push_to_hub=False),
+            output_dir=tmp_path / "run",
+        )
+        cfg.accelerator.mixed_precision = mixed_precision
+        with caplog.at_level(logging.WARNING, logger="lerobot.configs.train"):
+            caplog.clear()
+            cfg.validate()
+        assert not caplog.records
+
+    def test_self_managed_amp_policy_warns_only_on_conflict(self, caplog, tmp_path):
+        cfg = TrainPipelineConfig(
+            dataset=DatasetConfig(repo_id="lerobot/dummy"),
+            policy=Evo1Config(use_amp=True, device="cpu", push_to_hub=False),
+            output_dir=tmp_path / "run",
+        )
+        with caplog.at_level(logging.WARNING, logger="lerobot.configs.train"):
+            caplog.clear()
+            cfg.validate()
+        assert not caplog.records
+
+        cfg.accelerator.mixed_precision = "bf16"
+        with caplog.at_level(logging.WARNING, logger="lerobot.configs.train"):
+            caplog.clear()
+            cfg.validate()
+        assert len(caplog.records) == 1
+        assert "internal autocast" in caplog.text
+
+    def test_suppressed_on_non_zero_rank(self, caplog, monkeypatch, tmp_path):
+        monkeypatch.setenv("RANK", "1")
+        cfg = TrainPipelineConfig(
+            dataset=DatasetConfig(repo_id="lerobot/dummy"),
+            policy=ACTConfig(use_amp=True, device="cpu", push_to_hub=False),
+            output_dir=tmp_path / "run",
+        )
+        with caplog.at_level(logging.WARNING, logger="lerobot.configs.train"):
+            caplog.clear()
+            cfg.validate()
+        assert not caplog.records
