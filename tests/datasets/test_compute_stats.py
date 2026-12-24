@@ -609,6 +609,29 @@ def test_get_feature_stats_fixed_quantiles():
     assert expected_quantile_keys.issubset(set(stats.keys()))
 
 
+@pytest.mark.parametrize("num_samples", [1, 501])
+@pytest.mark.parametrize("q", [-0.1, 1.1, 95, np.nan, np.inf, -np.inf])
+def test_get_feature_stats_rejects_invalid_quantiles(num_samples: int, q: float) -> None:
+    data = np.arange(num_samples, dtype=np.float32)
+    with pytest.raises(ValueError, match=r"Quantiles must be in \[0, 1\]"):
+        get_feature_stats(data, axis=0, keepdims=True, quantile_list=[0.5, q])
+
+
+@pytest.mark.parametrize("num_samples", [1, 501])
+def test_get_feature_stats_accepts_quantile_endpoints(num_samples: int) -> None:
+    data = np.arange(num_samples, dtype=np.float32)
+    stats = get_feature_stats(data, axis=0, keepdims=True, quantile_list=[0.0, 0.015, 1.0])
+
+    np.testing.assert_allclose(stats["q00"], stats["min"], atol=1e-9)
+    np.testing.assert_allclose(stats["q100"], stats["max"], atol=1e-9)
+    assert "q01" in stats
+
+
+def test_running_quantile_stats_rejects_invalid_quantiles() -> None:
+    with pytest.raises(ValueError, match="Quantiles"):
+        RunningQuantileStats(quantile_list=[-0.1])
+
+
 def test_get_feature_stats_custom_quantile_list():
     """Test that a custom quantile_list is honoured when computing from multiple samples."""
     data = np.random.default_rng(0).normal(0, 1, (1000, 3))
