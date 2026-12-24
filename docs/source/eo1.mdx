@@ -183,7 +183,7 @@ to the rendered messages before Qwen formatting and tokenization.
 | `policy.max_action_dim`                | `32`                          | Action padding dimension                                                |
 | `policy.force_fp32_autocast`           | `true`                        | Keeps the flow head in fp32 even when the backbone uses mixed precision |
 | `policy.supervise_padding_action_dims` | `true`                        | Controls whether padded action dimensions are supervised                |
-| `policy.supervise_padding_actions`     | `true`                        | Controls whether padded future action rows are supervised               |
+| `policy.supervise_padding_actions`     | `false`                       | Controls whether padded future action rows are supervised               |
 | `policy.recipe_path`                   | `None`                        | Enables recipe-driven text and per-sample action supervision            |
 | `policy.text_loss_weight`              | `0.01`                        | Weight for supervised assistant-token cross-entropy                     |
 | `policy.flow_loss_weight`              | `1.0`                         | Weight for continuous flow-action loss                                  |
