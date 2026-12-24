@@ -555,7 +555,7 @@ class G05StepwiseUnnormalizerStep(UnnormalizerProcessorStep):
             first_stat = next(iter(stats.values()))
 
         stats_steps = first_stat.shape[-2] if first_stat.ndim >= 2 else 1
-        is_single_queued_action = action.ndim <= 2 and action.shape[-2] != stats_steps
+        is_single_queued_action = action.ndim == 1 or (action.ndim == 2 and action.shape[-2] != stats_steps)
         if not is_single_queued_action or stats_steps == 1:
             return super().__call__(transition)
 
