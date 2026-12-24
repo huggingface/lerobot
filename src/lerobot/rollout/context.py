@@ -446,6 +446,7 @@ def _build_rollout_dataset(cfg: RolloutConfig, robot: Robot, dataset_features: d
                 encoder_threads=cfg.dataset.encoder_threads,
                 image_writer_processes=cfg.dataset.num_image_writer_processes,
                 image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * camera_count,
+                storage_options=cfg.dataset.storage_options,
             )
             if not math.isclose(dataset.fps, cfg.fps):
                 dataset.finalize()
@@ -477,6 +478,7 @@ def _build_rollout_dataset(cfg: RolloutConfig, robot: Robot, dataset_features: d
                 encoder_queue_maxsize=cfg.dataset.encoder_queue_maxsize,
                 encoder_threads=cfg.dataset.encoder_threads,
                 video_files_size_in_mb=target_video_mb,
+                storage_options=cfg.dataset.storage_options,
             )
 
     if dataset is not None:

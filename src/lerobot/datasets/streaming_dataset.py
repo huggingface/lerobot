@@ -43,8 +43,9 @@ from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .feature_utils import check_delta_timestamps, get_delta_indices, get_hf_features_from_features
+from .goosefs_storage import register_goosefs_fsspec
 from .io_utils import hf_transform_to_torch
-from .storage import is_bucket_root
+from .storage import is_bucket_root, is_goosefs_uri
 from .streaming_sidecar import (
     ensure_dataset_mp4_sidecar,
     streaming_data_root,
@@ -244,6 +245,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         sidecar_lock_timeout_s: float = 30 * 60,
         sampling_strategy: StreamingSamplingStrategy | str = StreamingSamplingStrategy.REMAINING,
         subfolder: str | None = None,
+        storage_options: dict[str, str] | None = None,
     ) -> None:
         """Initialize an episode-scoped streaming reader.
 
@@ -335,9 +337,14 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
             root, repo_type = None, "bucket"
         self.repo_id = repo_id
         self.repo_type = repo_type
-        self._requested_root = Path(root) if root else None
+        self._storage_options = dict(storage_options) if storage_options else None
+        is_gfs_root = root is not None and is_goosefs_uri(root)
+        self._remote_goosefs_root: str | None = str(root) if is_gfs_root else None
+        if is_gfs_root or (data_root is not None and is_goosefs_uri(data_root)):
+            register_goosefs_fsspec()
+        self._requested_root = None if is_gfs_root else (Path(root) if root else None)
         self.root = self._requested_root if self._requested_root is not None else HF_LEROBOT_HOME / repo_id
-        self.streaming_from_local = root is not None and repo_type == "dataset"
+        self.streaming_from_local = root is not None and not is_gfs_root and repo_type == "dataset"
 
         self.image_transforms = image_transforms
         self.episodes = episodes
@@ -392,15 +399,20 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         if self._requested_root is not None:
             self.root.mkdir(exist_ok=True, parents=True)
 
-        # Load metadata
+        # Load metadata. Omit storage_options when unset so Hub/local callers keep the
+        # historical constructor shape.
+        metadata_kwargs: dict[str, Any] = {}
+        if self._storage_options:
+            metadata_kwargs["storage_options"] = self._storage_options
         self.meta = LeRobotDatasetMetadata(
             self.repo_id,
-            self._requested_root,
+            self._remote_goosefs_root if self._remote_goosefs_root is not None else self._requested_root,
             revision,
             force_cache_sync=force_cache_sync,
             repo_type=repo_type,
             token=token,
             subfolder=subfolder,
+            **metadata_kwargs,
         )
         self.root = self.meta.root
         self.revision = self.meta.revision
@@ -435,19 +447,28 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
 
         self._data_root = streaming_data_root(
             self.meta,
-            requested_root=self._requested_root,
+            requested_root=(
+                self._remote_goosefs_root if self._remote_goosefs_root is not None else self._requested_root
+            ),
             configured_data_root=str(data_root) if data_root is not None else None,
             token=self._streaming_io_token,
         )
-        sidecar_backend = StorageLocation.parse(self._data_root).range_backend
+        video_root = getattr(self.meta, "video_root", None)
+        self._video_fetch_root = (
+            video_root
+            if getattr(self.meta, "is_reference_video_mode", False) and video_root
+            else self._data_root
+        )
+        sidecar_backend = StorageLocation.parse(self._video_fetch_root).range_backend
         try:
             self._sidecar_path = ensure_dataset_mp4_sidecar(
                 self.meta,
-                self._data_root,
+                self._video_fetch_root,
                 workers=max_num_shards,
                 range_backend=sidecar_backend,
                 lock_timeout_s=sidecar_lock_timeout_s,
                 token=self._streaming_io_token,
+                storage_options=self._storage_options,
             )
         except TimeoutError as exc:
             exc.add_note(
@@ -555,6 +576,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 self._data_root,
                 columns=self._projected_columns,
                 token=self._streaming_io_token,
+                storage_options=self._storage_options,
             )
             parquet_executor = ThreadPoolExecutor(
                 max_workers=max_workers, thread_name_prefix="lerobot-parquet"
@@ -860,19 +882,20 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         if self._video_backend == "torchcodec":
             with suppress(ImportError, OSError, RuntimeError):
                 importlib.import_module("torchcodec.decoders")
-        range_backend = StorageLocation.parse(self._data_root).range_backend
+        range_backend = StorageLocation.parse(self._video_fetch_root).range_backend
         manifest = EpisodeVideoManifest.build(
             self.meta,
-            self._data_root,
+            self._video_fetch_root,
             episode_indices=episode_indices,
             range_backend=range_backend,
             workers=workers,
             sidecar_path=self._sidecar_path,
             token=self._streaming_io_token,
+            storage_options=self._storage_options,
         )
         return EpisodeByteCache(
             manifest,
-            self._data_root,
+            self._video_fetch_root,
             byte_budget=share.byte_budget,
             workers=workers,
             range_backend=range_backend,
@@ -886,6 +909,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
             video_backend=self._video_backend,
             tolerance_s=self.tolerance_s,
             token=self._streaming_io_token,
+            storage_options=self._storage_options,
         )
 
     def _make_episode_item(

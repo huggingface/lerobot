@@ -15,16 +15,19 @@
 # limitations under the License.
 """Private reader component for LeRobotDataset. Handles random-access reading (HF dataset, delta indices, video decoding)."""
 
+import hashlib
+import shutil
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import datasets
+import fsspec
 import torch
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT
-from lerobot.utils.constants import LANGUAGE_COLUMNS, PAD_TIME
+from lerobot.utils.constants import HF_LEROBOT_HOME, LANGUAGE_COLUMNS, PAD_TIME
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .feature_utils import (
@@ -32,10 +35,12 @@ from .feature_utils import (
     get_delta_indices,
     get_hf_features_from_features,
 )
+from .goosefs_storage import register_goosefs_fsspec
 from .io_utils import (
     hf_transform_to_torch,
     load_nested_dataset,
 )
+from .storage import is_goosefs_uri
 from .utils import delta_window, resolve_episode_indices, shift_timestamps, task_name
 from .video_utils import (
     apply_rgb_transforms,
@@ -270,8 +275,7 @@ class DatasetReader(BaseDatasetReader):
         if len(self._meta.video_keys) > 0:
             for ep_idx in requested_episodes:
                 for vid_key in self._meta.video_keys:
-                    video_path = self.root / self._meta.get_video_file_path(ep_idx, vid_key)
-                    if not video_path.exists():
+                    if not self._video_exists(self._resolve_video_path(ep_idx, vid_key)):
                         return False
 
         return True
@@ -427,6 +431,47 @@ class DatasetReader(BaseDatasetReader):
             for rel in rel_per_item
         ]
 
+    def _resolve_video_path(self, ep_idx_val: int, vid_key: str) -> str:
+        rel = str(self._meta.get_video_file_path(ep_idx_val, vid_key))
+        if self._meta.is_reference_video_mode and self._meta.video_root:
+            root = self._meta.video_root
+            if "://" in root:
+                return root.rstrip("/") + "/" + rel.lstrip("/")
+            return str(Path(root).expanduser() / rel)
+        return str(self.root / rel)
+
+    def _video_storage_options(self) -> dict[str, str]:
+        options = getattr(self._meta, "_storage_options", None)
+        return dict(options) if options else {}
+
+    def _video_exists(self, location: str) -> bool:
+        if "://" not in location:
+            return Path(location).is_file()
+        if is_goosefs_uri(location):
+            register_goosefs_fsspec()
+        filesystem, path = fsspec.core.url_to_fs(location, **self._video_storage_options())
+        return bool(filesystem.exists(path))
+
+    def _local_video_path(self, location: str) -> Path:
+        """Return a local path, caching a remote reference video for PyAV/TorchCodec."""
+        if "://" not in location:
+            return Path(location)
+        if is_goosefs_uri(location):
+            register_goosefs_fsspec()
+        digest = hashlib.sha256(location.encode()).hexdigest()[:16]
+        dest = (
+            HF_LEROBOT_HOME / "cache" / "reference-videos" / digest / Path(location.split("://", 1)[-1]).name
+        )
+        if dest.is_file() and dest.stat().st_size > 0:
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        filesystem, path = fsspec.core.url_to_fs(location, **self._video_storage_options())
+        tmp = dest.with_suffix(dest.suffix + ".partial")
+        with filesystem.open(path, "rb") as src, tmp.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        tmp.replace(dest)
+        return dest
+
     def _query_videos(self, query_timestamps: dict[str, list[float]], ep_idx: int) -> dict[str, torch.Tensor]:
         """Note: When using data workers (e.g. DataLoader with num_workers>0), do not call this function
         in the main process (e.g. by using a second Dataloader with num_workers=0). It will result in a
@@ -436,7 +481,7 @@ class DatasetReader(BaseDatasetReader):
 
         def _decode_single(vid_key: str, query_ts: list[float]) -> tuple[str, torch.Tensor]:
             shifted_query_ts = shift_timestamps(query_ts, ep[f"videos/{vid_key}/from_timestamp"])
-            video_path = self.root / self._meta.get_video_file_path(ep_idx, vid_key)
+            video_path = self._local_video_path(self._resolve_video_path(ep_idx, vid_key))
             frames = decode_video_frames(
                 video_path,
                 shifted_query_ts,
@@ -461,6 +506,109 @@ class DatasetReader(BaseDatasetReader):
         with ThreadPoolExecutor(max_workers=len(items)) as pool:
             futures = [pool.submit(_decode_single, k, ts) for k, ts in items]
             return dict(f.result() for f in futures)
+
+    def _query_videos_batch(
+        self,
+        query_timestamps_list: list[dict[str, list[float]]],
+        ep_idxs: list[int],
+        *,
+        max_working_set_bytes: int = 64 * 1024 * 1024,
+    ) -> list[dict[str, torch.Tensor]]:
+        """Decode video frames across a batch with per-MP4 timestamp deduplication and camera parallelism.
+
+        Deduplicates overlapping timestamps targeting the same physical MP4 within a bounded
+        ``max_working_set_bytes`` budget (default 64 MiB), and decodes distinct cameras in parallel
+        via ``ThreadPoolExecutor``.
+        """
+        n = len(query_timestamps_list)
+        results: list[dict[str, torch.Tensor]] = [{} for _ in range(n)]
+        video_keys = list(self._meta.video_keys)
+        if not video_keys:
+            return results
+
+        def _estimate_frame_bytes(vid_key: str) -> int:
+            shape = self._meta.features[vid_key].get("shape", (480, 640, 3))
+            elems = 1
+            for dim in shape:
+                elems *= int(dim)
+            bytes_per_elem = 1 if self._return_uint8 else 4
+            return max(1, elems * bytes_per_elem)
+
+        def _decode_camera_batch(vid_key: str) -> tuple[str, dict[int, torch.Tensor]]:
+            is_depth = vid_key in self._meta.depth_keys
+            frame_bytes = _estimate_frame_bytes(vid_key)
+            max_frames_per_chunk = max(1, max_working_set_bytes // frame_bytes)
+
+            # Group item requests by physical video file path so overlapping timestamps decode once.
+            by_path: dict[str, list[tuple[int, list[float]]]] = {}
+            for item_i, (q_map, ep_idx) in enumerate(zip(query_timestamps_list, ep_idxs, strict=True)):
+                if vid_key not in q_map:
+                    continue
+                ep = self._meta.episodes[ep_idx]
+                shifted = shift_timestamps(q_map[vid_key], ep[f"videos/{vid_key}/from_timestamp"])
+                vpath = self._resolve_video_path(ep_idx, vid_key)
+                by_path.setdefault(vpath, []).append((item_i, shifted))
+
+            per_item: dict[int, torch.Tensor] = {}
+            for vpath, reqs in by_path.items():
+                # Collect unique timestamps in ascending order keyed by microsecond rounding.
+                unique_key_to_ts: dict[int, float] = {}
+                for _, ts_list in reqs:
+                    for ts in ts_list:
+                        k = round(ts * 1_000_000)
+                        if k not in unique_key_to_ts:
+                            unique_key_to_ts[k] = ts
+
+                sorted_keys = sorted(unique_key_to_ts, key=lambda k: unique_key_to_ts[k])
+                # Keep PyAV from decoding every frame between distant timestamps.
+                clusters: list[list[int]] = []
+                current: list[int] = []
+                for key in sorted_keys:
+                    if current and (
+                        len(current) >= max_frames_per_chunk
+                        or unique_key_to_ts[key] - unique_key_to_ts[current[-1]] > 1.0
+                    ):
+                        clusters.append(current)
+                        current = []
+                    current.append(key)
+                if current:
+                    clusters.append(current)
+                local_path = self._local_video_path(str(vpath))
+                decoded_by_key: dict[int, torch.Tensor] = {}
+                for cluster in clusters:
+                    decoded = decode_video_frames(
+                        local_path,
+                        [unique_key_to_ts[key] for key in cluster],
+                        self._tolerance_s,
+                        self._video_backend,
+                        return_uint8=self._return_uint8,
+                        is_depth=is_depth,
+                    )
+                    if is_depth:
+                        decoded = dequantize_depth_frames(
+                            decoded, self._depth_encoder_configs[vid_key], self._depth_output_unit
+                        )
+                    for key, frame in zip(cluster, decoded, strict=True):
+                        decoded_by_key[key] = frame
+                for item_i, ts_list in reqs:
+                    frames = [decoded_by_key[round(ts * 1_000_000)] for ts in ts_list]
+                    per_item[item_i] = frames[0] if len(frames) == 1 else torch.stack(frames)
+
+            return vid_key, per_item
+
+        if len(video_keys) == 1:
+            vk, mapping = _decode_camera_batch(video_keys[0])
+            for item_i, tensor in mapping.items():
+                results[item_i][vk] = tensor
+        else:
+            with ThreadPoolExecutor(max_workers=len(video_keys)) as pool:
+                futures = [pool.submit(_decode_camera_batch, vk) for vk in video_keys]
+                for fut in futures:
+                    vk, mapping = fut.result()
+                    for item_i, tensor in mapping.items():
+                        results[item_i][vk] = tensor
+
+        return results
 
     def get_item(self, idx: int) -> dict:
         """Return one fully assembled frame dict for a single *relative* index.
@@ -516,13 +664,15 @@ class DatasetReader(BaseDatasetReader):
             for i, tabular in enumerate(self._query_hf_dataset(query_indices_per_item)):
                 items[i].update(tabular)
 
-        # Video frames: decoded one item at a time. We do not group decoding by physical
-        # MP4 across the batch as it competes with the multiple workers of the DataLoader.
         if len(self._meta.video_keys) > 0:
             current_ts = [float(items[i]["timestamp"]) for i in range(n)]
             query_timestamps = self._get_query_timestamps(current_ts, query_indices_per_item)
-            for item, query_ts, ep_idx in zip(items, query_timestamps, ep_idxs, strict=True):
-                item.update(self._query_videos(query_ts, ep_idx))
+            if n == 1:
+                items[0].update(self._query_videos(query_timestamps[0], ep_idxs[0]))
+            else:
+                batch_videos = self._query_videos_batch(query_timestamps, ep_idxs)
+                for item, vid_dict in zip(items, batch_videos, strict=True):
+                    item.update(vid_dict)
 
         for item in items:
             apply_rgb_transforms(item, self._image_transforms, self._meta.camera_keys, self._meta.depth_keys)
