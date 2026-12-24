@@ -341,6 +341,13 @@ class _NormalizationMixin:
         ):
             raise ValueError(f"Unsupported normalization mode: {norm_mode}")
 
+        # Integer and bool inputs cannot represent fractional stats, so casting the stats to their
+        # dtype would truncate them (e.g. std=0.5 -> 0) or fail (bool subtraction). Normalize such
+        # inputs in the stats' floating dtype instead and leave the stats untouched.
+        if not tensor.is_floating_point():
+            compute_dtype = self.dtype if self.dtype.is_floating_point else torch.float32
+            tensor = tensor.to(dtype=compute_dtype)
+
         # For Accelerate compatibility: Ensure stats are on the same device and dtype as the input tensor
         if self._tensor_stats and key in self._tensor_stats:
             first_stat = next(iter(self._tensor_stats[key].values()))
