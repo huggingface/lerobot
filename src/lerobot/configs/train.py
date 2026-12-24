@@ -304,6 +304,11 @@ class TrainPipelineConfig(HubMixin):
         # `base_model`); the resumed weights and processors load from `checkpoint_path`.
 
     def validate(self) -> None:
+        if self.num_workers > 0 and self.prefetch_factor < 1:
+            raise ValueError(
+                f"prefetch_factor must be positive when num_workers > 0, got {self.prefetch_factor}."
+            )
+
         available_contexts = multiprocessing.get_all_start_methods()
         if (
             self.dataloader_multiprocessing_context is not None
