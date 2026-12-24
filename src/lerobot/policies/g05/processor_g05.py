@@ -40,7 +40,6 @@ from lerobot.processor import (
     batch_to_transition,
     load_pretrained_policy_processors,
     policy_action_to_transition,
-    to_relative_actions,
     transition_to_batch,
     transition_to_policy_action,
 )
@@ -489,8 +488,7 @@ class G05RelativeJointActionsStep(RelativeActionsProcessorStep):
         new_transition = transition.copy()
         action = new_transition.get(TransitionKey.ACTION)
         if isinstance(action, torch.Tensor) and state is not None:
-            mask = self._build_mask(action.shape[-1])
-            new_transition[TransitionKey.ACTION] = to_relative_actions(action, state, mask)
+            new_transition[TransitionKey.ACTION] = self.to_relative(action, state)
         return new_transition
 
     def get_config(self) -> dict[str, Any]:
@@ -1219,6 +1217,7 @@ def make_g05_pre_post_processors(
         enabled=config.use_relative_actions,
         exclude_joints=list(config.relative_exclude_joints),
         action_names=list(config.action_feature_names) or None,
+        state_names=list(config.state_feature_names) or None,
         num_obs_steps=config.n_obs_steps,
     )
     recipe = _training_recipe(config)

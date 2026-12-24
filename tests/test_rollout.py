@@ -317,6 +317,48 @@ def test_build_rollout_context_uses_resolved_device(
             robot.disconnect()
 
 
+@pytest.mark.parametrize(
+    ("state_feature_names", "expected_state_order"),
+    [
+        (["motor_3.pos", "motor_1.pos", "motor_2.pos"], ["motor_3.pos", "motor_1.pos", "motor_2.pos"]),
+        # Without state names (older checkpoints), the state follows the action order.
+        (None, ["motor_2.pos", "motor_3.pos", "motor_1.pos"]),
+    ],
+)
+def test_rollout_state_follows_the_checkpoint_state_order(
+    monkeypatch: pytest.MonkeyPatch, state_feature_names, expected_state_order
+) -> None:
+    import lerobot.rollout.context as rollout_context
+    from lerobot.policies.act.configuration_act import ACTConfig
+    from lerobot.processor import PolicyProcessorPipeline
+    from lerobot.rollout import RolloutConfig
+    from lerobot.utils.constants import ACTION, OBS_STATE
+    from tests.mocks.mock_robot import MockRobot, MockRobotConfig
+
+    policy_config = ACTConfig(device="cpu", pretrained_path=Path("unused-checkpoint"))
+    policy_config.action_feature_names = ["motor_2.pos", "motor_3.pos", "motor_1.pos"]
+    policy_config.state_feature_names = state_feature_names
+    robot_config = MockRobotConfig(random_values=False, static_values=[0.0, 0.0, 0.0])
+    cfg = RolloutConfig(robot=robot_config, policy=policy_config, device="cpu", tf32=None)
+    robot = MockRobot(robot_config)
+    monkeypatch.setattr(rollout_context, "_load_pretrained_policy", lambda _: torch.nn.Linear(3, 3))
+    monkeypatch.setattr(
+        rollout_context,
+        "make_pre_post_processors",
+        lambda **_: (PolicyProcessorPipeline([]), PolicyProcessorPipeline([])),
+    )
+    monkeypatch.setattr(rollout_context, "make_robot_from_config", lambda _: robot)
+
+    try:
+        ctx = rollout_context.build_rollout_context(cfg, threading.Event())
+        assert list(ctx.data.dataset_features[OBS_STATE]["names"]) == expected_state_order
+        assert list(ctx.data.dataset_features[ACTION]["names"]) == policy_config.action_feature_names
+        assert ctx.data.ordered_action_keys == policy_config.action_feature_names
+    finally:
+        if robot.is_connected:
+            robot.disconnect()
+
+
 @pytest.mark.parametrize("failure_stage", ["engine", "observation"])
 def test_local_setup_failure_releases_hardware_and_dataset(monkeypatch, tmp_path, failure_stage):
     import lerobot.rollout.context as rollout_context

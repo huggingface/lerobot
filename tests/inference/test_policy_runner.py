@@ -224,6 +224,36 @@ def test_relative_exclusion_uses_explicit_action_names_and_rejects_permuted_stat
         )
 
 
+def test_checkpoint_state_names_set_the_served_state_order():
+    """A checkpoint that saved its state names is served in that order, and pairs dims by name."""
+    policy = ConformingPolicy(tiny_config())
+    pre, post = processors(policy.config, relative=True)
+    relative = next(step for step in pre.steps if isinstance(step, RelativeActionsProcessorStep))
+    action_names = ("joint_a.pos", "joint_b.pos", "gripper.pos")
+    state_names = ("gripper.pos", "joint_b.pos", "joint_a.pos")
+    policy.config.state_feature_names = list(state_names)
+    relative.exclude_joints = ["gripper.pos"]
+    relative.action_names, relative.state_names = list(action_names), list(state_names)
+    contract = runner_for(policy).capabilities
+    action_feature = replace(contract.action_feature, names=action_names)
+
+    def serve(names):
+        features = tuple(
+            replace(feature, names=names) if feature.name == OBS_STATE else feature
+            for feature in contract.features
+        )
+        return PolicyRunner(
+            policy, pre, post, action_interval=0.03, features=features, action_feature=action_feature
+        )
+
+    state = np.array([100.0, 20.0, 10.0], dtype=np.float32)
+    snapshot = replace(observation(), features={**observation().features, OBS_STATE: state})
+    actions = serve(state_names).predict(snapshot).canonical_actions[0]
+    torch.testing.assert_close(actions, torch.tensor([11.0, 24.0, 7.0]))  # joint_a = 10 + 1, joint_b = 20 + 4
+    with pytest.raises(ValueError, match="differs from checkpoint state_feature_names"):
+        serve(action_names)
+
+
 def test_deployment_can_disable_text_and_cannot_enable_an_unsupported_head():
     policy = ConformingPolicy(tiny_config())
     runner = runner_for(policy, language_enabled=False)

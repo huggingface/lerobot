@@ -70,7 +70,6 @@ from lerobot.processor import (
     RenameObservationsProcessorStep,
     load_pretrained_policy_processors,
     policy_action_to_transition,
-    to_relative_actions,
     transition_to_policy_action,
 )
 from lerobot.utils.constants import (
@@ -718,6 +717,7 @@ def _make_relative_action_training_stats(
     *,
     exclude_joints: list[str] | None,
     action_names: list[str] | None,
+    state_names: list[str] | None = None,
     preserve_action_horizon: bool = True,
 ) -> dict[str, dict[str, Any]]:
     try:
@@ -735,6 +735,7 @@ def _make_relative_action_training_stats(
         enabled=True,
         exclude_joints=list(exclude_joints or []),
         action_names=action_names,
+        state_names=state_names,
     )
     stats = deepcopy(getattr(getattr(dataset, "meta", None), "stats", {}) or {})
     chunks_by_horizon: list[list[np.ndarray]] | None = None
@@ -754,11 +755,7 @@ def _make_relative_action_training_stats(
                     f"({action_batch.shape[0]} vs {state_batch.shape[0]})."
                 )
 
-        relative_action = to_relative_actions(
-            action_batch,
-            state_batch,
-            relative_step._build_mask(action_batch.shape[-1]),
-        )
+        relative_action = relative_step.to_relative(action_batch, state_batch)
         if not preserve_action_horizon:
             relative_action = relative_action.reshape(-1, relative_action.shape[-1]).unsqueeze(0)
             pad_mask = None
@@ -834,6 +831,7 @@ def _make_relative_action_training_stats_from_dataset_meta(
         dataset,
         exclude_joints=list(config.relative_exclude_joints or []),
         action_names=_resolve_action_feature_names_from_dataset_meta(dataset_meta),
+        state_names=_resolve_feature_names_from_dataset_meta(dataset_meta, OBS_STATE),
         preserve_action_horizon=True,
     )
 
@@ -1245,6 +1243,7 @@ def make_groot_pre_post_processors(
             enabled=True,
             exclude_joints=list(config.relative_exclude_joints or []),
             action_names=_resolve_action_feature_names_from_dataset_meta(dataset_meta),
+            state_names=_resolve_feature_names_from_dataset_meta(dataset_meta, OBS_STATE),
         )
         input_steps.insert(2, relative_step)
 

@@ -69,6 +69,7 @@ class VLAJEPAConfig(PreTrainedConfig):
     relative_exclude_joints: list[str] = field(default_factory=lambda: ["gripper"])
     # Populated at runtime from dataset metadata by make_policy (used to build the exclude mask).
     action_feature_names: list[str] | None = None
+    state_feature_names: list[str] | None = None
 
     num_action_tokens_per_timestep: int = 8
     num_embodied_action_tokens_per_instruction: int = 32
