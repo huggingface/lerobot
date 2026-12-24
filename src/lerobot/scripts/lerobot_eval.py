@@ -523,10 +523,6 @@ def eval_policy(
             raise exc
 
     start = time.time()
-    # Preserve the mode for direct callers. eval_policy_all scopes the mode
-    # around all tasks so parallel evaluations cannot race with each other.
-    was_training = policy.training
-    policy.eval()
 
     # Determine how many batched rollouts we need to get n_episodes. Note that if n_episodes is not evenly
     # divisible by env.num_envs we end up discarding some data in the last batch.
@@ -597,7 +593,10 @@ def eval_policy(
                 )
             )
 
+    # Direct callers may be training. eval_policy_all already sets eval mode across tasks.
+    was_training = policy.training
     try:
+        policy.eval()
         # we dont want progress bar when we use slurm, since it clutters the logs
         progbar = trange(n_batches, desc="Stepping through eval batches", disable=inside_slurm())
         for batch_ix in progbar:
@@ -748,13 +747,14 @@ def eval_policy(
                 {"running_success_rate": f"{np.mean(all_successes[:n_episodes]).item() * 100:.1f}%"}
             )
     finally:
-        # Wait till all video rendering threads are done.
-        for thread in threads:
-            thread.join()
-
-        if recording_datasets is not None:
-            for ds in recording_datasets:
-                ds.finalize()
+        try:
+            for thread in threads:
+                thread.join()
+            if recording_datasets is not None:
+                for ds in recording_datasets:
+                    ds.finalize()
+        finally:
+            policy.train(was_training)
 
     if recording_datasets is not None and recording_repo_id is not None:
         _push_recordings_to_hub(recording_datasets, recording_private)
@@ -804,8 +804,6 @@ def eval_policy(
 
     if save_predicted_video:
         info["predicted_video_paths"] = predicted_video_paths
-
-    policy.train(was_training)
 
     return info
 
