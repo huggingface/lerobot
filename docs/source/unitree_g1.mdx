@@ -97,10 +97,10 @@ lerobot-teleoperate \
   --teleop.id=wbc_unitree \
   --robot.cameras='{"global_view": {"type": "zmq", "server_address": "localhost", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30, "warmup_s": 5}}' \
   --display_data=true \
-  --robot.controller=GrootLocomotionController
+  --robot.controller.type=gr00t_locomotion
 ```
 
-This will launch a [MuJoCo sim instance](https://huggingface.co/lerobot/unitree-g1-mujoco/tree/main) for the G1. You can connect a gamepad to your machine before launching in order to control the robot's locomotion in sim. We support both [HolosomaLocomotionController](https://github.com/amazon-far/holosoma) and [GrootLocomotionController](https://github.com/NVlabs/GR00T-WholeBodyControl) via `--robot.controller`.
+This will launch a [MuJoCo sim instance](https://huggingface.co/lerobot/unitree-g1-mujoco/tree/main) for the G1. You can connect a gamepad to your machine before launching in order to control the robot's locomotion in sim. We support both [HolosomaLocomotionController](https://github.com/amazon-far/holosoma) and [GrootLocomotionController](https://github.com/NVlabs/GR00T-WholeBodyControl) via `--robot.controller.type`.
 
 - Press `9` to release the robot
 - Press `7` / `8` to increase / decrease waist height
@@ -115,7 +115,7 @@ lerobot-teleoperate \
   --robot.is_simulation=true \
   --robot.end_effector=dex3 \
   --teleop.id=wbc_unitree \
-  --robot.controller=GrootLocomotionController
+  --robot.controller.type=gr00t_locomotion
 ```
 
 The sim publishes the model's cameras over ZMQ on `--robot.sim_camera_port` (5555 by default), which is where the `zmq` cameras in `--robot.cameras` read them from. Pass `--robot.sim_publish_images=false` to open MuJoCo's interactive window instead: the sim renders either its cameras or its window, never both, since the offscreen contexts belong to the thread that creates them rather than to the viewer's. `--robot.sim_onscreen` names that choice outright rather than leaving it to the cameras, and asking for both is refused; set it and `--robot.sim_publish_images` both false to render neither, which is what a machine with no display can do.
@@ -230,7 +230,9 @@ ssh unitree@<ROBOT_WIFI_IP>
 
 ### Input Devices and Whole-Body Controllers
 
-Here, **controller** refers to the robot's whole-body control policy selected with `--robot.controller`, such as GR00T, Holosoma, or SONIC. The Unitree wireless remote and the exoskeleton thumbsticks are **input devices**.
+Here, **controller** refers to the robot's whole-body control policy selected with `--robot.controller.type`, such as GR00T, Holosoma, or SONIC. The Unitree wireless remote and the exoskeleton thumbsticks are **input devices**.
+
+The 23-joint G1 reports the same 29 state slots as the 29-joint model, but not every slot has a motor. LeRobot checks the controller's required joints by name before connecting. GR00T and Holosoma can run on either model: they drive the legs and waist, skipping waist roll and pitch on the 23-joint model. SONIC requires all 29 motors.
 
 The G1 teleoperator represents their axes and buttons as `JoystickState`.
 
@@ -260,10 +262,10 @@ lerobot-teleoperate \
   --teleop.id=wbc_unitree \
   --robot.cameras='{"global_view": {"type": "zmq", "server_address": "<ROBOT_IP>", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30}}' \
   --display_data=true \
-  --robot.controller=HolosomaLocomotionController
+  --robot.controller.type=holosoma_locomotion
 ```
 
-We support both [GrootLocomotionController](https://github.com/NVlabs/GR00T-WholeBodyControl) and [HolosomaLocomotionController](https://github.com/amazon-far/holosoma) via `--robot.controller`.
+We support both [GrootLocomotionController](https://github.com/NVlabs/GR00T-WholeBodyControl) and [HolosomaLocomotionController](https://github.com/amazon-far/holosoma) via `--robot.controller.type`.
 
 ---
 
@@ -344,7 +346,7 @@ lerobot-rollout \
   --policy.device=cuda \
   --robot.type=unitree_g1 \
   --robot.is_simulation=false \
-  --robot.controller=HolosomaLocomotionController \
+  --robot.controller.type=holosoma_locomotion \
   --robot.cameras='{"global_view": {"type": "zmq", "server_address": "<ROBOT_IP>", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30}}' \
   --task="task_description" \
   --duration=1000 \
@@ -365,7 +367,7 @@ SONIC has a separate retained-token contract described below.
 
 LeRobot now ports the **decoder** half of NVIDIA's [SONIC](https://nvlabs.github.io/GEAR-SONIC/) whole-body deploy stack as the `SonicWholeBodyController`. Instead of commanding joints, the policy outputs a 64-D **latent motion token** (`motion_token.{i}.pos`) each tick; the SONIC decoder maps that token plus recent proprioception history onto a residual action that is scaled and added to the standing pose, producing 50 Hz joint-position targets for all 29 DoF.
 
-The controller loads its ONNX decoder and all deploy constants (PD gains, `default_angles`, `action_scale`, and the neutral token) from [`lerobot/sonic_decoder`](https://huggingface.co/lerobot/sonic_decoder). The repo also ships a distilled low-latency decoder, selectable with the controller's `policy_type="low_latency"` argument (defaults to `"default"`).
+The controller loads its ONNX decoder and all deploy constants (PD gains, `default_angles`, `action_scale`, and the neutral token) from [`lerobot/sonic_decoder`](https://huggingface.co/lerobot/sonic_decoder). The repo also ships a distilled low-latency decoder, selectable with `--robot.controller.policy_type=low_latency` (defaults to `default`).
 
 ### Test in Simulation
 
@@ -378,7 +380,7 @@ lerobot-rollout \
   --policy.device=cuda \
   --robot.type=unitree_g1 \
   --robot.is_simulation=true \
-  --robot.controller=SonicWholeBodyController \
+  --robot.controller.type=sonic_whole_body \
   --robot.cameras='{"ego_view": {"type": "zmq", "server_address": "localhost", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30, "warmup_s": 15}}'
 ```
 
@@ -423,7 +425,7 @@ lerobot-rollout \
   --robot.type=unitree_g1 \
   --robot.is_simulation=false \
   --robot.robot_ip=127.0.0.1 \
-  --robot.controller=SonicWholeBodyController \
+  --robot.controller.type=sonic_whole_body \
   --robot.cameras='{"ego_view": {"type": "zmq", "server_address": "127.0.0.1", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30, "warmup_s": 5}}' \
   --task='walk forward' \
   --fps=30 \
@@ -439,6 +441,107 @@ the token back to its connect-time value. `/stop` still closes the remote sessio
 the robot through the normal controller shutdown path.
 
 With `SonicWholeBodyController`, the observation state is the 64-D token echo rather than the 29 joint positions, so a compatible checkpoint must be trained against that state. On connect, the robot eases joints to the decoder's `default_angles` before the controller takes over.
+
+---
+
+## Controller Runtime
+
+A controller runs outside the robot class. `make_robot_from_config(config)` builds the G1 driver and,
+when `config.controller` is set, wraps it in a `ControlledRobot` that steps the controller in its own
+thread. The controller turns the commands you send (a joystick, a token) into joint targets; the driver
+writes them to the motors.
+
+### Startup and Shutdown
+
+`robot.connect()` starts a session:
+
+1. The controller's PD gains are handed to the G1, which then opens its DDS channels and waits for the first robot state.
+2. The G1 moves to the controller's home pose (the pose its policy was trained around).
+3. The controller is reset and the command is cleared. Nothing sent before `connect()`, in this session or an earlier one, is replayed.
+4. The controller thread starts. Until the first command arrives it runs the neutral command, so the robot stands in place.
+
+`robot.reset()` repeats steps 2 and 3 while the thread waits. If a step is still running when `reset()` is called, its result is discarded.
+
+`robot.disconnect()` ends the session before anything else. A step still in inference, or an action still waiting to be sent, can no longer reach the motors. The controller thread is then stopped, and the physical G1 publishes its final command with zero gains and zero torque, which is always the last packet of the session. The robot goes limp at that point, so support it before you disconnect.
+
+`connect()` and `disconnect()` can be called again safely:
+
+- `connect()` on a running session does nothing.
+- If `connect()` fails partway, the robot is disconnected again before the error is raised.
+- After a controller failure, `connect()` raises until `disconnect()` has been called.
+- `send_action()` and `reset()` raise `DeviceNotConnectedError` outside a session.
+- If the controller thread is stuck inside a step for more than two seconds, `disconnect()` still disconnects the robot and then raises `TimeoutError`. Nothing the stuck step computes is published, and `connect()` refuses to start a new session until it returns.
+
+### Holding and Recording
+
+`lerobot-rollout` holds a robot when it has no fresh action to send, for example while a remote policy is still computing. Under a controller, the hold is the controller's to define:
+
+| Controller      | Hold                                                                                                                                                           |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SONIC           | The last token is sent again. The decoder keeps balancing on it, and the command does not time out.                                                            |
+| GR00T, Holosoma | None: a held joystick velocity would keep the robot walking. A rollout with a remote policy needs a hold and refuses to start; other rollouts run without one. |
+
+Recording stores the action as it was requested, in the units of the robot's action features: the 64 token values for SONIC, the joystick values and arm targets for GR00T and Holosoma. With SONIC, the observation is the 64-value token the decoder last ran, recorded as `observation.state`, and the camera frames. The G1's joint and IMU readings are not part of it.
+
+### Faults and Timeouts
+
+The controller thread decides what reaches the motors when something goes wrong:
+
+| Event                                                                   | What the robot does                                                                                                                                                              |
+| ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No command for `command_timeout_s` (1 s by default)                     | The stale command is dropped and the controller runs its neutral command: zero velocity for GR00T and Holosoma, the neutral token for SONIC. The robot keeps balancing in place. |
+| No robot state for `feedback_timeout_s` (0.5 s by default)              | The session fails. The G1 publishes zero gains and zero torque on every joint (it goes limp), and nothing after that.                                                            |
+| The controller raises, or returns nonfinite or incomplete joint targets | The session fails the same way, before any target of that step is written.                                                                                                       |
+| An action with an unknown key or a value that is not a finite number    | `send_action()` raises `ValueError` and ignores the whole action. The last valid command stays in force until its own deadline.                                                  |
+
+Commands and feedback age separately. Arm targets sent next to a locomotion controller do not refresh
+the command deadline, so moving the arms never keeps a walking command alive. Both deadlines are checked
+again right before a step is published, so they hold when inference is slow.
+
+After a failure every call on the robot raises `RuntimeError` with the original error as its cause,
+until `disconnect()`. Both timeouts are controller options, for example
+`--robot.controller.command_timeout_s=0.5`.
+
+<Tip warning={true}>
+  A failed session makes the G1 passive: support the robot, or keep it on the
+  gantry, whenever you test a new controller or network setup.
+</Tip>
+
+### Migrating from Earlier Releases
+
+Controllers used to run inside `UnitreeG1`. The names that moved:
+
+| Before                                                 | Now                                                      |
+| ------------------------------------------------------ | -------------------------------------------------------- |
+| `RobotController` in `lerobot.robots.unitree_g1`       | `Controller` in `lerobot.controllers`                    |
+| `make_robot_controller("SonicWholeBodyController")`    | `make_controller(SonicWholeBodyConfig())`                |
+| `run_step(action, lowstate)` with the raw DDS lowstate | `run_step(action, state)` with a decoded `LowLevelState` |
+| `action_ft`, `observation_ft`                          | `action_features`, `observation_features`                |
+| `robot.controller_input`, `robot.controller_output`    | Removed; send commands with `robot.send_action()`        |
+
+The controller is selected by its config type. The class name that earlier releases took still loads,
+from the command line, a saved config file and Python, with a `FutureWarning` that names the
+replacement:
+
+| Before                                                       | Now                                                  |
+| ------------------------------------------------------------ | ---------------------------------------------------- |
+| `--robot.controller=GrootLocomotionController`               | `--robot.controller.type=gr00t_locomotion`           |
+| `--robot.controller=HolosomaLocomotionController`            | `--robot.controller.type=holosoma_locomotion`        |
+| `--robot.controller=SonicWholeBodyController`                | `--robot.controller.type=sonic_whole_body`           |
+| `"controller": "SonicWholeBodyController"` in a saved config | `"controller": {"type": "sonic_whole_body"}`         |
+| `UnitreeG1Config(controller="SonicWholeBodyController")`     | `UnitreeG1Config(controller=SonicWholeBodyConfig())` |
+
+A config loaded from the old form is saved back in the new one. Any other name is an error that lists
+the controller types.
+
+Build the robot with `make_robot_from_config(config)`. `UnitreeG1(config)` builds the driver alone: when
+`config.controller` is set, its `connect()` raises instead of commanding the joints without the
+controller you selected. Set `config.controller` to `None` to drive the joints directly.
+
+`lerobot.controllers` exports the configs, `Controller`, `LowLevelState`, `LowLevelControl`,
+`ControlledRobot` and `make_controller`. Controller classes are imported from their own module, for
+example `from lerobot.controllers.unitree_g1 import SonicWholeBodyController`; importing one does not
+import the others, and ONNX Runtime is only required once a checkpoint is loaded.
 
 ---
 

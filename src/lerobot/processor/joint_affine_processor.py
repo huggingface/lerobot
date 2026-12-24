@@ -51,11 +51,15 @@ class JointAffineProcessorStep(ProcessorStep):
             Offset of each mapped entry, in the policy's frame. `None` uses zeros.
         inverse (`bool`, *optional*, defaults to `False`):
             Map from the policy's frame to the robot's: `(x - offsets) / scales`.
+        observation_key (`str`, *optional*, defaults to `OBS_STATE`):
+            The observation feature the step maps, for state vectors living under another key
+            (`observation.joint_vel`, ...). The action, when present, is mapped either way.
     """
 
     scales: list[float] = field(default_factory=list)
     offsets: list[float] | None = None
     inverse: bool = False
+    observation_key: str = OBS_STATE
 
     def __post_init__(self) -> None:
         if self.offsets is not None and len(self.offsets) != len(self.scales):
@@ -90,10 +94,10 @@ class JointAffineProcessorStep(ProcessorStep):
             return transition
         transition = transition.copy()
         observation = transition.get(TransitionKey.OBSERVATION)
-        if observation is not None and OBS_STATE in observation:
+        if observation is not None and self.observation_key in observation:
             transition[TransitionKey.OBSERVATION] = {
                 **observation,
-                OBS_STATE: self._map(observation[OBS_STATE]),
+                self.observation_key: self._map(observation[self.observation_key]),
             }
         action = transition.get(TransitionKey.ACTION)
         if isinstance(action, torch.Tensor | np.ndarray):
@@ -120,7 +124,7 @@ class JointAffineProcessorStep(ProcessorStep):
         n = len(factors)
         flipped = factors < 0
         mapped_stats = dict(stats)
-        for key in (OBS_STATE, ACTION):
+        for key in (self.observation_key, ACTION):
             if key not in stats:
                 continue
             feature_stats = dict(stats[key])
@@ -146,7 +150,12 @@ class JointAffineProcessorStep(ProcessorStep):
         return mapped_stats
 
     def get_config(self) -> dict[str, Any]:
-        return {"scales": self.scales, "offsets": self.offsets, "inverse": self.inverse}
+        return {
+            "scales": self.scales,
+            "offsets": self.offsets,
+            "inverse": self.inverse,
+            "observation_key": self.observation_key,
+        }
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]

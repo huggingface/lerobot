@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 
 from lerobot.cameras import CameraConfig
+from lerobot.controllers import ControllerConfig
 from lerobot.envs import G1EndEffector, UnitreeG1MujocoEnvConfig
 
 from ..config import RobotConfig
@@ -65,17 +66,15 @@ class UnitreeG1Config(RobotConfig):
     # Compensates for gravity on the unitree's arms using the arm ik solver
     gravity_compensation: bool = False
 
-    # Controller class name, e.g. GrootLocomotionController / HolosomaLocomotionController /
-    # SonicWholeBodyController. None disables it.
-    controller: str | None = None
-
     embodiment: str = "g1_29"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         super().__post_init__()
         spec = get_g1_embodiment(self.embodiment)
-        if self.controller in spec.unsupported_controllers:
-            raise ValueError(f"{self.controller} is not supported for {self.embodiment}")
+        # A legacy controller name is a config by now: RobotConfig.__post_init__ migrated it.
+        controller = self.controller
+        if isinstance(controller, ControllerConfig) and controller.type in spec.unsupported_controllers:
+            raise ValueError(f"{controller.type} is not supported for {self.embodiment}")
         if self.gravity_compensation and not spec.supports_gravity_compensation:
             raise ValueError(f"Gravity compensation is not implemented for {self.embodiment}")
         default_kp, default_kd = spec.default_gains()
