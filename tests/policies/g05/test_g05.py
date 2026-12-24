@@ -1945,7 +1945,7 @@ def test_cot_text_is_cut_before_the_action_segment():
 def test_default_recipe_mixes_cot_subtask_as_task_and_plain_samples():
     pytest.importorskip("datasets", reason="recipe rendering requires lerobot[dataset]")
     from lerobot.datasets.language_render import render_sample
-    from lerobot.datasets.recipe import TrainingRecipe
+    from lerobot.utils.recipe import TrainingRecipe
 
     recipe = TrainingRecipe.from_dict(_config(predict_cot=True, use_language_recipe=True).recipe)
     subtask = {

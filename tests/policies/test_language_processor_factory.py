@@ -135,7 +135,7 @@ def test_training_entrypoint_only_rebuilds_for_language_finetuning(
     pre.save_pretrained(checkpoint_dir)
     post.save_pretrained(checkpoint_dir)
     config.pretrained_path = str(checkpoint_dir)
-    from lerobot.datasets.recipe import MessageTurn, TrainingRecipe, resolve_recipe_override
+    from lerobot.utils.recipe import MessageTurn, TrainingRecipe, resolve_recipe_override
 
     recipe = TrainingRecipe(messages=[MessageTurn(role="user", content="${task}", stream="low_level")])
     if recipe_mode == "yaml":
@@ -168,11 +168,10 @@ def test_training_entrypoint_only_rebuilds_for_language_finetuning(
     torch.testing.assert_close(post(torch.tensor([[1.0]])), torch.tensor([[12.0 if resume else 22.0]]))
 
 
-@pytest.mark.dataset
 @pytest.mark.parametrize("for_training", [False, True])
-def test_checkpoint_renderer_uses_saved_recipe_and_stats(tmp_path, for_training, dataset_dependencies):
-    from lerobot.datasets.recipe import MessageTurn, TrainingRecipe
+def test_checkpoint_renderer_uses_saved_recipe_and_stats(tmp_path, for_training):
     from lerobot.processor import RenderRuntimeMessagesStep, RenderTrainingMessagesStep
+    from lerobot.utils.recipe import MessageTurn, TrainingRecipe
 
     recipe = TrainingRecipe(
         messages=[
@@ -223,7 +222,7 @@ def test_finetuning_preserves_statistics_adapted_by_policy_factory(monkeypatch, 
     monkeypatch.setattr(processor_act, "make_act_pre_post_processors", adapted_factory)
     config = _act_config()
     config.pretrained_path = "unused-model-weights-path"
-    from lerobot.datasets.recipe import MessageTurn, TrainingRecipe
+    from lerobot.utils.recipe import MessageTurn, TrainingRecipe
 
     config.recipe = TrainingRecipe(messages=[MessageTurn(role="user", content="${task}", stream="low_level")])
     cfg = SimpleNamespace(
@@ -259,9 +258,9 @@ def test_pipeline_without_recipe_preserves_training_inputs_and_renders_vqa():
 def test_fresh_training_preserves_relative_action_links_and_batch_renaming(
     monkeypatch, caplog, training_dependencies
 ):
-    from lerobot.datasets.recipe import MessageTurn, TrainingRecipe
     from lerobot.policies.act import processor_act
     from lerobot.scripts.lerobot_train import _preprocess_dataset_batch
+    from lerobot.utils.recipe import MessageTurn, TrainingRecipe
 
     original_factory = processor_act.make_act_pre_post_processors
     created = []
@@ -315,10 +314,8 @@ def test_policy_consent_reaches_both_loaded_processors(monkeypatch, consent, ove
 
 
 @pytest.mark.parametrize("consent,override", [(False, None), (True, None), (False, True), (True, False)])
-@pytest.mark.parametrize("policy_type", ["pi0_fast", pytest.param("fineart_vla", marks=pytest.mark.dataset)])
+@pytest.mark.parametrize("policy_type", ["pi0_fast", "fineart_vla"])
 def test_fresh_fast_processors_receive_consent(monkeypatch, consent, override, policy_type):
-    if policy_type == "fineart_vla":
-        pytest.importorskip("datasets")
     from lerobot.processor import tokenizer_processor
 
     monkeypatch.setattr(tokenizer_processor, "_transformers_available", True)

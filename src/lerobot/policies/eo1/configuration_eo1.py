@@ -28,6 +28,7 @@ from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
+from lerobot.utils.recipe import resolve_recipe_override
 
 if TYPE_CHECKING or _transformers_available:
     from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
@@ -45,7 +46,7 @@ EO1_DEFAULT_SYSTEM_MESSAGE = "You are a helpful physical assistant."
 
 
 def _eo1_default_recipe() -> dict:
-    """Serialized recipe; keep policy config discovery independent of dataset extras."""
+    """Serialized default recipe."""
     return {
         "messages": [
             {
@@ -166,8 +167,6 @@ class EO1Config(PreTrainedConfig):
         super().__post_init__()
 
         if self.recipe_path is not None:
-            from lerobot.datasets import resolve_recipe_override
-
             self.recipe = asdict(resolve_recipe_override(self.recipe, self.recipe_path))
 
         if self.n_action_steps > self.chunk_size:

@@ -12,7 +12,7 @@ from lerobot.datasets.language_render import (  # noqa: E402
     nth_prev,
     render_sample,
 )
-from lerobot.datasets.recipe import MessageTurn, TrainingRecipe  # noqa: E402
+from lerobot.utils.recipe import MessageTurn, TrainingRecipe  # noqa: E402
 
 pytestmark = pytest.mark.dataset
 

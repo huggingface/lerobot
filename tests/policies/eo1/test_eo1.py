@@ -393,10 +393,10 @@ def test_recipe_config_round_trip_and_optional_rendering(recipe_enabled):
 @pytest.mark.parametrize("system_prompt", [None, "Use concise robot instructions."])
 @pytest.mark.parametrize("include_user", [False, True])
 def test_model_messages_preserve_system_prompt_and_target_alignment(system_prompt, include_user):
-    from lerobot.datasets.recipe import MessageTurn, TrainingRecipe, render_message_turns
     from lerobot.lerobot_types import TransitionKey
     from lerobot.policies.eo1.processor_eo1 import EO1PrepareModelMessagesStep
     from lerobot.processor.converters import create_transition
+    from lerobot.utils.recipe import MessageTurn, TrainingRecipe, render_message_turns
 
     turns = []
     if system_prompt is not None:
@@ -478,10 +478,10 @@ def test_saved_message_processor_registry_name_still_loads():
 @pytest.mark.parametrize("query_kind", ["next_subtask", "vqa"])
 @pytest.mark.parametrize("include_user", [False, True])
 def test_training_and_generation_share_state_conditioned_prefix(query_kind, include_user):
-    from lerobot.datasets.recipe import MessageTurn, TrainingRecipe, render_message_turns
     from lerobot.lerobot_types import TransitionKey
     from lerobot.policies.eo1.processor_eo1 import EO1PrepareModelMessagesStep
     from lerobot.processor.converters import create_transition
+    from lerobot.utils.recipe import MessageTurn, TrainingRecipe, render_message_turns
 
     turns = [MessageTurn(role="system", content="Robot assistant", stream="high_level")]
     if include_user:
