@@ -77,8 +77,8 @@ class Flux3Config(PreTrainedConfig):
             property of the pretrained trunk, not of the dataset: keep the checkpoint's value.
         gripper_flip_dims: Action / state dims the model sees as ``1 - x`` (the reference recipe stores the
             gripper as an open fraction). Applied symmetrically on the way in and out. ``[]`` = none.
-        use_relative_actions: Train / deploy on state-relative actions (deltas to the current state);
-            deployment is unavailable until RTC is implemented. The gripper stays absolute (``relative_exclude_joints``).
+        use_relative_actions: Train / deploy on state-relative actions (deltas to the current state). The
+            gripper stays absolute (``relative_exclude_joints``).
         trunk_weights: Action-pretrained trunk to start a finetune from (``.safetensors`` path or Hub
             ``repo_id:filename``). ``None`` = random init (wiring tests / weights loaded afterwards by
             ``from_pretrained``).
