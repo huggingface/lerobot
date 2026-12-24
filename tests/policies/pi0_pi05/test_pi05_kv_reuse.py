@@ -31,18 +31,27 @@ projector is built for a 2048-wide text stream whatever the variant says.
 import pytest
 import torch
 
-from lerobot.configs.types import FeatureType, PolicyFeature
-from lerobot.policies.kv_reuse import KVReuseConfig, KVReusePolicy, ReuseLevel
-from lerobot.policies.pi05.configuration_pi05 import PI05Config
-from lerobot.policies.pi05.modeling_pi05 import PI05Policy
-from lerobot.utils.constants import (
+pytest.importorskip("transformers")
+
+from lerobot.configs.types import FeatureType, PolicyFeature  # noqa: E402
+from lerobot.policies.kv_reuse import KVReuseConfig, KVReusePolicy, ReuseLevel  # noqa: E402
+from lerobot.policies.pi05.configuration_pi05 import PI05Config  # noqa: E402
+from lerobot.policies.pi05.modeling_pi05 import PI05Policy  # noqa: E402
+from lerobot.utils.constants import (  # noqa: E402
     ACTION,
     OBS_LANGUAGE_ATTENTION_MASK,
     OBS_LANGUAGE_TOKENS,
     OBS_STATE,
 )
-from lerobot.utils.random_utils import set_seed
-from tests.utils import DEVICE
+from lerobot.utils.random_utils import set_seed  # noqa: E402
+from tests.utils import DEVICE  # noqa: E402
+
+# The full gemma_2b + gemma_300m stack is 4 B float32 parameters: too much for a CPU runner, and
+# the reason this file belongs to the GPU job rather than the CPU tiers. `tests/conftest.py` puts
+# any test under `tests/policies/` that skips for want of an accelerator into the `gpu` mark.
+pytestmark = pytest.mark.skipif(
+    DEVICE == "cpu", reason="builds the full gemma_2b + gemma_300m backbone; needs an accelerator"
+)
 
 TOP = "observation.images.top"
 WRIST = "observation.images.wrist"
