@@ -393,7 +393,11 @@ def test_push_to_hub_ignores_unpublished_score_parts(tmp_path, monkeypatch):
     assert list(filter_repo_objects(paths, ignore_patterns=ignore_patterns)) == ["scores/progress.parquet"]
 
 
+@pytest.mark.parametrize("revision", [None, "main", "v3.0"])
+@pytest.mark.parametrize("subfolder", [None, "datasets/demo"])
 def test_without_root_reads_different_revisions_from_distinct_snapshot_roots(
+    revision,
+    subfolder,
     tmp_path,
     info_factory,
     stats_factory,
@@ -411,11 +415,12 @@ def test_without_root_reads_different_revisions_from_distinct_snapshot_roots(
     repo_id = DUMMY_REPO_ID
     old_revision = "b59010db93eb6cc3cf06ef2f7cae1bbe62b726d9"
     cache_root = tmp_path / "lerobot_cache"
-    main_root = cache_root / "hub" / "datasets--dummy--repo" / "snapshots" / "commit-main"
-    old_root = cache_root / "hub" / "datasets--dummy--repo" / "snapshots" / "commit-old"
+    main_revision = "a" * 40
+    main_root = cache_root / "hub" / "datasets--dummy--repo" / "snapshots" / main_revision
+    old_root = cache_root / "hub" / "datasets--dummy--repo" / "snapshots" / old_revision
 
     _write_dataset_tree(
-        main_root,
+        main_root / (subfolder or ""),
         motor_features=SNAPSHOT_MAIN_FEATURES,
         info_factory=info_factory,
         stats_factory=stats_factory,
@@ -429,7 +434,7 @@ def test_without_root_reads_different_revisions_from_distinct_snapshot_roots(
         create_hf_dataset=create_hf_dataset,
     )
     _write_dataset_tree(
-        old_root,
+        old_root / (subfolder or ""),
         motor_features=SIMPLE_FEATURES,
         info_factory=info_factory,
         stats_factory=stats_factory,
@@ -444,13 +449,23 @@ def test_without_root_reads_different_revisions_from_distinct_snapshot_roots(
     )
 
     _set_default_cache_root(monkeypatch, cache_root)
+    ref = revision or "main"
+    get_versions = Mock(return_value=[Version("3.0")] if ref == "v3.0" else [])
+    monkeypatch.setattr(dataset_utils_module, "get_repo_versions", get_versions)
     snapshot_roots = {
-        "main": main_root,
+        ref: main_root,
+        main_revision: main_root,
         old_revision: old_root,
     }
-    meta_snapshot_download = Mock(
-        side_effect=lambda repo_id, **kwargs: str(snapshot_roots[kwargs["revision"]])
-    )
+
+    def download_metadata(repo_id, *, revision, **kwargs):
+        root = snapshot_roots[revision]
+        # The branch or tag advances after the Hub selects the metadata snapshot.
+        if revision == ref:
+            snapshot_roots[ref] = old_root
+        return str(root)
+
+    meta_snapshot_download = Mock(side_effect=download_metadata)
     data_snapshot_download = Mock(
         side_effect=lambda repo_id, **kwargs: str(snapshot_roots[kwargs["revision"]])
     )
@@ -458,14 +473,24 @@ def test_without_root_reads_different_revisions_from_distinct_snapshot_roots(
     monkeypatch.setattr(lerobot_dataset_module, "snapshot_download", data_snapshot_download)
 
     main_dataset = LeRobotDataset(
-        repo_id=repo_id, revision="main", download_videos=False, force_cache_sync=True
+        repo_id=repo_id, revision=revision, download_videos=False, force_cache_sync=True, subfolder=subfolder
     )
     old_dataset = LeRobotDataset(
-        repo_id=repo_id, revision=old_revision, download_videos=False, force_cache_sync=True
+        repo_id=repo_id,
+        revision=old_revision,
+        download_videos=False,
+        force_cache_sync=True,
+        subfolder=subfolder,
     )
 
-    assert main_dataset.root == main_root
-    assert old_dataset.root == old_root
+    assert main_dataset.root == main_root / (subfolder or "")
+    assert main_dataset.revision == ref
+    assert main_dataset.meta.revision == ref
+    assert get_versions.call_count == (revision != "main")
+    assert old_dataset.root == old_root / (subfolder or "")
+    assert old_dataset.revision == old_revision
+    assert data_snapshot_download.call_args_list[0].kwargs["revision"] == main_revision
+    assert data_snapshot_download.call_args_list[1].kwargs["revision"] == old_revision
     assert "test" in main_dataset.hf_dataset.column_names
     assert "test" not in old_dataset.hf_dataset.column_names
 
