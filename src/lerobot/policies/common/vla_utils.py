@@ -17,11 +17,14 @@
 """Helpers shared by the openpi-derived VLA policies (pi0, pi05, pi0_fast, smolvla, eo1, xvla).
 
 These are the canonical versions of functions that historically were copy-pasted per
-policy. They are pure (no parameters, no module state), so importing them from here
-instead of a policy-local copy has no effect on checkpoints.
+policy. The tensor helpers hold no parameters or module state, so importing them
+from here instead of a policy-local copy has no effect on checkpoints.
 """
 
+import logging
 import math
+import platform
+from importlib import import_module
 from typing import TYPE_CHECKING
 
 import torch
@@ -36,6 +39,23 @@ if TYPE_CHECKING or _transformers_available:
     from transformers import DynamicCache
 else:
     DynamicCache = None
+
+
+def can_compile_pi_model(device: str | None) -> bool:
+    """Fall back to eager when Windows CUDA lacks the Triton import needed by Inductor."""
+    if platform.system() != "Windows" or device is None or torch.device(device).type != "cuda":
+        return True
+    try:
+        import_module("triton")
+    except (ImportError, OSError) as exc:
+        logging.getLogger(__name__).warning(
+            "PI0/PI0.5 torch.compile needs Triton on Windows CUDA. Running in eager mode because "
+            "Triton could not be imported (%s). Install a compatible Windows Triton build for compilation, "
+            "or set --policy.compile_model=false to select eager mode explicitly.",
+            exc,
+        )
+        return False
+    return True
 
 
 def create_sinusoidal_pos_embedding(  # see openpi `create_sinusoidal_pos_embedding` (exact copy)

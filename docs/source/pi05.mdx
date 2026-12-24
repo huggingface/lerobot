@@ -167,7 +167,7 @@ lerobot-train \
 
 ### Key Training Parameters
 
-- **`--policy.compile_model=true`**: Enables model compilation for faster training
+- **`--policy.compile_model=true`**: Enables model compilation for faster training. On Windows with CUDA, LeRobot uses eager mode and logs a warning if Triton cannot be imported.
 - **`--policy.gradient_checkpointing=true`**: Reduces memory usage significantly during training
 - **`--policy.dtype=bfloat16`**: Use mixed precision training for efficiency
 - **`--batch_size=64`**: Batch size for training, adapt this based on your GPU memory
