@@ -51,6 +51,25 @@ def test_lekiwi_calibrates_its_arm_by_hand_and_leaves_its_wheels_at_the_whole_en
     robot.bus.write_calibration.assert_called_once_with(robot.calibration)
 
 
+def test_lekiwi_turns_the_torque_of_its_wheels_off_when_it_cannot_tell_them_to_stop(tmp_path):
+    robot = LeKiwi(
+        LeKiwiConfig(
+            port="/dev/null",
+            id="kiwi",
+            calibration_dir=tmp_path,
+            cameras={},
+            disable_torque_on_disconnect=False,
+        )
+    )
+    robot.bus = MagicMock(is_connected=True)
+    robot.bus.sync_write.side_effect = ConnectionError
+
+    robot.disconnect()
+
+    robot.bus.disable_torque.assert_called_once_with(robot.base_motors, num_retry=5)
+    robot.bus.disconnect.assert_called_once_with(False)
+
+
 HOST = """
 import signal
 import sys
