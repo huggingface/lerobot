@@ -129,6 +129,7 @@ def test_motor(bus, motor_id: int, timeout: float, use_fd: bool):
         data=[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC],
         is_extended_id=False,
         is_fd=use_fd,
+        bitrate_switch=use_fd,
     )
 
     try:
@@ -149,6 +150,7 @@ def test_motor(bus, motor_id: int, timeout: float, use_fd: bool):
         data=[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFD],
         is_extended_id=False,
         is_fd=use_fd,
+        bitrate_switch=use_fd,
     )
     try:
         bus.send(disable_msg)
@@ -252,6 +254,7 @@ def speed_test(cfg: CANSetupConfig, interface: str):
             data=[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC],
             is_extended_id=False,
             is_fd=cfg.use_fd,
+            bitrate_switch=cfg.use_fd,
         )
         bus.send(msg)
         resp = bus.recv(timeout=0.1)
