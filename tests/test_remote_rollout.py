@@ -302,42 +302,56 @@ def test_terminal_fault_shutdown_orders_hold_stop_home_disconnect(monkeypatch):
     assert strategy._cached_obs_processed is None
 
 
-def test_hold_before_first_command_retains_initial_measured_pose_and_rejects_velocity_modes():
-    wrapper = ThreadSafeRobot(PositionRobot())
+@pytest.mark.parametrize("fixed", [{}, {"base.vel": 0.0}])
+def test_hold_before_first_command_retains_initial_pose_and_validates_fixed_values(
+    fixed: dict[str, float],
+) -> None:
+    robot = PositionRobot()
+    robot.action_features = dict.fromkeys(["joint.pos", *fixed], float)
+    robot.hold_action_values = fixed
+    wrapper = ThreadSafeRobot(robot)
     wrapper.configure_hold()
     wrapper.get_observation()
     wrapper.hold()
     wrapper.inner.position = 9.0
     wrapper.get_observation()
     wrapper.hold()
-    assert wrapper.inner.sent == [{"joint.pos": 7.0}, {"joint.pos": 7.0}]
-    wrapper.inner.action_features = {"joint.pos": float, "base.vel": float}
-    with pytest.raises(ValueError, match="position-hold"):
-        wrapper.configure_hold()
+    assert wrapper.inner.sent == [{"joint.pos": 7.0, **fixed}] * 2
+    robot.action_features["base.vel"] = float
+    for invalid in ({}, {"unknown": 0.0}, {"base.vel": float("nan")}, {"base.vel": float("inf")}):
+        robot.hold_action_values = invalid
+        with pytest.raises(ValueError, match="position-hold"):
+            wrapper.configure_hold()
 
 
-def test_hold_retains_actual_clipped_target_and_gripper_instead_of_new_measurements(monkeypatch):
+@pytest.mark.parametrize("fixed", [{}, {"base.vel": 0.0}])
+def test_hold_retains_actual_clipped_target_and_gripper_instead_of_new_measurements(
+    monkeypatch: pytest.MonkeyPatch, fixed: dict[str, float]
+) -> None:
     robot = PositionRobot()
-    robot.action_features = {"joint.pos": float, "gripper.pos": float}
+    robot.action_features = dict.fromkeys(["joint.pos", "gripper.pos", *fixed], float)
+    robot.hold_action_values = fixed.copy()
     wrapper = ThreadSafeRobot(robot)
     wrapper.configure_hold()
     sent = []
 
     def clipped_send(action):
         sent.append(action.copy())
-        return {"joint.pos": min(action["joint.pos"], 8.0), "gripper.pos": action["gripper.pos"]}
+        return {**action, "joint.pos": min(action["joint.pos"], 8.0), "diagnostic": "ignored"}
 
     monkeypatch.setattr(robot, "send_action", clipped_send)
-    actual = wrapper.send_action({"joint.pos": 20.0, "gripper.pos": 4.0})
+    requested = {"joint.pos": 20.0, "gripper.pos": 4.0, **dict.fromkeys(fixed, 0.3)}
+    actual = wrapper.send_action(requested)
     actual["gripper.pos"] = 99.0  # The retained command must be a private snapshot.
     monkeypatch.setattr(robot, "get_observation", lambda: {"joint.pos": 3.0, "gripper.pos": 50.0})
     wrapper.get_observation()
+    robot.hold_action_values.update(dict.fromkeys(fixed, 0.5))  # Hold values are also a private snapshot.
     wrapper.hold()
     wrapper.hold()
     assert sent == [
-        {"joint.pos": 20.0, "gripper.pos": 4.0},
-        {"joint.pos": 8.0, "gripper.pos": 4.0},
-        {"joint.pos": 8.0, "gripper.pos": 4.0},
+        requested,
+        {"joint.pos": 8.0, "gripper.pos": 4.0, **fixed},
+        {"joint.pos": 8.0, "gripper.pos": 4.0, **fixed},
     ]
 
 
