@@ -461,11 +461,13 @@ class ACT(nn.Module):
         else:
             # When not using the VAE encoder, we set the latent to be all zeros.
             mu = log_sigma_x2 = None
-            # TODO(rcadene, alexander-soare): remove call to `.to` to speedup forward ; precompute and use buffer
+            # Allocate on the weights' device instead of creating a CPU tensor and calling `.to(device)`: that was a
+            # blocking host-to-device copy on every inference call, and it made CUDA Graph capture fail.
             # Match the weights' dtype so a half-precision model (or its ONNX export) runs end to end.
+            weight = self.encoder_latent_input_proj.weight
             latent_sample = torch.zeros(
-                [batch_size, self.config.latent_dim], dtype=self.encoder_latent_input_proj.weight.dtype
-            ).to(batch[OBS_STATE].device)
+                [batch_size, self.config.latent_dim], dtype=weight.dtype, device=weight.device
+            )
 
         # Prepare transformer encoder inputs.
         encoder_in_tokens = [self.encoder_latent_input_proj(latent_sample)]
