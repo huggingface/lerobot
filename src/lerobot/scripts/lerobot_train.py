@@ -32,8 +32,9 @@ import dataclasses
 import logging
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from functools import partial
 from pprint import pformat
 from typing import TYPE_CHECKING, Any
 
@@ -84,6 +85,7 @@ from lerobot.processor import ImageAugmentationProcessorStep, rename_batch_keys,
 from lerobot.rewards import make_reward_pre_post_processors
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.constants import PRETRAINED_MODEL_DIR, TRAINING_STATE_DIR
+from lerobot.utils.eval_plan import rank_eval_plan, weighted_mean
 from lerobot.utils.import_utils import (
     _accelerate_available,
     _peft_available,
@@ -313,6 +315,58 @@ def update_policy(
     if output_dict:
         train_metrics.update_metrics(output_dict)
     return train_metrics, output_dict
+
+
+def _distributed_eval_loss(
+    policy: Any,
+    eval_dataloader: torch.utils.data.DataLoader,
+    preprocess: Callable[[dict[str, Any]], dict[str, Any]],
+    accelerator: Any,
+    device: torch.device,
+) -> float:
+    """Sample-weighted mean of batch losses over all ranks, without counting padded samples.
+
+    Each rank runs the same number of forward passes in the same order, so FSDP2 all-gathers stay in lockstep.
+    The batches come from a DataLoader driven by the rank plan (`batch_sampler`), so the eval loader's workers,
+    prefetching and pinned memory still apply. Worker processes only assemble data; every forward and collective
+    runs in this process. Padding forwards contribute nothing to the metric and run under `fork_rng`, so they
+    neither advance the training RNG nor change buffers in eval mode.
+
+    Exact for losses that are means over samples. For masked-token losses, each batch is weighted by its sample
+    count rather than its valid-token count, so the metric is the sample-weighted mean of batch losses.
+    """
+    dataset = eval_dataloader.dataset
+    plan = rank_eval_plan(
+        len(dataset), eval_dataloader.batch_size, accelerator.process_index, accelerator.num_processes
+    )
+    loader = torch.utils.data.DataLoader(
+        dataset,
+        batch_sampler=[list(step.indices) for step in plan],
+        num_workers=eval_dataloader.num_workers,
+        collate_fn=eval_dataloader.collate_fn,
+        pin_memory=eval_dataloader.pin_memory,
+        prefetch_factor=eval_dataloader.prefetch_factor if eval_dataloader.num_workers > 0 else None,
+        multiprocessing_context=eval_dataloader.multiprocessing_context,
+    )
+    # MPS has no float64, so accumulate in float32 there.
+    acc_dtype = torch.float32 if device.type == "mps" else torch.float64
+    loss_sum = torch.zeros((), dtype=acc_dtype, device=device)
+    count = torch.zeros((), dtype=acc_dtype, device=device)
+    rng_devices = [device.index or 0] if device.type in {"cuda", "mps"} else []
+    with (
+        torch.no_grad(),
+        accelerator.autocast(),
+        torch.random.fork_rng(devices=rng_devices, device_type=device.type),
+    ):
+        for step, batch in zip(plan, loader, strict=True):
+            batch = send_to_device(batch, device, non_blocking=device.type == "cuda")
+            loss, _ = policy(preprocess(batch))  # always run, so every rank issues the same forwards
+            if step.num_real:
+                loss_sum += loss.detach().to(acc_dtype) * step.num_real
+                count += step.num_real
+    loss_sum = accelerator.reduce(loss_sum, reduction="sum")
+    count = accelerator.reduce(count, reduction="sum")
+    return weighted_mean(loss_sum.item(), count.item())
 
 
 def make_dataloaders(
@@ -734,8 +788,10 @@ def train(cfg: TrainPipelineConfig) -> None:
     elif cfg.dataset.streaming:
         policy, optimizer, lr_scheduler = accelerator.prepare(policy, optimizer, lr_scheduler)
     elif eval_dataloader is not None:
-        policy, optimizer, dataloader, lr_scheduler, eval_dataloader = accelerator.prepare(
-            policy, optimizer, dataloader, lr_scheduler, eval_dataloader
+        # The eval loader is not prepared: accelerate's even-batch padding would count repeated samples
+        # in the metric. _distributed_eval_loss shards it with a rank plan instead.
+        policy, optimizer, dataloader, lr_scheduler = accelerator.prepare(
+            policy, optimizer, dataloader, lr_scheduler
         )
     else:
         policy, optimizer, dataloader, lr_scheduler = accelerator.prepare(
@@ -902,19 +958,27 @@ def train(cfg: TrainPipelineConfig) -> None:
 
         if is_eval_step and eval_dataloader is not None:
             policy.eval()
-            eval_loss_sum = 0.0
-            n_eval_batches = 0
-            with torch.no_grad(), accelerator.autocast():
-                for eval_batch in eval_dataloader:
-                    eval_batch = _preprocess_dataset_batch(
-                        eval_batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor
-                    )
-                    loss, _ = policy(eval_batch)  # __call__, so FSDP2 forward hooks run
-                    eval_loss_sum += loss.item()
-                    n_eval_batches += 1
-            eval_loss = eval_loss_sum / max(n_eval_batches, 1)
-            eval_loss = torch.tensor(eval_loss, device=device)
-            eval_loss = accelerator.reduce(eval_loss, reduction="mean").item()
+            preprocess_eval = partial(
+                _preprocess_dataset_batch,
+                camera_keys=dataset.meta.camera_keys,
+                rename_map=cfg.rename_map,
+                preprocessor=preprocessor,
+            )
+            if cfg.dataset.streaming:
+                eval_loss_sum = 0.0
+                n_eval_batches = 0
+                with torch.no_grad(), accelerator.autocast():
+                    for eval_batch in eval_dataloader:
+                        eval_batch = preprocess_eval(eval_batch)
+                        loss, _ = policy(eval_batch)  # __call__, so FSDP2 forward hooks run
+                        eval_loss_sum += loss.item()
+                        n_eval_batches += 1
+                eval_loss = torch.tensor(eval_loss_sum / max(n_eval_batches, 1), device=device)
+                eval_loss = accelerator.reduce(eval_loss, reduction="mean").item()
+            else:
+                eval_loss = _distributed_eval_loss(
+                    policy, eval_dataloader, preprocess_eval, accelerator, device
+                )
             policy.train()
 
             if is_main_process():
