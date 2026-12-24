@@ -4,7 +4,9 @@
 
 """Exercise composition through real sync inference and rollout dispatch."""
 
+import json
 from collections import deque
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -29,6 +31,7 @@ from lerobot.processor import transition_to_robot_action
 from lerobot.rollout.strategies.core import send_next_action
 from lerobot.utils.action_interpolator import ActionInterpolator
 from lerobot.utils.feature_utils import build_dataset_frame, hw_to_dataset_features
+from tests.inference.test_dispatch_helpers import GateEngine
 
 pytestmark = pytest.mark.dataset
 
@@ -291,17 +294,20 @@ def test_child_feature_contract_rejects_mismatches(monkeypatch, field, value, ma
         PolicyObservationView(cfg, run.policies[1].config, run.ctx.data.dataset_features)
 
 
-def test_rollout_config_cli_and_yaml_roundtrip(monkeypatch):
+@pytest.mark.parametrize("remote", [False, True])
+def test_rollout_config_cli_and_yaml_roundtrip(monkeypatch: pytest.MonkeyPatch, remote: bool) -> None:
     from lerobot.rollout import RolloutConfig
     from tests.mocks.mock_robot import MockRobotConfig  # noqa: F401
 
     monkeypatch.setattr("sys.argv", ["lerobot-rollout"])
+    source = {"remote": {"deployment": "nav", "semantics": "velocity"}} if remote else {"path": "nav"}
+    policies = [{**source, "action_names": ["x.vel"]}, {"path": "arm", "action_names": ["arm.pos"]}]
     cfg = draccus.parse(
         RolloutConfig,
         args=[
             "--robot.type=mock_robot",
             "--device=cpu",
-            '--composite.policies=[{"path":"nav","action_names":["x.vel"]},{"path":"arm","action_names":["arm.pos"]}]',
+            f"--composite.policies={json.dumps(policies)}",
         ],
     )
     assert cfg.policy is None
@@ -309,6 +315,13 @@ def test_rollout_config_cli_and_yaml_roundtrip(monkeypatch):
     assert draccus.decode(RolloutConfig, draccus.encode(cfg)) == cfg
     with pytest.raises(ValueError, match="overlapping"):
         CompositePolicyConfig([cfg.composite.policies[0]] * 2)
+    if remote:
+        component = cfg.composite.policies[0]
+        for override in ({"path": "local"}, {"device": "cpu"}, {"revision": "main"}):
+            with pytest.raises(ValueError):
+                replace(component, **override)
+        with pytest.raises(ValueError, match="chunk mode"):
+            replace(component, remote=replace(component.remote, mode="rtc_guided", chunk_merge="append"))
 
 
 @pytest.mark.parametrize(
@@ -490,3 +503,90 @@ def test_relative_chunk_retains_then_refreshes_its_anchor(
     command = transition_to_robot_action(tick(run))
     assert command == pytest.approx({"arm.a.pos": 130, "arm.b.pos": 240, "x.vel": 0.2})
     assert not run.engine.failed
+
+
+def install_buffered_children(run, indices):
+    children = []
+    for index in indices:
+        _, view, keys = run.components[index]
+        child = GateEngine()
+        child.allowed = child.control_thread_owns_policy = False
+
+        def reset(child=child):
+            child.actions.clear()
+            child.allowed = False
+
+        child.reset = Mock(side_effect=reset)
+        child.pause = lambda child=child: setattr(child, "allowed", False)
+        child.stop = Mock()
+        run.engine._components[index] = (child, view, keys)
+        run.engine._publishers[child] = Mock()
+        children.append(child)
+    run.engine._observation_frame = lambda obs: build_dataset_frame(
+        run.ctx.data.dataset_features, obs, "observation"
+    )
+    run.engine.notify_observation(run.obs)
+    return children
+
+
+def test_remote_wait_does_not_consume_local_actions(monkeypatch):
+    run = setup(monkeypatch)
+    (remote,) = install_buffered_children(run, [1])
+    remote.allowed = True  # Permission can still precede an exhausted endpoint queue.
+    assert tick(run) is None
+    assert run.policies[0].seen == []
+    run.wrapper.send_action.assert_not_called()
+    run.wrapper.hold.assert_called_once()
+    remote.actions.append(torch.tensor([11.0, 22.0]))
+    assert transition_to_robot_action(tick(run))["arm.a.pos"] == 11
+    assert remote.reset.call_count == 1, "Waiting must not repeatedly cancel initial remote work"
+
+
+def test_partially_available_remote_command_resets_every_child(monkeypatch):
+    run = setup(monkeypatch)
+    first, second = install_buffered_children(run, [0, 1])
+    first.allowed = second.allowed = True
+    first.actions.append(torch.tensor([99.0]))
+    assert tick(run) is None
+    run.wrapper.send_action.assert_not_called()
+    run.engine.notify_observation(run.obs)
+    assert first.reset.call_count == second.reset.call_count == 2
+    first.allowed = second.allowed = True
+    first.actions.append(torch.tensor([0.3]))
+    second.actions.append(torch.tensor([33.0, 44.0]))
+    assert transition_to_robot_action(tick(run)) == pytest.approx(
+        {"x.vel": 0.3, "arm.a.pos": 33, "arm.b.pos": 44}
+    )
+
+
+@pytest.mark.parametrize("stage", ["local_inference", "robot_processing"])
+def test_remote_revocation_before_dispatch_holds_whole_command(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    run = setup(monkeypatch)
+    (remote,) = install_buffered_children(run, [1])
+    remote.allowed = True
+    remote.actions.append(torch.tensor([11.0, 22.0]))
+
+    def revoke(value):
+        remote.allowed = False
+        return value
+
+    if stage == "local_inference":
+        run.pipelines[0][1].transform = revoke
+    else:
+        run.ctx.processors.robot_action_processor = lambda pair: revoke(pair[0])
+    assert tick(run) is None
+    run.wrapper.send_action.assert_not_called()
+    run.wrapper.hold.assert_called_once()
+    run.engine.notify_observation(run.obs)
+    assert remote.reset.call_count == 2
+    assert not run.engine.failed
+
+
+def test_child_shutdown_failure_does_not_leak_other_children(monkeypatch):
+    run = setup(monkeypatch)
+    first, second = install_buffered_children(run, [0, 1])
+    monkeypatch.setattr(first, "stop", Mock(side_effect=RuntimeError("close failed")))
+    run.engine.stop()
+    second.stop.assert_called_once()

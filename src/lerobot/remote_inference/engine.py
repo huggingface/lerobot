@@ -379,7 +379,9 @@ class RemoteInferenceEngine(InferenceEngine):
         """
         self.pause()
         self._stop_event.set()
-        if self._thread is not None:
+        if self._thread is None:
+            self.client.close()
+        else:
             self._thread.join(timeout=2)
             if self._thread.is_alive():
                 logger.warning("Remote worker did not stop within 2s; local hardware shutdown continues")

@@ -18,6 +18,7 @@ import time
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -26,12 +27,14 @@ pytest.importorskip("zenoh")
 pytest.importorskip("datasets")
 pytest.importorskip("msgpack")
 
+from lerobot.inference import CompositePolicyConfig, PolicyComponentConfig
 from lerobot.processor import transition_to_robot_action
 from lerobot.remote_inference.client import RemoteClient, RequestCancelled
 from lerobot.remote_inference.codec import encode_message
 from lerobot.remote_inference.protocol import AdmissionDeniedError
-from lerobot.rollout.configs import RolloutConfig
+from lerobot.rollout.configs import BaseStrategyConfig, RolloutConfig
 from lerobot.rollout.context import build_rollout_context
+from lerobot.rollout.strategies.base import BaseStrategy
 from lerobot.rollout.strategies.core import send_next_action
 from lerobot.utils.action_interpolator import ActionInterpolator
 from tests.inference.policy_helpers import (
@@ -40,6 +43,7 @@ from tests.inference.policy_helpers import (
     runner_for,
     tiny_config,
 )
+from tests.inference.test_composite import Pipeline, Policy
 from tests.remote_inference.helpers import admit
 from tests.remote_inference.network_helpers import runtime_for
 
@@ -172,15 +176,22 @@ def test_cancelled_request_is_never_published(remote_server, monkeypatch, cancel
         client.close()
 
 
-@pytest.mark.parametrize("remote_server", ["robot"], indirect=True)
-def test_remote_context_without_weights_dispatches_and_holds_fake_robot(remote_server, monkeypatch):
+@pytest.fixture(params=[False, True], ids=["remote", "mixed"])
+def rollout_setup(remote_server, monkeypatch, request):
     _, remote_config = remote_server
+    composite = request.param
 
     class FakeRobot:
         supports_position_hold = True
         supports_command_hold = False
-        action_features = {f"joint_{index}.pos": float for index in range(3)}
+        action_features = dict.fromkeys(
+            ["joint_2.pos", "base.vel", "joint_0.pos", "joint_1.pos"]
+            if composite
+            else [f"joint_{index}.pos" for index in range(3)],
+            float,
+        )
         observation_features = action_features
+        hold_action_values = {"base.vel": 0.0} if composite else {}
         name = "fake_position_robot"
         robot_type = name
         is_connected = False
@@ -203,6 +214,7 @@ def test_remote_context_without_weights_dispatches_and_holds_fake_robot(remote_s
             return command
 
     robot = FakeRobot()
+    robot.connect = Mock(wraps=robot.connect)
     monkeypatch.setattr("lerobot.rollout.context.make_robot_from_config", lambda _: robot)
     monkeypatch.setattr("lerobot.rollout.configs.parser.get_path_arg", lambda _: None)
     monkeypatch.setattr(
@@ -211,44 +223,141 @@ def test_remote_context_without_weights_dispatches_and_holds_fake_robot(remote_s
     monkeypatch.setattr(
         "lerobot.rollout.context.get_policy_class", lambda _: pytest.fail("client instantiated a policy")
     )
-    cfg = RolloutConfig(
-        robot=SimpleNamespace(type="test_position_robot"), inference=remote_config, task="pick up the cube"
-    )
+    policy = None
+    options = {"inference": remote_config}
+    if composite:
+        policy = Policy(["base.vel"], 1, [0.2])
+        policy.to = lambda device: policy
+        policy.eval = lambda: policy
+        monkeypatch.setattr(
+            "lerobot.rollout.context.PreTrainedConfig.from_pretrained", lambda *a, **kw: policy.config
+        )
+        monkeypatch.setattr(
+            "lerobot.rollout.context.make_pre_post_processors", lambda **kw: (Pipeline(), Pipeline())
+        )
+        monkeypatch.setattr("lerobot.rollout.context._load_pretrained_policy", lambda _: policy)
+        names = [f"joint_{index}.pos" for index in range(3)]
+        options = {
+            "device": "cpu",
+            "composite": CompositePolicyConfig(
+                [
+                    PolicyComponentConfig(remote=remote_config, action_names=names, state_names=names),
+                    PolicyComponentConfig("local-base", ["base.vel"], ["base.vel"]),
+                ],
+                max_observation_age_s=2,
+            ),
+        }
+    cfg = RolloutConfig(robot=SimpleNamespace(type="test_position_robot"), task="pick up the cube", **options)
+    return cfg, robot, policy
+
+
+@pytest.mark.parametrize("remote_server", ["robot"], indirect=True)
+def test_remote_context_dispatches_and_holds_fake_robot(rollout_setup):
+    cfg, robot, policy = rollout_setup
+    composite = cfg.composite is not None
     ctx = build_rollout_context(cfg, Event())
     assert ctx.policy.policy is ctx.policy.preprocessor is ctx.policy.postprocessor is None
     engine = ctx.policy.inference
+    remote = next(iter(engine._publishers)) if composite else engine
+    assert not engine.control_thread_owns_policy
     ctx.processors.robot_action_processor = lambda pair: {key: value + 0.5 for key, value in pair[0].items()}
-    interpolator = ActionInterpolator(multiplier=3)
+    interpolator = ActionInterpolator(multiplier=1 if composite else 3)
+
+    def tick():
+        obs = ctx.hardware.robot_wrapper.get_observation()
+        engine.notify_observation(obs)
+        return send_next_action(obs, obs, ctx, interpolator)
+
+    def until_command():
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            step = tick()
+            if step is not None:
+                return transition_to_robot_action(step)
+            assert not engine.failed, engine.failure_traceback
+            Event().wait(0.005)
+        pytest.fail("No command before deadline")
+
     engine.reset()
     engine.start()
     engine.resume()
     try:
-        deadline = time.monotonic() + 3
-        canonical = None
-        while canonical is None and time.monotonic() < deadline:
-            obs = ctx.hardware.robot_wrapper.get_observation()
-            engine.notify_observation(obs)
-            step = send_next_action(obs, obs, ctx, interpolator)
-            canonical = None if step is None else transition_to_robot_action(step)
-            if canonical is None:
-                Event().wait(0.002)
-        assert canonical == {"joint_0.pos": 1.0, "joint_1.pos": 4.0, "joint_2.pos": 7.0}
-        assert robot.sent[-1] == {key: value + 0.5 for key, value in canonical.items()}
+        expected = {"joint_0.pos": 1.0, "joint_1.pos": 4.0, "joint_2.pos": 7.0}
+        if composite:
+            expected["base.vel"] = 0.2
+        applied = {key: value + 0.5 for key, value in expected.items()}
+        command = until_command()
+        assert command == pytest.approx(applied if composite else expected)
+        assert list(command) == list(robot.action_features)
+        assert robot.sent[-1] == pytest.approx(applied)
         assert engine.dispatched_task == "pick up the cube"
-        assert engine.runtime.current.request_id
+        assert remote.runtime.current.request_id
 
-        # Fetch the second endpoint so interpolation still has intermediate motor
-        # ticks when the inference fault arrives.
-        obs = ctx.hardware.robot_wrapper.get_observation()
-        engine.notify_observation(obs)
-        assert send_next_action(obs, obs, ctx, interpolator) is not None
-        assert not interpolator.needs_new_action()
+        if composite:
+            resets, generation = policy.resets, remote.runtime.generation
+            engine.pause()
+            assert tick() is None
+            assert robot.sent[-1]["base.vel"] == 0
+            engine.resume()
+            until_command()
+            assert policy.resets > resets and remote.runtime.generation > generation
+            strategy = BaseStrategy(BaseStrategyConfig())
+            strategy._engine, strategy._interpolator = engine, interpolator
+            with strategy._pause_for_recording(ctx):
+                assert not remote.runtime.active and not engine.dispatch_allowed()
+                assert robot.sent[-1]["base.vel"] == 0
+            until_command()
+            engine.set_task("new instruction")
+            until_command()
+            assert policy.seen[-1]["task"] == "new instruction"
+            assert engine.dispatched_task == remote.dispatched_task == "new instruction"
+            assert not engine.set_task("x" * (remote.client.descriptor["limits"]["max_input_chars"] + 1))
+            assert engine.task == "new instruction"
+        else:
+            # Leave interpolation between endpoints when the remote fault arrives.
+            assert tick() is not None
+            assert not interpolator.needs_new_action()
         last_applied = robot.sent[-1].copy()
-        engine._fault("test server failure")
-        assert send_next_action(obs, obs, ctx, interpolator) is None
-        assert robot.sent[-1] == last_applied
+        remote._fault("test server failure")
+        assert tick() is None
+        if composite:
+            last_applied["base.vel"] = 0
+        assert robot.sent[-1] == pytest.approx(last_applied)
         assert ctx.runtime.shutdown_event.is_set()
         assert interpolator.needs_new_action()
     finally:
         engine.stop()
         robot.disconnect()
+    assert remote._thread is not None and not remote._thread.is_alive()
+
+
+@pytest.mark.parametrize("remote_server", ["robot"], indirect=True)
+@pytest.mark.parametrize("rollout_setup", [True], indirect=True)
+@pytest.mark.parametrize("stage", ["state_order", "action_order", "local_load"])
+def test_remote_component_validation_and_setup_cleanup(rollout_setup, monkeypatch, stage):
+    cfg, robot, _ = rollout_setup
+    component = cfg.composite.policies[0]
+    if stage == "local_load":
+        monkeypatch.setattr(
+            "lerobot.rollout.context._load_pretrained_policy",
+            Mock(side_effect=RuntimeError("local checkpoint failed")),
+        )
+    elif stage == "state_order":
+        component.state_names = component.state_names[::-1]
+    else:
+        component.action_names = component.action_names[::-1]
+    connect = RemoteClient.connect
+    clients = []
+
+    def track(cfg):
+        client = connect(cfg)
+        client.close = Mock(wraps=client.close)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(RemoteClient, "connect", track)
+    with pytest.raises((ValueError, RuntimeError), match="order|checkpoint failed"):
+        build_rollout_context(cfg, Event())
+    robot.connect.assert_not_called()
+    assert clients
+    clients[0].close.assert_called_once()
