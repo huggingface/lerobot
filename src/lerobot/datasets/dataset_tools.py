@@ -48,7 +48,9 @@ from lerobot.configs import (
     encoder_config_from_video_info,
     rgb_encoder_defaults,
 )
+from lerobot.processor import RelativeActionsProcessorStep
 from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME, OBS_IMAGE, OBS_STATE
+from lerobot.utils.feature_utils import flatten_feature_names
 from lerobot.utils.utils import flatten_dict
 
 from .aggregate import aggregate_datasets
@@ -63,6 +65,8 @@ from .image_writer import write_image
 from .io_utils import (
     get_parquet_file_size_in_mb,
     load_episodes,
+    load_info,
+    load_stats,
     write_info,
     write_stats,
     write_tasks,
@@ -76,6 +80,7 @@ from .utils import (
     DEFAULT_EPISODES_PATH,
     DEPTH_FILE_PATTERN,
     IMAGE_FILE_PATTERN,
+    STATS_PATH,
     VIDEO_DIR,
     update_chunk_file_indices,
 )
@@ -1830,6 +1835,36 @@ def recompute_stats(
             k: v for k, v in features.items() if v["dtype"] != "string" and k not in meta_keys
         }
 
+    new_stats = _compute_stats(
+        [dataset], features_to_compute, relative_action, relative_exclude_joints, chunk_size, num_workers
+    )
+    if not new_stats:
+        return dataset
+
+    # Merge: keep existing stats for features we didn't recompute
+    if dataset.meta.stats:
+        for key, value in dataset.meta.stats.items():
+            if key not in new_stats:
+                new_stats[key] = value
+
+    write_stats(new_stats, dataset.root)
+    dataset.meta.stats = new_stats
+
+    logger.info("Stats recomputed successfully")
+    return dataset
+
+
+def _compute_stats(
+    datasets: list[LeRobotDataset],
+    features_to_compute: dict[str, dict],
+    relative_action: bool,
+    relative_exclude_joints: list[str] | None,
+    chunk_size: int,
+    num_workers: int,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Compute stats over the episodes of all datasets, as if they belonged to a single one."""
+    features = datasets[0].meta.features
+
     # When relative_action is enabled, compute action stats via chunk-based sampling
     # (matching what the model sees during training) and skip action in the
     # per-episode pass below.
@@ -1837,8 +1872,17 @@ def recompute_stats(
     if relative_action and ACTION in features and OBS_STATE in features:
         if relative_exclude_joints is None:
             relative_exclude_joints = ["gripper"]
+        columns: dict[str, list[np.ndarray]] = {ACTION: [], OBS_STATE: [], "episode_index": []}
+        num_episodes = 0
+        for dataset in datasets:
+            frames = dataset.hf_dataset.select_columns(list(columns)).with_format("numpy")[:]
+            # Keep episodes distinct, so that no action chunk spans two datasets.
+            frames["episode_index"] = frames["episode_index"] + num_episodes
+            num_episodes += dataset.meta.total_episodes
+            for key, values in columns.items():
+                values.append(frames[key])
         relative_action_stats = compute_relative_action_stats(
-            hf_dataset=dataset.hf_dataset,
+            hf_dataset={key: np.concatenate(values) for key, values in columns.items()},
             features=features,
             chunk_size=chunk_size,
             exclude_joints=relative_exclude_joints,
@@ -1848,10 +1892,7 @@ def recompute_stats(
 
     logger.info(f"Recomputing stats for features: {list(features_to_compute.keys())}")
 
-    data_dir = dataset.root / DATA_DIR
-    parquet_files = sorted(data_dir.glob("*/*.parquet"))
-    if not parquet_files:
-        raise ValueError(f"No parquet files found in {data_dir}")
+    parquet_files = [path for dataset in datasets for path in _get_data_files(dataset.root)]
 
     all_episode_stats = []
     # TODO: enable image and video stats re-computation
@@ -1862,7 +1903,7 @@ def recompute_stats(
 
         for ep_idx in sorted(df["episode_index"].unique()):
             ep_df = df[df["episode_index"] == ep_idx]
-            episode_data = {}
+            episode_data: dict[str, list[str] | np.ndarray] = {}
             for key in numeric_keys:
                 if key in ep_df.columns:
                     values = ep_df[key].values
@@ -1876,24 +1917,118 @@ def recompute_stats(
 
     if features_to_compute and not all_episode_stats:
         logger.warning("No episode stats computed")
-        return dataset
+        return {}
 
     new_stats = aggregate_stats(all_episode_stats) if all_episode_stats else {}
 
     if relative_action_stats is not None:
         new_stats[ACTION] = relative_action_stats
+    return new_stats
 
-    # Merge: keep existing stats for features we didn't recompute
-    if dataset.meta.stats:
-        for key, value in dataset.meta.stats.items():
-            if key not in new_stats:
-                new_stats[key] = value
 
-    write_stats(new_stats, dataset.root)
-    dataset.meta.stats = new_stats
+def _get_data_files(root: Path) -> list[Path]:
+    """List the data files of a dataset in frame order."""
+    data_dir = root / DATA_DIR
+    parquet_files = sorted(data_dir.glob("*/*.parquet"))
+    if not parquet_files:
+        raise ValueError(f"No parquet files found in {data_dir}")
+    return parquet_files
 
-    logger.info("Stats recomputed successfully")
-    return dataset
+
+def _get_dimension_names(feature: dict) -> list[str] | None:
+    """Return the names that identify each dimension of a feature."""
+    names = feature.get("names")
+    flat_names = flatten_feature_names(names)
+    if isinstance(names, dict) and flat_names and len(set(flat_names)) < len(flat_names):
+        # Repeated names, such as the joints of two arms, need their group.
+        return [f"{group}/{name}" for group, group_names in names.items() for name in group_names]
+    return flat_names
+
+
+def check_shared_stats_inputs(
+    roots: list[Path],
+    relative_action: bool = False,
+    relative_exclude_joints: list[str] | None = None,
+    chunk_size: int = 50,
+) -> None:
+    """Raise unless the datasets are complete and their action and state dimensions match.
+
+    Only reads metadata, so that a group can be rejected before it is copied.
+    """
+    infos = [load_info(root) for root in roots]
+    layouts: list[dict] = []
+    for root, info in zip(roots, infos, strict=True):
+        load_stats(root)  # raises if the file is damaged
+        if not {ACTION, OBS_STATE} <= info.features.keys():
+            raise ValueError(f"{root} needs both {ACTION!r} and {OBS_STATE!r} to share stats")
+        num_frames = sum(pq.read_metadata(path).num_rows for path in _get_data_files(root))
+        if num_frames != info.total_frames:
+            raise ValueError(f"{root} is incomplete: found {num_frames} of {info.total_frames} frames")
+        layout: dict = {
+            key: (info.features[key]["shape"], _get_dimension_names(info.features[key]))
+            for key in (ACTION, OBS_STATE)
+        }
+        if relative_action:
+            layout["fps"] = info.fps  # chunks must span the same duration
+        layouts.append(layout)
+        if layout != layouts[0]:
+            raise ValueError(f"Cannot share stats: {root} has {layout}, but {roots[0]} has {layouts[0]}")
+
+    if not relative_action:
+        return
+    if max(max(load_episodes(root)["length"]) for root in roots) < chunk_size:
+        raise ValueError(f"No episode is long enough for chunk_size={chunk_size}")
+    # Relative actions subtract the state by position.
+    (action_shape, action_names), (state_shape, state_names) = layouts[0][ACTION], layouts[0][OBS_STATE]
+    if state_shape[0] < action_shape[0]:
+        raise ValueError(f"Relative actions need {action_shape[0]} state dimensions, got {state_shape[0]}")
+    mask = RelativeActionsProcessorStep(
+        exclude_joints=["gripper"] if relative_exclude_joints is None else relative_exclude_joints,
+        action_names=flatten_feature_names(infos[0].features[ACTION].get("names")),
+    )._build_mask(action_shape[0])
+    for action_name, state_name, is_relative in zip(
+        action_names or [], state_names or [], mask, strict=False
+    ):
+        # Names may differ, but one found elsewhere in the state is a wrong pairing.
+        if is_relative and action_name != state_name and action_name in (state_names or []):
+            raise ValueError(f"Relative action {action_name!r} would subtract state {state_name!r}")
+
+
+def compute_shared_stats(
+    datasets: list[LeRobotDataset],
+    relative_action: bool = False,
+    relative_exclude_joints: list[str] | None = None,
+    chunk_size: int = 50,
+    num_workers: int = 0,
+) -> dict[str, dict[str, np.ndarray]]:
+    """Compute the action and state stats that :func:`recompute_stats` would give for the merged datasets.
+
+    Nothing is written. See :func:`recompute_stats` for the other arguments.
+    """
+    check_shared_stats_inputs(
+        [dataset.root for dataset in datasets], relative_action, relative_exclude_joints, chunk_size
+    )
+    features = {key: datasets[0].meta.features[key] for key in (ACTION, OBS_STATE)}
+    stats = _compute_stats(
+        datasets, features, relative_action, relative_exclude_joints, chunk_size, num_workers
+    )
+    for key, feature_stats in stats.items():
+        if not all(np.isfinite(value).all() for value in feature_stats.values()):
+            raise ValueError(f"{key!r} has non-finite values")
+    return stats
+
+
+def write_shared_stats(stats: dict, root: Path, keep_original: bool = False) -> None:
+    """Replace only the given entries of ``meta/stats.json``.
+
+    With ``keep_original``, the first file replaced this way is kept as ``meta/stats.original.json``.
+    """
+    stats_path = root / STATS_PATH
+    original_path = stats_path.with_name("stats.original.json")
+    if keep_original and stats_path.exists() and not original_path.exists():
+        shutil.copy2(stats_path, original_path)
+    # Merge into the stored file: ``LeRobotDataset`` converts the unit of depth stats.
+    write_stats({**(load_stats(root) or {}), **stats}, root)
 
 
 def convert_image_to_video_dataset(

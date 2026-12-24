@@ -326,6 +326,33 @@ To re-encode only one stream type and leave the other untouched, use the Python 
 > [!NOTE]
 > When re-encoding depth videos, the existing depth quantization parameters (`depth_min`, `depth_max`, `shift`, `use_log`) and the `is_depth_map` flag are **preserved** — re-encoding only changes the codec/quality of the stored stream, not how depth is dequantized on load.
 
+#### Recompute Stats
+
+Recompute `meta/stats.json` for one dataset with `--repo_id`, or share the `action` and `observation.state` stats of several datasets with `repo_ids`. Shared stats are those of the merged datasets, and are written to each of them.
+
+```bash
+# Save a copy of each dataset as <repo_id>_recomputed_stats
+lerobot-edit-dataset \
+    --operation.type recompute_stats \
+    --operation.repo_ids '["org/a", "org/b"]'
+
+# Update local datasets in place
+lerobot-edit-dataset \
+    --operation.type recompute_stats \
+    --operation.repo_ids '["org/demo", "org/demo"]' \
+    --operation.roots '["/data/history", "/data/corrections"]' \
+    --operation.new_roots '["/data/history", "/data/corrections"]' \
+    --operation.overwrite true
+```
+
+**Parameters:**
+
+- `repo_ids`, `roots`, `new_repo_ids`, `new_roots`: One value per dataset, in the same order.
+- `overwrite`: Allow in-place updates (default: `false`). The first original file is kept as `meta/stats.original.json` when several datasets are updated.
+- `relative_action`, `chunk_size`, `relative_exclude_joints`: See [Action Representations](./action_representations).
+
+**Note:** Only share stats between datasets with the same action and state meaning, order and units. Units are not checked.
+
 ### Show the information of datasets
 
 Show the information of datasets such as number of episode, number of frame, File size and so on.
