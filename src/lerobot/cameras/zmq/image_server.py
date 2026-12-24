@@ -141,13 +141,13 @@ class ImageServer:
 
         try:
             while True:
-                t0 = time.time()
+                t0 = time.perf_counter()
 
                 # Build message
                 message = {"timestamps": {}, "images": {}}
                 for name, capture_thread in self.capture_threads.items():
                     encoded, timestamp = capture_thread.get_latest()
-                    if encoded is not None and timestamp > last_published_ts.get(name, 0.0):
+                    if encoded is not None and timestamp != last_published_ts.get(name):
                         message["timestamps"][name] = timestamp
                         message["images"][name] = encoded
                         last_published_ts[name] = timestamp
@@ -157,12 +157,12 @@ class ImageServer:
                     self.socket.send_string(json.dumps(message), zmq.NOBLOCK)
 
                 frame_count += 1
-                frame_times.append(time.time() - t0)
+                frame_times.append(time.perf_counter() - t0)
 
                 if frame_count % 60 == 0:
                     logger.debug(f"FPS: {len(frame_times) / sum(frame_times):.1f}")
 
-                sleep = (1.0 / self.fps) - (time.time() - t0)
+                sleep = (1.0 / self.fps) - (time.perf_counter() - t0)
                 if sleep > 0:
                     time.sleep(sleep)
 
