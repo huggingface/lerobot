@@ -155,6 +155,21 @@ class KVReuseAdapter(Protocol):
         """
         ...
 
+    def sample_noise(self, obs: Observation) -> Tensor:
+        """Draw the starting sample of the denoising loop, as the unmodified policy would.
+
+        Called when the caller passed no ``noise`` on a call that will also run the reference
+        path (``verify_every``): both runs must see one sample, or the recorded deviation
+        measures the sampler instead of the reuse.
+
+        Args:
+            obs: The observation, for the batch size and the device.
+
+        Returns:
+            Noise in the shape, dtype and device :meth:`run_action` accepts.
+        """
+        ...
+
     def run_action(self, prefix: PrefixKV, obs: Observation, noise: Tensor | None) -> Tensor:
         """Run the action head over a prefix.
 

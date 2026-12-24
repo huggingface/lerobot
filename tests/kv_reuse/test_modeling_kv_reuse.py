@@ -188,6 +188,33 @@ def test_verification_sees_the_deviation_an_approximate_hit_introduces(make_wrap
     assert wrapped.stats.summary()["max_abs_max"] > 0.0
 
 
+def test_verification_shares_one_noise_draw_when_the_caller_omits_it(make_wrapped, batch_factory):
+    # Every normal `select_action` call passes no noise. The measured call and the reference must
+    # still see one sample, or the recorded deviation measures the sampler instead of the reuse --
+    # and `exact` would look inexact.
+    config = KVReuseConfig(reuse_mode="exact", refresh_every=0, verify_every=1)
+    wrapped = make_wrapped(config, draw_noise=True)
+    batch = batch_factory()
+
+    wrapped.predict_action_chunk(batch)
+    wrapped.predict_action_chunk(batch)
+
+    assert wrapped.stats.levels["L0"] == 1
+    assert wrapped.stats.rel_rms == [0.0, 0.0]
+
+
+def test_noise_is_drawn_up_front_only_on_verification_calls(make_wrapped, batch_factory):
+    # Drawing through the adapter on every call would change which sample a non-verified call
+    # gets, for nothing.
+    wrapped = make_wrapped(KVReuseConfig(refresh_every=0, verify_every=2), draw_noise=True)
+
+    wrapped.predict_action_chunk(batch_factory())
+    wrapped.predict_action_chunk(batch_factory())
+    wrapped.predict_action_chunk(batch_factory())
+
+    assert wrapped.adapter.sample_noise_calls == 1
+
+
 def test_verification_is_off_by_default(make_wrapped, batch_factory):
     wrapped = make_wrapped()
 
@@ -326,6 +353,31 @@ def test_unknown_attributes_fall_through_to_the_wrapped_policy(make_wrapped):
 
     with pytest.raises(AttributeError):
         _ = wrapped.no_such_attribute
+
+
+def test_the_wrapped_policy_config_is_not_shadowed_by_the_reuse_settings(make_wrapped):
+    # LeRobot's inference paths read `policy.config.use_amp`, `.n_action_steps` and friends off
+    # whatever they were handed. The reuse settings live under their own name.
+    wrapped = make_wrapped(KVReuseConfig(reuse_mode="strict"))
+
+    assert wrapped.config is wrapped.policy.config
+    assert wrapped.reuse_config.reuse_mode == "strict"
+
+
+def test_moving_the_policy_invalidates_the_cache(make_wrapped, batch_factory):
+    # Cached tokens and prefix KV stay on the old device, or in the old dtype, after a move; the
+    # next call has to rebuild rather than compare against them.
+    wrapped = make_wrapped(KVReuseConfig(refresh_every=0))
+    batch = batch_factory()
+    wrapped.predict_action_chunk(batch)
+    wrapped.predict_action_chunk(batch)
+    assert wrapped.last_level is ReuseLevel.L0
+
+    wrapped.to("cpu")
+    wrapped.predict_action_chunk(batch)
+
+    assert wrapped.last_level is ReuseLevel.FULL
+    assert wrapped.adapter.embed_views_calls == 2
 
 
 def test_moving_the_policy_returns_the_wrapper_rather_than_the_wrapped_module(make_wrapped):

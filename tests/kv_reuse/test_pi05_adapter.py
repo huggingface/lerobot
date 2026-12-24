@@ -24,13 +24,49 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.kv_reuse.adapters.pi05 import PI05KVReuseAdapter, _task_identity
 from lerobot.policies.pi05.configuration_pi05 import PI05Config
+from lerobot.utils.constants import ACTION
 
 
 def _stub_policy(**config_kwargs):
     # The guards run before the adapter touches the model, so a config is enough to exercise them.
     return SimpleNamespace(config=PI05Config(**config_kwargs), _rtc_enabled=lambda: False)
+
+
+def _stub_policy_with_model(parameter: torch.nn.Parameter):
+    # Enough of a `PI05Policy` for the adapter to construct: the model-side facts it reads at
+    # `__init__`, and a parameter to resolve a device from.
+    vision_config = SimpleNamespace(image_size=224, patch_size=14)
+    paligemma = SimpleNamespace(config=SimpleNamespace(vision_config=vision_config))
+    policy = _stub_policy(output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(7,))})
+    policy.model = SimpleNamespace(paligemma_with_expert=SimpleNamespace(paligemma=paligemma))
+    policy.parameters = lambda: iter([parameter])
+    return policy
+
+
+def test_the_device_follows_the_policy_rather_than_being_frozen_at_construction():
+    # `KVReusePolicy.to()` moves the policy after the adapter exists. Noise drawn on the device
+    # seen at construction would then be on the wrong device from the first call.
+    policy = _stub_policy_with_model(torch.nn.Parameter(torch.zeros(1)))
+    adapter = PI05KVReuseAdapter(policy)
+    assert adapter.device == torch.device("cpu")
+
+    policy.parameters = lambda: iter([torch.nn.Parameter(torch.zeros(1, device="meta"))])
+
+    assert adapter.device.type == "meta"
+
+
+def test_the_adapter_draws_noise_in_the_models_own_shape():
+    policy = _stub_policy_with_model(torch.nn.Parameter(torch.zeros(1)))
+    policy.model.sample_noise = lambda shape, device: torch.zeros(shape, device=device)
+    adapter = PI05KVReuseAdapter(policy)
+    obs = SimpleNamespace(meta={"tokens": torch.zeros(2, 5, dtype=torch.int64)})
+
+    noise = adapter.sample_noise(obs)
+
+    assert noise.shape == (2, policy.config.chunk_size, policy.config.max_action_dim)
 
 
 @pytest.mark.parametrize(

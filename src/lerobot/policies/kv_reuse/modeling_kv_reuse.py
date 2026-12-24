@@ -131,8 +131,9 @@ class KVReusePolicy:
     """Wrap a policy so that unchanged camera views are not re-encoded on every call.
 
     Attribute access falls through to the wrapped policy, so an instance can stand in for one in
-    a control loop: ``config``, ``to``, ``eval`` and the rest keep working. The methods defined
-    here are the ones reuse has to intercept.
+    a control loop: ``config``, ``to``, ``eval`` and the rest keep working. The reuse settings
+    live under :attr:`reuse_config`, so they never shadow the policy's own ``config``. The
+    methods defined here are the ones reuse has to intercept.
 
     Example:
         ```python
@@ -171,7 +172,7 @@ class KVReusePolicy:
             NotImplementedError: If no adapter is registered for this policy type.
         """
         self.policy = policy
-        self.config = config if config is not None else KVReuseConfig()
+        self.reuse_config = config if config is not None else KVReuseConfig()
         self.adapter = adapter if adapter is not None else make_kv_reuse_adapter(policy)
         self.cache = ReuseCache()
         self.stats = KVReuseStats()
@@ -211,6 +212,11 @@ class KVReusePolicy:
         policy, and falling through would silently rebind the name to the unwrapped policy and
         turn reuse off with no error.
 
+        Cached vision tokens, the prefix KV and any queued actions were built on the old device
+        and in the old dtype, so they are dropped: the next call rebuilds rather than comparing a
+        cached frame against one that lives somewhere else. Stats are kept; a move is not an
+        episode boundary.
+
         Args:
             *args: As :meth:`torch.nn.Module.to`.
             **kwargs: As :meth:`torch.nn.Module.to`.
@@ -219,6 +225,11 @@ class KVReusePolicy:
             This wrapper.
         """
         self.policy.to(*args, **kwargs)
+        self.cache.clear()
+        self._action_queue.clear()
+        self._since_full = 0
+        self._prefix_ids = None
+        self._task_ids = None
         return self
 
     def eval(self) -> Self:
@@ -318,7 +329,7 @@ class KVReusePolicy:
         Returns:
             The action chunk, ``(B, chunk_size, action_dim)``.
         """
-        if self.config.reuse_mode == "off":
+        if self.reuse_config.reuse_mode == "off":
             actions = self.policy.predict_action_chunk(batch, noise=noise)
             self.stats.calls += 1
             self.stats.levels[ReuseLevel.FULL.value] += 1
@@ -329,6 +340,11 @@ class KVReusePolicy:
         self._since_full += 1
 
         obs = self.adapter.to_obs(batch)
+        if noise is None and self._verification_due():
+            # The reference re-run in `_verify` must see the same sample as this call, or the
+            # recorded deviation measures the sampler instead of the reuse. Drawn through the
+            # adapter so it is the model's own shape, on the model's own device.
+            noise = self.adapter.sample_noise(obs)
         cameras = self._check_cameras(obs)
         refresh_due = self._refresh_due()
 
@@ -443,7 +459,7 @@ class KVReusePolicy:
         Returns:
             Per camera, whether it is reusable, in prefix order.
         """
-        config = self.config
+        config = self.reuse_config
         level_scale = self.adapter.image_level_scale
         padded = set(self.adapter.padded_cameras)
         reusable: dict[str, bool] = {}
@@ -490,8 +506,18 @@ class KVReusePolicy:
         if self._force_next:
             self._force_next = False
             return True
-        every = self.config.refresh_every
+        every = self.reuse_config.refresh_every
         return every > 0 and self._since_full >= every
+
+    def _verification_due(self) -> bool:
+        """Report whether the current call is one ``verify_every`` selects.
+
+        Returns:
+            ``True`` on every ``verify_every``-th call once :attr:`KVReuseStats.calls` has been
+            incremented for it; ``False`` when verification is off.
+        """
+        every = self.reuse_config.verify_every
+        return every > 0 and self.stats.calls % every == 0
 
     def _verify(self, obs: Observation, noise: Tensor | None, actions: Tensor) -> None:
         """Every ``verify_every``-th call, re-run the reference path and record the deviation.
@@ -504,8 +530,7 @@ class KVReusePolicy:
             noise: The noise the measured call used.
             actions: The actions the measured call produced.
         """
-        every = self.config.verify_every
-        if every <= 0 or self.stats.calls % every:
+        if not self._verification_due():
             return
         reference = self.adapter.full(obs, noise)
         diff = (actions.float() - reference.float()).flatten()
@@ -527,7 +552,7 @@ class KVReusePolicy:
         Returns:
             The representation.
         """
-        return f"{type(self).__name__}({type(self.policy).__name__}, reuse_mode={self.config.reuse_mode!r})"
+        return f"{type(self).__name__}({type(self.policy).__name__}, reuse_mode={self.reuse_config.reuse_mode!r})"
 
 
 def _same_ids(previous: Tensor | None, current: Tensor) -> bool:
