@@ -754,6 +754,17 @@ def guess_feature_info(t, name: str):
         }
 
 
+def _discrete_penalty_tensor(
+    penalty: torch.Tensor | float | int | None, rewards: torch.Tensor
+) -> torch.Tensor:
+    if penalty is None:
+        return torch.zeros_like(rewards)
+    penalty = torch.as_tensor(penalty, device=rewards.device)
+    if penalty.ndim == 0:
+        return penalty.expand_as(rewards)
+    return penalty.reshape_as(rewards)
+
+
 def concatenate_batch_transitions(
     left_batch_transitions: BatchTransition, right_batch_transition: BatchTransition
 ) -> BatchTransition:
@@ -775,6 +786,26 @@ def concatenate_batch_transitions(
     Warning:
         This function modifies the left_batch_transitions object in place.
     """
+    # Keep one penalty per source reward, even when only one source records it.
+    left_info = left_batch_transitions.get("complementary_info")
+    right_info = right_batch_transition.get("complementary_info")
+    merged_info = None
+    if left_info is not None or right_info is not None:
+        left_info = left_info or {}
+        right_info = right_info or {}
+        merged_info = left_info | right_info
+        for key in merged_info:
+            if key == "discrete_penalty":
+                left_penalties = _discrete_penalty_tensor(
+                    left_info.get(key), left_batch_transitions["reward"]
+                )
+                right_penalties = _discrete_penalty_tensor(
+                    right_info.get(key), right_batch_transition["reward"]
+                )
+                merged_info[key] = torch.cat([left_penalties, right_penalties], dim=0)
+            elif key in left_info and key in right_info:
+                merged_info[key] = torch.cat([left_info[key], right_info[key]], dim=0)
+
     # Concatenate state fields
     left_batch_transitions["state"] = {
         key: torch.cat(
@@ -810,21 +841,7 @@ def concatenate_batch_transitions(
         dim=0,
     )
 
-    # Handle complementary_info
-    left_info = left_batch_transitions.get("complementary_info")
-    right_info = right_batch_transition.get("complementary_info")
-
-    # Only process if right_info exists
-    if right_info is not None:
-        # Initialize left complementary_info if needed
-        if left_info is None:
-            left_batch_transitions["complementary_info"] = right_info
-        else:
-            # Concatenate each field
-            for key in right_info:
-                if key in left_info:
-                    left_info[key] = torch.cat([left_info[key], right_info[key]], dim=0)
-                else:
-                    left_info[key] = right_info[key]
+    if merged_info is not None:
+        left_batch_transitions["complementary_info"] = merged_info
 
     return left_batch_transitions

@@ -26,7 +26,9 @@ from lerobot.utils.constants import OBS_STATE  # noqa: E402
 pytestmark = pytest.mark.dataset
 
 
-def _make_buffer(capacity: int = 100, state_dim: int = 4) -> ReplayBuffer:
+def _make_buffer(
+    capacity: int = 100, state_dim: int = 4, *, reward: float = 1.0, discrete_penalty: float | None = None
+) -> ReplayBuffer:
     buf = ReplayBuffer(
         capacity=capacity,
         device="cpu",
@@ -34,14 +36,16 @@ def _make_buffer(capacity: int = 100, state_dim: int = 4) -> ReplayBuffer:
         storage_device="cpu",
         use_drq=False,
     )
+    info = {"discrete_penalty": torch.tensor([discrete_penalty])} if discrete_penalty is not None else None
     for i in range(capacity):
         buf.add(
             state={OBS_STATE: torch.randn(state_dim)},
             action=torch.randn(2),
-            reward=1.0,
+            reward=reward,
             next_state={OBS_STATE: torch.randn(state_dim)},
             done=bool(i % 10 == 9),
             truncated=False,
+            complementary_info=info,
         )
     return buf
 
@@ -78,6 +82,30 @@ def test_online_offline_mixer_sample():
     assert batch["action"].shape[0] == 10
     # 5 from online, 5 from offline (approx)
     assert batch["reward"].shape[0] == 10
+    assert batch["complementary_info"] is None
+
+
+@pytest.mark.parametrize(
+    ("online_penalty", "offline_penalty", "expected_rewards"),
+    [
+        (-1.0, None, [0.0, 2.0]),
+        (-1.0, None, [0.0, 0.0, 2.0, 2.0]),
+        (None, -0.5, [1.0, 1.5, 1.5]),
+        (-1.0, -0.5, [0.0, 1.5]),
+    ],
+)
+def test_mixed_discrete_penalty(
+    online_penalty: float | None, offline_penalty: float | None, expected_rewards: list[float]
+) -> None:
+    online = _make_buffer(capacity=4, reward=1.0, discrete_penalty=online_penalty)
+    offline = _make_buffer(capacity=4, reward=2.0, discrete_penalty=offline_penalty)
+    mixer = OnlineOfflineMixer(online, offline, online_ratio=0.5)
+
+    batch = mixer.sample(batch_size=len(expected_rewards))
+    penalties = batch["complementary_info"]["discrete_penalty"]
+
+    torch.testing.assert_close(batch["reward"] + penalties, torch.tensor(expected_rewards))
+    assert penalties.shape == batch["reward"].shape
 
 
 def test_online_offline_mixer_iterator():
