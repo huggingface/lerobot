@@ -205,16 +205,10 @@ class LanguageColumnsWriter:
             written.append(path)
         return written
 
-    def _rewrite_one(
-        self,
-        path: Path,
-        episodes: Sequence[EpisodeRecord],
-        staging_dir: Path,
-        root: Path,
-    ) -> None:
-        table = pq.read_table(path)
-        n_rows = table.num_rows
-
+    def collect_rows(
+        self, episodes: Sequence[EpisodeRecord], staging_dir: Path
+    ) -> tuple[dict[int, list[dict[str, Any]]], dict[int, dict[float, list[dict[str, Any]]]]]:
+        """Return each episode's sorted persistent rows, and its event rows by frame timestamp."""
         # Ensure we cover every episode in the file. Episodes that don't have
         # staging artifacts are passed through with empty annotation lists —
         # this keeps the writer idempotent and safe for partial reruns.
@@ -254,6 +248,19 @@ class LanguageColumnsWriter:
             for ts in list(buckets.keys()):
                 buckets[ts].sort(key=_row_event_sort_key)
             events_by_ep_ts[ep_index] = buckets
+
+        return persistent_by_ep, events_by_ep_ts
+
+    def _rewrite_one(
+        self,
+        path: Path,
+        episodes: Sequence[EpisodeRecord],
+        staging_dir: Path,
+        root: Path,
+    ) -> None:
+        table = pq.read_table(path)
+        n_rows = table.num_rows
+        persistent_by_ep, events_by_ep_ts = self.collect_rows(episodes, staging_dir)
 
         episode_col = (
             table.column("episode_index").to_pylist() if "episode_index" in table.column_names else None

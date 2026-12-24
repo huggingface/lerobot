@@ -595,7 +595,7 @@ def encode_video_frames(
 
 
 def reencode_video(
-    input_video_path: Path | str,
+    input_video_path: Path | str | BinaryIO,
     output_video_path: Path | str,
     video_encoder: VideoEncoderConfig | None = None,
     encoder_threads: int | None = None,
@@ -607,7 +607,7 @@ def reencode_video(
     """Re-encode a video file, optionally trimming it to ``[start_time_s, end_time_s)``.
 
     Args:
-        input_video_path: Existing video file to read.
+        input_video_path: Existing video file to read, or a seekable binary file-like object.
         output_video_path: Path for the re-encoded file.
         video_encoder: Encoder configuration. Defaults to :func:`rgb_encoder_defaults`.
         encoder_threads: Optional thread count forwarded to :meth:`VideoEncoderConfig.get_codec_options`.

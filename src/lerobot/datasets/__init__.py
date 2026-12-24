@@ -86,7 +86,7 @@ from .scores import (
     merge_scores,
     push_scores_to_hub,
 )
-from .storage import register_dataset_reader
+from .storage import LANCE_STORAGE_FORMAT, register_dataset_reader
 from .streaming_dataset import StreamingLeRobotDataset
 from .streaming_sidecar import (
     SIDECAR_REPO_BRANCH,
@@ -117,9 +117,13 @@ from .video_utils import (
     VideoEncodingManager,
     concatenate_video_files,
     decode_video_frames,
+    decode_video_frames_pyav,
     get_video_duration_in_s,
     reencode_video,
 )
+
+# Lance annotation helpers are left out because they load lancedb: import them from
+# ``lerobot.datasets.lance_annotations``.
 
 __all__ = [
     "BaseDatasetReader",
@@ -137,6 +141,7 @@ __all__ = [
     "EVENT_ONLY_STYLES",
     "EpisodeAwareSampler",
     "INFO_PATH",
+    "LANCE_STORAGE_FORMAT",
     "LEGACY_EPISODES_PATH",
     "LEGACY_EPISODES_STATS_PATH",
     "LEGACY_TASKS_PATH",
@@ -168,6 +173,7 @@ __all__ = [
     "create_initial_features",
     "create_lerobot_dataset_card",
     "decode_video_frames",
+    "decode_video_frames_pyav",
     "delete_episodes",
     "delta_window",
     "detect_available_encoders_pyav",
