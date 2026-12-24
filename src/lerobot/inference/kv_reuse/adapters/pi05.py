@@ -34,7 +34,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from lerobot.policies.kv_reuse.adapter import Observation
+from ..adapter import Observation
 
 _STATE_SUFFIX = re.compile(r", State: [-\d ]+;\s*Action:\s*$")
 """The discretised state block ``Pi05PrepareStateTokenizerProcessorStep`` appends to the task.
@@ -75,7 +75,7 @@ class PI05Prefix:
 
 
 class PI05KVReuseAdapter:
-    """Implement :class:`~lerobot.policies.kv_reuse.adapter.KVReuseAdapter` for ``PI05Policy``."""
+    """Implement :class:`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter` for ``PI05Policy``."""
 
     state_in_prefix = True
     """The discretised state is formatted into the prompt string, so it sits inside the fully
@@ -139,7 +139,7 @@ class PI05KVReuseAdapter:
         """The device the policy lives on right now.
 
         Resolved per call rather than captured at construction, because
-        :meth:`~lerobot.policies.kv_reuse.modeling_kv_reuse.KVReusePolicy.to` moves the policy
+        :meth:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy.to` moves the policy
         after the adapter exists.
         """
         return next(self.policy.parameters()).device
@@ -375,11 +375,11 @@ class PI05KVReuseAdapter:
 
     @staticmethod
     def _task_ids(batch: dict, batch_size: int) -> tuple[str, ...]:
-        """Return the task identity per batch element: the *task*, not the prompt holding it.
+        r"""Return the task identity per batch element: the *task*, not the prompt holding it.
 
         The batch does carry a ``task`` entry, but by this point it is not the task string:
         ``Pi05PrepareStateTokenizerProcessorStep`` overwrites it with
-        ``"Task: {task}, State: {discretised};\\nAction: "``, so on a moving robot it changes on
+        ``"Task: {task}, State: {discretised};\nAction: "``, so on a moving robot it changes on
         every call. Comparing it whole makes the task look different every time, and since a task
         change is an episode-level event, every call would recompute in full: correct actions, no
         reuse, and a slower policy than the one being wrapped.

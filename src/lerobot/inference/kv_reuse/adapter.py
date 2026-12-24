@@ -27,7 +27,7 @@ Two parts of this protocol need justifying:
     224x224 image underfills an accelerator. The adapter has to use that same path, or reuse would
     be measured against a baseline slower than the one the policy actually ships, overstating every
     speedup. It is also why reuse is per call rather than per camera: see
-    :mod:`lerobot.policies.kv_reuse.planner`.
+    :mod:`lerobot.inference.kv_reuse.planner`.
 
 :attr:`Observation.meta`
     Per-camera padding masks and similar model-side bookkeeping that
@@ -103,7 +103,7 @@ class KVReuseAdapter(Protocol):
     """Cameras the policy declares but the batch does not supply, which it fills with a constant.
 
     A constant image matches forever, so counting these as reuse hits would overstate the
-    vision-skip rate by one camera's worth. :class:`~lerobot.policies.kv_reuse.modeling_kv_reuse.KVReuseStats`
+    vision-skip rate by one camera's worth. :class:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReuseStats`
     reports both totals for that reason.
     """
 
@@ -203,7 +203,7 @@ class KVReuseAdapter(Protocol):
 # Policy type (the draccus-registered config name) -> "module:class" of its adapter, imported at
 # call time so a policy's optional dependencies stay optional. Mirrors `policies.factory`.
 _BUILTIN_ADAPTERS: dict[str, str] = {
-    "pi05": "lerobot.policies.kv_reuse.adapters.pi05:PI05KVReuseAdapter",
+    "pi05": "lerobot.inference.kv_reuse.adapters.pi05:PI05KVReuseAdapter",
 }
 
 _ADAPTERS: dict[str, Callable[[Any], KVReuseAdapter]] = {}

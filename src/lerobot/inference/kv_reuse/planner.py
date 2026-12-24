@@ -59,7 +59,7 @@ def plan_level(
     Args:
         cameras: Per camera, whether its cached vision tokens are reusable, in prefix order. Why
             a camera is reusable -- byte-identical, or within the noise threshold -- does not
-            change the plan, so :class:`~lerobot.policies.kv_reuse.frame_check.CameraDecision` is
+            change the plan, so :class:`~lerobot.inference.kv_reuse.frame_check.CameraDecision` is
             collapsed to a bool before it gets here.
         state_same: Whether every non-image input the prefix depends on is unchanged from what
             the cached prefix KV was built from.

@@ -36,7 +36,7 @@ class ViewEntry:
     Attributes:
         image: The frame ``tokens`` were computed from, ``(B, C, H, W)``, in model space. This is
             the comparison reference and is deliberately **not** re-based to the most recent frame
-            seen: see :meth:`~lerobot.policies.kv_reuse.modeling_kv_reuse.KVReusePolicy.reset`.
+            seen: see :meth:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy.reset`.
         tokens: Vision features for ``image``. They depend on that image alone, which is what
             makes them exactly reusable whenever the image is unchanged.
     """

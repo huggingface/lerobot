@@ -16,7 +16,7 @@ in [Supported policies and roadmap](#supported-policies-and-roadmap); adding one
 ## Quick start
 
 ```python
-from lerobot.policies.kv_reuse import KVReuseConfig, KVReusePolicy
+from lerobot.inference import KVReuseConfig, KVReusePolicy
 from lerobot.policies.pi05.modeling_pi05 import PI05Policy
 
 policy = PI05Policy.from_pretrained("lerobot/pi05_libero")
@@ -131,7 +131,7 @@ Measure it on a _stationary_ scene, through the policy's own camera pipeline, us
 the gate actually thresholds:
 
 ```python
-from lerobot.policies.kv_reuse.frame_check import patch_delta
+from lerobot.inference.kv_reuse import patch_delta
 
 # Two consecutive frames of a scene that is not moving, in the policy's image space.
 delta = patch_delta(previous, current, patch=14, level_scale=127.5)  # 127.5 for [-1, 1] images
@@ -225,11 +225,11 @@ jointly with actions and have no vision tower and prefix to split, so they are o
 
 ## Supporting another policy
 
-Write a [`KVReuseAdapter`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/policies/kv_reuse/adapter.py)
+Write a [`KVReuseAdapter`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/inference/kv_reuse/adapter.py)
 — the policy's own call graph in stages, plus its noise draw — and register it:
 
 ```python
-from lerobot.policies.kv_reuse import register_kv_reuse_adapter
+from lerobot.inference.kv_reuse import register_kv_reuse_adapter
 
 register_kv_reuse_adapter("my_policy", MyPolicyKVReuseAdapter)
 ```

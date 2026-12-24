@@ -14,21 +14,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Inter-frame KV cache reuse, as a wrapper around any policy with a
-:class:`~lerobot.policies.kv_reuse.adapter.KVReuseAdapter`.
+"""Inter-frame KV cache reuse, as a wrapper around any policy that has an adapter.
 
 A VLA rebuilds its whole prefix on every decision, and most of that prefix is image tokens from
 cameras that barely moved since the last decision. One call here does: split the batch, ask each
 camera whether it moved, compare the non-image prefix inputs, pick a level, run only what that
 level needs, publish what it computed. The levels are
-:class:`~lerobot.policies.kv_reuse.planner.ReuseLevel`'s business and the model-specific work is
-the adapter's; what lives here is the bookkeeping, which is where the ways to get this subtly
-wrong are concentrated.
+:class:`~lerobot.inference.kv_reuse.planner.ReuseLevel`'s business and the model-specific work is
+the adapter's, a :class:`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter`; what lives here is
+the bookkeeping, which is where the ways to get this subtly wrong are concentrated.
 
 Three decisions in this module are load-bearing and are not obvious:
 
 **The cached frame is never re-based on a reuse hit.**
-    :attr:`~lerobot.policies.kv_reuse.cache.ViewEntry.image` is always the frame the cached vision
+    :attr:`~lerobot.inference.kv_reuse.cache.ViewEntry.image` is always the frame the cached vision
     tokens were actually computed from, not the most recent frame seen. If it were re-based, a
     camera drifting by just under ``tau`` on every call would be reused forever while its true
     deviation from the cached features grew without bound, and ``tau`` would stop bounding
@@ -70,11 +69,11 @@ class KVReuseStats:
 
     Attributes:
         calls: Chunk calls served.
-        levels: How many calls took each :class:`~lerobot.policies.kv_reuse.planner.ReuseLevel`,
+        levels: How many calls took each :class:`~lerobot.inference.kv_reuse.planner.ReuseLevel`,
             keyed by the level's value.
         forced_refreshes: Calls that recomputed because a refresh was owed.
         cameras_checked: Camera checks performed, summed over calls, excluding
-            :attr:`~lerobot.policies.kv_reuse.adapter.KVReuseAdapter.padded_cameras`.
+            :attr:`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter.padded_cameras`.
         cameras_reused: Those checks that came out reusable. Padded cameras are left out of both
             counts deliberately: one is a constant image and matches forever, so counting it
             would overstate the vision-skip rate by a camera's worth.
@@ -137,7 +136,7 @@ class KVReusePolicy:
 
     Example:
         ```python
-        from lerobot.policies.kv_reuse import KVReuseConfig, KVReusePolicy
+        from lerobot.inference import KVReuseConfig, KVReusePolicy
         from lerobot.policies.pi05.modeling_pi05 import PI05Policy
 
         policy = PI05Policy.from_pretrained("lerobot/pi05_libero")

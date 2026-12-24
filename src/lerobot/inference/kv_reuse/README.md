@@ -9,7 +9,7 @@ for it. User guide, measured numbers, threshold calibration and the roadmap for 
 families: **[docs/source/kv_reuse.mdx](../../../../docs/source/kv_reuse.mdx)**. Supported today: π₀.₅.
 
 ```python
-from lerobot.policies.kv_reuse import KVReuseConfig, KVReusePolicy
+from lerobot.inference import KVReuseConfig, KVReusePolicy
 
 policy = KVReusePolicy(policy, KVReuseConfig(reuse_mode="exact"))
 ```

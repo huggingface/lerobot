@@ -39,7 +39,7 @@ KVReuseMode = Literal["off", "exact", "strict"]
 
 @dataclass(frozen=True)
 class KVReuseConfig:
-    """Settings for :class:`~lerobot.policies.kv_reuse.modeling_kv_reuse.KVReusePolicy`.
+    """Settings for :class:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy`.
 
     Frozen, because a run's reuse settings must not drift mid-episode: the cached features were
     computed under the settings in force when they were admitted.
@@ -56,7 +56,7 @@ class KVReuseConfig:
             drifting by just under ``tau`` on every call would be reused forever while its true
             deviation from the cached features grew without bound. On a lossless source the floor
             is ``0`` and ``"exact"`` already admits everything ``"strict"`` could; on a compressed
-            source it is not what :func:`~lerobot.policies.kv_reuse.frame_check.patch_delta`
+            source it is not what :func:`~lerobot.inference.kv_reuse.frame_check.patch_delta`
             returns over a stationary scene, since block refresh and exposure drift are spatially
             correlated and survive a patch mean. ``docs/source/kv_reuse.mdx`` has the procedure
             and the trap.
@@ -65,7 +65,7 @@ class KVReuseConfig:
             in ``"exact"`` mode.
         verify_every: Every ``verify_every``-th call, re-run the unmodified policy on the same
             observation and the same noise and record the relative deviation in
-            :class:`~lerobot.policies.kv_reuse.modeling_kv_reuse.KVReuseStats`. ``0`` disables
+            :class:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReuseStats`. ``0`` disables
             it. This roughly triples the cost of the calls it runs on, and is how a ``tau`` is
             justified on a new camera rather than assumed.
         patch_size: Side of the block the ``"strict"`` check averages over, in pixels. A patch

@@ -30,9 +30,9 @@ adapter, so a reuse path that silently diverges from it cannot pass by construct
 import pytest
 import torch
 
-from lerobot.policies.kv_reuse import Observation
-from lerobot.policies.kv_reuse.frame_check import UINT8_LEVEL_SCALE
-from lerobot.policies.kv_reuse.modeling_kv_reuse import KVReusePolicy
+from lerobot.inference.kv_reuse import Observation
+from lerobot.inference.kv_reuse.frame_check import UINT8_LEVEL_SCALE
+from lerobot.inference.kv_reuse.modeling_kv_reuse import KVReusePolicy
 
 CAMERAS = ("observation.images.top", "observation.images.wrist")
 CHUNK = 4
