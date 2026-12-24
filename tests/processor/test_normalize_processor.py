@@ -2196,3 +2196,27 @@ def test_identity_feature_keeps_integer_dtype():
 
     assert result.dtype == torch.int64
     assert torch.equal(result, state)
+
+
+@pytest.mark.parametrize("order", [("state", "bf16"), ("bf16", "state")])
+@pytest.mark.parametrize(
+    "value, mean, std",
+    [(torch.tensor([257], dtype=torch.int16), 256.0, 0.5), (torch.tensor([True]), 0.999, 0.0316)],
+)
+def test_non_float_inputs_do_not_inherit_low_precision_dtype(order, value, mean, std):
+    keys = {"state": OBS_STATE, "bf16": f"{OBS_STATE}.bf16"}
+    normalizer = NormalizerProcessorStep(
+        features={keys[name]: PolicyFeature(type=FeatureType.STATE, shape=(1,)) for name in order},
+        norm_map={FeatureType.STATE: NormalizationMode.MEAN_STD},
+        stats={
+            keys["state"]: {"mean": [mean], "std": [std]},
+            keys["bf16"]: {"mean": [1.0], "std": [0.5]},
+        },
+    )
+    observation = {keys["state"]: value, keys["bf16"]: torch.tensor([2.0], dtype=torch.bfloat16)}
+
+    normalized = normalizer(create_transition(observation=observation))[TransitionKey.OBSERVATION]
+
+    expected = (value.to(torch.float32) - mean) / (std + normalizer.eps)
+    torch.testing.assert_close(normalized[keys["state"]], expected)
+    assert normalized[keys["bf16"]].dtype == torch.bfloat16
