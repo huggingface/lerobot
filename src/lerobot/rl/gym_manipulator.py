@@ -637,12 +637,6 @@ def control_loop(
     """
     dt = 1.0 / cfg.env.fps
 
-    print(f"Starting control loop at {cfg.env.fps} FPS")
-    print("Controls:")
-    print("- Use gamepad/teleop device for intervention")
-    print("- When not intervening, robot will stay still")
-    print("- Press Ctrl+C to exit")
-
     transition = reset_and_build_transition(env, env_processor, action_processor)
 
     # Determine if gripper is used
@@ -695,6 +689,22 @@ def control_loop(
             image_writer_processes=0,
             features=features,
         )
+
+    print(f"Starting control loop at {cfg.env.fps} FPS")
+    print("Controls:")
+    if cfg.env.name == "gym_hil" and cfg.env.task in (
+        "PandaPickCubeKeyboard-v0",
+        "PandaArrangeBoxesKeyboard-v0",
+    ):
+        print("- Press Space to toggle intervention")
+        print("- Arrow keys move in X/Y, left Shift moves down, right Shift moves up")
+        if use_gripper:
+            print("- Left Ctrl closes the gripper, right Ctrl opens it")
+        print("- End the episode with Enter for success or Esc for failure")
+    else:
+        print("- Use gamepad/teleop device for intervention")
+    print("- When not intervening, robot will stay still")
+    print("- Press Ctrl+C to exit")
 
     episode_idx = 0
     episode_step = 0
