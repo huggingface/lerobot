@@ -70,6 +70,12 @@ def test_from_pretrained_raises_when_no_root_config_and_no_checkpoints(monkeypat
         TrainPipelineConfig.from_pretrained("user/empty-repo")
 
 
+def test_from_pretrained_rejects_local_directory_without_train_config(tmp_path):
+    (tmp_path / "config.json").write_text("{}")
+    with pytest.raises(FileNotFoundError, match="train_config.json not found"):
+        TrainPipelineConfig.from_pretrained(tmp_path, cli_args=["--dataset.repo_id", "user/dataset"])
+
+
 @pytest.mark.parametrize("pass_dir", [False, True])
 def test_resolve_resume_checkpoint_accepts_file_or_pretrained_model_dir(tmp_path, monkeypatch, pass_dir):
     """`--config_path` may point at the checkpoint's train_config.json or at its
