@@ -79,6 +79,9 @@ class Pi0FastPrepareStateAndLanguageTokenizerProcessorStep(ComplementaryDataProc
     def get_config(self) -> dict[str, Any]:
         return {"task_key": self.task_key, "max_state_dim": self.max_state_dim}
 
+    def get_config(self) -> dict[str, Any]:
+        return {"max_state_dim": self.max_state_dim, "task_key": self.task_key}
+
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
