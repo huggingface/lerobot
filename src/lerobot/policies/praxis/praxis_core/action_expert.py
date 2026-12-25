@@ -58,7 +58,12 @@ from typing import cast
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import nn
-from torch.nn.attention.flex_attention import BlockMask, FlexKernelOptions
+from torch.nn.attention.flex_attention import BlockMask
+
+try:  # FlexKernelOptions was added to torch after 2.8; keep torch>=2.7 importable.
+    from torch.nn.attention.flex_attention import FlexKernelOptions
+except ImportError:  # pragma: no cover
+    FlexKernelOptions = None
 
 from .layers import (
     RotaryEmbedding,
