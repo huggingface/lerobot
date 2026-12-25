@@ -266,7 +266,7 @@ from lerobot.datasets import (
     remove_feature,
     split_dataset,
 )
-from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.utils.constants import HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE
 from lerobot.utils.utils import init_logging
 
 
@@ -395,6 +395,17 @@ def _is_in_place(input_path: Path, output_path: Path) -> bool:
         return os.path.samefile(input_path, output_path)
     except OSError:
         return False
+
+
+def _validate_output_outside_hub_cache(output_path: Path) -> None:
+    """Refuse to write an edited dataset inside the Hub cache, where snapshots must stay untouched."""
+    output_path = output_path.resolve()
+    hub_cache = HF_LEROBOT_HUB_CACHE.resolve()
+    if output_path.is_relative_to(hub_cache):
+        raise ValueError(
+            f"Refusing to write edited dataset to {output_path} inside the Hugging Face Hub cache "
+            f"({hub_cache}). Use --new_root or --new_repo_id to write to a local path outside the cache."
+        )
 
 
 def get_output_path(
@@ -706,6 +717,10 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
         cfg.new_root,
         default_new_repo_id=f"{repo_id}_recomputed_stats",
     )
+    _validate_output_outside_hub_cache(output_root)
+    if cfg.root is None:
+        # Resolve the real source directory (e.g. a Hub snapshot), not $HF_LEROBOT_HOME/repo_id.
+        input_root = Path(LeRobotDataset(repo_id).root).resolve()
     in_place = _is_in_place(input_root, output_root)
 
     if in_place and not cfg.operation.overwrite:
@@ -767,6 +782,10 @@ def handle_reencode_videos(cfg: EditDatasetConfig) -> None:
         cfg.new_root,
         default_new_repo_id=f"{repo_id}_reencoded",
     )
+    _validate_output_outside_hub_cache(output_root)
+    if cfg.root is None:
+        # Resolve the real source directory (e.g. a Hub snapshot), not $HF_LEROBOT_HOME/repo_id.
+        input_root = Path(LeRobotDataset(repo_id).root).resolve()
     in_place = _is_in_place(input_root, output_root)
 
     if in_place and not cfg.operation.overwrite:
