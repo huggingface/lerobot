@@ -299,9 +299,10 @@ def rollout(
     step = 0
     # Keep track of which environments are done.
     done = np.array([False] * env.num_envs)
-    max_steps = env.call("_max_episode_steps")[0]
+    episode_step_limits = np.asarray(env.call("_max_episode_steps"), dtype=np.int64)
     if max_episode_steps is not None:
-        max_steps = min(max_steps, max_episode_steps)
+        episode_step_limits = np.minimum(episode_step_limits, max_episode_steps)
+    max_steps = int(episode_step_limits.max())
     # Sim envs already return observations with LeRobot keys; other envs return their own format.
     prepare_observation = (
         prepare_canonical_observation
@@ -387,11 +388,9 @@ def rollout(
             else:
                 successes = [False] * env.num_envs
 
-            episode_ends = terminated | truncated
-            # The rollout can end before the simulator declares the episode over.
-            # Use the same boundary in the recorded datasets and returned transitions.
-            if step + 1 == max_steps:
-                episode_ends = np.ones_like(episode_ends, dtype=bool)
+            # Apply each slot's effective time limit even if the simulator does not report truncation.
+            # The same boundary ends recordings and returned transitions.
+            episode_ends = terminated | truncated | (step + 1 >= episode_step_limits)
 
             if recording_datasets is not None and raw_observation is not None:
                 for env_idx in range(len(recording_datasets)):
@@ -644,9 +643,8 @@ def eval_policy(
             # Note: this relies on a property of argmax: that it returns the first occurrence as a tiebreaker.
             done_indices = torch.argmax(rollout_data["done"].to(int), dim=1)
 
-            # Make a mask with shape (batch, n_steps) to mask out rollout data after the first done
-            # (batch-element-wise). Note the `done_indices + 1` to make sure to keep the data from the done step.
-            mask = (torch.arange(n_steps) <= einops.repeat(done_indices + 1, "b -> b s", s=n_steps)).int()
+            # Keep transitions through the first done step, excluding every later transition.
+            mask = (torch.arange(n_steps) <= einops.repeat(done_indices, "b -> b s", s=n_steps)).int()
             # Extend metrics.
             batch_sum_rewards = einops.reduce((rollout_data["reward"] * mask), "b n -> b", "sum")
             sum_rewards.extend(batch_sum_rewards.tolist())
