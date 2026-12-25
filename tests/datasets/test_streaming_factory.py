@@ -15,6 +15,7 @@ from typing import Any
 
 import draccus
 import pytest
+import torch
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
@@ -25,10 +26,31 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import is_bucket_root
 from lerobot.datasets.streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
 from lerobot.policies import PI05Config
-from lerobot.transforms import ImageTransformsConfig
+from lerobot.transforms import (
+    DatasetTransformPipeline,
+    ImageTransformsConfig,
+    RenameFeaturesTransformStep,
+    RescaleVectorsTransformStep,
+    ResizeImagesTransformStep,
+    SelectVectorDimsTransformStep,
+    UseImagenetStatsTransformStep,
+)
+from lerobot.utils.constants import IMAGENET_STATS, PAD_TIME
 from tests.fixtures.constants import DUMMY_REPO_ID
 
 pytestmark = pytest.mark.dataset
+
+
+class _FillValueImageTransform:
+    """Picklable deterministic image transform for T3-B ordering verification."""
+
+    def __init__(self, fill_value: float = 0.25) -> None:
+        self.fill_value = fill_value
+
+    def __call__(self, img: torch.Tensor) -> torch.Tensor:
+        if img.dtype == torch.uint8:
+            return torch.full_like(img, int(round(self.fill_value * 255)))
+        return torch.full_like(img, self.fill_value)
 
 
 @pytest.mark.parametrize(
@@ -325,3 +347,210 @@ def test_make_train_eval_datasets_splits_without_building_full_dataset(
     assert eval_dataset.episodes == [4, 5]
     assert train_dataset.image_transforms is not None
     assert eval_dataset.image_transforms is None
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_single_dataset_uses_configured_transforms(tmp_path, lerobot_dataset_factory, streaming):
+    root = tmp_path / "dataset"
+    lerobot_dataset_factory(root=root, total_frames=30, use_videos=False, camera_features={})
+    cfg = DatasetConfig(
+        repo_id=DUMMY_REPO_ID,
+        root=str(root),
+        streaming=streaming,
+        transforms=[SelectVectorDimsTransformStep(keys=["state"], indices=[5, 0])],
+    )
+
+    dataset = factory._make_single_dataset(cfg, None, episodes=None, image_transforms=None)
+    sample = next(iter(dataset)) if streaming else dataset[0]
+    assert dataset.schema.features["state"]["shape"] == sample["state"].shape == (2,)
+
+
+def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
+    tmp_path: Path, lerobot_dataset_factory
+) -> None:
+    root = tmp_path / "dataset"
+    lerobot_dataset_factory(
+        root=root,
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=4,
+        total_frames=40,
+        total_tasks=1,
+        use_videos=False,
+    )
+    transforms = [
+        RenameFeaturesTransformStep(
+            rename_map={
+                "state": "observation.state",
+                "laptop": "observation.images.main",
+                "phone": "observation.images.wrist",
+            }
+        ),
+        SelectVectorDimsTransformStep(keys=["observation.state"], indices=[0, 2, 4]),
+        RescaleVectorsTransformStep(keys=["observation.state"], scale=-2.0, offset=1.0, indices=[0]),
+        ResizeImagesTransformStep(keys=["observation.images.main"], size=(32, 48)),
+        UseImagenetStatsTransformStep(),
+    ]
+
+    cfg = SimpleNamespace(
+        dataset=DatasetConfig(
+            repo_id=DUMMY_REPO_ID,
+            root=str(root),
+            eval_split=0.25,
+            transforms=transforms,
+            delta_indices={"state": [-1, 0], "laptop": [-1, 0], "phone": [-1, 0]},
+        ),
+        trainable_config=PI05Config(
+            device="cpu",
+            chunk_size=2,
+            n_action_steps=2,
+            use_visual_memory=True,
+            use_proprioceptive_memory=True,
+            memory_frames=2,
+            memory_stride=1,
+        ),
+        seed=0,
+        num_workers=0,
+        rename_map={},
+    )
+
+    train_dataset, eval_dataset = factory.make_train_eval_datasets(cfg)
+    assert isinstance(train_dataset, LeRobotDataset)
+    assert isinstance(eval_dataset, LeRobotDataset)
+
+    # Both train and eval receive the deterministic transforms, while eval skips image_transforms.
+    assert train_dataset.transforms.steps == transforms
+    assert eval_dataset.transforms.steps == transforms
+    assert train_dataset.schema.features == eval_dataset.schema.features
+    assert (
+        train_dataset.schema.features["observation.state"]
+        is not eval_dataset.schema.features["observation.state"]
+    )
+    assert eval_dataset.image_transforms is None
+
+    # Raw metadata on disk remains completely untouched.
+    assert "state" in train_dataset.meta.features and "observation.state" not in train_dataset.meta.features
+    assert "laptop" in train_dataset.meta.camera_keys
+    assert "observation.images.main" not in train_dataset.meta.stats
+    assert not torch.equal(
+        torch.as_tensor(train_dataset.meta.stats["laptop"]["mean"], dtype=torch.float32),
+        torch.tensor(IMAGENET_STATS["mean"], dtype=torch.float32),
+    )
+
+    # The schema describes the transformed samples.
+    assert "observation.state" in train_dataset.schema.features
+    assert train_dataset.schema.features["observation.state"]["shape"] == (3,)
+    assert train_dataset.schema.features["observation.images.main"]["shape"] == (32, 48, 3)
+    assert set(train_dataset.schema.camera_keys) == {
+        "observation.images.main",
+        "observation.images.wrist",
+    }
+    assert train_dataset.schema.depth_keys == []
+    assert train_dataset.schema.has_language_columns is False
+    assert train_dataset.schema.stats["observation.state"]["mean"].shape == (3,)
+    # The last step covers the renamed cameras.
+    for key in train_dataset.schema.camera_keys:
+        torch.testing.assert_close(
+            train_dataset.schema.stats[key]["mean"], torch.tensor(IMAGENET_STATS["mean"], dtype=torch.float32)
+        )
+
+    # __getitem__ and __getitems__ produce identical transformed samples.
+    single = train_dataset[0]
+    batched = train_dataset.__getitems__([0, 1])
+    assert single["observation.state"].shape == (2, 3)
+    assert single["action"].shape == (2, 6)
+    assert single["observation.images.main"].shape == (2, 3, 32, 48)
+    assert single["pad.time.observation.state"].tolist() == [True, False]
+    assert single["pad.time.observation.images.main"].tolist() == [True, False]
+    assert "pad.time.state" not in single and "pad.time.laptop" not in single
+    assert f"{PAD_TIME}.action" in single
+    for key in single:
+        if isinstance(single[key], torch.Tensor):
+            assert torch.equal(single[key], batched[0][key])
+
+    # Direct LeRobotDataset with native delta_timestamps propagates pad.time across renamed keys.
+    windowed = LeRobotDataset(
+        DUMMY_REPO_ID,
+        root=root,
+        delta_timestamps={"state": [-0.1, 0.0]},
+        transforms=DatasetTransformPipeline(transforms),
+    )
+    windowed_sample = windowed[0]
+    assert windowed_sample["observation.state"].shape == (2, 3)
+    assert f"{PAD_TIME}.observation.state" in windowed_sample
+
+    # Spawn DataLoader pickling works with transforms enabled.
+    loader = torch.utils.data.DataLoader(
+        eval_dataset,
+        batch_size=2,
+        num_workers=1,
+        multiprocessing_context="spawn",
+    )
+    batch = next(iter(loader))
+    assert batch["observation.state"].shape == (2, 2, 3)
+    assert batch["action"].shape == (2, 2, 6)
+    assert batch["observation.images.main"].shape == (2, 2, 3, 32, 48)
+
+    for write_params in ({"batch_encoding_size": 2}, {"streaming_encoding": True}):
+        with pytest.raises(ValueError, match="only supported when reading"):
+            LeRobotDataset(
+                DUMMY_REPO_ID, root=root, transforms=DatasetTransformPipeline(transforms), **write_params
+            )
+
+
+@pytest.mark.parametrize("num_workers", [0, 1])
+def test_streaming_dataset_transforms_run_after_image_transforms(
+    tmp_path: Path, lerobot_dataset_factory, num_workers: int
+) -> None:
+    """Verify T3-B ordering (image_transforms before transforms) for both num_workers=0 and spawn workers."""
+    root = tmp_path / "dataset"
+    lerobot_dataset_factory(
+        root=root,
+        repo_id=DUMMY_REPO_ID,
+        total_episodes=4,
+        total_frames=40,
+        total_tasks=1,
+        use_videos=False,
+    )
+    transforms = [
+        RenameFeaturesTransformStep(
+            rename_map={"laptop": "observation.images.main", "state": "observation.state"}
+        ),
+        ResizeImagesTransformStep(keys=["observation.images.main"], size=(20, 30)),
+        SelectVectorDimsTransformStep(keys=["observation.state"], indices=[5, 0]),
+    ]
+    dataset = StreamingLeRobotDataset(
+        DUMMY_REPO_ID,
+        root=root,
+        image_transforms=_FillValueImageTransform(fill_value=0.5),
+        transforms=DatasetTransformPipeline(transforms),
+        video_backend="pyav",
+        episode_pool_size=2,
+        shuffle=False,
+    )
+
+    # `meta` describes the stored columns, `schema` the transformed samples.
+    assert "laptop" in dataset.meta.camera_keys
+    assert "observation.images.main" in dataset.schema.camera_keys
+    assert dataset.schema.features["observation.images.main"]["shape"] == (20, 30, 3)
+    assert dataset.schema.stats["observation.state"]["mean"].shape == (2,)
+    assert dataset.meta.stats["state"]["mean"].shape == (6,)
+
+    if num_workers == 0:
+        sample = next(iter(dataset))
+        img = sample["observation.images.main"]
+        state = sample["observation.state"]
+    else:
+        loader = torch.utils.data.DataLoader(
+            dataset,
+            batch_size=1,
+            num_workers=num_workers,
+            multiprocessing_context="spawn",
+        )
+        batch = next(iter(loader))
+        img = batch["observation.images.main"][0]
+        state = batch["observation.state"][0]
+
+    assert img.shape == (3, 20, 30)
+    # _FillValueImageTransform wrote 0.5 on raw "laptop" before RenameFeaturesTransformStep + ResizeImagesTransformStep.
+    torch.testing.assert_close(img, torch.full((3, 20, 30), 0.5))
+    assert state.shape == (2,)

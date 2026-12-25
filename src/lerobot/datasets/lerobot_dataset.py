@@ -26,12 +26,14 @@ from huggingface_hub import HfApi, snapshot_download
 from huggingface_hub.errors import RevisionNotFoundError
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig, RGBEncoderConfig
+from lerobot.transforms import DatasetTransformPipeline
 from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader, DatasetReader
 from .dataset_writer import DatasetWriter
+from .schema import LeRobotDatasetSchema
 from .storage import (
     DEFAULT_STORAGE_FORMAT,
     dataset_location,
@@ -71,6 +73,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
         *,
+        transforms: DatasetTransformPipeline | None = None,
         repo_type: Literal["dataset", "bucket"] = "dataset",
         token: str | bool | None = None,
         video_decoder_cache_size: int | None = None,
@@ -178,6 +181,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 conversion. This works for both image-backed and video-backed observations and can later be
                 updated with `set_image_transforms()` or cleared with `clear_image_transforms()`.
                 Defaults to None.
+            transforms (DatasetTransformPipeline, optional):
+                Deterministic steps applied to each sample after image transforms. `schema` describes
+                the resulting samples.
             delta_timestamps (dict[list[float]] | None, optional): _description_. Defaults to None.
             tolerance_s (float, optional): Tolerance in seconds used to ensure data timestamps are actually in
                 sync with the fps value. It is used at the init of the dataset to make sure that each
@@ -290,6 +296,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self.root = self.meta.root
         self.revision = self.meta.revision
         self.meta.rescale_depth_stats(self._depth_output_unit)
+        self.transforms = transforms if transforms is not None else DatasetTransformPipeline()
+        self.schema = LeRobotDatasetSchema(self.meta, self.transforms)
 
         if episodes is not None and any(
             episode >= self.meta.total_episodes or episode < 0 for episode in episodes
@@ -373,6 +381,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
         # Detect write-mode params for backward compatibility
         _has_write_params = streaming_encoding or batch_encoding_size != 1
         if _has_write_params:
+            if self.transforms.steps:
+                raise ValueError("`transforms` are only supported when reading a dataset.")
+
             import warnings
 
             warnings.warn(
@@ -629,10 +640,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if isinstance(idx, slice):
             return [self[item_idx] for item_idx in range(*idx.indices(len(self)))]
 
-        return self._ensure_reader().get_item(idx)
+        return self.transforms(self._ensure_reader().get_item(idx))
 
     def __getitems__(self, indices: list[int]) -> list[dict]:
-        return self._ensure_reader().get_items(list(indices))
+        return [self.transforms(item) for item in self._ensure_reader().get_items(list(indices))]
 
     def select_columns(self, column_names: str | list[str]):
         """Select specific columns from the underlying dataset.
@@ -904,6 +915,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.repo_id = obj.meta.repo_id
         obj._requested_root = obj.meta._requested_root
         obj.root = obj.meta.root
+        obj.transforms = DatasetTransformPipeline()
         obj.revision = None
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
@@ -1045,6 +1057,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._encoder_threads = encoder_threads
         obj._storage_root = None
         obj.root = obj.meta.root
+        obj.transforms = DatasetTransformPipeline()
         obj.revision = obj.meta.revision
 
         # Reader is lazily created on first access (write-only mode)

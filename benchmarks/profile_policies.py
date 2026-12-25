@@ -36,7 +36,7 @@ from torch.utils.data import default_collate
 from lerobot.configs import parser
 from lerobot.configs.parallelism import world_size_from_env
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.datasets import make_train_eval_datasets
+from lerobot.datasets import LeRobotDatasetSchema, factory, make_train_eval_datasets
 from lerobot.datasets.compute_stats import RunningQuantileStats
 from lerobot.distributed.factory import make_accelerator
 from lerobot.optim.factory import make_optimizer_and_scheduler
@@ -157,8 +157,21 @@ def current_observation(batch: dict[str, Any], dataset: Any, rename_map: dict[st
     return observation
 
 
-def profiling_stats(cfg: ProfileConfig, policy: Any, dataset: Any) -> dict:
-    stats = deepcopy(rename_stats(dataset.meta.stats, cfg.rename_map))
+def inference_observation(cfg: ProfileConfig, dataset: Any, indices: list[int]) -> dict[str, Any]:
+    """Prepare a fixed observation outside the timed inference loop."""
+    # A transformed column may combine several native windows. Read the anchor frames without
+    # windows instead of inferring the source of an output key.
+    anchors = factory._make_single_dataset(
+        cfg.dataset,
+        None,
+        episodes=dataset.episodes,
+        image_transforms=dataset.image_transforms,
+    )
+    return current_observation(default_collate([anchors[i] for i in indices]), anchors, cfg.rename_map)
+
+
+def profiling_stats(cfg: ProfileConfig, policy: Any, dataset: Any, schema: LeRobotDatasetSchema) -> dict:
+    stats = deepcopy(rename_stats(schema.stats, cfg.rename_map))
     if cfg.compute_missing_quantiles:
         features = {**policy.config.input_features, **policy.config.output_features}
         for source_key in dataset.meta.stats:
@@ -328,8 +341,9 @@ def main(cfg: ProfileConfig) -> None:
             raise ValueError(f"Requested {device}, accelerator selected {accelerator.device}")
         set_seed(cfg.seed or 0)
         dataset, _ = make_train_eval_datasets(cfg)
+        schema = dataset.schema
         prepare_policy_config(cfg, dataset)
-        policy = make_policy(cfg.policy, ds_meta=dataset.meta, rename_map=cfg.rename_map)
+        policy = make_policy(cfg.policy, ds_schema=schema, ds_meta=dataset.meta, rename_map=cfg.rename_map)
         cfg.save_pretrained(cfg.output_dir)
         saved = json.loads((cfg.output_dir / "train_config.json").read_text())
         row["configuration"] = {key: saved.get(key) for key in ("policy", "optimizer", "accelerator")}
@@ -341,7 +355,7 @@ def main(cfg: ProfileConfig) -> None:
         row["parameter_dtype"] = str(next(policy.parameters()).dtype)
         row["mixed_precision"] = cfg.accelerator.mixed_precision
         # Load processors from the checkpoint when available, falling back to building from config.
-        stats = profiling_stats(cfg, policy, dataset)
+        stats = profiling_stats(cfg, policy, dataset, schema)
         processor_kwargs: dict[str, Any] = {
             "dataset_stats": stats,
             "dataset_meta": dataset.meta,
@@ -376,7 +390,7 @@ def main(cfg: ProfileConfig) -> None:
         preprocessor.save_pretrained(cfg.output_dir / "preprocessor")
 
         def preprocess(batch: dict[str, Any]) -> Any:
-            for key in dataset.meta.camera_keys:
+            for key in schema.camera_keys:
                 if batch[key].dtype == torch.uint8:
                     batch[key] = batch[key].float() / 255
             return preprocessor(rename_batch_keys(batch, cfg.rename_map))
@@ -384,13 +398,12 @@ def main(cfg: ProfileConfig) -> None:
         indices = profile_sample_indices(cfg.policy, cfg.batch_size)
         if cfg.policy.type == "flux3":
             row["sample_indices"] = indices
-        raw_batch = default_collate([dataset[i] for i in indices])
         for mode in ("inference", "training"):
             if cfg.profile_mode not in (mode, "both"):
                 continue
             try:
                 if mode == "inference":
-                    batch = preprocess(current_observation(deepcopy(raw_batch), dataset, cfg.rename_map))
+                    batch = preprocess(inference_observation(cfg, dataset, indices))
 
                     def step(batch: dict[str, Any]) -> Any:
                         # Every sample computes a fresh action, including chunk generation.
@@ -400,7 +413,7 @@ def main(cfg: ProfileConfig) -> None:
                             return policy.select_action(batch)
                 else:
                     policy.reset()
-                    batch = preprocess(deepcopy(raw_batch))
+                    batch = preprocess(default_collate([dataset[i] for i in indices]))
                     step = make_training_step(cfg, policy, dataset, preprocess, accelerator)
                 row[mode] = measure(
                     step,

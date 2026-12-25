@@ -51,28 +51,28 @@ def _make_policy_with_hook(monkeypatch, rename_map):
         output_features={},
         set_dataset_feature_metadata=lambda features: seen.update(features=features),
     )
-    ds_meta = SimpleNamespace(features={k: dict(v) for k, v in DATASET_FEATURES.items()}, stats={})
+    schema = SimpleNamespace(features={k: dict(v) for k, v in DATASET_FEATURES.items()}, stats={})
     monkeypatch.setattr(
         policy_factory, "get_policy_class", lambda _: MagicMock(return_value=torch.nn.Linear(1, 1))
     )
-    policy_factory.make_policy(cfg, ds_meta=ds_meta, rename_map=rename_map)
-    return seen["features"], ds_meta
+    policy_factory.make_policy(cfg, ds_schema=schema, rename_map=rename_map)
+    return seen["features"], schema
 
 
 def test_dataset_feature_hook_sees_renamed_keys(monkeypatch):
-    features, ds_meta = _make_policy_with_hook(monkeypatch, RENAME_MAP)
+    features, schema = _make_policy_with_hook(monkeypatch, RENAME_MAP)
 
     assert sorted(k for k in features if "images" in k) == [
         "observation.images.front",
         "observation.images.wrist",
     ]
-    assert features["observation.images.front"] is ds_meta.features["observation.images.image"]
+    assert features["observation.images.front"] is schema.features["observation.images.image"]
     # The dataset's own metadata keeps its keys: the loader still reads them.
-    assert "observation.images.image" in ds_meta.features
+    assert "observation.images.image" in schema.features
 
 
 @pytest.mark.parametrize("rename_map", [None, {}])
 def test_dataset_feature_hook_without_rename_map_is_unchanged(monkeypatch, rename_map):
-    features, ds_meta = _make_policy_with_hook(monkeypatch, rename_map)
+    features, schema = _make_policy_with_hook(monkeypatch, rename_map)
 
-    assert features is ds_meta.features
+    assert features is schema.features

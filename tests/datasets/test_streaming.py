@@ -49,6 +49,7 @@ def test_streaming_dataset_forwards_token_to_metadata_and_remote_worker_io(
         video_keys=[],
         depth_keys=[],
         image_keys=[],
+        stats=None,
         rescale_depth_stats=Mock(),
         subfolder=subfolder,
     )
@@ -97,6 +98,7 @@ def test_streaming_dataset_supports_bucket_subfolder(tmp_path, monkeypatch, root
         video_keys=[],
         depth_keys=[],
         image_keys=[],
+        stats=None,
         rescale_depth_stats=Mock(),
         subfolder=subfolder,
     )
@@ -131,6 +133,7 @@ def test_streaming_dataset_sidecar_lock_timeout(tmp_path, monkeypatch):
         video_keys=[],
         depth_keys=[],
         image_keys=[],
+        stats=None,
         rescale_depth_stats=Mock(),
         subfolder=None,
     )

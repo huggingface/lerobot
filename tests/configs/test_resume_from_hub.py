@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from pathlib import Path
 
 import pytest
 
 import lerobot.configs.train as tc
 from lerobot.configs.train import TrainPipelineConfig
+from lerobot.transforms import UseImagenetStatsTransformStep
 
 
 class _FakeHTTPError(tc.HfHubHTTPError):
@@ -55,6 +57,20 @@ def test_from_pretrained_falls_back_to_latest_checkpoint_config(tmp_path, monkey
     assert loaded.dataset.repo_id == "u/d"
     # Tried the root config first, then fell back to the latest checkpoint's config.
     assert calls == ["train_config.json", "checkpoints/000010/pretrained_model/train_config.json"]
+
+
+@pytest.mark.parametrize(
+    ("use_imagenet_stats", "expected"), [(True, [UseImagenetStatsTransformStep()]), (False, [])]
+)
+def test_from_pretrained_migrates_legacy_imagenet_stats(tmp_path, use_imagenet_stats, expected):
+    tc.draccus.parse(TrainPipelineConfig, args=["--dataset.repo_id", "u/d"])._save_pretrained(tmp_path)
+    cfg_file = tmp_path / "train_config.json"
+    payload = json.loads(cfg_file.read_text())
+    del payload["dataset"]["transforms"]
+    payload["dataset"] |= {"use_imagenet_stats": use_imagenet_stats}
+    cfg_file.write_text(json.dumps(payload))
+
+    assert TrainPipelineConfig.from_pretrained(tmp_path).dataset.transforms == expected
 
 
 def test_from_pretrained_raises_when_no_root_config_and_no_checkpoints(monkeypatch):

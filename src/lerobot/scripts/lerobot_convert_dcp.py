@@ -91,6 +91,7 @@ def _publish_converted(pretrained_dir: Path, repo_id: str, private: bool | None)
 
     train_cfg = None
     dataset_meta = None
+    dataset_schema = None
     if (pretrained_dir / TRAIN_CONFIG_NAME).is_file():
         try:
             train_cfg = TrainPipelineConfig.from_pretrained(pretrained_dir)
@@ -100,12 +101,16 @@ def _publish_converted(pretrained_dir: Path, repo_id: str, private: bool | None)
         logging.warning(f"{TRAIN_CONFIG_NAME} missing; README will lack training metadata.")
     if train_cfg is not None:
         try:
-            from lerobot.datasets import LeRobotDatasetMetadata
+            from lerobot.datasets import LeRobotDatasetMetadata, LeRobotDatasetSchema
+            from lerobot.transforms import DatasetTransformPipeline
 
             dataset_meta = LeRobotDatasetMetadata(
                 repo_id=train_cfg.dataset.repo_id,
                 root=train_cfg.dataset.root,
                 revision=train_cfg.dataset.revision,
+            )
+            dataset_schema = LeRobotDatasetSchema(
+                dataset_meta, DatasetTransformPipeline(train_cfg.dataset.transforms)
             )
         except Exception as e:  # noqa: BLE001
             logging.warning(
@@ -113,7 +118,9 @@ def _publish_converted(pretrained_dir: Path, repo_id: str, private: bool | None)
             )
     try:
         model_cfg = PreTrainedConfig.from_pretrained(pretrained_dir)
-        card = generate_model_card(model_cfg, cfg=train_cfg, dataset_meta=dataset_meta)
+        card = generate_model_card(
+            model_cfg, cfg=train_cfg, dataset_meta=dataset_meta, dataset_schema=dataset_schema
+        )
         card.save(str(pretrained_dir / "README.md"))
     except Exception as e:  # noqa: BLE001
         logging.warning(f"Could not build the model card ({e}); publishing without README.")

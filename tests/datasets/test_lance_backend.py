@@ -54,6 +54,7 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.storage import localize_remote_root
 from lerobot.datasets.video_utils import FrameTimestampError
 from lerobot.policies.factory import make_policy_config
+from lerobot.transforms import DatasetTransformPipeline, RenameFeaturesTransformStep
 from lerobot.utils.constants import LANGUAGE_EVENTS, LANGUAGE_PERSISTENT
 from tests.fixtures.constants import (
     DUMMY_CAMERA_FEATURES_WITH_DEPTH,
@@ -126,6 +127,20 @@ def _depth_decode_reader(
 
     reader._decode_depth_frames = decode_depth_frames
     return reader, calls
+
+
+def test_lance_stays_read_only_with_encoding_options(dataset_roots):
+    _, lance_root = dataset_roots
+    dataset = LeRobotDataset(
+        DUMMY_REPO_ID,
+        root=lance_root,
+        batch_encoding_size=2,
+        transforms=DatasetTransformPipeline(
+            [RenameFeaturesTransformStep(rename_map={"state": "observation.state"})]
+        ),
+    )
+    assert dataset.writer is None
+    assert "observation.state" in dataset[0]
 
 
 def test_tabular_parity(dataset_roots):

@@ -430,7 +430,7 @@ def test_device_compatibility(observation_stats):
 def test_from_lerobot_dataset():
     # Mock dataset
     mock_dataset = Mock()
-    mock_dataset.meta.stats = {
+    mock_dataset.schema.stats = {
         OBS_IMAGE: {"mean": [0.5], "std": [0.2]},
         ACTION: {"mean": [0.0], "std": [1.0]},
     }
@@ -585,7 +585,7 @@ def test_none_action(action_stats_mean_std):
 
 def test_action_from_lerobot_dataset():
     mock_dataset = Mock()
-    mock_dataset.meta.stats = {ACTION: {"mean": [0.0], "std": [1.0]}}
+    mock_dataset.schema.stats = {ACTION: {"mean": [0.0], "std": [1.0]}}
     features = {ACTION: PolicyFeature(FeatureType.ACTION, (1,))}
     norm_map = {FeatureType.ACTION: NormalizationMode.MEAN_STD}
     unnormalizer = UnnormalizerProcessorStep.from_lerobot_dataset(mock_dataset, features, norm_map)
@@ -670,7 +670,7 @@ def test_combined_normalization(normalizer_processor):
 def test_processor_from_lerobot_dataset(full_stats):
     # Mock dataset
     mock_dataset = Mock()
-    mock_dataset.meta.stats = full_stats
+    mock_dataset.schema.stats = full_stats
 
     features = _create_full_features()
     norm_map = _create_full_norm_map()
@@ -781,7 +781,7 @@ def test_partial_stats():
 
 def test_missing_action_stats_no_error():
     mock_dataset = Mock()
-    mock_dataset.meta.stats = {OBS_IMAGE: {"mean": [0.5], "std": [0.2]}}
+    mock_dataset.schema.stats = {OBS_IMAGE: {"mean": [0.5], "std": [0.2]}}
 
     features = {OBS_IMAGE: PolicyFeature(FeatureType.VISUAL, (3, 96, 96))}
     norm_map = {FeatureType.VISUAL: NormalizationMode.MEAN_STD}

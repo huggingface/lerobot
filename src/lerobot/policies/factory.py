@@ -30,7 +30,7 @@ from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError
 
 if TYPE_CHECKING:
-    from lerobot.datasets import LeRobotDatasetMetadata
+    from lerobot.datasets import LeRobotDatasetMetadata, LeRobotDatasetSchema
 
 from lerobot.configs import FeatureType, PreTrainedConfig
 from lerobot.envs import EnvConfig, env_to_policy_features
@@ -267,22 +267,23 @@ def make_policy(
     rename_map: dict[str, str] | None = None,
     defer_weight_load: bool = False,
     pretrained_path: str | Path | None = None,
+    ds_schema: LeRobotDatasetSchema | None = None,
 ) -> PreTrainedPolicy:
     """
     Instantiate a policy model.
 
     This factory function handles the logic of creating a policy, which requires
     determining the input and output feature shapes. These shapes can be derived
-    either from a `LeRobotDatasetMetadata` object or an `EnvConfig` object. The function
+    either from a `LeRobotDatasetSchema` or an `EnvConfig` object. The function
     can either initialize a new policy from scratch or load a pretrained one.
 
     Args:
         cfg (PreTrainedConfig): The configuration for the policy to be created. If
             `cfg.pretrained_path` is set, the policy will be loaded with weights from that path.
-        ds_meta (LeRobotDatasetMetadata | None): Dataset metadata used to infer feature shapes and
-            types. Also provides statistics for normalization layers.
+        ds_meta (LeRobotDatasetMetadata | None): Metadata of the stored training dataset, forwarded to
+            policies that need its `fps`, `root` or `repo_id`. The model features come from `ds_schema`.
         env_cfg (EnvConfig | None): Environment configuration used to infer feature shapes and
-            types. One of `ds_meta` or `env_cfg` must be provided.
+            types. One of `ds_schema` or `env_cfg` must be provided.
         rename_map (dict[str, str] | None): Optional mapping of dataset or environment feature
             keys to match expected policy feature names (e.g., `"left"` → `"camera1"`).
         defer_weight_load (bool): Build the exact policy `from_pretrained` would build — same
@@ -294,17 +295,19 @@ def make_policy(
         pretrained_path (str | Path | None): Load the weights (or PEFT adapter) from here instead
             of `cfg.pretrained_path`, which keeps naming the model the policy was fine-tuned from
             once the policy is built. Used when resuming from a checkpoint.
+        ds_schema (LeRobotDatasetSchema | None): Schema of the training samples, used to infer feature
+            shapes and types. Also provides statistics for normalization layers.
 
     Returns:
         PreTrainedPolicy: An instantiated and device-placed policy model.
 
     Raises:
-        ValueError: If both or neither of `ds_meta` and `env_cfg` are provided.
+        ValueError: If both or neither of `ds_schema` and `env_cfg` are provided.
         NotImplementedError: If attempting to use an unsupported policy-backend combination
             (e.g., VQBeT with 'mps').
     """
-    if bool(ds_meta) == bool(env_cfg):
-        raise ValueError("Either one of a dataset metadata or a sim env must be provided.")
+    if bool(ds_schema) == bool(env_cfg):
+        raise ValueError("Either one of a dataset schema or a sim env must be provided.")
 
     # NOTE: Currently, if you try to run vqbet with mps backend, you'll get this error.
     # TODO(aliberts, rcadene): Implement a check_backend_compatibility in policies?
@@ -327,8 +330,8 @@ def make_policy(
         cfg.pretrained_path = Path(pretrained_path)
 
     kwargs: dict[str, Any] = {}
-    if ds_meta is not None:
-        features = dataset_to_policy_features(ds_meta.features)
+    if ds_schema is not None:
+        features = dataset_to_policy_features(ds_schema.features)
     else:
         if not cfg.pretrained_path:
             logging.warning(
@@ -337,23 +340,23 @@ def make_policy(
                 "by default without stats from a dataset."
             )
         if env_cfg is None:
-            raise ValueError("env_cfg cannot be None when ds_meta is not provided")
+            raise ValueError("env_cfg cannot be None when ds_schema is not provided")
         features = env_to_policy_features(env_cfg)
 
     if rename_map:
         features = rename_keys(features, rename_map)
 
-    if ds_meta is not None or not cfg.output_features:
+    if ds_schema is not None or not cfg.output_features:
         cfg.output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}
     if not cfg.input_features:
         cfg.input_features = {key: ft for key, ft in features.items() if key not in cfg.output_features}
 
     # Store action feature names for relative_exclude_joints support
-    if ds_meta is not None and hasattr(cfg, "action_feature_names"):
+    if ds_schema is not None and hasattr(cfg, "action_feature_names"):
         raw_action_feature = next(
             (
                 feature
-                for raw_key, feature in ds_meta.features.items()
+                for raw_key, feature in ds_schema.features.items()
                 if (rename_map or {}).get(raw_key, raw_key) == ACTION
             ),
             None,
@@ -366,22 +369,22 @@ def make_policy(
             ):
                 action_names = [name for group in action_names.values() for name in group]
             cfg.action_feature_names = list(action_names)
-    if ds_meta is not None:
+    if ds_schema is not None:
         set_dataset_feature_metadata = getattr(cfg, "set_dataset_feature_metadata", None)
         if callable(set_dataset_feature_metadata):
-            ds_feature = ds_meta.features
+            ds_feature = ds_schema.features
             if rename_map:  # use the policy-side (renamed) keys
-                ds_feature = rename_keys(ds_meta.features, rename_map)
+                ds_feature = rename_keys(ds_schema.features, rename_map)
             set_dataset_feature_metadata(ds_feature)
-        cfg._runtime_dataset_meta = ds_meta
 
     kwargs["config"] = cfg
 
     # Pass dataset_stats to the policy if available (needed for some policies like SARM)
-    if ds_meta is not None and hasattr(ds_meta, "stats"):
-        kwargs["dataset_stats"] = ds_meta.stats
+    if ds_schema is not None:
+        kwargs["dataset_stats"] = ds_schema.stats
 
     if ds_meta is not None:
+        cfg._runtime_dataset_meta = ds_meta
         kwargs["dataset_meta"] = ds_meta
 
     if not cfg.pretrained_path and cfg.use_peft:

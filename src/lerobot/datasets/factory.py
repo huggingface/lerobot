@@ -17,11 +17,8 @@ import logging
 import math
 from typing import TYPE_CHECKING, cast
 
-import torch
-
 from lerobot.configs import DatasetConfig, PreTrainedConfig, RewardModelConfig
-from lerobot.transforms import ImageTransforms
-from lerobot.utils.constants import IMAGENET_STATS
+from lerobot.transforms import DatasetTransformPipeline, ImageTransforms
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
@@ -155,7 +152,8 @@ def _make_single_dataset(
     seed: int = DEFAULT_STREAMING_SEED,
     num_workers: int = 0,
 ) -> LeRobotDataset | StreamingLeRobotDataset:
-    """Build a map-style or streaming dataset from `dataset_cfg` and apply ImageNet stats if enabled."""
+    """Build a map-style or streaming dataset from `dataset_cfg`."""
+    transforms = DatasetTransformPipeline(dataset_cfg.transforms)
     dataset: LeRobotDataset | StreamingLeRobotDataset
     if not dataset_cfg.streaming:
         dataset = LeRobotDataset(
@@ -169,6 +167,7 @@ def _make_single_dataset(
             return_uint8=True,
             depth_output_unit=dataset_cfg.depth_output_unit,
             tolerance_s=dataset_cfg.tolerance_s,
+            transforms=transforms,
             repo_type=dataset_cfg.repo_type,
             video_decoder_cache_size=dataset_cfg.video_decoder_cache_size,
             storage_options=dataset_cfg.storage_options,
@@ -203,17 +202,10 @@ def _make_single_dataset(
             native_http_subranges=dataset_cfg.streaming_native_http_subranges,
             sidecar_lock_timeout_s=dataset_cfg.streaming_sidecar_lock_timeout_s,
             repeat=True,
+            transforms=transforms,
             repo_type=repo_type,
             subfolder=dataset_cfg.subfolder,
         )
-
-    if dataset_cfg.use_imagenet_stats:
-        for key in dataset.meta.camera_keys:
-            if key in dataset.meta.depth_keys:
-                continue  # Exclude depth keys from ImageNet stats
-            dataset.meta.stats.setdefault(key, {})
-            for stats_type, stats in IMAGENET_STATS.items():
-                dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
 
     return dataset
 
