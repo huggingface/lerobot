@@ -300,7 +300,7 @@ The steps run in the given order, and each one uses the names that the previous 
 | `type`               | Parameters                           | Effect                                                                             |
 | -------------------- | ------------------------------------ | ---------------------------------------------------------------------------------- |
 | `rename_features`    | `rename_map`                         | Renames features                                                                   |
-| `select_features`    | `keys`                               | Keeps these features, the task, the language columns and the indices               |
+| `select_features`    | `keys`, `keep_default_features`      | Keeps these features, plus the indices and the timestamp by default                |
 | `select_vector_dims` | `keys`, `indices`                    | Keeps these dimensions of vectors, in the given order                              |
 | `concat_vectors`     | `keys`, `output_key`                 | Joins several vectors into one                                                     |
 | `rescale_vectors`    | `keys`, `scale`, `offset`, `indices` | Computes `value * scale + offset`, for all dimensions if `indices` is not given    |

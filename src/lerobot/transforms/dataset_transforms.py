@@ -31,14 +31,11 @@ from torchvision.transforms import InterpolationMode
 from lerobot.utils.constants import (
     DEFAULT_FEATURES,
     IMAGENET_STATS,
-    LANGUAGE_COLUMNS,
     PAD_PREFIX_RE,
     PAD_TIME,
 )
 
 logger = logging.getLogger(__name__)
-
-_RESERVED_KEYS = (*DEFAULT_FEATURES, "task", *LANGUAGE_COLUMNS)
 
 
 @dataclass
@@ -144,12 +141,18 @@ class RenameFeaturesTransform(DatasetTransform):
 @DatasetTransform.register_subclass("select_features")
 @dataclass
 class SelectFeaturesTransform(DatasetTransform):
-    """Keep the listed features (plus reserved metadata columns) and drop all others."""
+    """Keep the listed features and drop all others.
+
+    Only the default features (``timestamp``, ``frame_index``, ``episode_index``, ``index`` and ``task_index``)
+    are kept without being listed, unless ``keep_default_features`` is false. List everything else that the
+    policy reads, such as ``task`` and the language columns.
+    """
 
     keys: list[str]
+    keep_default_features: bool = True
 
     def _select(self, mapping: dict[str, Any]) -> dict[str, Any]:
-        kept = (*self.keys, *_RESERVED_KEYS)
+        kept = (*self.keys, *DEFAULT_FEATURES) if self.keep_default_features else self.keys
         return {key: value for key, value in mapping.items() if PAD_PREFIX_RE.sub("", key) in kept}
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
