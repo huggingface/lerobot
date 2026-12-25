@@ -349,6 +349,20 @@ def test_remove_features_drops_the_listed_features_with_their_pad_markers() -> N
     assert schema.stats.keys() == stats.keys() - {OBS_STATE}
 
 
+@pytest.mark.parametrize(
+    "transform",
+    [
+        RenameFeaturesTransform(rename_map={"task": "instruction", "statee": "observation.proprio"}),
+        SelectFeaturesTransform(keys=["task", ACTION, "statee"]),
+        RemoveFeaturesTransform(keys=["task", "statee"]),
+    ],
+)
+def test_steps_on_whole_features_reject_unknown_keys(transform: DatasetTransform) -> None:
+    # The task is only in the samples, so it is not unknown.
+    with pytest.raises(ValueError, match=r"Unknown features \['statee'\]"):
+        _bind([transform], _sample_features())
+
+
 def test_select_vector_dims_flattens_grouped_names_and_updates_stats() -> None:
     features = _sample_features()
     sample = _sample_item()
