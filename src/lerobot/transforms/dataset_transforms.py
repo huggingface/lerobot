@@ -33,6 +33,7 @@ from lerobot.utils.constants import (
     IMAGENET_STATS,
     PAD_PREFIX_RE,
     PAD_TIME,
+    TASK,
 )
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,8 @@ class RenameFeaturesTransform(DatasetTransform):
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict]
     ) -> tuple[dict[str, dict], dict[str, dict]]:
+        if unknown := set(self.rename_map) - {*features, TASK}:
+            raise ValueError(f"Unknown features {sorted(unknown)}.")
         return self._rename(features), self._rename(stats)
 
 
@@ -161,6 +164,8 @@ class SelectFeaturesTransform(DatasetTransform):
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict]
     ) -> tuple[dict[str, dict], dict[str, dict]]:
+        if unknown := set(self.keys) - {*features, TASK}:
+            raise ValueError(f"Unknown features {sorted(unknown)}.")
         return self._select(features), self._select(stats)
 
 
@@ -180,6 +185,8 @@ class RemoveFeaturesTransform(DatasetTransform):
     def transform_schema(
         self, features: dict[str, dict], stats: dict[str, dict]
     ) -> tuple[dict[str, dict], dict[str, dict]]:
+        if unknown := set(self.keys) - {*features, TASK}:
+            raise ValueError(f"Unknown features {sorted(unknown)}.")
         return self._remove(features), self._remove(stats)
 
 
