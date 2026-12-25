@@ -164,6 +164,25 @@ class SelectFeaturesTransform(DatasetTransform):
         return self._select(features), self._select(stats)
 
 
+@DatasetTransform.register_subclass("remove_features")
+@dataclass
+class RemoveFeaturesTransform(DatasetTransform):
+    """Remove the listed features and keep all others."""
+
+    keys: list[str]
+
+    def _remove(self, mapping: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in mapping.items() if PAD_PREFIX_RE.sub("", key) not in self.keys}
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        return self._remove(item)
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        return self._remove(features), self._remove(stats)
+
+
 @DatasetTransform.register_subclass("select_vector_dims")
 @dataclass
 class SelectVectorDimsTransform(DatasetTransform):

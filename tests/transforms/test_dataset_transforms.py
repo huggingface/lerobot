@@ -36,6 +36,7 @@ from lerobot.transforms import (
     ConcatVectorsTransform,
     DatasetTransform,
     DatasetTransformPipeline,
+    RemoveFeaturesTransform,
     RenameFeaturesTransform,
     RescaleVectorsTransform,
     ResizeImagesTransform,
@@ -334,6 +335,18 @@ def test_select_features_keeps_the_listed_and_the_default_features(keep_default_
     for key in DEFAULT_FEATURES:
         assert (key in out) == (key in schema.features) == keep_default_features
     assert list(schema.stats) == [ACTION]
+
+
+def test_remove_features_drops_the_listed_features_with_their_pad_markers() -> None:
+    features = _sample_features()
+    sample = _sample_item(time_steps=3)
+    stats = _sample_stats()
+    tf = RemoveFeaturesTransform(keys=[OBS_STATE, "task"])
+    schema, out = check_transform(tf, sample, features, stats)
+
+    assert out.keys() == sample.keys() - {OBS_STATE, f"{PAD_TIME}.{OBS_STATE}", "task"}
+    assert schema.features.keys() == features.keys() - {OBS_STATE}
+    assert schema.stats.keys() == stats.keys() - {OBS_STATE}
 
 
 def test_select_vector_dims_flattens_grouped_names_and_updates_stats() -> None:
