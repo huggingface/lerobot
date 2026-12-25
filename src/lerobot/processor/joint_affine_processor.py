@@ -114,6 +114,10 @@ class JointAffineProcessorStep(ProcessorStep):
 
         Returns:
             `dict[str, dict[str, Any]]`: The mapped stats.
+
+        Raises:
+            ValueError: If a mapped joint has a negative scale and a state or action statistic is missing its
+                complementary statistic (for example, `min` without `max` or `q10` without `q90`).
         """
         if not self.scales:
             return stats
