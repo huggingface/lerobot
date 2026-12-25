@@ -283,17 +283,26 @@ def test_builtin_transforms_contract(
         assert out["observation.images.top"].dtype == expected_dtype
 
 
-def test_rename_features_propagates_time_pad_and_rejects_collisions() -> None:
+def test_rename_features_propagates_pad_markers_and_rejects_collisions() -> None:
     features = _sample_features()
     sample = _sample_item(time_steps=3)
+    sample["pad.dim.observation.gripper"] = torch.tensor([False])  # a marker of another kind
     stats = _sample_stats()
-    tf = RenameFeaturesTransform(rename_map={OBS_STATE: "observation.proprio", ACTION: "action.arm"})
+    tf = RenameFeaturesTransform(
+        rename_map={
+            OBS_STATE: "observation.proprio",
+            ACTION: "action.arm",
+            "observation.gripper": "observation.grip",
+        }
+    )
     schema, out = check_transform(tf, sample, features, stats)
 
     assert "observation.proprio" in schema.features and OBS_STATE not in schema.features
     assert "observation.proprio" in out and OBS_STATE not in out
     assert f"{PAD_TIME}.observation.proprio" in out and f"{PAD_TIME}.{OBS_STATE}" not in out
     assert "observation.proprio" in schema.stats and OBS_STATE not in schema.stats
+    # Markers of every kind follow their feature, and the pipeline does not treat them as scalars.
+    assert out["pad.dim.observation.grip"].shape == (1,) and "pad.dim.observation.gripper" not in out
 
     # Swapping two keys works without collision.
     swap = RenameFeaturesTransform(rename_map={OBS_STATE: ACTION, ACTION: OBS_STATE})
@@ -309,12 +318,15 @@ def test_rename_features_propagates_time_pad_and_rejects_collisions() -> None:
 def test_select_features_keeps_reserved_keys_and_drops_others() -> None:
     features = _sample_features()
     sample = _sample_item(time_steps=3)
+    sample |= {
+        f"pad.dim.{key}": torch.zeros(sample[key].shape[-1], dtype=torch.bool) for key in (OBS_STATE, ACTION)
+    }
     stats = _sample_stats()
     tf = SelectFeaturesTransform(keys=[ACTION])
     schema, out = check_transform(tf, sample, features, stats)
 
-    assert ACTION in out and f"{PAD_TIME}.{ACTION}" in out
-    assert OBS_STATE not in out and f"{PAD_TIME}.{OBS_STATE}" not in out
+    assert ACTION in out and f"{PAD_TIME}.{ACTION}" in out and f"pad.dim.{ACTION}" in out
+    assert OBS_STATE not in out and f"{PAD_TIME}.{OBS_STATE}" not in out and f"pad.dim.{OBS_STATE}" not in out
     assert "observation.images.top" not in out
     assert "task" in out and LANGUAGE_PERSISTENT in out
     for reserved in DEFAULT_FEATURES:
