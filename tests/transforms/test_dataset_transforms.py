@@ -315,22 +315,24 @@ def test_rename_features_propagates_pad_markers_and_rejects_collisions() -> None
         _bind([RenameFeaturesTransform(rename_map={OBS_STATE: ACTION})], features)
 
 
-def test_select_features_keeps_reserved_keys_and_drops_others() -> None:
+@pytest.mark.parametrize("keep_default_features", [True, False])
+def test_select_features_keeps_the_listed_and_the_default_features(keep_default_features: bool) -> None:
     features = _sample_features()
     sample = _sample_item(time_steps=3)
     sample |= {
         f"pad.dim.{key}": torch.zeros(sample[key].shape[-1], dtype=torch.bool) for key in (OBS_STATE, ACTION)
     }
     stats = _sample_stats()
-    tf = SelectFeaturesTransform(keys=[ACTION])
+    tf = SelectFeaturesTransform(keys=[ACTION, "task"], keep_default_features=keep_default_features)
     schema, out = check_transform(tf, sample, features, stats)
 
     assert ACTION in out and f"{PAD_TIME}.{ACTION}" in out and f"pad.dim.{ACTION}" in out
     assert OBS_STATE not in out and f"{PAD_TIME}.{OBS_STATE}" not in out and f"pad.dim.{OBS_STATE}" not in out
     assert "observation.images.top" not in out
-    assert "task" in out and LANGUAGE_PERSISTENT in out
-    for reserved in DEFAULT_FEATURES:
-        assert reserved in out and reserved in schema.features
+    # The task is listed, the language columns are not.
+    assert "task" in out and LANGUAGE_PERSISTENT not in out and LANGUAGE_PERSISTENT not in schema.features
+    for key in DEFAULT_FEATURES:
+        assert (key in out) == (key in schema.features) == keep_default_features
     assert list(schema.stats) == [ACTION]
 
 
