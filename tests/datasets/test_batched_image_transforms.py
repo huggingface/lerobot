@@ -271,6 +271,20 @@ def test_random_subset_apply_respects_weights():
     assert torch.all(out == 1.0)
 
 
+def test_inplace_transform_leaves_unselected_samples_unchanged():
+    erase = v2.RandomErasing(p=1.0, scale=(0.25, 0.25), ratio=(1.0, 1.0), inplace=True)
+    subset = BatchedRandomSubsetApply([tf.BatchedIdentity(), PerSampleTransform(erase)], n_subset=1)
+    frames = torch.ones(2, 1, 3, 8, 8)
+    params = subset.make_params(frames.shape, CPU, _generator(42))
+    params["selected"] = torch.tensor([[0], [1]])
+
+    out = subset.transform(frames, params)
+
+    assert torch.all(out[0] == 1.0)
+    assert (out[1] == 0.0).sum().item() == 3 * 4 * 4
+    assert torch.all(frames == 1.0)
+
+
 def test_batch_of_one_runs_only_the_selected_transforms_and_matches_the_masked_path():
     """A batch of one applies the drawn subset in sequence; the result equals the masked path's."""
     subset = BatchedRandomSubsetApply([_AddOne(), _Double(), _AddOne()], n_subset=2)
