@@ -714,6 +714,7 @@ def train(cfg: TrainPipelineConfig) -> None:
         )
 
     image_augmentation = _make_image_augmentation(cfg, dataset, device, accelerator.process_index)
+    augmentation_generator = image_augmentation.generator if image_augmentation is not None else None
     if image_augmentation is not None and is_main_process():
         logging.info(f"Image transforms run on {device} for {image_augmentation.image_keys}")
 
@@ -729,7 +730,9 @@ def train(cfg: TrainPipelineConfig) -> None:
     # --- resume phase 1 + dataloaders ----------------------------------------------------------
     step = 0  # number of loop steps (= micro-batches consumed per data-parallel worker)
     if cfg.resume:
-        step = resume_before_prepare(cfg)  # step + RNG only; sharded state loads after prepare
+        step = resume_before_prepare(
+            cfg, augmentation_generator=augmentation_generator, process_index=accelerator.process_index
+        )  # step + RNG only; sharded state loads after prepare
 
     dataloader, eval_dataloader = make_dataloaders(cfg, dataset, eval_dataset, step, parallel_dims)
     train_sampler = dataloader.sampler  # accelerator.prepare reuses this sampler object
@@ -952,6 +955,7 @@ def train(cfg: TrainPipelineConfig) -> None:
                 postprocessor=postprocessor,
                 accelerator=accelerator,
                 ema=ema,
+                augmentation_generator=augmentation_generator,
             )
             if is_main_process():
                 update_last_checkpoint(checkpoint_dir)
