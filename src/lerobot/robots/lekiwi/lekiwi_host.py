@@ -16,6 +16,7 @@
 
 import json
 import logging
+import signal
 import time
 from dataclasses import dataclass, field
 
@@ -58,8 +59,26 @@ class LeKiwiHost:
         self.zmq_context.term()
 
 
+# What a stopped service and a closed terminal send. Windows has no SIGHUP.
+END_SIGNALS = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
+
+
+def _end_like_ctrl_c(signum, frame):
+    # Ignore both from here on: when the computer goes down, a login session gets one right after the
+    # other, and the second one must not cut the shutdown short.
+    for end_signal in END_SIGNALS:
+        signal.signal(end_signal, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
 @draccus.wrap()
 def main(cfg: LeKiwiServerConfig) -> None:
+    # The wheels keep their last speed until they are told to stop, so a closed terminal (SIGHUP) or a
+    # stopped service (SIGTERM) has to go through the `finally` below as well.
+    for end_signal in END_SIGNALS:
+        if signal.getsignal(end_signal) == signal.SIG_DFL:  # nohup ignores SIGHUP, leave that alone
+            signal.signal(end_signal, _end_like_ctrl_c)
+
     logging.info("Configuring LeKiwi")
     robot = LeKiwi(cfg.robot)
 
@@ -128,9 +147,11 @@ def main(cfg: LeKiwiServerConfig) -> None:
         print("Cycle time reached.")
 
     except KeyboardInterrupt:
-        print("Keyboard interrupt received. Exiting...")
+        logging.warning("Interrupted. Exiting...")
     finally:
-        print("Shutting down Lekiwi Host.")
+        # Not print(): with the terminal gone it raises, and the two lines below are skipped. Not info():
+        # the host leaves logging at its default level, which hides it.
+        logging.warning("Shutting down Lekiwi Host.")
         robot.disconnect()
         host.disconnect()
 

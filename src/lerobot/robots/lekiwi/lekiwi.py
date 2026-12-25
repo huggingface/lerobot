@@ -390,7 +390,13 @@ class LeKiwi(Robot):
 
     @check_if_not_connected
     def disconnect(self):
-        self.stop_base()
+        try:
+            self.stop_base()
+        except ConnectionError as e:
+            # The wheels keep their last speed, so take their torque away, whatever `disable_torque_on_disconnect`
+            # says. If that fails too, the port stays open and `__del__` tries once more.
+            logger.warning(f"{self} could not tell its wheels to stop, turning their torque off. {e}")
+            self.bus.disable_torque(self.base_motors, num_retry=5)
         self.bus.disconnect(self.config.disable_torque_on_disconnect)
         for cam in self.cameras.values():
             cam.disconnect()
