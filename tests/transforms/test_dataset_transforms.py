@@ -397,6 +397,18 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
         _bind([ConcatVectorsTransform(keys=[OBS_STATE], output_key=ACTION)], features)
 
 
+@pytest.mark.parametrize("dtype", ["int64", "bool"])
+def test_concat_vectors_declares_floats_when_any_input_is_a_float(dtype: str) -> None:
+    features = {
+        "gripper": {"dtype": dtype, "shape": (1,), "names": None},
+        "joints": {"dtype": "float32", "shape": (2,), "names": None},
+    }
+    schema, apply = _bind([ConcatVectorsTransform(keys=["gripper", "joints"], output_key=ACTION)], features)
+    out = apply({"gripper": torch.tensor(1, dtype=getattr(torch, dtype)), "joints": torch.tensor([0.5, 1.5])})
+    torch.testing.assert_close(out[ACTION], torch.tensor([1.0, 0.5, 1.5]))
+    assert schema.features[ACTION]["dtype"] == "float32"
+
+
 @pytest.mark.parametrize("window", [(), (1,), (4,)])
 def test_pipeline_restores_the_dimension_of_scalars_for_the_steps(window: tuple[int, ...]) -> None:
     item = {"j0": torch.rand(window), "j1": torch.rand(window)}

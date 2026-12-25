@@ -250,8 +250,10 @@ class ConcatVectorsTransform(DatasetTransform):
         if self.output_key in features:
             raise ValueError(f"The dataset already has a feature {self.output_key!r}.")
         names = [name for part in parts for name in _dim_names(part) or [None] * part["shape"][-1]]
+        dtypes = [part["dtype"] for part in parts]
         features[self.output_key] = {
-            "dtype": parts[0]["dtype"],
+            # `torch.cat` returns floats when any input is a float.
+            "dtype": next((dtype for dtype in dtypes if dtype.startswith("float")), dtypes[0]),
             "shape": (*parts[0]["shape"][:-1], len(names)),
             "names": names if any(names) else None,
         }
