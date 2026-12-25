@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import logging
 import threading
 from importlib.metadata import distributions
@@ -46,9 +47,9 @@ DATASET_PLUGIN_PREFIX = "lerobot_dataset_"
 # each must expose a ``DATASET_READER`` class implementing
 # :class:`~lerobot.datasets.dataset_reader.BaseDatasetReader` (constructed with
 # the keyword arguments ``meta``, ``root``, ``episodes``, ``delta_timestamps``,
-# ``image_transforms``, ``tolerance_s``, ``revision``, ``return_uint8``,
-# ``depth_output_unit`` and ``token``, plus ``video_decoder_cache_size`` when
-# the caller sets it) and a ``localize_root`` hook for object-store roots.
+# ``tolerance_s``, ``revision``, ``return_uint8``, ``depth_output_unit`` and
+# ``token``, plus ``video_decoder_cache_size`` when the caller sets it) and a
+# ``localize_root`` hook for object-store roots.
 # Non-empty ``storage_options`` are forwarded to both the reader and the hook
 # when supplied by the caller.
 _DATASET_READER_MODULES: dict[str, str] = {}
@@ -189,7 +190,11 @@ def make_dataset_reader(storage_format: str, **kwargs) -> BaseDatasetReader:
         from .dataset_reader import DatasetReader  # noqa: PLC0415  (import cycle)
 
         return DatasetReader(**kwargs)
-    return _reader_module(storage_format).DATASET_READER(**kwargs)
+    reader_cls = _reader_module(storage_format).DATASET_READER
+    # Only pass the legacy keyword to readers that declare it. Others may forward **kwargs to DatasetReader.
+    if "image_transforms" in inspect.signature(reader_cls).parameters:
+        kwargs.setdefault("image_transforms", None)
+    return reader_cls(**kwargs)
 
 
 def localize_remote_root(

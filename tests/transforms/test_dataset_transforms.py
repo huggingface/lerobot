@@ -409,6 +409,19 @@ def test_concat_vectors_declares_floats_when_any_input_is_a_float(dtype: str) ->
     assert schema.features[ACTION]["dtype"] == "float32"
 
 
+def test_image_transforms_are_the_first_step_and_do_not_change_a_shared_pipeline() -> None:
+    shared = DatasetTransformPipeline([RenameFeaturesTransform({"rgb": "top"})])
+    item = {"rgb": torch.full((3, 2, 2), 100.0), "depth": torch.full((1, 2, 2), 100.0)}
+
+    half = shared.with_image_transforms(lambda image: image * 0.5, ["rgb"])
+    out = half(item)
+    assert (out["top"] == 50).all() and (out["depth"] == 100).all()
+    # Setting the image transforms again replaces them, and None removes them.
+    assert (half.with_image_transforms(lambda image: image * 2, ["rgb"])(item)["top"] == 200).all()
+    for pipeline in (shared, half.with_image_transforms(None, ["rgb"])):
+        assert (pipeline(item)["top"] == 100).all()
+
+
 @pytest.mark.parametrize("window", [(), (1,), (4,)])
 def test_pipeline_restores_the_dimension_of_scalars_for_the_steps(window: tuple[int, ...]) -> None:
     item = {"j0": torch.rand(window), "j1": torch.rand(window)}
