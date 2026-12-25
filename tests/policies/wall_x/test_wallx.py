@@ -26,6 +26,7 @@ pytest.importorskip("peft")
 pytest.importorskip("transformers")
 
 from lerobot.configs.types import FeatureType, PolicyFeature  # noqa: E402
+from lerobot.policies.common.qwen_vision import FixedImageGrid, qwen_image_rope_positions  # noqa: E402
 from lerobot.policies.factory import make_policy_config, make_pre_post_processors  # noqa: E402
 from lerobot.policies.pretrained import PreTrainedPolicy  # noqa: E402
 from lerobot.policies.wall_x import (
@@ -38,7 +39,15 @@ from lerobot.policies.wall_x.processor_wall_x import (  # noqa: E402
     WallXPromptProcessorStep,
     make_wall_x_pre_post_processors,
 )
-from lerobot.policies.wall_x.qwen_model import Qwen2_5_VLMoEModel, Qwen2_5_VLTextConfig  # noqa: E402
+from lerobot.policies.wall_x.qwen_model import (  # noqa: E402
+    Qwen2_5_VLConfig,
+    Qwen2_5_VLMoEModel,
+    Qwen2_5_VLTextConfig,
+)
+from lerobot.policies.wall_x.qwen_model.vision_attention import (  # noqa: E402
+    WallXVisionAttention,
+    configure_wall_x_vision_attention,
+)
 from lerobot.policies.wall_x.utils import get_wallx_normal_text, preprocesser_call  # noqa: E402
 from lerobot.processor import (  # noqa: E402
     RenderRuntimeMessagesStep,
@@ -48,6 +57,11 @@ from lerobot.processor import (  # noqa: E402
 )
 from lerobot.utils.constants import MESSAGES_RENDERED, QUERY_KIND, QUERY_TEXT  # noqa: E402
 from lerobot.utils.random_utils import set_seed  # noqa: E402
+from tests.policies.common.fixed_grid_checks import (  # noqa: E402
+    data_dependent_nodes,
+    export_prediction,
+    save_and_load,
+)
 from tests.utils import require_cuda, require_hf_token  # noqa: E402
 
 
@@ -155,6 +169,260 @@ def _make_unloaded_policy(**config_values):
     config_values.setdefault("text_top_p", 1.0)
     policy.config = SimpleNamespace(chunk_size=3, **config_values)
     return policy
+
+
+def _tiny_diffusion_model(bfloat16: bool = True) -> Qwen2_5_VLMoEForAction:
+    def expert(size):
+        return {"hidden_size": size, "intermediate_size": 2 * size, "hidden_act": "silu"}
+
+    config = Qwen2_5_VLConfig(
+        text_config={
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "pad_token_id": 0,
+            "eos_token_id": 2,
+            "rope_parameters": {"rope_type": "default", "mrope_section": [2, 1, 1]},
+            "num_experts": 2,
+            "experts": [expert(32), expert(16)],
+            "dim_inputs": [32, 16],
+            "mlp_moe": True,
+            "dof_config": {"arm": 3},
+        },
+        vision_config={
+            "depth": 2,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": 32,
+            "patch_size": 2,
+            "window_size": 8,
+            "fullatt_block_indexes": [0],
+        },
+        agent_pos_config={"arm": 4},
+        image_token_id=40,
+        video_token_id=43,
+        vision_start_token_id=41,
+        vision_end_token_id=42,
+    )
+    config._attn_implementation = "eager"
+    token_ids = {"<|action|>": 31, "<|propri|>": 32}
+    processor = SimpleNamespace(tokenizer=SimpleNamespace(convert_tokens_to_ids=token_ids.__getitem__))
+    torch.manual_seed(0)
+    model = Qwen2_5_VLMoEForAction(config, processor=processor, vision_attn_implementation="sdpa").eval()
+    if bfloat16:
+        model.to_bfloat16_for_selected_params()
+    return model
+
+
+def _diffusion_batch(horizon: int) -> dict[str, torch.Tensor]:
+    # The second prompt is left padded, which WALL-X positions differently from text.
+    prompt = [41, 40, 40, 42, 7, 32, *[31] * horizon, 2]
+    input_ids = torch.tensor([[4, *prompt], [0, *prompt]])
+    return {
+        "input_ids": input_ids,
+        "attention_mask": input_ids.ne(0).long(),
+        "moe_token_types": input_ids.eq(31),
+        "pixel_values": torch.randn(16, 3 * 2 * 2 * 2),
+        "image_grid_thw": torch.tensor([[1, 2, 4], [1, 2, 4]]),
+        "dof_mask": torch.ones(2, horizon, 3),
+        "proprioception": torch.randn(2, 4),
+        "agent_pos_mask": torch.ones(2, 4),
+        # A dataset sample holds its actions too.
+        "action_chunk": torch.randn(2, horizon, 3),
+    }
+
+
+_DIFFUSION = {"predict_mode": "diffusion", "pred_horizon": 3, "action_dim": 3, "num_inference_timesteps": 2}
+
+
+def _record_text_inputs(model) -> list[torch.Tensor]:
+    text_inputs = []
+    model.model.register_forward_pre_hook(
+        lambda module, args, kwargs: text_inputs.append(kwargs["inputs_embeds"]), with_kwargs=True
+    )
+    return text_inputs
+
+
+def test_diffusion_prediction_embeds_each_samples_state_and_noise_in_float32():
+    model = _tiny_diffusion_model(bfloat16=False)
+    batch = _batch_with_actions_in_other_columns()
+    noise = torch.randn(2, 3, 3)
+    text_inputs = _record_text_inputs(model)
+    actions = model.predict(**batch, **_DIFFUSION, noise=noise)["predict_action"]
+    assert actions.shape == (2, 3, 3)
+    assert actions.isfinite().all()
+    # Not rounded through bfloat16.
+    state = model.action_preprocessor.proprioception_proj(batch["proprioception"], batch["agent_pos_mask"])
+    assert torch.equal(text_inputs[0][batch["input_ids"] == 32], state)
+    start = model.action_preprocessor.step(torch.zeros(2), noise, batch["dof_mask"])
+    assert torch.equal(text_inputs[0][batch["input_ids"] == 31], start.flatten(0, 1))
+
+
+def test_diffusion_prediction_takes_a_state_without_a_state_token():
+    model = _tiny_diffusion_model()
+    batch = _diffusion_batch(3)
+    batch["input_ids"][batch["input_ids"] == 32] = 7
+    noise = torch.randn(2, 3, 3)
+    actions = model.predict(**batch, **_DIFFUSION, noise=noise)["predict_action"]
+    del batch["proprioception"]
+    assert torch.equal(model.predict(**batch, **_DIFFUSION, noise=noise)["predict_action"], actions)
+
+
+def _diffusion_policy(model):
+    policy = _make_unloaded_policy(
+        prediction_mode="diffusion",
+        max_action_dim=3,
+        output_features={"action": PolicyFeature(type=FeatureType.ACTION, shape=(3,))},
+    )
+    policy._queues = {}
+    policy.model = model
+    return policy
+
+
+def test_diffusion_prediction_on_a_vision_grid_exports_and_matches_eager():
+    model = _tiny_diffusion_model()
+    # 2 of WALL-X's 10 denoise steps, so that the export takes 12 s and not 54 s.
+    model.register_forward_pre_hook(
+        lambda module, args, kwargs: (args, {**kwargs, "num_inference_timesteps": 2}), with_kwargs=True
+    )
+    batch = _diffusion_batch(3)
+    policy = _diffusion_policy(model)
+    torch.manual_seed(0)
+    noise = torch.randn(2, 3, 3)
+    expected = policy.predict_action_chunk(batch, noise=noise)
+
+    grid = FixedImageGrid.build(model.visual, batch["image_grid_thw"])
+    stock_positions, _ = model.get_rope_index(
+        batch["input_ids"], batch["image_grid_thw"], attention_mask=batch["attention_mask"]
+    )
+    positions = qwen_image_rope_positions(
+        batch["input_ids"], batch["attention_mask"], grid.grid_thw, model.config
+    )
+    visible = batch["attention_mask"].bool()
+    assert torch.equal(positions[:, visible], stock_positions[:, visible])
+    assert torch.equal(policy.predict_action_chunk(batch, noise=noise, vision_grid=grid), expected)
+
+    program, run = export_prediction(policy, batch, noise, vision_grid=grid)
+    # torch.export cannot save the vmap in transformers' mask code until the program is decomposed.
+    saved = save_and_load(program.run_decompositions({}))
+    torch.testing.assert_close(run(batch, lowered=saved), expected, rtol=0, atol=0)
+    # A boolean mask over the action tokens, or over the dataset's actions, would make a shape data-dependent.
+    assert data_dependent_nodes(program) == []
+    # The experts and the attention mask both take the action tokens from `input_ids`.
+    unmarked = {**batch, "moe_token_types": torch.zeros_like(batch["moe_token_types"])}
+    torch.testing.assert_close(run(unmarked), expected, rtol=0, atol=0)
+    # Another batch of the same shape: other pixels, state and noise, and the second prompt right padded.
+    other = _batch_with_actions_in_other_columns()
+    other_noise = torch.randn(2, 3, 3)
+    other_expected = policy.predict_action_chunk(other, noise=other_noise)
+    torch.testing.assert_close(run(other, noise=other_noise), other_expected, rtol=0, atol=0)
+
+
+def test_a_vision_grid_runs_where_the_vision_attention_is_varlen(monkeypatch):
+    # What `auto` picks on CUDA. Varlen reads the image boundaries as a tensor, and the grid holds an array.
+    monkeypatch.setattr(WallXVisionAttention, "_resolve_backend", lambda *args: "varlen")
+    batch = _diffusion_batch(3)
+    visual = _tiny_diffusion_model().visual
+    pixels = batch["pixel_values"].to(visual.dtype)
+    expected = visual(pixels, batch["image_grid_thw"]).pooler_output
+    grid = FixedImageGrid.build(visual, batch["image_grid_thw"])
+    configure_wall_x_vision_attention(visual, "auto")
+    assert torch.equal(visual(pixels, None, **grid.tower_inputs).pooler_output, expected)
+    with pytest.raises(ValueError, match="not 'varlen'"):
+        WallXVisionAttention(visual.config, "varlen")(pixels, grid.tower_inputs["cu_seqlens"])
+
+
+def test_text_prediction_embeds_the_state():
+    model = _tiny_diffusion_model(bfloat16=False)
+    model.processor = SimpleNamespace(
+        tokenizer=SimpleNamespace(eos_token_id=2, pad_token_id=0),
+        batch_decode=lambda ids, **kwargs: [row.tolist() for row in ids],
+    )
+    input_ids = torch.tensor([[1, 32, 5, 6, 9, 2]])
+    state = {"proprioception": torch.randn(1, 4), "agent_pos_mask": torch.ones(1, 4)}
+    text_inputs = _record_text_inputs(model)
+    model.predict(
+        predict_mode="text",
+        input_ids=input_ids,
+        attention_mask=torch.ones_like(input_ids),
+        generation_prompt_ids=torch.tensor([5, 6]),
+        **state,
+    )
+    assert torch.equal(text_inputs[0][:, 1], model.action_preprocessor.proprioception_proj(*state.values()))
+
+
+def _batch_with_actions_in_other_columns() -> dict[str, torch.Tensor]:
+    batch = _diffusion_batch(3)
+    # Right padding puts the second prompt's action tokens in other columns than the first prompt's.
+    input_ids = torch.stack([batch["input_ids"][0], batch["input_ids"][1].roll(-1)])
+    batch["input_ids"], batch["attention_mask"] = input_ids, input_ids.ne(0).long()
+    batch["moe_token_types"] = input_ids.eq(31)
+    return batch
+
+
+def test_diffusion_reads_the_action_hidden_states_in_token_order():
+    model = _tiny_diffusion_model()
+    batch = _batch_with_actions_in_other_columns()
+    hidden_states, read = [], []
+    model.model.register_forward_hook(
+        lambda module, args, output: hidden_states.append(output.last_hidden_state)
+    )
+    model.action_preprocessor.action_proj_back.register_forward_pre_hook(
+        lambda module, args: read.append(args[0])
+    )
+    model.predict(**batch, **_DIFFUSION)
+    action_mask = batch["input_ids"] == 31
+    assert read
+    for hidden, actions in zip(hidden_states[-len(read) :], read, strict=True):
+        assert torch.equal(actions, hidden[action_mask].view(2, 3, -1).float())
+
+
+def test_diffusion_routes_the_experts_like_the_token_mask():
+    model = _tiny_diffusion_model()
+    # An expert without tokens and without a width, as with the class defaults of 4 experts and 2 widths.
+    for layer in model.model.layers:
+        layer.moe.experts.append(layer.moe.experts[1])
+    batch = _batch_with_actions_in_other_columns()
+    noise = torch.randn(2, 3, 3)
+    routed = model.predict(**batch, **_DIFFUSION, noise=noise)["predict_action"]
+    positions = []
+
+    def route_by_the_token_mask(module, args, kwargs):
+        positions.append(kwargs.pop("expert_positions"))
+        return args, kwargs
+
+    model.model.register_forward_pre_hook(route_by_the_token_mask, with_kwargs=True)
+    masked = model.predict(**batch, **_DIFFUSION, noise=noise)["predict_action"]
+    assert positions and None not in positions
+    assert torch.equal(routed, masked)
+
+
+def test_diffusion_refuses_inputs_that_do_not_fit_the_prompts():
+    model = _tiny_diffusion_model()
+    batch = _diffusion_batch(1)
+    settings = {"predict_mode": "diffusion", "pred_horizon": 1, "action_dim": 3, "num_inference_timesteps": 2}
+    grid = FixedImageGrid.build(model.visual, batch["image_grid_thw"])
+    # One image token fewer than image features, an action token (with its type) moved to the other sample, and the
+    # token types shifted onto the state token.
+    ids = batch["input_ids"]
+    fewer_images, moved_action = ids.clone(), ids.clone()
+    fewer_images[:, 2] = 7
+    moved_action[0, 7], moved_action[1, 5] = 7, 31
+    for changed, problem in (
+        ({"noise": torch.randn(2, 3, 3), "dof_mask": torch.ones(2, 3, 3)}, "noise must have shape"),
+        ({"input_ids": fewer_images}, "Image features and image tokens do not match"),
+        ({"input_ids": moved_action, "moe_token_types": moved_action.eq(31)}, "Expected 1 action tokens"),
+        ({"moe_token_types": ids.eq(31).roll(-1, dims=1)}, "must mark exactly the action tokens"),
+        # As many patches in another shape.
+        ({"image_grid_thw": batch["image_grid_thw"][:, [0, 2, 1]], "vision_grid": grid}, "is for images of"),
+        ({"video_grid_thw": torch.tensor([[2, 2, 4]]), "vision_grid": grid}, "still images only"),
+    ):
+        with pytest.raises(ValueError, match=problem):
+            model.predict(**{**batch, **changed}, **settings)
 
 
 def _model_inputs() -> dict[str, torch.Tensor]:

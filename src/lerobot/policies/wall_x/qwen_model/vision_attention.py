@@ -140,7 +140,11 @@ class WallXVisionAttention(Qwen2_5_VLVisionAttention):
     ) -> torch.Tensor:
         del rotary_pos_emb
 
-        if self._resolve_backend(hidden_states, position_embeddings) == "sdpa":
+        # A `FixedImageGrid` holds the boundaries as a NumPy array, for `torch.export`, which cannot trace varlen.
+        on_grid = not torch.is_tensor(cu_seqlens)
+        if on_grid and self.wallx_backend == "varlen":
+            raise ValueError("A vision grid runs with vision_attn_implementation 'sdpa', not 'varlen'.")
+        if on_grid or self._resolve_backend(hidden_states, position_embeddings) == "sdpa":
             return super().forward(
                 hidden_states=hidden_states,
                 cu_seqlens=cu_seqlens,

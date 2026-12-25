@@ -112,7 +112,12 @@ class SparseMoeBlock(nn.Module):
 
         self.dim_inputs = config.dim_inputs
 
-    def forward(self, hidden_states: torch.Tensor, experts_indices: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        experts_indices: torch.Tensor,
+        expert_positions: tuple[torch.Tensor, ...] | None = None,
+    ) -> torch.Tensor:
         """
         Route different hidden_states to corresponding experts for processing.
 
@@ -120,12 +125,21 @@ class SparseMoeBlock(nn.Module):
             hidden_states (torch.Tensor): Tensor of shape (batch_size, seq_length, hidden_dim).
             experts_indices (torch.Tensor): Tensor of shape (batch_size, seq_length),
                 indicating the expert index assigned to each token.
+            expert_positions (tuple[torch.Tensor, ...], optional): Routing that replaces `experts_indices`,
+                with fixed shapes: for each expert, the positions of its tokens in every sample, shape
+                (batch_size, tokens). Experts past the end of the tuple get no tokens.
 
         Returns:
             output (torch.Tensor): Tensor of shape (batch_size, seq_length, hidden_dim).
         """
         batch_size, seq_length, hidden_dim = hidden_states.size()
         output = torch.zeros_like(hidden_states)
+
+        if expert_positions is not None:
+            for expert_idx, positions in enumerate(expert_positions):
+                index = positions.unsqueeze(-1).expand(-1, -1, self.dim_inputs[expert_idx])
+                output = output.scatter(1, index, self.experts[expert_idx](hidden_states.gather(1, index)))
+            return output
 
         for expert_idx, expert in enumerate(self.experts):
             mask = experts_indices == expert_idx
@@ -168,6 +182,7 @@ class Qwen2_5_VLDecoderLayer_with_MoE(Qwen2_5_VLDecoderLayer):  # noqa: N801
         token_types: torch.LongTensor | None = None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        expert_positions: tuple[torch.Tensor, ...] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         residual = hidden_states
@@ -193,7 +208,7 @@ class Qwen2_5_VLDecoderLayer_with_MoE(Qwen2_5_VLDecoderLayer):  # noqa: N801
         hidden_states = self.post_attention_layernorm(hidden_states)
         if self.mlp is None:  # using moe mlp
             hidden_states = hidden_states.to(self.moe.experts[0].down_proj.weight.dtype)
-            hidden_states = self.moe(hidden_states, token_types)
+            hidden_states = self.moe(hidden_states, token_types, expert_positions)
         else:
             hidden_states = hidden_states.to(self.mlp.down_proj.weight.dtype)
             hidden_states = self.mlp(hidden_states)
@@ -261,8 +276,12 @@ class Qwen2_5_VLMoEModel(Qwen2_5_VLTextModel):  # noqa: N801
         moe_token_types: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         cache_position: torch.LongTensor | None = None,
+        expert_positions: tuple[torch.Tensor, ...] | None = None,
         **kwargs,
     ) -> BaseModelOutputWithPast:
+        """`expert_positions`, when given, routes the tokens to the experts as in `SparseMoeBlock`, in place of
+        `moe_token_types`, which then only marks the action tokens for the attention mask.
+        """
         self._require_eager_attention(self.config._attn_implementation)
 
         if (input_ids is None) ^ (inputs_embeds is not None):
@@ -332,6 +351,7 @@ class Qwen2_5_VLMoEModel(Qwen2_5_VLTextModel):  # noqa: N801
                 token_types=routing_token_types,
                 use_cache=use_cache,
                 position_embeddings=position_embeddings,
+                expert_positions=expert_positions,
                 **kwargs,
             )
 
