@@ -73,6 +73,15 @@ lerobot-env-server --envhub=./my-env --trust_remote_code=true                  #
 lerobot-env-server --envhub=./my-env --trust_remote_code=true --docker=true    # in an image built from the folder
 ```
 
+For a local CPU example with state-only observations and native RGB rendering, run the checked-in [Pendulum EnvHub](https://github.com/huggingface/lerobot/tree/main/examples/envhub/state_only_pendulum) from the LeRobot checkout:
+
+```bash
+SDL_VIDEODRIVER=dummy uv run --extra pygame-dep python examples/envhub/state_only_pendulum/env.py
+SDL_VIDEODRIVER=dummy uv run --extra pygame-dep python examples/envhub/state_only_pendulum/env.py --async-envs
+```
+
+It uses `HubEnvConfig(hub_path=<local folder>, trust_remote_code=True)` with `make_env(config, n_envs=2, use_async_envs=...)`; no Hub upload or credentials are needed. Both commands compare all three state values and rendered frames against plain Gymnasium `Pendulum-v1`. The first slot truncates at step 1 and keeps its terminal frame while the second runs to step 5. They also check that observations contain only `observation.state` and that seeded reset restores the initial states and frames. `pygame-dep` provides the optional renderer; `SDL_VIDEODRIVER=dummy` allows running without a display.
+
 Published examples: [SO-101 tabletop in MuJoCo](https://huggingface.co/spaces/lerobot/so101-tabletop-mujoco) includes an interactive CPU demo; [SO-101 tabletop in Isaac Sim](https://huggingface.co/spaces/lerobot/so101-tabletop-isaac) includes a recorded rollout and setup instructions.
 
 ## Create an environment
