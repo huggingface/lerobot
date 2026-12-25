@@ -32,6 +32,7 @@ from lerobot.utils.constants import (
     DEFAULT_FEATURES,
     IMAGENET_STATS,
     LANGUAGE_COLUMNS,
+    PAD_PREFIX_RE,
     PAD_TIME,
 )
 
@@ -124,7 +125,7 @@ class RenameFeaturesTransform(DatasetTransform):
     def _rename(self, mapping: dict[str, Any]) -> dict[str, Any]:
         renamed = {}
         for key, value in mapping.items():
-            feature = key.removeprefix(f"{PAD_TIME}.")
+            feature = PAD_PREFIX_RE.sub("", key)
             prefix = key.removesuffix(feature)
             renamed[prefix + self.rename_map.get(feature, feature)] = value
         if len(renamed) != len(mapping):
@@ -149,7 +150,7 @@ class SelectFeaturesTransform(DatasetTransform):
 
     def _select(self, mapping: dict[str, Any]) -> dict[str, Any]:
         kept = (*self.keys, *_RESERVED_KEYS)
-        return {key: value for key, value in mapping.items() if key.removeprefix(f"{PAD_TIME}.") in kept}
+        return {key: value for key, value in mapping.items() if PAD_PREFIX_RE.sub("", key) in kept}
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         return self._select(item)
@@ -324,7 +325,7 @@ class UseImagenetStatsTransform(DatasetTransform):
 
 def _has_ndim(item: dict[str, Any], key: str, ndim: int) -> bool:
     """Whether ``item[key]`` is a tensor of a feature with ``ndim`` dimensions, not counting a time window."""
-    if key.startswith(f"{PAD_TIME}.") or not isinstance(item[key], torch.Tensor):
+    if PAD_PREFIX_RE.match(key) or not isinstance(item[key], torch.Tensor):
         return False
     return item[key].ndim == ndim + (f"{PAD_TIME}.{key}" in item)
 
