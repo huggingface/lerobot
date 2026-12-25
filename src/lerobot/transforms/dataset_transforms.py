@@ -364,14 +364,14 @@ def _has_ndim(item: dict[str, Any], key: str, ndim: int) -> bool:
     return item[key].ndim == ndim + (f"{PAD_TIME}.{key}" in item)
 
 
+@dataclass
 class DatasetTransformPipeline:
     """An ordered sequence of transforms, applied as one.
 
     It holds no information about a dataset, so the same pipeline can serve several datasets.
     """
 
-    def __init__(self, steps: Sequence[DatasetTransformStep] = ()):
-        self.steps = list(steps)
+    steps: Sequence[DatasetTransformStep] = ()
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
         """Transform a sample of a dataset."""
