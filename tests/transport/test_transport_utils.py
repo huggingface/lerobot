@@ -320,7 +320,7 @@ def test_bytes_to_state_dict_empty_data():
     from lerobot.transport.utils import bytes_to_state_dict
 
     """Test converting empty data to state dict."""
-    with pytest.raises(EOFError):
+    with pytest.raises((EOFError, UnpicklingError)):
         bytes_to_state_dict(b"")
 
 
