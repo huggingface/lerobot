@@ -828,6 +828,26 @@ class TestControllerInput:
 
         assert robot.controller_input["remote.lx"] == 0.5
 
+    def test_controller_keeps_its_pace_when_the_wall_clock_is_set_back(self, make_robot):
+        """A clock set back during a tick must not make the thread that balances the robot sleep through it."""
+        factory, _ = make_robot
+        controller, sleeps, now = LocomotionOnlyController(), [], [1000.0]
+        robot = factory(controller=controller)
+        robot._lowstate = SimpleNamespace()
+        robot.publish_lowcmd = MagicMock()
+
+        def run_step(action, lowstate):
+            now[0] -= 20
+            robot._shutdown_event.set()
+            return {}
+
+        controller.run_step = run_step
+        module = "lerobot.robots.unitree_g1.unitree_g1.time"
+        with patch(f"{module}.time", lambda: now[0]), patch(f"{module}.sleep", sleeps.append):
+            robot._controller_loop()
+
+        assert max(sleeps) <= controller.control_dt
+
     def test_partial_update_keeps_keys(self, make_robot):
         """The controller thread reads a snapshot; stale axes must not be dropped."""
         factory, _ = make_robot

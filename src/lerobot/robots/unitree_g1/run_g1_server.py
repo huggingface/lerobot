@@ -105,7 +105,7 @@ def state_forward_loop(
     shutdown_event: threading.Event,
 ) -> None:
     """Read observation from DDS and forward to ZMQ clients."""
-    last_state_time = 0.0
+    last_state_time = float("-inf")  # the first state always goes out
 
     while not shutdown_event.is_set():
         # read from DDS
@@ -113,7 +113,7 @@ def state_forward_loop(
         if msg is None:
             continue
 
-        now = time.time()
+        now = time.perf_counter()
         # optional downsampling (if robot dds rate > state_period)
         if now - last_state_time >= state_period:
             # Convert to dict and serialize with JSON
