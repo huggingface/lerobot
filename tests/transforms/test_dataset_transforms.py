@@ -33,16 +33,16 @@ from lerobot.datasets import LeRobotDatasetSchema
 from lerobot.processor import NormalizerProcessorStep, UnnormalizerProcessorStep
 from lerobot.processor.converters import batch_to_transition, transition_to_batch
 from lerobot.transforms import (
-    ConcatVectorsTransform,
-    DatasetTransform,
+    ConcatVectorsTransformStep,
     DatasetTransformPipeline,
-    RemoveFeaturesTransform,
-    RenameFeaturesTransform,
-    RescaleVectorsTransform,
-    ResizeImagesTransform,
-    SelectFeaturesTransform,
-    SelectVectorDimsTransform,
-    UseImagenetStatsTransform,
+    DatasetTransformStep,
+    RemoveFeaturesTransformStep,
+    RenameFeaturesTransformStep,
+    RescaleVectorsTransformStep,
+    ResizeImagesTransformStep,
+    SelectFeaturesTransformStep,
+    SelectVectorDimsTransformStep,
+    UseImagenetStatsTransformStep,
     map_stats,
 )
 from lerobot.utils.constants import (
@@ -57,7 +57,7 @@ pytestmark = pytest.mark.dataset
 
 
 def _bind(
-    transforms: list[DatasetTransform],
+    transforms: list[DatasetTransformStep],
     features: dict[str, dict[str, Any]],
     stats: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[LeRobotDatasetSchema, DatasetTransformPipeline]:
@@ -188,12 +188,12 @@ def _expected_trailing_shape(feature: dict[str, Any]) -> tuple[int, ...]:
 
 
 def check_transform(
-    transform: DatasetTransform,
+    transform: DatasetTransformStep,
     sample: dict[str, Any],
     features: dict[str, dict[str, Any]],
     stats: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[LeRobotDatasetSchema, dict[str, Any]]:
-    """Verify the full DatasetTransform contract on one built-in or custom transform."""
+    """Verify the full DatasetTransformStep contract on one built-in or custom transform."""
     features_before = copy.deepcopy(features)
     sample_before = copy.deepcopy(sample)
     stats_before = copy.deepcopy(stats)
@@ -255,23 +255,25 @@ def check_transform(
 @pytest.mark.parametrize(
     "transform",
     [
-        RenameFeaturesTransform(
+        RenameFeaturesTransformStep(
             rename_map={"observation.images.top": "observation.images.main", OBS_STATE: "observation.proprio"}
         ),
-        SelectFeaturesTransform(keys=[OBS_STATE, ACTION]),
-        SelectVectorDimsTransform(keys=[OBS_STATE], indices=[3, 0, -2]),
-        ConcatVectorsTransform(keys=[OBS_STATE, "observation.gripper"], output_key="observation.full_state"),
-        RescaleVectorsTransform(keys=[OBS_STATE, ACTION], scale=10.0, offset=-2.0, indices=[0, 2]),
-        ResizeImagesTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bilinear"),
-        ResizeImagesTransform(keys=["observation.images.top"], size=(12, 10), interpolation="nearest"),
-        ResizeImagesTransform(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
-        UseImagenetStatsTransform(),
+        SelectFeaturesTransformStep(keys=[OBS_STATE, ACTION]),
+        SelectVectorDimsTransformStep(keys=[OBS_STATE], indices=[3, 0, -2]),
+        ConcatVectorsTransformStep(
+            keys=[OBS_STATE, "observation.gripper"], output_key="observation.full_state"
+        ),
+        RescaleVectorsTransformStep(keys=[OBS_STATE, ACTION], scale=10.0, offset=-2.0, indices=[0, 2]),
+        ResizeImagesTransformStep(keys=["observation.images.top"], size=(12, 10), interpolation="bilinear"),
+        ResizeImagesTransformStep(keys=["observation.images.top"], size=(12, 10), interpolation="nearest"),
+        ResizeImagesTransformStep(keys=["observation.images.top"], size=(12, 10), interpolation="bicubic"),
+        UseImagenetStatsTransformStep(),
     ],
 )
 @pytest.mark.parametrize("chw_camera", [False, True])
 @pytest.mark.parametrize("uint8_images", [True, False])
 def test_builtin_transforms_contract(
-    transform: DatasetTransform, chw_camera: bool, uint8_images: bool
+    transform: DatasetTransformStep, chw_camera: bool, uint8_images: bool
 ) -> None:
     features = _sample_features(chw_camera=chw_camera)
     sample = _sample_item(uint8_images=uint8_images)
@@ -279,7 +281,7 @@ def test_builtin_transforms_contract(
     _, out = check_transform(transform, sample, features, stats)
 
     # Image transforms preserve input dtype.
-    if isinstance(transform, ResizeImagesTransform):
+    if isinstance(transform, ResizeImagesTransformStep):
         expected_dtype = torch.uint8 if uint8_images else torch.float32
         assert out["observation.images.top"].dtype == expected_dtype
 
@@ -289,7 +291,7 @@ def test_rename_features_propagates_pad_markers_and_rejects_collisions() -> None
     sample = _sample_item(time_steps=3)
     sample["pad.dim.observation.gripper"] = torch.tensor([False])  # a marker of another kind
     stats = _sample_stats()
-    tf = RenameFeaturesTransform(
+    tf = RenameFeaturesTransformStep(
         rename_map={
             OBS_STATE: "observation.proprio",
             ACTION: "action.arm",
@@ -306,14 +308,14 @@ def test_rename_features_propagates_pad_markers_and_rejects_collisions() -> None
     assert out["pad.dim.observation.grip"].shape == (1,) and "pad.dim.observation.gripper" not in out
 
     # Swapping two keys works without collision.
-    swap = RenameFeaturesTransform(rename_map={OBS_STATE: ACTION, ACTION: OBS_STATE})
+    swap = RenameFeaturesTransformStep(rename_map={OBS_STATE: ACTION, ACTION: OBS_STATE})
     swapped, _ = _bind([swap], features)
     assert swapped.features[OBS_STATE]["shape"] == (3,)
     assert swapped.features[ACTION]["shape"] == (4,)
 
     # Colliding onto an existing unrenamed key raises ValueError.
     with pytest.raises(ValueError, match="same key"):
-        _bind([RenameFeaturesTransform(rename_map={OBS_STATE: ACTION})], features)
+        _bind([RenameFeaturesTransformStep(rename_map={OBS_STATE: ACTION})], features)
 
 
 @pytest.mark.parametrize("keep_default_features", [True, False])
@@ -324,7 +326,7 @@ def test_select_features_keeps_the_listed_and_the_default_features(keep_default_
         f"pad.dim.{key}": torch.zeros(sample[key].shape[-1], dtype=torch.bool) for key in (OBS_STATE, ACTION)
     }
     stats = _sample_stats()
-    tf = SelectFeaturesTransform(keys=[ACTION, "task"], keep_default_features=keep_default_features)
+    tf = SelectFeaturesTransformStep(keys=[ACTION, "task"], keep_default_features=keep_default_features)
     schema, out = check_transform(tf, sample, features, stats)
 
     assert ACTION in out and f"{PAD_TIME}.{ACTION}" in out and f"pad.dim.{ACTION}" in out
@@ -341,7 +343,7 @@ def test_remove_features_drops_the_listed_features_with_their_pad_markers() -> N
     features = _sample_features()
     sample = _sample_item(time_steps=3)
     stats = _sample_stats()
-    tf = RemoveFeaturesTransform(keys=[OBS_STATE, "task"])
+    tf = RemoveFeaturesTransformStep(keys=[OBS_STATE, "task"])
     schema, out = check_transform(tf, sample, features, stats)
 
     assert out.keys() == sample.keys() - {OBS_STATE, f"{PAD_TIME}.{OBS_STATE}", "task"}
@@ -352,12 +354,12 @@ def test_remove_features_drops_the_listed_features_with_their_pad_markers() -> N
 @pytest.mark.parametrize(
     "transform",
     [
-        RenameFeaturesTransform(rename_map={"task": "instruction", "statee": "observation.proprio"}),
-        SelectFeaturesTransform(keys=["task", ACTION, "statee"]),
-        RemoveFeaturesTransform(keys=["task", "statee"]),
+        RenameFeaturesTransformStep(rename_map={"task": "instruction", "statee": "observation.proprio"}),
+        SelectFeaturesTransformStep(keys=["task", ACTION, "statee"]),
+        RemoveFeaturesTransformStep(keys=["task", "statee"]),
     ],
 )
-def test_steps_on_whole_features_reject_unknown_keys(transform: DatasetTransform) -> None:
+def test_steps_on_whole_features_reject_unknown_keys(transform: DatasetTransformStep) -> None:
     # The task is only in the samples, so it is not unknown.
     with pytest.raises(ValueError, match=r"Unknown features \['statee'\]"):
         _bind([transform], _sample_features())
@@ -367,7 +369,7 @@ def test_select_vector_dims_flattens_grouped_names_and_updates_stats() -> None:
     features = _sample_features()
     sample = _sample_item()
     stats = _sample_stats()
-    tf = SelectVectorDimsTransform(keys=[OBS_STATE], indices=[3, 1])
+    tf = SelectVectorDimsTransformStep(keys=[OBS_STATE], indices=[3, 1])
     schema, out = check_transform(tf, sample, features, stats)
 
     assert schema.features[OBS_STATE]["names"] == ["g0", "j1"]
@@ -381,7 +383,7 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
     features = _sample_features()
     sample = _sample_item(time_steps=3)
     stats = _sample_stats()
-    tf = ConcatVectorsTransform(keys=[OBS_STATE, "observation.gripper"], output_key=OBS_STATE)
+    tf = ConcatVectorsTransformStep(keys=[OBS_STATE, "observation.gripper"], output_key=OBS_STATE)
     schema, out = check_transform(tf, sample, features, stats)
 
     assert out[OBS_STATE].shape == (3, 5)
@@ -394,7 +396,7 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
     assert "observation.gripper" not in schema.stats
 
     with pytest.raises(ValueError, match="already has a feature"):
-        _bind([ConcatVectorsTransform(keys=[OBS_STATE], output_key=ACTION)], features)
+        _bind([ConcatVectorsTransformStep(keys=[OBS_STATE], output_key=ACTION)], features)
 
 
 @pytest.mark.parametrize("dtype", ["int64", "bool"])
@@ -403,7 +405,9 @@ def test_concat_vectors_declares_floats_when_any_input_is_a_float(dtype: str) ->
         "gripper": {"dtype": dtype, "shape": (1,), "names": None},
         "joints": {"dtype": "float32", "shape": (2,), "names": None},
     }
-    schema, apply = _bind([ConcatVectorsTransform(keys=["gripper", "joints"], output_key=ACTION)], features)
+    schema, apply = _bind(
+        [ConcatVectorsTransformStep(keys=["gripper", "joints"], output_key=ACTION)], features
+    )
     out = apply({"gripper": torch.tensor(1, dtype=getattr(torch, dtype)), "joints": torch.tensor([0.5, 1.5])})
     torch.testing.assert_close(out[ACTION], torch.tensor([1.0, 0.5, 1.5]))
     assert schema.features[ACTION]["dtype"] == "float32"
@@ -414,8 +418,8 @@ def test_pipeline_restores_the_dimension_of_scalars_for_the_steps(window: tuple[
     item = {"j0": torch.rand(window), "j1": torch.rand(window)}
     if window:
         item |= {f"{PAD_TIME}.{key}": torch.zeros(window, dtype=torch.bool) for key in ("j0", "j1")}
-    concat = ConcatVectorsTransform(keys=["j0", "j1"], output_key="pair")
-    select = SelectVectorDimsTransform(keys=["pair"], indices=[1])
+    concat = ConcatVectorsTransformStep(keys=["j0", "j1"], output_key="pair")
+    select = SelectVectorDimsTransformStep(keys=["pair"], indices=[1])
 
     torch.testing.assert_close(
         DatasetTransformPipeline([concat])(item)["pair"], torch.stack([item["j0"], item["j1"]], dim=-1)
@@ -433,7 +437,7 @@ def test_use_imagenet_stats_covers_rgb_cameras_only(chw_camera: bool) -> None:
     features = _sample_features(chw_camera=chw_camera)
     features[wrist] = features[top]  # a camera without statistics
 
-    schema, _ = _bind([UseImagenetStatsTransform()], features, stats)
+    schema, _ = _bind([UseImagenetStatsTransformStep()], features, stats)
 
     for key in (top, wrist):
         assert schema.stats[key]["mean"].flatten().tolist() == pytest.approx([0.485, 0.456, 0.406])
@@ -458,9 +462,9 @@ def test_transformed_stats_with_normalizer_processor_step(mode: NormalizationMod
 
     schema, pipeline = _bind(
         [
-            SelectVectorDimsTransform(keys=[OBS_STATE], indices=[0, 2]),
-            RescaleVectorsTransform(keys=[OBS_STATE], scale=-2.0, offset=1.0, indices=[0]),
-            RescaleVectorsTransform(keys=[OBS_STATE], scale=0.5, indices=[1]),
+            SelectVectorDimsTransformStep(keys=[OBS_STATE], indices=[0, 2]),
+            RescaleVectorsTransformStep(keys=[OBS_STATE], scale=-2.0, offset=1.0, indices=[0]),
+            RescaleVectorsTransformStep(keys=[OBS_STATE], scale=0.5, indices=[1]),
         ],
         features,
         stats,
@@ -495,8 +499,8 @@ def test_transforms_compose_and_leave_stored_stats_unchanged() -> None:
 
     schema, pipeline = _bind(
         [
-            SelectVectorDimsTransform(keys=[ACTION], indices=[0, 1]),
-            RenameFeaturesTransform(rename_map={ACTION: "action.arm"}),
+            SelectVectorDimsTransformStep(keys=[ACTION], indices=[0, 1]),
+            RenameFeaturesTransformStep(rename_map={ACTION: "action.arm"}),
         ],
         features,
         stats,
@@ -512,7 +516,9 @@ def test_transforms_compose_and_leave_stored_stats_unchanged() -> None:
 
 def test_concat_vectors_warns_when_only_some_inputs_have_stats(caplog: pytest.LogCaptureFixture) -> None:
     features, stats = _sample_features(), _sample_stats()
-    tf = ConcatVectorsTransform(keys=[OBS_STATE, "observation.gripper"], output_key="observation.full_state")
+    tf = ConcatVectorsTransformStep(
+        keys=[OBS_STATE, "observation.gripper"], output_key="observation.full_state"
+    )
 
     _bind([tf], features, stats)
     _bind([tf], features)  # no statistics at all, as for a dataset without `meta/stats.json`
@@ -527,7 +533,7 @@ def test_concat_vectors_warns_when_only_some_inputs_have_stats(caplog: pytest.Lo
 def test_rescale_vectors_flips_a_gripper_and_updates_stats() -> None:
     key = "observation.gripper"
     stats = _sample_stats()
-    tf = RescaleVectorsTransform(keys=[key], scale=-1.0, offset=1.0)
+    tf = RescaleVectorsTransformStep(keys=[key], scale=-1.0, offset=1.0)
     schema, out = check_transform(tf, _sample_item(time_steps=2), _sample_features(), stats)
 
     torch.testing.assert_close(out[key], torch.tensor([0.25, 0.25]))
@@ -549,7 +555,7 @@ def test_rescale_vectors_flips_a_gripper_and_updates_stats() -> None:
 @pytest.mark.parametrize("dtype", ["uint8", "bool"])
 def test_rescale_vectors_returns_floats_for_integers(dtype: str) -> None:
     features = {ACTION: {"dtype": dtype, "shape": (2,), "names": None}}
-    schema, apply = _bind([RescaleVectorsTransform(keys=[ACTION], scale=0.5, indices=[1])], features)
+    schema, apply = _bind([RescaleVectorsTransformStep(keys=[ACTION], scale=0.5, indices=[1])], features)
     out = apply({ACTION: torch.tensor([1, 1], dtype=getattr(torch, dtype))})
     torch.testing.assert_close(out[ACTION], torch.tensor([1.0, 0.5]))
     assert schema.features[ACTION]["dtype"] == "float32"
@@ -564,15 +570,15 @@ def _measure_stats(values: torch.Tensor) -> dict[str, np.ndarray]:
 @pytest.mark.parametrize(
     "transform",
     [
-        RenameFeaturesTransform(rename_map={OBS_STATE: "observation.proprio"}),
-        SelectFeaturesTransform(keys=[OBS_STATE]),
-        SelectVectorDimsTransform(keys=[OBS_STATE], indices=[3, 0, -2]),
-        ConcatVectorsTransform(keys=[ACTION, OBS_STATE], output_key="observation.all"),
-        RescaleVectorsTransform(keys=[OBS_STATE], scale=-2.0, indices=[0, 2]),
-        RescaleVectorsTransform(keys=[OBS_STATE, ACTION], scale=-1.0, offset=1.0),
+        RenameFeaturesTransformStep(rename_map={OBS_STATE: "observation.proprio"}),
+        SelectFeaturesTransformStep(keys=[OBS_STATE]),
+        SelectVectorDimsTransformStep(keys=[OBS_STATE], indices=[3, 0, -2]),
+        ConcatVectorsTransformStep(keys=[ACTION, OBS_STATE], output_key="observation.all"),
+        RescaleVectorsTransformStep(keys=[OBS_STATE], scale=-2.0, indices=[0, 2]),
+        RescaleVectorsTransformStep(keys=[OBS_STATE, ACTION], scale=-1.0, offset=1.0),
     ],
 )
-def test_transform_schema_agrees_with_the_transformed_samples(transform: DatasetTransform) -> None:
+def test_transform_schema_agrees_with_the_transformed_samples(transform: DatasetTransformStep) -> None:
     features: dict[str, dict[str, Any]] = {
         OBS_STATE: {"dtype": "float64", "shape": (4,), "names": None},
         ACTION: {"dtype": "float64", "shape": (3,), "names": None},
@@ -603,9 +609,9 @@ def test_map_stats_does_not_mix_up_estimated_quantiles() -> None:
 
 
 def test_third_party_register_subclass_and_draccus_round_trip() -> None:
-    @DatasetTransform.register_subclass("test_add_constant_vector")
+    @DatasetTransformStep.register_subclass("test_add_constant_vector")
     @dataclass
-    class AddConstantVectorTransform(DatasetTransform):
+    class AddConstantVectorTransformStep(DatasetTransformStep):
         key: str
         offset: float = 1.0
 
@@ -618,7 +624,7 @@ def test_third_party_register_subclass_and_draccus_round_trip() -> None:
     try:
         features = _sample_features()
         sample = _sample_item()
-        tf = AddConstantVectorTransform(key=ACTION, offset=2.5)
+        tf = AddConstantVectorTransformStep(key=ACTION, offset=2.5)
         schema, pipeline = _bind([tf], features, _sample_stats())
         torch.testing.assert_close(pipeline(sample)[ACTION], sample[ACTION] + 2.5)
         np.testing.assert_allclose(schema.stats[ACTION]["mean"], [3.0, 1.0, 5.0])
@@ -628,5 +634,5 @@ def test_third_party_register_subclass_and_draccus_round_trip() -> None:
         restored = draccus.decode(DatasetConfig, draccus.encode(cfg))
         assert restored.transforms == [tf]
     finally:
-        DatasetTransform._choice_registry.pop("test_add_constant_vector", None)
-    assert "test_add_constant_vector" not in DatasetTransform.get_known_choices()
+        DatasetTransformStep._choice_registry.pop("test_add_constant_vector", None)
+    assert "test_add_constant_vector" not in DatasetTransformStep.get_known_choices()

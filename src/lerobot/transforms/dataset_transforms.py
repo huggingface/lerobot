@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
-class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
+class DatasetTransformStep(draccus.ChoiceRegistry, abc.ABC):
     """A step that brings the samples of a dataset into the format of the robot or environment of the policy.
 
     Datasets name, order and measure the same quantities differently. Dataset transforms remove these
@@ -48,7 +48,7 @@ class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
     the deployment also needs, such as normalization or cropping, is a processor step, which is saved with the
     policy.
 
-    A subclass is a dataclass, registered with ``DatasetTransform.register_subclass``, whose fields are its
+    A subclass is a dataclass, registered with ``DatasetTransformStep.register_subclass``, whose fields are its
     configuration. ``__call__`` transforms a sample, and ``transform_schema`` the features and statistics from
     which policies and processors are built before any sample is read. Both return new dicts and leave their
     input unchanged. A step has no state and no randomness, and it is pickled for the DataLoader workers.
@@ -113,9 +113,9 @@ def _dim_names(feature: dict[str, Any]) -> list[str | None] | None:
     return names if isinstance(names, list) and len(names) == feature["shape"][-1] else None
 
 
-@DatasetTransform.register_subclass("rename_features")
+@DatasetTransformStep.register_subclass("rename_features")
 @dataclass
-class RenameFeaturesTransform(DatasetTransform):
+class RenameFeaturesTransformStep(DatasetTransformStep):
     """Rename features according to ``rename_map``."""
 
     rename_map: dict[str, str]
@@ -141,9 +141,9 @@ class RenameFeaturesTransform(DatasetTransform):
         return self._rename(features), self._rename(stats)
 
 
-@DatasetTransform.register_subclass("select_features")
+@DatasetTransformStep.register_subclass("select_features")
 @dataclass
-class SelectFeaturesTransform(DatasetTransform):
+class SelectFeaturesTransformStep(DatasetTransformStep):
     """Keep the listed features and drop all others.
 
     Only the default features (``timestamp``, ``frame_index``, ``episode_index``, ``index`` and ``task_index``)
@@ -169,9 +169,9 @@ class SelectFeaturesTransform(DatasetTransform):
         return self._select(features), self._select(stats)
 
 
-@DatasetTransform.register_subclass("remove_features")
+@DatasetTransformStep.register_subclass("remove_features")
 @dataclass
-class RemoveFeaturesTransform(DatasetTransform):
+class RemoveFeaturesTransformStep(DatasetTransformStep):
     """Remove the listed features and keep all others."""
 
     keys: list[str]
@@ -190,9 +190,9 @@ class RemoveFeaturesTransform(DatasetTransform):
         return self._remove(features), self._remove(stats)
 
 
-@DatasetTransform.register_subclass("select_vector_dims")
+@DatasetTransformStep.register_subclass("select_vector_dims")
 @dataclass
-class SelectVectorDimsTransform(DatasetTransform):
+class SelectVectorDimsTransformStep(DatasetTransformStep):
     """Keep the dimensions ``indices`` of vector features, in the given order.
 
     All ``keys`` get the same ``indices``. Use one step for each group of features with other ``indices``.
@@ -221,9 +221,9 @@ class SelectVectorDimsTransform(DatasetTransform):
         return features, map_stats(stats, self.keys, self._select)
 
 
-@DatasetTransform.register_subclass("concat_vectors")
+@DatasetTransformStep.register_subclass("concat_vectors")
 @dataclass
-class ConcatVectorsTransform(DatasetTransform):
+class ConcatVectorsTransformStep(DatasetTransformStep):
     """Concatenate vector features along their last dimension into ``output_key``.
 
     The output only has statistics when all inputs have them.
@@ -276,9 +276,9 @@ class ConcatVectorsTransform(DatasetTransform):
         return features, stats
 
 
-@DatasetTransform.register_subclass("rescale_vectors")
+@DatasetTransformStep.register_subclass("rescale_vectors")
 @dataclass
-class RescaleVectorsTransform(DatasetTransform):
+class RescaleVectorsTransformStep(DatasetTransformStep):
     """Map values to ``value * scale + offset``, for all dimensions or for ``indices``.
 
     It converts between units and conventions, for example degrees to radians, or a gripper where 1 means open
@@ -309,9 +309,9 @@ class RescaleVectorsTransform(DatasetTransform):
         return features, map_stats(stats, self.keys, self._rescale)
 
 
-@DatasetTransform.register_subclass("resize_images")
+@DatasetTransformStep.register_subclass("resize_images")
 @dataclass
-class ResizeImagesTransform(DatasetTransform):
+class ResizeImagesTransformStep(DatasetTransformStep):
     """Resize cameras to ``size`` = (height, width).
 
     The policy or its processor has to resize the images at deployment.
@@ -337,9 +337,9 @@ class ResizeImagesTransform(DatasetTransform):
         return features, stats
 
 
-@DatasetTransform.register_subclass("use_imagenet_stats")
+@DatasetTransformStep.register_subclass("use_imagenet_stats")
 @dataclass
-class UseImagenetStatsTransform(DatasetTransform):
+class UseImagenetStatsTransformStep(DatasetTransformStep):
     """Normalize every RGB camera with the ImageNet mean and std. The samples are unchanged."""
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
@@ -370,7 +370,7 @@ class DatasetTransformPipeline:
     It holds no information about a dataset, so the same pipeline can serve several datasets.
     """
 
-    def __init__(self, steps: Sequence[DatasetTransform] = ()):
+    def __init__(self, steps: Sequence[DatasetTransformStep] = ()):
         self.steps = list(steps)
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:

@@ -29,11 +29,11 @@ from lerobot.policies import PI05Config
 from lerobot.transforms import (
     DatasetTransformPipeline,
     ImageTransformsConfig,
-    RenameFeaturesTransform,
-    RescaleVectorsTransform,
-    ResizeImagesTransform,
-    SelectVectorDimsTransform,
-    UseImagenetStatsTransform,
+    RenameFeaturesTransformStep,
+    RescaleVectorsTransformStep,
+    ResizeImagesTransformStep,
+    SelectVectorDimsTransformStep,
+    UseImagenetStatsTransformStep,
 )
 from lerobot.utils.constants import IMAGENET_STATS, PAD_TIME
 from tests.fixtures.constants import DUMMY_REPO_ID
@@ -357,7 +357,7 @@ def test_single_dataset_uses_configured_transforms(tmp_path, lerobot_dataset_fac
         repo_id=DUMMY_REPO_ID,
         root=str(root),
         streaming=streaming,
-        transforms=[SelectVectorDimsTransform(keys=["state"], indices=[5, 0])],
+        transforms=[SelectVectorDimsTransformStep(keys=["state"], indices=[5, 0])],
     )
 
     dataset = factory._make_single_dataset(cfg, None, episodes=None, image_transforms=None)
@@ -378,17 +378,17 @@ def test_map_dataset_transforms_end_to_end_and_spawn_dataloader(
         use_videos=False,
     )
     transforms = [
-        RenameFeaturesTransform(
+        RenameFeaturesTransformStep(
             rename_map={
                 "state": "observation.state",
                 "laptop": "observation.images.main",
                 "phone": "observation.images.wrist",
             }
         ),
-        SelectVectorDimsTransform(keys=["observation.state"], indices=[0, 2, 4]),
-        RescaleVectorsTransform(keys=["observation.state"], scale=-2.0, offset=1.0, indices=[0]),
-        ResizeImagesTransform(keys=["observation.images.main"], size=(32, 48)),
-        UseImagenetStatsTransform(),
+        SelectVectorDimsTransformStep(keys=["observation.state"], indices=[0, 2, 4]),
+        RescaleVectorsTransformStep(keys=["observation.state"], scale=-2.0, offset=1.0, indices=[0]),
+        ResizeImagesTransformStep(keys=["observation.images.main"], size=(32, 48)),
+        UseImagenetStatsTransformStep(),
     ]
 
     cfg = SimpleNamespace(
@@ -512,11 +512,11 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
         use_videos=False,
     )
     transforms = [
-        RenameFeaturesTransform(
+        RenameFeaturesTransformStep(
             rename_map={"laptop": "observation.images.main", "state": "observation.state"}
         ),
-        ResizeImagesTransform(keys=["observation.images.main"], size=(20, 30)),
-        SelectVectorDimsTransform(keys=["observation.state"], indices=[5, 0]),
+        ResizeImagesTransformStep(keys=["observation.images.main"], size=(20, 30)),
+        SelectVectorDimsTransformStep(keys=["observation.state"], indices=[5, 0]),
     ]
     dataset = StreamingLeRobotDataset(
         DUMMY_REPO_ID,
@@ -551,6 +551,6 @@ def test_streaming_dataset_transforms_run_after_image_transforms(
         state = batch["observation.state"][0]
 
     assert img.shape == (3, 20, 30)
-    # _FillValueImageTransform wrote 0.5 on raw "laptop" before RenameFeaturesTransform + ResizeImagesTransform.
+    # _FillValueImageTransform wrote 0.5 on raw "laptop" before RenameFeaturesTransformStep + ResizeImagesTransformStep.
     torch.testing.assert_close(img, torch.full((3, 20, 30), 0.5))
     assert state.shape == (2,)
