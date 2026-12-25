@@ -22,6 +22,7 @@ from PIL import Image
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
+from lerobot.datasets import LeRobotDataset, MultiLeRobotDataset
 from lerobot.datasets.compute_stats import (
     RunningQuantileStats,
     _assert_type_and_shape,
@@ -34,7 +35,7 @@ from lerobot.datasets.compute_stats import (
     sample_indices,
 )
 from lerobot.datasets.io_utils import load_stats, write_stats
-from lerobot.utils.constants import OBS_IMAGE, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
 
 pytestmark = pytest.mark.dataset
 
@@ -275,6 +276,29 @@ def test_assert_type_and_shape_invalid_shape():
     ]
     with pytest.raises(ValueError, match=r"Shape of 'count' must be \(1\)"):
         _assert_type_and_shape(invalid_stats)
+
+
+def test_multilerobot_dataset_skips_disabled_features_when_aggregating_stats(tmp_path: Path) -> None:
+    repo_ids = ["lerobot/a", "lerobot/b", "lerobot/c"]
+    # The optional sensor has incompatible widths, but it is absent from the third dataset.
+    for index, (repo_id, width) in enumerate(zip(repo_ids, (2, 3, None), strict=True)):
+        features = {ACTION: {"dtype": "float32", "shape": (2,), "names": None}}
+        if width is not None:
+            features["observation.force"] = {"dtype": "float32", "shape": (width,), "names": None}
+        child = LeRobotDataset.create(
+            repo_id, fps=30, root=tmp_path / repo_id, features=features, use_videos=False
+        )
+        frame = {ACTION: np.full(2, index, dtype=np.float32), "task": "test"}
+        if width is not None:
+            frame["observation.force"] = np.zeros(width, dtype=np.float32)
+        child.add_frame(frame)
+        child.save_episode()
+        child.finalize()
+
+    dataset = MultiLeRobotDataset(repo_ids, root=tmp_path, download_videos=False)
+    assert "observation.force" not in dataset.stats
+    np.testing.assert_allclose(dataset.stats[ACTION]["mean"], [1.0, 1.0])
+    np.testing.assert_array_equal(dataset.stats[ACTION]["count"], [3])
 
 
 def test_aggregate_feature_stats():
