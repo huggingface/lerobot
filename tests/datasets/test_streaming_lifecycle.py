@@ -19,6 +19,7 @@ pytest.importorskip("datasets")
 from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
 from lerobot.streaming import episode_cache
 from lerobot.streaming.range_fetch import ThreadLocalRangeFetcher
+from lerobot.transforms import DatasetTransformPipeline
 from tests.datasets.test_episode_video_streaming import _open_decoder
 
 pytestmark = pytest.mark.dataset
@@ -44,7 +45,7 @@ def bare_dataset() -> StreamingLeRobotDataset:
     dataset._make_video_cache = lambda *args: None
     dataset._load_episode_dataset = lambda *args: None
     dataset._make_episode_item = lambda data, ep, frame, **kwargs: {"index": ep * 6 + frame}
-    dataset._apply_transforms = lambda item: item
+    dataset.transforms = DatasetTransformPipeline()
     dataset.set_epoch(0)
     return dataset
 

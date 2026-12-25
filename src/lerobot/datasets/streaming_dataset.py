@@ -412,6 +412,8 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self.meta.rescale_depth_stats(self._depth_output_unit)
         self.transforms = transforms if transforms is not None else DatasetTransformPipeline()
         self.schema = LeRobotDatasetSchema(self.meta, self.transforms)
+        rgb_keys = [key for key in self.meta.camera_keys if key not in self.meta.depth_keys]
+        self.transforms = self.transforms.with_image_transforms(image_transforms, rgb_keys)
         # Check version
         check_version_compatibility(self.repo_id, self.meta._version, CODEBASE_VERSION)
         self.video_decoder_cache_size = (
@@ -615,7 +617,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                     video_cache=video_cache,
                 )
                 # In a DataLoader worker this runs on the decode thread, in parallel with decoding.
-                return item if transform_on_consumer else self._apply_transforms(item)
+                return item if transform_on_consumer else self.transforms(item)
 
             def update_frontier() -> None:
                 """Release drained episodes and schedule newly admitted or prefetched episodes."""
@@ -677,7 +679,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                     continue
                 item = decoded_futures.popleft().result()
                 if transform_on_consumer:
-                    item = self._apply_transforms(item)
+                    item = self.transforms(item)
                 self._state_offset += 1
                 yield item
             self._active_epoch = epoch + 1 if self.shuffle else 0
@@ -964,16 +966,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
     def _task_names(self) -> list[Any]:
         """Task strings by ``task_index``: one list lookup in place of a pandas row lookup per sample."""
         return [task_name(self.meta.tasks, index) for index in range(len(self.meta.tasks))]
-
-    @cached_property
-    def _rgb_keys(self) -> list[str]:
-        """Stored cameras that image transforms apply to. Depth maps hold physical values."""
-        depth_keys = self.meta.depth_keys
-        return [key for key in self.meta.camera_keys if key not in depth_keys]
-
-    def _apply_transforms(self, item: dict[str, Any]) -> dict[str, Any]:
-        """Apply the image transforms of this dataset, then the steps of its pipeline."""
-        return self.transforms(item, image_transforms=self.image_transforms, rgb_keys=self._rgb_keys)
 
     def state_dict(self) -> dict[str, int]:
         """Return the iterator's current rank-local position.

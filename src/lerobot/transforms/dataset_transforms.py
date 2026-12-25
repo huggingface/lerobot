@@ -52,12 +52,13 @@ class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
     A subclass is a dataclass, registered with ``DatasetTransform.register_subclass``, whose fields are its
     configuration. ``__call__`` transforms a sample, and ``transform_schema`` the features and statistics from
     which policies and processors are built before any sample is read. Both return new dicts and leave their
-    input unchanged. A step has no state and no randomness, and it is pickled for the DataLoader workers.
+    input unchanged. A step has no state and, except for ``AugmentImagesTransform``, no randomness. It is
+    pickled for the DataLoader workers.
 
     The values of a sample are tensors with these shapes:
 
     - A vector ends with the shape of its feature, which is ``(1,)`` for a scalar.
-    - A camera ends with ``(C, H, W)``, as uint8 or float. Image augmentation comes before the steps.
+    - A camera ends with ``(C, H, W)``, as uint8 or float. Image augmentation is the first step.
     - A feature with a time window has a leading axis and a mask ``pad.time.{key}``.
     """
 
@@ -322,6 +323,26 @@ class UseImagenetStatsTransform(DatasetTransform):
         return features, {**stats, **{key: {**stats.get(key, {}), **imagenet} for key in rgb_keys}}
 
 
+@dataclass
+class AugmentImagesTransform(DatasetTransform):
+    """Call ``image_transforms`` once on each RGB camera in ``keys``. The frames of a time window share the call.
+
+    This is the only step that may be random. It is not registered, because the steps of a configuration also
+    run on the evaluation episodes. A dataset adds it with ``DatasetTransformPipeline.with_image_transforms``.
+    """
+
+    keys: list[str]
+    image_transforms: Callable[[torch.Tensor], torch.Tensor]
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        return {**item, **{key: self.image_transforms(item[key]) for key in self.keys}}
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        return features, stats
+
+
 def _has_ndim(item: dict[str, Any], key: str, ndim: int) -> bool:
     """Whether ``item[key]`` is a tensor of a feature with ``ndim`` dimensions, not counting a time window."""
     if key.startswith(f"{PAD_TIME}.") or not isinstance(item[key], torch.Tensor):
@@ -338,20 +359,20 @@ class DatasetTransformPipeline:
     def __init__(self, steps: Sequence[DatasetTransform] = ()):
         self.steps = list(steps)
 
-    def __call__(
-        self,
-        item: dict[str, Any],
-        *,
-        image_transforms: Callable[[torch.Tensor], torch.Tensor] | None = None,
-        rgb_keys: Sequence[str] = (),
-    ) -> dict[str, Any]:
-        """Transform a sample of a dataset.
+    def with_image_transforms(
+        self, image_transforms: Callable[[torch.Tensor], torch.Tensor] | None, keys: list[str]
+    ) -> DatasetTransformPipeline:
+        """Return a pipeline that first augments the cameras ``keys``, or that does not augment if ``None``.
 
-        ``image_transforms`` is the image augmentation of that dataset. Unlike a step it may be random. It is
-        called once per camera in ``rgb_keys``, before the steps, so the frames of a time window share one call.
+        The pipeline itself is unchanged, because other datasets may use it.
         """
+        steps = [step for step in self.steps if not isinstance(step, AugmentImagesTransform)]
         if image_transforms is not None:
-            item = {**item, **{key: image_transforms(item[key]) for key in rgb_keys}}
+            steps.insert(0, AugmentImagesTransform(keys, image_transforms))
+        return DatasetTransformPipeline(steps)
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Transform a sample of a dataset."""
         if not self.steps:
             return item
         # Datasets return features of shape (1,) without that dimension. The steps get it back, because they

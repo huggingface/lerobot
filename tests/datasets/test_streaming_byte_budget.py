@@ -17,6 +17,7 @@ from lerobot.streaming.episode_cache import EpisodeByteCache
 from lerobot.streaming.episode_pool import ExactCoveragePool
 from lerobot.streaming.manifest import EpisodeVideoManifest, VideoFileRecord
 from lerobot.streaming.mp4 import parse_mp4_index, synthesized_mp4_size
+from lerobot.transforms import DatasetTransformPipeline
 from tests.datasets.test_episode_video_streaming import _fetch_episode, _minimal_mp4
 
 pytestmark = pytest.mark.dataset
@@ -180,7 +181,7 @@ def test_rotation_keeps_bytes_until_last_decode(
     monkeypatch.setattr(ds, "_episode_frame_count", lambda ep: 1)
     monkeypatch.setattr(ds, "_make_video_cache", lambda *args: cache)
     monkeypatch.setattr(ds, "_load_episode_dataset", lambda *args: None)
-    monkeypatch.setattr(ds, "_apply_transforms", lambda item: item)
+    ds.transforms = DatasetTransformPipeline()
     first_decoding = threading.Event()
     finish_first = threading.Event()
     admission_attempted = threading.Event()

@@ -16,7 +16,6 @@
 import contextlib
 import logging
 from collections.abc import Callable, Mapping
-from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
@@ -334,7 +333,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 "root": self._storage_root or root,
                 "episodes": episodes,
                 "delta_timestamps": delta_timestamps,
-                "image_transforms": None,  # applied by `_apply_transforms`
+                "image_transforms": None,  # a step of `self.transforms`
                 "tolerance_s": tolerance_s,
                 "return_uint8": return_uint8,
                 "depth_output_unit": depth_output_unit,
@@ -381,7 +380,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         # Detect write-mode params for backward compatibility
         _has_write_params = streaming_encoding or batch_encoding_size != 1
         if _has_write_params:
-            if self.transforms.steps:
+            if transforms is not None and transforms.steps:
                 raise ValueError("`transforms` are only supported when reading a dataset.")
 
             import warnings
@@ -639,24 +638,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if isinstance(idx, slice):
             return [self[item_idx] for item_idx in range(*idx.indices(len(self)))]
 
-        return self._apply_transforms(self._ensure_reader().get_item(idx))
+        return self.transforms(self._ensure_reader().get_item(idx))
 
     def __getitems__(self, indices: list[int]) -> list[dict]:
         items = self._ensure_reader().get_items(list(indices))
         # Replace one item at a time, so that the batch is not in memory twice.
         for i, item in enumerate(items):
-            items[i] = self._apply_transforms(item)
+            items[i] = self.transforms(item)
         return items
-
-    @cached_property
-    def _rgb_keys(self) -> list[str]:
-        """Stored cameras that image transforms apply to. Depth maps hold physical values."""
-        depth_keys = self.meta.depth_keys
-        return [key for key in self.meta.camera_keys if key not in depth_keys]
-
-    def _apply_transforms(self, item: dict) -> dict:
-        """Apply the image transforms of this dataset, then the steps of its pipeline."""
-        return self.transforms(item, image_transforms=self.image_transforms, rgb_keys=self._rgb_keys)
 
     def select_columns(self, column_names: str | list[str]):
         """Select specific columns from the underlying dataset.
@@ -689,11 +678,13 @@ class LeRobotDataset(torch.utils.data.Dataset):
         """Replace the transform applied to visual observations."""
         if image_transforms is not None and not callable(image_transforms):
             raise TypeError("image_transforms must be callable or None.")
+        rgb_keys = [key for key in self.meta.camera_keys if key not in self.meta.depth_keys]
+        self.transforms = self.transforms.with_image_transforms(image_transforms, rgb_keys)
         self.image_transforms = image_transforms
 
     def clear_image_transforms(self) -> None:
         """Remove the transform applied to visual observations."""
-        self.image_transforms = None
+        self.set_image_transforms(None)
 
     # ── Hub methods (stay on facade) ──────────────────────────────────
 
