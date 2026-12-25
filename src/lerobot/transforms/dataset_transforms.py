@@ -186,7 +186,10 @@ class RemoveFeaturesTransform(DatasetTransform):
 @DatasetTransform.register_subclass("select_vector_dims")
 @dataclass
 class SelectVectorDimsTransform(DatasetTransform):
-    """Keep the dimensions ``indices`` of vector features, in the given order."""
+    """Keep the dimensions ``indices`` of vector features, in the given order.
+
+    All ``keys`` get the same ``indices``. Use one step for each group of features with other ``indices``.
+    """
 
     keys: list[str]
     indices: list[int]
