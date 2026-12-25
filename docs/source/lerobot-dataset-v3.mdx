@@ -314,9 +314,9 @@ The default is `use_imagenet_stats` alone, which only matters for policies that 
 
 ```python
 from lerobot.datasets import LeRobotDataset
-from lerobot.transforms import DatasetTransformPipeline, SelectVectorDimsTransform
+from lerobot.transforms import DatasetTransformPipeline, SelectVectorDimsTransformStep
 
-arm_only = SelectVectorDimsTransform(keys=["observation.state", "action"], indices=[0, 1, 2, 3, 4, 5])
+arm_only = SelectVectorDimsTransformStep(keys=["observation.state", "action"], indices=[0, 1, 2, 3, 4, 5])
 dataset = LeRobotDataset(repo_id, transforms=DatasetTransformPipeline([arm_only]))
 print(dataset.meta.features["action"]["shape"])  # (7,)
 print(dataset.schema.features["action"]["shape"])  # (6,)
@@ -331,12 +331,12 @@ A step has two methods. `__call__` transforms a sample, and `transform_schema` d
 ```python
 from dataclasses import dataclass
 
-from lerobot.transforms import DatasetTransform
+from lerobot.transforms import DatasetTransformStep
 
 
-@DatasetTransform.register_subclass("binarize")
+@DatasetTransformStep.register_subclass("binarize")
 @dataclass
-class BinarizeTransform(DatasetTransform):
+class BinarizeTransformStep(DatasetTransformStep):
     """Map values above ``threshold`` to 1 and the others to 0."""
 
     key: str

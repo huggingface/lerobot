@@ -19,7 +19,7 @@ import pytest
 
 import lerobot.configs.train as tc
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.transforms import UseImagenetStatsTransform
+from lerobot.transforms import UseImagenetStatsTransformStep
 
 
 class _FakeHTTPError(tc.HfHubHTTPError):
@@ -60,7 +60,7 @@ def test_from_pretrained_falls_back_to_latest_checkpoint_config(tmp_path, monkey
 
 
 @pytest.mark.parametrize(
-    ("use_imagenet_stats", "expected"), [(True, [UseImagenetStatsTransform()]), (False, [])]
+    ("use_imagenet_stats", "expected"), [(True, [UseImagenetStatsTransformStep()]), (False, [])]
 )
 def test_from_pretrained_migrates_legacy_imagenet_stats(tmp_path, use_imagenet_stats, expected):
     tc.draccus.parse(TrainPipelineConfig, args=["--dataset.repo_id", "u/d"])._save_pretrained(tmp_path)
