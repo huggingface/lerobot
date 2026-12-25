@@ -1394,6 +1394,10 @@ class PerSampleTransform(BatchedTransform):
         for sample, seed in zip(frames.unbind(0), seeds, strict=True):
             if uint8_input:
                 sample = (sample * 255.0).round_().clamp_(0, 255).to(torch.uint8)
+            else:
+                # unbind returns views. An in-place transform would also change the
+                # unselected frames that the subset mask reads from the input.
+                sample = sample.clone()
             with nullcontext() if seed is None else _seeded_default_generators(seed, frames.device):
                 out = self.per_sample(sample)
             outputs.append(out.to(frames.dtype) / 255.0 if uint8_input else out)
