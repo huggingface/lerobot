@@ -28,7 +28,13 @@ import torchvision.transforms.v2.functional as tv_functional
 from einops import rearrange
 from torchvision.transforms import InterpolationMode
 
-from lerobot.utils.import_utils import _datasets_available, _transformers_available, require_package
+from lerobot.utils.hub import split_hub_reference
+from lerobot.utils.import_utils import (
+    _av_available,
+    _datasets_available,
+    _transformers_available,
+    require_package,
+)
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import (
@@ -45,8 +51,8 @@ else:
     Qwen3VLProcessor = None
     Qwen3VLVideoProcessor = None
 
-if TYPE_CHECKING or _datasets_available:
-    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+if TYPE_CHECKING or (_datasets_available and _av_available):
+    from lerobot.datasets import LeRobotDataset
 else:
     LeRobotDataset = None
 
@@ -56,6 +62,7 @@ from lerobot.processor import (
     AddBatchDimensionProcessorStep,
     DeviceProcessorStep,
     PolicyAction,
+    PolicyActionProcessorStep,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
@@ -418,15 +425,8 @@ def _apply_groot_step_overrides(
     if not overrides:
         return
 
-    def _step_keys(step: ProcessorStep) -> set[str]:
-        keys = {type(step).__name__}
-        registry_name = getattr(type(step), "_registry_name", None)
-        if registry_name:
-            keys.add(registry_name)
-        return keys
-
     for override_key, step_overrides in overrides.items():
-        matched_steps = [step for step in pipeline.steps if override_key in _step_keys(step)]
+        matched_steps = pipeline.get_steps(override_key)
         if not matched_steps:
             available = [
                 getattr(type(step), "_registry_name", None) or type(step).__name__ for step in pipeline.steps
@@ -520,6 +520,7 @@ def make_groot_pre_post_processors_from_pretrained(
         postprocessor_overrides=postprocessor_overrides,
         preprocessor_config_filename=preprocessor_config_filename,
         postprocessor_config_filename=postprocessor_config_filename,
+        trust_remote_code=config.trust_remote_code,
     )
     _reconnect_groot_n1_7_pack_decode_steps(preprocessor, postprocessor)
     _apply_groot_action_decode_transform(postprocessor, config.action_decode_transform)
@@ -537,15 +538,12 @@ def _reconnect_groot_n1_7_pack_decode_steps(
     decoding reads its reference state from; the link itself is not serialized.
     """
 
-    pack_step = next(
-        (step for step in preprocessor.steps if isinstance(step, GrootN17PackInputsStep)),
-        None,
-    )
+    pack_step = preprocessor.get_step(GrootN17PackInputsStep)
     if pack_step is None:
         return
 
-    for step in postprocessor.steps:
-        if isinstance(step, GrootN17ActionDecodeStep) and step.pack_step is None:
+    for step in postprocessor.get_steps(GrootN17ActionDecodeStep):
+        if step.pack_step is None:
             step.pack_step = pack_step
 
 
@@ -705,14 +703,14 @@ def _iter_action_state_training_samples(dataset: Any):
                 ep_idx = _as_int(item["episode_index"])
                 abs_idx = _as_int(item["index"])
                 query_indices, padding = reader._get_query_indices(abs_idx, ep_idx)
-                action = reader._query_hf_dataset({ACTION: query_indices[ACTION]})[ACTION]
-                pad_mask = padding.get(f"{ACTION}_is_pad")
+                action = reader._query_hf_dataset([{ACTION: query_indices[ACTION]}])[0][ACTION]
+                pad_mask = padding.get(f"pad.time.{ACTION}")
             yield action, state, pad_mask
         return
 
     for idx in range(len(dataset)):
         item = dataset[idx]
-        yield item.get(ACTION), item.get(OBS_STATE), item.get(f"{ACTION}_is_pad")
+        yield item.get(ACTION), item.get(OBS_STATE), item.get(f"pad.time.{ACTION}")
 
 
 def _make_relative_action_training_stats(
@@ -818,6 +816,7 @@ def _make_relative_action_training_stats_from_dataset_meta(
         return None
 
     require_package("datasets", extra="groot")
+    require_package("av", extra="groot")
 
     # Relative stats are computed per chunk timestep at the native N1.7 horizon, so the
     # stats dataset must yield native-length action windows even when config.chunk_size
@@ -1218,6 +1217,7 @@ def make_groot_pre_post_processors(
         pack_step,
         GrootN17VLMEncodeStep(
             model_name=GROOT_N1_7_BACKBONE_MODEL,
+            trust_remote_code=config.trust_remote_code,
             image_crop_size=image_crop_size,
             image_target_size=image_target_size,
             shortest_image_edge=shortest_image_edge,
@@ -1302,18 +1302,18 @@ def make_groot_pre_post_processors(
 # GR00T specific processor steps
 
 
-def _to_uint8_np_bthwc(img_t: torch.Tensor) -> np.ndarray:
+def _to_uint8_bthwc(img_t: torch.Tensor) -> torch.Tensor:
     # img_t: (B, C, H, W) or (B, T, C, H, W), float in [0,1] or uint8
     if img_t.dtype.is_floating_point:
         img_t = (img_t.clamp(0, 1) * 255.0).to(torch.uint8)
     if img_t.dim() == 4:
-        return rearrange(img_t.cpu().numpy(), "b c h w -> b 1 h w c")
+        return rearrange(img_t, "b c h w -> b 1 h w c")
     if img_t.dim() == 5:
-        return rearrange(img_t.cpu().numpy(), "b t c h w -> b t h w c")
+        return rearrange(img_t, "b t c h w -> b t h w c")
     raise ValueError(f"Expected image tensor shape (B, C, H, W) or (B, T, C, H, W), got {tuple(img_t.shape)}")
 
 
-def _align_video_horizon(video: np.ndarray, horizon: int | None) -> np.ndarray:
+def _align_video_horizon(video: torch.Tensor, horizon: int | None) -> torch.Tensor:
     """Match the checkpoint video horizon by truncating or left-padding frames."""
 
     if horizon is None or horizon <= 0:
@@ -1323,15 +1323,24 @@ def _align_video_horizon(video: np.ndarray, horizon: int | None) -> np.ndarray:
         return video
     if current > horizon:
         return video[:, -horizon:]
-    pad = np.repeat(video[:, :1], horizon - current, axis=1)
-    return np.concatenate([pad, video], axis=1)
+    pad = video[:, :1].repeat_interleave(horizon - current, dim=1)
+    return torch.cat([pad, video], dim=1)
 
 
-def _build_n1_7_processor(model_name: str = GROOT_N1_7_BACKBONE_MODEL) -> ProcessorMixin:
+def _build_n1_7_processor(
+    model_name: str = GROOT_N1_7_BACKBONE_MODEL, *, trust_remote_code: bool = False
+) -> ProcessorMixin:
     require_package("transformers", extra="groot")
-    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
-    image_processor = Qwen2VLImageProcessor.from_pretrained(model_name, trust_remote_code=True)
-    video_processor = Qwen3VLVideoProcessor.from_pretrained(model_name, trust_remote_code=True)
+    repo_id, revision = split_hub_reference(model_name)
+    tokenizer = AutoTokenizer.from_pretrained(
+        repo_id, trust_remote_code=trust_remote_code, revision=revision, code_revision=revision
+    )
+    image_processor = Qwen2VLImageProcessor.from_pretrained(
+        repo_id, trust_remote_code=trust_remote_code, revision=revision, code_revision=revision
+    )
+    video_processor = Qwen3VLVideoProcessor.from_pretrained(
+        repo_id, trust_remote_code=trust_remote_code, revision=revision, code_revision=revision
+    )
     proc = Qwen3VLProcessor(
         image_processor=image_processor,
         tokenizer=tokenizer,
@@ -1812,9 +1821,12 @@ class GrootN17PackInputsStep(ProcessorStep):
 
         img_keys = self._ordered_image_keys(obs)
         if img_keys:
-            cams = [_align_video_horizon(_to_uint8_np_bthwc(obs[k]), self.video_horizon) for k in img_keys]
-            video = np.stack(cams, axis=2)  # (B, T, V, H, W, C)
-            obs["video"] = video
+            cams = [_align_video_horizon(_to_uint8_bthwc(obs[k]), self.video_horizon) for k in img_keys]
+            if cams[0].device.type != "cpu" and len({(cam.shape, cam.device) for cam in cams}) == 1:
+                obs["video"] = torch.stack(cams, dim=2)  # (B, T, V, H, W, C)
+            else:
+                # CPU frames, and cameras with different resolutions or devices, keep the numpy path.
+                obs["video"] = np.stack([cam.cpu().numpy() for cam in cams], axis=2)
             image_keys_to_remove = [key for key in obs if key.startswith(OBS_IMAGES)]
             if OBS_IMAGE in obs:
                 image_keys_to_remove.append(OBS_IMAGE)
@@ -1903,7 +1915,7 @@ class GrootN17PackInputsStep(ProcessorStep):
                 horizon = self.action_horizon
             horizon_valid = torch.zeros(bsz, horizon, dtype=torch.bool, device=action.device)
             horizon_valid[:, :valid_horizon] = True
-            action_is_pad = comp.get(f"{ACTION}_is_pad")
+            action_is_pad = comp.get(f"pad.time.{ACTION}")
             if action_is_pad is None:
                 action_is_pad = comp.get("action_horizon_is_pad")
             if action_is_pad is not None:
@@ -2013,6 +2025,7 @@ class GrootN17VLMEncodeStep(ProcessorStep):
     """
 
     model_name: str = GROOT_N1_7_BACKBONE_MODEL
+    trust_remote_code: bool = False
     image_crop_size: list[int] | None = None
     image_target_size: list[int] | None = None
     shortest_image_edge: int | None = None
@@ -2030,7 +2043,7 @@ class GrootN17VLMEncodeStep(ProcessorStep):
     @property
     def proc(self) -> ProcessorMixin:
         if self._proc is None:
-            self._proc = _build_n1_7_processor(self.model_name)
+            self._proc = _build_n1_7_processor(self.model_name, trust_remote_code=self.trust_remote_code)
         return self._proc
 
     def _target_device(self) -> torch.device | None:
@@ -2056,7 +2069,7 @@ class GrootN17VLMEncodeStep(ProcessorStep):
         ``target_device`` when set) for the torchvision-backed Qwen processor.
         """
         if self.use_albumentations:
-            video_np = np.asarray(video)
+            video_np = video.cpu().numpy() if torch.is_tensor(video) else np.asarray(video)
             train_crop = self.training and torch.is_grad_enabled()
             sample_images: list[list[Any]] = []
             for batch_idx in range(batch_size):
@@ -2082,10 +2095,10 @@ class GrootN17VLMEncodeStep(ProcessorStep):
             return sample_images
 
         video_t = video if torch.is_tensor(video) else torch.from_numpy(np.ascontiguousarray(video))
-        # (B, T, V, H, W, C) uint8 -> (B, T, V, C, H, W)
-        video_t = video_t.permute(0, 1, 2, 5, 3, 4).contiguous()
         if target_device is not None and video_t.device != target_device:
             video_t = video_t.to(target_device, non_blocking=(target_device.type == "cuda"))
+        # (B, T, V, H, W, C) uint8 -> (B, T, V, C, H, W)
+        video_t = video_t.permute(0, 1, 2, 5, 3, 4).contiguous()
 
         frames_per_sample: list[list[Any]] = []
         for batch_idx in range(batch_size):
@@ -2258,7 +2271,7 @@ def _apply_n1_7_action_decode_transform(
 
 @dataclass
 @ProcessorStepRegistry.register(name="groot_n1_7_action_decode_v1")
-class GrootN17ActionDecodeStep(ProcessorStep):
+class GrootN17ActionDecodeStep(PolicyActionProcessorStep):
     """Decode the full 132-D N1.7 model action back to environment actions.
 
     N1.7 predicts checkpoint-order action groups. This step unnormalizes each
@@ -2279,6 +2292,8 @@ class GrootN17ActionDecodeStep(ProcessorStep):
     and chunk index alongside each queued action through the postprocessor.
     """
 
+    skip_if_missing = True
+
     env_action_dim: int = 0
     raw_stats: dict[str, Any] | None = None
     modality_config: dict[str, Any] | None = None
@@ -2287,20 +2302,17 @@ class GrootN17ActionDecodeStep(ProcessorStep):
     action_decode_transform: str | None = None
     pack_step: GrootN17PackInputsStep | None = field(default=None, repr=False)
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        action = transition.get(TransitionKey.ACTION)
-        if not isinstance(action, torch.Tensor):
-            return transition
+    def action(self, action: PolicyAction) -> PolicyAction:
         if self.raw_stats is None or self.modality_config is None:
-            return transition
+            return action
 
         action_config = self.modality_config.get("action", {})
         if not isinstance(action_config, dict):
-            return transition
+            return action
         action_keys = action_config.get("modality_keys", [])
         action_configs = action_config.get("action_configs", [])
         if not isinstance(action_keys, list) or not isinstance(action_configs, list):
-            return transition
+            return action
 
         action_np = action.detach().cpu().float().numpy()
         if self.use_relative_action and action_np.ndim != 3:
@@ -2381,7 +2393,7 @@ class GrootN17ActionDecodeStep(ProcessorStep):
                     raise ValueError(f"Unsupported relative N1.7 action config for '{key}': {cfg}")
 
         if not decoded_groups:
-            return transition
+            return action
 
         decoded = np.concatenate(
             [decoded_groups[key] for key in action_keys if isinstance(key, str) and key in decoded_groups],
@@ -2397,11 +2409,7 @@ class GrootN17ActionDecodeStep(ProcessorStep):
         )
         if squeeze_horizon:
             decoded = decoded[:, 0]
-        new_transition = transition.copy()
-        new_transition[TransitionKey.ACTION] = torch.as_tensor(
-            decoded, dtype=action.dtype, device=action.device
-        )
-        return new_transition
+        return torch.as_tensor(decoded, dtype=action.dtype, device=action.device)
 
     def transform_features(self, features):
         return features
@@ -2422,7 +2430,9 @@ class GrootN17ActionDecodeStep(ProcessorStep):
 # silently load into it (v1 is stubbed below with the removal guidance).
 @dataclass
 @ProcessorStepRegistry.register(name="groot_action_unpack_unnormalize_v2")
-class GrootActionUnpackUnnormalizeStep(ProcessorStep):
+class GrootActionUnpackUnnormalizeStep(PolicyActionProcessorStep):
+    skip_if_missing = True
+
     env_action_dim: int = 0
     # Apply inverse of min-max normalization if it was used in preprocessor
     normalize_min_max: bool = True
@@ -2431,12 +2441,8 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
     libero_gripper_action: bool = False
     libero_gripper_binarize: bool = True
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        # Expect model outputs to be in TransitionKey.ACTION as (B, T, D_model)
-        action = transition.get(TransitionKey.ACTION)
-        if not isinstance(action, torch.Tensor):
-            return transition
-
+    def action(self, action: PolicyAction) -> PolicyAction:
+        # Model outputs arrive as (B, T, D_model).
         # Slice to env dimension while preserving an optional action horizon.
         # Sync rollout postprocesses selected actions as (B, D); RTC postprocesses
         # chunks as (B, T, D), matching Isaac-GR00T's decode_action contract.
@@ -2478,8 +2484,7 @@ class GrootActionUnpackUnnormalizeStep(ProcessorStep):
             action = action.clone()
             action[..., -1] = gripper
 
-        transition[TransitionKey.ACTION] = action
-        return transition
+        return action
 
     def transform_features(self, features):
         return features

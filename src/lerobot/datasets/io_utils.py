@@ -30,10 +30,10 @@ from numpy.typing import DTypeLike
 from PIL import Image as PILImage
 from torchvision import transforms
 
+from lerobot.utils.constants import LANGUAGE_COLUMNS
 from lerobot.utils.io_utils import load_json, write_json
 from lerobot.utils.utils import SuppressProgressBars, flatten_dict, unflatten_dict
 
-from .language import LANGUAGE_COLUMNS
 from .utils import (
     DEFAULT_DATA_FILE_SIZE_IN_MB,
     DEFAULT_EPISODES_PATH,
@@ -305,7 +305,9 @@ def write_table_one_row_group_per_episode(table: pa.Table, path: Path) -> None:
     writer = pq.ParquetWriter(str(path), table.schema, compression="snappy", use_dictionary=True)
     try:
         for start, stop in zip(starts, np.append(starts[1:], len(episode_index)), strict=True):
-            writer.write_table(table.slice(start, stop - start))  # one episode -> one row group
+            # row_group_size >= slice length guarantees exactly one row group even for
+            # episodes exceeding PyArrow's default 1Mi-row split threshold.
+            writer.write_table(table.slice(start, stop - start), row_group_size=int(stop - start) or None)
     finally:
         writer.close()
 

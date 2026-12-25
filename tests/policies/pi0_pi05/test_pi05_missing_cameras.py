@@ -94,7 +94,7 @@ def make_batch(*, temporal=False, cameras=2):
             "observation.images.wrist",
             "observation.images.empty_camera_0",
         ][:cameras]:
-            batch[f"{key}_is_pad"] = torch.tensor([[True, False, False], [True, True, False]])
+            batch[f"pad.time.{key}"] = torch.tensor([[True, False, False], [True, True, False]])
     return batch
 
 

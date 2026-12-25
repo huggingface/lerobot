@@ -21,14 +21,17 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import datasets
 import numpy as np
 import packaging.version
 import torch
 from huggingface_hub import DatasetCard, DatasetCardData, HfApi
 
 from lerobot.utils.utils import flatten_dict, unflatten_dict
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 V30_MESSAGE = """
 The dataset you requested ({repo_id}) is in {version} format.
@@ -83,6 +86,11 @@ class ForwardCompatibilityError(CompatibilityError):
         super().__init__(message)
 
 
+class MissingVersionTagError(RuntimeError):
+    def __init__(self, repo_id: str):
+        super().__init__(MISSING_VERSION_TAG_MESSAGE.format(repo_id=repo_id))
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -96,6 +104,7 @@ STATS_PATH = "meta/stats.json"
 EPISODES_DIR = "meta/episodes"
 DATA_DIR = "data"
 VIDEO_DIR = "videos"
+SCORES_DIR = "scores"
 
 CHUNK_FILE_PATTERN = "chunk-{chunk_index:03d}/file-{file_index:03d}"
 IMAGE_FILE_PATTERN = "frame-{frame_index:06d}.png"
@@ -138,6 +147,33 @@ def resolve_episode_indices(
         )
     excluded = {episode for episode in excluded if 0 <= episode < total_episodes}
     return [episode for episode in candidates if episode not in excluded]
+
+
+def delta_window(
+    anchor: int, deltas: Sequence[int] | np.ndarray, start: int, end: int
+) -> tuple[list[int], torch.Tensor]:
+    """Clamp an anchor's temporal window to the episode rows ``[start, end)``.
+
+    Returns the clamped row indices and a boolean mask marking the positions that fell outside
+    the episode and were padded with its first or last row. Works with absolute dataset indices
+    (map-style) and episode-local indices (streaming) alike.
+
+    Uses NumPy rather than small torch ops: those release the GIL and must take it back, which
+    waits behind the other streaming decode threads.
+    """
+    positions = anchor + np.asarray(deltas, dtype=np.int64)
+    padding = (positions < start) | (positions >= end)
+    return np.clip(positions, start, end - 1).tolist(), torch.from_numpy(padding)
+
+
+def shift_timestamps(timestamps: Sequence[float], offset: float) -> list[float]:
+    """Move episode-relative timestamps onto a source video's timeline (``from_timestamp`` offset)."""
+    return [offset + timestamp for timestamp in timestamps]
+
+
+def task_name(tasks: "pd.DataFrame", task_index: int | torch.Tensor) -> str:
+    """Look up a task string from the metadata tasks table by its integer ``task_index``."""
+    return str(tasks.iloc[int(task_index)].name)
 
 
 DEPTH_FILE_PATTERN = "frame-{frame_index:06d}.tiff"
@@ -365,8 +401,10 @@ def check_version_compatibility(
         enforce_breaking_major (bool): If True, raise an error on major version mismatch.
 
     Raises:
-        BackwardCompatibilityError: If the dataset version is from a newer, incompatible
-            major version of the codebase.
+        BackwardCompatibilityError: If the dataset is in an older, incompatible major
+            version of the codebase (e.g. a v2.1 dataset read by v3 code).
+        ForwardCompatibilityError: If the dataset is from a newer major version than the
+            codebase and ``enforce_breaking_major`` is True.
     """
     v_check = (
         packaging.version.parse(version_to_check)
@@ -380,7 +418,12 @@ def check_version_compatibility(
     )
     if v_check.major < v_current.major and enforce_breaking_major:
         raise BackwardCompatibilityError(repo_id, v_check)
-    elif v_check.minor < v_current.minor:
+    if v_check > v_current:
+        # The dataset was written by a newer release than this codebase. A newer
+        # major version cannot be read at all, so it is refused (unless major
+        # enforcement is off); a newer minor version still warns.
+        if v_check.major > v_current.major and enforce_breaking_major:
+            raise ForwardCompatibilityError(repo_id, v_check)
         logger.warning(FUTURE_MESSAGE.format(repo_id=repo_id, version=v_check))
 
 
@@ -427,7 +470,7 @@ def get_safe_version(
         str: The safe version string (e.g., "v1.2.3") to use as a revision.
 
     Raises:
-        RuntimeError: If the repo has no version tags.
+        MissingVersionTagError: If the repo has no version tags.
         BackwardCompatibilityError: If only older major versions are available.
         ForwardCompatibilityError: If only newer major versions are available.
     """
@@ -437,7 +480,7 @@ def get_safe_version(
     hub_versions = get_repo_versions(repo_id) if token is None else get_repo_versions(repo_id, token=token)
 
     if not hub_versions:
-        raise RuntimeError(MISSING_VERSION_TAG_MESSAGE.format(repo_id=repo_id))
+        raise MissingVersionTagError(repo_id)
 
     if target_version in hub_versions:
         return f"v{target_version}"
@@ -528,23 +571,3 @@ def create_lerobot_dataset_card(
         template_str=card_template,
         **kwargs,
     )
-
-
-def is_float_in_list(target, float_list, threshold=1e-6):
-    return any(abs(target - x) <= threshold for x in float_list)
-
-
-def find_float_index(target, float_list, threshold=1e-6):
-    for i, x in enumerate(float_list):
-        if abs(target - x) <= threshold:
-            return i
-    return -1
-
-
-def safe_shard(dataset: datasets.IterableDataset, index: int, num_shards: int) -> datasets.Dataset:
-    """
-    Safe shards the dataset.
-    """
-    shard_idx = min(dataset.num_shards, index + 1) - 1
-
-    return dataset.shard(num_shards, index=shard_idx)

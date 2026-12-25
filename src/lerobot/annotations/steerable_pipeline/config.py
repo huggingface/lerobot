@@ -20,10 +20,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from lerobot.configs.default import JobConfig
+from lerobot.configs import JobConfig
 
 # The annotation pipeline boots its own vLLM server, so the pod starts from the
-# official vLLM runtime rather than the prebuilt `lerobot-gpu` training image;
+# official vLLM runtime rather than the `cr.hf.co/lerobot/lerobot-images:latest-gpu` image;
 # `lerobot` is pip-installed on top (see `lerobot.jobs.annotate`).
 DEFAULT_ANNOTATE_JOB_IMAGE = "vllm/vllm-openai:latest"
 
@@ -154,6 +154,11 @@ class VqaConfig:
     # True: ground VQA only on --vlm.camera_key (default: every camera).
     restrict_to_default_camera: bool = False
 
+    # Grid the VLM answers bbox/keypoint coordinates on. Qwen3-VL-family models use
+    # 0-1000 whatever the image size. None = the model answers in pixels of the frame.
+    # Either way coordinates are stored as [0, 1] fractions of the image width/height.
+    coordinate_scale: float | None = 1000.0
+
 
 @dataclass
 class VlmConfig:
@@ -167,6 +172,10 @@ class VlmConfig:
     # OpenAI-compatible endpoint; ``EMPTY`` key works for local servers.
     api_base: str = "http://localhost:8000/v1"
     api_key: str = "EMPTY"
+    # Read the key from this environment variable (e.g. HF_TOKEN) so it stays out of commands and logs.
+    api_key_env: str | None = None
+    request_timeout_s: float = 600.0
+    request_max_retries: int = 2
 
     # Spawn a server if none answers api_base; False = fail fast on a remote.
     auto_serve: bool = True

@@ -82,7 +82,7 @@ def get_policy_stats(ds_repo_id: str, policy_name: str, policy_kwargs: dict):
 
     # HACK: We reload a batch with no delta_indices as `select_action` won't expect a timestamps dimension
     # We simulate having an environment using a dataset by setting delta_indices to None and dropping tensors
-    # indicating padding (those ending with "_is_pad")
+    # indicating padding (the "pad.time." keys)
     dataset.reader.delta_indices = None
     batch = next(iter(dataloader))
     for key in batch:
@@ -92,7 +92,7 @@ def get_policy_stats(ds_repo_id: str, policy_name: str, policy_kwargs: dict):
     for k in batch:
         # TODO: regenerate the safetensors
         # for backward compatibility
-        if k.endswith("_is_pad"):
+        if k.startswith("pad.time."):
             continue
         # for backward compatibility
         if k == "task":
@@ -144,12 +144,6 @@ if __name__ == "__main__":
             "",
         ),
         ("lerobot/aloha_sim_insertion_human", "act", {"n_action_steps": 10}, ""),
-        (
-            "lerobot/aloha_sim_insertion_human",
-            "act",
-            {"n_action_steps": 1000, "chunk_size": 1000},
-            "1000_steps",
-        ),
     ]
     if len(artifacts_cfg) == 0:
         raise RuntimeError("No policies were provided!")

@@ -25,12 +25,13 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.configs.types import NormalizationMode
-from lerobot.optim.optimizers import AdamWConfig
-from lerobot.optim.schedulers import FrozenWarmupConstantSchedulerConfig
-from lerobot.policies.flux3.f3 import packing
+import torch
+
+from lerobot.configs import NormalizationMode, PreTrainedConfig
+from lerobot.optim import AdamWConfig, FrozenWarmupConstantSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
+
+from .f3 import packing
 
 # Frozen video VAE from FLUX 3 Action and the official Qwen3-VL text encoder.
 DEFAULT_VIDEO_VAE_ID = "black-forest-labs/flux-3-action-base:video_vae.safetensors"
@@ -144,7 +145,7 @@ class Flux3Config(PreTrainedConfig):
     text_encoder_id: str = DEFAULT_TEXT_ENCODER_ID
     dit_config: dict[str, Any] | None = None
     attn_mode: str = "torch"
-    dtype: str = "bfloat16"  # Options: "bfloat16", "float32"
+    dtype: torch.dtype | None = torch.bfloat16
     compile_model: bool = False
 
     # --- sampling ---
@@ -177,6 +178,8 @@ class Flux3Config(PreTrainedConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.dtype not in {torch.float32, torch.bfloat16}:
+            raise ValueError(f"Unsupported dtype={self.dtype!r}. Expected torch.float32 or torch.bfloat16.")
         if not self.text_encoder_id or not self.text_encoder_id.strip():
             raise ValueError("text_encoder_id must be a non-empty Hub ID or local path")
         if len(self.canvas_hw) != 2:

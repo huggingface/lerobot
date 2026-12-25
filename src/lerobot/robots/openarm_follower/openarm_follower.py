@@ -21,9 +21,7 @@ from typing import Any
 
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.motors import Motor, MotorCalibration, MotorNormMode
-from lerobot.motors.damiao import DamiaoMotorsBus
-from lerobot.motors.motors_bus import NameOrID
+from lerobot.motors import DamiaoMotorsBus, Motor, MotorCalibration, MotorNormMode, NameOrID
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
 from ..robot import Robot
@@ -49,6 +47,7 @@ class OpenArmFollower(Robot):
     def __init__(self, config: OpenArmFollowerConfig):
         super().__init__(config)
         self.config = config
+        self.supports_position_hold = not config.use_velocity_and_torque
 
         # Arm motors
         motors: dict[str, Motor] = {}
@@ -141,9 +140,7 @@ class OpenArmFollower(Robot):
 
         # Run calibration if needed
         if not self.is_calibrated and calibrate:
-            logger.info(
-                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
-            )
+            logger.info(f"No calibration file found for {self.id}, running calibration")
             self.calibrate()
 
         for cam in self.cameras.values():

@@ -16,8 +16,7 @@
 Public API for lightweight, base-dependency-only utilities.
 
 Heavy cross-cutting modules (train_utils, control_utils) have been moved
-to ``lerobot.common``. ``visualization_utils`` remains here but is
-intentionally NOT re-exported to avoid pulling in optional dependencies.
+to ``lerobot.common``.
 """
 
 from .constants import (
@@ -30,12 +29,18 @@ from .constants import (
     OBS_IMAGES,
     OBS_STATE,
     OBS_STR,
+    QUERY_KIND,
+    QUERY_TEXT,
     REWARD,
 )
 from .decorators import check_if_already_connected, check_if_not_connected
-from .device_utils import auto_select_torch_device, get_safe_torch_device, is_torch_device_available
 from .errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
-from .import_utils import is_package_available, require_package
+from .import_utils import is_package_available, register_third_party_plugins, require_package
+from .utils import init_logging
+
+# NOTE: The modules here are intentionally NOT re-exported so callers load only what they need.
+# The re-exports below are legacy, kept for backward compatibility.
+# Import from submodules: ``from lerobot.utils.constants import ACTION``
 
 __all__ = [
     # Constants
@@ -48,14 +53,15 @@ __all__ = [
     "OBS_IMAGES",
     "OBS_STATE",
     "OBS_STR",
+    "QUERY_KIND",
+    "QUERY_TEXT",
     "REWARD",
-    # Device utilities
-    "auto_select_torch_device",
-    "get_safe_torch_device",
-    "is_torch_device_available",
     # Import guards
     "is_package_available",
+    "register_third_party_plugins",
     "require_package",
+    # General utilities
+    "init_logging",
     # Decorators
     "check_if_already_connected",
     "check_if_not_connected",
