@@ -60,7 +60,7 @@ def test_single_state_timestep_preserves_training_loss_and_gradients(batch_size,
             OBS_STATE: torch.randn(batch_size, 3),
             OBS_ENV_STATE: torch.randn(batch_size, 4),
             ACTION: torch.randn(batch_size, 4, 2),
-            "action_is_pad": torch.zeros(batch_size, 4, dtype=torch.bool),
+            "pad.time.action": torch.zeros(batch_size, 4, dtype=torch.bool),
         }
     )
 
@@ -111,7 +111,7 @@ def test_single_state_timestep_trains_with_visual_observations():
         OBS_STATE: torch.randn(1, 1, 3),
         "observation.images.camera": torch.randn(1, 3, 32, 32),
         ACTION: torch.randn(1, 4, 2),
-        "action_is_pad": torch.zeros(1, 4, dtype=torch.bool),
+        "pad.time.action": torch.zeros(1, 4, dtype=torch.bool),
     }
     loss, _ = policy(batch)
     loss.backward()

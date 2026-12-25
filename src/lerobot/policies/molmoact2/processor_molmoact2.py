@@ -41,15 +41,16 @@ from lerobot.processor import (
     AddBatchDimensionProcessorStep,
     DeviceProcessorStep,
     NormalizerProcessorStep,
+    ObservationProcessorStep,
     PolicyAction,
+    PolicyActionProcessorStep,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
     RenameObservationsProcessorStep,
     UnnormalizerProcessorStep,
-    batch_to_transition,
+    load_pretrained_policy_processors,
     policy_action_to_transition,
-    transition_to_batch,
     transition_to_policy_action,
 )
 from lerobot.utils.constants import (
@@ -67,6 +68,11 @@ from .utils_molmoact2 import (
     position_ids_from_attention_mask as _position_ids_from_attention_mask,
     resolve_checkpoint_location as _resolve_checkpoint_location,
 )
+
+if TYPE_CHECKING:
+    from lerobot.processor import _NormalizationMixin as _MaskedNormalizationBase
+else:
+    _MaskedNormalizationBase = object
 
 logger = logging.getLogger(__name__)
 
@@ -582,7 +588,7 @@ def _add_gripper_masks_to_stats(
             continue
 
         existing_mask = feature_stats.get("mask")
-        if torch.is_tensor(existing_mask):
+        if isinstance(existing_mask, Tensor):
             existing_mask = existing_mask.detach().cpu().tolist()
         if (
             isinstance(existing_mask, list)
@@ -626,7 +632,9 @@ def _normalization_masks_from_stats(
     return masks
 
 
-class _MolmoAct2MaskedNormalizationMixin:
+class _MolmoAct2MaskedNormalizationMixin(_MaskedNormalizationBase):
+    """Masks normalization to a per-feature subset; mixed into the Normalizer/Unnormalizer steps below."""
+
     @staticmethod
     def _broadcast_feature_mask(mask: Tensor, tensor: Tensor) -> Tensor | None:
         mask = mask.to(device=tensor.device, dtype=torch.bool)
@@ -648,7 +656,7 @@ class _MolmoAct2MaskedNormalizationMixin:
             )
 
     def _apply_transform(
-        self, tensor: Tensor, key: str, feature_type: Any, *, inverse: bool = False
+        self, tensor: Tensor, key: str, feature_type: FeatureType, *, inverse: bool = False
     ) -> Tensor:
         transformed = super()._apply_transform(tensor, key, feature_type, inverse=inverse)
         stats = getattr(self, "_tensor_stats", {}).get(key, {})
@@ -820,11 +828,11 @@ class MolmoAct2PackInputsProcessorStep(ProcessorStep):
         if action is not None:
             return int(action.shape[0])
         state = observation.get(OBS_STATE)
-        if torch.is_tensor(state) or isinstance(state, np.ndarray):
+        if isinstance(state, (Tensor, np.ndarray)):
             return int(state.shape[0]) if getattr(state, "ndim", 0) > 1 else 1
         for key in self._resolve_image_keys(observation):
             value = observation[key]
-            if torch.is_tensor(value) or isinstance(value, np.ndarray):
+            if isinstance(value, (Tensor, np.ndarray)):
                 return int(value.shape[0]) if getattr(value, "ndim", 0) == 4 else 1
         return 1
 
@@ -983,7 +991,7 @@ class MolmoAct2PackInputsProcessorStep(ProcessorStep):
                 num_images=len(images),
             )
             prompt_texts.append(prompt)
-            if build_action_labels:
+            if build_action_labels and action is not None:
                 if self.action_processor is None:
                     raise ValueError("Discrete MolmoAct2 training requires an action tokenizer.")
                 answer = _build_discrete_action_string(
@@ -1060,7 +1068,7 @@ class MolmoAct2PackInputsProcessorStep(ProcessorStep):
 
 @ProcessorStepRegistry.register(name="molmoact2_state_frame_transform")
 @dataclass
-class MolmoAct2StateFrameTransformStep(ProcessorStep):
+class MolmoAct2StateFrameTransformStep(ObservationProcessorStep):
     """Convert robot state from arm frame to model frame before normalization.
 
     Required for zero-shot deployment of MolmoAct2-SO100_101 on SO-100/101
@@ -1076,25 +1084,21 @@ class MolmoAct2StateFrameTransformStep(ProcessorStep):
     See: https://huggingface.co/docs/lerobot/backwardcomp
     """
 
+    skip_if_missing = True
+
     joint_signs: list[float] | None = None
     joint_offsets: list[float] | None = None
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        if self.joint_signs is None or self.joint_offsets is None:
-            return transition
-        observation = transition.get(TransitionKey.OBSERVATION)
-        if not isinstance(observation, dict) or OBS_STATE not in observation:
-            return transition
-        transition = transition.copy()
-        observation = observation.copy()
+    def observation(self, observation: dict[str, Any]) -> dict[str, Any]:
+        if self.joint_signs is None or self.joint_offsets is None or OBS_STATE not in observation:
+            return observation
         state = torch.as_tensor(observation[OBS_STATE], dtype=torch.float32).clone()
         n = len(self.joint_signs)
         signs = torch.tensor(self.joint_signs, dtype=torch.float32, device=state.device)
         offsets = torch.tensor(self.joint_offsets, dtype=torch.float32, device=state.device)
         state[..., :n] = signs * state[..., :n] + offsets
         observation[OBS_STATE] = state
-        transition[TransitionKey.OBSERVATION] = observation
-        return transition
+        return observation
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
@@ -1107,7 +1111,7 @@ class MolmoAct2StateFrameTransformStep(ProcessorStep):
 
 @ProcessorStepRegistry.register(name="molmoact2_action_frame_transform")
 @dataclass
-class MolmoAct2ActionFrameTransformStep(ProcessorStep):
+class MolmoAct2ActionFrameTransformStep(PolicyActionProcessorStep):
     """Convert model action from model frame back to arm frame after unnormalization.
 
     Inverse of MolmoAct2StateFrameTransformStep. Required for zero-shot
@@ -1118,23 +1122,20 @@ class MolmoAct2ActionFrameTransformStep(ProcessorStep):
     See: https://huggingface.co/docs/lerobot/backwardcomp
     """
 
+    skip_if_missing = True
+
     joint_signs: list[float] | None = None
     joint_offsets: list[float] | None = None
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    def action(self, action: PolicyAction) -> PolicyAction:
         if self.joint_signs is None or self.joint_offsets is None:
-            return transition
-        action = transition.get(TransitionKey.ACTION)
-        if action is None:
-            return transition
-        transition = transition.copy()
+            return action
         action = torch.as_tensor(action, dtype=torch.float32).clone()
         n = len(self.joint_signs)
         signs = torch.tensor(self.joint_signs, dtype=torch.float32, device=action.device)
         offsets = torch.tensor(self.joint_offsets, dtype=torch.float32, device=action.device)
         action[..., :n] = signs * (action[..., :n] - offsets)
-        transition[TransitionKey.ACTION] = action
-        return transition
+        return action
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
@@ -1147,13 +1148,11 @@ class MolmoAct2ActionFrameTransformStep(ProcessorStep):
 
 @ProcessorStepRegistry.register(name="molmoact2_clamp_action")
 @dataclass
-class MolmoAct2ClampActionProcessorStep(ProcessorStep):
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        transition = transition.copy()
-        action = transition.get(TransitionKey.ACTION)
-        if action is not None:
-            transition[TransitionKey.ACTION] = torch.as_tensor(action).clamp(-1.0, 1.0)
-        return transition
+class MolmoAct2ClampActionProcessorStep(PolicyActionProcessorStep):
+    skip_if_missing = True
+
+    def action(self, action: PolicyAction) -> PolicyAction:
+        return action.clamp(-1.0, 1.0)
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
@@ -1226,6 +1225,8 @@ def make_molmoact2_pre_post_processors_from_pretrained(
     pretrained_path: str,
     *,
     revision: str | None = None,
+    dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,
+    dataset_meta: Any | None = None,
     preprocessor_overrides: dict[str, dict[str, Any]] | None = None,
     postprocessor_overrides: dict[str, dict[str, Any]] | None = None,
     preprocessor_config_filename: str = f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json",
@@ -1243,6 +1244,8 @@ def make_molmoact2_pre_post_processors_from_pretrained(
     When no stats are supplied (checkpoint resume), the serialized processor
     stats and clamp masks remain authoritative.
     """
+    # Fine-tuning stats reach MolmoAct2 through the normalizer overrides, not these two.
+    del dataset_stats, dataset_meta
     prepared_preprocessor_overrides, prepared_postprocessor_overrides = (
         _prepare_pretrained_processor_overrides(
             config,
@@ -1250,23 +1253,15 @@ def make_molmoact2_pre_post_processors_from_pretrained(
             postprocessor_overrides,
         )
     )
-    preprocessor = PolicyProcessorPipeline.from_pretrained(
-        pretrained_model_name_or_path=pretrained_path,
-        config_filename=preprocessor_config_filename,
-        overrides=prepared_preprocessor_overrides,
-        to_transition=batch_to_transition,
-        to_output=transition_to_batch,
+    return load_pretrained_policy_processors(
+        pretrained_path,
         revision=revision,
+        preprocessor_overrides=prepared_preprocessor_overrides,
+        postprocessor_overrides=prepared_postprocessor_overrides,
+        preprocessor_config_filename=preprocessor_config_filename,
+        postprocessor_config_filename=postprocessor_config_filename,
+        trust_remote_code=config.trust_remote_code,
     )
-    postprocessor = PolicyProcessorPipeline.from_pretrained(
-        pretrained_model_name_or_path=pretrained_path,
-        config_filename=postprocessor_config_filename,
-        overrides=prepared_postprocessor_overrides,
-        to_transition=policy_action_to_transition,
-        to_output=transition_to_policy_action,
-        revision=revision,
-    )
-    return preprocessor, postprocessor
 
 
 def make_molmoact2_pre_post_processors(
@@ -1312,6 +1307,10 @@ def make_molmoact2_pre_post_processors(
         dataset_feature_names=config.dataset_feature_names,
     )
     normalization_masks = _normalization_masks_from_stats(masked_dataset_stats)
+    if config.device is None:
+        raise ValueError(
+            "MolmoAct2 processors require `config.device`; `PreTrainedConfig.__post_init__` resolves it."
+        )
 
     input_steps: list[ProcessorStep] = [
         RenameObservationsProcessorStep(rename_map={}),

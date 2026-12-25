@@ -15,8 +15,9 @@
 # limitations under the License.
 import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any, Literal, cast, overload
 
 import datasets
 import torch
@@ -26,25 +27,24 @@ from huggingface_hub.errors import RevisionNotFoundError
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig, RGBEncoderConfig
 from lerobot.utils.constants import HF_LEROBOT_HUB_CACHE
+from lerobot.utils.import_utils import get_safe_default_video_backend
 
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader, DatasetReader
 from .dataset_writer import DatasetWriter
 from .storage import (
     DEFAULT_STORAGE_FORMAT,
+    LANCE_STORAGE_FORMAT,
+    dataset_location,
     is_remote_uri,
     localize_remote_root,
     make_dataset_reader,
 )
 from .utils import (
+    SCORES_DIR,
     create_lerobot_dataset_card,
-    get_safe_version,
-    is_valid_version,
 )
-from .video_utils import (
-    StreamingVideoEncoder,
-    get_safe_default_video_backend,
-)
+from .video_utils import StreamingVideoEncoder
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +72,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
         *,
-        repo_type: str = "dataset",
+        repo_type: Literal["dataset", "bucket"] = "dataset",
         token: str | bool | None = None,
+        video_decoder_cache_size: int | None = None,
+        storage_options: dict[str, str] | None = None,
+        subfolder: str | None = None,
     ):
         """
         2 modes are available for instantiating this class, depending on 2 different use cases:
@@ -217,6 +220,17 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 locally stored token, ``False`` to disable authentication, or
                 ``None`` to use the Hugging Face Hub default. The token is not
                 retained on the dataset instance after initialization.
+            video_decoder_cache_size (int, optional): For non-default storage formats only, the
+                number of open video decoders each DataLoader worker keeps. Larger values cut
+                re-reads under a shuffled sampler at the cost of RAM. Defaults to the reader's own
+                default (256 for ``"lance"``).
+            storage_options (dict[str, str] | None, optional): Storage connection options used for
+                both remote metadata and data reads. Currently supported by the Lance backend,
+                which forwards them to ``lancedb.connect``. Defaults to None.
+            subfolder (str | None, optional): Path of the dataset inside its Hub repository, for
+                repositories that hold several datasets. ``root`` is then the local copy of the repository
+                and the dataset lives in ``root/subfolder``. Only this folder of the repository is
+                downloaded. Supported for the default storage format only. Defaults to None.
 
         Note:
             Write-mode parameters (``streaming_encoding``, ``batch_encoding_size``) passed to
@@ -228,18 +242,28 @@ class LeRobotDataset(torch.utils.data.Dataset):
         if repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {repo_type!r}")
         if root is None and repo_type == "bucket":
-            root = f"hf://buckets/{repo_id}"
+            root = dataset_location(repo_id, repo_type=repo_type).uri
         # Datasets can live at an object-store root (e.g. ``hf://datasets/...``): a
         # non-default reader reads the data in place and only ``meta/`` is localized.
         self._storage_root = root if root is not None and is_remote_uri(root) else None
+        if subfolder is not None and self._storage_root is not None:
+            raise ValueError(
+                f"subfolder={subfolder!r} cannot be combined with object-store root {str(self._storage_root)!r}. "
+                "Include the subfolder in root for remote map-style loading, or use StreamingLeRobotDataset "
+                "for default-format buckets."
+            )
         if self._storage_root is not None:
             root = localize_remote_root(
-                repo_id, self._storage_root, revision, token=token, force_cache_sync=force_cache_sync
+                repo_id,
+                self._storage_root,
+                revision,
+                token=token,
+                force_cache_sync=force_cache_sync,
+                storage_options=storage_options,
             )
         self._requested_root = Path(root) if root else None
         self.delta_timestamps = delta_timestamps
         self.tolerance_s = tolerance_s
-        self.revision = revision if revision else CODEBASE_VERSION
         self._video_backend = video_backend if video_backend else get_safe_default_video_backend()
         self._return_uint8 = return_uint8
         self._depth_output_unit = depth_output_unit
@@ -253,11 +277,17 @@ class LeRobotDataset(torch.utils.data.Dataset):
         self.meta = LeRobotDatasetMetadata(
             self.repo_id,
             self._requested_root,
-            self.revision,
+            revision,
             # an object-store root already refreshed its meta/ at localization
             force_cache_sync=force_cache_sync and self._storage_root is None,
             token=token,
+            subfolder=subfolder,
         )
+        if self.meta.subfolder is not None and self.meta.storage_format != DEFAULT_STORAGE_FORMAT:
+            raise ValueError(
+                f"subfolder is only supported for the default {DEFAULT_STORAGE_FORMAT!r} storage format, "
+                f"but {self.repo_id}/{self.meta.subfolder} uses {self.meta.storage_format!r}."
+            )
         self.root = self.meta.root
         self.revision = self.meta.revision
         self.meta.rescale_depth_stats(self._depth_output_unit)
@@ -286,38 +316,62 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 "Buckets, use repo_type='bucket' with dataset.streaming=true."
             )
 
-        is_default_format = self.meta.storage_format == DEFAULT_STORAGE_FORMAT
-        reader_kwargs = {
-            "meta": self.meta,
-            "episodes": episodes,
-            "delta_timestamps": delta_timestamps,
-            "image_transforms": image_transforms,
-            "tolerance_s": tolerance_s,
-            "return_uint8": return_uint8,
-            "depth_output_unit": depth_output_unit,
-        }
-        if is_default_format:
-            reader_kwargs.update(root=self.root, video_backend=self._video_backend)
-        else:
-            # non-default formats read the data in place at its root
-            reader_kwargs.update(root=self._storage_root or root, revision=revision, token=token)
-        self.reader: BaseDatasetReader | None = make_dataset_reader(self.meta.storage_format, **reader_kwargs)
         self.image_transforms = image_transforms
-        if not is_default_format:
+        self.reader: BaseDatasetReader | None
+        self.writer: DatasetWriter | None
+        if self.meta.storage_format != DEFAULT_STORAGE_FORMAT:
+            # non-default formats read the data in place at its root
+            reader_kwargs: dict[str, Any] = {
+                "meta": self.meta,
+                "root": self._storage_root or root,
+                "episodes": episodes,
+                "delta_timestamps": delta_timestamps,
+                "image_transforms": image_transforms,
+                "tolerance_s": tolerance_s,
+                "return_uint8": return_uint8,
+                "depth_output_unit": depth_output_unit,
+                "revision": revision,
+                "token": token,
+            }
+            if self.meta.storage_format == LANCE_STORAGE_FORMAT:
+                reader_kwargs["video_backend"] = self._video_backend
+            if video_decoder_cache_size is not None:
+                reader_kwargs["video_decoder_cache_size"] = video_decoder_cache_size
+            if storage_options:
+                reader_kwargs["storage_options"] = storage_options
+            self.reader = make_dataset_reader(self.meta.storage_format, **reader_kwargs)
             self.episodes = self.reader.episodes
             self.writer = None
             self._is_finalized = False
             return
 
+        if video_decoder_cache_size is not None:
+            raise ValueError("video_decoder_cache_size only applies to non-default storage formats.")
+        if storage_options:
+            raise ValueError(
+                "storage_options is not supported by LeRobotDataset for the default 'lerobot' storage format. "
+                "It is currently supported only by non-default storage formats such as Lance."
+            )
+        # The default format is always served by DatasetReader.
+        reader = DatasetReader(
+            meta=self.meta,
+            root=self.root,
+            episodes=episodes,
+            tolerance_s=tolerance_s,
+            video_backend=self._video_backend,
+            delta_timestamps=delta_timestamps,
+            image_transforms=image_transforms,
+            return_uint8=return_uint8,
+            depth_output_unit=depth_output_unit,
+        )
+        self.reader = reader
+
         # Load actual data
-        if force_cache_sync or not self.reader.try_load():
-            if is_valid_version(self.revision):
-                if token is None:
-                    self.revision = get_safe_version(self.repo_id, self.revision)
-                else:
-                    self.revision = get_safe_version(self.repo_id, self.revision, token=token)
+        if force_cache_sync or not reader.try_load():
+            self.meta.revision = self.meta._resolve_revision(token=token)
+            self.revision = self.meta.revision
             self._download(download_videos, token=token)
-            self.reader.load_and_activate()
+            reader.load_and_activate()
 
         # Detect write-mode params for backward compatibility
         _has_write_params = streaming_encoding or batch_encoding_size != 1
@@ -356,7 +410,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
     # ── Writer guard ──────────────────────────────────────────────────
 
-    def _require_writer(self, method_name: str) -> None:
+    def _require_writer(self, method_name: str) -> DatasetWriter:
+        """Return the writer, raising if the dataset is read-only or already finalized."""
         if self.writer is None:
             raise RuntimeError(
                 f"Cannot call '{method_name}()' on a read-only dataset. "
@@ -368,6 +423,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 f"Cannot call '{method_name}()' after finalize(). "
                 f"Use LeRobotDataset.resume() to append more episodes."
             )
+        return self.writer
 
     # ── Reader guard ──────────────────────────────────────────────────
 
@@ -404,6 +460,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         depth_encoder: DepthEncoderConfig | None,
         encoder_queue_maxsize: int,
         encoder_threads: int | None,
+        drop_on_full: bool = True,
     ) -> StreamingVideoEncoder:
         return StreamingVideoEncoder(
             fps=fps,
@@ -411,6 +468,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             depth_encoder=depth_encoder,
             queue_maxsize=encoder_queue_maxsize,
             encoder_threads=encoder_threads,
+            drop_on_full=drop_on_full,
         )
 
     # ── Metadata properties ───────────────────────────────────────────
@@ -462,7 +520,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         return reader.hf_dataset
 
     @property
-    def absolute_to_relative_idx(self) -> dict[int, int] | None:
+    def absolute_to_relative_idx(self) -> Mapping[int, int] | None:
         """Mapping from absolute frame indices to relative row positions.
 
         Non-None only for episode-filtered datasets where absolute indices
@@ -485,8 +543,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         Raises:
             RuntimeError: If the dataset is read-only (no writer).
         """
-        self._require_writer("add_frame")
-        self.writer.add_frame(frame)
+        self._require_writer("add_frame").add_frame(frame)
 
     def save_episode(self, episode_data: dict | None = None, parallel_encoding: bool = True) -> None:
         """Save the current episode buffer to disk.
@@ -503,8 +560,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         Raises:
             RuntimeError: If the dataset is read-only (no writer).
         """
-        self._require_writer("save_episode")
-        self.writer.save_episode(episode_data, parallel_encoding)
+        self._require_writer("save_episode").save_episode(episode_data, parallel_encoding)
 
     def clear_episode_buffer(self, delete_images: bool = True) -> None:
         """Discard the current episode buffer without saving.
@@ -519,8 +575,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         Raises:
             RuntimeError: If the dataset is read-only (no writer).
         """
-        self._require_writer("clear_episode_buffer")
-        self.writer.clear_episode_buffer(delete_images)
+        self._require_writer("clear_episode_buffer").clear_episode_buffer(delete_images)
 
     def has_pending_frames(self) -> bool:
         """Check if there are unsaved frames in the episode buffer."""
@@ -549,6 +604,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
     def __len__(self):
         """Return the number of frames in the selected episodes."""
         return self.num_frames
+
+    @overload
+    def __getitem__(self, idx: int) -> dict: ...
+
+    @overload
+    def __getitem__(self, idx: slice) -> list[dict]: ...
 
     def __getitem__(self, idx: int | slice) -> dict | list[dict]:
         """Return one frame or a slice of frames, with all transforms applied.
@@ -632,7 +693,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
         Creates the repository if it does not exist, uploads all dataset files
         (optionally excluding videos), generates a dataset card, and tags the
-        revision with the current codebase version.
+        revision with the current codebase version. A dataset loaded from a
+        repository subfolder is uploaded into that subfolder, with its card as
+        ``<subfolder>/README.md``.
 
         Args:
             branch: Optional branch to push to. Created from the current
@@ -645,8 +708,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
             private: If ``True``, create a private repository. If ``None``
                 (default), defer to the org default on the Hub (only affects orgs).
             allow_patterns: Glob pattern(s) restricting which files to upload.
-            upload_large_folder: If ``True``, use ``upload_large_folder`` instead
-                of ``upload_folder`` for very large datasets.
+            upload_large_folder: Kept for backward compatibility and ignored.
+                ``upload_folder`` handles datasets of all sizes.
             **card_kwargs: Additional keyword arguments forwarded to dataset card
                 creation.
         """
@@ -655,7 +718,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 f"push_to_hub is not supported for storage_format={self.meta.storage_format!r}: "
                 "the data files are not managed by LeRobotDataset."
             )
-        ignore_patterns = ["images/"]
+        subfolder = self.meta.subfolder
+        # Hidden entries under scores/ are unpublished parts of an interrupted scoring run.
+        ignore_patterns = ["images/", f"{SCORES_DIR}/.*"]
         if not push_videos:
             ignore_patterns.append("videos/")
 
@@ -675,23 +740,29 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 exist_ok=True,
             )
 
-        upload_kwargs = {
-            "repo_id": self.repo_id,
-            "folder_path": self.root,
-            "repo_type": "dataset",
-            "revision": branch,
-            "allow_patterns": allow_patterns,
-            "ignore_patterns": ignore_patterns,
-        }
-        if upload_large_folder:
-            hub_api.upload_large_folder(**upload_kwargs)
-        else:
-            hub_api.upload_folder(**upload_kwargs)
+        hub_api.upload_folder(
+            repo_id=self.repo_id,
+            folder_path=self.root,
+            path_in_repo=subfolder,
+            repo_type="dataset",
+            revision=branch,
+            allow_patterns=allow_patterns,
+            ignore_patterns=ignore_patterns,
+        )
 
         card = create_lerobot_dataset_card(
             tags=tags, dataset_info=self.meta.info, license=license, repo_id=self.repo_id, **card_kwargs
         )
-        card.push_to_hub(repo_id=self.repo_id, repo_type="dataset", revision=branch)
+        if subfolder is None:
+            card.push_to_hub(repo_id=self.repo_id, repo_type="dataset", revision=branch)
+        else:
+            hub_api.upload_file(
+                path_or_fileobj=str(card).encode(),
+                path_in_repo=f"{subfolder}/README.md",
+                repo_id=self.repo_id,
+                repo_type="dataset",
+                revision=branch,
+            )
 
         if tag_version:
             with contextlib.suppress(RevisionNotFoundError):
@@ -700,12 +771,20 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
     def _download(self, download_videos: bool = True, *, token: str | bool | None = None) -> None:
         """Downloads the dataset from the given 'repo_id' at the provided version."""
-        ignore_patterns = None if download_videos else "videos/"
+        subfolder = self.meta.subfolder
+        prefix = f"{subfolder}/" if subfolder else ""
+        # Scores are fetched by name when a consumer explicitly loads them.
+        ignore_patterns = [f"{prefix}{SCORES_DIR}/"]
+        if not download_videos:
+            ignore_patterns.append(f"{prefix}videos/")
         files = None
         token_kwargs = {} if token is None else {"token": token}
+        # Only the default format downloads data; __init__ builds its DatasetReader before _download.
+        reader = cast(DatasetReader, self.reader)
         if self.episodes is not None:
-            # Reader is guaranteed to exist here (created in __init__ before _download)
-            files = self.reader.get_episodes_file_paths()
+            files = [f"{prefix}{path}" for path in reader.get_episodes_file_paths()]
+        elif subfolder:
+            files = [prefix]
 
         if self._requested_root is None:
             self.meta.root = Path(
@@ -718,7 +797,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                     ignore_patterns=ignore_patterns,
                     **token_kwargs,
                 )
-            )
+            ) / (subfolder or "")
         else:
             self._requested_root.mkdir(exist_ok=True, parents=True)
             snapshot_download(
@@ -730,11 +809,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 ignore_patterns=ignore_patterns,
                 **token_kwargs,
             )
-            self.meta.root = self._requested_root
+            self.meta.root = self._requested_root / (subfolder or "")
 
         # Propagate resolved root from metadata (single source of truth)
         self.root = self.meta.root
-        self.reader.root = self.meta.root
+        reader.root = self.meta.root
 
     # ── Class constructors ────────────────────────────────────────────
 
@@ -757,9 +836,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
         metadata_buffer_size: int = 10,
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
+        encoder_drop_on_full: bool = True,
         encoder_threads: int | None = None,
         video_files_size_in_mb: int | None = None,
         data_files_size_in_mb: int | None = None,
+        *,
+        subfolder: str | None = None,
     ) -> "LeRobotDataset":
         """Create a new LeRobotDataset from scratch for recording data.
 
@@ -773,7 +855,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
             features: Feature specification dict mapping feature names to their
                 type/shape metadata.
             root: Local directory for dataset storage. Defaults to
-                ``$HF_LEROBOT_HOME/{repo_id}``.
+                ``$HF_LEROBOT_HOME/{repo_id}``. With a ``subfolder``, this is the
+                local copy of the repository and the dataset lives in
+                ``root/subfolder``.
             robot_type: Optional robot type string stored in metadata.
             use_videos: If ``True``, visual modalities are stored as MP4 videos.
                 If ``False``, they are stored as images.
@@ -796,6 +880,13 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 during capture instead of writing images first.
             encoder_queue_maxsize: Max buffered frames per camera when using
                 streaming encoding.
+            encoder_drop_on_full: When ``True`` (default), streaming encoding
+                drops frames rather than blocking once a camera's queue is full,
+                so a slow encoder cannot stall a live capture loop. Set to
+                ``False`` for offline conversion, where waiting is harmless but a
+                dropped frame silently shortens the video.
+            subfolder: Path of the dataset inside its Hub repository, for
+                repositories that hold several datasets.
 
         Returns:
             A new :class:`LeRobotDataset` in write mode.
@@ -811,9 +902,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
             metadata_buffer_size=metadata_buffer_size,
             video_files_size_in_mb=video_files_size_in_mb,
             data_files_size_in_mb=data_files_size_in_mb,
+            subfolder=subfolder,
         )
         obj.repo_id = obj.meta.repo_id
-        obj._requested_root = obj.meta.root
+        obj._requested_root = obj.meta._requested_root
         obj.root = obj.meta.root
         obj.revision = None
         obj.tolerance_s = tolerance_s
@@ -833,7 +925,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
         streaming_enc = None
         if streaming_encoding and len(obj.meta.video_keys) > 0:
             streaming_enc = cls._build_streaming_encoder(
-                fps, rgb_encoder, depth_encoder, encoder_queue_maxsize, encoder_threads
+                fps,
+                rgb_encoder,
+                depth_encoder,
+                encoder_queue_maxsize,
+                encoder_threads,
+                encoder_drop_on_full,
             )
         obj.writer = DatasetWriter(
             meta=obj.meta,
@@ -869,8 +966,10 @@ class LeRobotDataset(torch.utils.data.Dataset):
         image_writer_threads: int = 0,
         streaming_encoding: bool = False,
         encoder_queue_maxsize: int = 30,
+        encoder_drop_on_full: bool = True,
         *,
         token: str | bool | None = None,
+        subfolder: str | None = None,
     ) -> "LeRobotDataset":
         """Resume recording on an existing dataset.
 
@@ -884,7 +983,9 @@ class LeRobotDataset(torch.utils.data.Dataset):
             root: Local directory of the dataset. When provided, Hub downloads
                 are materialized directly into this directory. When omitted,
                 Hub downloads use a revision-safe snapshot cache under
-                ``$HF_LEROBOT_HOME/hub``.
+                ``$HF_LEROBOT_HOME/hub``. With a ``subfolder``, this is the
+                local copy of the repository and the dataset lives in
+                ``root/subfolder``.
             tolerance_s: Timestamp synchronization tolerance in seconds.
             revision: Git revision (branch, tag, or commit hash). Defaults to
                 current codebase version tag.
@@ -904,8 +1005,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
             streaming_encoding: If ``True``, encode video in real-time during
                 capture.
             encoder_queue_maxsize: Max buffered frames per camera for streaming.
+            encoder_drop_on_full: When ``True`` (default), streaming encoding drops
+                frames rather than blocking once a camera's queue is full. Set to
+                ``False`` for offline conversion, where a dropped frame silently
+                shortens the video.
             token: Authentication token used if metadata must be downloaded
                 from the Hub. The token is not retained on the dataset instance.
+            subfolder: Path of the dataset inside its Hub repository, for
+                repositories that hold several datasets.
 
         Returns:
             A :class:`LeRobotDataset` in write mode, ready to append episodes.
@@ -919,7 +1026,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj = cls.__new__(cls)
         obj.repo_id = repo_id
         obj._requested_root = Path(root)
-        obj.revision = revision if revision else CODEBASE_VERSION
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
         obj.delta_timestamps = None
@@ -929,21 +1035,20 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj._depth_output_unit = DEFAULT_DEPTH_UNIT
         obj._batch_encoding_size = batch_encoding_size
 
-        if obj._requested_root is not None:
-            obj._requested_root.mkdir(exist_ok=True, parents=True)
-
         # Load metadata (revision-safe when root is not provided)
         obj.meta = LeRobotDatasetMetadata(
             obj.repo_id,
             obj._requested_root,
-            obj.revision,
+            revision,
             force_cache_sync=force_cache_sync,
             token=token,
+            subfolder=subfolder,
         )
 
         obj._encoder_threads = encoder_threads
         obj._storage_root = None
         obj.root = obj.meta.root
+        obj.revision = obj.meta.revision
 
         # Reader is lazily created on first access (write-only mode)
         obj.reader = None
@@ -951,7 +1056,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
         streaming_enc = None
         if streaming_encoding and len(obj.meta.video_keys) > 0:
             streaming_enc = cls._build_streaming_encoder(
-                obj.meta.fps, rgb_encoder, depth_encoder, encoder_queue_maxsize, encoder_threads
+                obj.meta.fps,
+                rgb_encoder,
+                depth_encoder,
+                encoder_queue_maxsize,
+                encoder_threads,
+                encoder_drop_on_full,
             )
         obj.writer = DatasetWriter(
             meta=obj.meta,

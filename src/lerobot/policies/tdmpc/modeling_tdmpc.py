@@ -175,13 +175,17 @@ class TDMPCPolicy(PreTrainedPolicy):
         device = get_device_from_parameters(self)
 
         batch_size = z.shape[0]
+        action_feature = self.config.action_feature
+        if action_feature is None:
+            raise ValueError("TD-MPC requires an action output feature.")
+        action_dim = action_feature.shape[0]
 
         # Sample Nπ trajectories from the policy.
         pi_actions = torch.empty(
             self.config.horizon,
             self.config.n_pi_samples,
             batch_size,
-            self.config.action_feature.shape[0],
+            action_dim,
             device=device,
         )
         if self.config.n_pi_samples > 0:
@@ -199,9 +203,7 @@ class TDMPCPolicy(PreTrainedPolicy):
         # Model Predictive Path Integral (MPPI) with the cross-entropy method (CEM) as the optimization
         # algorithm.
         # The initial mean and standard deviation for the cross-entropy method (CEM).
-        mean = torch.zeros(
-            self.config.horizon, batch_size, self.config.action_feature.shape[0], device=device
-        )
+        mean = torch.zeros(self.config.horizon, batch_size, action_dim, device=device)
         # Maybe warm start CEM with the mean from the previous step.
         if self._prev_mean is not None:
             mean[:-1] = self._prev_mean[1:]
@@ -213,7 +215,7 @@ class TDMPCPolicy(PreTrainedPolicy):
                 self.config.horizon,
                 self.config.n_gaussian_samples,
                 batch_size,
-                self.config.action_feature.shape[0],
+                action_dim,
                 device=std.device,
             )
             gaussian_actions = torch.clamp(mean.unsqueeze(1) + std.unsqueeze(1) * std_normal_noise, -1, 1)
@@ -268,7 +270,7 @@ class TDMPCPolicy(PreTrainedPolicy):
             (batch,) tensor of values.
         """
         # Initialize return and running discount factor.
-        G, running_discount = 0, 1
+        G, running_discount = 0, 1.0
         # Iterate over the actions in the trajectory to simulate the trajectory using the latent dynamics
         # model. Keep track of return.
         for t in range(actions.shape[0]):
@@ -389,10 +391,10 @@ class TDMPCPolicy(PreTrainedPolicy):
                 temporal_loss_coeffs
                 * F.mse_loss(z_preds[1:], z_targets, reduction="none").mean(dim=-1)
                 # `z_preds` depends on the current observation and the actions.
-                * ~batch[f"{OBS_STR}.state_is_pad"][0]
-                * ~batch["action_is_pad"]
+                * ~batch[f"pad.time.{OBS_STR}.state"][0]
+                * ~batch["pad.time.action"]
                 # `z_targets` depends on the next observation.
-                * ~batch[f"{OBS_STR}.state_is_pad"][1:]
+                * ~batch[f"pad.time.{OBS_STR}.state"][1:]
             )
             .sum(0)
             .mean()
@@ -403,10 +405,10 @@ class TDMPCPolicy(PreTrainedPolicy):
             (
                 temporal_loss_coeffs
                 * F.mse_loss(reward_preds, reward, reduction="none")
-                * ~batch["next.reward_is_pad"]
+                * ~batch["pad.time.next.reward"]
                 # `reward_preds` depends on the current observation and the actions.
-                * ~batch[f"{OBS_STR}.state_is_pad"][0]
-                * ~batch["action_is_pad"]
+                * ~batch[f"pad.time.{OBS_STR}.state"][0]
+                * ~batch["pad.time.action"]
             )
             .sum(0)
             .mean()
@@ -421,11 +423,11 @@ class TDMPCPolicy(PreTrainedPolicy):
                     reduction="none",
                 ).sum(0)  # sum over ensemble
                 # `q_preds_ensemble` depends on the first observation and the actions.
-                * ~batch[f"{OBS_STR}.state_is_pad"][0]
-                * ~batch["action_is_pad"]
+                * ~batch[f"pad.time.{OBS_STR}.state"][0]
+                * ~batch["pad.time.action"]
                 # q_targets depends on the reward and the next observations.
-                * ~batch["next.reward_is_pad"]
-                * ~batch[f"{OBS_STR}.state_is_pad"][1:]
+                * ~batch["pad.time.next.reward"]
+                * ~batch[f"pad.time.{OBS_STR}.state"][1:]
             )
             .sum(0)
             .mean()
@@ -443,8 +445,8 @@ class TDMPCPolicy(PreTrainedPolicy):
                 temporal_loss_coeffs
                 * raw_v_value_loss
                 # `v_targets` depends on the first observation and the actions, as does `v_preds`.
-                * ~batch[f"{OBS_STR}.state_is_pad"][0]
-                * ~batch["action_is_pad"]
+                * ~batch[f"pad.time.{OBS_STR}.state"][0]
+                * ~batch["pad.time.action"]
             )
             .sum(0)
             .mean()
@@ -479,8 +481,8 @@ class TDMPCPolicy(PreTrainedPolicy):
             * mse
             * temporal_loss_coeffs
             # `action_preds` depends on the first observation and the actions.
-            * ~batch[f"{OBS_STR}.state_is_pad"][0]
-            * ~batch["action_is_pad"]
+            * ~batch[f"pad.time.{OBS_STR}.state"][0]
+            * ~batch["pad.time.action"]
         ).mean()
 
         loss = (
@@ -523,9 +525,13 @@ class TDMPCTOLD(nn.Module):
     def __init__(self, config: TDMPCConfig):
         super().__init__()
         self.config = config
+        action_feature = config.action_feature
+        if action_feature is None:
+            raise ValueError("TD-MPC requires an action output feature.")
+        action_dim = action_feature.shape[0]
         self._encoder = TDMPCObservationEncoder(config)
         self._dynamics = nn.Sequential(
-            nn.Linear(config.latent_dim + config.action_feature.shape[0], config.mlp_dim),
+            nn.Linear(config.latent_dim + action_dim, config.mlp_dim),
             nn.LayerNorm(config.mlp_dim),
             nn.Mish(),
             nn.Linear(config.mlp_dim, config.mlp_dim),
@@ -536,7 +542,7 @@ class TDMPCTOLD(nn.Module):
             nn.Sigmoid(),
         )
         self._reward = nn.Sequential(
-            nn.Linear(config.latent_dim + config.action_feature.shape[0], config.mlp_dim),
+            nn.Linear(config.latent_dim + action_dim, config.mlp_dim),
             nn.LayerNorm(config.mlp_dim),
             nn.Mish(),
             nn.Linear(config.mlp_dim, config.mlp_dim),
@@ -551,12 +557,12 @@ class TDMPCTOLD(nn.Module):
             nn.Linear(config.mlp_dim, config.mlp_dim),
             nn.LayerNorm(config.mlp_dim),
             nn.Mish(),
-            nn.Linear(config.mlp_dim, config.action_feature.shape[0]),
+            nn.Linear(config.mlp_dim, action_dim),
         )
         self._Qs = nn.ModuleList(
             [
                 nn.Sequential(
-                    nn.Linear(config.latent_dim + config.action_feature.shape[0], config.mlp_dim),
+                    nn.Linear(config.latent_dim + action_dim, config.mlp_dim),
                     nn.LayerNorm(config.mlp_dim),
                     nn.Tanh(),
                     nn.Linear(config.mlp_dim, config.mlp_dim),

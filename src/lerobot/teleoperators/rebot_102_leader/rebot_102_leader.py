@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from lerobot.lerobot_types import RobotAction
 from lerobot.motors import MotorCalibration
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _motorbridge_smart_servo_available, require_package
 
 from ..teleoperator import Teleoperator
@@ -52,6 +53,9 @@ class RebotArm102Leader(Teleoperator):
         require_package("motorbridge-smart-servo", extra="rebot", import_name="motorbridge_smart_servo")
         super().__init__(config)
         self.config = config
+        zero_directions = [name for name, direction in config.joint_directions.items() if direction == 0]
+        if zero_directions:
+            raise ValueError(f"joint_directions must be nonzero, got 0 for {zero_directions}")
         self.bus: FashionStarServo | None = None
         self.motor_names = list(config.joint_ids.keys())
         self._last_raw_positions: dict[str, float] = {}
@@ -107,6 +111,9 @@ class RebotArm102Leader(Teleoperator):
                 logger.info(f"Using calibration file associated with the id {self.id}")
                 return
 
+        if self.bus is None:
+            raise DeviceNotConnectedError(f"{self} is not connected. Run `.connect()` first.")
+
         logger.info(f"\nRunning calibration of {self}")
         input(
             "\nCalibration: set zero position.\n"
@@ -114,7 +121,7 @@ class RebotArm102Leader(Teleoperator):
             "Press ENTER when ready..."
         )
 
-        self.calibration = {}
+        self.calibration: dict[str, MotorCalibration] = {}
         for motor_name, motor_id in self.config.joint_ids.items():
             self.bus.unlock(motor_id)
             time.sleep(_SETTLE_SEC)
@@ -132,6 +139,8 @@ class RebotArm102Leader(Teleoperator):
         logger.info(f"Calibration saved to {self.calibration_fpath}")
 
     def configure(self) -> None:
+        if self.bus is None:
+            raise DeviceNotConnectedError(f"{self} is not connected. Run `.connect()` first.")
         for motor_id in self.config.joint_ids.values():
             self.bus.unlock(motor_id)
             time.sleep(_SETTLE_SEC)
@@ -140,6 +149,8 @@ class RebotArm102Leader(Teleoperator):
             self.bus.reset_multi_turn(motor_id)
 
     def _read_raw_positions(self) -> dict[str, float]:
+        if self.bus is None:
+            raise DeviceNotConnectedError(f"{self} is not connected. Run `.connect()` first.")
         result: dict[int, ServoMonitor | None] = self.bus.sync_monitor(list(self.config.joint_ids.values()))
         id_to_name = {v: k for k, v in self.config.joint_ids.items()}
         raw_positions: dict[str, float] = {}
@@ -181,9 +192,11 @@ class RebotArm102Leader(Teleoperator):
         for motor_name in self.motor_names:
             range_min, range_max = self.config.joint_ranges[motor_name]
             direction = self.config.joint_directions[motor_name]
-            sign = 1.0 if direction >= 0 else -1.0
+            # Centre the 360 deg unwrap window on the raw angle that maps to the middle of
+            # joint_ranges. joint_ranges is in follower degrees and direction is a signed scale, so
+            # that raw angle is range/direction; range*sign is only right when |direction| is 1.
             unwrapped, k = self._round_to_valid_range(
-                raw_positions[motor_name], range_min * sign, range_max * sign
+                raw_positions[motor_name], range_min / direction, range_max / direction
             )
             position = unwrapped * direction
             if k > 0:
@@ -202,6 +215,8 @@ class RebotArm102Leader(Teleoperator):
 
     @check_if_not_connected
     def disconnect(self) -> None:
+        if self.bus is None:
+            raise DeviceNotConnectedError(f"{self} is not connected. Run `.connect()` first.")
         self.bus.close()
         self.bus = None
         logger.info(f"{self} disconnected.")

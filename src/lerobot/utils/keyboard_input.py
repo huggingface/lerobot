@@ -44,9 +44,9 @@ import select
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .import_utils import _pynput_available
 
@@ -68,12 +68,15 @@ else:
         termios = tty = None
         _TERMIOS_AVAILABLE = False
 
-keyboard = None
-if _pynput_available:
-    try:
-        from pynput import keyboard
-    except Exception as e:  # e.g. no reachable X display on a headless Linux box
-        logger.info("Could not import pynput keyboard backend: %s", e)
+if TYPE_CHECKING:
+    from pynput import keyboard
+else:
+    keyboard = None
+    if _pynput_available:
+        try:
+            from pynput import keyboard
+        except Exception as e:  # e.g. no reachable X display on a headless Linux box
+            logger.info("Could not import pynput keyboard backend: %s", e)
 
 
 @cache
@@ -200,12 +203,12 @@ class TerminalKeyListener:
     file stays importable on Windows (where ``pynput`` is used instead).
     """
 
-    def __init__(self, on_key: Callable[[str], None]):
+    def __init__(self, on_key: Callable[[str], None]) -> None:
         self._on_key = on_key
         self._running = False
         self._thread: threading.Thread | None = None
         self._fd: int | None = None
-        self._old_attrs = None
+        self._old_attrs: list[Any] | None = None
 
     def _read_char(self, timeout: float) -> str | None:
         """Return one character from stdin within ``timeout`` seconds, or ``None``."""
@@ -310,7 +313,7 @@ class TerminalKeyListener:
 # Map pynput key objects to the same canonical names TerminalKeyListener emits, so a
 # single dispatch works across both backends. Empty when pynput is unavailable.
 if keyboard is not None:
-    _PYNPUT_KEY_NAMES = {
+    _PYNPUT_KEY_NAMES: dict[keyboard.Key, str] = {
         keyboard.Key.right: "right",
         keyboard.Key.left: "left",
         keyboard.Key.up: "up",
@@ -393,7 +396,7 @@ def create_key_listener(dispatch: Callable[[str], None], *, controls_help: str =
     return None
 
 
-def init_keyboard_listener():
+def init_keyboard_listener(*, reserved_keys: Collection[str] = ()):
     """Initialize a non-blocking keyboard listener for interactive recording controls.
 
     Backend selection:
@@ -410,7 +413,8 @@ def init_keyboard_listener():
     Both backends accept the same controls: Right/Left/Esc, plus the single-byte letter
     equivalents ``n`` (next), ``r`` (re-record) and ``q`` (quit). The letters are the most
     reliable choice over high-latency SSH/VNC links, where arrow-key escape sequences can
-    be split, delayed, or intercepted by the terminal.
+    be split, delayed, or intercepted by the terminal. Keys reserved by the
+    teleoperator are ignored by this listener.
 
     Returns:
         A tuple ``(listener, events)`` where ``listener`` exposes ``.stop()`` or is
@@ -422,12 +426,15 @@ def init_keyboard_listener():
         "rerecord_episode": False,
         "stop_recording": False,
     }
+    reserved = {key.lower() for key in reserved_keys}
 
     # Accept the single-byte letter equivalents n/r/q alongside the arrow/Esc keys: the
     # letters are immune to the escape-sequence split/delay/interception that affects arrows
     # over laggy SSH/VNC links. Case-insensitive so Shift+letter still works.
     def on_key(name: str) -> None:
         key = name.lower()
+        if key in reserved:
+            return
         if key in ("right", "n"):
             apply_recording_control("right", events)
         elif key in ("left", "r"):
@@ -436,5 +443,14 @@ def init_keyboard_listener():
             apply_recording_control("esc", events)
         # other keys (incl. up/down) are intentionally ignored
 
-    listener = create_key_listener(on_key, controls_help="Right/Left/Esc, or n=next, r=re-record, q=quit")
+    controls = [
+        ("right", "next"),
+        ("left", "re-record"),
+        ("esc", "quit"),
+        ("n", "next"),
+        ("r", "re-record"),
+        ("q", "quit"),
+    ]
+    controls_help = ", ".join(f"{key}={action}" for key, action in controls if key not in reserved)
+    listener = create_key_listener(on_key, controls_help=controls_help)
     return listener, events

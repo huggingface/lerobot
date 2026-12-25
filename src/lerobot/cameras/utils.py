@@ -37,11 +37,6 @@ def make_cameras_from_configs(camera_configs: dict[str, CameraConfig]) -> dict[s
 
             cameras[key] = RealSenseCamera(cfg)
 
-        elif cfg.type == "reachy2_camera":
-            from .reachy2_camera.reachy2_camera import Reachy2Camera
-
-            cameras[key] = Reachy2Camera(cfg)
-
         elif cfg.type == "zmq":
             from .zmq.camera_zmq import ZMQCamera
 
@@ -57,7 +52,7 @@ def make_cameras_from_configs(camera_configs: dict[str, CameraConfig]) -> dict[s
 
 
 def get_cv2_rotation(rotation: Cv2Rotation) -> int | None:
-    import cv2  # type: ignore  # TODO: add type stubs for OpenCV
+    import cv2
 
     if rotation == Cv2Rotation.ROTATE_90:
         return int(cv2.ROTATE_90_CLOCKWISE)

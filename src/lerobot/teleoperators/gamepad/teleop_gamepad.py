@@ -15,18 +15,21 @@
 # limitations under the License.
 
 import logging
-import sys
 from enum import IntEnum
-from typing import Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from lerobot.lerobot_types import RobotAction
-from lerobot.utils.decorators import check_if_not_connected
+from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.errors import DeviceNotConnectedError
 
 from ..teleoperator import Teleoperator
 from ..utils import TeleopEvents
 from .configuration_gamepad import GamepadTeleopConfig
+
+if TYPE_CHECKING:
+    from .gamepad_utils import InputController
 
 logger = logging.getLogger(__name__)
 
@@ -56,46 +59,49 @@ class GamepadTeleop(Teleoperator):
         super().__init__(config)
         self.config = config
         self.robot_type = config.type
+        self.right_stick_axis = config.right_stick_axis or "y"
 
-        self.gamepad = None
+        self.gamepad: InputController | None = None
 
         self.hidapi_fallback = config.hidapi_fallback
-        if sys.platform == "darwin" and not self.hidapi_fallback:
-            logger.warning(
-                "On macOS, pygame may not reliably detect input from some controllers. "
-                "If you experience issues, set `hidapi_fallback=true`."
-            )
 
     @property
-    def action_features(self) -> dict:
+    def action_features(self) -> dict[str, type]:
+        features: dict[str, type] = dict.fromkeys(("delta_x", "delta_y", "delta_z"), float)
         if self.config.use_gripper:
-            return {
-                "dtype": "float32",
-                "shape": (4,),
-                "names": {"delta_x": 0, "delta_y": 1, "delta_z": 2, "gripper": 3},
-            }
-        else:
-            return {
-                "dtype": "float32",
-                "shape": (3,),
-                "names": {"delta_x": 0, "delta_y": 1, "delta_z": 2},
-            }
+            features["gripper"] = int
+        return features
 
     @property
     def feedback_features(self) -> dict:
         return {}
 
-    def connect(self) -> None:
+    @check_if_already_connected
+    def connect(self, calibrate: bool = True) -> None:
         if self.hidapi_fallback:
-            from .gamepad_utils import GamepadControllerHID as Gamepad
-        else:
-            from .gamepad_utils import GamepadController as Gamepad
+            from .gamepad_utils import GamepadControllerHID
 
-        self.gamepad = Gamepad()
-        self.gamepad.start()
+            self.gamepad = GamepadControllerHID(right_stick_axis=self.right_stick_axis)
+        else:
+            from .gamepad_utils import GamepadController
+
+            self.gamepad = GamepadController(right_stick_axis=self.right_stick_axis)
+        try:
+            self.gamepad.start()
+            if not self.gamepad.running:
+                raise DeviceNotConnectedError("No gamepad connected. Check the controller connection.")
+        except BaseException:
+            try:
+                self.disconnect()
+            except Exception:
+                logger.exception("Failed to clean up gamepad connection")
+            raise
 
     @check_if_not_connected
     def get_action(self) -> RobotAction:
+        if self.gamepad is None:
+            raise DeviceNotConnectedError(f"{self} is not connected. Run `.connect()` first.")
+
         # Update the controller to get fresh inputs
         self.gamepad.update()
 
@@ -105,7 +111,7 @@ class GamepadTeleop(Teleoperator):
         # Create action from gamepad input
         gamepad_action = np.array([delta_x, delta_y, delta_z], dtype=np.float32)
 
-        action_dict = {
+        action_dict: RobotAction = {
             "delta_x": gamepad_action[0],
             "delta_y": gamepad_action[1],
             "delta_z": gamepad_action[2],
@@ -120,7 +126,7 @@ class GamepadTeleop(Teleoperator):
 
         return action_dict
 
-    def get_teleop_events(self) -> dict[str, Any]:
+    def get_teleop_events(self) -> dict[TeleopEvents, bool]:
         """
         Get extra control events from the gamepad such as intervention status,
         episode termination, success indicators, etc.
@@ -164,9 +170,9 @@ class GamepadTeleop(Teleoperator):
 
     def disconnect(self) -> None:
         """Disconnect from the gamepad."""
-        if self.gamepad is not None:
-            self.gamepad.stop()
-            self.gamepad = None
+        gamepad, self.gamepad = self.gamepad, None
+        if gamepad is not None:
+            gamepad.stop()
 
     @property
     def is_connected(self) -> bool:
@@ -178,6 +184,7 @@ class GamepadTeleop(Teleoperator):
         # No calibration needed for gamepad
         pass
 
+    @property
     def is_calibrated(self) -> bool:
         """Check if gamepad is calibrated."""
         # Gamepad doesn't require calibration

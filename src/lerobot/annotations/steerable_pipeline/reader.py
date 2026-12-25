@@ -38,8 +38,7 @@ from typing import Any
 
 import pyarrow.parquet as pq
 
-from lerobot.datasets.io_utils import load_tasks
-from lerobot.datasets.utils import DEFAULT_TASKS_PATH
+from lerobot.datasets import DEFAULT_TASKS_PATH, load_tasks
 
 
 @dataclass
@@ -58,7 +57,7 @@ class EpisodeRecord:
     # repeat queries from different modules don't re-read the whole shard.
     _frames_df_cache: Any = field(default=None, init=False, repr=False, compare=False)
 
-    def frames_df(self):  # type: ignore[no-untyped-def]
+    def frames_df(self) -> Any:
         """Lazy-load the pandas slice for this episode (memoized)."""
         if self._frames_df_cache is None:
             import pandas as pd  # noqa: PLC0415  - deferred for optional dataset extra

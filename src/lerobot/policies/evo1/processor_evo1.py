@@ -34,10 +34,8 @@ from lerobot.processor import (
     ProcessorStepRegistry,
     RenameObservationsProcessorStep,
     UnnormalizerProcessorStep,
-)
-from lerobot.processor.converters import (
     batch_to_transition,
-    create_transition,
+    load_pretrained_policy_processors,
     policy_action_to_transition,
     transition_to_policy_action,
 )
@@ -56,23 +54,17 @@ from lerobot.utils.constants import (
 from .configuration_evo1 import Evo1Config
 
 
-def evo1_batch_to_transition(batch: dict[str, Any]):
+def evo1_batch_to_transition(batch: dict[str, Any]) -> EnvTransition:
     transition = batch_to_transition(batch)
-    complementary_data = dict(transition.get("complementary_data") or {})
+    complementary_data = dict(transition[TransitionKey.COMPLEMENTARY_DATA] or {})
     reserved = {ACTION, REWARD, DONE, TRUNCATED, INFO}
     for key, value in batch.items():
         if key in reserved or key.startswith(OBS_PREFIX):
             continue
         complementary_data.setdefault(key, value)
-    return create_transition(
-        observation=transition.get("observation"),
-        action=transition.get("action"),
-        reward=transition.get("reward", 0.0),
-        done=transition.get("done", False),
-        truncated=transition.get("truncated", False),
-        info=transition.get("info", {}),
-        complementary_data=complementary_data,
-    )
+    new_transition = transition.copy()
+    new_transition[TransitionKey.COMPLEMENTARY_DATA] = complementary_data
+    return new_transition
 
 
 @dataclass
@@ -121,7 +113,7 @@ class Evo1PadActionProcessorStep(ProcessorStep):
         action = transition.get(TransitionKey.ACTION)
         if action is None:
             return transition
-        if not isinstance(action, PolicyAction):
+        if not isinstance(action, torch.Tensor):
             raise ValueError(f"EVO1 action should be a PolicyAction tensor, but got {type(action)}.")
 
         action_dim = action.shape[-1]
@@ -239,6 +231,10 @@ def _evo1_action_dim(config: Evo1Config) -> int:
 
 
 def _evo1_normalization_features(config: Evo1Config) -> dict[str, PolicyFeature]:
+    if config.input_features is None or config.output_features is None:
+        raise ValueError(
+            "`Evo1Config.input_features` and `output_features` must be resolved before building processors."
+        )
     features = {**config.input_features, **config.output_features}
     features[OBS_STATE] = PolicyFeature(type=FeatureType.STATE, shape=(config.max_state_dim,))
     features[ACTION] = PolicyFeature(type=FeatureType.ACTION, shape=(config.max_action_dim,))
@@ -317,16 +313,14 @@ def _refresh_evo1_normalization_steps(
     """
     normalization_features = _evo1_normalization_features(config)
     action_features = _evo1_action_features(config)
-    for step in preprocessor.steps:
-        if isinstance(step, NormalizerProcessorStep):
-            step.features = normalization_features
-            step.stats = _pad_evo1_stats(config, step.stats)
-            step.to(device=step.device, dtype=step.dtype)
-    for step in postprocessor.steps:
-        if isinstance(step, UnnormalizerProcessorStep):
-            step.features = action_features
-            step.stats = _pad_evo1_stats(config, step.stats)
-            step.to(device=step.device, dtype=step.dtype)
+    for normalizer in preprocessor.get_steps(NormalizerProcessorStep):
+        normalizer.features = normalization_features
+        normalizer.stats = _pad_evo1_stats(config, normalizer.stats)
+        normalizer.to(device=normalizer.device, dtype=normalizer.dtype)
+    for unnormalizer in postprocessor.get_steps(UnnormalizerProcessorStep):
+        unnormalizer.features = action_features
+        unnormalizer.stats = _pad_evo1_stats(config, unnormalizer.stats)
+        unnormalizer.to(device=unnormalizer.device, dtype=unnormalizer.dtype)
 
 
 def reconcile_evo1_processors(
@@ -357,21 +351,44 @@ def reconcile_evo1_processors(
         gripper_below_threshold_value=config.gripper_below_threshold_value,
         gripper_above_threshold_value=config.gripper_above_threshold_value,
     )
-    steps = list(postprocessor.steps)
-    action_step_idx = next(
-        (idx for idx, step in enumerate(steps) if isinstance(step, Evo1ActionProcessorStep)), None
-    )
-    if action_step_idx is None:
-        insert_idx = next(
-            (idx + 1 for idx, step in enumerate(steps) if isinstance(step, UnnormalizerProcessorStep)),
-            0,
-        )
-        steps.insert(insert_idx, action_step)
+    if postprocessor.has_step(Evo1ActionProcessorStep):
+        postprocessor.steps[postprocessor.index(Evo1ActionProcessorStep)] = action_step
+    elif postprocessor.has_step(UnnormalizerProcessorStep):
+        postprocessor.steps.insert(postprocessor.index(UnnormalizerProcessorStep) + 1, action_step)
     else:
-        steps[action_step_idx] = action_step
-    postprocessor.steps = steps
+        postprocessor.steps.insert(0, action_step)
 
     return preprocessor, postprocessor
+
+
+def make_evo1_pre_post_processors_from_pretrained(
+    config: Evo1Config,
+    pretrained_path: str,
+    *,
+    revision: str | None = None,
+    dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,
+    dataset_meta: Any | None = None,
+    preprocessor_overrides: dict[str, Any] | None = None,
+    postprocessor_overrides: dict[str, Any] | None = None,
+    preprocessor_config_filename: str = f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json",
+    postprocessor_config_filename: str = f"{POLICY_POSTPROCESSOR_DEFAULT_NAME}.json",
+) -> tuple[
+    PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
+    PolicyProcessorPipeline[PolicyAction, PolicyAction],
+]:
+    """Load the serialized EVO1 pipelines and reconcile them with the current config."""
+    # EVO1 stats reach the (un)normalizers through the overrides, then get re-padded by reconcile.
+    del dataset_stats, dataset_meta
+    preprocessor, postprocessor = load_pretrained_policy_processors(
+        pretrained_path,
+        revision=revision,
+        preprocessor_overrides=preprocessor_overrides,
+        postprocessor_overrides=postprocessor_overrides,
+        preprocessor_config_filename=preprocessor_config_filename,
+        postprocessor_config_filename=postprocessor_config_filename,
+        trust_remote_code=config.trust_remote_code,
+    )
+    return reconcile_evo1_processors(config, preprocessor, postprocessor)
 
 
 def make_evo1_pre_post_processors(
@@ -384,6 +401,10 @@ def make_evo1_pre_post_processors(
     normalization_features = _evo1_normalization_features(config)
     action_features = _evo1_action_features(config)
     normalization_stats = _pad_evo1_stats(config, dataset_stats)
+    device = config.device
+    if device is None:
+        # PreTrainedConfig.__post_init__ always resolves a device; None here is a programming error.
+        raise ValueError("`Evo1Config.device` is unset; cannot build the device processor step.")
 
     input_steps = [
         RenameObservationsProcessorStep(rename_map={}),
@@ -395,7 +416,7 @@ def make_evo1_pre_post_processors(
             norm_map=config.normalization_mapping,
             stats=normalization_stats,
         ),
-        DeviceProcessorStep(device=config.device),
+        DeviceProcessorStep(device=device),
     ]
     output_steps = [
         UnnormalizerProcessorStep(

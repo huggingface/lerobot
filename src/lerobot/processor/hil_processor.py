@@ -17,19 +17,19 @@
 import math
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
 
 import numpy as np
 import torch
 import torchvision.transforms.functional as F  # noqa: N812
 
 from lerobot.configs import PipelineFeatureType, PolicyFeature
-from lerobot.teleoperators.utils import TeleopEvents
+from lerobot.teleoperators import TeleopEvents
 
 if TYPE_CHECKING:
-    from lerobot.teleoperators.teleoperator import Teleoperator
+    from lerobot.teleoperators import Teleoperator
 
-from lerobot.lerobot_types import EnvTransition, PolicyAction, TransitionKey
+from lerobot.lerobot_types import EnvTransition, TransitionKey
 
 from .pipeline import (
     ComplementaryDataProcessorStep,
@@ -70,11 +70,21 @@ class HasTeleopEvents(Protocol):
         ...
 
 
-# Type variable constrained to Teleoperator subclasses that also implement events
-TeleopWithEvents = TypeVar("TeleopWithEvents", bound="Teleoperator")
+# HIL `info` dicts carry `TeleopEvents` members as keys next to plain string keys.
+_TeleopInfo = dict[str | TeleopEvents, Any]
 
 
-def _check_teleop_with_events(teleop: "Teleoperator") -> None:
+def _get_event(info: dict[str, Any], event: TeleopEvents, default: Any = None) -> Any:
+    """Read a `TeleopEvents`-keyed entry from an `info` dict."""
+    return cast(_TeleopInfo, info).get(event, default)
+
+
+def _set_event(info: dict[str, Any], event: TeleopEvents, value: Any) -> None:
+    """Store a `TeleopEvents`-keyed entry in an `info` dict, in place."""
+    cast(_TeleopInfo, info)[event] = value
+
+
+def _check_teleop_with_events(teleop: object) -> None:
     """
     Runtime check that a teleoperator implements the `HasTeleopEvents` protocol.
 
@@ -142,7 +152,7 @@ class AddTeleopEventsAsInfoStep(InfoProcessorStep):
                        `HasTeleopEvents` protocol.
     """
 
-    teleop_device: TeleopWithEvents
+    teleop_device: HasTeleopEvents
 
     def __post_init__(self):
         """Validates that the provided teleoperator supports events after initialization."""
@@ -312,34 +322,20 @@ class TimeLimitProcessorStep(TruncatedProcessorStep):
         return features
 
 
-@ProcessorStepRegistry.register("gym_hil_adapter_processor")
-class GymHILAdapterProcessorStep(ProcessorStep):
+@ProcessorStepRegistry.register("gym_hil_info_adapter")
+class GymHILInfoAdapterStep(InfoProcessorStep):
     """
-    Adapts the output of the `gym-hil` environment to the format expected by `lerobot` processors.
+    Adapts the `info` dictionary of the `gym-hil` environment to the format expected by
+    `lerobot` processors.
 
-    This step normalizes the `transition` object by:
-    1. Copying `teleop_action` from `info` to `complementary_data`.
-    2. Copying `is_intervention` from `info` (using the string key) to `info` (using the enum key).
-    3. Copying `discrete_penalty` from `info` to `complementary_data`.
+    Mirrors `is_intervention` from the string key to the `TeleopEvents.IS_INTERVENTION`
+    enum key when present.
     """
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        info = transition.get(TransitionKey.INFO, {})
-        complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA, {})
-
-        if TELEOP_ACTION_KEY in info:
-            complementary_data[TELEOP_ACTION_KEY] = info[TELEOP_ACTION_KEY]
-
-        if DISCRETE_PENALTY_KEY in info:
-            complementary_data[DISCRETE_PENALTY_KEY] = info[DISCRETE_PENALTY_KEY]
-
+    def info(self, info: dict) -> dict:
         if "is_intervention" in info:
-            info[TeleopEvents.IS_INTERVENTION] = info["is_intervention"]
-
-        transition[TransitionKey.INFO] = info
-        transition[TransitionKey.COMPLEMENTARY_DATA] = complementary_data
-
-        return transition
+            _set_event(info, TeleopEvents.IS_INTERVENTION, info["is_intervention"])
+        return info
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
@@ -347,9 +343,42 @@ class GymHILAdapterProcessorStep(ProcessorStep):
         return features
 
 
+@ProcessorStepRegistry.register("gym_hil_teleop_data_adapter")
+class GymHILTeleopDataAdapterStep(ComplementaryDataProcessorStep):
+    """Copy the `gym-hil` `teleop_action` and `discrete_penalty` from `info` to complementary data."""
+
+    def complementary_data(self, complementary_data: dict) -> dict:
+        info = self.transition.get(TransitionKey.INFO) or {}
+
+        if TELEOP_ACTION_KEY in info:
+            complementary_data[TELEOP_ACTION_KEY] = info[TELEOP_ACTION_KEY]
+
+        if DISCRETE_PENALTY_KEY in info:
+            complementary_data[DISCRETE_PENALTY_KEY] = info[DISCRETE_PENALTY_KEY]
+
+        return complementary_data
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        return features
+
+
+@ProcessorStepRegistry.register("gym_hil_adapter_processor")
+class GymHILAdapterProcessorStep(ProcessorStep):
+    """Removed: split into `GymHILInfoAdapterStep` and `GymHILTeleopDataAdapterStep`."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        raise RuntimeError(
+            "GymHILAdapterProcessorStep was removed: use GymHILInfoAdapterStep() followed by "
+            "GymHILTeleopDataAdapterStep(). In a saved pipeline, replace 'gym_hil_adapter_processor' with "
+            "'gym_hil_info_adapter' and 'gym_hil_teleop_data_adapter'."
+        )
+
+
 @dataclass
 @ProcessorStepRegistry.register("gripper_penalty_processor")
-class GripperPenaltyProcessorStep(ProcessorStep):
+class GripperPenaltyProcessorStep(ComplementaryDataProcessorStep):
     """
     Applies a small per-transition cost on the discrete gripper action.
 
@@ -370,31 +399,34 @@ class GripperPenaltyProcessorStep(ProcessorStep):
     open_threshold: float = 0.1
     closed_threshold: float = 0.9
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    def complementary_data(self, complementary_data: dict) -> dict:
         """
         Calculates the gripper penalty and adds it to the complementary data.
 
         Args:
-            transition: The incoming environment transition.
+            complementary_data: The incoming complementary data dictionary.
 
         Returns:
-            The modified transition with the penalty added to complementary data.
+            The complementary data with the penalty added under the
+            `discrete_penalty` key.
         """
-        new_transition = transition.copy()
-        action = new_transition.get(TransitionKey.ACTION)
-        complementary_data = new_transition.get(TransitionKey.COMPLEMENTARY_DATA, {})
+        action = self.transition.get(TransitionKey.ACTION)
 
         raw_joint_positions = complementary_data.get("raw_joint_positions")
         if raw_joint_positions is None:
-            return new_transition
+            return complementary_data
 
         current_gripper_pos = raw_joint_positions.get(f"{GRIPPER_KEY}.pos", None)
         if current_gripper_pos is None:
-            return new_transition
+            return complementary_data
 
         # During reset, the transition may not carry any action yet.
         if action is None:
-            return new_transition
+            return complementary_data
+        if isinstance(action, dict):
+            raise ValueError(
+                f"GripperPenaltyProcessorStep expects a tensor or array action, got {type(action)}"
+            )
 
         # Gripper action is expected as the last action dimension.
         gripper_action = action[-1].item()
@@ -414,12 +446,8 @@ class GripperPenaltyProcessorStep(ProcessorStep):
 
         gripper_penalty = self.penalty * int(gripper_penalty_bool)
 
-        # Update complementary data with penalty info
-        new_complementary_data = dict(complementary_data)
-        new_complementary_data[DISCRETE_PENALTY_KEY] = gripper_penalty
-        new_transition[TransitionKey.COMPLEMENTARY_DATA] = new_complementary_data
-
-        return new_transition
+        complementary_data[DISCRETE_PENALTY_KEY] = gripper_penalty
+        return complementary_data
 
     def get_config(self) -> dict[str, Any]:
         """
@@ -435,10 +463,6 @@ class GripperPenaltyProcessorStep(ProcessorStep):
             "open_threshold": self.open_threshold,
             "closed_threshold": self.closed_threshold,
         }
-
-    def reset(self) -> None:
-        """Resets the processor's internal state."""
-        pass
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
@@ -477,17 +501,21 @@ class InterventionActionProcessorStep(ProcessorStep):
             reward, and termination status.
         """
         action = transition.get(TransitionKey.ACTION)
-        if not isinstance(action, PolicyAction):
+        if not isinstance(action, torch.Tensor):
             raise ValueError(f"Action should be a PolicyAction type got {type(action)}")
 
         # Get intervention signals from complementary data
-        info = transition.get(TransitionKey.INFO, {})
-        complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA, {})
+        info = transition.get(TransitionKey.INFO)
+        if info is None:
+            info = {}
+        complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA)
+        if complementary_data is None:
+            complementary_data = {}
         teleop_action = complementary_data.get(TELEOP_ACTION_KEY, {})
-        is_intervention = info.get(TeleopEvents.IS_INTERVENTION, False)
-        terminate_episode = info.get(TeleopEvents.TERMINATE_EPISODE, False)
-        success = info.get(TeleopEvents.SUCCESS, False)
-        rerecord_episode = info.get(TeleopEvents.RERECORD_EPISODE, False)
+        is_intervention = _get_event(info, TeleopEvents.IS_INTERVENTION, False)
+        terminate_episode = _get_event(info, TeleopEvents.TERMINATE_EPISODE, False)
+        success = _get_event(info, TeleopEvents.SUCCESS, False)
+        rerecord_episode = _get_event(info, TeleopEvents.RERECORD_EPISODE, False)
 
         new_transition = transition.copy()
 
@@ -517,14 +545,18 @@ class InterventionActionProcessorStep(ProcessorStep):
         new_transition[TransitionKey.REWARD] = float(success)
 
         # Update info with intervention metadata
-        info = new_transition.get(TransitionKey.INFO, {})
-        info[TeleopEvents.IS_INTERVENTION] = is_intervention
-        info[TeleopEvents.RERECORD_EPISODE] = rerecord_episode
-        info[TeleopEvents.SUCCESS] = success
+        info = new_transition.get(TransitionKey.INFO)
+        if info is None:
+            info = {}
+        _set_event(info, TeleopEvents.IS_INTERVENTION, is_intervention)
+        _set_event(info, TeleopEvents.RERECORD_EPISODE, rerecord_episode)
+        _set_event(info, TeleopEvents.SUCCESS, success)
         new_transition[TransitionKey.INFO] = info
 
         # Update complementary data with teleop action
-        complementary_data = new_transition.get(TransitionKey.COMPLEMENTARY_DATA, {})
+        complementary_data = new_transition.get(TransitionKey.COMPLEMENTARY_DATA)
+        if complementary_data is None:
+            complementary_data = {}
         complementary_data[TELEOP_ACTION_KEY] = new_transition.get(TransitionKey.ACTION)
         new_transition[TransitionKey.COMPLEMENTARY_DATA] = complementary_data
 
@@ -563,6 +595,7 @@ class RewardClassifierProcessorStep(ProcessorStep):
         success_threshold: The probability threshold to consider a prediction as successful.
         success_reward: The reward value to assign on success.
         terminate_on_success: If True, terminates the episode upon successful classification.
+        trust_remote_code: Caller consent to execute custom classifier encoder code.
         reward_classifier: The loaded classifier model instance.
     """
 
@@ -573,13 +606,16 @@ class RewardClassifierProcessorStep(ProcessorStep):
     terminate_on_success: bool = True
 
     reward_classifier: Any = None
+    trust_remote_code: bool = False
 
     def __post_init__(self):
         """Initializes the reward classifier model after the dataclass is created."""
         if self.pretrained_path is not None:
-            from lerobot.rewards.classifier.modeling_classifier import Classifier
+            from lerobot.rewards import Classifier
 
-            self.reward_classifier = Classifier.from_pretrained(self.pretrained_path)
+            self.reward_classifier = Classifier.from_pretrained(
+                self.pretrained_path, trust_remote_code=self.trust_remote_code
+            )
             self.reward_classifier.to(self.device)
             self.reward_classifier.eval()
 
@@ -626,7 +662,9 @@ class RewardClassifierProcessorStep(ProcessorStep):
         new_transition[TransitionKey.DONE] = terminated
 
         # Update info with classifier frequency
-        info = new_transition.get(TransitionKey.INFO, {})
+        info = new_transition.get(TransitionKey.INFO)
+        if info is None:
+            info = {}
         info["reward_classifier_frequency"] = classifier_frequency
         new_transition[TransitionKey.INFO] = info
 

@@ -17,6 +17,7 @@
 import json
 import logging
 from functools import cached_property
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -25,6 +26,12 @@ from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 from lerobot.utils.errors import DeviceNotConnectedError
+from lerobot.utils.import_utils import _zmq_available, require_package
+
+if TYPE_CHECKING or _zmq_available:
+    import zmq
+else:
+    zmq = None
 
 from ..robot import Robot
 from .config_lekiwi import LeKiwiClientConfig
@@ -33,10 +40,10 @@ from .config_lekiwi import LeKiwiClientConfig
 class LeKiwiClient(Robot):
     config_class = LeKiwiClientConfig
     name = "lekiwi_client"
+    arm_action_prefix = "arm_"
 
-    def __init__(self, config: LeKiwiClientConfig):
-        import zmq
-
+    def __init__(self, config: LeKiwiClientConfig) -> None:
+        require_package("pyzmq", extra="lekiwi", import_name="zmq")
         self._zmq = zmq
         super().__init__(config)
         self.config = config
@@ -54,29 +61,19 @@ class LeKiwiClient(Robot):
         self.port_zmq_cmd = config.port_zmq_cmd
         self.port_zmq_observations = config.port_zmq_observations
 
-        self.teleop_keys = config.teleop_keys
-
         self.polling_timeout_ms = config.polling_timeout_ms
         self.connect_timeout_s = config.connect_timeout_s
 
-        self.zmq_context = None
-        self.zmq_cmd_socket = None
-        self.zmq_observation_socket = None
+        self.zmq_context: zmq.Context | None = None
+        self.zmq_cmd_socket: zmq.Socket | None = None
+        self.zmq_observation_socket: zmq.Socket | None = None
 
-        self.last_frames = {}
+        self.last_frames: dict[str, np.ndarray] = {}
 
-        self.last_remote_state = {}
-
-        # Define three speed levels and a current index
-        self.speed_levels = [
-            {"xy": 0.1, "theta": 30},  # slow
-            {"xy": 0.2, "theta": 60},  # medium
-            {"xy": 0.3, "theta": 90},  # fast
-        ]
-        self.speed_index = 0  # Start at slow
+        self.last_remote_state: RobotObservation = {}
 
         self._is_connected = False
-        self.logs = {}
+        self.logs: dict[str, float] = {}
 
     @cached_property
     def _state_ft(self) -> dict[str, type]:
@@ -100,7 +97,7 @@ class LeKiwiClient(Robot):
         return tuple(self._state_ft.keys())
 
     @cached_property
-    def _cameras_ft(self) -> dict[str, tuple[int, int, int]]:
+    def _cameras_ft(self) -> dict[str, tuple]:
         return {name: (cfg.height, cfg.width, 3) for name, cfg in self.config.cameras.items()}
 
     @cached_property
@@ -117,7 +114,8 @@ class LeKiwiClient(Robot):
 
     @property
     def is_calibrated(self) -> bool:
-        pass
+        # Calibration lives on the host; the client has nothing to calibrate.
+        return True
 
     @check_if_already_connected
     def connect(self) -> None:
@@ -150,6 +148,9 @@ class LeKiwiClient(Robot):
 
     def _poll_and_get_latest_message(self) -> list[bytes] | None:
         """Polls the ZMQ socket for a limited time and returns the latest message's frames."""
+        if self.zmq_observation_socket is None:
+            raise DeviceNotConnectedError(f"{self} observation socket is not initialized")
+
         zmq = self._zmq
         poller = zmq.Poller()
         poller.register(self.zmq_observation_socket, zmq.POLLIN)
@@ -275,39 +276,7 @@ class LeKiwiClient(Robot):
 
         return obs_dict
 
-    def _from_keyboard_to_base_action(self, pressed_keys: np.ndarray):
-        # Speed control
-        if self.teleop_keys["speed_up"] in pressed_keys:
-            self.speed_index = min(self.speed_index + 1, 2)
-        if self.teleop_keys["speed_down"] in pressed_keys:
-            self.speed_index = max(self.speed_index - 1, 0)
-        speed_setting = self.speed_levels[self.speed_index]
-        xy_speed = speed_setting["xy"]  # e.g. 0.1, 0.25, or 0.4
-        theta_speed = speed_setting["theta"]  # e.g. 30, 60, or 90
-
-        x_cmd = 0.0  # m/s forward/backward
-        y_cmd = 0.0  # m/s lateral
-        theta_cmd = 0.0  # deg/s rotation
-
-        if self.teleop_keys["forward"] in pressed_keys:
-            x_cmd += xy_speed
-        if self.teleop_keys["backward"] in pressed_keys:
-            x_cmd -= xy_speed
-        if self.teleop_keys["left"] in pressed_keys:
-            y_cmd += xy_speed
-        if self.teleop_keys["right"] in pressed_keys:
-            y_cmd -= xy_speed
-        if self.teleop_keys["rotate_left"] in pressed_keys:
-            theta_cmd += theta_speed
-        if self.teleop_keys["rotate_right"] in pressed_keys:
-            theta_cmd -= theta_speed
-        return {
-            "x.vel": x_cmd,
-            "y.vel": y_cmd,
-            "theta.vel": theta_cmd,
-        }
-
-    def configure(self):
+    def configure(self) -> None:
         pass
 
     @check_if_not_connected
@@ -327,6 +296,8 @@ class LeKiwiClient(Robot):
         # scalars; json.dumps only serializes Python primitives, so coerce each value to a
         # plain float before sending.
         action = {key: float(value) for key, value in action.items()}
+        if self.zmq_cmd_socket is None:
+            raise DeviceNotConnectedError(f"{self} command socket is not initialized")
         self.zmq_cmd_socket.send_string(json.dumps(action))  # action is in motor space
 
         # TODO(Steven): Remove the np conversion when it is possible to record a non-numpy array value
@@ -337,9 +308,11 @@ class LeKiwiClient(Robot):
         return action_sent
 
     @check_if_not_connected
-    def disconnect(self):
+    def disconnect(self) -> None:
         """Cleans ZMQ comms"""
 
+        if self.zmq_observation_socket is None or self.zmq_cmd_socket is None or self.zmq_context is None:
+            raise DeviceNotConnectedError(f"{self} ZMQ sockets are not initialized")
         self.zmq_observation_socket.close()
         self.zmq_cmd_socket.close()
         self.zmq_context.term()
