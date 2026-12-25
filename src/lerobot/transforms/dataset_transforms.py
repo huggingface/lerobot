@@ -29,8 +29,12 @@ import torchvision.transforms.v2.functional as F  # noqa: N812
 from torchvision.transforms import InterpolationMode
 
 from lerobot.utils.constants import (
+    DEFAULT_DEPTH_UNIT,
     DEFAULT_FEATURES,
+    DEPTH_METER_UNIT,
+    DEPTH_MILLIMETER_UNIT,
     IMAGENET_STATS,
+    MM_PER_METRE,
     PAD_PREFIX_RE,
     PAD_TIME,
     TASK,
@@ -335,6 +339,38 @@ class ResizeImagesTransform(DatasetTransform):
             shape = (shape[0], *self.size) if channels_first else (*self.size, shape[2])
             features[key] = {**features[key], "shape": shape}
         return features, stats
+
+
+@DatasetTransform.register_subclass("convert_depth_unit")
+@dataclass
+class ConvertDepthUnitTransform(DatasetTransform):
+    """Convert depth cameras and their statistics to metres (``"m"``) or millimetres (``"mm"``)."""
+
+    keys: list[str]
+    to_unit: str
+
+    def __post_init__(self) -> None:
+        if self.to_unit not in (DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT):
+            raise ValueError(
+                f"to_unit must be {DEPTH_METER_UNIT!r} or {DEPTH_MILLIMETER_UNIT!r}, got {self.to_unit!r}."
+            )
+
+    def _convert(self, depth: torch.Tensor) -> torch.Tensor:
+        return depth * MM_PER_METRE if self.to_unit == DEPTH_MILLIMETER_UNIT else depth / MM_PER_METRE
+
+    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
+        return {**item, **{key: self._convert(item[key]) for key in self.keys}}
+
+    def transform_schema(
+        self, features: dict[str, dict], stats: dict[str, dict]
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        features = dict(features)
+        for key in self.keys:
+            info = features[key].get("info") or {}
+            if (info.get("depth_unit") or DEFAULT_DEPTH_UNIT) == self.to_unit:
+                raise ValueError(f"{key!r} is already in {self.to_unit!r}.")
+            features[key] = {**features[key], "info": {**info, "depth_unit": self.to_unit}}
+        return features, map_stats(stats, self.keys, self._convert)
 
 
 @DatasetTransform.register_subclass("use_imagenet_stats")

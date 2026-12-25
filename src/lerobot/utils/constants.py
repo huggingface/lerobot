@@ -121,6 +121,12 @@ DEFAULT_FEATURES = {
     "task_index": {"dtype": "int64", "shape": (1,), "names": None},
 }
 
+# Physical units of depth maps, stored as `depth_unit` in the info of a depth feature
+DEPTH_METER_UNIT = "m"
+DEPTH_MILLIMETER_UNIT = "mm"
+DEFAULT_DEPTH_UNIT = DEPTH_MILLIMETER_UNIT
+MM_PER_METRE = 1000.0
+
 # ImageNet normalization constants
 IMAGENET_STATS = {
     "mean": [[[0.485]], [[0.456]], [[0.406]]],  # (c,1,1)

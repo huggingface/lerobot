@@ -16,6 +16,8 @@
 Public API for lerobot configuration types and base config classes.
 """
 
+from lerobot.utils.constants import DEFAULT_DEPTH_UNIT, DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT
+
 from . import parser  # registers the draccus codec of torch.dtype
 from .dataset import DatasetRecordConfig
 from .default import DatasetConfig, EvalConfig, JobConfig, PeftConfig, TrackioConfig
@@ -35,11 +37,8 @@ from .video import (
     DEFAULT_DEPTH_MIN,
     DEFAULT_DEPTH_PIX_FMT,
     DEFAULT_DEPTH_SHIFT,
-    DEFAULT_DEPTH_UNIT,
     DEFAULT_DEPTH_USE_LOG,
     DEPTH_ENCODER_INFO_FIELD_NAMES,
-    DEPTH_METER_UNIT,
-    DEPTH_MILLIMETER_UNIT,
     DEPTH_QMAX,
     VALID_VIDEO_CODECS,
     VIDEO_ENCODER_INFO_KEYS,

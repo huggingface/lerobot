@@ -180,23 +180,29 @@ lerobot-record \
 
 Depth features are flagged with `"is_depth_map": true` in `meta/info.json`, and their quantizer settings (`video.depth_min`, `video.depth_max`, `video.shift`, `video.use_log`) are persisted — which is what lets depth be **dequantized back to physical units** on load.
 
-### Output unit at load time
+### Unit at load time
 
-`depth_encoder` is a **record-time** concern. The unit that depth maps are dequantized to on _load_ (e.g. during training) is set separately by the read-time flag `--dataset.depth_output_unit`:
+`depth_encoder` is a **record-time** concern. A dataset returns depth maps in the unit they were recorded in, stored as `depth_unit` in `meta/info.json` (`"m"` or `"mm"`), so that they match its statistics. To use another unit, convert the depth maps and their statistics with the `convert_depth_unit` dataset transform. It fails for a camera that is already in that unit:
 
 ```bash
 lerobot-train \
     --dataset.repo_id=<my_username>/<my_dataset_name> \
-    --dataset.depth_output_unit=m \
+    --dataset.transforms='[{"type": "convert_depth_unit", "keys": ["observation.images.depth"], "to_unit": "mm"}, {"type": "use_imagenet_stats"}]' \
     --policy.type=act
 ```
 
-| Parameter           | Type  | Default | Description                                                                                  |
-| ------------------- | ----- | ------- | -------------------------------------------------------------------------------------------- |
-| `depth_output_unit` | `str` | `"mm"`  | Physical unit depth maps are dequantized to on load: `"mm"` (millimetres) or `"m"` (metres). |
+The list replaces the default, so it repeats `use_imagenet_stats` for the RGB cameras of ACT. In Python:
+
+```python
+from lerobot.datasets import LeRobotDataset
+from lerobot.transforms import ConvertDepthUnitTransform, DatasetTransformPipeline
+
+to_millimetres = ConvertDepthUnitTransform(keys=["observation.images.depth"], to_unit="mm")
+dataset = LeRobotDataset(repo_id, transforms=DatasetTransformPipeline([to_millimetres]))
+```
 
 > [!TIP]
-> This is purely a decode-time presentation choice — it does **not** alter the stored video or its metadata, so the same dataset can be read as `mm` or `m` without re-encoding. It has no effect on datasets without depth cameras.
+> This does **not** alter the stored video or its metadata, so the same dataset can be read as `mm` or `m` without re-encoding.
 
 ---
 
