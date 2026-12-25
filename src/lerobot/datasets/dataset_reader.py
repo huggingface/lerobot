@@ -38,7 +38,6 @@ from .io_utils import (
 )
 from .utils import delta_window, resolve_episode_indices, shift_timestamps, task_name
 from .video_utils import (
-    apply_rgb_transforms,
     convert_image_depth_units,
     decode_video_frames,
     depth_encoder_configs,
@@ -98,16 +97,6 @@ class BaseDatasetReader(ABC):
     def __len__(self) -> int:
         return self.num_frames
 
-    def set_image_transforms(self, image_transforms: Callable | None) -> None:
-        """Replace the transform applied to visual observations."""
-        if image_transforms is not None and not callable(image_transforms):
-            raise TypeError("image_transforms must be callable or None.")
-        self._image_transforms = image_transforms
-
-    def clear_image_transforms(self) -> None:
-        """Remove the transform applied to visual observations."""
-        self._image_transforms = None
-
 
 class DatasetReader(BaseDatasetReader):
     """Default reader serving the parquet/mp4 storage format.
@@ -123,11 +112,11 @@ class DatasetReader(BaseDatasetReader):
         tolerance_s: float,
         video_backend: str,
         delta_timestamps: dict[str, list[float]] | None,
-        image_transforms: Callable | None,
+        *,
         return_uint8: bool = False,
         depth_output_unit: str = DEFAULT_DEPTH_UNIT,
     ):
-        """Initialize the reader with metadata, filtering, and transform config.
+        """Initialize the reader with metadata, episode selection, and decoding options.
 
         The HF dataset is not loaded here — call :meth:`try_load` or
         :meth:`load_and_activate` afterward.
@@ -141,8 +130,6 @@ class DatasetReader(BaseDatasetReader):
             video_backend: Video decoding backend identifier.
             delta_timestamps: Optional dict mapping feature keys to lists of
                 relative timestamp offsets for temporal context windows.
-            image_transforms: Optional torchvision v2 transform applied to
-                visual features.
             return_uint8: If True, return RGB video frames as raw uint8 tensors
                 instead of normalized float32.
             depth_output_unit: Physical unit depth maps are dequantized to
@@ -153,7 +140,6 @@ class DatasetReader(BaseDatasetReader):
         self.episodes = resolve_episode_indices(episodes, meta.total_episodes)
         self._tolerance_s = tolerance_s
         self._video_backend = video_backend
-        self.set_image_transforms(image_transforms)
         self._return_uint8 = return_uint8
         self._depth_output_unit = depth_output_unit
 
@@ -525,7 +511,6 @@ class DatasetReader(BaseDatasetReader):
                 item.update(self._query_videos(query_ts, ep_idx))
 
         for item in items:
-            apply_rgb_transforms(item, self._image_transforms, self._meta.camera_keys, self._meta.depth_keys)
             convert_image_depth_units(item, self._image_depth_units, self._depth_output_unit)
             item["task"] = task_name(self._meta.tasks, item["task_index"])
 

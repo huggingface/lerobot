@@ -443,6 +443,31 @@ def test_set_image_transforms_applies_transparently(image_dataset):
     assert dataset[0]["image"].shape == torch.Size(DUMMY_CHW)
 
 
+def test_image_transforms_run_once_on_rgb_after_recording(tmp_path, empty_lerobot_dataset_factory):
+    """`create` and `resume` skip `__init__` and build the reader on the first read."""
+    names = ["height", "width", "channels"]
+    features = {
+        "rgb": {"dtype": "image", "shape": (4, 4, 3), "names": names},
+        "depth": {"dtype": "image", "shape": (4, 4, 1), "names": names, "info": {"is_depth_map": True}},
+    }
+    created = empty_lerobot_dataset_factory(root=tmp_path / "test", features=features, use_videos=False)
+    for resume in (False, True):
+        dataset = LeRobotDataset.resume(created.repo_id, root=created.root) if resume else created
+        dataset.set_image_transforms(lambda image: image * 0.5)
+        dataset.add_frame(
+            {
+                "rgb": np.full((4, 4, 3), 100, dtype=np.uint8),
+                "depth": np.full((4, 4, 1), 1000, dtype=np.uint16),
+                "task": "Dummy task",
+            }
+        )
+        dataset.save_episode()
+        dataset.finalize()
+
+        torch.testing.assert_close(dataset[0]["rgb"], torch.full((3, 4, 4), 50 / 255))
+        assert (dataset[0]["depth"] == 1000).all()
+
+
 def test_set_image_transforms_supports_lerobot_image_transforms(image_dataset):
     dataset = image_dataset
     dataset.add_frame({"image": np.random.rand(*DUMMY_CHW), "task": "Dummy task"})

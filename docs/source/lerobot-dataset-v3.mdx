@@ -594,11 +594,15 @@ A backend is a module exposing two names:
 - `DATASET_READER` — a class implementing
   [`BaseDatasetReader`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/datasets/dataset_reader.py),
   constructed with the keyword arguments `meta`, `root`, `episodes`, `delta_timestamps`,
-  `image_transforms`, `tolerance_s`, `revision`, `return_uint8`, `depth_output_unit` and `token`.
+  `tolerance_s`, `revision`, `return_uint8`, `depth_output_unit` and `token`.
   It must also accept `video_decoder_cache_size` when the caller sets it, and `storage_options`
   when the caller supplies a nonempty dictionary of connection settings (such as credentials or
   an endpoint).
   It must be picklable, so `DataLoader` workers can reopen their own connections.
+  Readers return unaugmented images. `LeRobotDataset` applies `image_transforms` in its transform
+  pipeline. If a reader constructor explicitly declares `image_transforms`, it receives `None`.
+  Call `set_image_transforms()` and `clear_image_transforms()` on `LeRobotDataset`.
+  `BaseDatasetReader` no longer provides these methods.
 - `localize_root(repo_id, root, revision, token=..., force_cache_sync=..., storage_options=...)` — materializes
   `meta/` locally for an object-store root and returns the directory holding it. Raise
   `FileNotFoundError` if the root is not yours, or `ImportError` if your optional dependencies

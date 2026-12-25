@@ -323,7 +323,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 "Buckets, use repo_type='bucket' with dataset.streaming=true."
             )
 
-        self.image_transforms = image_transforms
+        self.set_image_transforms(image_transforms)
         self.reader: BaseDatasetReader | None
         self.writer: DatasetWriter | None
         if self.meta.storage_format != DEFAULT_STORAGE_FORMAT:
@@ -333,7 +333,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 "root": self._storage_root or root,
                 "episodes": episodes,
                 "delta_timestamps": delta_timestamps,
-                "image_transforms": image_transforms,
                 "tolerance_s": tolerance_s,
                 "return_uint8": return_uint8,
                 "depth_output_unit": depth_output_unit,
@@ -365,7 +364,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
             tolerance_s=tolerance_s,
             video_backend=self._video_backend,
             delta_timestamps=delta_timestamps,
-            image_transforms=image_transforms,
             return_uint8=return_uint8,
             depth_output_unit=depth_output_unit,
         )
@@ -381,7 +379,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         # Detect write-mode params for backward compatibility
         _has_write_params = streaming_encoding or batch_encoding_size != 1
         if _has_write_params:
-            if self.transforms.steps:
+            if transforms is not None and transforms.steps:
                 raise ValueError("`transforms` are only supported when reading a dataset.")
 
             import warnings
@@ -455,7 +453,6 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 tolerance_s=self.tolerance_s,
                 video_backend=self._video_backend,
                 delta_timestamps=self.delta_timestamps,
-                image_transforms=self.image_transforms,
                 return_uint8=self._return_uint8,
                 depth_output_unit=self._depth_output_unit,
             )
@@ -643,7 +640,11 @@ class LeRobotDataset(torch.utils.data.Dataset):
         return self.transforms(self._ensure_reader().get_item(idx))
 
     def __getitems__(self, indices: list[int]) -> list[dict]:
-        return [self.transforms(item) for item in self._ensure_reader().get_items(list(indices))]
+        items = self._ensure_reader().get_items(list(indices))
+        # Replace one item at a time, so that the batch is not in memory twice.
+        for i, item in enumerate(items):
+            items[i] = self.transforms(item)
+        return items
 
     def select_columns(self, column_names: str | list[str]):
         """Select specific columns from the underlying dataset.
@@ -674,14 +675,15 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
     def set_image_transforms(self, image_transforms: Callable | None) -> None:
         """Replace the transform applied to visual observations."""
-        self._ensure_reader().set_image_transforms(image_transforms)
+        if image_transforms is not None and not callable(image_transforms):
+            raise TypeError("image_transforms must be callable or None.")
+        rgb_keys = [key for key in self.meta.camera_keys if key not in self.meta.depth_keys]
+        self.transforms = self.transforms.with_image_transforms(image_transforms, rgb_keys)
         self.image_transforms = image_transforms
 
     def clear_image_transforms(self) -> None:
         """Remove the transform applied to visual observations."""
-        if self.reader is not None:
-            self.reader.set_image_transforms(None)
-        self.image_transforms = None
+        self.set_image_transforms(None)
 
     # ── Hub methods (stay on facade) ──────────────────────────────────
 
