@@ -180,7 +180,7 @@ def test_rotation_keeps_bytes_until_last_decode(
     monkeypatch.setattr(ds, "_episode_frame_count", lambda ep: 1)
     monkeypatch.setattr(ds, "_make_video_cache", lambda *args: cache)
     monkeypatch.setattr(ds, "_load_episode_dataset", lambda *args: None)
-    monkeypatch.setattr(ds, "_apply_image_transforms", lambda item: None)
+    monkeypatch.setattr(ds, "_apply_transforms", lambda item: item)
     first_decoding = threading.Event()
     finish_first = threading.Event()
     admission_attempted = threading.Event()

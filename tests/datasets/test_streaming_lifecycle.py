@@ -44,7 +44,7 @@ def bare_dataset() -> StreamingLeRobotDataset:
     dataset._make_video_cache = lambda *args: None
     dataset._load_episode_dataset = lambda *args: None
     dataset._make_episode_item = lambda data, ep, frame, **kwargs: {"index": ep * 6 + frame}
-    dataset._apply_image_transforms = lambda item: None
+    dataset._apply_transforms = lambda item: item
     dataset.set_epoch(0)
     return dataset
 

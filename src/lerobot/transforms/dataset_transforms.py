@@ -338,8 +338,20 @@ class DatasetTransformPipeline:
     def __init__(self, steps: Sequence[DatasetTransform] = ()):
         self.steps = list(steps)
 
-    def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
-        """Transform a sample of a dataset."""
+    def __call__(
+        self,
+        item: dict[str, Any],
+        *,
+        image_transforms: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        rgb_keys: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Transform a sample of a dataset.
+
+        ``image_transforms`` is the image augmentation of that dataset. Unlike a step it may be random. It is
+        called once per camera in ``rgb_keys``, before the steps, so the frames of a time window share one call.
+        """
+        if image_transforms is not None:
+            item = {**item, **{key: image_transforms(item[key]) for key in rgb_keys}}
         if not self.steps:
             return item
         # Datasets return features of shape (1,) without that dimension. The steps get it back, because they

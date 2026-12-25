@@ -594,6 +594,8 @@ A backend is a module exposing two names:
   [`BaseDatasetReader`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/datasets/dataset_reader.py),
   constructed with the keyword arguments `meta`, `root`, `episodes`, `delta_timestamps`,
   `image_transforms`, `tolerance_s`, `revision`, `return_uint8`, `depth_output_unit` and `token`.
+  `image_transforms` is kept for compatibility and is always `None`. Return the images without
+  augmentation: `LeRobotDataset` applies the image transforms to them.
   It must also accept `video_decoder_cache_size` when the caller sets it, and `storage_options`
   when the caller supplies a nonempty dictionary of connection settings (such as credentials or
   an endpoint).

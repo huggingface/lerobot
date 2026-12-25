@@ -356,6 +356,15 @@ def test_concat_vectors_handles_time_windowed_scalars_and_stats() -> None:
         _bind([ConcatVectorsTransform(keys=[OBS_STATE], output_key=ACTION)], features)
 
 
+def test_shared_pipeline_applies_the_image_transforms_of_each_dataset() -> None:
+    pipeline = DatasetTransformPipeline()
+    item = {"rgb": torch.full((3, 2, 2), 100.0), "depth": torch.full((1, 2, 2), 100.0)}
+
+    out = pipeline(item, image_transforms=lambda image: image * 0.5, rgb_keys=["rgb"])
+    assert (out["rgb"] == 50).all() and (out["depth"] == 100).all()
+    assert (pipeline(item, rgb_keys=["rgb"])["rgb"] == 100).all()
+
+
 @pytest.mark.parametrize("window", [(), (1,), (4,)])
 def test_pipeline_restores_the_dimension_of_scalars_for_the_steps(window: tuple[int, ...]) -> None:
     item = {"j0": torch.rand(window), "j1": torch.rand(window)}

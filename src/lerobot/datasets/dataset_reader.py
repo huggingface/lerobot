@@ -123,7 +123,7 @@ class DatasetReader(BaseDatasetReader):
         tolerance_s: float,
         video_backend: str,
         delta_timestamps: dict[str, list[float]] | None,
-        image_transforms: Callable | None,
+        image_transforms: Callable | None = None,
         return_uint8: bool = False,
         depth_output_unit: str = DEFAULT_DEPTH_UNIT,
     ):

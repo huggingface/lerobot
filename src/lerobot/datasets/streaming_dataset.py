@@ -59,7 +59,6 @@ from .utils import (
     task_name,
 )
 from .video_utils import (
-    apply_rgb_transforms,
     convert_image_depth_units,
     decode_video_frames_pyav,
     depth_encoder_configs,
@@ -614,11 +613,9 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                     episode_index,
                     frame_index,
                     video_cache=video_cache,
-                    apply_transforms=not transform_on_consumer,
                 )
-                if not transform_on_consumer:
-                    item = self.transforms(item)
-                return item
+                # In a DataLoader worker this runs on the decode thread, in parallel with decoding.
+                return item if transform_on_consumer else self._apply_transforms(item)
 
             def update_frontier() -> None:
                 """Release drained episodes and schedule newly admitted or prefetched episodes."""
@@ -680,8 +677,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                     continue
                 item = decoded_futures.popleft().result()
                 if transform_on_consumer:
-                    self._apply_image_transforms(item)
-                    item = self.transforms(item)
+                    item = self._apply_transforms(item)
                 self._state_offset += 1
                 yield item
             self._active_epoch = epoch + 1 if self.shuffle else 0
@@ -907,7 +903,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         frame_index: int,
         *,
         video_cache: EpisodeByteCache | None,
-        apply_transforms: bool = True,
     ) -> dict[str, Any]:
         """Assemble an anchor's temporal windows, padding masks and decoded camera frames."""
         episode_length = len(episode_data.dataset)
@@ -950,9 +945,6 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                     )
                 item[video_key] = frames.squeeze(0)
 
-        # In a DataLoader worker this runs on the decode thread, in parallel with decoding.
-        if apply_transforms:
-            self._apply_image_transforms(item)
         convert_image_depth_units(item, self._image_depth_units, self._depth_output_unit)
         item["task"] = self._task_names[episode_data.row_int("task_index", frame_index, item)]
         if episode_data.row_int("episode_index", frame_index, item) != episode_index:
@@ -973,9 +965,15 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         """Task strings by ``task_index``: one list lookup in place of a pandas row lookup per sample."""
         return [task_name(self.meta.tasks, index) for index in range(len(self.meta.tasks))]
 
-    def _apply_image_transforms(self, item: dict[str, Any]) -> None:
-        """Transform RGB images in place, leaving physical depth values unchanged."""
-        apply_rgb_transforms(item, self.image_transforms, self.meta.camera_keys, self.meta.depth_keys)
+    @cached_property
+    def _rgb_keys(self) -> list[str]:
+        """Stored cameras that image transforms apply to. Depth maps hold physical values."""
+        depth_keys = self.meta.depth_keys
+        return [key for key in self.meta.camera_keys if key not in depth_keys]
+
+    def _apply_transforms(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Apply the image transforms of this dataset, then the steps of its pipeline."""
+        return self.transforms(item, image_transforms=self.image_transforms, rgb_keys=self._rgb_keys)
 
     def state_dict(self) -> dict[str, int]:
         """Return the iterator's current rank-local position.

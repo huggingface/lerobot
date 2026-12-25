@@ -50,7 +50,9 @@ DATASET_PLUGIN_PREFIX = "lerobot_dataset_"
 # ``depth_output_unit`` and ``token``, plus ``video_decoder_cache_size`` when
 # the caller sets it) and a ``localize_root`` hook for object-store roots.
 # Non-empty ``storage_options`` are forwarded to both the reader and the hook
-# when supplied by the caller.
+# when supplied by the caller. ``image_transforms`` is kept for compatibility
+# and is always ``None``: ``LeRobotDataset`` applies the image transforms to the
+# images that the reader returns.
 _DATASET_READER_MODULES: dict[str, str] = {}
 _AMBIGUOUS_READER_PROVIDERS: dict[str, list[str]] = {}
 _DISCOVERY_LOCK = threading.RLock()

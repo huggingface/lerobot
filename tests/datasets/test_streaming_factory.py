@@ -48,6 +48,7 @@ class _FillValueImageTransform:
         self.fill_value = fill_value
 
     def __call__(self, img: torch.Tensor) -> torch.Tensor:
+        assert img.min() < img.max(), "image transforms ran twice on this image"
         if img.dtype == torch.uint8:
             return torch.full_like(img, int(round(self.fill_value * 255)))
         return torch.full_like(img, self.fill_value)
