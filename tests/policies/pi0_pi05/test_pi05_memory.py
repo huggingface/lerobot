@@ -312,19 +312,6 @@ def test_proprioceptive_history_adds_one_masked_token_per_frame():
     torch.testing.assert_close(padding[:, 2:5], state_masks)
 
 
-def test_pi05_base_checkpoint_keeps_fresh_proprio_memory_projection():
-    policy = PI05Policy.__new__(PI05Policy)
-    nn.Module.__init__(policy)
-    policy.config = SimpleNamespace(use_proprioceptive_memory=True)
-    policy.model = nn.Module()
-    policy.model.proprio_history_proj = nn.Linear(4, 8)
-
-    state_dict = policy._prepare_pretrained_state_dict({})
-
-    assert "model.proprio_history_proj.weight" in state_dict
-    assert "model.proprio_history_proj.bias" in state_dict
-
-
 def _make_inference_memory_policy() -> PI05Policy:
     policy = PI05Policy.__new__(PI05Policy)
     nn.Module.__init__(policy)

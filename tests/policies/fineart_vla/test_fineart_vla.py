@@ -331,6 +331,23 @@ def test_forward_matches_pi05_when_language_losses_are_off():
         torch.cuda.empty_cache()
 
 
+def test_pi05_base_checkpoint_keeps_fresh_proprio_memory_projection():
+    policy = FineARTVLAPolicy.__new__(FineARTVLAPolicy)
+    torch.nn.Module.__init__(policy)
+    policy.config = None
+    policy.model = torch.nn.Module()
+    policy.model.proprio_history_proj = None
+    assert policy._convert_openpi_state_dict({}) == {}
+    policy.model.proprio_history_proj = torch.nn.Linear(4, 8)
+    learned = torch.zeros(8)
+
+    state_dict = policy._convert_openpi_state_dict({"proprio_history_proj.bias": learned})
+
+    fresh = policy.model.proprio_history_proj.weight
+    expected = {"model.proprio_history_proj.weight": fresh, "model.proprio_history_proj.bias": learned}
+    torch.testing.assert_close(dict(state_dict), expected)
+
+
 class _TinyPolicy(torch.nn.Module):
     """Stand-in exposing the hooks FineART-VLA's loader calls, without the 3B backbone."""
 
