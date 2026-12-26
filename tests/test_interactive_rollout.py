@@ -1850,6 +1850,75 @@ def test_vlm_planner_reuses_recipe_and_validates_explicit_constraints():
             planner(obs, PolicyQuery(QueryKind.VQA, "what is visible?"), "x")
 
 
+@pytest.mark.parametrize("kind", [QueryKind.VQA, QueryKind.NEXT_SUBTASK])
+@pytest.mark.parametrize("with_history", [False, True])
+@pytest.mark.parametrize(
+    "obs",
+    [
+        pytest.param({}, id="empty"),
+        pytest.param({"wrist": np.ones((2, 2, 3), dtype=np.uint8)}, id="other-camera"),
+        pytest.param({"front": None}, id="no-frame"),
+        pytest.param({"front": np.zeros((2, 2), dtype=np.uint8)}, id="two-dimensional"),
+        pytest.param({"front": np.zeros((0, 2, 3), dtype=np.uint8)}, id="empty-frame"),
+        pytest.param({"front": np.zeros((2, 2, 5), dtype=np.uint8)}, id="unsupported-channels"),
+    ],
+)
+def test_vlm_planner_requires_current_camera_image(kind: QueryKind, with_history: bool, obs: dict):
+    client = MagicMock()
+    client.generate_json.return_value = [{"answer": "a cup", "instruction": "pick up the cup"}]
+    planner = VlmPlanner(PlannerConfig(model_id="test", camera_key="front"), "test_robot", client=client)
+    past = {"front": np.zeros((2, 2, 3), dtype=np.uint8)}
+    history = ((past, "reach for the cup"),) if with_history else ()
+    query = PolicyQuery(kind, "check the table", history=history)
+
+    with pytest.raises(ValueError, match="front"):
+        planner(obs, query, "reach for the cup")
+    client.generate_json.assert_not_called()
+
+
+def test_vlm_planner_rejected_camera_frame_preserves_assessments():
+    client = MagicMock()
+    client.generate_json.side_effect = [
+        [{"instruction": "reach", "scene": "cup on table"}],
+        [{"instruction": "grasp", "scene": "gripper above cup"}],
+    ]
+    config = PlannerConfig(model_id="test", camera_key="front", history=2)
+    planner = VlmPlanner(config, "test_robot", client=client)
+    first = {"front": np.zeros((2, 2, 3), dtype=np.uint8)}
+    second = {"front": np.ones((2, 2, 3), dtype=np.uint8)}
+    history = ((first, "reach"), (second, "grasp"))
+    planner(first, PolicyQuery(QueryKind.NEXT_SUBTASK, "tidy"), "tidy")
+    planner(second, PolicyQuery(QueryKind.NEXT_SUBTASK, "tidy", history=history[:1]), "reach")
+
+    # Rejecting a shorter window must not evict a valid assessment before a retry.
+    with pytest.raises(ValueError, match="front"):
+        planner({}, PolicyQuery(QueryKind.NEXT_SUBTASK, "tidy", history=history[1:]), "grasp")
+    assert client.generate_json.call_count == 2
+    retry = PolicyQuery(QueryKind.NEXT_SUBTASK, "tidy", history=history)
+    assert planner.recent_assessments(retry) == ["scene: cup on table", "scene: gripper above cup"]
+
+
+def test_vlm_planner_allows_missing_camera_in_history():
+    client = MagicMock()
+    client.generate_json.return_value = [{"instruction": "pick up the cup"}]
+    planner = VlmPlanner(PlannerConfig(model_id="test", camera_key="front"), "test_robot", client=client)
+    wrist = np.ones((2, 2, 3), dtype=np.uint8)
+    query = PolicyQuery(QueryKind.NEXT_SUBTASK, "tidy", history=(({"wrist": wrist}, "reach for the cup"),))
+    obs = {"wrist": wrist, "front": np.zeros((2, 2, 3), dtype=np.uint8)}
+
+    assert planner(obs, query, "reach for the cup").text == "pick up the cup"
+    content = client.generate_json.call_args.args[0][0][-1]["content"]
+    assert [part["image"].getpixel((0, 0)) for part in content if part["type"] == "image"] == [(0, 0, 0)]
+
+
+def test_vlm_planner_allows_text_only_without_camera_key():
+    client = MagicMock()
+    client.generate_json.return_value = [{"answer": "no image"}]
+    planner = VlmPlanner(PlannerConfig(model_id="test"), "test_robot", client=client)
+
+    assert planner({}, PolicyQuery(QueryKind.VQA, "what is visible?"), "tidy").text == "no image"
+
+
 @pytest.mark.parametrize("history_size", [0, 2])
 def test_external_planner_history_tracks_applied_commands_and_images(history_size):
     from collections import deque
