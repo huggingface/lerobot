@@ -33,7 +33,6 @@ from lerobot.configs import FeatureType, PreTrainedConfig
 from lerobot.lerobot_types import PolicyOutput
 from lerobot.optim import OptimizerParams
 from lerobot.utils.constants import ACTION
-from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.feature_spec import FeatureSpec
 from lerobot.utils.hub import HubMixin
 from lerobot.utils.import_utils import _peft_available, require_package
@@ -328,20 +327,21 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
     ) -> T:
         """Load a checkpoint, checking keys after all shards and load-state hooks have run.
 
-        The default streams one shard at a time. Custom loaders can inspect the whole
+        The default reads one shard at a time, on the CPU. Custom loaders can inspect the whole
         checkpoint through its keys, shapes and tensors without creating a temporary file.
+        `map_location` is the policy's device, for loaders that place the tensors themselves.
         """
-        device = resolve_safetensors_device(map_location)
+        # Read on the CPU: on a GPU, the whole file would sit beside the parameters it is copied into.
         if len(checkpoint.files) == 1:
             missing_keys, unexpected_keys = load_model_as_safetensor(
-                model, str(checkpoint.files[0]), strict=strict, device=device
+                model, str(checkpoint.files[0]), strict=strict, device="cpu"
             )
         else:
             expected = set(model.state_dict())
             missing = set(expected)
             unexpected: set[str] = set()
             for file in checkpoint.files:
-                state = load_file(str(file), device=device)
+                state = load_file(str(file))
                 result = model.load_state_dict(state, strict=False)
                 missing.intersection_update(result.missing_keys)
                 unexpected.update(result.unexpected_keys)

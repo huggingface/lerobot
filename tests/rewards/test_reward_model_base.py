@@ -396,6 +396,16 @@ def test_reward_model_from_pretrained_applies_config_overrides(tmp_path: Path) -
     assert loaded.training is False
 
 
+def test_reward_model_from_pretrained_reads_on_the_cpu(tmp_path: Path) -> None:
+    config = _DummyHubRewardConfig(device="cpu")
+    _DummyHubReward(config).save_pretrained(tmp_path)
+    config.device = "meta"  # no file can be read on it
+
+    loaded = _DummyHubReward.from_pretrained(tmp_path, config=config)
+
+    assert loaded.bias.is_meta
+
+
 # ---------------------------------------------------------------------------
 # TrainPipelineConfig — reward model training path
 # ---------------------------------------------------------------------------

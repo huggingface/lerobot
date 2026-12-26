@@ -245,3 +245,15 @@ def test_cosmos3_save_and_load(case, tmp_path):
     torch.manual_seed(1)
     loaded_action = loaded_postprocessor(loaded_policy.select_action(loaded_preprocessor(observation)))
     torch.testing.assert_close(loaded_action, action, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("case", CASES[:1])
+def test_cosmos3_without_its_action_modules_is_read_on_the_cpu(case, tmp_path):
+    policy, _, _ = make_policy_and_processors(case)
+    policy.save_pretrained(tmp_path)
+    policy.config.load_action_modules = False
+    policy.config.device = "meta"  # no file can be read on it
+
+    loaded_policy = type(policy).from_pretrained(tmp_path, config=policy.config)
+
+    assert next(loaded_policy.parameters()).is_meta
