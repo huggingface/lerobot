@@ -577,7 +577,7 @@ def test_cached_inference_paths_support_fullgraph_compile():
 class CoreWithFrozenComponents(FakeFastWAMCore):
     """Fake core mirroring the real one: frozen VAE / text encoder held as
     *unregistered* attributes (via `object.__setattr__`) so they are excluded from
-    `state_dict()` and the saved checkpoint, but still moved by the `_apply` override."""
+    `state_dict()` and the saved checkpoint."""
 
     def __init__(self):
         super().__init__()
@@ -585,12 +585,6 @@ class CoreWithFrozenComponents(FakeFastWAMCore):
         object.__setattr__(self, "text_encoder", nn.Linear(2, 2))
         self.vae.requires_grad_(False)
         self.text_encoder.requires_grad_(False)
-
-    def _apply(self, fn, *args, **kwargs):
-        super()._apply(fn, *args, **kwargs)
-        self.vae._apply(fn)
-        self.text_encoder._apply(fn)
-        return self
 
 
 @pytest.mark.parametrize(
@@ -701,7 +695,7 @@ def test_save_pretrained_excludes_frozen_components(monkeypatch, tmp_path):
     assert not any(key.startswith("model.text_encoder.") for key in keys)
 
 
-def test_frozen_components_excluded_from_params_but_follow_device_moves(monkeypatch):
+def test_frozen_components_excluded_from_params(monkeypatch):
     cfg = FastWAMConfig(
         action_dim=3,
         proprio_dim=2,
@@ -719,13 +713,6 @@ def test_frozen_components_excluded_from_params_but_follow_device_moves(monkeypa
     assert not any(k.startswith("model.vae.") or k.startswith("model.text_encoder.") for k in sd)
     param_names = [n for n, _ in policy.named_parameters()]
     assert not any("vae" in n or "text_encoder" in n for n in param_names)
-
-    # ...but the `_apply` override still carries them through `.to()` (dtype stands in
-    # for device on a CPU box), so they never strand off the rest of the model.
-    policy.to(torch.float64)
-    assert policy.model.dit.weight.dtype == torch.float64  # registered
-    assert policy.model.vae.weight.dtype == torch.float64  # unregistered, moved via _apply
-    assert policy.model.text_encoder.weight.dtype == torch.float64
 
 
 def test_pretrained_config_round_trips_fastwam_features(tmp_path):

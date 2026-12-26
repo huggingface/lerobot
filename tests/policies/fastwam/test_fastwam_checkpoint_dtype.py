@@ -170,6 +170,30 @@ def test_public_dtype_train_infer_and_checkpoint(offline_components, tmp_path, f
     assert loaded.config.dtype == dtype
 
 
+def test_the_recorded_device_and_dtype_follow_the_model(offline_components):
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32))
+    core = policy.model
+    # Stand-ins for the frozen VAE and text encoder, which the core moves itself. Meta stands in for a GPU.
+    object.__setattr__(core, "vae", nn.Linear(2, 2))
+    object.__setattr__(core, "text_encoder", nn.Linear(2, 2))
+    for device, dtype, move in (
+        ("meta", torch.float32, lambda: policy.to("meta")),
+        ("meta", torch.bfloat16, policy.bfloat16),
+        ("cpu", torch.bfloat16, lambda: policy.to_empty(device="cpu")),
+    ):
+        move()
+        for tensor in (core.vae.weight, core.text_encoder.weight, core.proprio_encoder.weight):
+            assert (tensor.device, tensor.dtype) == (torch.device(device), dtype)
+        assert (core.device, core.torch_dtype) == (torch.device(device), dtype)
+    # FSDP2 CPU offload puts the weights back on the CPU whenever the model moves.
+    core.mot._apply = lambda fn, recurse=True: core.mot
+    # `text_encoder_device` keeps the text encoder where it is.
+    core._text_encoder_device = torch.device("cpu")
+    policy.to("meta")
+    assert core.device == torch.device("meta")
+    assert core.text_encoder.weight.device == torch.device("cpu")
+
+
 def test_cli_backbone_conversion_loads_weights_and_trains(offline_components, tmp_path, monkeypatch):
     torch.manual_seed(7)
     original = FastWAMPolicy(tiny_config(dtype=torch.float32))

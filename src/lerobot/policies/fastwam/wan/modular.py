@@ -1246,6 +1246,9 @@ class FastWAM(torch.nn.Module):
         # encoder here so they follow the rest of the model onto the right device,
         # while staying out of `state_dict()` / `parameters()`.
         super()._apply(fn, *args, **kwargs)
+        # Not read from the weights: FSDP2 CPU offload keeps them on the CPU.
+        moved = fn(torch.empty(0, device=self.device, dtype=self.torch_dtype))
+        self.device, self.torch_dtype = moved.device, moved.dtype
         self.vae._apply(fn)
         # A pinned text encoder (e.g. on CPU) must NOT follow device moves — leave it put.
         if self.text_encoder is not None and self._text_encoder_device is None:
