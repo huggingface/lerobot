@@ -84,3 +84,23 @@ def test_handlers_reject_output_inside_hub_cache(
         handler(EditDatasetConfig(operation=operation, repo_id=repo_id, new_root=str(output_root)))
 
     assert not output_root.exists()
+
+
+@pytest.mark.parametrize(("handler", "operation"), HANDLERS)
+def test_handlers_reject_output_containing_hub_cache(
+    tmp_path, monkeypatch, lerobot_dataset_factory, handler, operation
+):
+    repo_id = "user/hub_dataset"
+    hub_cache, snapshot_root = _make_snapshot_dataset(
+        tmp_path, lerobot_dataset_factory, repo_id, total_episodes=1
+    )
+
+    monkeypatch.setattr(lerobot_edit_dataset, "HF_LEROBOT_HOME", tmp_path / "lerobot_home")
+    monkeypatch.setattr(lerobot_edit_dataset, "HF_LEROBOT_HUB_CACHE", hub_cache)
+
+    output_root = hub_cache.parent
+    with pytest.raises(ValueError, match="Hub cache"):
+        handler(EditDatasetConfig(operation=operation, repo_id=repo_id, new_root=str(output_root)))
+
+    assert snapshot_root.is_dir()
+    assert (snapshot_root / "meta" / "info.json").is_file()

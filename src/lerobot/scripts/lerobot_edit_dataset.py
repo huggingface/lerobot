@@ -398,13 +398,14 @@ def _is_in_place(input_path: Path, output_path: Path) -> bool:
 
 
 def _validate_output_outside_hub_cache(output_path: Path) -> None:
-    """Refuse to write an edited dataset inside the Hub cache, where snapshots must stay untouched."""
+    """Refuse to write an edited dataset inside or above the Hub cache, where snapshots must stay untouched."""
     output_path = output_path.resolve()
     hub_cache = HF_LEROBOT_HUB_CACHE.resolve()
-    if output_path.is_relative_to(hub_cache):
+    if output_path.is_relative_to(hub_cache) or hub_cache.is_relative_to(output_path):
         raise ValueError(
-            f"Refusing to write edited dataset to {output_path} inside the Hugging Face Hub cache "
-            f"({hub_cache}). Use --new_root or --new_repo_id to write to a local path outside the cache."
+            f"Refusing to write edited dataset to {output_path}: it is inside or contains the "
+            f"Hugging Face Hub cache ({hub_cache}). Use --new_root or --new_repo_id to write to a "
+            "local path outside the cache."
         )
 
 
