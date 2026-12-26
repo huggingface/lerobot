@@ -574,6 +574,38 @@ def test_cached_inference_paths_support_fullgraph_compile():
     torch.testing.assert_close(output, expected)
 
 
+def test_inference_reads_the_cameras_and_the_state_of_the_config(monkeypatch):
+    class RecordingCore(FakeFastWAMCore):
+        def infer_action(self, **kwargs):
+            self.inputs = kwargs
+            return super().infer_action(**kwargs)
+
+    monkeypatch.setattr(FastWAMPolicy, "_build_core_model", lambda self, config: RecordingCore())
+    camera = PolicyFeature(type=FeatureType.VISUAL, shape=(3, 16, 16))
+    cameras = {"observation.images.wrist": 0.75, "observation.images.top": 0.25}
+    config = FastWAMConfig(
+        action_dim=3,
+        proprio_dim=None,
+        image_size=(16, 32),
+        input_features=dict.fromkeys(cameras, camera),
+        base_model_id=None,
+    )
+    policy = FastWAMPolicy(config)
+    # A robot always sends its state, and can have a camera that the policy does not use.
+    batch = {name: torch.full((1, 3, 48, 64), color) for name, color in cameras.items()}
+    batch |= {"observation.images.side": torch.ones(1, 3, 48, 64), OBS_STATE: torch.ones(1, 6), "task": "go"}
+
+    policy.predict_action_chunk(batch)
+
+    # The cameras side by side, sorted by name.
+    image = torch.cat([torch.full((1, 3, 16, 16), color) for color in (0.25, 0.75)], dim=-1)
+    torch.testing.assert_close(policy.model.inputs["input_image"], image)
+    assert policy.model.inputs["proprio"] is None
+    del batch["observation.images.wrist"]
+    with pytest.raises(KeyError, match=r"lacks \['observation.images.wrist'\]"):
+        policy.predict_action_chunk(batch)
+
+
 class CoreWithFrozenComponents(FakeFastWAMCore):
     """Fake core mirroring the real one: frozen VAE / text encoder held as
     *unregistered* attributes (via `object.__setattr__`) so they are excluded from

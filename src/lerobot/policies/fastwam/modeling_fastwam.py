@@ -491,11 +491,12 @@ def _scalar(value: Any) -> Any:
 
 
 def _batch_to_infer_kwargs(batch: dict[str, Tensor], config: FastWAMConfig) -> dict[str, Any]:
+    state = None if config.proprio_dim is None else batch.get(OBS_STATE)
     return {
         "prompt": _prompt_from_batch(batch=batch, config=config),
         "input_image": _input_image_from_batch(batch, config),
         "action_horizon": config.action_horizon,
-        "proprio": batch.get("proprio", batch.get(OBS_STATE)),
+        "proprio": batch.get("proprio", state),
         "context": batch.get("context"),
         "context_mask": batch.get("context_mask"),
         "negative_prompt": batch.get("negative_prompt", config.negative_prompt),
@@ -582,9 +583,12 @@ def _resize_frames(frames: Tensor, size: tuple[int, int]) -> Tensor:
 
 
 def _stack_video_from_images(batch: dict[str, Tensor], config: FastWAMConfig) -> Tensor:
-    image_keys = sorted(k for k in batch if k.startswith("observation.images."))
-    if not image_keys:
-        raise KeyError("FastWAM batch must contain `video` or `observation.images.*` keys.")
+    image_keys = sorted(config.image_features)
+    missing = [key for key in image_keys if key not in batch]
+    if missing:
+        raise KeyError(
+            f"FastWAM batch must contain `video` or the cameras of the config, lacks {missing} (check --rename_map)."
+        )
     per_cam = (int(config.image_size[0]), int(config.image_size[1]) // len(image_keys))
     images = [_resize_frames(batch[key], per_cam) for key in image_keys]
     # Cameras concatenate along width (last dim) in both the single-frame and temporal case.

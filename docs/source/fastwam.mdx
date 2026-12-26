@@ -112,6 +112,8 @@ lerobot-rollout \
 
 `policy.image_size` is the size of the concatenated FastWAM image tensor as `(height, width)`. Each configured image feature must have shape `(3, height, camera_width)`, and all camera widths must sum to the configured width.
 
+FastWAM reads these cameras by name and ignores others. If your cameras have other names, map them with [`--rename_map`](./rename_map).
+
 ### Action Chunking
 
 `policy.action_horizon` controls the number of future actions supervised during training and predicted during inference. `policy.n_action_steps` controls how many actions are consumed before the policy predicts a fresh chunk. `policy.n_action_steps` must be less than or equal to `policy.action_horizon`.
