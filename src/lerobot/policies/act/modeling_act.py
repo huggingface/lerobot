@@ -34,10 +34,10 @@ from torch import Tensor, nn
 from torchvision.models._utils import IntermediateLayerGetter
 from torchvision.ops.misc import FrozenBatchNorm2d
 
-from lerobot.policies.checkpoint import SafetensorsCheckpoint
-from lerobot.policies.common.checkpoint import building_on_meta
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_IMAGES, OBS_STATE
 
+from ..checkpoint import SafetensorsCheckpoint
+from ..common.checkpoint import building_on_meta
 from ..pretrained import PreTrainedPolicy
 from .configuration_act import ACTConfig
 
@@ -340,10 +340,14 @@ class ACT(nn.Module):
             num_input_token_encoder = 1 + config.chunk_size
             if self.config.robot_state_feature:
                 num_input_token_encoder += 1
-            self.register_buffer(
-                "vae_encoder_pos_enc",
-                create_sinusoidal_pos_embedding(num_input_token_encoder, config.dim_model).unsqueeze(0),
-            )
+            # NumPy ignores the meta device. A complete checkpoint supplies this persistent buffer.
+            if building_on_meta():
+                positions = torch.empty(
+                    num_input_token_encoder, config.dim_model, dtype=torch.float32, device="meta"
+                )
+            else:
+                positions = create_sinusoidal_pos_embedding(num_input_token_encoder, config.dim_model)
+            self.register_buffer("vae_encoder_pos_enc", positions.unsqueeze(0))
 
         # Backbone for image feature extraction.
         if self.config.image_features:

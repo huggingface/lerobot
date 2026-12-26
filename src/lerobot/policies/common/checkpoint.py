@@ -16,19 +16,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from contextvars import ContextVar
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
 import torch
-from torch import Tensor
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.policies.utils import log_model_loading_keys, rename_legacy_vision_model_keys
+
+from ..utils import log_model_loading_keys, rename_legacy_vision_model_keys
 
 if TYPE_CHECKING:
-    from lerobot.policies.pretrained import PreTrainedPolicy
+    from ..checkpoint import SafetensorsCheckpoint
+    from ..pretrained import PreTrainedPolicy
 
 _meta_initialization: ContextVar[bool] = ContextVar("policy_meta_initialization", default=False)
 
@@ -38,79 +38,57 @@ def building_on_meta() -> bool:
     return _meta_initialization.get()
 
 
-@contextmanager
-def init_on_meta() -> Iterator[None]:
-    """Construct empty tensors without replacing process-wide initialization functions."""
-    token = _meta_initialization.set(True)
-    try:
-        with torch.device("meta"):
-            yield
-    finally:
-        _meta_initialization.reset(token)
-
-
 def load_complete_checkpoint[P: PreTrainedPolicy](
     policy_cls: type[P],
     config: PreTrainedConfig,
-    checkpoint: Callable[[], dict[str, Tensor] | None],
+    checkpoint: SafetensorsCheckpoint,
+    /,
     *,
     strict: bool = True,
     **kwargs: Any,
 ) -> P | None:
-    """Restore complete weights, or keep regular construction for an unsupported/partial checkpoint.
-
-    Each class opts in in its own body: its constructor must not read parameter values or retain
-    parameter references, and must skip device moves while `building_on_meta()` is true.
-    Configuration-derived tensors not stored in the checkpoint must be built on a real device.
-    Subclasses retain regular construction unless they explicitly make the same promise.
-    """
-    if not vars(policy_cls).get("_supports_meta_load", False):
-        return None
+    """Try empty construction for an opted-in policy. Read errors must propagate."""
+    token = _meta_initialization.set(True)
     try:
-        with init_on_meta():
+        with torch.device("meta"):
             model = policy_cls(config, **kwargs)
     except NotImplementedError:
         return None
-    state = checkpoint()  # Read failures propagate instead of returning an uninitialized policy.
+    finally:
+        _meta_initialization.reset(token)
+
+    state = policy_cls._read_native_meta_checkpoint(checkpoint)
     if state is None:
         return None
     rename_legacy_vision_model_keys(model, state, "")
     targets = model.state_dict(keep_vars=True)
-    meta_buffers = {
-        name: buffer for name, buffer in model.named_buffers(remove_duplicate=False) if buffer.is_meta
-    }
-    tensors = [parameter for _, parameter in model.named_parameters(remove_duplicate=False)]
-    tensors.extend(meta_buffers.values())
-    # Persistent buffers can receive their values from the checkpoint. Other
-    # buffers need to be rebuilt by the policy before restoring weights.
-    if len({id(tensor) for tensor in tensors}) != len(tensors) or any(
-        targets.get(name) is not buffer for name, buffer in meta_buffers.items()
+    # Assignment would untie aliases or leave unsaved meta buffers uninitialized.
+    seen: set[int] = set()
+    for name, tensor in chain(
+        model.named_parameters(remove_duplicate=False), model.named_buffers(remove_duplicate=False)
     ):
-        return None
+        if id(tensor) in seen or (tensor.is_meta and targets.get(name) is not tensor):
+            return None
+        seen.add(id(tensor))
+
     missing = targets.keys() - state.keys()
     unexpected = sorted(state.keys() - targets.keys())
-    # Let the native loader report incomplete checkpoints, including missing shards.
     if strict and missing:
         return None
     present = targets.keys() & state.keys()
-    if any(state[name].shape != targets[name].shape for name in present) or (
-        strict and (missing or unexpected)
-    ):
-        # Let PyTorch report invalid weights before allocating a real policy. If its
-        # compatibility rules accept the state, use ordinary construction and copying.
+    if (strict and unexpected) or any(state[k].shape != targets[k].shape for k in present):
+        # Report invalid weights before building a real model or fetching backbone weights.
         model.load_state_dict(state, strict=strict, assign=True)
         return None
     if missing or any(state[name].is_meta for name in present):
         return None
-    restored = {}
-    for name, target in targets.items():
-        # Retain constructor-selected dtypes and independent destinations. Copy one tensor
-        # on CPU before moving it, avoiding private copies of mapped file pages on transfer.
-        restored[name] = (
-            state[name]
-            .to(dtype=target.dtype, memory_format=torch.contiguous_format, copy=True)
-            .to(config.device)
-        )
+    # Cast into independent CPU storage before the device transfer.
+    restored = {
+        name: state[name]
+        .to(dtype=target.dtype, memory_format=torch.contiguous_format, copy=True)
+        .to(config.device)
+        for name, target in targets.items()
+    }
     model.load_state_dict(restored, assign=True)
     model.to(config.device)
     log_model_loading_keys([], unexpected)
