@@ -64,7 +64,7 @@ class CameraCaptureThread:
     def stop(self):
         """Stop the capture thread."""
         self.running = False
-        if self.thread:
+        if self.thread is not None and self.thread.is_alive():
             self.thread.join(timeout=1.0)
 
     def _capture_loop(self):
@@ -123,9 +123,21 @@ class ImageServer:
 
         logger.info(f"ImageServer running on port {port}")
 
-    def run(self):
+    def run(self) -> None:
+        """Stream camera frames and release resources even if startup is interrupted."""
+        try:
+            self._capture_and_publish()
+        finally:
+            for capture_thread in self.capture_threads.values():
+                capture_thread.stop()
+            for cam in self.cameras.values():
+                cam.disconnect()
+            self.socket.close()
+            self.context.term()
+
+    def _capture_and_publish(self) -> None:
         frame_count = 0
-        frame_times = deque(maxlen=60)
+        frame_times: deque[float] = deque(maxlen=60)
         last_published_ts: dict[str, float] = {}
 
         # Start all capture threads
@@ -144,7 +156,7 @@ class ImageServer:
                 t0 = time.time()
 
                 # Build message
-                message = {"timestamps": {}, "images": {}}
+                message: dict[str, dict[str, str | float]] = {"timestamps": {}, "images": {}}
                 for name, capture_thread in self.capture_threads.items():
                     encoded, timestamp = capture_thread.get_latest()
                     if encoded is not None and timestamp > last_published_ts.get(name, 0.0):
@@ -168,13 +180,6 @@ class ImageServer:
 
         except KeyboardInterrupt:
             pass
-        finally:
-            for capture_thread in self.capture_threads.values():
-                capture_thread.stop()
-            for cam in self.cameras.values():
-                cam.disconnect()
-            self.socket.close()
-            self.context.term()
 
 
 if __name__ == "__main__":
