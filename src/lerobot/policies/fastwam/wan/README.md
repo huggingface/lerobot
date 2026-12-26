@@ -25,6 +25,8 @@ UMT5 text encoder, and tokenizer are no longer vendored - they come from
 
 ## FastWAM's own code
 
+- `Float32Linear` in `model.py` runs Wan's time embedding and head in float32 also
+  without autocast, as on the CPU.
 - `video_dit.py` builds on `model` (`sinusoidal_embedding_1d`, `rope_params`,
   `rope_apply`, …) and computes attention with SDPA (`fastwam_masked_attention`). Its
   `WanContinuousFlowMatchScheduler` uses `get_sampling_sigmas` for Wan-compatible
