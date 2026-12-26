@@ -17,6 +17,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import Barrier
 
 import pytest
 import torch
@@ -239,17 +240,39 @@ def test_partial_and_unexpected_keys_keep_native_semantics(config, checkpoint):
     assert_same_state(restore(config, path, strict=False), restore(config, path, strict=False, regular=True))
 
 
-def test_concurrent_good_and_malformed_checkpoints(config, checkpoint):
+@pytest.mark.parametrize("malformed", [False, True])
+def test_concurrent_restores(config, checkpoint, monkeypatch, malformed):
     path, original = checkpoint
-    corrupt = path / "corrupt"
-    corrupt.mkdir()
-    (corrupt / "model.safetensors").write_bytes(b"invalid safetensors")
+    other = path
+    if malformed:
+        other = path / "corrupt"
+        other.mkdir()
+        (other / "model.safetensors").write_bytes(b"invalid safetensors")
+    barrier = Barrier(2, timeout=30)
+    constructor = FineARTVLAPolicy.__init__
+    default_dtype = torch.get_default_dtype()
+    init_weights = PreTrainedModel.init_weights
+
+    def build(self, *args, **kwargs):
+        assert building_on_meta()
+        barrier.wait()
+        assert PreTrainedModel.init_weights is init_weights
+        constructor(self, *args, **kwargs)
+
+    monkeypatch.setattr(FineARTVLAPolicy, "__init__", build)
     with ThreadPoolExecutor(2) as pool:
-        failed = pool.submit(FineARTVLAPolicy.from_pretrained, corrupt, config=deepcopy(config))
-        good = pool.submit(FineARTVLAPolicy.from_pretrained, path, config=deepcopy(config))
-        with pytest.raises(SafetensorError):
-            failed.result()
-        assert_same_state(good.result(), original)
+        first = pool.submit(FineARTVLAPolicy.from_pretrained, other, config=deepcopy(config))
+        second = pool.submit(FineARTVLAPolicy.from_pretrained, path, config=deepcopy(config))
+        if malformed:
+            with pytest.raises(SafetensorError):
+                first.result()
+        else:
+            assert_same_state(first.result(), original)
+            with torch.no_grad():
+                next(first.result().parameters()).add_(1)
+        assert_same_state(second.result(), original)
+    assert torch.get_default_dtype() == default_dtype
+    assert PreTrainedModel.init_weights is init_weights
     assert not building_on_meta()
 
 
@@ -312,6 +335,18 @@ def test_liger_patches_only_during_regular_construction(config, checkpoint, monk
     )
     assert not restore(config, path).training
     assert builds == [False]
+
+
+def test_previously_enabled_liger_keeps_regular_loader(config, checkpoint, monkeypatch):
+    path, original = checkpoint
+    assert not config.use_liger_kernels
+    monkeypatch.setattr("lerobot.policies.fineart_vla.modeling_fineart_vla._HF_KERNELS_ENABLED", True)
+
+    def unexpected_meta_restore(self):
+        pytest.fail("Liger patches remain active after the first policy enables them")
+
+    monkeypatch.setattr(FineARTVLAPolicy, "_materialize_meta_buffers", unexpected_meta_restore)
+    assert_same_state(restore(config, path), original)
 
 
 def test_unsupported_buffer_layout_uses_regular_loader(config, checkpoint, monkeypatch):

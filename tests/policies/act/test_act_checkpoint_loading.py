@@ -2,7 +2,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
-from threading import Barrier
+from threading import Event
 
 import pytest
 import torch
@@ -11,9 +11,10 @@ from safetensors import SafetensorError
 from safetensors.torch import save_file
 
 from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.policies.act import modeling_act
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
-from lerobot.policies.common.checkpoint import building_on_meta, load_complete_checkpoint
+from lerobot.policies.common.checkpoint import building_on_meta
 from lerobot.utils.constants import ACTION, OBS_STATE
 from tests.utils import DEVICE
 
@@ -78,6 +79,13 @@ def test_complete_checkpoint_restores_backbone_and_ensemble(act_checkpoint, tmp_
 
     backbone_weights = torchvision.models.resnet18(weights=None).state_dict() if sharded else None
     backbone_loads = []
+    position_embedding = modeling_act.create_sinusoidal_pos_embedding
+
+    def build_positions(*args):
+        assert sharded, "Complete ACT checkpoints already contain the VAE positional embedding"
+        return position_embedding(*args)
+
+    monkeypatch.setattr(modeling_act, "create_sinusoidal_pos_embedding", build_positions)
 
     def load_backbone(*args, **kwargs):
         assert sharded, "Complete single-file ACT checkpoint loaded ImageNet weights"
@@ -105,10 +113,11 @@ def test_complete_checkpoint_restores_backbone_and_ensemble(act_checkpoint, tmp_
         torch.testing.assert_close(actual.select_action(batch), original.select_action(batch), rtol=0, atol=0)
 
 
-def test_partial_checkpoint_keeps_pretrained_backbone(act_checkpoint, tmp_path, monkeypatch):
+@pytest.mark.parametrize("missing", ["model.action_head.bias", "model.vae_encoder_pos_enc"])
+def test_partial_checkpoint_keeps_pretrained_backbone(act_checkpoint, tmp_path, monkeypatch, missing):
     config, original = act_checkpoint
     state = original.state_dict()
-    state.pop("model.action_head.bias")
+    state.pop(missing)
     save_file(state, tmp_path / "model.safetensors")
 
     imagenet = torchvision.models.resnet18(weights=None).state_dict()
@@ -126,7 +135,16 @@ def test_partial_checkpoint_keeps_pretrained_backbone(act_checkpoint, tmp_path, 
     torch.manual_seed(101)
     expected = RegularACT.from_pretrained(tmp_path, config=config, local_files_only=True)
     torch.manual_seed(101)
+    resolve = ACTPolicy._resolve_weight_files
+    calls = []
+
+    def resolve_once(*args, **kwargs):
+        calls.append(args)
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(ACTPolicy, "_resolve_weight_files", staticmethod(resolve_once))
     actual = ACTPolicy.from_pretrained(tmp_path, config=config, local_files_only=True)
+    assert len(calls) == 1
     assert builds == [False, False]
     assert_same_state(actual, expected)
 
@@ -147,7 +165,8 @@ def test_legacy_batchnorm_counter_preserves_load_warning(act_checkpoint, tmp_pat
     assert legacy_normalizer in caplog.text
 
 
-def test_meta_restore_declines_shared_parameter_and_buffer(act_checkpoint):
+@pytest.mark.parametrize("real_buffer", [False, True])
+def test_meta_restore_declines_shared_tensors(act_checkpoint, tmp_path, real_buffer):
     config, _ = act_checkpoint
 
     class AliasedACT(ACTPolicy):
@@ -155,10 +174,21 @@ def test_meta_restore_declines_shared_parameter_and_buffer(act_checkpoint):
 
         def __init__(self, config):
             super().__init__(config)
-            self.register_buffer("action_bias", self.model.action_head.bias)
+            if real_buffer:
+                self.register_buffer("scale", torch.ones(1, device="cpu"))
+                self.register_buffer("alias", self.scale)
+            else:
+                self.register_buffer("action_bias", self.model.action_head.bias)
 
+    # Keep the normal loader on CPU so a device move cannot itself break the alias.
+    config = replace(config, device="cpu")
     original = AliasedACT(config)
-    assert load_complete_checkpoint(AliasedACT, config, original.state_dict) is None
+    save_file({k: v.clone() for k, v in original.state_dict().items()}, tmp_path / "model.safetensors")
+    restored = AliasedACT.from_pretrained(tmp_path, config=config, local_files_only=True)
+    if real_buffer:
+        assert restored.scale is restored.alias
+    else:
+        assert restored.action_bias is restored.model.action_head.bias
 
 
 @pytest.mark.parametrize(
@@ -192,25 +222,83 @@ def test_parallel_restore_and_regular_construction_are_isolated(act_checkpoint, 
     (corrupt / "model.safetensors").write_bytes(b"broken safetensors")
 
     constructor = ACTPolicy.__init__
-    barrier = Barrier(3, timeout=30)
+    first_entered, second_entered = Event(), Event()
+    release_first, release_second = Event(), Event()
 
-    def build(self, *args, **kwargs):
-        barrier.wait()
+    def build(self, *args, entered=None, release=None, **kwargs):
+        if entered is not None:
+            assert building_on_meta()
+            entered.set()
+            assert release.wait(timeout=30)
         constructor(self, *args, **kwargs)
         assert next(self.parameters()).is_meta == building_on_meta()
+
+    def restore(path, entered, release):
+        return ACTPolicy.from_pretrained(
+            path, config=deepcopy(config), local_files_only=True, entered=entered, release=release
+        )
+
+    def initialized_values():
+        values = torch.full((8,), -1.0)
+        torch.nn.init.uniform_(values, 0, 1)
+        return values
 
     monkeypatch.setattr(ACTPolicy, "__init__", build)
     hooks = torch.nn.modules.module._global_parameter_registration_hooks
     before = dict(hooks)
-    with ThreadPoolExecutor(3) as pool:
-        good = pool.submit(
-            ACTPolicy.from_pretrained, tmp_path, config=deepcopy(config), local_files_only=True
-        )
-        bad = pool.submit(ACTPolicy.from_pretrained, corrupt, config=deepcopy(config), local_files_only=True)
-        regular = pool.submit(ACTPolicy, deepcopy(config))
+    with ThreadPoolExecutor(2) as pool:
+        # A enters, B enters, A exits, B exits. Global patches can leave a no-op installed.
+        try:
+            good = pool.submit(restore, tmp_path, first_entered, release_first)
+            assert first_entered.wait(timeout=30)
+            bad = pool.submit(restore, corrupt, second_entered, release_second)
+            assert second_entered.wait(timeout=30)
+            regular = ACTPolicy(deepcopy(config))
+            during = initialized_values()
+            release_first.set()
+            assert_same_state(good.result(), original.to(config.device))
+        finally:
+            release_first.set()
+            release_second.set()
         with pytest.raises(SafetensorError):
             bad.result()
-        assert_same_state(good.result(), original.to(config.device))
-        assert not any(tensor.is_meta for tensor in regular.result().parameters())
+    assert (initialized_values() >= 0).all()
+    assert (during >= 0).all()
+    assert not any(tensor.is_meta for tensor in regular.parameters())
     assert dict(hooks) == before
     assert not building_on_meta()
+
+
+def test_checkpoint_keyword_reaches_constructor(act_checkpoint, tmp_path):
+    config, original = act_checkpoint
+    save_file(original.state_dict(), tmp_path / "model.safetensors")
+
+    class CustomACT(ACTPolicy):
+        _supports_meta_load = True
+
+        def __init__(self, config, *, checkpoint):
+            assert checkpoint == "custom"
+            super().__init__(config)
+
+    restored = CustomACT.from_pretrained(tmp_path, config=config, checkpoint="custom", local_files_only=True)
+    assert_same_state(restored, original.to(config.device))
+
+
+@pytest.mark.parametrize("initial_device", [None, "cpu"])
+def test_ordinary_restore_uses_device_resolved_by_constructor(act_checkpoint, tmp_path, initial_device):
+    class DeviceSelectingPolicy(ACTPolicy):
+        def __init__(self, config, **kwargs):
+            assert not building_on_meta()
+            super().__init__(config, **kwargs)
+            config.device = "meta"
+
+        @classmethod
+        def _load_as_safetensor(cls, model, model_file, map_location, strict):
+            assert map_location == "meta"
+            return model
+
+    config, _ = act_checkpoint
+    config.device = initial_device
+    (tmp_path / "model.safetensors").touch()
+    loaded = DeviceSelectingPolicy.from_pretrained(tmp_path, config=config, local_files_only=True)
+    assert next(loaded.parameters()).is_meta

@@ -747,12 +747,12 @@ class FineARTVLAPolicy(PI05Policy):
         finalize_pi_gemma_load(self)
 
     def __init__(self, config: FineARTVLAConfig, **kwargs: Any) -> None:
-        # Patch before constructing Gemma/SigLIP layers; the operation is optional and idempotent.
+        # Liger patches persist in this process even if a later policy does not request them.
+        if building_on_meta() and (config.use_liger_kernels or _HF_KERNELS_ENABLED):
+            raise NotImplementedError(
+                "Empty FineART-VLA construction requires unpatched Transformers kernels"
+            )
         if config.use_liger_kernels:
-            if building_on_meta():
-                raise NotImplementedError(
-                    "Empty FineART-VLA construction requires unpatched Transformers kernels"
-                )
             _enable_hf_kernels()
         super().__init__(config, **kwargs)
 

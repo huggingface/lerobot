@@ -20,7 +20,7 @@ import logging
 import os
 import warnings
 from copy import copy
-from functools import cache
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, TypeVar, Unpack
 
@@ -116,7 +116,8 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
     _fsdp_forward_methods: ClassVar[tuple[str, ...]] = ("select_action", "predict_action_chunk")
     # Capability gate for the (future) activation-checkpointing wiring.
     supports_gradient_checkpointing: ClassVar[bool] = False
-    # Each concrete policy must explicitly opt in to empty checkpoint construction.
+    # Opt in per concrete class. Its constructor must tolerate meta tensors and
+    # must not keep references to parameters replaced by load_state_dict(assign=True).
     _supports_meta_load: ClassVar[bool] = False
     # Declarative context-parallel plan (diffusers `ContextParallelModelPlan` semantics:
     # module FQN -> sequence split/gather spec). Reserved for the CP engine round.
@@ -240,38 +241,33 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
             config = copy(config)
             config.trust_remote_code = trust_remote_code
 
-        model_id = str(pretrained_name_or_path)
-
-        @cache
-        def weight_files() -> list[Path]:
-            return cls._resolve_weight_files(
-                model_id,
-                revision=revision,
-                cache_dir=cache_dir,
-                force_download=force_download,
-                token=token,
-                local_files_only=local_files_only,
-            )
-
-        policy = None
-        device = config.device
-        if device is not None and vars(cls).get("_supports_meta_load", False) and len(weight_files()) == 1:
+        resolve_files = partial(
+            cls._resolve_weight_files,
+            str(pretrained_name_or_path),
+            revision=revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            token=token,
+            local_files_only=local_files_only,
+        )
+        # Check the concrete class only. Subclasses may need ordinary initialization.
+        use_meta = config.device is not None and vars(cls).get("_supports_meta_load", False)
+        files = resolve_files() if use_meta else None
+        if files is not None and len(files) == 1:
             policy = load_complete_checkpoint(
-                cls,
-                config,
-                lambda: cls._read_native_meta_checkpoint(SafetensorsCheckpoint(weight_files())),
-                strict=strict,
-                **kwargs,
+                cls, config, SafetensorsCheckpoint(files), strict=strict, **kwargs
             )
-        if policy is None:
-            instance = cls(config, **kwargs)
-            # The constructor may resolve the device for the current rank.
-            device = config.device
-            if device is None:
-                raise ValueError(f"{type(config).__name__}.device is unset; cannot load the weights")
-            policy = cls._load_weight_files(instance, weight_files(), device, strict)
-            policy.to(device)
+            if policy is not None:
+                return policy.eval()
 
+        instance = cls(config, **kwargs)
+        device = config.device
+        if device is None:
+            raise ValueError(f"{type(config).__name__}.device is unset; cannot load the weights")
+        if files is None:
+            files = resolve_files()
+        policy = cls._load_weight_files(instance, files, device, strict)
+        policy.to(device)
         policy.eval()
         return policy
 

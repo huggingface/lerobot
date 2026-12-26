@@ -20,8 +20,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F  # noqa: N812
 
-from lerobot.policies.common.checkpoint import building_on_meta
 from lerobot.utils.import_utils import _transformers_available
+
+from .common.checkpoint import building_on_meta
 
 if TYPE_CHECKING or _transformers_available:
     from transformers.cache_utils import DynamicCache
