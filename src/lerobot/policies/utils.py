@@ -25,6 +25,16 @@ from lerobot.lerobot_types import PolicyAction, RobotAction, RobotObservation
 from lerobot.utils.constants import ACTION, OBS_STR
 from lerobot.utils.feature_utils import build_dataset_frame
 
+# Before PyTorch 2.12, `torch.compiler.is_exporting()` is also true inside `torch.compile`.
+_COMPILE_LOOKS_LIKE_EXPORT = torch.__version__ < (2, 12)
+
+
+def is_exporting() -> bool:
+    """Whether `torch.export` traces the caller. Before PyTorch 2.12 it misses `strict=True`."""
+    return torch.compiler.is_exporting() and not (
+        _COMPILE_LOOKS_LIKE_EXPORT and torch.compiler.is_dynamo_compiling()
+    )
+
 
 def populate_queues(
     queues: dict[str, deque], batch: dict[str, torch.Tensor], exclude_keys: list[str] | None = None
