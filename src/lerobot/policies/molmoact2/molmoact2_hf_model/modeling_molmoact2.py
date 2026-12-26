@@ -787,6 +787,11 @@ class ActionExpert(nn.Module):
             )
         return cache
 
+    def train(self, mode: bool = True):
+        if mode:  # the modulations depend on the weights
+            self._modulation_cache_key = self._modulation_cache_value = None
+        return super().train(mode)
+
     def get_or_prepare_modulation_cache(
         self,
         timesteps: Sequence[torch.Tensor],

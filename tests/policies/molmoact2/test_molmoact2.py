@@ -2533,6 +2533,32 @@ def test_action_expert_context_uses_projected_activation_dtype():
     assert context.self_mask.dtype == torch.bfloat16
 
 
+def test_training_drops_the_cached_modulations():
+    config = hf_molmoact2_modeling.MolmoAct2ActionExpertConfig(
+        hidden_size=8, num_layers=1, num_heads=2, timestep_embed_dim=8, ffn_multiple_of=8
+    )
+    expert = ActionExpert(config, llm_dim=8, llm_kv_dim=4, llm_num_layers=1).eval()
+    timesteps = [torch.full((1,), 0.5)]
+    expert.get_or_prepare_modulation_cache(timesteps, cache_key=("key",))
+
+    expert.train()
+    with torch.no_grad():
+        for parameter in expert.time_embed.parameters():
+            parameter.add_(1)
+    expert.eval()
+
+    (cached,) = expert.get_or_prepare_modulation_cache(timesteps, cache_key=("key",))
+    (expected,) = expert.prepare_modulation_cache(timesteps)
+    assert torch.equal(cached.conditioning, expected.conditioning)
+
+
+def test_disabling_the_action_cuda_graph_drops_it():
+    manager = hf_molmoact2_modeling.ActionCudaGraphManager(None)
+    manager.action_flow_graph = object()
+    manager.set_enabled(False)
+    assert manager.action_flow_graph is None
+
+
 def test_fp32_rmsnorm_parameters_return_activation_dtype():
     action_norm = ActionExpertRMSNorm(4, elementwise_affine=True).to(torch.float32)
     text_norm = MolmoAct2RMSNorm(4).to(torch.float32)

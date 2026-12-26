@@ -189,6 +189,8 @@ class ActionCudaGraphManager:
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = bool(enabled)
+        if not enabled:  # training disables the graph, and changes the weights behind its modulations
+            self.action_flow_graph = None
 
     def can_use_action_flow(self, inputs: _ActionFlowInputs) -> bool:
         action_model = self.model
