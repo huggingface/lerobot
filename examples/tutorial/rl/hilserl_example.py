@@ -16,7 +16,7 @@ from lerobot.rl.gym_manipulator import make_robot_env
 from lerobot.robots.so_follower import SO100FollowerConfig
 from lerobot.teleoperators import TeleopEvents
 from lerobot.teleoperators.so_leader import SO100LeaderConfig
-from lerobot.utils.feature_utils import hw_to_dataset_features
+from lerobot.utils.feature_utils import dataset_to_policy_features, hw_to_dataset_features
 
 LOG_EVERY = 10
 SEND_EVERY = 10
@@ -268,8 +268,8 @@ def main():
     # Create SAC policy for action selection
     policy_cfg = GaussianActorConfig(
         device=device,
-        input_features=obs_features,
-        output_features=action_features,
+        input_features=dataset_to_policy_features(obs_features),
+        output_features=dataset_to_policy_features(action_features),
     )
 
     policy_actor = GaussianActorPolicy(policy_cfg)
@@ -279,7 +279,11 @@ def main():
     offline_dataset = LeRobotDataset(repo_id=demonstrations_repo_id)
 
     # Online buffer: initialized from scratch
-    online_replay_buffer = ReplayBuffer(device=device, state_keys=list(obs_features.keys()))
+    online_replay_buffer = ReplayBuffer(
+        capacity=policy_cfg.online_buffer_capacity,
+        device=device,
+        state_keys=list(obs_features.keys()),
+    )
     # Offline buffer: Created from dataset (pre-populated it with demonstrations)
     offline_replay_buffer = ReplayBuffer.from_lerobot_dataset(
         lerobot_dataset=offline_dataset, device=device, state_keys=list(obs_features.keys())
