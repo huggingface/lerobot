@@ -658,7 +658,9 @@ def test_dm05_tiny_real_processor_core_save_and_offline_hub_reload(monkeypatch, 
     }
     config.output_features = {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(4,))}
     config.pretrained_revision = "runtime-revision"
-    policy = DM05Policy(config)
+    # The names in the config describe the training samples. The stored ones may differ from them.
+    policy = DM05Policy(config, dataset_meta=SimpleNamespace(features={ACTION: {"names": ["stored"]}}))
+    assert config.action_feature_names == ["joint_0", "joint_1", "joint_2", "gripper"]
     checkpoint = tmp_path / "checkpoint" / "pretrained_model"
     (checkpoint.parent / "training_state").mkdir(parents=True)
 
