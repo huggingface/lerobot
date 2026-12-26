@@ -1439,27 +1439,14 @@ def test_molmoact2_rollout_generator_uses_eval_seed_per_task():
     assert torch.allclose(torch.rand(4, generator=new_task), torch.rand(4, generator=expected_new_task))
 
 
-def test_molmoact2_gripper_mask_uses_feature_names(tmp_path):
-    meta_dir = tmp_path / "meta"
-    meta_dir.mkdir()
-    (meta_dir / "info.json").write_text(
-        json.dumps(
-            {
-                "features": {
-                    ACTION: {"names": {"motors": ["x", "gripper"]}},
-                    OBS_STATE: {"names": {"motors": ["joint", "gripper"]}},
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    dataset_meta = SimpleNamespace(root=tmp_path)
+def test_molmoact2_gripper_mask_uses_feature_names():
+    names = {ACTION: {"motors": ["x", "gripper"]}, OBS_STATE: {"motors": ["joint", "gripper"]}}
     stats = {
         ACTION: {"q01": [0.0, 0.0], "q99": [10.0, 10.0]},
         OBS_STATE: {"q01": [0.0, 0.0], "q99": [10.0, 10.0]},
     }
 
-    masked_stats = _add_gripper_masks_to_stats(stats, dataset_meta, normalize_gripper=False)
+    masked_stats = _add_gripper_masks_to_stats(stats, normalize_gripper=False, dataset_feature_names=names)
 
     assert masked_stats is not None
     assert masked_stats[ACTION]["mask"] == [True, False]
@@ -1505,13 +1492,8 @@ def test_molmoact2_gripper_mask_uses_feature_names(tmp_path):
     assert torch.equal(unnormalized[TransitionKey.ACTION], torch.tensor([[5.0, -0.7]]))
 
 
-def test_molmoact2_gripper_mask_validates_dataset_stats(tmp_path):
-    meta_dir = tmp_path / "meta"
-    meta_dir.mkdir()
-    (meta_dir / "info.json").write_text(
-        json.dumps({"features": {ACTION: {"names": ["x", "gripper"]}}}),
-        encoding="utf-8",
-    )
+def test_molmoact2_gripper_mask_validates_dataset_stats():
+    names = {ACTION: ["x", "gripper"]}
     stats = {
         ACTION: {
             "min": [-0.5, -2.0],
@@ -1520,9 +1502,9 @@ def test_molmoact2_gripper_mask_validates_dataset_stats(tmp_path):
     }
 
     with pytest.raises(ValueError, match="gripper values are not under \\[-1, 1\\]"):
-        _add_gripper_masks_to_stats(stats, SimpleNamespace(root=tmp_path), normalize_gripper=False)
+        _add_gripper_masks_to_stats(stats, normalize_gripper=False, dataset_feature_names=names)
 
-    masked_stats = _add_gripper_masks_to_stats(stats, SimpleNamespace(root=tmp_path), normalize_gripper=True)
+    masked_stats = _add_gripper_masks_to_stats(stats, normalize_gripper=True, dataset_feature_names=names)
     assert masked_stats is not None
     assert masked_stats[ACTION]["mask"] == [True, True]
 
@@ -1533,7 +1515,6 @@ def test_molmoact2_gripper_mask_fails_closed_for_ambiguous_feature_names():
     with pytest.raises(ValueError, match="cannot identify the gripper dimension"):
         _add_gripper_masks_to_stats(
             stats,
-            None,
             normalize_gripper=False,
             dataset_feature_names={ACTION: ["actions"]},
         )
@@ -1719,51 +1700,24 @@ def test_molmoact2_clamp_normalized_respects_masked_gripper_dims():
         step({TransitionKey.OBSERVATION: {OBS_STATE: torch.tensor([[0.0, 1.2]])}})
 
 
-def test_molmoact2_normalize_gripper_true_keeps_all_dims_normalized(tmp_path):
-    meta_dir = tmp_path / "meta"
-    meta_dir.mkdir()
-    (meta_dir / "info.json").write_text(
-        json.dumps({"features": {ACTION: {"names": ["x", "gripper"]}}}),
-        encoding="utf-8",
-    )
+def test_molmoact2_normalize_gripper_true_keeps_all_dims_normalized():
     stats = {ACTION: {"q01": [0.0, 0.0], "q99": [10.0, 10.0]}}
 
     masked_stats = _add_gripper_masks_to_stats(
         stats,
-        SimpleNamespace(root=tmp_path),
         normalize_gripper=True,
+        dataset_feature_names={ACTION: ["x", "gripper"]},
     )
 
     assert masked_stats is not None
     assert masked_stats[ACTION]["mask"] == [True, True]
 
 
-def test_molmoact2_uses_supplied_stats_with_repo_scoped_names(tmp_path):
-    repo_root = tmp_path / "test-org" / "libero"
-    (repo_root / "meta").mkdir(parents=True)
-    (repo_root / "meta" / "info.json").write_text(
-        json.dumps({"features": {ACTION: {"names": ["x", "gripper"]}}}),
-        encoding="utf-8",
-    )
+def test_molmoact2_uses_config_feature_names():
     base_stats = {ACTION: {"q01": [0.0, 0.0], "q99": [10.0, 10.0]}}
 
     masked_stats = _add_gripper_masks_to_stats(
         base_stats,
-        SimpleNamespace(root=tmp_path, repo_id="test-org/libero"),
-        normalize_gripper=False,
-    )
-
-    assert masked_stats is not None
-    assert masked_stats[ACTION]["q01"] == [0.0, 0.0]
-    assert masked_stats[ACTION]["mask"] == [True, False]
-
-
-def test_molmoact2_uses_config_feature_names_without_dataset_meta():
-    base_stats = {ACTION: {"q01": [0.0, 0.0], "q99": [10.0, 10.0]}}
-
-    masked_stats = _add_gripper_masks_to_stats(
-        base_stats,
-        None,
         normalize_gripper=False,
         dataset_feature_names={ACTION: ["x", "gripper"]},
     )
