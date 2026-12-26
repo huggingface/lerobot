@@ -58,11 +58,8 @@ def apply_rope(x, positions, max_wavelength=10_000):
     cos = torch.cos(radians)  # .to(dtype=dtype)
 
     x1, x2 = x.split(d_half, dim=-1)
-    res = torch.empty_like(x)
-    res[..., :d_half] = x1 * cos - x2 * sin
-    res[..., d_half:] = x2 * cos + x1 * sin
-
-    return res.to(dtype)
+    # ExecuTorch with OpenVINO 2026.5 gets two slice writes here wrong (openvinotoolkit/openvino#41110).
+    return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(dtype)
 
 
 def get_intermediate_size(hidden_dim, ffn_dim_multiplier=4, multiple_of=256):

@@ -23,6 +23,7 @@ from torch import nn
 import lerobot.policies.evo1.evo1_model as evo1_model
 import lerobot.policies.evo1.modeling_evo1 as modeling_evo1
 from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.policies.evo1 import internvl3_embedder
 from lerobot.policies.evo1.configuration_evo1 import Evo1Config
 from lerobot.policies.evo1.flow_matching import FlowmatchingActionHead
 from lerobot.policies.evo1.internvl3_embedder import (
@@ -878,13 +879,15 @@ def test_flowmatching_head_accepts_pooled_2d_context():
 
 def test_flowmatching_rejects_out_of_range_embodiment_ids():
     head = make_flowmatching_head(num_categories=2)
-    with pytest.raises(ValueError, match="num_categories"):
-        head.get_action(
-            torch.randn(2, 4, EMBED_DIM),
-            state=torch.randn(2, STATE_DIM),
-            action_mask=torch.ones(2, ACTION_DIM, dtype=torch.bool),
-            embodiment_id=torch.tensor([0, 5]),
-        )
+    # On PyTorch 2.11 torch.compile looks like an export, which leaves the check out.
+    for get_action in (head.get_action, torch.compile(head.get_action, backend="eager")):
+        with pytest.raises(ValueError, match="num_categories"):
+            get_action(
+                torch.randn(2, 4, EMBED_DIM),
+                state=torch.randn(2, STATE_DIM),
+                action_mask=torch.ones(2, ACTION_DIM, dtype=torch.bool),
+                embodiment_id=torch.tensor([0, 5]),
+            )
 
 
 def test_evo1_batched_pixel_values_shape_and_zero_padding():
@@ -910,3 +913,88 @@ def test_evo1_batched_pixel_values_shape_and_zero_padding():
     assert not torch.allclose(
         grouped[:, 0], expected_pad.expand(batch_size, 3, image_size, image_size), atol=1e-3
     )
+
+
+@pytest.fixture
+def exportable_evo1(monkeypatch):
+    transformers = pytest.importorskip("transformers")
+    config = transformers.InternVLConfig(
+        text_config={
+            "model_type": "qwen2",
+            "vocab_size": 8,
+            "hidden_size": EMBED_DIM,
+            "intermediate_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 8,
+            "rope_parameters": {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1e6},
+        },
+        vision_config={
+            "hidden_size": 16,
+            "intermediate_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "image_size": 28,
+            "patch_size": 14,
+        },
+        image_token_id=7,
+        image_seq_length=1,
+    )
+
+    class Tokenizer:  # one id per image placeholder, then one per word
+        def convert_tokens_to_ids(self, token):
+            return 7
+
+        def __call__(self, prompts, *, max_length, **kwargs):
+            words = [prompt.rsplit("\n", 1)[-1].split() for prompt in prompts]
+            ids = [([7, 7] + [3] * len(row))[:max_length] for row in words]
+            return transformers.BatchEncoding({"input_ids": ids, "attention_mask": [[1] * len(ids[0])] * 2})
+
+    monkeypatch.setattr(internvl3_embedder.AutoTokenizer, "from_pretrained", lambda *a, **k: Tokenizer())
+    monkeypatch.setattr(
+        internvl3_embedder.AutoModel, "from_pretrained", lambda *a, **k: transformers.InternVLModel(config)
+    )
+
+    class Predict(nn.Module):
+        def __init__(self, max_text_length):
+            super().__init__()
+            torch.manual_seed(0)
+            self.policy = modeling_evo1.Evo1Policy(
+                make_config(
+                    image_resolution=(28, 28),
+                    vlm_num_layers=None,
+                    dtype=torch.float32,
+                    num_categories=2,
+                    max_text_length=max_text_length,
+                )
+            )
+
+        def forward(self, image, state, embodiment_id, noise):
+            batch = {f"{OBS_IMAGES}.front": image, OBS_STATE: state, "embodiment_id": embodiment_id}
+            return self.policy.predict_action_chunk({**batch, "task": ["pick the block"] * 2}, noise=noise)
+
+    noise = torch.rand(2, CHUNK_SIZE, MAX_ACTION_DIM)
+    return Predict, (torch.rand(2, 3, 16, 16), torch.randn(2, STATE_DIM), torch.tensor([0, 1]), noise)
+
+
+def test_evo1_exported_policy_matches_eager(exportable_evo1):
+    make_model, inputs = exportable_evo1
+    # Past max_position_embeddings dynamic RoPE rescales its frequencies, so longer prompts keep it.
+    longer = make_model(max_text_length=9)
+    assert longer.policy.model.embedder.model.language_model.rotary_emb.rope_type == "dynamic"
+    expected = longer(*inputs)
+    model = make_model(max_text_length=5)  # the prompts fill it
+    assert torch.equal(model(*inputs), expected)
+    with torch.no_grad():
+        program = torch.export.export(model, inputs, strict=False).module()
+    assert torch.equal(program(*inputs), expected)
+    # The program leaves out the range check of the ids, but PyTorch's `index_select` refuses a negative one.
+    with pytest.raises(IndexError):
+        program(*inputs[:2], torch.tensor([0, -1]), inputs[3])
+
+
+def test_evo1_export_refuses_a_prompt_cut_into_its_image_placeholders(exportable_evo1):
+    make_model, inputs = exportable_evo1
+    with pytest.raises(ValueError, match="cut into the image placeholder tokens"):
+        torch.export.export(make_model(max_text_length=1), inputs, strict=False)

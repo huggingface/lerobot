@@ -430,15 +430,15 @@ def test_timestep_sampler_and_augmentation():
 
 def test_cosmos_unipc_schedule_and_solver():
     sigmas, ticks = sampling.cosmos_unipc_schedule(4, 5.0)
-    assert ticks.tolist() == [999, 937, 833, 624]
+    assert ticks == [999, 937, 833, 624]
     assert sigmas.shape == (5,) and sigmas[-1] == 0 and sigmas[0] > 0.999
     x0 = {"x_video": torch.randn(1, 6, 2), "x_a": torch.randn(1, 3, 2)}
     torch.manual_seed(0)
     samples = {k: torch.randn_like(v) for k, v in x0.items()}
-    tick_list = ticks.tolist()
+    times = [tick / 1000 for tick in ticks]
 
-    def predict(s, tick):  # a perfect velocity model of one sample
-        sigma = sigmas[tick_list.index(int(tick))]
+    def predict(s, t):  # a perfect velocity model of one sample
+        sigma = sigmas[times.index(t)]
         return {k: (s[k] - x0[k]) / sigma for k in s}
 
     out = sampling.cosmos_unipc_order2(samples, predict, n_steps=4, shift=5.0)
@@ -680,6 +680,58 @@ def test_policy_single_layout_relative_actions_and_cfg_one(fake_vae):
     }
     loss, info = policy.forward(batch)
     assert torch.isfinite(loss) and info["n_valid_windows"] == 2
+
+
+def test_euler_takes_the_shifted_times_in_float32():
+    times = []
+
+    def velocity(samples, t):  # a stand-in for the DiT
+        times.append(t)
+        return {"x": torch.ones(1)}
+
+    out = sampling.euler({"x": torch.zeros(1)}, velocity, n_steps=4, alpha=5.0)["x"]
+    # 1, 3/4, 1/2 and 1/4, shifted by 5. The network gets exactly these float32 values.
+    assert times == [1.0, 15 / 16, torch.tensor(5 / 6).item(), 5 / 8]
+    torch.testing.assert_close(out, torch.tensor([-1.0]))
+
+
+def test_exported_policy_takes_its_noise_as_inputs(fake_vae):
+    # UniPC solves a linear system from its third step on.
+    policy = Flux3Policy(single_config(num_inference_steps=3)).eval()
+    cfg, gen = policy.config, torch.Generator().manual_seed(3)
+    images, state = torch.rand(1, 3, 64, 96, generator=gen), torch.rand(1, 6, generator=gen)
+    n_pred = policy.packer.predicted_latent_frames(cfg)
+
+    def draw_noise():
+        return {
+            "noise": torch.randn(1, cfg.action_dim, cfg.chunk_size, generator=gen),
+            "video_noise": torch.randn(1, packing.LATENT_CHANNELS, n_pred, *cfg.latent_hw, generator=gen),
+        }
+
+    class Predict(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.policy = policy
+
+        def forward(self, images, state, noise, video_noise):
+            batch = {"observation.images.top": images, OBS_STATE: state, "task": ["stack the cubes"]}
+            return self.policy.predict_action_chunk(batch, noise=noise, video_noise=video_noise)
+
+    model, noise = Predict(), draw_noise()
+    expected = model(images, state, **noise)
+    unipc = torch.export.export(model, (images, state), kwargs=noise, strict=False)
+    assert torch.equal(unipc.module()(images, state, **noise), expected)
+    # The Euler sampler exports too, also before an eager call has run it.
+    cfg.sampler, cfg.num_inference_steps = "euler", 1
+    euler = torch.export.export(model, (images, state), kwargs=noise, strict=False)
+    expected = model(images, state, **noise)
+    assert torch.equal(euler.module()(images, state, **noise), expected)
+    assert not unipc.range_constraints and not euler.range_constraints  # the timesteps are constants
+    for key, other in draw_noise().items():
+        changed = {**noise, key: other}
+        eager = model(images, state, **changed)
+        assert not torch.equal(eager, expected)
+        assert torch.equal(euler.module()(images, state, **changed), eager)
 
 
 def test_gripper_flip_is_applied_symmetrically(fake_vae):

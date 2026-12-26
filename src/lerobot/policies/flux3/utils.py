@@ -18,6 +18,7 @@ import math
 import os
 from collections.abc import Iterator
 
+import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
 from huggingface_hub import hf_hub_download
@@ -44,7 +45,7 @@ def default_dtype(dtype: torch.dtype) -> Iterator[None]:
         torch.set_default_dtype(prev)
 
 
-def rational_time_shift(t: Tensor, shift: float) -> Tensor:
+def rational_time_shift[T: (Tensor, np.ndarray)](t: T, shift: float) -> T:
     """Apply a rational shift to timesteps in [0, 1]."""
     return shift * t / (1.0 + (shift - 1.0) * t)
 

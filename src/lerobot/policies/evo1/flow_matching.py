@@ -95,8 +95,9 @@ class CategorySpecificLinear(nn.Module):
                 raise ValueError(
                     f"category_id length {category_id.numel()} does not match flattened batch {x_flat.size(0)}"
                 )
-            weight_selected = self.weight[category_id]
-            bias_selected = self.bias[category_id]
+            # Unlike indexing, `index_select` refuses a negative id on a CPU, in PyTorch and ExecuTorch.
+            weight_selected = self.weight.index_select(0, category_id)
+            bias_selected = self.bias.index_select(0, category_id)
             out = torch.bmm(x_flat.unsqueeze(1), weight_selected).squeeze(1) + bias_selected
         out_shape = orig_shape[:-1] + (out.shape[-1],)
         return out.view(out_shape)
@@ -305,8 +306,11 @@ class FlowmatchingActionHead(nn.Module):
         device = fused_tokens.device
         if embodiment_id is None:
             embodiment_id = torch.zeros(batch_size, dtype=torch.long, device=device)
-        elif self.num_categories > 1 and (
-            int(embodiment_id.min()) < 0 or int(embodiment_id.max()) >= self.num_categories
+        elif (
+            self.num_categories > 1
+            # An exported program leaves this to its caller. torch.compile keeps it, also before PyTorch 2.12.
+            and (not torch.compiler.is_exporting() or torch.compiler.is_dynamo_compiling())
+            and (int(embodiment_id.min()) < 0 or int(embodiment_id.max()) >= self.num_categories)
         ):
             raise ValueError(
                 f"embodiment ids must be in [0, num_categories={self.num_categories}), "

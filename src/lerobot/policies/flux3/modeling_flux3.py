@@ -522,10 +522,11 @@ class Flux3Policy(PreTrainedPolicy):
         ak, ck = f"x_{m}", f"x_{m}_cond"
         device = cond["x_video_cond"].device
         n_pred = self.packer.predicted_latent_frames(cfg)
-        rng = torch.Generator().manual_seed(seed)
-        # Draw both samples in their usual order, so passing one of them leaves the other unchanged.
-        drawn_video = torch.randn(1, packing.LATENT_CHANNELS, n_pred, *cfg.latent_hw, generator=rng)
-        drawn_action = torch.randn(1, cfg.action_dim, cfg.chunk_size, generator=rng)
+        if video_noise is None or action_noise is None:
+            rng = torch.Generator().manual_seed(seed)
+            # Draw both samples in their usual order, so passing one of them leaves the other unchanged.
+            drawn_video = torch.randn(1, packing.LATENT_CHANNELS, n_pred, *cfg.latent_hw, generator=rng)
+            drawn_action = torch.randn(1, cfg.action_dim, cfg.chunk_size, generator=rng)
         if video_noise is None:
             video_noise = drawn_video
         else:
@@ -562,8 +563,7 @@ class Flux3Policy(PreTrainedPolicy):
         ctx_uc = self._context("", device) if any(g != 1.0 for g in guidance.values()) else None
         dit = self._inference_dit()
 
-        def predict(samples: dict[str, Tensor], t) -> dict[str, Tensor]:
-            t = float(t) / 1000.0 if isinstance(t, Tensor) and not t.is_floating_point() else float(t)
+        def predict(samples: dict[str, Tensor], t: float) -> dict[str, Tensor]:
             timesteps = {
                 "x_video_timesteps": torch.full((1, samples["x_video"].shape[1]), t, device=device),
                 f"{ak}_timesteps": torch.full((1, cfg.chunk_size), t, device=device),
@@ -606,6 +606,7 @@ class Flux3Policy(PreTrainedPolicy):
         ``noise`` is the starting action sample ``(B, action_dim, chunk_size)`` and ``video_noise`` the
         starting video latent ``(B, 96, n_pred, *latent_hw)``, where ``n_pred`` is the number of predicted
         latent frames. When None, each is drawn from a CPU generator seeded with ``inference_seed``.
+        ``torch.export`` records the draw but not the seed, so an exported program needs both as inputs.
         """
         if kwargs:
             raise NotImplementedError("flux3 does not implement RTC inference arguments yet")
