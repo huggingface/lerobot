@@ -80,6 +80,20 @@ def test_ema_averages_trainable_parameters_in_float32():
     assert all(torch.equal(a, b) for a, b in zip(live, model.parameters(), strict=True))
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_ema_loads_the_averages_of_a_compiled_module(compiled):
+    """They load whether or not the resumed model has the `_orig_mod.` of `torch.compile` in its names."""
+    saved = EMA(torch.nn.Sequential(torch.compile(torch.nn.Linear(2, 2))), ConstantEMAConfig())
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    if compiled:
+        model[0] = torch.compile(model[0])
+    ema = EMA(model, ConstantEMAConfig())
+
+    ema.load_state_dict(saved.state_dict())
+
+    assert all(map(torch.equal, ema.averages.values(), saved.averages.values()))
+
+
 def test_ema_decay_schedules():
     """The diffusers warmup schedule (the default) and the EDM2 power function EMA."""
     assert WarmupEMAConfig().get_decay(11) == 1 - 11**-0.75

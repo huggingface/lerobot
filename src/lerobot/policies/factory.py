@@ -20,6 +20,7 @@ import importlib
 import inspect
 import logging
 import os
+import re
 from copy import copy
 from pathlib import Path
 from types import ModuleType
@@ -260,6 +261,19 @@ def has_peft_adapter_config(
     return True
 
 
+def load_peft_adapter_config(
+    policy_cls: type[PreTrainedPolicy], pretrained_path: str | Path, revision: str | None = None
+) -> PeftConfig:
+    """Load an adapter's config, and rename its target modules the way PEFT renames its weights."""
+    peft_config = PeftConfig.from_pretrained(str(pretrained_path), revision=revision)
+    names = getattr(peft_config, "target_modules", None)
+    if isinstance(names, (list, set)):  # a string is a regular expression
+        for old, new in getattr(policy_cls, "_checkpoint_conversion_mapping", {}).items():
+            names = {re.sub(old, new, name) for name in names}
+        peft_config.target_modules = names
+    return peft_config
+
+
 def make_policy(
     cfg: PreTrainedConfig,
     ds_meta: LeRobotDatasetMetadata | None = None,
@@ -424,10 +438,7 @@ def make_policy(
         logging.info("Loading policy's PEFT adapter.")
 
         peft_pretrained_path = str(cfg.pretrained_path)
-        peft_config = PeftConfig.from_pretrained(
-            peft_pretrained_path,
-            revision=cfg.pretrained_revision,
-        )
+        peft_config = load_peft_adapter_config(policy_cls, peft_pretrained_path, cfg.pretrained_revision)
 
         kwargs["pretrained_name_or_path"] = peft_config.base_model_name_or_path
         if not kwargs["pretrained_name_or_path"]:
