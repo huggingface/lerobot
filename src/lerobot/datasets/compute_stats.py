@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from decimal import Decimal
 
 import numpy as np
 
@@ -34,16 +35,17 @@ DEFAULT_QUANTILES = [0.01, 0.10, 0.50, 0.90, 0.99]
 def _build_quantile_keys(quantile_list: Sequence[float]) -> list[str]:
     """Build unique stats dictionary keys (e.g. ``'q29'``) for ``quantile_list``.
 
-    Rounds ``q * 100`` to 9 decimal places before integer truncation so binary
-    floating-point representation artifacts (e.g. ``0.29 * 100 == 28.999999999999996``)
-    do not shift whole percentiles down by 1, while preserving truncation for
-    fractional percentages such as ``0.005`` (``'q00'``) and ``0.995`` (``'q99'``).
+    Scales ``q`` in base 10 via ``Decimal(str(float(q))) * 100`` before integer
+    truncation so binary floating-point artifacts (e.g. ``0.29 * 100 == 28.999999999999996``)
+    do not shift whole percentiles down by 1, while preserving exact truncation for
+    fractional values such as ``0.005`` (``'q00'``), ``0.995`` (``'q99'``), and
+    near-boundary sub-percentiles like ``0.289999999999`` (``'q28'``).
     Raises ``ValueError`` if two entries map to the same key.
     """
     keys: list[str] = []
     seen: dict[str, float] = {}
     for q in quantile_list:
-        key = f"q{int(round(q * 100, 9)):02d}"
+        key = f"q{int(Decimal(str(float(q))) * 100):02d}"
         if key in seen:
             raise ValueError(
                 f"Quantile key collision for '{key}': quantiles {seen[key]} and {q} both map to the same key."

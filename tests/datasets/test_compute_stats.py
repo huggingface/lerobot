@@ -1022,7 +1022,17 @@ def test_get_feature_stats_preserves_fractional_quantile_truncation():
     assert {k for k in stats if k.startswith("q")} == {"q00", "q50", "q99"}
 
 
-@pytest.mark.parametrize("colliding_quantiles", [[0.28, 0.285], [0.5, 0.5]])
+@pytest.mark.parametrize("sample_count", [1, 1001])
+def test_get_feature_stats_near_boundary_sub_percentile_truncation(sample_count):
+    """Near-boundary sub-percentiles like 0.289999999999 truncate to q28 and stay distinct from 0.29."""
+    values = np.arange(sample_count, dtype=np.float32)
+
+    stats = get_feature_stats(values, axis=0, keepdims=True, quantile_list=[0.289999999999, 0.29])
+
+    assert {k for k in stats if k.startswith("q")} == {"q28", "q29"}
+
+
+@pytest.mark.parametrize("colliding_quantiles", [[0.28, 0.285], [0.28, 0.289999999999], [0.5, 0.5]])
 @pytest.mark.parametrize("sample_count", [1, 10])
 def test_get_feature_stats_raises_on_quantile_key_collision(colliding_quantiles, sample_count):
     """Quantiles that resolve to the same stats key raise ValueError instead of silently overwriting."""
