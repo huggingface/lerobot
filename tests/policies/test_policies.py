@@ -26,7 +26,7 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 from huggingface_hub.constants import SAFETENSORS_SINGLE_FILE
 from packaging import version
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TrainPipelineConfig
@@ -464,8 +464,6 @@ def test_sharded_load_keeps_the_hook_strictness_for_shape_mismatches(
     dummy_dataset_metadata, tmp_path, monkeypatch
 ):
     """A shape-aware hook (FastWAM) sees the mismatched tensor of a shard: skipped with strict=False, an error with strict=True."""
-    from safetensors.torch import load_file, save_file
-
     policy_cls, policy_cfg, policy, save_dir, shards = _sharded_act(
         dummy_dataset_metadata, tmp_path, monkeypatch
     )
@@ -538,6 +536,65 @@ def test_sharded_load_without_a_hook_streams_the_shards(dummy_dataset_metadata, 
     with pytest.raises(RuntimeError, match="missing keys"):
         policy_cls.from_pretrained(save_dir, config=policy_cfg, strict=True)
     policy_cls.from_pretrained(save_dir, config=policy_cfg, strict=False)
+
+
+@pytest.mark.skipif("diffusion" not in AVAILABLE_POLICIES, reason="needs diffusers")
+@pytest.mark.parametrize("compile_model", [False, True])
+def test_diffusion_loads_a_compiled_policy_with_either_setting(
+    dummy_dataset_metadata, tmp_path, compile_model
+):
+    config = make_policy_config(
+        "diffusion", device="cpu", down_dims=(64, 128), noise_scheduler_type="DDIM", num_inference_steps=3
+    )
+    policy = make_policy(config, ds_meta=dummy_dataset_metadata).eval()
+    weights = policy.state_dict()
+    # Older releases saved a compiled U-Net with these names, unless the run was sharded.
+    saved = {name.replace("unet.", "unet._orig_mod."): weight for name, weight in weights.items()}
+    save_file(saved, tmp_path / SAFETENSORS_SINGLE_FILE)
+
+    config.compile_model = compile_model
+    loaded = type(policy).from_pretrained(tmp_path, config=config, strict=True)
+
+    torch.testing.assert_close(loaded.state_dict(), weights, rtol=0, atol=0)
+    assert (loaded.diffusion.unet._compiled_call_impl is not None) is compile_model
+    batch = {OBS_STATE: torch.rand(1, 2, 6), f"{OBS_IMAGES}.laptop": torch.rand(1, 2, 3, 84, 84)}
+    noise = torch.rand(1, config.horizon, 6)
+    actions = [each.predict_action_chunk(batch, noise=noise) for each in (loaded, policy)]
+    torch.testing.assert_close(*actions, rtol=0, atol=1e-5)
+
+
+@pytest.mark.skipif("diffusion" not in AVAILABLE_POLICIES, reason="needs diffusers")
+def test_diffusion_load_hook_renames_only_older_checkpoints(dummy_dataset_metadata):
+    config = make_policy_config("diffusion", device=DEVICE, down_dims=(64, 128))
+    policy = make_policy(config, ds_meta=dummy_dataset_metadata)
+    weights = policy.state_dict()
+    old_names = {name.replace("unet.", "unet._orig_mod."): weight for name, weight in weights.items()}
+
+    with pytest.raises(RuntimeError, match="_orig_mod"):
+        policy.load_state_dict(weights | old_names, strict=True)
+
+    # User code can still add these names with `torch.compile`.
+    policy.diffusion.unet = torch.compile(policy.diffusion.unet)
+    policy.load_state_dict(policy.state_dict(), strict=True)
+
+
+@pytest.mark.skipif("diffusion" not in AVAILABLE_POLICIES, reason="needs diffusers")
+def test_diffusion_loads_an_adapter_of_an_older_compiled_policy(dummy_dataset_metadata, tmp_path):
+    pytest.importorskip("peft")
+    config = make_policy_config("diffusion", device=DEVICE, down_dims=(64, 128))
+    policy = make_policy(config, ds_meta=dummy_dataset_metadata)
+    # Older releases compiled the U-Net like this, which adds `_orig_mod.` to its names.
+    policy.diffusion.unet = torch.compile(policy.diffusion.unet)
+    policy.save_pretrained(tmp_path / "base")
+    config.pretrained_path = tmp_path / "base"
+    adapter = policy.wrap_with_peft(peft_cli_overrides={"target_modules": "all-linear"})
+    adapter.save_pretrained(tmp_path / "adapter")
+
+    config.pretrained_path = tmp_path / "adapter"
+    loaded = make_policy(config, ds_meta=dummy_dataset_metadata)
+
+    weights = {name.replace("_orig_mod.", ""): weight for name, weight in adapter.state_dict().items()}
+    torch.testing.assert_close(loaded.state_dict(), weights, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("multikey", [True, False])

@@ -194,14 +194,17 @@ class EMA:
         return {"num_updates": self.num_updates, "averages": self.averages}
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        if state_dict["averages"].keys() != self.averages.keys():
+        # `torch.compile` can add `_orig_mod.` to the names. Older releases did that to Diffusion's U-Net.
+        averages = {name.replace("_orig_mod.", ""): average for name, average in self.averages.items()}
+        saved = {name.replace("_orig_mod.", ""): average for name, average in state_dict["averages"].items()}
+        if saved.keys() != averages.keys():
             raise ValueError(
                 "The saved EMA averages a different set of parameters: "
-                f"{sorted(state_dict['averages'].keys() ^ self.averages.keys())[:5]}..."
+                f"{sorted(saved.keys() ^ averages.keys())[:5]}..."
             )
         self.num_updates = state_dict["num_updates"]
-        for name, average in self.averages.items():
-            average.copy_(state_dict["averages"][name])
+        for name, average in averages.items():
+            average.copy_(saved[name])
 
 
 def save_ema_state(ema: EMA, save_dir: Path) -> None:

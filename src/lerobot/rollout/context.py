@@ -52,6 +52,7 @@ from lerobot.policies import (
     PreTrainedPolicy,
     get_policy_class,
     has_peft_adapter_config,
+    load_peft_adapter_config,
     make_pre_post_processors,
     validate_trained_rtc_horizon,
 )
@@ -79,9 +80,8 @@ from .planner import PlannerConfig, VlmPlanner, training_vocabulary
 from .robot_wrapper import ThreadSafeRobot
 
 if TYPE_CHECKING or _peft_available:
-    from peft import PeftConfig, PeftModel
+    from peft import PeftModel
 else:
-    PeftConfig = None
     PeftModel = None
 
 logger = logging.getLogger(__name__)
@@ -293,7 +293,7 @@ def _load_pretrained_policy(policy_config: PreTrainedConfig) -> PreTrainedPolicy
 
     require_package("peft", extra="peft")
 
-    peft_config = PeftConfig.from_pretrained(pretrained_path, revision=pretrained_revision)
+    peft_config = load_peft_adapter_config(policy_class, pretrained_path, pretrained_revision)
     policy = policy_class.from_pretrained(
         pretrained_name_or_path=peft_config.base_model_name_or_path,
         config=policy_config,
