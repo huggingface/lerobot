@@ -106,11 +106,15 @@ lerobot-rollout \
   --policy.path=your-org/fastwam-real-robot
 ```
 
+FastWAM has no Real-Time Chunking (RTC), but the `rtc` engine can predict its chunks in a background thread: add `--inference.type=rtc --inference.rtc.enabled=false --inference.queue_threshold=0`. The robot repeats the steps that it makes during a prediction, so keep `policy.n_action_steps` (32 by default) much longer than one prediction. The run stops when the camera frame behind an action is older than `--inference.max_observation_age_s` (5 seconds by default), or a prediction takes longer than `--inference.action_timeout_s` (10 seconds). Raise both when the first prediction compiles (`policy.compile_action_infer=true`).
+
 ## Configuration Notes
 
 ### Image Features
 
 `policy.image_size` is the size of the concatenated FastWAM image tensor as `(height, width)`. Each configured image feature must have shape `(3, height, camera_width)`, and all camera widths must sum to the configured width.
+
+FastWAM reads these cameras by name and ignores others. If your cameras have other names, map them with [`--rename_map`](./rename_map).
 
 ### Action Chunking
 
@@ -159,7 +163,7 @@ remains available on unsupported PyTorch or accelerator configurations.
 
 ### Predicted Video
 
-`--policy.return_predicted_video=true` makes `select_action` also return the predicted camera frames, shown by `lerobot-rollout --display_data=true`. Actions are unchanged. It adds a video denoising pass and a VAE decode per chunk.
+`--policy.return_predicted_video=true` makes `select_action` also return the predicted camera frames, shown by `lerobot-rollout --display_data=true` with the default synchronous engine. Actions are unchanged. It adds a video denoising pass and a VAE decode per chunk.
 
 ### LIBERO Action Toggle
 

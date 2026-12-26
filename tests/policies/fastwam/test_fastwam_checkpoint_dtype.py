@@ -158,7 +158,7 @@ def test_public_dtype_train_infer_and_checkpoint(offline_components, tmp_path, f
         assert policy.model.mot.lite_kv_fusion is None
         assert policy.model.action_expert.text_embedding is not None
     noise = torch.randn(1, 8, 3)
-    with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16, enabled=dtype == torch.bfloat16):
+    with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
         policy.eval()
         action = policy.predict_action_chunk(batch, noise=noise)
         policy.save_pretrained(tmp_path)
@@ -168,6 +168,47 @@ def test_public_dtype_train_infer_and_checkpoint(offline_components, tmp_path, f
     assert torch.isfinite(action).all()
     torch.testing.assert_close(reloaded_action, action, rtol=0, atol=0)
     assert loaded.config.dtype == dtype
+
+
+def test_bfloat16_policy_trains_on_the_cpu_without_autocast(offline_components):
+    torch.manual_seed(1234)
+    policy = FastWAMPolicy(tiny_config(dtype=torch.bfloat16))
+    loss, _ = policy(training_batch())
+    loss.backward()
+    assert torch.isfinite(loss)
+    # Wan's time embedding and head keep bfloat16 weights, and compute in float32.
+    video = policy.model.video_expert
+    for layer in (*video.time_embedding[::2], video.time_projection[1], video.head.head):
+        assert layer.weight.dtype == torch.bfloat16
+        assert torch.isfinite(layer.weight.grad).all() and layer.weight.grad.abs().sum() > 0
+        layer.reset_parameters()  # Wan starts the bias at zero.
+        x = torch.randn(1, layer.in_features, dtype=torch.bfloat16)
+        expected = nn.functional.linear(x.float(), layer.weight.float(), layer.bias.float())
+        assert torch.equal(layer(x), expected)
+
+
+def test_the_recorded_device_and_dtype_follow_the_model(offline_components):
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32))
+    core = policy.model
+    # Stand-ins for the frozen VAE and text encoder, which the core moves itself. Meta stands in for a GPU.
+    object.__setattr__(core, "vae", nn.Linear(2, 2))
+    object.__setattr__(core, "text_encoder", nn.Linear(2, 2))
+    for device, dtype, move in (
+        ("meta", torch.float32, lambda: policy.to("meta")),
+        ("meta", torch.bfloat16, policy.bfloat16),
+        ("cpu", torch.bfloat16, lambda: policy.to_empty(device="cpu")),
+    ):
+        move()
+        for tensor in (core.vae.weight, core.text_encoder.weight, core.proprio_encoder.weight):
+            assert (tensor.device, tensor.dtype) == (torch.device(device), dtype)
+        assert (core.device, core.torch_dtype) == (torch.device(device), dtype)
+    # FSDP2 CPU offload puts the weights back on the CPU whenever the model moves.
+    core.mot._apply = lambda fn, recurse=True: core.mot
+    # `text_encoder_device` keeps the text encoder where it is.
+    core._text_encoder_device = torch.device("cpu")
+    policy.to("meta")
+    assert core.device == torch.device("meta")
+    assert core.text_encoder.weight.device == torch.device("cpu")
 
 
 def test_cli_backbone_conversion_loads_weights_and_trains(offline_components, tmp_path, monkeypatch):

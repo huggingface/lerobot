@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +29,7 @@ pytest.importorskip("diffusers", reason="fastwam requires the `fastwam` extra (d
 
 from lerobot.configs import FeatureType, PolicyFeature, PreTrainedConfig
 from lerobot.policies import FastWAMConfig, get_policy_class, make_policy_config, make_pre_post_processors
+from lerobot.policies.chunk import ChunkPolicySpec
 from lerobot.policies.fastwam.modeling_fastwam import FastWAMPolicy
 from lerobot.policies.fastwam.processor_fastwam import FastWAMActionToggleProcessorStep
 from lerobot.policies.fastwam.wan import ActionDiT, FastWAM, MoT
@@ -38,6 +40,7 @@ from lerobot.processor import (
     UnnormalizerProcessorStep,
 )
 from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.feature_spec import FeatureSpec
 
 
 class FakeFastWAMCore(nn.Module):
@@ -574,10 +577,42 @@ def test_cached_inference_paths_support_fullgraph_compile():
     torch.testing.assert_close(output, expected)
 
 
+def test_inference_reads_the_cameras_and_the_state_of_the_config(monkeypatch):
+    class RecordingCore(FakeFastWAMCore):
+        def infer_action(self, **kwargs):
+            self.inputs = kwargs
+            return super().infer_action(**kwargs)
+
+    monkeypatch.setattr(FastWAMPolicy, "_build_core_model", lambda self, config: RecordingCore())
+    camera = PolicyFeature(type=FeatureType.VISUAL, shape=(3, 16, 16))
+    cameras = {"observation.images.wrist": 0.75, "observation.images.top": 0.25}
+    config = FastWAMConfig(
+        action_dim=3,
+        proprio_dim=None,
+        image_size=(16, 32),
+        input_features=dict.fromkeys(cameras, camera),
+        base_model_id=None,
+    )
+    policy = FastWAMPolicy(config)
+    # A robot always sends its state, and can have a camera that the policy does not use.
+    batch = {name: torch.full((1, 3, 48, 64), color) for name, color in cameras.items()}
+    batch |= {"observation.images.side": torch.ones(1, 3, 48, 64), OBS_STATE: torch.ones(1, 6), "task": "go"}
+
+    policy.predict_action_chunk(batch)
+
+    # The cameras side by side, sorted by name.
+    image = torch.cat([torch.full((1, 3, 16, 16), color) for color in (0.25, 0.75)], dim=-1)
+    torch.testing.assert_close(policy.model.inputs["input_image"], image)
+    assert policy.model.inputs["proprio"] is None
+    del batch["observation.images.wrist"]
+    with pytest.raises(KeyError, match=r"lacks \['observation.images.wrist'\]"):
+        policy.predict_action_chunk(batch)
+
+
 class CoreWithFrozenComponents(FakeFastWAMCore):
     """Fake core mirroring the real one: frozen VAE / text encoder held as
     *unregistered* attributes (via `object.__setattr__`) so they are excluded from
-    `state_dict()` and the saved checkpoint, but still moved by the `_apply` override."""
+    `state_dict()` and the saved checkpoint."""
 
     def __init__(self):
         super().__init__()
@@ -585,12 +620,6 @@ class CoreWithFrozenComponents(FakeFastWAMCore):
         object.__setattr__(self, "text_encoder", nn.Linear(2, 2))
         self.vae.requires_grad_(False)
         self.text_encoder.requires_grad_(False)
-
-    def _apply(self, fn, *args, **kwargs):
-        super()._apply(fn, *args, **kwargs)
-        self.vae._apply(fn)
-        self.text_encoder._apply(fn)
-        return self
 
 
 @pytest.mark.parametrize(
@@ -701,7 +730,7 @@ def test_save_pretrained_excludes_frozen_components(monkeypatch, tmp_path):
     assert not any(key.startswith("model.text_encoder.") for key in keys)
 
 
-def test_frozen_components_excluded_from_params_but_follow_device_moves(monkeypatch):
+def test_frozen_components_excluded_from_params(monkeypatch):
     cfg = FastWAMConfig(
         action_dim=3,
         proprio_dim=2,
@@ -719,13 +748,6 @@ def test_frozen_components_excluded_from_params_but_follow_device_moves(monkeypa
     assert not any(k.startswith("model.vae.") or k.startswith("model.text_encoder.") for k in sd)
     param_names = [n for n, _ in policy.named_parameters()]
     assert not any("vae" in n or "text_encoder" in n for n in param_names)
-
-    # ...but the `_apply` override still carries them through `.to()` (dtype stands in
-    # for device on a CPU box), so they never strand off the rest of the model.
-    policy.to(torch.float64)
-    assert policy.model.dit.weight.dtype == torch.float64  # registered
-    assert policy.model.vae.weight.dtype == torch.float64  # unregistered, moved via _apply
-    assert policy.model.text_encoder.weight.dtype == torch.float64
 
 
 def test_pretrained_config_round_trips_fastwam_features(tmp_path):
@@ -792,3 +814,25 @@ def test_vae_adapter_empty_build_encode_decode_shapes():
 
     # list input is accepted and equals the batched path
     assert torch.equal(vae.encode([video[0]]), latents)
+
+
+def test_chunk_serving_declares_the_horizon_and_accepts_any_camera_size(monkeypatch):
+    monkeypatch.setattr(FastWAMPolicy, "_build_core_model", lambda self, config: FakeFastWAMCore())
+    policy = FastWAMPolicy(
+        FastWAMConfig(action_dim=3, proprio_dim=2, action_horizon=16, n_action_steps=2, base_model_id=None)
+    )
+    assert policy.chunk_inference_spec() == ChunkPolicySpec(prediction_steps=16, execution_steps=2)
+    camera = FeatureSpec(
+        "observation.images.image", (480, 640, 3), "uint8", kind="rgb", semantics="RGB pixels"
+    )
+    state = FeatureSpec(OBS_STATE, (2,), "float32", semantics="joint positions")
+    policy.validate_chunk_input_features((camera, state))
+    with pytest.raises(ValueError, match="requires RGB camera inputs"):
+        policy.validate_chunk_input_features((replace(camera, kind="tensor"), state))
+    with pytest.raises(ValueError, match="Tensor feature shape"):
+        policy.validate_chunk_input_features((camera, replace(state, shape=(3,))))
+    with pytest.raises(ValueError, match="names must exactly match"):
+        policy.validate_chunk_input_features((camera, state, replace(camera, name="extra")))
+    policy.config.n_obs_steps = 2
+    with pytest.raises(ValueError, match="n_obs_steps=1"):
+        policy.chunk_inference_spec()
