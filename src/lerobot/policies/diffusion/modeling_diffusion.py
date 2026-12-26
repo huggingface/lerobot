@@ -86,6 +86,12 @@ class DiffusionPolicy(PreTrainedPolicy):
 
         self.reset()
 
+    @property
+    def _checkpoint_conversion_mapping(self) -> dict[str, str]:
+        """PEFT renames an adapter's weights with this, as `_rename_unet_keys` does with a policy's."""
+        unet = "diffusion.unet._orig_mod." if hasattr(self.diffusion.unet, "_orig_mod") else "diffusion.unet."
+        return {r"^diffusion\.unet\.(_orig_mod\.)?": unet}
+
     def get_optim_params(self) -> dict:
         return self.diffusion.parameters()
 
@@ -201,6 +207,17 @@ def _action_dim(config: DiffusionConfig) -> int:
     return action_feature.shape[0]
 
 
+def _rename_unet_keys(module: "DiffusionModel", state_dict: dict[str, Tensor], prefix: str, *args) -> None:
+    """`load_state_dict` pre-hook: give the U-Net's weights the names of this model, with or without `_orig_mod.`"""
+    unet = f"{prefix}unet."
+    own = "_orig_mod." if any(name.startswith("_orig_mod.") for name in module.unet.state_dict()) else ""
+    for key in [key for key in state_dict if key.startswith(unet)]:
+        name = unet + own + key.removeprefix(unet).removeprefix("_orig_mod.")
+        # If one state dict has both names, keep both, so that a strict load refuses it.
+        if name not in state_dict:
+            state_dict[name] = state_dict.pop(key)
+
+
 class DiffusionModel(nn.Module):
     def __init__(self, config: DiffusionConfig) -> None:
         super().__init__()
@@ -230,8 +247,10 @@ class DiffusionModel(nn.Module):
 
         if config.compile_model:
             # Compile the U-Net. "reduce-overhead" is preferred for the small-batch repetitive loops
-            # common in diffusion inference.
+            # common in diffusion inference. Not in place: adapters and averaged weights of older compiled
+            # runs have the `_orig_mod.` names of the wrapper.
             self.unet = torch.compile(self.unet, mode=config.compile_mode)
+        self.register_load_state_dict_pre_hook(_rename_unet_keys)
 
         self.noise_scheduler = _make_noise_scheduler(
             config.noise_scheduler_type,
