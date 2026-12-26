@@ -2258,6 +2258,7 @@ def test_groot_n1_7_relative_action_training_processors_save_native_grouped_stat
         action_decode_transform=None,
         use_relative_actions=True,
         relative_exclude_joints=["gripper"],
+        action_feature_names=action_names,
     )
     absolute_dataset_stats = {
         OBS_STATE: {
@@ -2404,6 +2405,7 @@ def test_groot_n1_7_relative_action_processors_compute_stats_from_runtime_datase
         n_action_steps=2,
         use_relative_actions=True,
         relative_exclude_joints=["gripper"],
+        action_feature_names=action_names,
     )
     absolute_dataset_stats = {
         OBS_STATE: {
@@ -2503,6 +2505,7 @@ def test_groot_n1_7_generated_relative_stats_match_oss_gr00t_reference_numbers()
         n_action_steps=3,
         use_relative_actions=True,
         relative_exclude_joints=["gripper"],
+        action_feature_names=action_names,
     )
     absolute_dataset_stats = {
         OBS_STATE: {
