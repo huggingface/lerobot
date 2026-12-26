@@ -349,6 +349,8 @@ The `type` of a transform can be any class from `torchvision.transforms.v2`, for
 
 Any other `torchvision.transforms.v2` class can be named as a `type` too (for example `RandomResizedCrop` or `GaussianBlur`); it is applied one sample at a time. You can also pass a torchvision transform directly to the `image_transforms` parameter.
 
+With floating-point inputs, the per-sample adapter makes one copy per sample each time it calls a transform. This keeps in-place operations such as `RandomErasing(inplace=True)` from changing the input batch or erasing frames in samples that did not select the transform. Native batched transforms and the `uint8` path avoid this extra copy.
+
 Every transform is now batched, and the same batched transforms run on both backends. The per-sample classes (`SharpnessJitter`, `GaussianNoise`, `MotionBlur`, `GaussianPatchBrightness`, `RandomShadow`, `CoarseDropout`, `GammaCorrection`, `PlanckianJitter`, `RandomSubsetApply`) and `make_transform_from_config` remain importable as deprecated front ends over their `Batched*` replacements and warn on use; they will be removed in a future release. `ImageTransforms` is a plain `torch.nn.Module` taking a `(C, H, W)` or `(T, C, H, W)` tensor. Configurations naming a transform by `type` are unaffected.
 
 <Tip warning={true}>

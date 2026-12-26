@@ -1362,6 +1362,9 @@ class PerSampleTransform(BatchedTransform):
     the wrapped transform draws from the default generators directly: reseeding process-wide generators is
     not safe when several threads transform at once.
 
+    For floating-point inputs, the adapter copies each sample before calling the wrapped transform.
+    This lets an in-place transform modify its copy while the subset mask can still read the original frames.
+
     The loop is not vectorized: it costs one call per sample, and on an accelerator `JPEGCompression`
     round-trips through the CPU. The wrapped transform may change the frame size; see
     `BatchedRandomSubsetApply` for where that is supported.
