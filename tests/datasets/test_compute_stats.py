@@ -982,3 +982,61 @@ def test_aggregate_stats_incremental_resume():
     # Bounds should widen monotonically
     np.testing.assert_allclose(cumulative2["action"]["q01"], np.array([-25.0, -18.0]))
     np.testing.assert_allclose(cumulative2["action"]["q99"], np.array([35.0, 22.0]))
+
+
+def test_get_feature_stats_adjacent_whole_percentiles_do_not_collide():
+    """Adjacent whole percentiles like 0.28/0.29 and 0.56/0.57/0.58 stay distinct and order-independent."""
+    values = np.arange(501, dtype=np.float32)
+
+    forward = get_feature_stats(values, axis=0, keepdims=True, quantile_list=[0.28, 0.29])
+    reversed_order = get_feature_stats(values, axis=0, keepdims=True, quantile_list=[0.29, 0.28])
+
+    assert {k for k in forward if k.startswith("q")} == {"q28", "q29"}
+    assert {k for k in reversed_order if k.startswith("q")} == {"q28", "q29"}
+    np.testing.assert_allclose(forward["q28"], reversed_order["q28"])
+    np.testing.assert_allclose(forward["q29"], reversed_order["q29"])
+    assert forward["q28"].item() < forward["q29"].item()
+
+    all_whole = [i / 100 for i in range(101)]
+    all_stats = get_feature_stats(values, axis=0, keepdims=True, quantile_list=all_whole)
+    assert {k for k in all_stats if k.startswith("q")} == {f"q{i:02d}" for i in range(101)}
+
+
+def test_get_feature_stats_single_sample_adjacent_whole_percentiles():
+    """Single-sample _compute_basic_stats path also keeps adjacent whole percentiles distinct."""
+    single = np.array([42.0], dtype=np.float32)
+
+    stats = get_feature_stats(single, axis=0, keepdims=True, quantile_list=[0.28, 0.29])
+
+    assert {k for k in stats if k.startswith("q")} == {"q28", "q29"}
+    np.testing.assert_allclose(stats["q28"], np.array([42.0]))
+    np.testing.assert_allclose(stats["q29"], np.array([42.0]))
+
+
+def test_get_feature_stats_preserves_fractional_quantile_truncation():
+    """Fractional percentages such as 0.005 and 0.995 keep their truncated q00/q99 keys."""
+    values = np.arange(501, dtype=np.float32)
+
+    stats = get_feature_stats(values, axis=0, keepdims=True, quantile_list=[0.005, 0.5, 0.995])
+
+    assert {k for k in stats if k.startswith("q")} == {"q00", "q50", "q99"}
+
+
+@pytest.mark.parametrize("sample_count", [1, 1001])
+def test_get_feature_stats_near_boundary_sub_percentile_truncation(sample_count):
+    """Near-boundary sub-percentiles like 0.289999999999 truncate to q28 and stay distinct from 0.29."""
+    values = np.arange(sample_count, dtype=np.float32)
+
+    stats = get_feature_stats(values, axis=0, keepdims=True, quantile_list=[0.289999999999, 0.29])
+
+    assert {k for k in stats if k.startswith("q")} == {"q28", "q29"}
+
+
+@pytest.mark.parametrize("colliding_quantiles", [[0.28, 0.285], [0.28, 0.289999999999], [0.5, 0.5]])
+@pytest.mark.parametrize("sample_count", [1, 10])
+def test_get_feature_stats_raises_on_quantile_key_collision(colliding_quantiles, sample_count):
+    """Quantiles that resolve to the same stats key raise ValueError instead of silently overwriting."""
+    values = np.arange(sample_count, dtype=np.float32)
+
+    with pytest.raises(ValueError, match="Quantile key collision"):
+        get_feature_stats(values, axis=0, keepdims=True, quantile_list=colliding_quantiles)
