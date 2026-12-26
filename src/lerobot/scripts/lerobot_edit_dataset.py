@@ -382,6 +382,7 @@ def _resolve_io_paths(
     input_path = (Path(root) if root else HF_LEROBOT_HOME / repo_id).resolve()
     output_repo_id = new_repo_id or default_new_repo_id or repo_id
     output_path = (Path(new_root) if new_root else HF_LEROBOT_HOME / output_repo_id).resolve()
+    _validate_output_outside_hub_cache(output_path)
     return output_repo_id, input_path, output_path
 
 
@@ -397,15 +398,18 @@ def _is_in_place(input_path: Path, output_path: Path) -> bool:
         return False
 
 
-def _validate_output_outside_hub_cache(output_path: Path) -> None:
+def _validate_output_outside_hub_cache(
+    output_path: Path,
+    *,
+    suggestion: str = "Use --new_root or --new_repo_id to write to a local path outside the cache.",
+) -> None:
     """Refuse to write an edited dataset inside or above the Hub cache, where snapshots must stay untouched."""
     output_path = output_path.resolve()
     hub_cache = HF_LEROBOT_HUB_CACHE.resolve()
     if output_path.is_relative_to(hub_cache) or hub_cache.is_relative_to(output_path):
         raise ValueError(
             f"Refusing to write edited dataset to {output_path}: it is inside or contains the "
-            f"Hugging Face Hub cache ({hub_cache}). Use --new_root or --new_repo_id to write to a "
-            "local path outside the cache."
+            f"Hugging Face Hub cache ({hub_cache}). {suggestion}"
         )
 
 
@@ -495,6 +499,11 @@ def handle_split(cfg: EditDatasetConfig) -> None:
         )
 
     repo_id = _require_repo_id(cfg)
+    if cfg.new_root is not None:
+        _validate_output_outside_hub_cache(Path(cfg.new_root))
+    else:
+        for split_name in cfg.operation.splits:
+            _validate_output_outside_hub_cache(HF_LEROBOT_HOME / f"{repo_id}_{split_name}")
     dataset = LeRobotDataset(repo_id, root=cfg.root)
 
     logging.info(f"Splitting dataset {repo_id} with splits: {cfg.operation.splits}")
@@ -540,6 +549,7 @@ def handle_merge(cfg: EditDatasetConfig) -> None:
 
     new_repo_id = _require_new_repo_id(cfg)
     output_dir = Path(cfg.new_root) if cfg.new_root else HF_LEROBOT_HOME / new_repo_id
+    _validate_output_outside_hub_cache(output_dir)
 
     logging.info(f"Merging datasets into {new_repo_id}")
     merged_dataset = merge_datasets(
@@ -616,6 +626,10 @@ def handle_modify_tasks(cfg: EditDatasetConfig) -> None:
 
     repo_id = _require_repo_id(cfg)
     dataset = LeRobotDataset(repo_id, root=cfg.root)
+    _validate_output_outside_hub_cache(
+        Path(dataset.root),
+        suggestion="modify_tasks edits in place; copy the dataset to a local directory and pass --root instead.",
+    )
     logging.warning(f"Modifying dataset in-place at {dataset.root}. Original data will be overwritten.")
 
     # Convert episode_tasks keys from string to int if needed (CLI passes strings)
@@ -678,6 +692,7 @@ def handle_convert_image_to_video(cfg: EditDatasetConfig) -> None:
         output_dir = HF_LEROBOT_HOME / output_repo_id
         logging.info(f"Saving to auto-generated location: {output_dir} as {output_repo_id}")
 
+    _validate_output_outside_hub_cache(output_dir)
     logging.info(f"Converting dataset {cfg.repo_id} to video format")
 
     new_dataset = convert_image_to_video_dataset(
@@ -718,7 +733,6 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
         cfg.new_root,
         default_new_repo_id=f"{repo_id}_recomputed_stats",
     )
-    _validate_output_outside_hub_cache(output_root)
     if cfg.root is None:
         # Resolve the real source directory (e.g. a Hub snapshot), not $HF_LEROBOT_HOME/repo_id.
         input_root = Path(LeRobotDataset(repo_id).root).resolve()
@@ -783,7 +797,6 @@ def handle_reencode_videos(cfg: EditDatasetConfig) -> None:
         cfg.new_root,
         default_new_repo_id=f"{repo_id}_reencoded",
     )
-    _validate_output_outside_hub_cache(output_root)
     if cfg.root is None:
         # Resolve the real source directory (e.g. a Hub snapshot), not $HF_LEROBOT_HOME/repo_id.
         input_root = Path(LeRobotDataset(repo_id).root).resolve()
