@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -25,9 +26,11 @@ from torch import Tensor
 from lerobot.configs import PreTrainedConfig
 from lerobot.lerobot_types import PolicyOutput
 from lerobot.utils.constants import ACTION, OBS_STATE, PREDICTION
+from lerobot.utils.feature_spec import FeatureSpec
 from lerobot.utils.import_utils import require_package
 
 from ..checkpoint import SafetensorsCheckpoint
+from ..chunk import ChunkPolicySpec
 from ..pretrained import PreTrainedPolicy
 from .configuration_fastwam import FastWAMConfig
 from .wan import (
@@ -248,6 +251,29 @@ class FastWAMPolicy(PreTrainedPolicy):
             self._cached_context = context
             self._cached_context_mask = context_mask
         return self._cached_context, self._cached_context_mask
+
+    def chunk_inference_spec(self) -> ChunkPolicySpec:
+        """Serve the current frame and the configured action horizon.
+
+        The video frames in `observation_delta_indices` are future training targets. Inference reads
+        only the current frame, state and task.
+        """
+        if self.config.n_obs_steps != 1:
+            raise ValueError("FastWAM chunk serving requires n_obs_steps=1.")
+        return ChunkPolicySpec(
+            prediction_steps=self.config.action_horizon,
+            execution_steps=self.config.n_action_steps,
+        )
+
+    def validate_chunk_input_features(self, features: tuple[FeatureSpec, ...]) -> None:
+        """Accept RGB cameras of any size, because the model resizes every frame itself."""
+        sizes = {name: (*feature.shape[1:], 3) for name, feature in self.config.image_features.items()}
+        for feature in features:
+            if feature.name in sizes and feature.kind != "rgb":
+                raise ValueError(f"FastWAM requires RGB camera inputs: {feature.name}.")
+        super().validate_chunk_input_features(
+            tuple(replace(feature, shape=sizes.get(feature.name, feature.shape)) for feature in features)
+        )
 
     def _batch_to_training_sample(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
         """Adapt a standard LeRobot batch to the FastWAM-native sample that
