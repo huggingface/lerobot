@@ -502,6 +502,15 @@ def materialize_mcap_dataset(
         root=dst_root,
         use_videos=use_videos,
         robot_type=meta.robot_type,
+        # Feed decoded frames straight to the video encoder instead of round-tripping
+        # them through a PNG file per frame (add_frame's default path): materialize
+        # already pays the real decode cost once in __getitems__ above, so writing each
+        # frame back to disk just to have ffmpeg read it straight back is pure waste.
+        # encoder_drop_on_full=False because this is an offline conversion, not a live
+        # capture loop -- there's no deadline to protect by dropping a frame, and a
+        # dropped frame here would silently shorten the video relative to the source.
+        streaming_encoding=use_videos,
+        encoder_drop_on_full=False,
     )
     # Shape-(1,) tabular features round-trip as 0-dim tensors on read (see
     # mcap_backend._feature_shapes), but add_frame/validate_frame expects the
