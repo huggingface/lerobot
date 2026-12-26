@@ -267,7 +267,7 @@ def mux_and_decode_by_position(messages: list[bytes], codec: str) -> dict[int, a
     change what a frame decodes to -- only (as observed) whether its container-level
     identity metadata survives the round trip.
     Used by both :func:`build_gop_time_and_keyframe_index` (ingest time) and
-    :meth:`lerobot.datasets.mcap_backend.McapDatasetReader._decode_gop_window_muxed`
+    :meth:`lerobot.datasets.mcap_backend.McapDatasetReader._decode_messages_muxed`
     (read time), with different message sources.
     """
     require_package("av", extra="av-dep")
@@ -275,6 +275,53 @@ def mux_and_decode_by_position(messages: list[bytes], codec: str) -> dict[int, a
     with av.open(buf) as in_container:
         in_stream = in_container.streams.video[0]
         return _recover_frames_by_position(in_container.decode(in_stream), codec, len(messages))
+
+
+def mux_and_decode_by_position_torchcodec(messages: list[bytes], codec: str) -> dict[int, np.ndarray]:
+    """TorchCodec counterpart of :func:`mux_and_decode_by_position`, used by the reader's
+    hot path when ``video_backend="torchcodec"`` (never at ingest time, which always uses
+    the pyav demux-only scan regardless of read-time backend). Shares the identical mux
+    step (:func:`_mux_annexb_to_buffer`, including SEI-stripping) and the same
+    position-identity-recovery principle, just reading each decoded frame's recovered
+    position off TorchCodec's own ``pts_seconds`` instead of PyAV's raw
+    ``frame.pts``/``frame.dts``: the synthetic per-message pts this format mints (one
+    integer "second" per position, see ``_mux_annexb_to_buffer``) survives TorchCodec's
+    own container-clock rescale exactly like it does PyAV's, so ``round(pts_seconds)``
+    recovers the same position ``_recover_frames_by_position`` does.
+
+    Safe only because GOP-encoded video with B-frames is rejected at ingest (see
+    ``mcap_convert.ingest_mcap_episodes``): every frame TorchCodec decodes therefore comes
+    out in the same order messages went in, modulo the same parameter-set-only-message
+    merge :func:`mux_and_decode_by_position` documents (recovered identically here, since
+    it's a property of the muxed container's own Annex-B parser, not of which library reads
+    it back).
+
+    Returns ``{position: frame}`` as channel-first (``C, H, W``) uint8 RGB arrays directly
+    -- TorchCodec's default decode layout already matches
+    :func:`lerobot.datasets.mcap_backend._frame_to_uint8_chw`'s output, so there's no
+    intermediate ``av.VideoFrame`` to convert, unlike the pyav path.
+    """
+    require_package("av", extra="av-dep")  # still used to mux
+    require_package("torchcodec", extra="dataset")
+    from torchcodec.decoders import VideoDecoder
+
+    buf = _mux_annexb_to_buffer(messages, codec)
+    decoder = VideoDecoder(buf.getvalue(), seek_mode="exact")
+    n_frames = len(decoder)
+    if n_frames == 0:
+        return {}
+    batch = decoder.get_frames_in_range(0, n_frames)
+    frames_by_position: dict[int, np.ndarray] = {}
+    for frame, pts_seconds in zip(batch.data, batch.pts_seconds.tolist(), strict=True):
+        position = round(pts_seconds)
+        if position in frames_by_position:
+            raise ValueError(
+                f"Two decoded frames (codec={codec!r}, {len(messages)} input messages) both "
+                f"recovered position {position} -- the pts identity mapping is not unique "
+                "for this stream, refusing to silently pick one."
+            )
+        frames_by_position[position] = frame.numpy()
+    return frames_by_position
 
 
 def _mux_annexb_to_buffer(messages: list[bytes], codec: str) -> io.BytesIO:

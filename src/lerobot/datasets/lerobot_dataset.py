@@ -75,6 +75,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         repo_type: str = "dataset",
         token: str | bool | None = None,
         video_decoder_cache_size: int | None = None,
+        features: list[str] | None = None,
     ):
         """
         2 modes are available for instantiating this class, depending on 2 different use cases:
@@ -222,6 +223,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 number of open video decoders each DataLoader worker keeps. Larger values cut
                 re-reads under a shuffled sampler at the cost of RAM. Defaults to the reader's own
                 default (256 for ``"lance"``).
+            features (list[str], optional): Restrict which feature keys are actually fetched and
+                decoded, for storage formats that support it (currently ``"mcap"`` only). ``None``
+                (the default) returns every feature, matching today's behavior. Administrative
+                columns (``timestamp``, ``frame_index``, ``episode_index``, ``index``,
+                ``task``/``task_index``) are always returned regardless of this list. A key left
+                out is never fetched or decoded at all, not just dropped afterward -- e.g.
+                requesting only one of several cameras means the others are never read from disk.
+                Raises if passed for a storage format that doesn't support it.
 
         Note:
             Write-mode parameters (``streaming_encoding``, ``batch_encoding_size``) passed to
@@ -310,6 +319,22 @@ class LeRobotDataset(torch.utils.data.Dataset):
             }
             if video_decoder_cache_size is not None:
                 reader_kwargs["video_decoder_cache_size"] = video_decoder_cache_size
+            if video_backend is not None:
+                if self.meta.storage_format != "mcap":
+                    raise ValueError(
+                        f"video_backend is only configurable for storage_format='mcap', got "
+                        f"{self.meta.storage_format!r} (the lance backend always decodes RGB video "
+                        "through torchcodec)."
+                    )
+            if self.meta.storage_format == "mcap":
+                reader_kwargs["video_backend"] = self._video_backend
+            if features is not None:
+                if self.meta.storage_format != "mcap":
+                    raise ValueError(
+                        f"features is only supported for storage_format='mcap', got "
+                        f"{self.meta.storage_format!r}."
+                    )
+                reader_kwargs["features"] = features
             self.reader = make_dataset_reader(self.meta.storage_format, **reader_kwargs)
             self.episodes = self.reader.episodes
             self.writer = None
@@ -318,6 +343,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
 
         if video_decoder_cache_size is not None:
             raise ValueError("video_decoder_cache_size only applies to non-default storage formats.")
+        if features is not None:
+            raise ValueError("features is only supported for storage_format='mcap'.")
         # The default format is always served by DatasetReader.
         reader = DatasetReader(
             meta=self.meta,

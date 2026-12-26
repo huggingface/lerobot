@@ -382,6 +382,14 @@ def ingest_mcap_episodes(
                 time_index[c.topic], gop_kf_positions[c.key], ep_has_bframes, ep_shape = (
                     build_gop_time_and_keyframe_index(src_path, c.topic, c.codec)
                 )
+                if ep_has_bframes:
+                    raise ValueError(
+                        f"Episode {ep_idx} ({src_path}): channel '{c.key}' (topic '{c.topic}') "
+                        "contains B-frames, which this ingest path rejects by policy -- a B-frame "
+                        "GOP can force decoding an entire episode's worth of video to serve a single "
+                        "frame (see McapDatasetReader._decode_gop_episode). Re-encode the source with "
+                        "a B-frame-free GOP structure (e.g. h264 with bf=0) before ingesting."
+                    )
                 gop_has_bframes[c.key] = gop_has_bframes.get(c.key, False) or ep_has_bframes
                 if c.key not in features:
                     features[c.key] = {

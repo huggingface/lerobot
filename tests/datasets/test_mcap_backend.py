@@ -1043,7 +1043,16 @@ def test_ingest_gop_video_with_leading_parameter_set_only_messages(tmp_path):
 # presentation order. Feeding packets one at a time to a bare CodecContext -- correct
 # for the no-B-frame fixtures above -- silently drops frames and misorders the rest
 # (confirmed empirically while designing this fix). McapDatasetReader instead mux-decodes
-# such channels through a real throwaway container (_decode_gop_window_muxed).
+# such channels through a real throwaway container (_decode_messages_muxed).
+#
+# Ingest-time policy update: B-frame GOPs are now rejected outright at
+# ingest_mcap_episodes (see test_ingest_rejects_bframe_video below) -- a B-frame GOP
+# can force decoding a whole episode to serve one frame, so a dataset is never allowed
+# to carry one. The mux-decode machinery below stays in use for every OTHER GOP
+# channel (B-frame-free ones still mux-decode, just over a narrower range -- see
+# _decode_messages_muxed's docstring), and the B-frame encoder fixture below is kept
+# because test_mux_and_decode_by_position_survives_dts_loss_at_flush_tail still needs
+# real B-frame bytes to exercise the pts/dts-recovery edge case it checks.
 
 BFRAME_FPS = 20
 BFRAME_GOP_SIZE = 12
@@ -1142,78 +1151,26 @@ def _write_raw_bframe_mcap(path: Path, packets: list[bytes], fps: int) -> None:
         writer.finish()
 
 
-@pytest.fixture
-def bframe_ingest_root(tmp_path) -> tuple[Path, list[np.ndarray]]:
-    packets, frames = _encode_gop_h264_bframes(BFRAME_N_FRAMES, BFRAME_FPS, BFRAME_GOP_SIZE, seed=0)
+def test_ingest_rejects_bframe_video(tmp_path):
+    """Ingest-time policy: B-frame GOPs are rejected outright rather than supported --
+    a B-frame GOP can force decoding an entire episode's worth of video to serve a
+    single frame (the pathological case found on real Labelbox data), so a dataset is
+    never allowed to carry one in the first place. Replaces the previous
+    successful-ingest-and-read tests for this fixture now that the behavior they
+    checked is no longer reachable through the public ingest path."""
+    packets, _frames = _encode_gop_h264_bframes(BFRAME_N_FRAMES, BFRAME_FPS, BFRAME_GOP_SIZE, seed=0)
     raw_path = tmp_path / "raw_bframe" / "ep_0.mcap"
     _write_raw_bframe_mcap(raw_path, packets, BFRAME_FPS)
 
-    dst_root = tmp_path / "ingested_bframe"
-    ingest_mcap_episodes(
-        mcap_paths=[raw_path],
-        channels=[ChannelSpec(key=BFRAME_VIDEO_KEY, topic=BFRAME_TOPIC, kind="video", codec="h264")],
-        dst_root=dst_root,
-        fps=BFRAME_FPS,
-        robot_type="bframe-bench",
-        tasks="encode test",
-    )
-    return dst_root, frames
-
-
-def test_ingest_bframe_video_metadata(bframe_ingest_root):
-    """The B-frame flag the reader dispatches on must be detected and persisted."""
-    dst_root, _ = bframe_ingest_root
-    ds = LeRobotDataset("bframe/mcap", root=dst_root)
-    assert ds.meta.features[BFRAME_VIDEO_KEY]["video_codec"] == "h264"
-    assert ds.meta.features[BFRAME_VIDEO_KEY]["video_has_bframes"] is True
-    assert ds.reader._gop_has_bframes[BFRAME_VIDEO_KEY] is True
-
-
-def test_ingest_bframe_video_scattered_random_access_correctness(bframe_ingest_root):
-    """Scattered/shuffled reads of a real B-frame stream must decode correctly -- the
-    bar already met for Lance's mp4 B-frame path: compare against an independent
-    ground-truth decode (a full, unwindowed decode of the exact same compressed bytes;
-    see `_encode_gop_h264_bframes`'s docstring for why it's still a meaningful check),
-    not merely 'doesn't crash'."""
-    dst_root, frames = bframe_ingest_root
-    ds = LeRobotDataset("bframe/mcap", root=dst_root, return_uint8=True)
-    assert len(ds) == BFRAME_N_FRAMES
-
-    rng = np.random.default_rng(1)
-    order = rng.permutation(BFRAME_N_FRAMES)[:14]  # scattered across all 4 GOPs
-    for local_idx in order:
-        local_idx = int(local_idx)
-        actual = ds[local_idx][BFRAME_VIDEO_KEY].numpy()
-        expected = np.transpose(frames[local_idx], (2, 0, 1))
-        np.testing.assert_array_equal(actual, expected)
-
-    # Batched + duplicated + out-of-order indices, exactly like the no-B-frame test.
-    indices = [40, 3, 40, 3, 25, 11]
-    items = ds.__getitems__(indices)
-    for idx, item in zip(indices, items, strict=True):
-        assert_items_equal(item, ds[idx])
-
-
-def test_ingest_bframe_video_range_spans_full_gop(bframe_ingest_root):
-    """Unlike the no-B-frame path (keyframe -> target), a B-frame channel's fetch range
-    must span the WHOLE GOP (keyframe -> next keyframe), mirroring the lance backend's
-    `_window_byte_range` -- verified here directly against the reader's own computed
-    keyframe index rather than indirectly through decode-call counting."""
-    dst_root, _ = bframe_ingest_root
-    ds = LeRobotDataset("bframe/mcap", root=dst_root)
-    kf_positions = ds.reader._kf_positions[BFRAME_VIDEO_KEY][0]
-    assert kf_positions.tolist() == list(range(0, BFRAME_N_FRAMES, BFRAME_GOP_SIZE))
-
-    # Reproduce _decode_gop_episode's own range computation for a target deep in GOP 2
-    # (indices [24, 35]) and confirm it reaches all the way to the start of GOP 3 (36),
-    # not just to the target -- a B-frame at the target can reference a later frame in
-    # the same GOP, which a target-only range would cut off.
-    target_idx = 30
-    kf_pos = max(int(np.searchsorted(kf_positions, target_idx, side="right")) - 1, 0)
-    lo_idx = int(kf_positions[kf_pos])
-    next_kf_pos = kf_pos + 1
-    hi_idx = int(kf_positions[next_kf_pos]) - 1 if next_kf_pos < len(kf_positions) else len(kf_positions) - 1
-    assert (lo_idx, hi_idx) == (24, 35)
+    with pytest.raises(ValueError, match="B-frames"):
+        ingest_mcap_episodes(
+            mcap_paths=[raw_path],
+            channels=[ChannelSpec(key=BFRAME_VIDEO_KEY, topic=BFRAME_TOPIC, kind="video", codec="h264")],
+            dst_root=tmp_path / "ingested_bframe",
+            fps=BFRAME_FPS,
+            robot_type="bframe-bench",
+            tasks="encode test",
+        )
 
 
 # ── pts/dts identity recovery robustness ──────────────────────────────────────────────

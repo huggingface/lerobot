@@ -52,7 +52,12 @@ import torch
 from numpy.typing import DTypeLike
 
 from lerobot.configs.video import DEFAULT_DEPTH_UNIT
-from lerobot.utils.import_utils import _mcap_available, _mcap_protobuf_available, require_package
+from lerobot.utils.import_utils import (
+    _mcap_available,
+    _mcap_protobuf_available,
+    get_safe_default_video_backend,
+    require_package,
+)
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader
@@ -70,6 +75,7 @@ from .mcap_utils import (  # noqa: F401
     localize_root,
     log_time_column,
     mux_and_decode_by_position,
+    mux_and_decode_by_position_torchcodec,
     topic_for_key,
     unpack_tensor,
 )
@@ -102,7 +108,7 @@ class _GopFrameLRU:
     """Per-worker LRU of decoded GOP video frames, keyed by ``(episode_index, key,
     message log_time_ns)`` and bounded by total byte size (mirrors the lance backend's
     ``_VideoDecoderLRU``, adapted to cache decoded frames directly rather than open
-    decoder handles: ``_decode_gop_window_muxed`` already decodes every frame in a
+    decoder handles: ``_decode_messages_muxed`` already decodes every frame in a
     window in one pass, so the only thing missing was persisting that output across
     calls instead of discarding it).
 
@@ -238,6 +244,16 @@ class McapDatasetReader(BaseDatasetReader):
         meta: Already-loaded dataset metadata (never rebuilt or mutated here).
         root: Local dir with ``meta/`` and per-episode ``.mcap`` files under ``data/``.
         episodes: Episode indices to select. ``None`` means all.
+        features: Feature keys to actually fetch/decode. ``None`` (the default) means
+            every feature the dataset declares, matching today's behavior. Administrative
+            columns (``timestamp``, ``frame_index``, ``episode_index``, ``index``,
+            ``task``/``task_index``) are always returned regardless of this list -- it
+            only restricts tabular and video *data* features. Narrowing this is a real
+            read-time saving, not just less post-processing: a key left out never gets
+            fetched or decoded at all, so e.g. requesting only one of several cameras
+            means the other cameras' chunks are never touched (see
+            ``_decode_gop_episode``'s cross-camera merged fetch -- fewer keys needed
+            means fewer, smaller merged windows to begin with).
         image_transforms: Optional torchvision v2 transform for camera frames.
         delta_timestamps: Feature key -> relative timestamp offsets (seconds), as
             in :class:`LeRobotDataset`.
@@ -247,6 +263,13 @@ class McapDatasetReader(BaseDatasetReader):
         depth_output_unit: Accepted for constructor-contract uniformity; unused
             (depth features are not supported in v1).
         token: Accepted for constructor-contract uniformity; unused (local-disk only, v1).
+        video_backend: GOP-encoded video decode backend, ``"pyav"`` or ``"torchcodec"``.
+            Defaults to whatever :func:`get_safe_default_video_backend` picks (torchcodec
+            when usable on this platform, otherwise pyav), the same default the default
+            format's own reader uses. Both backends decode through the identical muxed,
+            SEI-stripped in-memory container (see ``mux_and_decode_by_position`` /
+            ``mux_and_decode_by_position_torchcodec``) and recover the same frame content;
+            this only picks which library actually runs the decode.
         decode_pool_size: Max threads used to fetch/decode messages per batch.
         gop_frame_cache_bytes: Byte budget for the per-worker decoded-GOP-frame LRU
             (see ``_GopFrameLRU``), each DataLoader worker gets its own. Left as
@@ -266,6 +289,7 @@ class McapDatasetReader(BaseDatasetReader):
         meta: LeRobotDatasetMetadata,
         root: str | Path | None = None,
         episodes: list[int] | None = None,
+        features: list[str] | None = None,
         image_transforms: Callable | None = None,
         delta_timestamps: dict[str, list[float]] | None = None,
         tolerance_s: float = 1e-4,
@@ -273,6 +297,7 @@ class McapDatasetReader(BaseDatasetReader):
         return_uint8: bool = False,
         depth_output_unit: str = DEFAULT_DEPTH_UNIT,
         token: str | bool | None = None,
+        video_backend: str | None = None,
         decode_pool_size: int | None = None,
         gop_frame_cache_bytes: int | None = None,
     ):
@@ -281,6 +306,9 @@ class McapDatasetReader(BaseDatasetReader):
         self.root = Path(root) if root is not None else meta.root
         self.tolerance_s = tolerance_s
         self.return_uint8 = return_uint8
+        self._video_backend = video_backend if video_backend else get_safe_default_video_backend()
+        if self._video_backend not in ("pyav", "torchcodec"):
+            raise ValueError(f"video_backend must be 'pyav' or 'torchcodec', got {self._video_backend!r}.")
         self.set_image_transforms(image_transforms)
         self._decode_pool_size = decode_pool_size or 16
         # gop_frame_cache_bytes itself is resolved further down, once per-episode frame
@@ -296,6 +324,15 @@ class McapDatasetReader(BaseDatasetReader):
                 f"Depth features are not supported by the mcap backend yet: {self.meta.depth_keys}."
             )
 
+        self._selected_features: set[str] | None = None
+        if features is not None:
+            unknown = set(features) - set(self.meta.features)
+            if unknown:
+                raise ValueError(
+                    f"Unknown feature key(s) {sorted(unknown)}; available: {sorted(self.meta.features)}."
+                )
+            self._selected_features = set(features)
+
         self.episodes = resolve_episode_indices(episodes, meta.total_episodes)
         if self.episodes is not None and not self.episodes:
             raise ValueError("None of the requested episodes are in the dataset.")
@@ -308,6 +345,14 @@ class McapDatasetReader(BaseDatasetReader):
                 "lerobot.datasets.mcap_convert.convert_lerobot_dataset_to_mcap / ingest_mcap_episodes), "
                 "or confirm storage_format='mcap' is correct for this dataset."
             )
+
+        if self._selected_features is not None and delta_timestamps is not None:
+            excluded = set(delta_timestamps) - self._selected_features - set(_COMPUTED_KEYS)
+            if excluded:
+                raise ValueError(
+                    f"delta_timestamps references feature(s) {sorted(excluded)} not in `features`; "
+                    "add them to `features` or drop them from delta_timestamps."
+                )
 
         self.delta_indices = None
         if delta_timestamps is not None:
@@ -374,6 +419,16 @@ class McapDatasetReader(BaseDatasetReader):
         if not self._task_index_is_channel:
             self._task_index_per_episode = self._episode_numpy("task_index", np.int64)
 
+        # `_selected_features` (None = everything) only restricts actual data features --
+        # task_index is force-included whenever it's a real channel regardless of the
+        # user's list, since _build_item unconditionally derives item["task"] from it.
+        def _wanted(key: str) -> bool:
+            return (
+                self._selected_features is None
+                or key in self._selected_features
+                or (key == "task_index" and self._task_index_is_channel)
+            )
+
         self._tabular_keys = [
             key
             for key in self.meta.features
@@ -381,8 +436,10 @@ class McapDatasetReader(BaseDatasetReader):
             and key not in self.meta.video_keys
             and key not in self.meta.image_keys
             and (key != "task_index" or self._task_index_is_channel)
+            and _wanted(key)
         ]
-        self._stored_keys = self._tabular_keys + list(self.meta.video_keys)
+        self._video_keys = [key for key in self.meta.video_keys if _wanted(key)]
+        self._stored_keys = self._tabular_keys + self._video_keys
         # A declared shape of (1,) means "scalar-per-frame" throughout this codebase
         # (get_hf_features_from_features maps it to datasets.Value, not a length-1
         # sequence) -- store () so packed/decoded values round-trip as 0-dim tensors,
@@ -405,7 +462,7 @@ class McapDatasetReader(BaseDatasetReader):
         # every packet back to its preceding keyframe (see _decode_gop_episode below).
         self._gop_codec: dict[str, str] = {
             key: codec
-            for key in self.meta.video_keys
+            for key in self._video_keys
             if (codec := self.meta.features[key].get("video_codec")) is not None
         }
         # A GOP channel known to contain B-frames (set once by the converter, see
@@ -414,7 +471,7 @@ class McapDatasetReader(BaseDatasetReader):
         # to the decoder one at a time assuming output order matches input order, which
         # is false for B-frames (confirmed empirically: it both drops frames and
         # misorders the rest). Such a channel is instead decoded through a real
-        # container (see _decode_gop_window_muxed), mirroring how the lance backend
+        # container (see _decode_messages_muxed), mirroring how the lance backend
         # always decodes through a real mp4 container rather than bare packets. Channels
         # without B-frames keep the cheaper bare-Packet path unchanged.
         self._gop_has_bframes: dict[str, bool] = {
@@ -617,7 +674,7 @@ class McapDatasetReader(BaseDatasetReader):
         items = [self._build_item(plan, decoded) for plan in plans]
         if self._image_transforms is not None:
             for item in items:
-                for cam_key in self.meta.camera_keys:
+                for cam_key in self._video_keys:
                     item[cam_key] = self._image_transforms(item[cam_key])
         return items
 
@@ -808,8 +865,8 @@ class McapDatasetReader(BaseDatasetReader):
     ) -> dict[str, dict[int, np.ndarray]]:
         """GOP-stream counterpart of ``_fetch_episode_messages``: for each GOP-encoded
         video key, expands every requested grid position's matched message into a
-        message-index range, merges overlapping ranges, and decodes each merged run
-        through :meth:`_decode_gop_window_muxed`.
+        message-index range, merges overlapping ranges per key, and decodes each merged
+        run through :meth:`_decode_messages_muxed`.
 
         A channel without B-frames needs only [preceding keyframe, target] -- the
         message-index analogue of the lance backend's ``_window_byte_range`` -- since a
@@ -819,7 +876,7 @@ class McapDatasetReader(BaseDatasetReader):
         B-frame can reference a later frame within the same closed GOP, which a range
         that stops at the target could cut off. That's the only difference between the
         two cases -- the decode mechanism itself is the same either way (see
-        ``_decode_gop_window_muxed``'s docstring for why a bare, one-packet-at-a-time
+        ``_decode_messages_muxed``'s docstring for why a bare, one-packet-at-a-time
         decode was tried and rejected even for the no-B-frame case).
 
         ``keys_needed`` maps key -> {grid position: matched message log_time_ns}, the
@@ -840,52 +897,82 @@ class McapDatasetReader(BaseDatasetReader):
         quarter how many fit in the same byte budget (confirmed empirically: at 4
         cameras x ~140 full-HD frames, float32 caching blew well past a 4GB budget,
         causing eviction thrashing that silently defeated this cache entirely).
+
+        Each key's own [lo_ns, hi_ns] decode window is computed exactly as before, one
+        job per merged intra-key range -- but jobs from DIFFERENT keys (different
+        cameras) whose windows overlap in time are then merged again, across keys, by
+        :meth:`_merge_jobs_across_keys`, so a single multi-topic
+        :meth:`_fetch_messages_multi_topic` call can satisfy every camera needing data
+        out of the same stretch of the file. Without this second merge, synchronized
+        cameras sharing the same physical mcap chunks (the common case once B's writer
+        orders messages chronologically across channels) would each separately
+        decompress those same chunks -- confirmed empirically on real Labelbox data: 586
+        chunk decompressions for one ``ds[0]`` fetch against only 148 physical chunks in
+        the file, a ~4x redundant-decompression factor matching its 4 camera channels.
+        The actual per-camera decode (:meth:`_decode_messages_muxed`) is unchanged --
+        same number of decode calls as before, each fed from a shared fetch instead of a
+        solo one.
         """
-        path = episode_mcap_path(self.root, int(self._mcap_chunk[ep_idx]), int(self._mcap_file[ep_idx]))
         out_dtype = np.uint8 if self.return_uint8 else np.float32
         decoded: dict[str, dict[int, np.ndarray]] = {key: {} for key in keys_needed}
+
+        # Phase 1 (per key, unchanged from before): serve cache hits, then compute this
+        # key's own merged [lo_ns, hi_ns] decode windows -- one "job" per merged range.
+        jobs: list[tuple[str, int, int]] = []
+        for key, grid_to_ns in keys_needed.items():
+            arr = self._log_time_ns[key][ep_idx]
+            kf_positions = self._kf_positions[key][ep_idx]
+            has_bframes = self._gop_has_bframes[key]
+            target_ns = sorted(set(grid_to_ns.values()))
+
+            # Serve whatever's already in the cache first (see _GopFrameLRU's
+            # docstring) -- only genuine misses need a range computed and decoded.
+            remaining_ns = []
+            for ns in target_ns:
+                cache_key = (ep_idx, key, ns)
+                if cache_key in self._gop_frame_cache:
+                    decoded[key][ns] = _convert_frame_dtype(self._gop_frame_cache.get(cache_key), out_dtype)
+                else:
+                    remaining_ns.append(ns)
+            if not remaining_ns:
+                continue
+
+            ranges = []
+            for ns in remaining_ns:
+                target_idx = int(np.searchsorted(arr, ns))
+                kf_pos = max(int(np.searchsorted(kf_positions, target_idx, side="right")) - 1, 0)
+                lo_idx = int(kf_positions[kf_pos])
+                if has_bframes:
+                    next_kf_pos = kf_pos + 1
+                    hi_idx = (
+                        int(kf_positions[next_kf_pos]) - 1
+                        if next_kf_pos < len(kf_positions)
+                        else len(arr) - 1
+                    )
+                else:
+                    hi_idx = target_idx
+                ranges.append((lo_idx, hi_idx))
+            for lo_idx, hi_idx in self._merge_index_ranges(ranges):
+                jobs.append((key, int(arr[lo_idx]), int(arr[hi_idx])))
+
+        if not jobs:
+            return decoded
+
+        # Phase 2: merge jobs ACROSS keys by time overlap (regardless of which camera
+        # they came from), fetch each merged group once across every topic it covers,
+        # then decode each original job separately from its own slice of that shared
+        # fetch -- same decode granularity as before, shared fetch instead of solo.
+        path = episode_mcap_path(self.root, int(self._mcap_chunk[ep_idx]), int(self._mcap_file[ep_idx]))
         with open(path, "rb") as f:
             reader = make_reader(f)
-            for key, grid_to_ns in keys_needed.items():
-                arr = self._log_time_ns[key][ep_idx]
-                kf_positions = self._kf_positions[key][ep_idx]
-                has_bframes = self._gop_has_bframes[key]
-                target_ns = sorted(set(grid_to_ns.values()))
-
-                # Serve whatever's already in the cache first (see _GopFrameLRU's
-                # docstring) -- only genuine misses need a range computed and decoded.
-                remaining_ns = []
-                for ns in target_ns:
-                    cache_key = (ep_idx, key, ns)
-                    if cache_key in self._gop_frame_cache:
-                        decoded[key][ns] = _convert_frame_dtype(
-                            self._gop_frame_cache.get(cache_key), out_dtype
-                        )
-                    else:
-                        remaining_ns.append(ns)
-                if not remaining_ns:
-                    continue
-
-                ranges = []
-                for ns in remaining_ns:
-                    target_idx = int(np.searchsorted(arr, ns))
-                    kf_pos = max(int(np.searchsorted(kf_positions, target_idx, side="right")) - 1, 0)
-                    lo_idx = int(kf_positions[kf_pos])
-                    if has_bframes:
-                        next_kf_pos = kf_pos + 1
-                        hi_idx = (
-                            int(kf_positions[next_kf_pos]) - 1
-                            if next_kf_pos < len(kf_positions)
-                            else len(arr) - 1
-                        )
-                    else:
-                        hi_idx = target_idx
-                    ranges.append((lo_idx, hi_idx))
-                topic = self._topics[key]
-                codec_name = self._gop_codec[key]
-                for lo_idx, hi_idx in self._merge_index_ranges(ranges):
-                    lo_ns, hi_ns = int(arr[lo_idx]), int(arr[hi_idx])
-                    window = self._decode_gop_window_muxed(reader, topic, codec_name, lo_ns, hi_ns)
+            for group_lo, group_hi, members in self._merge_jobs_across_keys(jobs):
+                topics_in_group = sorted({self._topics[key] for key, _lo, _hi in members})
+                by_topic = self._fetch_messages_multi_topic(reader, topics_in_group, group_lo, group_hi)
+                for key, lo_ns, hi_ns in members:
+                    topic = self._topics[key]
+                    codec_name = self._gop_codec[key]
+                    messages = [(t, d) for t, d in by_topic.get(topic, []) if lo_ns <= t <= hi_ns]
+                    window = self._decode_messages_muxed(messages, codec_name)
                     # Cache EVERY frame the window decode produced, not just the ones
                     # this call needed: it was decoded either way, and a later sample
                     # landing elsewhere in the same window (very likely -- see
@@ -896,10 +983,47 @@ class McapDatasetReader(BaseDatasetReader):
         return decoded
 
     @staticmethod
-    def _decode_gop_window_muxed(
-        reader: Any, topic: str, codec_name: str, lo_ns: int, hi_ns: int
+    def _merge_jobs_across_keys(
+        jobs: list[tuple[str, int, int]],
+    ) -> list[tuple[int, int, list[tuple[str, int, int]]]]:
+        """Merge independent (key, lo_ns, hi_ns) decode jobs into shared time groups
+        whenever their windows overlap, regardless of which key each job belongs to, so
+        one combined multi-topic read can satisfy every job in a group instead of
+        fetching once per job. Each original job is preserved verbatim inside its
+        group's ``members`` list -- this only changes how the raw bytes feeding a job's
+        decode are fetched, not which bytes it decodes."""
+        ordered = sorted(jobs, key=lambda job: job[1])
+        groups: list[tuple[int, int, list[tuple[str, int, int]]]] = []
+        for job in ordered:
+            lo, hi = job[1], job[2]
+            if groups and lo <= groups[-1][1]:
+                g_lo, g_hi, members = groups[-1]
+                groups[-1] = (g_lo, max(g_hi, hi), [*members, job])
+            else:
+                groups.append((lo, hi, [job]))
+        return groups
+
+    @staticmethod
+    def _fetch_messages_multi_topic(
+        reader: Any, topics: list[str], lo_ns: int, hi_ns: int
+    ) -> dict[str, list[tuple[int, bytes]]]:
+        """One ``iter_messages`` call spanning every given topic over ``[lo_ns, hi_ns]``
+        -- each physical mcap chunk overlapping that window gets decompressed once
+        regardless of how many topics need data out of it, instead of once per topic.
+        Messages come back time-ordered globally; appending into each topic's own
+        bucket in that same order keeps each bucket time-ordered too, exactly matching
+        what a solo single-topic fetch over the same window would have produced."""
+        by_topic: dict[str, list[tuple[int, bytes]]] = {topic: [] for topic in topics}
+        for _schema, channel, message in reader.iter_messages(
+            topics=topics, start_time=lo_ns, end_time=hi_ns + 1, log_time_order=True
+        ):
+            by_topic[channel.topic].append((message.log_time, message.data))
+        return by_topic
+
+    def _decode_messages_muxed(
+        self, messages: list[tuple[int, bytes]], codec_name: str
     ) -> dict[int, np.ndarray]:
-        """Fetch every raw message in ``[lo_ns, hi_ns]`` and decode them together through
+        """Decode a time-ordered run of one camera's raw messages together through
         :func:`~lerobot.datasets.mcap_utils.mux_and_decode_by_position` -- the same
         real-container mux/demux technique ``build_gop_time_and_keyframe_index`` uses at
         ingest time (see its docstring for the full mechanism) -- then maps each decoded
@@ -916,15 +1040,19 @@ class McapDatasetReader(BaseDatasetReader):
         Always returns the compact uint8 form (see ``_frame_to_uint8_chw``) -- the caller
         caches this result directly, and converts to the reader's actual output dtype
         afterward (``_convert_frame_dtype``), whether served fresh or from the cache.
-        """
-        message_log_times: list[int] = []
-        raw_messages: list[bytes] = []
-        for _schema, _channel, message in reader.iter_messages(
-            topics=[topic], start_time=lo_ns, end_time=hi_ns + 1, log_time_order=True
-        ):
-            raw_messages.append(message.data)
-            message_log_times.append(message.log_time)
 
+        Dispatches on ``self._video_backend``: ``mux_and_decode_by_position`` (pyav) or
+        ``mux_and_decode_by_position_torchcodec`` -- see the latter's docstring for why
+        swapping decode libraries here is safe (B-frame content is rejected at ingest, so
+        there's no decoder-side reordering to recover from either way). The torchcodec
+        path already returns channel-first uint8 arrays, so no ``_frame_to_uint8_chw``
+        conversion step is needed for it.
+        """
+        message_log_times = [t for t, _d in messages]
+        raw_messages = [d for _t, d in messages]
+        if self._video_backend == "torchcodec":
+            frames_by_position = mux_and_decode_by_position_torchcodec(raw_messages, codec_name)
+            return {message_log_times[position]: frame for position, frame in frames_by_position.items()}
         frames_by_position = mux_and_decode_by_position(raw_messages, codec_name)
         return {
             message_log_times[position]: _frame_to_uint8_chw(frame)
@@ -968,7 +1096,7 @@ class McapDatasetReader(BaseDatasetReader):
                 # for administrative fields declared with shape (1,) (see _feature_shapes).
                 item[key] = torch.from_numpy(np.array(decoded[(abs_idx, key)]))
 
-        for key in self.meta.video_keys:
+        for key in self._video_keys:
             window = plan["windows"].get(key, [abs_idx])
             frames = torch.stack([torch.from_numpy(decoded[(g, key)]) for g in window])
             # Always squeeze dim 0, matching the default/lance readers: it only
