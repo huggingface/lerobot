@@ -20,6 +20,7 @@ import logging
 import os
 import warnings
 from copy import copy
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, TypeVar, Unpack
 
@@ -40,6 +41,7 @@ from lerobot.utils.import_utils import _peft_available, require_package
 
 from .checkpoint import SafetensorsCheckpoint, safetensors_shard_names
 from .chunk import ChunkPolicySpec, ExecutionMode
+from .common.checkpoint import load_complete_checkpoint
 from .utils import log_model_loading_keys, rename_legacy_vision_model_keys
 
 if TYPE_CHECKING or _peft_available:
@@ -114,6 +116,9 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
     _fsdp_forward_methods: ClassVar[tuple[str, ...]] = ("select_action", "predict_action_chunk")
     # Capability gate for the (future) activation-checkpointing wiring.
     supports_gradient_checkpointing: ClassVar[bool] = False
+    # Opt in per concrete class. Its constructor must tolerate meta tensors and
+    # must not keep references to parameters replaced by load_state_dict(assign=True).
+    _supports_meta_load: ClassVar[bool] = False
     # Declarative context-parallel plan (diffusers `ContextParallelModelPlan` semantics:
     # module FQN -> sequence split/gather spec). Reserved for the CP engine round.
     _cp_plan: ClassVar[dict[str, Any] | None] = None
@@ -235,25 +240,40 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
             config = copy(config)
             config.trust_remote_code = trust_remote_code
 
-        model_id = str(pretrained_name_or_path)
-        instance = cls(config, **kwargs)
-        device = config.device
-        if device is None:
-            # PreTrainedConfig.__post_init__ always resolves a device; None here is a programming error.
-            raise ValueError(f"{type(config).__name__}.device is unset; cannot load the weights")
-        weight_files = cls._resolve_weight_files(
-            model_id,
+        resolve_files = partial(
+            cls._resolve_weight_files,
+            str(pretrained_name_or_path),
             revision=revision,
             cache_dir=cache_dir,
             force_download=force_download,
             token=token,
             local_files_only=local_files_only,
         )
-        policy = cls._load_weight_files(instance, weight_files, device, strict)
+        # Check the concrete class only. Subclasses may need ordinary initialization.
+        use_meta = config.device is not None and vars(cls).get("_supports_meta_load", False)
+        files = resolve_files() if use_meta else None
+        if files is not None and len(files) == 1:
+            policy = load_complete_checkpoint(
+                cls, config, SafetensorsCheckpoint(files), strict=strict, **kwargs
+            )
+            if policy is not None:
+                return policy.eval()
 
+        instance = cls(config, **kwargs)
+        device = config.device
+        if device is None:
+            raise ValueError(f"{type(config).__name__}.device is unset; cannot load the weights")
+        if files is None:
+            files = resolve_files()
+        policy = cls._load_weight_files(instance, files, device, strict)
         policy.to(device)
         policy.eval()
         return policy
+
+    @classmethod
+    def _read_native_meta_checkpoint(cls, checkpoint: SafetensorsCheckpoint) -> dict[str, Tensor] | None:
+        """Read native weights for an opted-in policy without changing the sharded loader."""
+        return checkpoint.load_state_dict()
 
     @classmethod
     def _resolve_weight_files(cls, model_id: str, **hub_kwargs: Any) -> list[Path]:
