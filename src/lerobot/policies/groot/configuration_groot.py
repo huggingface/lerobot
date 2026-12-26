@@ -274,8 +274,9 @@ class GrootConfig(PreTrainedConfig):
     # Groot-specific model parameters
 
     # Path or HuggingFace model ID for the base GR00T N1.7 model whose backbone weights and
-    # checkpoint sidecars (statistics.json, processor_config.json, ...) are loaded. This is the
-    # model *source*, and is intentionally distinct from the inherited `pretrained_path`:
+    # checkpoint sidecars (statistics.json, processor_config.json, ...) are loaded. A fine-tuned
+    # checkpoint only takes config.json from it, and processor_config.json from a local folder. This
+    # is the model *source*, and is intentionally distinct from the inherited `pretrained_path`:
     # `pretrained_path` (`--policy.path`) points at a saved LeRobot checkpoint directory whose
     # `config.json` carries a `type` field, whereas a raw NVIDIA GR00T checkpoint has no such
     # field and so can only be loaded through `base_model_path` (`--policy.base_model_path`).
