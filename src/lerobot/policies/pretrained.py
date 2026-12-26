@@ -157,7 +157,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
     # value (transformers shards at 50 GB since v5.5, 5 GB before) and is written as
     # `model-XXXXX-of-NNNNN.safetensors` shards
     # plus `model.safetensors.index.json`. Only enable this for policies whose loader reaches
-    # `_resolve_weight_files`; independent loaders (PI0/PI05/PI0-FAST, XVLA, WALL-X, GR00T)
+    # `_resolve_weight_files`; independent loaders (XVLA, WALL-X, GR00T)
     # still require their own sharded-checkpoint support. `dcp_to_safetensors` always writes a
     # single `model.safetensors`.
     _max_shard_size: ClassVar[int | str] = _SINGLE_FILE_SHARD_SIZE

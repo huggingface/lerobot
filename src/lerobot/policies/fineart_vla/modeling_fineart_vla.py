@@ -48,6 +48,7 @@ from lerobot.utils.import_utils import (
 )
 
 from ..checkpoint import SafetensorsCheckpoint
+from ..common.openpi_checkpoint import convert_openpi_state_dict
 from ..common.vla_utils import make_att_2d_masks
 from ..pi05.modeling_pi05 import (
     PI05Policy,
@@ -1485,13 +1486,18 @@ class FineARTVLAPolicy(PI05Policy):
         log_model_loading_keys(missing_keys, unexpected_keys)
         return model
 
-    def _prepare_pretrained_state_dict(self, remapped_state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        remapped_state_dict = super()._prepare_pretrained_state_dict(remapped_state_dict)
+    def _convert_openpi_state_dict(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
+        remapped_state_dict = convert_openpi_state_dict(self, state_dict)
+        projection = self.model.proprio_history_proj
+        if projection is not None:
+            # PI0.5's base checkpoint has no projection of past states, which then keeps its random start.
+            fresh = projection.state_dict(prefix="model.proprio_history_proj.")
+            remapped_state_dict = fresh | remapped_state_dict
         # The text loss trains the language head; start it from the embeddings when absent.
         lm_head_key = "model.paligemma_with_expert.paligemma.lm_head.weight"
         embed_tokens_key = "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
         if lm_head_key not in remapped_state_dict and embed_tokens_key in remapped_state_dict:
-            remapped_state_dict[lm_head_key] = remapped_state_dict[embed_tokens_key].clone()
+            remapped_state_dict[lm_head_key] = remapped_state_dict[embed_tokens_key]
         return remapped_state_dict
 
     def get_optim_params(self):
