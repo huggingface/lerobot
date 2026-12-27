@@ -317,7 +317,11 @@ class Rotation:
         """Normalize ``(..., 4)`` xyzw quaternions in float64 (scipy's order of operations)."""
         q = np.array(q, dtype=np.float64, copy=True)
         x, y, z, w = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-        return q / np.sqrt(x * x + y * y + z * z + w * w)[..., None]
+        norm = np.sqrt(x * x + y * y + z * z + w * w)
+        invalid = ~(np.isfinite(norm) & (norm > 0.0))
+        if np.any(invalid):
+            raise ValueError(f"Quaternions must be non-zero finite vectors; got {q[invalid]}")
+        return q / norm[..., None]
 
     @staticmethod
     def _quat_xyzw_matrix(q: np.ndarray) -> np.ndarray:
@@ -351,6 +355,9 @@ class Rotation:
 
         The quaternion is normalized first. The operations are those of
         ``Rotation.from_quat(q).as_matrix()``, so the result has the same bits.
+
+        Raises:
+            ValueError: If any quaternion is zero or not finite.
         """
         return Rotation._quat_xyzw_matrix(Rotation._unit_quat_xyzw(q))
 
@@ -361,6 +368,9 @@ class Rotation:
         The operations are those of ``Rotation.from_matrix(m).as_quat()`` (the largest-component
         branch, then an exact normalization), so the result has the same bits. The sign is not made
         canonical.
+
+        Raises:
+            ValueError: If any matrix gives a quaternion that is zero or not finite.
         """
         m = np.asarray(m, dtype=np.float64)
         flat = m.reshape(-1, 3, 3)
