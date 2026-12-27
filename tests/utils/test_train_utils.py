@@ -95,6 +95,21 @@ def test_update_last_checkpoint(tmp_path):
     assert last_checkpoint.resolve() == checkpoint
 
 
+def test_update_last_checkpoint_replaces_existing_link(tmp_path):
+    old_checkpoint, new_checkpoint = tmp_path / "0005", tmp_path / "0010"
+    old_checkpoint.mkdir()
+    new_checkpoint.mkdir()
+    update_last_checkpoint(old_checkpoint)
+    # Left behind by a process killed before it moved the temporary link into place.
+    stale_link = tmp_path / f"{LAST_CHECKPOINT_LINK}.tmp"
+    stale_link.symlink_to(old_checkpoint.name)
+
+    update_last_checkpoint(new_checkpoint)
+
+    assert (tmp_path / LAST_CHECKPOINT_LINK).resolve() == new_checkpoint
+    assert not stale_link.is_symlink()
+
+
 # save_checkpoint round-trips (all formats, real policies) live in
 # tests/common/test_checkpoint_save_resume.py.
 

@@ -546,17 +546,22 @@ def start_learner(
     logging.info("[LEARNER] gRPC server stopped")
 
 
-def _recover_dataset_dir(final_dir: str) -> None:
+def _recover_dataset_dir(final_dir: str) -> bool:
     """Restore ``final_dir`` from its ``.old`` sibling.
 
     A process killed in the small gap between the two renames inside
     ``_atomic_dataset_dump`` leaves the old dataset parked in ``.old`` with
     ``final_dir`` missing. Without this, the next resume crashes on a
     nonexistent dataset directory.
+
+    Returns:
+        bool: Whether ``final_dir`` holds a dataset. It does not if the first-ever dump
+        was interrupted or failed, as there is no previous dataset to restore.
     """
     old_dir = final_dir + ".old"
     if not os.path.exists(final_dir) and os.path.exists(old_dir):
         os.rename(old_dir, final_dir)
+    return os.path.exists(final_dir)
 
 
 def _atomic_dataset_dump(buffer: ReplayBuffer, repo_id: str, fps: int, final_dir: str) -> None:
@@ -583,14 +588,9 @@ def _atomic_dataset_dump(buffer: ReplayBuffer, repo_id: str, fps: int, final_dir
     try:
         os.rename(partial_dir, final_dir)
     except BaseException:
-        # Swap failed (kill in the rename gap, disk error): restore the old
-        # dataset if there is one (on a first-ever dump there is none).
-        if os.path.exists(final_dir):
-            shutil.rmtree(final_dir)
-        if os.path.exists(partial_dir):
-            shutil.rmtree(partial_dir)
-        if os.path.exists(old_dir):
-            os.rename(old_dir, final_dir)
+        # Swap failed (disk error): restore the old dataset if there is one. An interrupt can
+        # also land here right after the rename, in which case final_dir is the new dataset.
+        _recover_dataset_dir(final_dir)
         raise
     if os.path.exists(old_dir):
         shutil.rmtree(old_dir)
@@ -855,7 +855,12 @@ def initialize_replay_buffer(
     Returns:
         ReplayBuffer: Initialized replay buffer
     """
-    if not cfg.resume:
+    dataset_path = os.path.join(cfg.output_dir, "dataset")
+    has_dataset = cfg.resume and _recover_dataset_dir(dataset_path)
+    if cfg.resume and not has_dataset:
+        logging.warning(f"No online dataset found in {dataset_path}, resuming with an empty replay buffer")
+
+    if not has_dataset:
         return ReplayBuffer(
             capacity=cfg.policy.online_buffer_capacity,
             device=device,
@@ -865,8 +870,6 @@ def initialize_replay_buffer(
         )
 
     logging.info("Resume training load the online dataset")
-    dataset_path = os.path.join(cfg.output_dir, "dataset")
-    _recover_dataset_dir(dataset_path)
 
     # NOTE: In RL is possible to not have a dataset.
     repo_id = None
@@ -901,13 +904,18 @@ def initialize_offline_replay_buffer(
     Returns:
         ReplayBuffer: Initialized offline replay buffer
     """
-    if not cfg.resume:
+    dataset_offline_path = os.path.join(cfg.output_dir, "dataset_offline")
+    has_dataset = cfg.resume and _recover_dataset_dir(dataset_offline_path)
+    if cfg.resume and not has_dataset:
+        logging.warning(
+            f"No offline dataset found in {dataset_offline_path}, reloading {cfg.dataset.repo_id}"
+        )
+
+    if not has_dataset:
         logging.info("make_dataset offline buffer")
         offline_dataset = make_dataset(cfg)
     else:
         logging.info("load offline dataset")
-        dataset_offline_path = os.path.join(cfg.output_dir, "dataset_offline")
-        _recover_dataset_dir(dataset_offline_path)
         offline_dataset = LeRobotDataset(
             repo_id=cfg.dataset.repo_id,
             root=dataset_offline_path,
