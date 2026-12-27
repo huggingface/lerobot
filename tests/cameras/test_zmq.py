@@ -15,12 +15,15 @@
 # limitations under the License.
 
 import base64
+from threading import Event
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 import pytest
 
 from lerobot.cameras.zmq import ZMQCamera, ZMQCameraConfig
+from lerobot.utils.errors import DeviceNotConnectedError
 
 
 @pytest.fixture
@@ -57,8 +60,41 @@ def test_named_camera_waits_for_its_frame(stream):
 def test_other_camera_does_not_satisfy_timeout(stream):
     camera, sender = stream
     sender.send_json({"images": {"head": jpeg(20)}})
-    with pytest.raises(TimeoutError):
+    with pytest.raises(TimeoutError, match=r"only sent \['head'\]"):
         camera._read_from_hardware()
+
+
+@pytest.mark.parametrize("head_streaming", [True, False])
+def test_disconnect_interrupts_pending_read(stream, head_streaming: bool) -> None:
+    camera, sender = stream
+    camera.timeout_ms = 5000
+    camera.stop_event = Event()
+    if head_streaming:
+        sender.send_json({"images": {"head": jpeg(20)}})
+
+    def stop_during_poll(timeout: int, flags: int) -> int:
+        assert 0 < timeout <= 100
+        camera.stop_event.set()
+        return flags if head_streaming else 0
+
+    with (
+        patch.object(camera.socket, "poll", side_effect=stop_during_poll),
+        pytest.raises(DeviceNotConnectedError),
+    ):
+        camera._read_from_hardware()
+
+
+def test_silent_camera_uses_full_read_timeout(stream) -> None:
+    camera, _ = stream
+    camera.timeout_ms = 250
+    with (
+        patch("lerobot.cameras.zmq.camera_zmq.time") as clock,
+        patch.object(camera.socket, "poll", return_value=0) as poll,
+    ):
+        clock.monotonic.side_effect = [0, 0, 0.1, 0.2, 0.25]
+        with pytest.raises(TimeoutError, match="timeout after 250ms"):
+            camera._read_from_hardware()
+    assert [call.args[0] for call in poll.call_args_list] == [100, 100, 50]
 
 
 def test_default_camera_accepts_single_stream(stream):

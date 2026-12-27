@@ -187,10 +187,20 @@ class ZMQCamera(Camera):
         # The server publishes only cameras with fresh frames. Other streams must
         # neither stand in for the requested camera nor restart its timeout.
         deadline = time.monotonic() + self.timeout_ms / 1000
+        other_cameras: set[str] = set()
+        stop_event = self.stop_event
         while True:
+            if stop_event is not None and stop_event.is_set():
+                raise DeviceNotConnectedError(f"{self} is disconnecting.")
+
             remaining_ms = math.ceil((deadline - time.monotonic()) * 1000)
-            if remaining_ms <= 0 or not self.socket.poll(remaining_ms, zmq.POLLIN):
-                raise TimeoutError(f"{self} timeout after {self.timeout_ms}ms")
+            if remaining_ms <= 0:
+                seen = f", the server only sent {sorted(other_cameras)}" if other_cameras else ""
+                raise TimeoutError(f"{self} timeout after {self.timeout_ms}ms{seen}")
+
+            # Check for disconnects even when the server stops sending frames.
+            if not self.socket.poll(min(remaining_ms, 100), zmq.POLLIN):
+                continue
 
             data = json.loads(self.socket.recv_string())
             if "images" not in data:
@@ -203,6 +213,7 @@ class ZMQCamera(Camera):
             if self.camera_name == DEFAULT_CAMERA_NAME and images:
                 img_b64 = next(iter(images.values()))
                 break
+            other_cameras.update(images)
 
         # Decode base64 JPEG
         img_bytes = base64.b64decode(img_b64)
