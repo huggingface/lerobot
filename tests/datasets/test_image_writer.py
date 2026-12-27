@@ -13,8 +13,9 @@
 # limitations under the License.
 import queue
 from multiprocessing import queues
+from pathlib import Path
 from threading import Event
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -28,7 +29,9 @@ from lerobot.datasets.image_writer import (
     safe_stop_image_writer,
     write_image,
 )
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from tests.fixtures.constants import DUMMY_HWC
+from tests.fixtures.dataset_factories import LeRobotDatasetFactory, add_frames
 
 pytestmark = pytest.mark.dataset
 
@@ -361,26 +364,38 @@ def test_with_different_image_formats(tmp_path, img_array_factory):
         writer.stop()
 
 
-def test_safe_stop_image_writer_decorator():
-    class MockWriter:
-        def __init__(self):
-            self.image_writer = MagicMock(spec=AsyncImageWriter)
-
-    class MockDataset:
-        def __init__(self):
-            self.writer = MockWriter()
-
+@pytest.mark.parametrize("num_frames", [0, 1])
+def test_safe_stop_image_writer_decorator(
+    tmp_path: Path, empty_lerobot_dataset_factory: LeRobotDatasetFactory, num_frames: int
+) -> None:
     @safe_stop_image_writer
-    def function_that_raises_exception(dataset=None):
-        raise Exception("Test exception")
+    def record(dataset: LeRobotDataset) -> None:
+        add_frames(dataset, 1)
+        raise RuntimeError("Recording failed")
 
-    dataset = MockDataset()
+    dataset = empty_lerobot_dataset_factory(
+        root=tmp_path / "dataset",
+        features={"image": {"dtype": "image", "shape": DUMMY_HWC, "names": ["height", "width", "channels"]}},
+        image_writer_threads=1,
+    )
+    try:
+        if num_frames:
+            add_frames(dataset, num_frames)
+            dataset.save_episode()
+        image_writer = dataset.writer.image_writer
 
-    with pytest.raises(Exception) as exc_info:
-        function_that_raises_exception(dataset=dataset)
+        with pytest.raises(RuntimeError, match="Recording failed"):
+            record(dataset=dataset)
 
-    assert str(exc_info.value) == "Test exception"
-    dataset.writer.image_writer.stop.assert_called_once()
+        assert not any(thread.is_alive() for thread in image_writer.threads)
+        assert dataset.writer.image_writer is None
+
+        dataset.clear_episode_buffer()
+        add_frames(dataset, 1)
+        dataset.save_episode()
+        assert len(dataset) == num_frames + 1
+    finally:
+        dataset.finalize()
 
 
 def test_save_image_returns_before_write_finishes(tmp_path, img_tensor_factory):
