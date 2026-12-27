@@ -189,6 +189,34 @@ def test_render_messages_step_falls_back_per_sample_in_batched_language():
     assert data["target_message_indices"] == [[], []]
 
 
+def test_batched_rows_without_language_use_the_task_fallback():
+    recipe = TrainingRecipe(
+        messages=[
+            MessageTurn(role="user", content="${task}", stream="high_level"),
+            MessageTurn(role="assistant", content="${subtask}", stream="low_level", target=True),
+        ]
+    )
+    subtask = {"role": "assistant", "content": "reach carefully", "style": "subtask", "timestamp": 0.0}
+    transition = create_transition(
+        complementary_data={
+            "task": ["pick the cube", "open the drawer"],
+            "timestamp": torch.tensor([0.0, 0.0]),
+            "index": torch.tensor([7, 8]),
+            "language_persistent": [[], [subtask]],
+            "language_events": [[], []],
+        },
+    )
+
+    data = RenderTrainingMessagesStep(recipe)(transition)[TransitionKey.COMPLEMENTARY_DATA]
+
+    assert data["messages_rendered"] == [
+        [{"role": "user", "content": "pick the cube"}],
+        [{"role": "user", "content": "open the drawer"}, {"role": "assistant", "content": "reach carefully"}],
+    ]
+    assert data["message_streams"] == [["low_level"], ["high_level", "low_level"]]
+    assert data["target_message_indices"] == [[], [1]]
+
+
 def test_render_messages_step_rejects_mismatched_non_empty_language_batches():
     recipe = TrainingRecipe(
         messages=[
