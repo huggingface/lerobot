@@ -238,6 +238,28 @@ class TestQuantizeDequantize:
             )
             arr = recovered.numpy() if output_tensor else recovered
             assert np.all(np.isfinite(arr))
+            np.testing.assert_allclose(arr[0], depth_mm / 1000.0, atol=0.02)
+
+    def test_log_quantize_preserves_existing_float32_codes(self):
+        x = np.array(
+            [[0.5340524911880493, 0.8200950026512146, 1.0065900087356567]],
+            dtype=np.float32,
+        )
+        codes = quantize_depth(x, depth_min=0.5, depth_max=4.0, shift=0.3, use_log=True, video_backend=None)
+        np.testing.assert_array_equal(codes, np.array([[101, 819, 1194]], dtype=np.uint16))
+
+    def test_dequantize_log_near_float32_max_no_warning(self):
+        codes = np.array([[0, DEPTH_QMAX]], dtype=np.uint16)
+        out = dequantize_depth(
+            codes,
+            depth_min=1.0,
+            depth_max=float(np.finfo(np.float32).max),
+            shift=0.0,
+            use_log=True,
+            output_unit=DEPTH_METER_UNIT,
+            output_tensor=False,
+        )
+        assert np.all(np.isfinite(out))
 
     def test_numpy_float16_and_huge_int_params(self):
         depth = np.ones((2, 2), dtype=np.float32)

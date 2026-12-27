@@ -47,10 +47,12 @@ _FLOAT32_MIN_NORMAL = float(np.finfo(np.float32).tiny)
 
 def _to_finite_float(value: float, name: str) -> float:
     """Convert a scalar parameter to a finite Python ``float`` without numpy promotion."""
+    if isinstance(value, str):
+        raise TypeError(f"{name} must be numeric, got {type(value).__name__}")
     try:
         value_f = float(value)
     except OverflowError as exc:
-        raise ValueError(f"{name} must be finite in float32, got {name}={value}") from exc
+        raise ValueError(f"{name} must be finite, got {name}={str(value)[:40]}") from exc
     if not math.isfinite(value_f):
         raise ValueError(f"{name} must be finite, got {name}={value}")
     return value_f
@@ -193,10 +195,18 @@ def quantize_depth(
                 f"depth_min + shift must be positive for logarithmic quantization, "
                 f"got depth_min={depth_min} + shift={shift} = {min_shifted}"
             )
-        log_min = math.log(min_shifted)
-        log_max = math.log(max_shifted)
-        log_min_f32 = float(np.log(np.float32(min_shifted)))
-        log_max_f32 = float(np.log(np.float32(max_shifted)))
+        # Preserve float32 addition here to match existing quantized codes bit-for-bit.
+        min_shifted_u = depth_min_u + shift_u
+        max_shifted_u = depth_max_u + shift_u
+        if float(min_shifted_u) <= 0.0:
+            raise ValueError(
+                f"depth_min + shift must be positive for logarithmic quantization, "
+                f"got depth_min={depth_min} + shift={shift} = {float(min_shifted_u)}"
+            )
+        log_min = math.log(float(min_shifted_u))
+        log_max = math.log(float(max_shifted_u))
+        log_min_f32 = float(np.log(min_shifted_u))
+        log_max_f32 = float(np.log(max_shifted_u))
         if log_max <= log_min or log_max_f32 <= log_min_f32:
             raise ValueError(
                 f"depth_max must be greater than depth_min in float32 log space, "
@@ -363,7 +373,8 @@ def dequantize_depth(
     np.multiply(arr, scale, out=buf)
     np.add(buf, offset, out=buf)
     if use_log:
-        np.exp(buf, out=buf)
+        with np.errstate(over="ignore"):
+            np.exp(buf, out=buf)
         np.subtract(buf, shift_m, out=buf)
     np.clip(buf, depth_min_m, depth_max_m, out=buf)
     buf = np.expand_dims(buf, axis=-1) if output_channel_last else np.expand_dims(buf, axis=-3)
