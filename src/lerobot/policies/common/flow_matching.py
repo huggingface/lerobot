@@ -290,7 +290,7 @@ def euler_integrate(
             velocity must have the same shape and dtype as ``x_t``.
         noise: Initial sample of shape ``(batch_size, ...)``: ``x_1`` under ``NOISE_AT_ONE``,
             ``x_0`` under ``NOISE_AT_ZERO``.
-        num_steps: Number of Euler steps. Required unless ``time_grid`` is given.
+        num_steps: Positive number of Euler steps. Required unless ``time_grid`` is given.
         convention: Which end of the schedule holds the noise.
         step_aware: Call ``denoise_fn`` as ``denoise_fn(x_t, time_tensor, step)`` with the
             integer index of the current Euler step. Policies whose network input is a discrete
@@ -332,6 +332,8 @@ def euler_integrate(
         num_steps = time_grid.shape[0] - 1
     elif num_steps is None:
         raise ValueError("euler_integrate requires either num_steps or time_grid")
+    elif num_steps <= 0:
+        raise ValueError(f"num_steps must be positive, got {num_steps}")
 
     # Clean tokens sit at the far end of the schedule from the noise.
     clean_time = 0.0 if noise_at_one else 1.0

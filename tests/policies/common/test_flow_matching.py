@@ -562,6 +562,13 @@ def test_euler_integrate_requires_prefix_mask_in_both_conventions():
             )
 
 
+@pytest.mark.parametrize("num_steps", [0, -1])
+def test_euler_integrate_rejects_nonpositive_steps(num_steps: int) -> None:
+    # A negative count would otherwise return the starting noise as a predicted action.
+    with pytest.raises(ValueError, match="num_steps must be positive"):
+        euler_integrate(lambda x_t, time: torch.ones_like(x_t), torch.zeros(1, 4, 1), num_steps)
+
+
 def test_euler_integrate_rejects_missing_and_conflicting_step_counts():
     noise = torch.ones(1, 4, 1)
     fn = lambda x_t, time: torch.ones_like(x_t)  # noqa: E731
