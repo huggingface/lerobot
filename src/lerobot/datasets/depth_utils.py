@@ -52,10 +52,19 @@ def _to_finite_float(value: float, name: str) -> float:
     try:
         value_f = float(value)
     except OverflowError as exc:
-        raise ValueError(f"{name} must be finite, got {name}={str(value)[:40]}") from exc
+        raise ValueError(f"{name} must be finite (value too large to convert to float)") from exc
     if not math.isfinite(value_f):
         raise ValueError(f"{name} must be finite, got {name}={value}")
     return value_f
+
+
+def _scale_to_float32(raw: float, value_f: float, unit_scale: float, name: str) -> np.float32:
+    """Scale ``raw`` into the working unit as ``float32`` without overflow warnings."""
+    scaled = value_f * unit_scale
+    _to_finite_float32(scaled, name)
+    if isinstance(raw, np.floating) and unit_scale != 1.0 and abs(scaled) <= float(np.finfo(raw.dtype).max):
+        return np.float32(raw * unit_scale)
+    return np.float32(scaled)
 
 
 def _to_finite_float32(value: float, name: str) -> np.float32:
@@ -171,11 +180,11 @@ def quantize_depth(
 
     depth_f, resolved_unit = _depth_input_to_float32_and_unit(depth, input_unit=input_unit)
 
-    # Convert depth_min, depth_max, and shift to the resolved input unit in float64 first.
+    # Convert depth_min, depth_max, and shift to the resolved input unit.
     unit_scale = 1.0 if resolved_unit == DEPTH_METER_UNIT else MM_PER_METRE
-    depth_min_u = _to_finite_float32(depth_min_m * unit_scale, "depth_min")
-    depth_max_u = _to_finite_float32(depth_max_m * unit_scale, "depth_max")
-    shift_u = _to_finite_float32(shift_m * unit_scale, "shift") if use_log else np.float32(0.0)
+    depth_min_u = _scale_to_float32(depth_min, depth_min_m, unit_scale, "depth_min")
+    depth_max_u = _scale_to_float32(depth_max, depth_max_m, unit_scale, "depth_max")
+    shift_u = _scale_to_float32(shift, shift_m, unit_scale, "shift") if use_log else np.float32(0.0)
 
     # Normalization and quantization is performed in the resolved input unit.
     if use_log:
@@ -316,10 +325,15 @@ def dequantize_depth(
             )
         scale = (log_max - log_min) / DEPTH_QMAX
         offset = log_min
-        # Reject mappings that collapse to a constant endpoint in float32.
-        if float(np.float32(log_max)) <= float(np.float32(log_min)) or float(
-            np.float32(offset + DEPTH_QMAX * scale)
-        ) <= float(np.float32(offset)):
+        # Reject mappings whose actual float32 decode endpoints collapse to one value.
+        endpoints = np.array([0, DEPTH_QMAX], dtype=np.float32)
+        np.multiply(endpoints, scale, out=endpoints)
+        np.add(endpoints, offset, out=endpoints)
+        with np.errstate(over="ignore"):
+            np.exp(endpoints, out=endpoints)
+        np.subtract(endpoints, shift_m, out=endpoints)
+        np.clip(endpoints, depth_min_m, depth_max_m, out=endpoints)
+        if float(endpoints[1]) <= float(endpoints[0]):
             raise ValueError(
                 f"depth_max must be greater than depth_min in float32 log space, "
                 f"got depth_min={depth_min}, depth_max={depth_max}, shift={shift}"

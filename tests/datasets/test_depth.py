@@ -196,12 +196,35 @@ class TestQuantizeDequantize:
             )
 
     def test_collapsed_log_range_dequantize_raises(self):
-        codes = np.zeros((H, W), dtype=np.uint16)
-        for shift in (1e9, 1e20):
+        codes = np.array([[0, DEPTH_QMAX]], dtype=np.uint16)
+        for depth_min, depth_max, shift in (
+            (0.1, 10.0, 1e9),
+            (0.1, 10.0, 1e20),
+            (1.0, 1.001, 3000.0),
+            (0.1, 10.0, 30_000_000.0),
+        ):
             with pytest.raises(ValueError, match="greater than depth_min"):
                 dequantize_depth(
-                    codes, depth_min=0.1, depth_max=10.0, shift=shift, use_log=True, output_tensor=False
+                    codes,
+                    depth_min=depth_min,
+                    depth_max=depth_max,
+                    shift=shift,
+                    use_log=True,
+                    output_tensor=False,
                 )
+
+    def test_dequantize_log_distinct_float32_endpoints_allowed(self):
+        codes = np.array([[0, DEPTH_QMAX]], dtype=np.uint16)
+        out = dequantize_depth(
+            codes,
+            depth_min=1.0,
+            depth_max=1.001,
+            shift=2125.0,
+            use_log=True,
+            output_unit=DEPTH_METER_UNIT,
+            output_tensor=False,
+        )
+        assert out[0, 0, 1] > out[0, 0, 0]
 
     def test_float32_overflow_raises(self):
         depth = _depth_metres_ramp()
@@ -270,7 +293,12 @@ class TestQuantizeDequantize:
         with pytest.raises(ValueError, match="finite"):
             quantize_depth(depth, depth_max=10**400, use_log=False, video_backend=None)
         with pytest.raises(ValueError, match="finite"):
-            dequantize_depth(codes, depth_max=10**400, use_log=False, output_tensor=False)
+            dequantize_depth(codes, depth_max=10**5000, use_log=False, output_tensor=False)
+        depth_mm = np.array([[532]], dtype=np.uint16)
+        code = quantize_depth(
+            depth_mm, depth_min=0.5, depth_max=4.0, shift=np.float16(0.3), use_log=True, video_backend=None
+        )
+        np.testing.assert_array_equal(code, np.array([[96]], dtype=np.uint16))
 
     def test_linear_intermediate_overflow_raises(self):
         depth = _depth_metres_ramp()
