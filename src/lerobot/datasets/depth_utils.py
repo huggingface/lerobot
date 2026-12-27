@@ -75,6 +75,16 @@ def _to_finite_float32(value: float, name: str) -> np.float32:
     return np.float32(value_f)
 
 
+def _validate_scale(scale: float, depth_min: float, depth_max: float) -> None:
+    """Reject quantization scales that are non-finite or subnormal in ``float32``."""
+    scale_f32 = float(np.float32(scale))
+    if not math.isfinite(scale) or not math.isfinite(scale_f32) or scale_f32 < _FLOAT32_MIN_NORMAL:
+        raise ValueError(
+            f"quantization scale must be finite and normal in float32, "
+            f"got depth_min={depth_min}, depth_max={depth_max}, scale={scale}"
+        )
+
+
 def _validate_quant_params(
     depth_min: float, depth_max: float, shift: float, use_log: bool
 ) -> tuple[float, float, float]:
@@ -221,6 +231,9 @@ def quantize_depth(
                 f"depth_max must be greater than depth_min in float32 log space, "
                 f"got depth_min={depth_min}, depth_max={depth_max}, shift={shift}"
             )
+        log_span_m = math.log(depth_max_m + shift_m) - math.log(depth_min_m + shift_m)
+        if math.isfinite(log_span_m):
+            _validate_scale(log_span_m / DEPTH_QMAX, depth_min, depth_max)
         norm = (np.log(depth_f + shift_u) - log_min) / (log_max - log_min)
     else:
         denom = float(depth_max_u) - float(depth_min_u)
@@ -234,6 +247,9 @@ def quantize_depth(
                 f"depth_max must be greater than depth_min in float32, "
                 f"got depth_min={depth_min}, depth_max={depth_max}"
             )
+        span_m = depth_max_m - depth_min_m
+        if math.isfinite(span_m):
+            _validate_scale(span_m / DEPTH_QMAX, depth_min, depth_max)
         norm = (depth_f - depth_min_u) / np.float32(denom)
 
     quantized = np.rint(norm * DEPTH_QMAX).clip(0, DEPTH_QMAX).astype(np.uint16, copy=False)
@@ -347,12 +363,20 @@ def dequantize_depth(
             )
         scale = span / DEPTH_QMAX
         offset = depth_min_m
-    scale_f32 = float(np.float32(scale))
-    if not math.isfinite(scale) or not math.isfinite(scale_f32) or scale_f32 < _FLOAT32_MIN_NORMAL:
-        raise ValueError(
-            f"quantization scale must be finite and normal in float32, "
-            f"got depth_min={depth_min}, depth_max={depth_max}, scale={scale}"
-        )
+        _validate_scale(scale, depth_min, depth_max)
+        # Reject linear mappings whose actual float32 decode endpoints collapse to one value.
+        endpoints = np.array([0, DEPTH_QMAX], dtype=np.float32)
+        np.multiply(endpoints, scale, out=endpoints)
+        with np.errstate(over="ignore"):
+            np.add(endpoints, offset, out=endpoints)
+        np.clip(endpoints, depth_min_m, depth_max_m, out=endpoints)
+        if float(endpoints[1]) <= float(endpoints[0]):
+            raise ValueError(
+                f"depth_max must be greater than depth_min in float32, "
+                f"got depth_min={depth_min}, depth_max={depth_max}"
+            )
+    if use_log:
+        _validate_scale(scale, depth_min, depth_max)
 
     # ── Torch path: stay on the input device, single fp32 allocation. ────────
     if isinstance(quantized, torch.Tensor):

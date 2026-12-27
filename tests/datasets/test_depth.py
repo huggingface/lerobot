@@ -315,11 +315,27 @@ class TestQuantizeDequantize:
 
     def test_dequantize_underflow_scale_raises(self):
         codes = np.array([[0, 4095]], dtype=np.uint16)
-        for depth_max in (1e-323, 1e-42, 1e-40):
+        depth = _depth_metres_ramp()
+        for depth_max in (1e-323, 1e-42, 1e-40, 1e-36):
+            expected_q = (
+                "greater than depth_min"
+                if depth_max == 1e-323
+                else "scale must be finite and normal in float32"
+            )
+            with pytest.raises(ValueError, match=expected_q):
+                quantize_depth(depth, depth_min=0.0, depth_max=depth_max, use_log=False, video_backend=None)
             with pytest.raises(ValueError, match="scale must be finite and normal in float32"):
                 dequantize_depth(
                     codes, depth_min=0.0, depth_max=depth_max, use_log=False, output_tensor=False
                 )
+
+    def test_collapsed_linear_range_dequantize_raises(self):
+        codes = np.array([[0, DEPTH_QMAX]], dtype=np.uint16)
+        depth = _depth_metres_ramp()
+        with pytest.raises(ValueError, match="greater than depth_min"):
+            quantize_depth(depth, depth_min=1e8, depth_max=1e8 + 1.0, use_log=False, video_backend=None)
+        with pytest.raises(ValueError, match="greater than depth_min"):
+            dequantize_depth(codes, depth_min=1e8, depth_max=1e8 + 1.0, use_log=False, output_tensor=False)
 
     def test_non_finite_shift_ignored_in_linear_mode(self):
         depth = _depth_metres_ramp()
