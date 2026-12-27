@@ -1,0 +1,12 @@
+# Settings left out (fps, control_mode, semantics, component names) come from the integration's sim_settings().
+deployment: robowild
+sim:
+  type: robowild
+  # Empty: all 239 tasks, one suite each. Clients pick theirs with --env.task.
+  task: ""
+  kwargs:
+    robot: Dexmate
+    cameras: ""
+    observation_height: null
+    observation_width: null
+    episode_length: 600

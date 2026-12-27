@@ -212,8 +212,14 @@ def _env_factory(
             if group not in descriptors:
                 descriptors[group] = describe(group)
                 descriptor.check_suite(group, descriptors[group])
+            # Opening the session may build the simulator: wait as long as the server allows it.
+            setup_timeout_s = descriptors[group].config.get("setup_timeout_s")
             return RemoteVectorEnv(
-                connect(encoding=server.encoding, jpeg_quality=server.jpeg_quality),
+                connect(
+                    encoding=server.encoding,
+                    jpeg_quality=server.jpeg_quality,
+                    setup_timeout_s=setup_timeout_s,
+                ),
                 n_envs,
                 group,
                 task_id,

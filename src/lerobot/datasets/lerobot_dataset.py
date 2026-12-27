@@ -34,6 +34,7 @@ from .dataset_reader import BaseDatasetReader, DatasetReader
 from .dataset_writer import DatasetWriter
 from .storage import (
     DEFAULT_STORAGE_FORMAT,
+    LANCE_STORAGE_FORMAT,
     dataset_location,
     is_remote_uri,
     localize_remote_root,
@@ -332,6 +333,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 "revision": revision,
                 "token": token,
             }
+            if self.meta.storage_format == LANCE_STORAGE_FORMAT:
+                reader_kwargs["video_backend"] = self._video_backend
             if video_decoder_cache_size is not None:
                 reader_kwargs["video_decoder_cache_size"] = video_decoder_cache_size
             if storage_options:

@@ -108,7 +108,8 @@ class EnvServerConfig:
         max_sessions (`int`, *optional*, defaults to `1`):
             Most sessions open at once.
         request_timeout_s (`float`, *optional*, defaults to `120`):
-            How long the server may take to reply to one request.
+            How long the server may take to reply to one request. Opening and resetting envs may also take the
+            simulator's `setup_timeout_s`, if longer.
         initial_presence_timeout_s (`float`, *optional*, defaults to `10`):
             How long a new session waits for its client to announce itself before it is closed.
     """
@@ -277,7 +278,8 @@ class EnvServer:
                 ANY_DEPLOYMENT_DESCRIBE, reply_timeout=self.config.request_timeout_s
             )
             requests = self.transport.declare_queryable(
-                instance + "/**", reply_timeout=self.config.request_timeout_s
+                instance + "/**",
+                reply_timeout=max(self.config.request_timeout_s, self._startup_env.config.setup_timeout_s),
             )
             self.transport.declare_token(instance + "/alive")
             zenoh = self.config.zenoh

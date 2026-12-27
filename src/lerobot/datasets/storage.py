@@ -17,6 +17,9 @@
 from __future__ import annotations
 
 import importlib
+import logging
+import threading
+from importlib.metadata import distributions
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -32,7 +35,12 @@ if TYPE_CHECKING:
     from .dataset_metadata import LeRobotDatasetMetadata
     from .dataset_reader import BaseDatasetReader
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_STORAGE_FORMAT = "lerobot"
+LANCE_STORAGE_FORMAT = "lance"
+
+DATASET_PLUGIN_PREFIX = "lerobot_dataset_"
 
 # Supported non-default storage formats and the module implementing each.
 # Modules are imported lazily so their optional dependencies stay optional;
@@ -40,21 +48,74 @@ DEFAULT_STORAGE_FORMAT = "lerobot"
 # :class:`~lerobot.datasets.dataset_reader.BaseDatasetReader` (constructed with
 # the keyword arguments ``meta``, ``root``, ``episodes``, ``delta_timestamps``,
 # ``image_transforms``, ``tolerance_s``, ``revision``, ``return_uint8``,
-# ``depth_output_unit`` and ``token``) and a ``localize_root`` hook for
-# object-store roots. Non-empty ``storage_options`` are forwarded to both the
-# reader and the hook when supplied by the caller.
+# ``depth_output_unit`` and ``token``, plus ``video_decoder_cache_size`` when
+# the caller sets it) and a ``localize_root`` hook for object-store roots.
+# The built-in Lance reader also receives ``video_backend``.
+# Non-empty ``storage_options`` are forwarded to both the reader and the hook
+# when supplied by the caller.
 _DATASET_READER_MODULES: dict[str, str] = {}
+_AMBIGUOUS_READER_PROVIDERS: dict[str, list[str]] = {}
+_DISCOVERY_LOCK = threading.RLock()
+_PLUGINS_DISCOVERED = False
+# Only registrations made while importing the current package are plugin claims.
+_CURRENT_PLUGIN_CLAIMS: list[tuple[str, str]] | None = None
 
 
 def register_dataset_reader(storage_format: str, module: str) -> None:
-    """Register ``module`` (implementing the contract above) to serve ``storage_format``."""
-    existing = _DATASET_READER_MODULES.get(storage_format, module)
-    if storage_format == DEFAULT_STORAGE_FORMAT or existing != module:
-        raise ValueError(f"storage_format {storage_format!r} is already registered.")
-    _DATASET_READER_MODULES[storage_format] = module
+    """Register a reader explicitly, or claim a format during plugin discovery."""
+    with _DISCOVERY_LOCK:
+        if _CURRENT_PLUGIN_CLAIMS is not None:
+            _CURRENT_PLUGIN_CLAIMS.append((storage_format, module))
+            return
+        existing = _DATASET_READER_MODULES.get(storage_format, module)
+        if storage_format == DEFAULT_STORAGE_FORMAT or existing != module:
+            raise ValueError(f"storage_format {storage_format!r} is already registered.")
+        _DATASET_READER_MODULES[storage_format] = module
+        _AMBIGUOUS_READER_PROVIDERS.pop(storage_format, None)
 
 
-register_dataset_reader("lance", "lerobot.datasets.lance_backend")
+register_dataset_reader(LANCE_STORAGE_FORMAT, "lerobot.datasets.lance_backend")
+
+
+def _discover_plugin_readers() -> None:
+    """Import installed dataset plugins once and resolve claims independently of scan order."""
+    global _PLUGINS_DISCOVERED, _CURRENT_PLUGIN_CLAIMS
+    with _DISCOVERY_LOCK:
+        if _PLUGINS_DISCOVERED:
+            return
+        if _CURRENT_PLUGIN_CLAIMS is not None:
+            raise RuntimeError("Dataset plugin initializers must not open datasets during discovery.")
+
+        claims: dict[str, dict[str, set[str]]] = {}
+        for dist in distributions():
+            name = dist.metadata.get("Name", "")
+            if not name.startswith(DATASET_PLUGIN_PREFIX):
+                continue
+            declared: list[tuple[str, str]] = []
+            _CURRENT_PLUGIN_CLAIMS = declared
+            try:
+                importlib.import_module(name)
+            except Exception:
+                logger.exception("Could not import dataset plugin: %s", name)
+                continue
+            finally:
+                _CURRENT_PLUGIN_CLAIMS = None
+
+            for storage_format, module in declared:
+                if storage_format == DEFAULT_STORAGE_FORMAT or storage_format in _DATASET_READER_MODULES:
+                    logger.warning("Ignoring %s claim for registered format %r", name, storage_format)
+                    continue
+                claimants = claims.setdefault(storage_format, {}).setdefault(module, set())
+                claimants.add(f"{name} {dist.version} -> {module}")
+
+        for storage_format, by_module in claims.items():
+            if len(by_module) > 1:
+                providers = sorted(provider for group in by_module.values() for provider in group)
+                _AMBIGUOUS_READER_PROVIDERS[storage_format] = providers
+                logger.warning("Conflicting readers for %r: %s", storage_format, "; ".join(providers))
+            else:
+                _DATASET_READER_MODULES[storage_format] = next(iter(by_module))
+        _PLUGINS_DISCOVERED = True
 
 
 def is_remote_uri(root: str | Path) -> bool:
@@ -99,9 +160,24 @@ def is_bucket_root(repo_id: str, root: str | Path | None) -> bool:
     return True
 
 
+def _ambiguous_format_error(storage_format: str) -> ValueError:
+    """Explain a format two installed packages claim, and how to settle it."""
+    providers = "\n  ".join(_AMBIGUOUS_READER_PROVIDERS[storage_format])
+    return ValueError(
+        f"storage_format {storage_format!r} is claimed by more than one reader module, so "
+        f"which reader serves it is ambiguous:\n  {providers}\n"
+        f"Uninstall all but one, or choose explicitly before opening the dataset:\n"
+        f"  from lerobot.datasets.storage import register_dataset_reader\n"
+        f'  register_dataset_reader("{storage_format}", "<module>")'
+    )
+
+
 def _reader_module(storage_format: str):
+    _discover_plugin_readers()
     module_name = _DATASET_READER_MODULES.get(storage_format)
     if module_name is None:
+        if storage_format in _AMBIGUOUS_READER_PROVIDERS:
+            raise _ambiguous_format_error(storage_format)
         raise ValueError(
             f"Unknown storage_format {storage_format!r}. Supported formats: "
             f"{[DEFAULT_STORAGE_FORMAT, *_DATASET_READER_MODULES]}."
@@ -134,19 +210,28 @@ def localize_remote_root(
     root. Data files are never downloaded — backends read them in place.
     ``storage_options`` configures the connection used to read remote metadata.
     """
+    _discover_plugin_readers()
     errors = []
+    failure: Exception | None = None
     options_kwargs = {"storage_options": storage_options} if storage_options else {}
-    for storage_format in _DATASET_READER_MODULES:
+    for storage_format in list(_DATASET_READER_MODULES):
         try:
             return _reader_module(storage_format).localize_root(
                 repo_id, root, revision, token=token, force_cache_sync=force_cache_sync, **options_kwargs
             )
-        except (FileNotFoundError, ImportError) as error:
-            # ImportError: this format's optional dependencies are missing, which
-            # must not stop the probe from reaching other registered formats.
+        except Exception as error:
+            # A broken backend must not prevent another from recognizing the root.
             errors.append(f"{storage_format}: {error}")
+            if failure is None and not isinstance(error, (FileNotFoundError, ImportError)):
+                failure = error
+    for storage_format in _AMBIGUOUS_READER_PROVIDERS:
+        errors.append(f"not probed: {_ambiguous_format_error(storage_format)}")
+    tried = "".join(f"\n- {error}" for error in errors)
+    if failure is not None:
+        failure.add_note(f"No storage backend recognized {str(root)!r}. Tried:{tried}")
+        raise failure
     raise FileNotFoundError(
-        f"No dataset found at {str(root)!r}. Tried {errors}. "
+        f"No dataset found at {str(root)!r}. Tried:{tried}\n"
         f"For {DEFAULT_STORAGE_FORMAT!r} datasets on an HF Storage Bucket, use "
         "repo_type='bucket' with dataset.streaming=true."
     )

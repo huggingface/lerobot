@@ -449,6 +449,22 @@ def test_train_pipeline_config_trainable_config_returns_policy_when_set():
     assert cfg.trainable_config.device == "cpu"
 
 
+def test_reward_training_cannot_upload_checkpoints_to_an_inactive_policy_repo():
+    from lerobot.configs.default import DatasetConfig
+    from lerobot.configs.train import TrainPipelineConfig
+    from lerobot.policies.act.configuration_act import ACTConfig
+
+    cfg = TrainPipelineConfig(
+        dataset=DatasetConfig(repo_id="user/data"),
+        policy=ACTConfig(device="cpu", repo_id="user/policy"),
+        reward_model=_DummyHubRewardConfig(device="cpu", repo_id="user/reward"),
+        save_checkpoint_to_hub=True,
+    )
+
+    with pytest.raises(ValueError, match="on a policy training run"):
+        cfg.validate()
+
+
 def test_train_pipeline_config_from_pretrained_migrates_legacy_rabc_fields(tmp_path):
     """Legacy top-level RA-BC fields should be migrated into ``sample_weighting``, except the progress file."""
     from lerobot.configs.default import DatasetConfig

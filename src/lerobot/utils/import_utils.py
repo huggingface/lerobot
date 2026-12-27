@@ -17,6 +17,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import logging
+from types import ModuleType
 from typing import Any, Literal, overload
 
 from draccus.choice_types import ChoiceRegistry
@@ -88,27 +89,42 @@ def is_package_available(
         return package_exists
 
 
+def _import_torchcodec_core() -> ModuleType:
+    """Import TorchCodec's core extension and verify it loaded the FFmpeg libraries."""
+    # Recent releases import even when FFmpeg fails to load; older ones raise here instead.
+    core = importlib.import_module("torchcodec._core")
+    if getattr(core, "ffmpeg_major_version", True) is None:
+        raise RuntimeError("TorchCodec could not load the FFmpeg libraries.")
+    return core
+
+
+def is_torchcodec_available() -> bool:
+    """Whether TorchCodec can decode video here: installed and able to load FFmpeg."""
+    if importlib.util.find_spec("torchcodec") is None:
+        return False
+    try:
+        _import_torchcodec_core()
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return True
+
+
 def get_safe_default_video_backend() -> Literal["torchcodec", "pyav"]:
     logger = logging.getLogger(__name__)
-    if importlib.util.find_spec("torchcodec"):
-        # Despite being installed, torchcodec may not be loadable at runtime.
-        try:
-            # Recent releases import even when FFmpeg fails to load; older ones raise here instead.
-            core = importlib.import_module("torchcodec._core")
-            if getattr(core, "ffmpeg_major_version", True) is None:
-                raise RuntimeError("TorchCodec could not load the FFmpeg libraries.")
-            return "torchcodec"
-        except (ImportError, OSError, RuntimeError) as e:
-            logger.warning(
-                f"{e}\n'torchcodec' is installed but cannot decode videos (see the error above). "
-                "Falling back to 'pyav' as a default decoder."
-            )
-            return "pyav"
-    else:
+    if importlib.util.find_spec("torchcodec") is None:
         logger.warning(
             "'torchcodec' is not available in your platform, falling back to 'pyav' as a default decoder"
         )
         return "pyav"
+    try:
+        _import_torchcodec_core()
+    except (ImportError, OSError, RuntimeError) as e:
+        logger.warning(
+            f"{e}\n'torchcodec' is installed but cannot decode videos (see the error above). "
+            "Falling back to 'pyav' as a default decoder."
+        )
+        return "pyav"
+    return "torchcodec"
 
 
 _require_package_cache: dict[str, bool] = {}
