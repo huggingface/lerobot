@@ -395,6 +395,36 @@ def test_to_lerobot_dataset(tmp_path):
                 assert torch.equal(value, buffer.states[OBS_STATE][i])
 
 
+def test_to_lerobot_dataset_uint8_and_normalized_images(tmp_path):
+    # The offline buffer mixes both: `make_dataset` returns uint8 demo frames, the actor sends [0, 1] floats.
+    raw = torch.randint(0, 256, (3, 84, 84), dtype=torch.uint8)
+    dark = torch.randint(0, 2, (3, 84, 84), dtype=torch.uint8)  # max is 1, like a normalized frame
+    images = [raw, dark, raw / 255.0]
+
+    replay_buffer = create_empty_replay_buffer(optimize_memory=True)
+    for i, image in enumerate(images):
+        state = {OBS_IMAGE: image, OBS_STATE: torch.randn(10)}
+        done = i == len(images) - 1
+        replay_buffer.add(state, create_dummy_action(), 1.0, state, done, done)
+
+    ds = replay_buffer.to_lerobot_dataset(DUMMY_REPO_ID, root=tmp_path / "test")
+
+    for i, expected in enumerate([raw / 255.0, dark / 255.0, raw / 255.0]):
+        assert ds[i][OBS_IMAGE].dtype == torch.float32
+        torch.testing.assert_close(ds[i][OBS_IMAGE], expected, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("shape", [(5, 8, 8), (2, 3, 8, 8)])
+def test_to_lerobot_dataset_keeps_multi_dim_float_states(tmp_path, shape):
+    replay_buffer = ReplayBuffer(2, "cpu", [OBS_STATE], use_drq=False)
+    state = {OBS_STATE: torch.randn(1, *shape)}
+    replay_buffer.add(state, create_dummy_action(), 1.0, state, True, True)
+
+    ds = replay_buffer.to_lerobot_dataset(DUMMY_REPO_ID, root=tmp_path / "test")
+
+    assert torch.equal(ds[0][OBS_STATE], state[OBS_STATE].squeeze(0))
+
+
 def test_from_lerobot_dataset(tmp_path):
     dummy_state_1 = create_dummy_state()
     dummy_action_1 = create_dummy_action()
