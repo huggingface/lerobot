@@ -186,6 +186,10 @@ class TestQuantizeDequantize:
             quantize_depth(depth, depth_min=1.0, depth_max=1.0 + 1e-8, use_log=False, video_backend=None)
         with pytest.raises(ValueError, match="greater than depth_min"):
             quantize_depth(depth, depth_min=1.0, depth_max=1.0 + 1e-8, use_log=True, video_backend=None)
+        with pytest.raises(ValueError, match="greater than depth_min"):
+            quantize_depth(
+                depth, depth_min=8.0, depth_max=8.000001, shift=0.0, use_log=True, video_backend=None
+            )
         with pytest.raises(ValueError, match=r"depth_min \+ shift must be positive"):
             quantize_depth(
                 depth, depth_min=1.0, depth_max=2.0, shift=-1.0 + 1e-9, use_log=True, video_backend=None
@@ -193,10 +197,11 @@ class TestQuantizeDequantize:
 
     def test_collapsed_log_range_dequantize_raises(self):
         codes = np.zeros((H, W), dtype=np.uint16)
-        with pytest.raises(ValueError, match="greater than depth_min"):
-            dequantize_depth(
-                codes, depth_min=0.1, depth_max=10.0, shift=1e20, use_log=True, output_tensor=False
-            )
+        for shift in (1e9, 1e20):
+            with pytest.raises(ValueError, match="greater than depth_min"):
+                dequantize_depth(
+                    codes, depth_min=0.1, depth_max=10.0, shift=shift, use_log=True, output_tensor=False
+                )
 
     def test_float32_overflow_raises(self):
         depth = _depth_metres_ramp()
@@ -210,7 +215,7 @@ class TestQuantizeDequantize:
             quantize_depth(depth_mm, depth_max=1e36, use_log=False, video_backend=None)
         with pytest.raises(ValueError, match="finite in float32"):
             dequantize_depth(codes, depth_min=-1e308, depth_max=1e308, use_log=False, output_tensor=False)
-        with pytest.raises(ValueError, match="finite in float32"):
+        with pytest.raises(ValueError, match="finite"):
             dequantize_depth(
                 codes, depth_min=0.0, depth_max=1e308, shift=1e308, use_log=True, output_tensor=False
             )
@@ -218,23 +223,67 @@ class TestQuantizeDequantize:
             dequantize_depth(
                 codes, depth_min=1.0, depth_max=1e308, shift=1e307, use_log=True, output_tensor=False
             )
-        with pytest.raises(ValueError, match="finite"):
+        with pytest.raises(ValueError, match="finite in float32"):
             dequantize_depth(
                 codes, depth_min=0.0, depth_max=3e38, shift=3e38, use_log=True, output_tensor=False
             )
 
+    def test_valid_mm_log_roundtrip_near_shift_boundary(self):
+        params = {"depth_min": 1.00000004, "depth_max": 2.0, "shift": -1.0, "use_log": True}
+        depth_mm = np.array([[1001, 1100], [1500, 2000]], dtype=np.uint16)
+        codes = quantize_depth(depth_mm, **params, video_backend=None)
+        for output_tensor in (False, True):
+            recovered = dequantize_depth(
+                codes, **params, output_unit=DEPTH_METER_UNIT, output_tensor=output_tensor
+            )
+            arr = recovered.numpy() if output_tensor else recovered
+            assert np.all(np.isfinite(arr))
+
+    def test_numpy_float16_and_huge_int_params(self):
+        depth = np.ones((2, 2), dtype=np.float32)
+        codes = np.zeros((2, 2), dtype=np.uint16)
+        with np.errstate(over="raise"):
+            quantized = quantize_depth(depth, depth_max=np.float16(10), video_backend=None)
+            dequantize_depth(quantized, depth_max=np.float16(10), output_tensor=False)
+        with pytest.raises(ValueError, match="finite"):
+            quantize_depth(depth, depth_max=10**400, use_log=False, video_backend=None)
+        with pytest.raises(ValueError, match="finite"):
+            dequantize_depth(codes, depth_max=10**400, use_log=False, output_tensor=False)
+
+    def test_linear_intermediate_overflow_raises(self):
+        depth = _depth_metres_ramp()
+        codes = np.array([[0, 2400]], dtype=np.uint16)
+        with np.errstate(over="raise"):
+            with pytest.raises(ValueError, match="finite in float32"):
+                quantize_depth(depth, depth_min=-3e38, depth_max=3e38, use_log=False, video_backend=None)
+            with pytest.raises(ValueError, match="finite in float32"):
+                quantize_depth(
+                    depth, depth_min=0.0, depth_max=3e38, shift=3e38, use_log=True, video_backend=None
+                )
+            with pytest.raises(ValueError, match="finite in float32"):
+                dequantize_depth(codes, depth_min=-3e38, depth_max=3e38, use_log=False, output_tensor=False)
+
     def test_dequantize_underflow_scale_raises(self):
-        codes = np.zeros((H, W), dtype=np.uint16)
-        with pytest.raises(ValueError, match="scale must be finite and positive"):
-            dequantize_depth(codes, depth_min=0.0, depth_max=1e-323, use_log=False, output_tensor=False)
+        codes = np.array([[0, 4095]], dtype=np.uint16)
+        for depth_max in (1e-323, 1e-42, 1e-40):
+            with pytest.raises(ValueError, match="scale must be finite and normal in float32"):
+                dequantize_depth(
+                    codes, depth_min=0.0, depth_max=depth_max, use_log=False, output_tensor=False
+                )
 
     def test_non_finite_shift_ignored_in_linear_mode(self):
         depth = _depth_metres_ramp()
-        quantized = quantize_depth(depth, shift=float("nan"), use_log=False, video_backend=None)
-        recovered = dequantize_depth(
-            quantized, shift=float("nan"), use_log=False, output_unit=DEPTH_METER_UNIT, output_tensor=False
+        expected_q = quantize_depth(depth, use_log=False, video_backend=None)
+        expected_d = dequantize_depth(
+            expected_q, use_log=False, output_unit=DEPTH_METER_UNIT, output_tensor=False
         )
-        assert recovered.shape == (1, H, W)
+        for bad_shift in (float("nan"), 10**400):
+            quantized = quantize_depth(depth, shift=bad_shift, use_log=False, video_backend=None)
+            recovered = dequantize_depth(
+                quantized, shift=bad_shift, use_log=False, output_unit=DEPTH_METER_UNIT, output_tensor=False
+            )
+            np.testing.assert_array_equal(quantized, expected_q)
+            np.testing.assert_array_equal(recovered, expected_d)
 
 
 # ── 2. Image writer depth support ─────────────────────────────────────

@@ -42,33 +42,55 @@ from .pyav_utils import write_u16_plane
 MM_PER_METRE = 1000.0
 _UINT16_MAX = 65535
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
+_FLOAT32_MIN_NORMAL = float(np.finfo(np.float32).tiny)
+
+
+def _to_finite_float(value: float, name: str) -> float:
+    """Convert a scalar parameter to a finite Python ``float`` without numpy promotion."""
+    try:
+        value_f = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite in float32, got {name}={value}") from exc
+    if not math.isfinite(value_f):
+        raise ValueError(f"{name} must be finite, got {name}={value}")
+    return value_f
 
 
 def _to_finite_float32(value: float, name: str) -> np.float32:
-    """Convert ``value`` to ``np.float32`` without emitting an overflow warning."""
-    if not math.isfinite(value) or abs(value) > _FLOAT32_MAX:
+    """Convert ``value`` to ``np.float32`` without overflow warnings or dtype promotion."""
+    value_f = _to_finite_float(value, name)
+    if abs(value_f) > _FLOAT32_MAX:
         raise ValueError(f"{name} must be finite in float32, got {name}={value}")
-    return np.float32(value)
+    return np.float32(value_f)
 
 
-def _validate_quant_params(depth_min: float, depth_max: float, shift: float, use_log: bool) -> None:
-    """Ensure depth range and logarithmic quantization parameters are finite and strictly ordered."""
-    if not (math.isfinite(depth_min) and math.isfinite(depth_max)):
-        raise ValueError(
-            f"depth_min and depth_max must be finite, got depth_min={depth_min}, depth_max={depth_max}"
-        )
-    if depth_max <= depth_min:
+def _validate_quant_params(
+    depth_min: float, depth_max: float, shift: float, use_log: bool
+) -> tuple[float, float, float]:
+    """Validate depth range and log parameters, returning Python floats."""
+    depth_min_m = _to_finite_float(depth_min, "depth_min")
+    depth_max_m = _to_finite_float(depth_max, "depth_max")
+    if depth_max_m <= depth_min_m:
         raise ValueError(
             f"depth_max must be greater than depth_min, got depth_min={depth_min}, depth_max={depth_max}"
         )
-    if use_log:
-        if not math.isfinite(shift):
-            raise ValueError(f"shift must be finite for logarithmic quantization, got shift={shift}")
-        if depth_min + shift <= 0:
-            raise ValueError(
-                f"depth_min + shift must be positive for logarithmic quantization, "
-                f"got depth_min={depth_min} + shift={shift} = {depth_min + shift}"
-            )
+    if not use_log:
+        return depth_min_m, depth_max_m, 0.0
+
+    shift_m = _to_finite_float(shift, "shift")
+    min_shifted = depth_min_m + shift_m
+    max_shifted = depth_max_m + shift_m
+    if not (math.isfinite(min_shifted) and math.isfinite(max_shifted)):
+        raise ValueError(
+            f"depth_min + shift and depth_max + shift must be finite, "
+            f"got depth_min={depth_min}, depth_max={depth_max}, shift={shift}"
+        )
+    if min_shifted <= 0.0:
+        raise ValueError(
+            f"depth_min + shift must be positive for logarithmic quantization, "
+            f"got depth_min={depth_min} + shift={shift} = {min_shifted}"
+        )
+    return depth_min_m, depth_max_m, shift_m
 
 
 def _depth_input_to_float32_and_unit(
@@ -137,7 +159,7 @@ def quantize_depth(
         raise ValueError(
             f"input_unit must be 'auto', '{DEPTH_METER_UNIT}', or '{DEPTH_MILLIMETER_UNIT}', got {input_unit!r}"
         )
-    _validate_quant_params(depth_min, depth_max, shift, use_log)
+    depth_min_m, depth_max_m, shift_m = _validate_quant_params(depth_min, depth_max, shift, use_log)
 
     if isinstance(depth, torch.Tensor):
         depth = depth.detach().cpu().numpy()
@@ -147,17 +169,21 @@ def quantize_depth(
 
     depth_f, resolved_unit = _depth_input_to_float32_and_unit(depth, input_unit=input_unit)
 
-    # Convert depth_min, depth_max, and shift to the resolved input unit.
+    # Convert depth_min, depth_max, and shift to the resolved input unit in float64 first.
     unit_scale = 1.0 if resolved_unit == DEPTH_METER_UNIT else MM_PER_METRE
-    depth_min_u = _to_finite_float32(depth_min * unit_scale, "depth_min")
-    depth_max_u = _to_finite_float32(depth_max * unit_scale, "depth_max")
-    shift_u = _to_finite_float32(shift * unit_scale, "shift") if use_log else np.float32(0.0)
+    depth_min_u = _to_finite_float32(depth_min_m * unit_scale, "depth_min")
+    depth_max_u = _to_finite_float32(depth_max_m * unit_scale, "depth_max")
+    shift_u = _to_finite_float32(shift_m * unit_scale, "shift") if use_log else np.float32(0.0)
 
     # Normalization and quantization is performed in the resolved input unit.
     if use_log:
-        min_shifted = float(depth_min_u + shift_u)
-        max_shifted = float(depth_max_u + shift_u)
-        if not (math.isfinite(min_shifted) and math.isfinite(max_shifted)):
+        min_shifted = float(depth_min_u) + float(shift_u)
+        max_shifted = float(depth_max_u) + float(shift_u)
+        if (
+            not (math.isfinite(min_shifted) and math.isfinite(max_shifted))
+            or abs(min_shifted) > _FLOAT32_MAX
+            or abs(max_shifted) > _FLOAT32_MAX
+        ):
             raise ValueError(
                 f"depth_min + shift and depth_max + shift must be finite in float32, "
                 f"got depth_min={depth_min}, depth_max={depth_max}, shift={shift}"
@@ -169,21 +195,27 @@ def quantize_depth(
             )
         log_min = math.log(min_shifted)
         log_max = math.log(max_shifted)
-        if log_max <= log_min:
+        log_min_f32 = float(np.log(np.float32(min_shifted)))
+        log_max_f32 = float(np.log(np.float32(max_shifted)))
+        if log_max <= log_min or log_max_f32 <= log_min_f32:
             raise ValueError(
                 f"depth_max must be greater than depth_min in float32 log space, "
                 f"got depth_min={depth_min}, depth_max={depth_max}, shift={shift}"
             )
         norm = (np.log(depth_f + shift_u) - log_min) / (log_max - log_min)
     else:
-        denom_u = depth_max_u - depth_min_u
-        denom = float(denom_u)
-        if not math.isfinite(denom) or denom <= 0.0:
+        denom = float(depth_max_u) - float(depth_min_u)
+        if not math.isfinite(denom) or denom > _FLOAT32_MAX:
+            raise ValueError(
+                f"depth_max - depth_min must be finite in float32, "
+                f"got depth_min={depth_min}, depth_max={depth_max}"
+            )
+        if denom <= 0.0:
             raise ValueError(
                 f"depth_max must be greater than depth_min in float32, "
                 f"got depth_min={depth_min}, depth_max={depth_max}"
             )
-        norm = (depth_f - depth_min_u) / denom_u
+        norm = (depth_f - depth_min_u) / np.float32(denom)
 
     quantized = np.rint(norm * DEPTH_QMAX).clip(0, DEPTH_QMAX).astype(np.uint16, copy=False)
 
@@ -244,16 +276,16 @@ def dequantize_depth(
         raise ValueError(
             f"output_unit must be '{DEPTH_METER_UNIT}' or '{DEPTH_MILLIMETER_UNIT}', got {output_unit!r}"
         )
-    _validate_quant_params(depth_min, depth_max, shift, use_log)
+    depth_min_m, depth_max_m, shift_m = _validate_quant_params(depth_min, depth_max, shift, use_log)
 
     if isinstance(quantized, av.VideoFrame):
         quantized = quantized.to_ndarray(format=pix_fmt)
 
-    # Compute the scale and offset first.
-    depth_min_m = float(_to_finite_float32(depth_min, "depth_min"))
-    depth_max_m = float(_to_finite_float32(depth_max, "depth_max"))
-    shift_m = float(_to_finite_float32(shift, "shift")) if use_log else float(shift)
+    # Validate float32 representability without discarding float64 precision for decoding.
+    _to_finite_float32(depth_min_m, "depth_min")
+    _to_finite_float32(depth_max_m, "depth_max")
     if use_log:
+        _to_finite_float32(shift_m, "shift")
         min_shifted = depth_min_m + shift_m
         max_shifted = depth_max_m + shift_m
         if (
@@ -274,12 +306,27 @@ def dequantize_depth(
             )
         scale = (log_max - log_min) / DEPTH_QMAX
         offset = log_min
+        # Reject mappings that collapse to a constant endpoint in float32.
+        if float(np.float32(log_max)) <= float(np.float32(log_min)) or float(
+            np.float32(offset + DEPTH_QMAX * scale)
+        ) <= float(np.float32(offset)):
+            raise ValueError(
+                f"depth_max must be greater than depth_min in float32 log space, "
+                f"got depth_min={depth_min}, depth_max={depth_max}, shift={shift}"
+            )
     else:
-        scale = (depth_max_m - depth_min_m) / DEPTH_QMAX
+        span = depth_max_m - depth_min_m
+        if not math.isfinite(span) or span > _FLOAT32_MAX:
+            raise ValueError(
+                f"depth_max - depth_min must be finite in float32, "
+                f"got depth_min={depth_min}, depth_max={depth_max}"
+            )
+        scale = span / DEPTH_QMAX
         offset = depth_min_m
-    if not math.isfinite(scale) or scale <= 0.0:
+    scale_f32 = float(np.float32(scale))
+    if not math.isfinite(scale) or not math.isfinite(scale_f32) or scale_f32 < _FLOAT32_MIN_NORMAL:
         raise ValueError(
-            f"quantization scale must be finite and positive, "
+            f"quantization scale must be finite and normal in float32, "
             f"got depth_min={depth_min}, depth_max={depth_max}, scale={scale}"
         )
 
@@ -300,9 +347,8 @@ def dequantize_depth(
         if output_unit == DEPTH_METER_UNIT:
             return buf if output_tensor else buf.cpu().numpy()
 
-        # mm path: round + clamp in float32, skipping the uint16 round-trip
-        # when returning a tensor (torch.uint16 is poorly supported).
-        buf.mul_(MM_PER_METRE).round_().clamp_(0.0, _UINT16_MAX)
+        # Clamp to the representable mm range first so huge metre values never overflow float32.
+        buf.clamp_(0.0, _UINT16_MAX / MM_PER_METRE).mul_(MM_PER_METRE).round_().clamp_(0.0, _UINT16_MAX)
         if output_tensor:
             return buf
         return buf.cpu().numpy().astype(np.uint16, copy=False)
@@ -325,6 +371,7 @@ def dequantize_depth(
     if output_unit == DEPTH_METER_UNIT:
         return torch.from_numpy(buf) if output_tensor else buf
 
+    np.clip(buf, 0.0, _UINT16_MAX / MM_PER_METRE, out=buf)
     np.multiply(buf, MM_PER_METRE, out=buf)
     np.rint(buf, out=buf)
     np.clip(buf, 0.0, _UINT16_MAX, out=buf)
