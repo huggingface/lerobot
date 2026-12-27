@@ -156,7 +156,7 @@ class RTCProcessor:
               right-padded with zeros to match ``T``.
             - Prefix weights are constructed via ``get_prefix_weights(inference_delay, execution_horizon, T)``
               and broadcast to ``(B, T, A)``.
-            - Guidance correction is computed via autograd using ``x1_t = x_t + time * v_t`` and
+            - Guidance correction is computed via autograd using ``x1_t = x_t - time * v_t`` and
               ``error = (prev_chunk_left_over - x1_t) * weights``.
             - The final guidance weight is clamped by ``max_guidance_weight`` from the config.
 
@@ -213,8 +213,10 @@ class RTCProcessor:
             .unsqueeze(-1)
         )
 
+        # Respect the caller's grad mode for the network. Only the correction below
+        # needs gradients with respect to x_t during no-grad inference.
+        v_t = original_denoise_step_partial(x_t)
         with torch.enable_grad():
-            v_t = original_denoise_step_partial(x_t)
             x_t.requires_grad_(True)
 
             x1_t = x_t - time * v_t  # noqa: N806

@@ -391,6 +391,37 @@ def test_denoise_step_rejects_incompatible_prefix_batch(rtc_processor_debug_disa
         )
 
 
+@pytest.mark.parametrize("grad_enabled", [False, True])
+def test_denoise_step_respects_denoiser_grad_mode(rtc_processor_debug_disabled, grad_enabled: bool) -> None:
+    """Only the correction needs to re-enable gradients during no-grad inference."""
+    denoiser = torch.nn.Linear(2, 2)
+    saved: list[torch.Size] = []
+
+    def record(tensor: torch.Tensor) -> torch.Tensor:
+        saved.append(tensor.shape)
+        return tensor.detach()
+
+    def denoise(x: torch.Tensor) -> torch.Tensor:
+        with torch.autograd.graph.saved_tensors_hooks(record, lambda t: t):
+            return denoiser(x)
+
+    x = torch.ones(1, 4, 2)
+    prefix = torch.zeros_like(x)
+    with torch.set_grad_enabled(grad_enabled):
+        guided = rtc_processor_debug_disabled.denoise_step(
+            x, prefix, inference_delay=4, time=0.5, original_denoise_step_partial=denoise
+        )
+        assert torch.is_grad_enabled() == grad_enabled
+
+    assert bool(saved) == grad_enabled
+    assert guided.requires_grad == grad_enabled
+    # All weights are one and the guidance scale is two at t = 0.5.
+    torch.testing.assert_close(guided, 2 * x)
+    if grad_enabled:
+        guided.sum().backward()
+        torch.testing.assert_close(denoiser.bias.grad, torch.full((2,), 4.0))
+
+
 def test_denoise_step_without_prev_chunk(rtc_processor_debug_disabled):
     """Test denoise_step without previous chunk (no guidance)."""
     x_t = torch.randn(1, 50, 6)
