@@ -930,7 +930,7 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
     )
 
     recording_dir = Path(cfg.output_dir) / "recordings" if cfg.eval.recording else None
-    max_episodes_rendered = 0 if cfg.eval.recording else 10
+    max_episodes_rendered = 0 if cfg.eval.recording else cfg.eval.render_limit(default=10)
     videos_dir = None if cfg.eval.recording else Path(cfg.output_dir) / "videos"
 
     with torch.no_grad(), torch.autocast(device_type=device.type) if cfg.policy.use_amp else nullcontext():
@@ -972,6 +972,8 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
     # Close all vec envs
     close_envs(envs)
 
+    # A metrics-only run may not have written any videos or datasets.
+    Path(cfg.output_dir).mkdir(parents=True, exist_ok=True)
     # Save each task's language instruction next to the metrics; the benchmark CI report reads it.
     descriptions = {
         f"{group}_{task_id}": env.latest.task[0]
@@ -1083,10 +1085,8 @@ def run_one(
     Returns (task_group, task_id, task_metrics_dict).
     This function is intentionally module-level to make it easy to test.
     """
-    task_videos_dir = None
-    if videos_dir is not None:
-        task_videos_dir = videos_dir / f"{task_group}_{task_id}"
-        task_videos_dir.mkdir(parents=True, exist_ok=True)
+    # eval_policy creates the directory only when it writes a rollout or predicted video.
+    task_videos_dir = videos_dir / f"{task_group}_{task_id}" if videos_dir is not None else None
 
     task_recording_dir = None
     task_repo_id = None

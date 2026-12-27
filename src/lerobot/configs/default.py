@@ -216,12 +216,19 @@ class EvalConfig:
     # Cap each episode at this many steps (the env's own limit still applies when lower).
     # For quick end-to-end checks such as CI; success rates from capped episodes are not meaningful.
     max_episode_steps: int | None = None
+    # Maximum rollout videos per task. Set to 0 to skip rendering. Defaults to 10 in lerobot-eval
+    # and 4 per evaluation during training.
+    max_episodes_rendered: int | None = None
 
     def __post_init__(self) -> None:
         if self.recording_repo_id is not None and not self.recording:
             raise ValueError("eval.recording_repo_id requires eval.recording=true.")
         if self.max_episode_steps is not None and self.max_episode_steps < 1:
             raise ValueError(f"eval.max_episode_steps must be at least 1, got {self.max_episode_steps}.")
+        if self.max_episodes_rendered is not None and self.max_episodes_rendered < 0:
+            raise ValueError(
+                f"eval.max_episodes_rendered must be at least 0, got {self.max_episodes_rendered}."
+            )
         if self.n_episodes < 1:
             raise ValueError(f"eval.n_episodes must be at least 1, got {self.n_episodes}.")
         if self.batch_size < 0:
@@ -230,6 +237,19 @@ class EvalConfig:
             self.batch_size = self._auto_batch_size()
         if self.batch_size > self.n_episodes:
             self.batch_size = self.n_episodes
+
+    def render_limit(self, default: int) -> int:
+        """Resolve the rollout video limit for one task.
+
+        Args:
+            default (`int`):
+                Limit to use when `max_episodes_rendered` is unset.
+
+        Returns:
+            `int`: Number of episodes to render, excluding unused slots in the last batch.
+        """
+        limit = default if self.max_episodes_rendered is None else self.max_episodes_rendered
+        return min(limit, self.n_episodes)
 
     def _auto_batch_size(self) -> int:
         """Pick batch_size based on CPU cores, capped by n_episodes."""
