@@ -200,15 +200,18 @@ class ACTTemporalEnsembler:
             if i == 0:
                 avg = item
                 continue
-            avg *= exp_weights[:i].sum()
-            avg += item * exp_weights[i]
-            avg /= exp_weights[: i + 1].sum()
+            alpha = exp_weights[i] / exp_weights[: i + 1].sum()
+            avg = torch.lerp(avg, item, alpha)
         print("online", avg)
         ```
         """
         self.chunk_size = chunk_size
-        self.ensemble_weights = torch.exp(-temporal_ensemble_coeff * torch.arange(chunk_size))
-        self.ensemble_weights_cumsum = torch.cumsum(self.ensemble_weights, dim=0)
+        # Precompute the newest prediction's share of each prefix. For a negative coefficient,
+        # divide every weight by the newest (largest) weight. This reverses the geometric sum
+        # and keeps all exponents nonpositive, even for long chunks.
+        weights = torch.exp(-abs(temporal_ensemble_coeff) * torch.arange(chunk_size))
+        newest = weights if temporal_ensemble_coeff >= 0 else 1.0
+        self.update_weights = newest / weights.cumsum(dim=0)
         self.reset()
 
     def reset(self):
@@ -222,8 +225,7 @@ class ACTTemporalEnsembler:
         Takes a (batch, chunk_size, action_dim) sequence of actions, update the temporal ensemble for all
         time steps, and pop/return the next batch of actions in the sequence.
         """
-        self.ensemble_weights = self.ensemble_weights.to(device=actions.device)
-        self.ensemble_weights_cumsum = self.ensemble_weights_cumsum.to(device=actions.device)
+        self.update_weights = self.update_weights.to(device=actions.device)
         if self.ensembled_actions is None:
             # Initializes `self._ensembled_action` to the sequence of actions predicted during the first
             # time step of the episode.
@@ -236,9 +238,8 @@ class ACTTemporalEnsembler:
         else:
             # self.ensembled_actions will have shape (batch_size, chunk_size - 1, action_dim). Compute
             # the online update for those entries.
-            self.ensembled_actions *= self.ensemble_weights_cumsum[self.ensembled_actions_count - 1]
-            self.ensembled_actions += actions[:, :-1] * self.ensemble_weights[self.ensembled_actions_count]
-            self.ensembled_actions /= self.ensemble_weights_cumsum[self.ensembled_actions_count]
+            alpha = self.update_weights[self.ensembled_actions_count].to(dtype=actions.dtype)
+            self.ensembled_actions.lerp_(actions[:, :-1], alpha)
             self.ensembled_actions_count = torch.clamp(self.ensembled_actions_count + 1, max=self.chunk_size)
             # The last action, which has no prior online average, needs to get concatenated onto the end.
             self.ensembled_actions = torch.cat([self.ensembled_actions, actions[:, -1:]], dim=1)
