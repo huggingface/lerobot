@@ -21,10 +21,12 @@ import numpy as np
 import torch
 
 from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
-from lerobot.lerobot_types import EnvTransition, TransitionKey
+from lerobot.lerobot_types import TransitionKey
 from lerobot.processor import (
+    ComplementaryDataProcessorStep,
     ObservationProcessorStep,
     PolicyAction,
+    PolicyActionProcessorStep,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
@@ -33,14 +35,18 @@ from lerobot.processor import (
     make_policy_processor_pipelines,
 )
 from lerobot.utils.constants import (
+    ACTION,
     IMAGENET_STATS,
     OBS_IMAGES,
-    OBS_PREFIX,
     OBS_STATE,
 )
+from lerobot.utils.rotation import Rotation
 
 from .configuration_xvla import XVLAConfig
 from .utils import rotate6d_to_axis_angle
+
+# XVLA was trained on the controller's `ee_ori_mat`, a fixed quarter turn about z from `robot0_eef_quat`.
+_EEF_TO_CONTROLLER = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
 
 
 def make_xvla_pre_post_processors(
@@ -83,76 +89,56 @@ def make_xvla_pre_post_processors(
 @dataclass
 class LiberoProcessorStep(ObservationProcessorStep):
     """
-    Processes LIBERO observations into the LeRobot format.
-
-    This step handles the specific observation structure from LIBERO environments,
-    which includes nested robot_state dictionaries and image observations.
+    Build the LIBERO input XVLA was trained on from the canonical LIBERO observation.
 
     **State Processing:**
-    -   Processes the `robot_state` dictionary which contains nested end-effector,
-        gripper, and joint information.
-    -   Extracts and concatenates:
-        - End-effector position (3D)
-        - End-effector quaternion converted to axis-angle (3D)
-        - Gripper joint positions (2D)
-    -   Maps the concatenated state to `"observation.state"`.
+    -   Reads the 8-D canonical state: end-effector position (3), axis-angle (3) and gripper joints (2).
+    -   Writes the 9-D state to `"observation.state"`: end-effector position (3) and 6D rotation of the
+        controller frame (6). The policy zero pads it to `max_state_dim`.
 
     **Image Processing:**
-    -   Rotates images by 180 degrees by flipping both height and width dimensions.
-    -   This accounts for the HuggingFaceVLA/libero camera orientation convention.
+    -   The LIBERO integration rotates every camera by 180 degrees. XVLA takes `image` that way and the
+        other cameras unrotated, so this step rotates them back.
     """
 
     def _process_observation(self, observation):
         """
-        Processes both image and robot_state observations from LIBERO.
+        Processes both image and state observations of the canonical LIBERO observation.
         """
         processed_obs = observation.copy()
         for key in list(processed_obs.keys()):
-            if key.startswith(f"{OBS_IMAGES}."):
-                img = processed_obs[key]
+            if key.startswith(f"{OBS_IMAGES}.") and key != f"{OBS_IMAGES}.image":
+                # Flip both H and W
+                processed_obs[key] = torch.flip(processed_obs[key], dims=[2, 3])
 
-                if key == f"{OBS_IMAGES}.image":
-                    # Flip both H and W
-                    img = torch.flip(img, dims=[2, 3])
-
-                processed_obs[key] = img
-        # Process robot_state into a flat state vector
-        robot_state_str = OBS_PREFIX + "robot_state"
-        if robot_state_str in processed_obs:
-            robot_state = processed_obs.pop(robot_state_str)
-
-            # Extract components
-            eef_pos = robot_state["eef"]["pos"]  # (B, 3,)
-            eef_mat = robot_state["eef"]["mat"]  # (B, 3, 3)
-            eef_rot6d = self._mat_to_rotate6d(eef_mat)  # (B, 6)
-
-            extra = torch.zeros((eef_pos.shape[0], 1), dtype=torch.float32, device=eef_pos.device)
-
-            proprio_state = torch.cat((eef_pos, eef_rot6d, extra), dim=-1)  # (B, 10)
-            state = torch.cat((proprio_state, torch.zeros_like(proprio_state)), dim=-1)  # (B, 20)
-            # ensure float32
-            state = state.float()
-            if state.dim() == 1:
-                state = state.unsqueeze(0)
-
-            processed_obs[OBS_STATE] = state
+        state = processed_obs[OBS_STATE]  # (B, 8)
+        if state.shape[-1] != 8:
+            raise ValueError(f"Expected the 8 wide canonical LIBERO state, got {state.shape[-1]}.")
+        eef_mat = np.stack(
+            [
+                Rotation.from_rotvec(rotvec).as_matrix() @ _EEF_TO_CONTROLLER
+                for rotvec in state[:, 3:6].cpu().numpy()
+            ]
+        )  # (B, 3, 3)
+        eef_rot6d = self._mat_to_rotate6d(torch.as_tensor(eef_mat, device=state.device))  # (B, 6)
+        processed_obs[OBS_STATE] = torch.cat((state[:, :3], eef_rot6d), dim=-1).float()  # (B, 9)
         return processed_obs
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
         """
-        Transforms feature keys from the LIBERO format to the LeRobot standard.
+        Declares the 9-D state this step writes in place of the canonical state.
         """
         new_features = {ft: feats.copy() for ft, feats in features.items()}
 
-        # rebuild the observation STATE features around our new flattened state
+        # rebuild the observation STATE features around the new state
         observation_features = {
             key: feature
             for key, feature in new_features.get(PipelineFeatureType.OBSERVATION, {}).items()
             if feature.type is not FeatureType.STATE
         }
-        observation_features[OBS_STATE] = PolicyFeature(type=FeatureType.STATE, shape=(20,))
+        observation_features[OBS_STATE] = PolicyFeature(type=FeatureType.STATE, shape=(9,))
         new_features[PipelineFeatureType.OBSERVATION] = observation_features
 
         return new_features
@@ -193,7 +179,7 @@ class LiberoProcessorStep(ObservationProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="xvla_image_scale")
-class XVLAImageScaleProcessorStep(ProcessorStep):
+class XVLAImageScaleProcessorStep(ObservationProcessorStep):
     """Scale image observations by 255 to convert from [0, 1] to [0, 255] range.
 
     This processor step multiplies all image observations by 255, which is required
@@ -206,29 +192,22 @@ class XVLAImageScaleProcessorStep(ProcessorStep):
 
     image_keys: list[str] | None = None
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    skip_if_missing = True
+
+    def observation(self, observation):
         """Scale image observations by 255."""
-        new_transition = transition.copy()
-        obs = new_transition.get(TransitionKey.OBSERVATION, {})
-        if obs is None:
-            return new_transition
-
-        # Make a copy of observations to avoid modifying the original
-        obs = obs.copy()
-
         # Determine which keys to scale
         keys_to_scale = self.image_keys
         if keys_to_scale is None:
             # Auto-detect image keys
-            keys_to_scale = [k for k in obs if k.startswith(OBS_IMAGES)]
+            keys_to_scale = [k for k in observation if k.startswith(OBS_IMAGES)]
 
         # Scale each image
         for key in keys_to_scale:
-            if key in obs and isinstance(obs[key], torch.Tensor):
-                obs[key] = obs[key] * 255
+            if key in observation and isinstance(observation[key], torch.Tensor):
+                observation[key] = observation[key] * 255
 
-        new_transition[TransitionKey.OBSERVATION] = obs
-        return new_transition
+        return observation
 
     def transform_features(self, features):
         """Image scaling doesn't change feature structure."""
@@ -243,7 +222,7 @@ class XVLAImageScaleProcessorStep(ProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="xvla_image_to_float")
-class XVLAImageToFloatProcessorStep(ProcessorStep):
+class XVLAImageToFloatProcessorStep(ObservationProcessorStep):
     """Convert image observations from [0, 255] to [0, 1] range.
 
     This processor step divides image observations by 255 to convert from uint8-like
@@ -262,32 +241,26 @@ class XVLAImageToFloatProcessorStep(ProcessorStep):
     image_keys: list[str] | None = None
     validate_range: bool = True
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    skip_if_missing = True
+
+    def observation(self, observation):
         """Convert image observations from [0, 255] to [0, 1]."""
-        new_transition = transition.copy()
-        obs = new_transition.get(TransitionKey.OBSERVATION, {})
-        if obs is None:
-            return new_transition
-
-        # Make a copy of observations to avoid modifying the original
-        obs = obs.copy()
-
         # Determine which keys to convert
         keys_to_convert = self.image_keys
         if keys_to_convert is None:
             # Auto-detect image keys
-            keys_to_convert = [k for k in obs if k.startswith(OBS_IMAGES)]
+            keys_to_convert = [k for k in observation if k.startswith(OBS_IMAGES)]
 
         # Convert each image
         for key in keys_to_convert:
-            if key in obs and isinstance(obs[key], torch.Tensor):
-                tensor = obs[key]
+            if key in observation and isinstance(observation[key], torch.Tensor):
+                tensor = observation[key]
 
                 min_val = tensor.min().item()
                 max_val = tensor.max().item()
 
                 if max_val <= 1.0:
-                    obs[key] = tensor.float()  # ensure float dtype, but no division
+                    observation[key] = tensor.float()  # ensure float dtype, but no division
                     continue
                 # Validate that values are in [0, 255] range if requested
                 if self.validate_range and (min_val < 0.0 or max_val > 255.0):
@@ -298,10 +271,9 @@ class XVLAImageToFloatProcessorStep(ProcessorStep):
                     )
 
                 # Convert to float and divide by 255
-                obs[key] = tensor.float() / 255.0
+                observation[key] = tensor.float() / 255.0
 
-        new_transition[TransitionKey.OBSERVATION] = obs
-        return new_transition
+        return observation
 
     def transform_features(self, features):
         """Image conversion doesn't change feature structure."""
@@ -317,7 +289,7 @@ class XVLAImageToFloatProcessorStep(ProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="xvla_imagenet_normalize")
-class XVLAImageNetNormalizeProcessorStep(ProcessorStep):
+class XVLAImageNetNormalizeProcessorStep(ObservationProcessorStep):
     """Normalize image observations using ImageNet statistics.
 
     This processor step applies ImageNet normalization (mean and std) to image observations.
@@ -335,26 +307,20 @@ class XVLAImageNetNormalizeProcessorStep(ProcessorStep):
 
     image_keys: list[str] | None = None
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    skip_if_missing = True
+
+    def observation(self, observation):
         """Normalize image observations using ImageNet statistics."""
-        new_transition = transition.copy()
-        obs = new_transition.get(TransitionKey.OBSERVATION, {})
-        if obs is None:
-            return new_transition
-
-        # Make a copy of observations to avoid modifying the original
-        obs = obs.copy()
-
         # Determine which keys to normalize
         keys_to_normalize = self.image_keys
         if keys_to_normalize is None:
             # Auto-detect image keys
-            keys_to_normalize = [k for k in obs if k.startswith(OBS_IMAGES)]
+            keys_to_normalize = [k for k in observation if k.startswith(OBS_IMAGES)]
 
         # Normalize each image
         for key in keys_to_normalize:
-            if key in obs and isinstance(obs[key], torch.Tensor):
-                tensor = obs[key]
+            if key in observation and isinstance(observation[key], torch.Tensor):
+                tensor = observation[key]
 
                 # Validate that values are in [0, 1] range
                 min_val = tensor.min().item()
@@ -376,10 +342,9 @@ class XVLAImageNetNormalizeProcessorStep(ProcessorStep):
                     std = std.unsqueeze(0)
 
                 # Normalize: (image - mean) / std
-                obs[key] = (tensor - mean) / std
+                observation[key] = (tensor - mean) / std
 
-        new_transition[TransitionKey.OBSERVATION] = obs
-        return new_transition
+        return observation
 
     def transform_features(self, features):
         """ImageNet normalization doesn't change feature structure."""
@@ -394,38 +359,32 @@ class XVLAImageNetNormalizeProcessorStep(ProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="xvla_add_domain_id")
-class XVLAAddDomainIdProcessorStep(ProcessorStep):
+class XVLAAddDomainIdProcessorStep(ComplementaryDataProcessorStep):
     """Add domain_id to complementary data.
 
     This processor step adds a domain_id tensor to the complementary data,
     which is used by XVLA to identify different robot embodiments or task domains.
 
     Args:
-        domain_id: The domain ID to add (default: 3)
+        domain_id: The domain ID to add (default: 0)
     """
 
     domain_id: int = 0
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    def complementary_data(self, complementary_data):
         """Add domain_id to complementary data."""
-        new_transition = transition.copy()
-        comp = new_transition.get(TransitionKey.COMPLEMENTARY_DATA, {})
-        comp = {} if comp is None else comp.copy()
-
         # Infer batch size from observation tensors
-        obs = new_transition.get(TransitionKey.OBSERVATION, {})
+        obs = self.transition.get(TransitionKey.OBSERVATION) or {}
         batch_size = 1
-        if obs:
-            for v in obs.values():
-                if isinstance(v, torch.Tensor):
-                    batch_size = v.shape[0]
-                    break
+        for v in obs.values():
+            if isinstance(v, torch.Tensor):
+                batch_size = v.shape[0]
+                break
 
         # Add domain_id tensor
-        comp["domain_id"] = torch.tensor([int(self.domain_id)] * batch_size, dtype=torch.long)
+        complementary_data["domain_id"] = torch.tensor([int(self.domain_id)] * batch_size, dtype=torch.long)
 
-        new_transition[TransitionKey.COMPLEMENTARY_DATA] = comp
-        return new_transition
+        return complementary_data
 
     def transform_features(self, features):
         """Domain ID addition doesn't change feature structure."""
@@ -440,7 +399,7 @@ class XVLAAddDomainIdProcessorStep(ProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name="xvla_rotation_6d_to_axis_angle")
-class XVLARotation6DToAxisAngleProcessorStep(ProcessorStep):
+class XVLARotation6DToAxisAngleProcessorStep(PolicyActionProcessorStep):
     """Convert 6D rotation representation to axis-angle and reorganize action dimensions.
 
     This processor step takes actions with 6D rotation representation and converts them to
@@ -449,26 +408,28 @@ class XVLARotation6DToAxisAngleProcessorStep(ProcessorStep):
     - action[:, 3:9] -> 6D rotation (converted to axis-angle, 3D)
     - action[:, 9:10] -> gripper action
 
-    Final output: [target_eef (3), axis_angle (3), gripper (1)] = 7D action
+    Final output: [target_eef (3), axis_angle (3), gripper (1)] = 7D action, in float32 as the environment takes it.
 
     Args:
-        expected_action_dim: Expected input action dimension (default: 10, supports 6D rotation + extras)
+        expected_action_dim: Minimum input action dimension (default: 10). Only the first 10 values are used, the
+            20D ee6d action of X-VLA carries a second arm that LIBERO does not have.
     """
 
     expected_action_dim: int = 10
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    skip_if_missing = True
+
+    def action(self, action: PolicyAction) -> PolicyAction:
         """Convert 6D rotation to axis-angle in action."""
-        new_transition = transition.copy()
-        action = new_transition.get(TransitionKey.ACTION)
+        if action.shape[-1] < self.expected_action_dim:
+            raise ValueError(
+                f"Expected an action with at least {self.expected_action_dim} dimensions "
+                f"[target_eef (3), rotation 6D (6), gripper (1)], got {action.shape[-1]}."
+            )
 
-        if action is None or not isinstance(action, torch.Tensor):
-            return new_transition
-
-        # Convert to numpy for processing
+        # Convert to numpy for processing, in float32 since numpy has no bfloat16
         device = action.device
-        dtype = action.dtype
-        action_np = action.cpu().numpy()
+        action_np = action.cpu().float().numpy()
 
         # Extract components
         # action shape: (B, D) where D >= 10
@@ -486,16 +447,18 @@ class XVLARotation6DToAxisAngleProcessorStep(ProcessorStep):
         action_np[:, -1] = np.where(action_np[:, -1] > 0.5, 1.0, -1.0)
 
         # Convert back to tensor
-        action = torch.from_numpy(action_np).to(device=device, dtype=dtype)
+        return torch.from_numpy(action_np).to(device=device)
 
-        new_transition[TransitionKey.ACTION] = action
-        return new_transition
-
-    def transform_features(self, features):
-        """Rotation conversion changes action dimension from 10 to 7."""
-        # Note: This is a simplified version. In practice, you might want to
-        # update the action feature shape in the features dict.
-        return features
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        """Rotation conversion changes the action to [target_eef (3), axis_angle (3), gripper (1)]."""
+        new_features = {ft: feats.copy() for ft, feats in features.items()}
+        if ACTION in new_features.get(PipelineFeatureType.ACTION, {}):
+            new_features[PipelineFeatureType.ACTION][ACTION] = PolicyFeature(
+                type=FeatureType.ACTION, shape=(7,)
+            )
+        return new_features
 
     def get_config(self) -> dict[str, Any]:
         """Return serializable configuration."""

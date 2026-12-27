@@ -180,8 +180,10 @@ class RTCInferenceEngine(InferenceEngine):
         self._hold = HoldState()
         self._active_query_generation = 0
         self._language_preprocessor = deepcopy(preprocessor)
-        if getattr(robot_wrapper, "supports_position_hold", False):
-            robot_wrapper.configure_position_hold()
+        if getattr(robot_wrapper, "supports_command_hold", False) or getattr(
+            robot_wrapper, "supports_position_hold", False
+        ):
+            robot_wrapper.configure_hold()
         if not getattr(robot_wrapper, "supports_hold", False):
             self._runtime.starvation_grace = 0.0
             if action_starvation_grace_s:
@@ -215,13 +217,9 @@ class RTCInferenceEngine(InferenceEngine):
 
         # Processor introspection for relative-action re-anchoring.
         self._relative_step = next(
-            (s for s in preprocessor.steps if isinstance(s, RelativeActionsProcessorStep) and s.enabled),
-            None,
+            (s for s in preprocessor.get_steps(RelativeActionsProcessorStep) if s.enabled), None
         )
-        self._normalizer_step = next(
-            (s for s in preprocessor.steps if isinstance(s, NormalizerProcessorStep)),
-            None,
-        )
+        self._normalizer_step = preprocessor.get_step(NormalizerProcessorStep)
         if self._relative_step is not None:
             if self._relative_step.action_names is None:
                 cfg_names = getattr(policy.config, "action_feature_names", None)

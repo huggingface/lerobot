@@ -36,12 +36,14 @@ from lerobot.processor import (
     DeviceProcessorStep,
     EnvTransition,
     GripperPenaltyProcessorStep,
-    GymHILAdapterProcessorStep,
+    GymHILInfoAdapterStep,
+    GymHILTeleopDataAdapterStep,
     ImageCropResizeProcessorStep,
     InterventionActionProcessorStep,
     MapDeltaActionToRobotActionStep,
     MapTensorToDeltaActionDictStep,
     Numpy2TorchActionProcessorStep,
+    Numpy2TorchTeleopActionProcessorStep,
     RewardClassifierProcessorStep,
     RobotActionToPolicyActionProcessorStep,
     RobotObservation,
@@ -53,26 +55,27 @@ from lerobot.processor import (
     identity_transition,
 )
 from lerobot.robots import (  # noqa: F401
+    Robot,
     RobotConfig,
     make_robot_from_config,
     so_follower,
 )
-from lerobot.robots.robot import Robot
 from lerobot.robots.so_follower.robot_kinematic_processor import (
+    AddIKSolutionStep,
     EEBoundsAndSafety,
     EEReferenceAndDelta,
     ForwardKinematicsJointsToEEObservation,
     GripperVelocityToJoint,
-    InverseKinematicsRLStep,
+    InverseKinematicsEEToJoints,
 )
 from lerobot.teleoperators import (
+    Teleoperator,
+    TeleopEvents,
     gamepad,  # noqa: F401
     keyboard,  # noqa: F401
     make_teleoperator_from_config,
     so_leader,  # noqa: F401
 )
-from lerobot.teleoperators.teleoperator import Teleoperator
-from lerobot.teleoperators.utils import TeleopEvents
 from lerobot.utils.constants import ACTION, DONE, OBS_IMAGES, OBS_STATE, REWARD
 from lerobot.utils.import_utils import require_package
 from lerobot.utils.robot_utils import precise_sleep
@@ -382,8 +385,10 @@ def make_processors(
         ]
 
         env_pipeline_steps = [
-            GymHILAdapterProcessorStep(),
+            GymHILInfoAdapterStep(),
+            GymHILTeleopDataAdapterStep(),
             Numpy2TorchActionProcessorStep(),
+            Numpy2TorchTeleopActionProcessorStep(),
             VanillaObservationProcessorStep(),
         ]
 
@@ -407,6 +412,8 @@ def make_processors(
         )
 
     # Full processor pipeline for real robot environment
+    # Keep the default consistent with RobotEnv and the recording action schema.
+    use_gripper = cfg.processor.gripper.use_gripper if cfg.processor.gripper is not None else True
     # Get robot and motor information for kinematics
     motor_names = list(env.robot.bus.motors.keys())
 
@@ -476,6 +483,7 @@ def make_processors(
                 device=device,
                 success_threshold=cfg.processor.reward_classifier.success_threshold,
                 success_reward=cfg.processor.reward_classifier.success_reward,
+                trust_remote_code=cfg.processor.reward_classifier.trust_remote_code,
                 terminate_on_success=terminate_on_success,
             )
         )
@@ -487,18 +495,19 @@ def make_processors(
         AddTeleopActionAsComplimentaryDataStep(teleop_device=teleop_device),
         AddTeleopEventsAsInfoStep(teleop_device=teleop_device),
         InterventionActionProcessorStep(
-            use_gripper=cfg.processor.gripper.use_gripper if cfg.processor.gripper is not None else False,
+            use_gripper=use_gripper,
             terminate_on_success=terminate_on_success,
         ),
     ]
 
     # Replace InverseKinematicsProcessor with new kinematic processors
     if cfg.processor.inverse_kinematics is not None and kinematics_solver is not None:
+        ik_step = InverseKinematicsEEToJoints(
+            kinematics=kinematics_solver, motor_names=motor_names, initial_guess_current_joints=False
+        )
         # Add EE bounds and safety processor
         inverse_kinematics_steps = [
-            MapTensorToDeltaActionDictStep(
-                use_gripper=cfg.processor.gripper.use_gripper if cfg.processor.gripper is not None else False
-            ),
+            MapTensorToDeltaActionDictStep(use_gripper=use_gripper),
             MapDeltaActionToRobotActionStep(),
             EEReferenceAndDelta(
                 kinematics=kinematics_solver,
@@ -515,9 +524,8 @@ def make_processors(
                 speed_factor=1.0,
                 discrete_gripper=True,
             ),
-            InverseKinematicsRLStep(
-                kinematics=kinematics_solver, motor_names=motor_names, initial_guess_current_joints=False
-            ),
+            ik_step,
+            AddIKSolutionStep(ik_step=ik_step),
         ]
         action_pipeline_steps.extend(inverse_kinematics_steps)
         action_pipeline_steps.append(RobotActionToPolicyActionProcessorStep(motor_names=motor_names))
@@ -642,14 +650,15 @@ def control_loop(
 
     dataset = None
     if cfg.mode == "record":
-        if teleop_device:
-            action_features = teleop_device.action_features
-        else:
-            action_features = {
-                "dtype": "float32",
-                "shape": (4,),
-                "names": ["delta_x", "delta_y", "delta_z", "gripper"],
-            }
+        # Match the packed vector produced by InterventionActionProcessorStep.
+        action_names = ["delta_x", "delta_y", "delta_z"]
+        if use_gripper:
+            action_names.append("gripper")
+        action_features = {
+            "dtype": "float32",
+            "shape": (len(action_names),),
+            "names": action_names,
+        }
         features = {
             ACTION: action_features,
             REWARD: {"dtype": "float32", "shape": (1,), "names": None},

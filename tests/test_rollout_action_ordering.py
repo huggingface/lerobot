@@ -155,6 +155,12 @@ class _AnchorPipeline:
         self._step = step
         self._is_preprocessor = is_preprocessor
 
+    def get_steps(self, step_type):
+        return [s for s in self.steps if isinstance(s, step_type)]
+
+    def get_step(self, step_type):
+        return next(iter(self.get_steps(step_type)), None)
+
     def __call__(self, data):
         from lerobot.lerobot_types import TransitionKey
 
@@ -538,3 +544,37 @@ def test_rtc_and_sync_agree_on_the_shipped_wiring():
     assert rtc_action_dict.keys() == sync_action_dict.keys()
     for joint in sync_action_dict:
         assert rtc_action_dict[joint] == pytest.approx(sync_action_dict[joint]), joint
+
+
+def test_sync_task_change_resets_the_postprocessor():
+    """Dropping a chunk must also rewind postprocessor steps that track a position in it"""
+    from lerobot.inference import SyncInferenceEngine
+
+    dataset_features, ordered_action_keys = _build_features(align_state=True, align_action=True)
+    preprocessor, postprocessor = _make_pipelines()
+    resets = []
+    original_reset = postprocessor.reset
+    postprocessor.reset = lambda: (resets.append(1), original_reset())[1]
+
+    policy = _StubRelativePolicy()
+    bind_relative_anchor(policy, preprocessor)
+    engine = SyncInferenceEngine(
+        policy=policy,
+        preprocessor=preprocessor,
+        postprocessor=postprocessor,
+        dataset_features=dataset_features,
+        ordered_action_keys=ordered_action_keys,
+        task="fold the t-shirt",
+        device="cpu",
+        robot_type="bi_openarm_follower",
+    )
+
+    frame = build_dataset_frame(dataset_features, _observation(), "observation")
+    for _ in range(3):
+        engine.get_action(frame)
+    before = len(resets)
+
+    engine.set_task("pick up the mug")
+    engine.get_action(frame)
+
+    assert len(resets) == before + 1, "a task change must rewind the postprocessor"

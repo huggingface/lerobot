@@ -1,0 +1,101 @@
+# RoboWild
+
+RoboWild is a benchmark of **239 household manipulation tasks across 38 scenes** (kitchens, offices, bathrooms, workshops, a hospital...), for mobile manipulators simulated with NVIDIA Isaac Lab and rendered with Isaac Sim's RTX renderer. Every task runs on a **Dexmate Vega-1** (two 7-DoF arms on a wheeled base with a torso and a head); 34 of them also run on a **Mobile ALOHA** and a **Franka Mobile**. A trusted evaluator decides each task's success from the simulator's state.
+
+- Paper: [RoboWild: Can Frontier Models Generalize to Robot Use in the Wild?](https://huggingface.co/datasets/xlangai/RoboWild/blob/main/RoboWild.pdf)
+- GitHub: [xlang-ai/RoboWild](https://github.com/xlang-ai/RoboWild)
+- Project page: [robowild.xlang.ai](https://robowild.xlang.ai)
+- Assets: [xlangai/RoboWild](https://huggingface.co/datasets/xlangai/RoboWild)
+
+RoboWild's paper evaluates VLM agents that call a motion planner. LeRobot runs the same tasks for policies that output joint targets directly, with the episode rules of RoboWild's own low-level runner (see [Episodes](#episodes)).
+
+## Requirements and licences
+
+- **GPU**: an NVIDIA RTX GPU (Isaac Sim renders with RTX). Your policy needs its own memory on top.
+- **Isaac Sim**: RoboWild runs on Isaac Sim 6.0.1 and Isaac Lab 3.0 beta 2. Using Isaac Sim accepts the [NVIDIA Isaac Sim license](https://docs.isaacsim.omniverse.nvidia.com/latest/common/NVIDIA_Omniverse_License_Agreement.html); the Docker image accepts it for you.
+- **Assets**: RoboWild's scenes, objects and robots (about 18 GB) are licensed Apache 2.0. The image downloads them from the Hub when you build it.
+- **Docker**, for the served setup below: [BuildKit (`docker buildx`)](https://docs.docker.com/go/buildx/) to build the image, and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) so that the container can use the GPU.
+
+## Run it served (recommended)
+
+Isaac Lab 3.0 beta pins `transformers==4.57.6` (hence `huggingface-hub<1.0`), `numpy==2.3.1` and `packaging==26.0`, which LeRobot's own dependencies don't accept. Run RoboWild in its own Docker image, behind `lerobot-env-server`, and your policy in your usual LeRobot environment:
+
+```bash
+# Build the image on first use (Isaac Sim and the assets: a long first build), then serve every task
+lerobot-env-server --config_path=docker/sim/configs/robowild.yaml --docker=true
+
+# In your LeRobot environment
+lerobot-eval \
+  --policy.path=<your Dexmate joint-position policy> \
+  --env.type=robowild \
+  --env.task=01-01 \
+  --env.server.endpoint=tcp/127.0.0.1:7448 \
+  --eval.batch_size=1 \
+  --eval.n_episodes=10
+```
+
+The server runs any of its configured tasks: the client opens the one it asks for, and the server builds it in the running Isaac Sim. Starting Isaac Sim itself takes from seconds to a few minutes. To serve another robot, set `robot` in the YAML's `kwargs` and pass the same `--env.robot` to the client.
+
+## Run it locally
+
+With Isaac Sim and RoboWild installed in your environment, drop `--env.server.endpoint` and `lerobot-eval` runs RoboWild in its own process. Install RoboWild's stack first, then LeRobot:
+
+```bash
+git clone https://github.com/huggingface/lerobot.git
+git clone https://github.com/xlang-ai/RoboWild.git
+GIT_LFS_SKIP_SMUDGE=1 git clone https://huggingface.co/datasets/xlangai/RoboWild robowild_assets
+git -C robowild_assets lfs pull                 # about 18 GB
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install "isaaclab[isaacsim]==3.0.0b2.post1" -e ./RoboWild/source/robowild \
+  --extra-index-url https://pypi.nvidia.com --index-strategy unsafe-best-match
+uv pip install -e "./lerobot[dataset]" "transformers>=5.22.0,<5.23.0"
+export OMNI_KIT_ACCEPT_EULA=YES                 # accepts the Isaac Sim license
+export ASSETS_DIR=$PWD/robowild_assets          # where RoboWild reads its assets
+```
+
+The `transformers` pin replaces the version 4 that Isaac Lab pins with the one LeRobot needs. RoboWild does not use the Isaac Lab code that imports it.
+
+## Tasks
+
+Each of RoboWild's 239 tasks is its own suite with one task id, so `lerobot-eval` reports a success rate per task and overall. `--env.task` takes a comma-separated list of task ids, e.g. `01-01,34-01`; leave it empty for all 239. Each task's instruction is the env's task description; the tasks are listed with their instructions and evaluators in RoboWild's [task folder](https://github.com/xlang-ai/RoboWild/tree/main/source/robowild/robowild/tasks/robowild).
+
+`--env.robot=Aloha` or `--env.robot=franka_mobile` runs a task on the other robots. RoboWild authors their starting poses for the 34 setups of its [cross-embodiment list](https://github.com/xlang-ai/RoboWild/blob/main/cross_embodiment_tasks.csv); other tasks place them at Dexmate's pose. RoboWild's fourth robot, the Unitree G1, is driven through a learned whole-body controller rather than joint targets, and is not available here.
+
+All envs of a task share one Isaac Lab world on the GPU: `--eval.batch_size=N` runs N episodes at once in that world.
+
+## Observations and actions
+
+The state has the action's names and units: each action dimension read back from the robot, so holding the state as the action holds the robot still.
+
+| Robot           | Cameras (H × W × 3)                                         | `action` and `observation.state`                                                                                                                                                                             |
+| --------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Dexmate`       | `head_cam`, `wrist_cam_left`, `wrist_cam_right` (400 × 640) | 25: `L_arm_j1.pos` … `L_arm_j7.pos`, `L_gripper_j1.pos`, `R_arm_j1.pos` … `R_arm_j7.pos`, `R_gripper_j1.pos`, `torso_j1.pos` … `torso_j3.pos`, `base.x`, `base.y`, `base.yaw`, `head_j1.pos` … `head_j3.pos` |
+| `Aloha`         | `mid_cam`, `wrist_cam_fl`, `wrist_cam_fr` (480 × 640)       | 17: `fl_joint1.pos` … `fl_joint6.pos`, `gripper_left.pos`, `fr_joint1.pos` … `fr_joint6.pos`, `gripper_right.pos`, `base.x`, `base.y`, `base.yaw`                                                            |
+| `franka_mobile` | `left_cam`, `right_cam`, `wrist_cam` (480 × 640)            | 12: `panda_joint1.pos` … `panda_joint7.pos`, `gripper.pos`, `joint_torso_height.pos` (meters), `base.x`, `base.y`, `base.yaw`                                                                                |
+
+Cameras appear as `observation.images.<camera>`. Joints are absolute positions in radians (meters for a prismatic joint); a gripper is its closure, 0 open and 1 closed. `base.x`, `base.y` (meters) and `base.yaw` (radians) are the base's pose in a frame that starts at the base's pose at the episode's start; the action is the pose to drive to. Every robot runs at 5 Hz (physics at 240 Hz, 48 physics steps per action), except in tasks 03-01 to 03-11, which run physics at 120 Hz and so act at 2.5 Hz. RoboWild ramps the arm targets across each action's physics steps. LeRobot records the robot as `robot_type` `Dexmate`, `Aloha` or `franka_mobile`.
+
+## Episodes
+
+An episode follows RoboWild's own low-level runner. After a reset, the robot holds still for a few steps while it settles, and the task's evaluator starts. The episode ends **terminated** once the evaluator has reported success for 10 consecutive steps, and **truncated** after 600 steps, where its success is the evaluator's result at that step.
+
+## Sim robot
+
+RoboWild can also stand in for a real robot in `lerobot-rollout`, `lerobot-record` and the other robot tools (see [Simulation: local or served](./simulation)):
+
+```bash
+lerobot-rollout \
+  --robot.type=sim --robot.env.type=robowild --robot.env.task=01-01 --robot.task_id=0 \
+  --robot.env.server.endpoint=tcp/127.0.0.1:7448 \
+  --policy.path=<your policy> --fps=5 ...
+```
+
+## Environment config reference
+
+| Parameter                                 | Default        | Description                                                                      |
+| ----------------------------------------- | -------------- | -------------------------------------------------------------------------------- |
+| `task`                                    | empty: all 239 | Comma-separated task ids                                                         |
+| `robot`                                   | `"Dexmate"`    | `Dexmate`, `Aloha` or `franka_mobile`                                            |
+| `cameras`                                 | empty: all     | Comma-separated camera names of the robot                                        |
+| `observation_height`, `observation_width` | unset: native  | Resize camera frames on the GPU first, e.g. to send smaller frames from a server |
+| `episode_length`                          | `600`          | Steps before an episode is truncated                                             |

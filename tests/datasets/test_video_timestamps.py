@@ -14,24 +14,33 @@ from contextlib import closing
 from types import SimpleNamespace
 
 import numpy as np
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
 import pytest
 import torch
 
+pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
+
+import av
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
+from lerobot.utils.import_utils import is_torchcodec_available
 from tests.fixtures.constants import DUMMY_CAMERA_FEATURES, DUMMY_REPO_ID
 
+pytestmark = pytest.mark.dataset
 
-@pytest.fixture(params=["map", "streaming", "lance"])
+
+@pytest.fixture(params=["map", "streaming", "lance-pyav", "lance-torchcodec"])
 def video_reader(request, tmp_path, lerobot_dataset_factory, info_factory, episodes_factory, tasks_factory):
     kind = request.param
-    if kind == "lance":
+    is_lance = kind.startswith("lance-")
+    if is_lance:
         pytest.importorskip("lancedb")
         pytest.importorskip("lerobot_lancedb")
-        pytest.importorskip("torchcodec")
+        if kind == "lance-torchcodec" and not is_torchcodec_available():
+            pytest.skip("TorchCodec cannot decode video on this platform")
     info = info_factory(
         total_episodes=2,
         total_frames=8,
@@ -95,7 +104,7 @@ def video_reader(request, tmp_path, lerobot_dataset_factory, info_factory, episo
             info["total_frames"] += frame_offset
             info_path.write_text(json.dumps(info))
         root = source.root
-        if kind == "lance":
+        if is_lance:
             from lerobot_lancedb.convert import convert
 
             root = tmp_path / "lance"
@@ -123,11 +132,12 @@ def video_reader(request, tmp_path, lerobot_dataset_factory, info_factory, episo
                     if abs(float(item["timestamp"]) - int(item["frame_index"]) / source.fps) > 1e-4:
                         break
                 return items
-        dataset = LeRobotDataset(DUMMY_REPO_ID, root=root, video_backend="pyav", **kwargs)
+        backend = "torchcodec" if kind == "lance-torchcodec" else "pyav"
+        dataset = LeRobotDataset(DUMMY_REPO_ID, root=root, video_backend=backend, **kwargs)
         try:
             return dataset.__getitems__(list(range(frame_offset, len(dataset))))
         finally:
-            if kind == "lance":
+            if is_lance:
                 dataset.reader.close()
 
     return kind, source, read
@@ -149,6 +159,11 @@ def _capture_decode_queries(monkeypatch, kind, fps):
         monkeypatch.setattr(
             "lerobot.streaming.episode_cache.EpisodeByteCache.get_frames",
             lambda _self, _episode, _key, times: capture(times),
+        )
+    elif kind == "lance-pyav":
+        monkeypatch.setattr(
+            "lerobot.datasets.lance_backend.decode_video_frames_pyav",
+            lambda _source, times, *_args, **_kwargs: capture(times),
         )
     else:
         # Keep the real Lance row/blob fetch and query tolerance check. A decoder
@@ -190,8 +205,8 @@ def test_video_queries_survive_float32_rounding(video_reader, monkeypatch, delta
         anchor = int(item["frame_index"])
         window = [max(0, anchor - 1), anchor, min(offset + length - 1, anchor + 1)] if delta else [anchor]
         expected.append([base + value / source.fps for value in window])
-    if kind == "lance":
-        # Lance may deduplicate and batch overlapping windows before decoding.
+    if kind == "lance-torchcodec":
+        # Lance deduplicates overlapping windows before decoding with TorchCodec.
         np.testing.assert_allclose(
             sorted({value for query in queries for value in query}),
             sorted({value for query in expected for value in query}),
@@ -212,7 +227,7 @@ def test_inconsistent_stored_timestamps_warn(video_reader, monkeypatch):
     with pytest.warns(RuntimeWarning, match="Stored timestamp differs from frame_index / fps"):
         items = read(timestamp_offset=0.05, delta=True)
     assert len(items) == int(source.meta.episodes[1]["length"])
-    if kind == "lance":
+    if kind == "lance-torchcodec":
         return  # Its real query-to-PTS check runs against the decoder oracle.
     base = float(source.meta.episodes[1]["videos/camera/from_timestamp"])
     anchor = int(items[0]["frame_index"])
@@ -222,19 +237,29 @@ def test_inconsistent_stored_timestamps_warn(video_reader, monkeypatch):
     )
 
 
+def _reference_frames(source):
+    # Decode the shared file in order, independently of all three readers' timestamp logic.
+    with av.open(source.root / source.meta.get_video_file_path(1, "camera")) as container:
+        return [
+            torch.from_numpy(frame.to_ndarray(format="rgb24")).permute(2, 0, 1)
+            for frame in container.decode(video=0)
+        ]
+
+
 @pytest.mark.parametrize("delta", [False, True])
 def test_ordinary_video_frames_are_unchanged(video_reader, delta):
     """Use real decoders, episode filtering, shared-video offsets, and padded windows."""
     _kind, source, read = video_reader
-    oracle = LeRobotDataset(DUMMY_REPO_ID, root=source.root, return_uint8=True, video_backend="pyav")
+    frames = _reference_frames(source)
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
         items = read(delta=delta)
     start = int(source.meta.episodes[1]["dataset_from_index"])
+    assert len(items) == int(source.meta.episodes[1]["length"])
     for item in items:
         index = int(item["frame_index"])
         window = [max(0, index - 1), index, min(len(items) - 1, index + 1)] if delta else [index]
-        expected = torch.stack([oracle[value + start]["camera"] for value in window])
+        expected = torch.stack([frames[value + start] for value in window])
         if not delta:
             expected = expected.squeeze(0)
         torch.testing.assert_close(item["camera"], expected, rtol=0, atol=0)
@@ -257,12 +282,13 @@ def test_float32_rounding_allowance(fps):
 def test_tabular_time_windows_do_not_replace_video_anchor(video_reader):
     _kind, source, read = video_reader
     items = read(tabular_windows=True)
-    oracle = LeRobotDataset(DUMMY_REPO_ID, root=source.root, return_uint8=True, video_backend="pyav")
+    frames = _reference_frames(source)
     start = int(source.meta.episodes[1]["dataset_from_index"])
+    assert len(items) == int(source.meta.episodes[1]["length"])
     for item in items:
         anchor = int(item["frame_index"][-1])
         assert item["timestamp"].shape == (2,)
-        torch.testing.assert_close(item["camera"], oracle[start + anchor]["camera"], rtol=0, atol=0)
+        torch.testing.assert_close(item["camera"], frames[start + anchor], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("timestamp", [0.05, float("nan"), float("inf"), -float("inf")])
