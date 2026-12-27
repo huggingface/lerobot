@@ -462,6 +462,7 @@ class PaliGemmaWithExpertModel(
             self.paligemma.model.vision_tower.eval()
         if self.train_expert_only:
             self.paligemma.eval()
+        return self
 
     def embed_image(
         self,

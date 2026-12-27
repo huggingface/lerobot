@@ -218,6 +218,7 @@ class QwenvlWithExpertV2Model(PreTrainedModel):
             self.qwenvl.model.visual.eval()
         if self.config.train_expert_only:
             self.qwenvl.eval()
+        return self
 
     def get_image_features(
         self,
