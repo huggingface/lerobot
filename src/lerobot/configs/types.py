@@ -52,6 +52,11 @@ class RTCAttentionSchedule(str, Enum):
     EXP = "EXP"
 
 
+class RTCGuidanceJacobian(str, Enum):
+    IDENTITY = "identity"
+    VJP = "vjp"
+
+
 class StreamingSamplingStrategy(str, Enum):
     """How the episode pool picks the next anchor among resident episodes."""
 
