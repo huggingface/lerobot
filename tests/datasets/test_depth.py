@@ -154,6 +154,8 @@ class TestQuantizeDequantize:
             (1.0, 1.0),
             (2.0, 0.5),
             (float("nan"), 2.0),
+            (0.1, float("nan")),
+            (float("-inf"), 2.0),
             (0.1, float("inf")),
         ],
     )
@@ -169,7 +171,7 @@ class TestQuantizeDequantize:
                 codes, depth_min=depth_min, depth_max=depth_max, use_log=use_log, output_tensor=False
             )
 
-    @pytest.mark.parametrize("shift", [float("nan"), float("inf")])
+    @pytest.mark.parametrize("shift", [float("nan"), float("-inf"), float("inf")])
     def test_non_finite_log_shift_raises(self, shift):
         depth = _depth_metres_ramp()
         codes = np.zeros((H, W), dtype=np.uint16)
@@ -195,6 +197,36 @@ class TestQuantizeDequantize:
             dequantize_depth(
                 codes, depth_min=0.1, depth_max=10.0, shift=1e20, use_log=True, output_tensor=False
             )
+
+    def test_float32_overflow_raises(self):
+        depth = _depth_metres_ramp()
+        depth_mm = np.full((H, W), 1000, dtype=np.uint16)
+        codes = np.zeros((H, W), dtype=np.uint16)
+        with pytest.raises(ValueError, match="finite in float32"):
+            quantize_depth(depth, depth_max=1e40, use_log=False, video_backend=None)
+        with pytest.raises(ValueError, match="finite in float32"):
+            quantize_depth(depth, shift=1e39, use_log=True, video_backend=None)
+        with pytest.raises(ValueError, match="finite in float32"):
+            quantize_depth(depth_mm, depth_max=1e36, use_log=False, video_backend=None)
+        with pytest.raises(ValueError, match="finite in float32"):
+            dequantize_depth(codes, depth_min=-1e308, depth_max=1e308, use_log=False, output_tensor=False)
+        with pytest.raises(ValueError, match="finite in float32"):
+            dequantize_depth(
+                codes, depth_min=0.0, depth_max=1e308, shift=1e308, use_log=True, output_tensor=False
+            )
+        with pytest.raises(ValueError, match="finite in float32"):
+            dequantize_depth(
+                codes, depth_min=1.0, depth_max=1e308, shift=1e307, use_log=True, output_tensor=False
+            )
+        with pytest.raises(ValueError, match="finite"):
+            dequantize_depth(
+                codes, depth_min=0.0, depth_max=3e38, shift=3e38, use_log=True, output_tensor=False
+            )
+
+    def test_dequantize_underflow_scale_raises(self):
+        codes = np.zeros((H, W), dtype=np.uint16)
+        with pytest.raises(ValueError, match="scale must be finite and positive"):
+            dequantize_depth(codes, depth_min=0.0, depth_max=1e-323, use_log=False, output_tensor=False)
 
     def test_non_finite_shift_ignored_in_linear_mode(self):
         depth = _depth_metres_ramp()
