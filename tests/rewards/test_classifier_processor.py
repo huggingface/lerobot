@@ -14,6 +14,7 @@
 """Tests for Reward Classifier processor."""
 
 import tempfile
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -24,12 +25,13 @@ from lerobot.processor import (
     DeviceProcessorStep,
     IdentityProcessorStep,
     NormalizerProcessorStep,
+    RewardClassifierProcessorStep,
     TransitionKey,
 )
 from lerobot.processor.converters import create_transition, transition_to_batch
 from lerobot.rewards.classifier.configuration_classifier import RewardClassifierConfig
 from lerobot.rewards.classifier.processor_classifier import make_classifier_processor
-from lerobot.utils.constants import OBS_IMAGE, OBS_STATE
+from lerobot.utils.constants import OBS_IMAGE, OBS_IMAGES, OBS_STATE
 
 
 def create_default_config():
@@ -58,6 +60,39 @@ def create_default_stats():
         OBS_IMAGE: {},  # No normalization for images
         "reward": {},  # No normalization for classifier output
     }
+
+
+@pytest.mark.parametrize("done", [False, True])
+@pytest.mark.parametrize(("missing", "empty"), [("front", False), ("wrist", False), ("front", True)])
+def test_reward_step_waits_for_all_configured_cameras(missing: str, empty: bool, done: bool):
+    front, wrist = f"{OBS_IMAGES}.front", f"{OBS_IMAGES}.wrist"
+    config = create_default_config()
+    feature = config.input_features.pop(OBS_IMAGE)
+    config.input_features.update({front: feature, wrist: feature})
+    classifier = Mock(config=config)
+    classifier.predict_reward.return_value = torch.tensor([1.0])
+    step = RewardClassifierProcessorStep(reward_classifier=classifier, success_threshold=0.8)
+
+    frames = {front: torch.zeros(1, 3, 8, 8), wrist: torch.ones(1, 3, 8, 8)}
+    partial = frames.copy()
+    key = f"{OBS_IMAGES}.{missing}"
+    if empty:
+        partial[key] = None
+    else:
+        # A different view cannot replace a missing one, even when the camera count matches.
+        partial[f"{OBS_IMAGES}.side"] = partial.pop(key)
+    transition = create_transition(observation=partial, reward=-0.25, done=done)
+    with pytest.warns(UserWarning, match=missing):
+        result = step(transition)
+    classifier.predict_reward.assert_not_called()
+    assert result[TransitionKey.REWARD] == -0.25
+    assert result[TransitionKey.DONE] is done
+    assert "reward_classifier_frequency" not in result[TransitionKey.INFO]
+
+    result = step(create_transition(observation=frames))
+    classifier.predict_reward.assert_called_once_with(frames, threshold=0.8)
+    assert result[TransitionKey.REWARD] == step.success_reward
+    assert result[TransitionKey.DONE] is True
 
 
 def test_make_classifier_processor_basic():
