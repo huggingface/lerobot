@@ -147,6 +147,63 @@ class TestQuantizeDequantize:
         with pytest.raises(ValueError, match=r"depth_min \+ shift must be positive"):
             quantize_depth(_depth_metres_ramp(), depth_min=1.0, shift=-2.0, use_log=True, video_backend=None)
 
+    @pytest.mark.parametrize("use_log", [False, True])
+    @pytest.mark.parametrize(
+        ("depth_min", "depth_max"),
+        [
+            (1.0, 1.0),
+            (2.0, 0.5),
+            (float("nan"), 2.0),
+            (0.1, float("inf")),
+        ],
+    )
+    def test_invalid_depth_range_raises(self, use_log, depth_min, depth_max):
+        depth = _depth_metres_ramp()
+        codes = np.zeros((H, W), dtype=np.uint16)
+        with pytest.raises(ValueError, match="depth_min|depth_max"):
+            quantize_depth(
+                depth, depth_min=depth_min, depth_max=depth_max, use_log=use_log, video_backend=None
+            )
+        with pytest.raises(ValueError, match="depth_min|depth_max"):
+            dequantize_depth(
+                codes, depth_min=depth_min, depth_max=depth_max, use_log=use_log, output_tensor=False
+            )
+
+    @pytest.mark.parametrize("shift", [float("nan"), float("inf")])
+    def test_non_finite_log_shift_raises(self, shift):
+        depth = _depth_metres_ramp()
+        codes = np.zeros((H, W), dtype=np.uint16)
+        with pytest.raises(ValueError, match="shift must be finite"):
+            quantize_depth(depth, shift=shift, use_log=True, video_backend=None)
+        with pytest.raises(ValueError, match="shift must be finite"):
+            dequantize_depth(codes, shift=shift, use_log=True, output_tensor=False)
+
+    def test_float32_collapsed_range_raises(self):
+        depth = _depth_metres_ramp()
+        with pytest.raises(ValueError, match="greater than depth_min"):
+            quantize_depth(depth, depth_min=1.0, depth_max=1.0 + 1e-8, use_log=False, video_backend=None)
+        with pytest.raises(ValueError, match="greater than depth_min"):
+            quantize_depth(depth, depth_min=1.0, depth_max=1.0 + 1e-8, use_log=True, video_backend=None)
+        with pytest.raises(ValueError, match=r"depth_min \+ shift must be positive"):
+            quantize_depth(
+                depth, depth_min=1.0, depth_max=2.0, shift=-1.0 + 1e-9, use_log=True, video_backend=None
+            )
+
+    def test_collapsed_log_range_dequantize_raises(self):
+        codes = np.zeros((H, W), dtype=np.uint16)
+        with pytest.raises(ValueError, match="greater than depth_min"):
+            dequantize_depth(
+                codes, depth_min=0.1, depth_max=10.0, shift=1e20, use_log=True, output_tensor=False
+            )
+
+    def test_non_finite_shift_ignored_in_linear_mode(self):
+        depth = _depth_metres_ramp()
+        quantized = quantize_depth(depth, shift=float("nan"), use_log=False, video_backend=None)
+        recovered = dequantize_depth(
+            quantized, shift=float("nan"), use_log=False, output_unit=DEPTH_METER_UNIT, output_tensor=False
+        )
+        assert recovered.shape == (1, H, W)
+
 
 # ── 2. Image writer depth support ─────────────────────────────────────
 
