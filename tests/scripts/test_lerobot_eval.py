@@ -438,11 +438,11 @@ def test_provenance_of_a_local_checkpoint(tmp_path):
     assert provenance["policy"]["policy_revision"] is None
     assert provenance["config"]["policy"]["n_action_steps"] == 7
     assert provenance["system"]["gpu_model"] is None
-    json.dumps(provenance)  # eval_info.json must stay serializable
+    json.dumps(provenance)
 
 
 def test_provenance_resolves_the_hub_commit(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)  # so that the repo id is not a local directory
+    monkeypatch.chdir(tmp_path)
     cached = tmp_path / "snapshots" / "abc123" / "config.json"
     monkeypatch.setattr(lerobot_eval, "try_to_load_from_cache", lambda *args, **kwargs: str(cached))
 
@@ -450,7 +450,6 @@ def test_provenance_resolves_the_hub_commit(tmp_path, monkeypatch):
 
 
 def test_provenance_ignores_the_callers_git_repository(tmp_path, monkeypatch):
-    # A pip install inside another project's repository: the package is not tracked there.
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     package = tmp_path / "site-packages" / "lerobot"
     package.mkdir(parents=True)

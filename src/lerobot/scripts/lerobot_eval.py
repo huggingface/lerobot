@@ -50,10 +50,8 @@ You can learn about the CLI options for this script in the `EvalPipelineConfig` 
 """
 
 import concurrent.futures as cf
-import datetime as dt
 import json
 import logging
-import platform
 import subprocess
 import threading
 import time
@@ -119,7 +117,6 @@ else:
 logger = logging.getLogger(__name__)
 
 
-# Simulator packages whose version can change eval results.
 _SIM_PACKAGES = (
     "mujoco",
     "gymnasium",
@@ -131,7 +128,6 @@ _SIM_PACKAGES = (
     "metaworld",
 )
 
-# The statistics each normalization mode reads.
 _STATS_BY_MODE = {
     NormalizationMode.MEAN_STD: ("mean", "std"),
     NormalizationMode.MIN_MAX: ("min", "max"),
@@ -150,7 +146,7 @@ def _lerobot_git_commit() -> str | None:
         ).strip()
 
     try:
-        # A package installed inside another project's repository must not report that project's commit.
+        # Guards against reporting the commit of a repository that merely contains the installed package.
         git("ls-files", "--error-unmatch", "__init__.py")
         return git("rev-parse", "HEAD")
     except (OSError, subprocess.CalledProcessError):
@@ -165,7 +161,6 @@ def _resolved_hub_revision(path: Path, revision: str | None) -> str | None:
         cached = try_to_load_from_cache(path.as_posix(), "config.json", revision=revision)
     except HFValidationError:
         return None
-    # The cache layout is <repo>/snapshots/<commit>/config.json.
     return Path(cached).parent.name if isinstance(cached, str) else None
 
 
@@ -193,12 +188,7 @@ def _action_unnormalization(postprocessor: PolicyProcessorPipeline) -> list[dict
 
 
 def get_eval_provenance(cfg: EvalPipelineConfig, postprocessor: PolicyProcessorPipeline) -> dict[str, Any]:
-    """Collects what is needed to tell why two evaluations of the same policy differ.
-
-    Args:
-        cfg: The evaluation config, after any runtime resolution.
-        postprocessor: The loaded policy postprocessor that the rollout uses.
-    """
+    """Collects what is needed to tell why two evaluations of the same policy differ."""
     sim_version = {}
     for package in _SIM_PACKAGES:
         with suppress(PackageNotFoundError):
@@ -224,15 +214,11 @@ def get_eval_provenance(cfg: EvalPipelineConfig, postprocessor: PolicyProcessorP
         "sim_version": sim_version,
         "seed": cfg.seed,
         "system": {
-            "platform": platform.platform(),
-            "python_version": platform.python_version(),
             "torch_version": torch.__version__,
             "device": str(device),
             "gpu_model": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
         },
-        # The whole resolved config: n_action_steps, initial states and other env settings change scores.
         "config": draccus.encode(cfg),
-        "timestamp_utc": dt.datetime.now(dt.UTC).isoformat(),
     }
 
 
@@ -1054,7 +1040,6 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         pretrained_revision=cfg.policy.pretrained_revision,
         preprocessor_overrides=preprocessor_overrides,
     )
-    # Collected before the rollout, so a failure here cannot discard finished results.
     provenance = get_eval_provenance(cfg, postprocessor)
 
     recording_dir = Path(cfg.output_dir) / "recordings" if cfg.eval.recording else None
