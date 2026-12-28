@@ -1,4 +1,5 @@
-# Vendored from runwayml/praxis-1-oss at commit 8dad1a4, original path praxis/layers.py.
+# Vendored from runwayml/praxis-1-oss at commit 8dad1a4 plus a8eb983 (no host synchronize in the sampler),
+# original path praxis/layers.py.
 # Import paths are rewritten to the LeRobot package; the class PraxisPolicy of praxis.model
 # is renamed PraxisModel here. Keep this file in sync with the upstream file.
 """Shared transformer layers of the video backbone.
@@ -33,7 +34,7 @@ import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
-from lerobot.policies.praxis.praxis_core.kernels.layers_triton import (
+from .kernels.layers_triton import (
     HAS_TRITON,
     modulate_fused,
     swiglu_packed,
@@ -56,11 +57,17 @@ _compiled_flex_attention = torch.compile(flex_attention)
 # so two processes can give outputs that differ in the last bits. The option
 # below makes inductor pick one fixed config by a rule (no benchmark). The
 # original implementation runs with the same option.
-_compiled_flex_attention_dynamic = torch.compile(
-    flex_attention,
-    dynamic=True,
-    options={"test_configs.force_filter_reduction_configs": True},
-)
+# `test_configs.force_filter_reduction_configs` requires torch >= 2.9; on older
+# torch versions (>= 2.7 per package metadata) inductor rejects unknown options
+# at torch.compile call time, which breaks importing this module entirely.
+try:
+    _compiled_flex_attention_dynamic = torch.compile(
+        flex_attention,
+        dynamic=True,
+        options={"test_configs.force_filter_reduction_configs": True},
+    )
+except RuntimeError:
+    _compiled_flex_attention_dynamic = torch.compile(flex_attention, dynamic=True)
 _FLEX_ATTENTION_COMPILED = _compiled_flex_attention
 
 
@@ -112,6 +119,19 @@ def set_flex_attention_compiled(compiled: bool) -> None:
 # The router GEMM runs over row chunks of this size. A different chunking can
 # make cuBLAS pick a different kernel, which can flip near-tied experts.
 _ROUTER_CHUNK_ROWS = 65536
+
+
+def to_device_async(t: Tensor, device: torch.device) -> Tensor:
+    """Copy a small CPU tensor to ``device`` without a host synchronize.
+
+    A ``.to(device)`` of a pageable CPU tensor waits until the GPU has run
+    every queued kernel. The CPU then cannot queue the next kernels ahead of
+    the GPU. This copy goes through pinned memory with ``non_blocking=True``.
+    The values are those of ``t.to(device)``.
+    """
+    if device.type != "cuda" or t.device.type != "cpu":
+        return t.to(device)
+    return t.pin_memory().to(device, non_blocking=True)
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +271,9 @@ class RotaryEmbedding(nn.Module):
         theta = 1.0 / (base**exponent)
         pad = torch.zeros((dim - effective_dim) // 2, device="cpu")
         self.theta = torch.cat([theta, pad], dim=0)
+        # The float64 copy of ``theta`` on each device, made on first use. A
+        # copy per call is a host synchronize (see :func:`to_device_async`).
+        self._theta_on: dict[torch.device, Tensor] = {}
 
     @staticmethod
     def _cos_sin(angle: Tensor) -> tuple[Tensor, Tensor]:
@@ -259,7 +282,10 @@ class RotaryEmbedding(nn.Module):
 
     def forward(self, positions: Tensor) -> Tensor:
         """Map ``positions`` (B, N) to a float32 table (B, N, dim // 2, 2)."""
-        theta = self.theta.to(positions.device).double()
+        theta = self._theta_on.get(positions.device)
+        if theta is None:
+            theta = self.theta.to(positions.device).double()
+            self._theta_on[positions.device] = theta
         high = positions // self.table_size
         low = positions % self.table_size
         # Table rows hold float32 positions. Both casts below are exact.

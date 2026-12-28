@@ -34,10 +34,10 @@ from typing import TYPE_CHECKING, Any, Self
 import torch
 from torch import Tensor, nn
 
-from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
 from lerobot.utils.import_utils import _diffusers_available, _transformers_available, require_package
 
+from ..pretrained import PreTrainedPolicy
 from .configuration_longwam import LongWAMConfig
 from .mot_longwam import LongWAMDiT
 
@@ -202,10 +202,10 @@ class LongWAMPolicy(PreTrainedPolicy):
             )
         image_pad = torch.zeros(images.shape[:2], dtype=torch.bool, device=images.device)
         for key in cfg.camera_keys:
-            image_pad = image_pad | batch.get(f"{key}_is_pad", torch.zeros_like(image_pad))
+            image_pad = image_pad | batch.get(f"pad.time.{key}", torch.zeros_like(image_pad))
         video_pad = image_pad[:, cfg.past_obs_steps // cfg.video_stride + 1 :].unflatten(1, (-1, 4)).all(-1)
         action_pad = batch.get(
-            "action_is_pad", torch.zeros(action.shape[:2], dtype=torch.bool, device=action.device)
+            "pad.time.action", torch.zeros(action.shape[:2], dtype=torch.bool, device=action.device)
         )
         loss_video = self._flow_loss(
             video_prediction[:, :, clean_frames:],
