@@ -559,7 +559,7 @@ strategy.teardown(ctx)  # teardown stays with the caller
 | `--interpolation_multiplier`      | Robot commands per policy action (control at `fps × N` Hz)        | 1       |
 | `--interactive`                   | Chat session on stdin; robot idles until `/start` (base, sentry)  | false   |
 | `--use_torch_compile`             | Enable `torch.compile` for inference                              | false   |
-| `--resume`                        | Resume a previous recording session                               | false   |
+| `--resume`                        | Resume with matching FPS and ordered action and state names       | false   |
 | `--play_sounds`                   | Vocal synthesis for events                                        | true    |
 
 ---

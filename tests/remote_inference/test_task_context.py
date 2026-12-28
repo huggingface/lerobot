@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Recording and policy conditioning start with the same resolved instruction."""
+"""Remote rollout setup, recording and task selection."""
 
 from dataclasses import asdict
 from threading import Event
@@ -24,8 +24,9 @@ import pytest
 pytest.importorskip("datasets")
 pytest.importorskip("msgpack")
 
+from lerobot.configs import DatasetRecordConfig
 from lerobot.inference import RemoteInferenceConfig
-from lerobot.rollout import context
+from lerobot.rollout import SentryStrategyConfig, context
 from tests.remote_inference.helpers import ControlledClient
 
 pytestmark = pytest.mark.dataset
@@ -45,16 +46,14 @@ def setup(monkeypatch, tmp_path):
         observation_features={"a.pos": float, "b.pos": float},
         connect=Mock(),
         disconnect=Mock(),
-        is_connected=True,
+        is_connected=False,
         get_observation=lambda: {"a.pos": 0.0, "b.pos": 0.0},
     )
     monkeypatch.setattr(context.RemoteClient, "connect", lambda _: client)
     make_robot = Mock(return_value=robot)
     monkeypatch.setattr("lerobot.rollout.context.make_robot_from_config", make_robot)
     monkeypatch.setattr(
-        context,
-        "_build_rollout_dataset",
-        lambda cfg, *_: SimpleNamespace(root=tmp_path) if cfg.dataset else None,
+        context.LeRobotDataset, "create", Mock(return_value=Mock(root=tmp_path, num_episodes=0))
     )
     cfg = SimpleNamespace(
         inference=RemoteInferenceConfig(deployment="test", semantics="radians"),
@@ -64,7 +63,15 @@ def setup(monkeypatch, tmp_path):
         device=None,
         use_torch_compile=False,
         task="top-level instruction",
-        dataset=SimpleNamespace(single_task="recorded instruction", video=False),
+        dataset=DatasetRecordConfig(
+            repo_id="user/rollout_test",
+            root=tmp_path,
+            single_task="recorded instruction",
+            video=False,
+            fps=10,
+        ),
+        strategy=SentryStrategyConfig(),
+        resume=False,
         rename_map={},
         fps=10,
         interpolation_multiplier=1,
@@ -108,3 +115,44 @@ def test_initial_length_guard_validates_the_instruction_actually_used(setup, rec
         finally:
             ctx.policy.inference.stop()
             robot.disconnect()
+
+
+@pytest.fixture
+def resumed_dataset(setup, monkeypatch):
+    cfg, _, robot, _ = setup
+    features = {
+        "action": {"names": list(robot.action_features)},
+        "observation.state": {"names": list(robot.observation_features)},
+    }
+    dataset = Mock(fps=cfg.fps, features=features, num_episodes=1)
+    monkeypatch.setattr(context.LeRobotDataset, "resume", Mock(return_value=dataset))
+    return dataset
+
+
+@pytest.mark.parametrize("key", ["action", "observation.state"])
+def test_remote_resume_checks_column_order_before_connecting(setup, resumed_dataset, key):
+    cfg, client, robot, _ = setup
+    cfg.resume = True
+    resumed_dataset.features[key]["names"].reverse()
+
+    with pytest.raises(ValueError, match=f"{key} names"):
+        context.build_remote_rollout_context(cfg, Event())
+
+    robot.connect.assert_not_called()
+    resumed_dataset.finalize.assert_called_once_with()
+    assert client.closed.is_set()
+
+
+@pytest.mark.parametrize("resume", [True, False])
+def test_remote_connection_failure_cleans_up_recording(setup, resumed_dataset, resume):
+    cfg, client, robot, _ = setup
+    cfg.resume = resume
+    robot.connect.side_effect = RuntimeError("connection failed")
+
+    with pytest.raises(RuntimeError, match="connection failed"):
+        context.build_remote_rollout_context(cfg, Event())
+
+    if resume:
+        resumed_dataset.finalize.assert_called_once_with()
+    context.LeRobotDataset.create.assert_not_called()
+    assert client.closed.is_set()

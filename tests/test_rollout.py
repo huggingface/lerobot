@@ -658,23 +658,52 @@ def test_rollout_config_enforces_strategy_declarations():
         RolloutStrategyConfig.get_known_choices().pop("test_recorder")
 
 
-def test_resumed_dataset_must_record_at_fps(monkeypatch):
+@pytest.mark.parametrize(
+    "fps,recorded,error",
+    [
+        pytest.param(15, {}, "pass --fps=15", id="fps"),
+        pytest.param(30, {"action": {"names": ["b.pos", "a.pos"]}}, "action names", id="reordered"),
+        pytest.param(30, {"action": {"names": ["a.pos", "c.pos"]}}, "action names", id="replaced"),
+        pytest.param(30, {"action": {"names": None}}, "action names", id="unnamed"),
+        pytest.param(30, {}, "action names", id="missing-action"),
+        pytest.param(30, {"action": {"names": ["a.pos", "b.pos"]}}, None, id="matching"),
+    ],
+)
+def test_rollout_dataset_resume(monkeypatch, fps, recorded, error):
     from lerobot.configs.dataset import DatasetRecordConfig
     from lerobot.rollout import context
 
-    finalized = []
-    dataset = SimpleNamespace(fps=15, finalize=lambda: finalized.append(True))
-    monkeypatch.setattr(context.LeRobotDataset, "resume", lambda *args, **kwargs: dataset)
+    dataset = Mock(fps=fps, features=recorded, num_episodes=1)
+    monkeypatch.setattr(context.LeRobotDataset, "resume", Mock(return_value=dataset))
     cfg = SimpleNamespace(
         dataset=DatasetRecordConfig(repo_id="user/rollout_test"),
         resume=True,
         fps=30,
         strategy=SimpleNamespace(extra_dataset_features=dict),
     )
-    with pytest.raises(ValueError, match="pass --fps=15"):
-        context._build_rollout_dataset(cfg, SimpleNamespace(), {})
-    # The resumed dataset's writers are closed, since setup cleanup never sees it.
-    assert finalized
+    current = {"action": {"names": ["a.pos", "b.pos"]}}
+    if error is None:
+        assert context._build_rollout_dataset(cfg, SimpleNamespace(), current) is dataset
+        dataset.finalize.assert_not_called()
+    else:
+        with pytest.raises(ValueError, match=error):
+            context._build_rollout_dataset(cfg, SimpleNamespace(), current)
+        dataset.finalize.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "recorded,current",
+    [
+        ({"observation.state": {"names": ["a.pos"]}}, {}),
+        ({}, {"observation.state": {"names": ["a.pos"]}}),
+    ],
+)
+def test_resume_rejects_missing_state_column(recorded, current):
+    from lerobot.rollout import context
+
+    dataset = SimpleNamespace(fps=30, features=recorded)
+    with pytest.raises(ValueError, match=r"observation\.state names"):
+        context._validate_resumed_dataset(dataset, 30, current)
 
 
 def test_setup_defaults_to_starting_the_engine():
