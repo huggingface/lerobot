@@ -799,8 +799,9 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
             f"Overwriting dataset stats in-place at {input_root}. The original stats will be lost."
         )
         dataset = LeRobotDataset(repo_id, root=input_repo_root, subfolder=cfg.subfolder)
-        # Missing files come from the input repository, but push_to_hub uploads to the output one.
-        dataset.repo_id, dataset.meta.subfolder = cfg.new_repo_id or repo_id, cfg.new_subfolder
+        if cfg.new_subfolder is not None:
+            # Missing files come from the input repository, but push_to_hub uploads to the output one.
+            dataset.repo_id, dataset.meta.subfolder = cfg.new_repo_id or repo_id, cfg.new_subfolder
     else:
         if cfg.new_subfolder is not None:
             _check_copy_target(input_root, output_root)
@@ -866,8 +867,9 @@ def handle_reencode_videos(cfg: EditDatasetConfig) -> None:
             f"Overwriting dataset videos in-place at {input_root}. The original videos will be lost."
         )
         dataset = LeRobotDataset(repo_id, root=input_repo_root, subfolder=cfg.subfolder)
-        # Missing files come from the input repository, but push_to_hub uploads to the output one.
-        dataset.repo_id, dataset.meta.subfolder = cfg.new_repo_id or repo_id, cfg.new_subfolder
+        if cfg.new_subfolder is not None:
+            # Missing files come from the input repository, but push_to_hub uploads to the output one.
+            dataset.repo_id, dataset.meta.subfolder = cfg.new_repo_id or repo_id, cfg.new_subfolder
     else:
         if cfg.new_subfolder is not None:
             _check_copy_target(input_root, output_root)
