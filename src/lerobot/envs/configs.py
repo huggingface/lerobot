@@ -385,6 +385,51 @@ class LiberoEnvConfig(EnvConfig):
         }
 
 
+@EnvConfig.register_subclass("simpler")
+@dataclass
+class SimplerEnvConfig(EnvConfig):
+    """SIMPLER: real-to-sim evaluation environments for Google Robot and WidowX (ManiSkill2/SAPIEN).
+
+    Tasks are the environment names from ``simpler_env.ENVIRONMENTS`` (e.g. ``widowx_stack_cube`` or
+    ``google_robot_pick_coke_can``), or a comma-separated list. Actions are 7-D end-effector delta
+    poses at the environment's native control rate (3 Hz, 5 Hz for put-on-table tasks), not the
+    policy's action rate.
+    """
+
+    task: str = "google_robot_pick_coke_can"
+    fps: int = 3
+    episode_length: int | None = None
+    observation_height: int = 256
+    observation_width: int = 256
+    # Raw SIMPLER camera name -> LeRobot image name. Defaults by robot: overhead_camera for Google
+    # Robot, 3rd_view_camera for WidowX.
+    camera_name: str | None = None
+    camera_name_mapping: dict[str, str] | None = None
+    # SIMPLER's "Visual Matching" setup: overlay a real-world background image onto the render.
+    rgb_overlay_path: str | None = None
+
+    def __post_init__(self):
+        if self.fps <= 0:
+            raise ValueError(f"fps must be positive, got {self.fps}")
+        if self.episode_length is not None and self.episode_length <= 0:
+            raise ValueError(f"episode_length must be positive, got {self.episode_length}")
+
+    def sim_settings(self) -> dict[str, Any]:
+        return {
+            "type": "simpler",
+            "task": self.task,
+            "fps": self.fps,
+            "kwargs": {
+                "episode_length": self.episode_length,
+                "observation_height": self.observation_height,
+                "observation_width": self.observation_width,
+                "camera_name": self.camera_name,
+                "camera_name_mapping": self.camera_name_mapping,
+                "rgb_overlay_path": self.rgb_overlay_path,
+            },
+        }
+
+
 @EnvConfig.register_subclass("metaworld")
 @dataclass
 class MetaworldEnvConfig(EnvConfig):
