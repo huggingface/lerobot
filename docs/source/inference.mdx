@@ -148,6 +148,11 @@ lerobot-rollout \
     --dataset.single_task="Grasp the block"
 ```
 
+During a DAgger pause, rollout uses the robot's configured hold when available. Otherwise it stops
+sending actions. For GR00T and Holosoma the previous velocity can remain active until the controller's
+command timeout. A robot without a hold or a command timeout can keep moving. A pause is not an
+emergency stop.
+
 **Keyboard controls** (default input device):
 
 | Key     | Action                                      |

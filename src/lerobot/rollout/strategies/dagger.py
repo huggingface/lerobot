@@ -267,6 +267,10 @@ class DAggerStrategy(RolloutStrategy):
 
     def setup(self, ctx: RolloutContext) -> None:
         """Initialise the inference engine and input device listener."""
+        robot = ctx.hardware.robot_wrapper
+        # Remote and RTC inference may already have configured a hold.
+        if not robot.supports_hold and (robot.supports_command_hold or robot.supports_position_hold):
+            robot.configure_hold()
         self._init_engine(ctx)
         dataset_cfg = self._require_dataset_cfg(ctx.runtime.cfg)
         if self.config.num_episodes is None:
@@ -452,14 +456,11 @@ class DAggerStrategy(RolloutStrategy):
                                 dataset.add_frame(frame)
                         correction_tick += 1
 
-                    # --- PAUSED: hold position ---
+                    # Replaying a velocity would keep the robot moving and renew its timeout.
                     elif phase == DAggerPhase.PAUSED:
-                        if last_action:
+                        if robot.supports_hold:
                             with timer.section("send"):
-                                if robot.supports_hold:
-                                    robot.hold()
-                                else:
-                                    robot.send_action(last_action)
+                                robot.hold()
 
                     # --- AUTONOMOUS: policy control ---
                     else:
@@ -671,14 +672,11 @@ class DAggerStrategy(RolloutStrategy):
                                 )
                         correction_tick += 1
 
-                    # --- PAUSED: hold position ---
+                    # Replaying a velocity would keep the robot moving and renew its timeout.
                     elif phase == DAggerPhase.PAUSED:
-                        if last_action:
+                        if robot.supports_hold:
                             with timer.section("send"):
-                                if robot.supports_hold:
-                                    robot.hold()
-                                else:
-                                    robot.send_action(last_action)
+                                robot.hold()
 
                     # --- AUTONOMOUS: policy control (no recording) ---
                     else:
@@ -749,7 +747,7 @@ class DAggerStrategy(RolloutStrategy):
 
         logger.info("Phase transition: %s -> %s", old_phase.value, new_phase.value)
         if old_phase == DAggerPhase.AUTONOMOUS and new_phase == DAggerPhase.PAUSED:
-            logger.info("Pausing engine - robot holds position")
+            logger.info("Pausing policy execution")
             engine.pause()
             self.hold_control_state(ctx.hardware)
 

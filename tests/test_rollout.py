@@ -1290,6 +1290,66 @@ def test_dagger_continuous_records_once_per_interpolation_cycle():
         assert call.args[0]["intervention"].item() is False
 
 
+@pytest.mark.parametrize("record_autonomous", [True, False])
+@pytest.mark.parametrize("supports_hold", [True, False])
+def test_dagger_pause_never_replays_the_policy_action(record_autonomous: bool, supports_hold: bool) -> None:
+    from lerobot.rollout import DAggerStrategyConfig
+    from lerobot.rollout.strategies import DAggerStrategy
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=record_autonomous, num_episodes=1))
+
+    def on_tick(n: int) -> None:
+        if n in (2, 5):
+            strategy._events.request_transition("pause_resume")
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=7, on_tick=on_tick)
+    robot = ctx.hardware.robot_wrapper
+    robot.supports_hold = supports_hold
+    robot.hardware_failure = None
+    ctx.hardware.teleop.feedback_features = {}
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+
+    if record_autonomous:
+        strategy._run_continuous(ctx)
+    else:
+        strategy._run_corrections_only(ctx)
+
+    # Ticks 3–5 are paused. Only fresh actions may reach send_action, including after resume.
+    assert [call.args[0]["m.pos"] for call in robot.send_action.call_args_list] == [1, 2, 3, 4]
+    assert robot.hold.called is supports_hold
+
+
+def test_dagger_refreshes_a_hold_when_paused_again_before_a_new_action() -> None:
+    from lerobot.rollout import DAggerStrategyConfig
+    from lerobot.rollout.strategies import DAggerStrategy
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=True, num_episodes=1))
+
+    def on_tick(n: int) -> None:
+        if n in (1, 2, 3):
+            strategy._events.request_transition("pause_resume")
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=7, on_tick=on_tick)
+    robot = ctx.hardware.robot_wrapper
+    robot.supports_hold = True
+    robot.hardware_failure = None
+    ctx.hardware.teleop.feedback_features = {}
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+    # The policy has no new target when the operator resumes on tick 3.
+    strategy._engine.get_action.side_effect = [torch.tensor([1.0]), None]
+
+    strategy._run_continuous(ctx)
+
+    robot.send_action.assert_called_once_with({"m.pos": 1.0})
+    assert robot.hold.call_count >= 5
+
+
 @pytest.mark.parametrize("correction_ticks", [1, 2, 3])
 def test_dagger_records_policy_actions_after_a_correction_of_any_length(correction_ticks):
     from lerobot.rollout import DAggerStrategyConfig
