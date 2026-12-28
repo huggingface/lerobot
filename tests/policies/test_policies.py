@@ -688,7 +688,7 @@ def test_act_ignores_padded_actions():
         OBS_STATE: torch.randn(2, 4),
         OBS_ENV_STATE: torch.randn(2, 4),
         ACTION: torch.randn(2, chunk_size, action_dim),
-        "action_is_pad": action_is_pad,
+        "pad.time.action": action_is_pad,
     }
 
     def loss_of(actions):

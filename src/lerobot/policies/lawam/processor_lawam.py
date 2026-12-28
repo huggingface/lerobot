@@ -70,27 +70,22 @@ class LaWAMClipActionsProcessorStep(PolicyActionProcessorStep):
 
 
 @ProcessorStepRegistry.register(name="lawam_pre_snap_gripper")
-class LaWAMPreSnapGripperProcessorStep(ProcessorStep):
+class LaWAMPreSnapGripperProcessorStep(PolicyActionProcessorStep):
     """Snap the normalized gripper channel to binary values before unnormalizing."""
+
+    skip_if_missing = True
 
     def __init__(self, gripper_dim: int = 6, threshold: float = 0.5):
         self.gripper_dim = gripper_dim
         self.threshold = threshold
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
+    def action(self, action: PolicyAction) -> PolicyAction:
         """Snap the configured gripper channel when it is present."""
-        action = transition.get(TransitionKey.ACTION)
-        if action is None:
-            return transition
-        if not isinstance(action, torch.Tensor):
-            raise ValueError(f"Action should be a PolicyAction type (tensor), but got {type(action)}")
         if action.shape[-1] <= self.gripper_dim:
-            return transition
-        transition = transition.copy()
+            return action
         snapped = action.clone()
         snapped[..., self.gripper_dim] = (snapped[..., self.gripper_dim] >= self.threshold).float()
-        transition[TransitionKey.ACTION] = snapped
-        return transition
+        return snapped
 
     def transform_features(self, features):
         """Preserve feature declarations because snapping does not change shape."""

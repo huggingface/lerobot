@@ -38,6 +38,7 @@ import onnx
 import onnxruntime as ort
 from huggingface_hub import hf_hub_download
 
+from lerobot.robots.unitree_g1 import RobotController
 from lerobot.robots.unitree_g1.g1_utils import (
     ISAACLAB_TO_MUJOCO,
     MUJOCO_TO_ISAACLAB,
@@ -46,7 +47,6 @@ from lerobot.robots.unitree_g1.g1_utils import (
     get_gravity_orientation,
     make_ort_session_options,
 )
-from lerobot.robots.unitree_g1.unitree_g1 import RobotController
 
 logger = logging.getLogger(__name__)
 

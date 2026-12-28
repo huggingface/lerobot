@@ -30,11 +30,12 @@ import numpy as np
 from gymnasium import spaces
 from gymnasium.vector.utils import CloudpickleWrapper, batch_space
 
-from lerobot.sim.config import SimConfig, SimSettings
-from lerobot.sim.integrations import simulator_required
-from lerobot.sim.types import EnvDescriptor, StepResult
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_IMAGES, OBS_STATE
 from lerobot.utils.feature_spec import FeatureSpec, validate_array
+
+from .config import SimConfig, SimSettings
+from .integrations import simulator_required
+from .types import EnvDescriptor, StepResult
 
 logger = logging.getLogger(__name__)
 

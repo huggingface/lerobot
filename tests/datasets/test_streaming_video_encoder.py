@@ -309,6 +309,7 @@ class TestStreamingVideoEncoder:
             rgb_encoder=self._make_encoder_config(
                 vcodec="libsvtav1", pix_fmt="yuv420p", g=2, crf=30, preset=13
             ),
+            drop_on_full=False,
         )
         encoder.start_episode(video_keys, tmp_path)
 

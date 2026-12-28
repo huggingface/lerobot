@@ -14,6 +14,7 @@
 
 """lerobot-env-server: configuration overrides, Docker launch, and the shipped server configurations."""
 
+import json
 import signal
 import socket
 import subprocess
@@ -28,6 +29,8 @@ import draccus
 import numpy as np
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from lerobot.env_server import EnvClient, EnvServerConfig
 from lerobot.envs.configs import EnvConfig
@@ -71,6 +74,8 @@ def test_a_config_needs_a_simulator_and_a_deployment():
 
 
 def test_docker_launch_selects_backend_from_overridden_config(tmp_path, monkeypatch):
+    # An unrelated host variable must not change the built-in image's user.
+    monkeypatch.setenv("SIM_USER", "unexpected-host-user")
     config = tmp_path / "sim.yaml"
     config.write_text("deployment: libero\nsim:\n  type: libero\n  task: libero_spatial\n")
     calls = []
@@ -90,6 +95,7 @@ def test_docker_launch_selects_backend_from_overridden_config(tmp_path, monkeypa
     command, options = calls[1]
     assert command[-4:] == ["up", "-d", "--wait", "sim"]
     assert options["env"]["SIM"] == "libero"
+    assert options["env"]["SIM_USER"] == "user_lerobot"
     mounted = yaml.safe_load(Path(options["env"]["SIM_CONFIG"]).read_text())
     assert mounted["sim"]["task"] == "libero_goal"
     # The container gets the server's config, not the launch options.
@@ -169,13 +175,60 @@ def test_docker_launch_builds_a_local_envhub_directory(tmp_path, monkeypatch):
     assert env["SIM_TAG"] == f"local-{tmp_path.name.lower()}"
     hub_path = yaml.safe_load(Path(env["SIM_CONFIG"]).read_text())["sim"]["kwargs"]["hub_path"]
     assert hub_path == f"{lerobot_env_server.ENVHUB_IMAGE_DIR}:custom.py"
+    assert "ENVHUB_IMAGE" not in env
+
+
+@pytest.mark.parametrize(
+    "image_config,expected_user,expected_workdir",
+    [
+        (
+            {"User": "simulator:simulators", "WorkingDir": "/opt/my simulator"},
+            "simulator:simulators",
+            "/opt/my simulator",
+        ),
+        ({"User": "12345:23456", "WorkingDir": "/opt/sim"}, "12345:23456", "/opt/sim"),
+        ({"User": "", "WorkingDir": ""}, "0", "/"),
+        ({}, "0", "/"),
+    ],
+)
+def test_docker_launch_builds_the_repository_image_first(
+    tmp_path, monkeypatch, image_config, expected_user, expected_workdir
+):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return types.SimpleNamespace(stdout=json.dumps(image_config))
+
+    monkeypatch.setattr(lerobot_env_server.subprocess, "run", run)
+    monkeypatch.delenv("ENVHUB_IMAGE", raising=False)
+    (tmp_path / "env.py").write_text("")
+    (tmp_path / "envhub.Dockerfile").write_text("FROM python:3.12-slim\n")
+    argv = [
+        "lerobot-env-server",
+        f"--envhub={tmp_path}",
+        "--trust_remote_code=true",
+        "--docker=true",
+        "--build=true",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    lerobot_env_server.main()
+    build, inspect, compose = calls[-3][0], calls[-2][0], calls[-1]
+    image = f"lerobot-envhub-simulator:local-{tmp_path.name.lower()}"
+    assert build == ["docker", "build", "-f", str(tmp_path / "envhub.Dockerfile"), "-t", image, str(tmp_path)]
+    assert inspect == ["docker", "image", "inspect", "--format", "{{json .Config}}", image]
+    # The server's image builds on top of it.
+    assert compose[0][-5:] == ["up", "-d", "--wait", "--build", "sim"]
+    assert compose[1]["env"]["ENVHUB_IMAGE"] == image
+    assert compose[1]["env"]["SIM_USER"] == expected_user
+    assert compose[1]["env"]["ENVHUB_WORKDIR"] == expected_workdir
 
 
 def test_serving_an_envhub_repository_needs_explicit_consent(tmp_path):
     with pytest.raises(ValueError, match="pin the commit you read.*--trust_remote_code=true"):
         EnvServerLaunchConfig(envhub="user/repo")
     # A local folder needs the same consent, but has no commit to pin.
-    with pytest.raises(ValueError, match="packages.txt, then pass --trust_remote_code=true"):
+    with pytest.raises(ValueError, match="envhub.Dockerfile, then pass --trust_remote_code=true"):
         EnvServerLaunchConfig(envhub=str(tmp_path))
     assert EnvServerLaunchConfig(envhub="user/repo", trust_remote_code=True).sim.kwargs["trust_remote_code"]
     # Stopping the server runs nothing.
@@ -237,6 +290,20 @@ def test_server_configs_serve_what_their_env_options_describe(path, monkeypatch)
     served = asdict(resolve_without_simulator(SimSettings(**sim), monkeypatch, suite))
     expected = EnvConfig.get_choice_class(sim["type"])(task=sim["task"]).sim_settings()
     check_served(served, expected, str(path))
+
+
+def test_server_requirement_ranges_hold_the_pinned_packages():
+    # In-tree images install the pins, a repository's own image the ranges: both list the same packages.
+    def read(name: str) -> dict[str, Requirement]:
+        lines = (ROOT / "docker/sim" / name).read_text().splitlines()
+        requirements = [Requirement(line) for line in lines if line.strip() and not line.startswith("#")]
+        return {canonicalize_name(requirement.name): requirement for requirement in requirements}
+
+    pins, ranges = read("requirements.txt"), read("requirements-ranges.txt")
+    assert pins.keys() == ranges.keys()
+    for name, pin in pins.items():
+        (version,) = (specifier.version for specifier in pin.specifier)
+        assert version in ranges[name].specifier, f"{name}=={version} is outside {ranges[name].specifier}"
 
 
 def test_client_may_ask_for_one_of_the_tasks_a_server_configures():
