@@ -523,6 +523,11 @@ Commands and feedback age separately. Arm targets sent next to a locomotion cont
 the command deadline, so moving the arms never keeps a walking command alive. Both deadlines are checked
 again right before a step is published, so they hold when inference is slow.
 
+The command timeout starts when you call `send_action()`. If the action expires while waiting for the
+control lock or during validation, `send_action()` raises `TimeoutError` and discards the whole action,
+including direct arm targets. A Python caller can send a new action. Rollout treats a failed send as
+a hardware failure.
+
 If `reset()` times out waiting for a controller step, it raises `RuntimeError` with `TimeoutError` as its cause.
 After a session failure, `send_action()`, `get_observation()` and `reset()` raise `RuntimeError` with
 the original error as the cause until `disconnect()`. Both timeouts are controller options, for example

@@ -665,6 +665,62 @@ class TestCommandTimeout:
 
         assert controller.wait_steps() == {"remote.ly": -0.5}
 
+    @staticmethod
+    def _send_after_waiting(
+        robot: ControlledRobot, clock: FakeClock, seconds: float, action: dict[str, float]
+    ) -> None:
+        """Send `action`, with `seconds` passing between the call and its acquiring the control lock."""
+        sender = threading.current_thread()
+        lock = robot.robot.control_lock
+
+        def control_lock(_: FakeDriver) -> threading.RLock:
+            if threading.current_thread() is sender:
+                clock.advance(seconds)
+            return lock
+
+        with patch.object(FakeDriver, "control_lock", property(control_lock)):
+            robot.send_action(action)
+
+    @pytest.mark.parametrize(
+        "action",
+        [{"remote.lx": 0.9}, {"elbow.q": 0.9}, {"remote.lx": 0.9, "elbow.q": 0.9}],
+        ids=["command", "direct", "mixed"],
+    )
+    def test_expired_action_is_rejected_before_dispatch(
+        self, clocked: Callable[[Controller], ControlledRobot], clock: FakeClock, action: dict[str, float]
+    ) -> None:
+        controller = JoystickController()
+        controller.feedback_timeout_s = 5.0  # Only the action ages out here.
+        robot = clocked(controller)
+        driver = robot.robot
+
+        with pytest.raises(TimeoutError, match="Action expired"):
+            self._send_after_waiting(robot, clock, 1.0, action)
+
+        assert "direct" not in driver.kinds()
+        assert controller.wait_steps() == {}
+        fresh = {"remote.lx": 0.25, "elbow.q": 0.4}
+        assert robot.send_action(fresh) == fresh
+        assert controller.wait_steps() == {"remote.lx": 0.25}
+        assert "stop" not in driver.kinds()
+
+    def test_lock_wait_does_not_extend_axis_deadlines(
+        self, clocked: Callable[[Controller], ControlledRobot], clock: FakeClock
+    ) -> None:
+        controller = JoystickController()
+        controller.feedback_timeout_s = 5.0
+        robot = clocked(controller)
+        robot.send_action({"remote.lx": 0.5})
+        clock.advance(0.5)
+        self._send_after_waiting(robot, clock, 0.25, {"remote.ly": -0.5})
+        assert controller.wait_steps() == {"remote.lx": 0.5, "remote.ly": -0.5}
+
+        clock.advance(0.25)  # Exactly 1.0 s after the first call.
+        assert controller.wait_steps() == {"remote.ly": -0.5}
+
+        clock.advance(0.5)  # Exactly 1.0 s after the second call, 0.75 s after it got the lock.
+        assert controller.wait_steps() == {}
+
     def test_whole_command_ages_as_one(self, clocked: Any, clock: FakeClock) -> None:
         controller = TokenController()
         robot = clocked(controller)
@@ -676,11 +732,13 @@ class TestCommandTimeout:
 
         assert controller.wait_steps() == {}
 
+    @pytest.mark.parametrize("elapsed_s", [1.0, 1.5], ids=["at-deadline", "past-deadline"])
     def test_step_whose_command_ran_out_while_it_computed_is_not_published(
-        self, clocked: Any, clock: FakeClock
+        self, clocked: Callable[[Controller], ControlledRobot], clock: FakeClock, elapsed_s: float
     ) -> None:
-        """The deadline holds when inference stalls: it is checked again right before the write."""
+        """Check command expiry while feedback is still fresh."""
         controller = JoystickController()
+        controller.feedback_timeout_s = 5.0
         robot = clocked(controller)
         driver = robot.robot
         robot.send_action({"remote.lx": 0.5})
@@ -688,7 +746,7 @@ class TestCommandTimeout:
         controller.pause()
         published = len(driver.packets)
 
-        clock.advance(1.5)
+        clock.advance(elapsed_s)
         controller.gate.set()
         controller.wait_steps()
 

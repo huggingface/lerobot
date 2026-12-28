@@ -122,6 +122,8 @@ class ControlledRobot(Robot):
       token): the robot keeps balancing in place. Only controller commands refresh that deadline, a
       direct joint target never extends a walking command. A step whose command ran out while it was
       computing is not published.
+    - Late input. If an action expires before dispatch, `send_action` rejects the entire action,
+      including direct targets, and raises `TimeoutError`.
     - Lost driver. When the driver reports a disconnect, the wrapper discards buffered inputs,
       queued actions and predictions in flight. Control resumes with neutral input until the caller
       sends a fresh action.
@@ -190,7 +192,7 @@ class ControlledRobot(Robot):
         self._direct_keys = frozenset(direct)
         # The one set of keys that both action_features advertises and send_action dispatches on.
         self._action_features: dict[str, type] = {**direct, **commands}
-        # The last value of each command key in this session, and the time past which it is dropped.
+        # The last value of each command key in this session, and the time at which it is dropped.
         # The thread reads a snapshot of the values still in force every tick.
         self._command: dict[str, float] = {}
         self._command_expiry: dict[str, float] = {}
@@ -374,7 +376,7 @@ class ControlledRobot(Robot):
     def _command_in_force(self) -> tuple[dict[str, float], float]:
         """The command values not yet timed out, and when the first of them will. Call with `control_lock` held."""
         now = self._clock()
-        if expired := [key for key, expiry in self._command_expiry.items() if now > expiry]:
+        if expired := [key for key, expiry in self._command_expiry.items() if now >= expiry]:
             for key in expired:
                 del self._command[key], self._command_expiry[key]
             logger.warning(
@@ -501,7 +503,7 @@ class ControlledRobot(Robot):
                 return False
             # Time passed as well. Both ages are checked again here, so they hold however long the
             # step took: a stalled controller cannot publish on an expired command or a stale state.
-            if self._clock() > expires_at:
+            if self._clock() >= expires_at:
                 return False
             self._check_feedback(state.received_at)
             self.robot.write_joint_targets(targets, kp=kp, kd=kd)
@@ -570,8 +572,8 @@ class ControlledRobot(Robot):
         of a key the action leaves out. Values must be finite numbers, `None` standing for "no reading".
         Without direct joints nothing is written, which would only repeat the thread's last targets.
 
-        Each command value stays in force for the controller's `command_timeout_s`, counted from here.
-        Direct joint targets do not refresh it.
+        Each command value expires `command_timeout_s` after the call begins. Waiting for the control
+        lock counts toward this timeout. Direct joint targets do not extend it.
 
         Returns:
             The command as accepted, with the direct targets as the robot applied them.
@@ -580,10 +582,12 @@ class ControlledRobot(Robot):
             DeviceNotConnectedError: If the robot is disconnected.
             RuntimeError: If the session has failed, the driver or its first sample is unavailable,
                 a reset is in progress, or the action was invalidated while waiting for the lock.
-            TimeoutError: If motor feedback for a direct target is stale.
+            TimeoutError: If the action expires before dispatch or motor feedback is stale.
+                Only stale feedback fails the session.
         """
         # Read the generation first so a reset that finishes before the flag check is still detected.
         generation = self._generation
+        expiry = self._clock() + self.controller.command_timeout_s
         if self._resetting:
             self._raise_if_failed()
             raise RuntimeError("Reset in progress. Send a new action after reset() returns.")
@@ -594,10 +598,11 @@ class ControlledRobot(Robot):
             command, direct = self._split(action)
             if direct:
                 self._require_feedback()
+            if self._clock() >= expiry:
+                raise TimeoutError("Action expired before it could be sent. Send a new action.")
             with self._stop_on_failure():
                 accepted = self.robot.send_action(direct) if direct else {}
                 self._command.update(command)
-                expiry = self._clock() + self.controller.command_timeout_s
                 self._command_expiry.update(dict.fromkeys(command, expiry))
             return {**command, **accepted}
 
