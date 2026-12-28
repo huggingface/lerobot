@@ -129,6 +129,8 @@
     title: Remote Inference
   - local: rtc
     title: Real-Time Chunking (RTC)
+  - local: unified_cache
+    title: Unified KV Cache
   title: "Inference"
 - sections:
   - local: simulation
