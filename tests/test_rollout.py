@@ -533,6 +533,7 @@ def test_thread_safe_robot_delegates():
     action = {"motor_1.pos": 0.0, "motor_2.pos": 1.0, "motor_3.pos": 2.0}
     result = wrapper.send_action(action)
     assert result == action
+    assert wrapper.last_applied_action == action
 
     robot.disconnect()
 
@@ -1091,7 +1092,7 @@ def _make_loop_ctx(fps: float, multiplier: int, num_ticks: int, on_tick=None):
         display_port=None,
         use_torch_compile=False,
     )
-    robot = MagicMock()
+    robot = MagicMock(last_applied_action=None)
     calls = {"n": 0}
 
     def _get_observation():
@@ -1349,6 +1350,53 @@ def test_dagger_pause_never_replays_the_policy_action(record_autonomous: bool, s
     # Ticks 3–5 are paused. Only fresh actions may reach send_action, including after resume.
     assert [call.args[0]["m.pos"] for call in robot.send_action.call_args_list] == [1, 2, 3, 4]
     assert robot.hold.called is supports_hold
+
+
+@pytest.mark.parametrize("record_autonomous", [True, False])
+def test_dagger_holds_and_hands_over_the_applied_target(
+    monkeypatch: pytest.MonkeyPatch, record_autonomous: bool
+) -> None:
+    from lerobot.rollout import DAggerStrategyConfig
+    from lerobot.rollout.robot_wrapper import ThreadSafeRobot
+    from lerobot.rollout.strategies import DAggerStrategy
+
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=record_autonomous, num_episodes=1))
+
+    def on_tick(tick: int) -> None:
+        if tick == 1:
+            strategy._events.request_transition("pause_resume")
+        elif tick == 2:
+            strategy._events.request_transition("correction")
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=4, on_tick=on_tick)
+    ctx.runtime.cfg.interactive = True
+    ctx.runtime.cfg.device = "cpu"
+    ctx.runtime.cfg.return_to_initial_position = False
+    ctx.runtime.cfg.dataset.streaming_encoding = True
+    ctx.runtime.cfg.dataset.push_to_hub = False
+    ctx.policy.inference.failed = False
+    driver = ctx.hardware.robot_wrapper
+    driver.action_features = {"m.pos": float}
+    driver.supports_command_hold = False
+    driver.supports_position_hold = True
+    # The driver clips the first request. A loaded gripper never reaches that target.
+    driver.send_action.side_effect = lambda action: {"m.pos": min(action["m.pos"], 0.75)}
+    ctx.hardware.robot_wrapper = ThreadSafeRobot(driver)
+    ctx.hardware.teleop.feedback_features = {}
+    ctx.hardware.teleop.get_action.return_value = {"m.pos": 0.5}
+    monkeypatch.setattr("lerobot.rollout.strategies.dagger._init_dagger_keyboard", MagicMock())
+    monkeypatch.setattr("lerobot.common.control_utils.time.sleep", lambda _: None)
+
+    strategy.setup(ctx)
+    try:
+        strategy.run(ctx)
+    finally:
+        strategy.teardown(ctx)
+
+    # Policy request, two holds, first handover target and final human target.
+    sent = [call.args[0]["m.pos"] for call in driver.send_action.call_args_list]
+    assert sent[:4] == [1.0, 0.75, 0.75, 0.75]
+    assert sent[-1] == 0.5
 
 
 def test_dagger_refreshes_a_hold_when_paused_again_before_a_new_action() -> None:

@@ -378,7 +378,6 @@ class DAggerStrategy(RolloutStrategy):
         events.reset()
         engine.resume()
 
-        last_action: RobotAction | None = None
         correction_tick = 0
         start_time = time.perf_counter()
         episode_start = time.perf_counter()
@@ -406,12 +405,10 @@ class DAggerStrategy(RolloutStrategy):
                             interpolator,
                             teleop,
                             ctx,
-                            last_action,
+                            robot.last_applied_action,
                             timer,
                         )
-                        if new_phase == DAggerPhase.AUTONOMOUS:
-                            last_action = None
-                        elif new_phase == DAggerPhase.CORRECTING:
+                        if new_phase == DAggerPhase.CORRECTING:
                             # Corrections carry their own recording phase: each
                             # intervention opens with a recorded frame and then
                             # records every ``multiplier``-th tick.  Autonomous
@@ -439,7 +436,6 @@ class DAggerStrategy(RolloutStrategy):
                             )
                         with timer.section("send"):
                             robot.send_action(robot_action_to_send)
-                        last_action = robot_action_to_send
                         with timer.section("telemetry"):
                             self._log_telemetry(
                                 obs_processed, robot_action_to_transition(processed_teleop), ctx.runtime
@@ -476,7 +472,6 @@ class DAggerStrategy(RolloutStrategy):
                             action_dict = transition_to_robot_action(step)
                             with timer.section("telemetry"):
                                 self._log_telemetry(obs_processed, step, ctx.runtime)
-                            last_action = ctx.processors.robot_action_processor((action_dict, obs))
                             if interpolator.emitted_policy_action:
                                 with timer.section("record"):
                                     obs_frame = build_dataset_frame(features, obs_processed, prefix=OBS_STR)
@@ -567,7 +562,6 @@ class DAggerStrategy(RolloutStrategy):
         events.reset()
         engine.resume()
 
-        last_action: RobotAction | None = None
         start_time = time.perf_counter()
         correction_tick = 0
         recorded = 0
@@ -597,12 +591,10 @@ class DAggerStrategy(RolloutStrategy):
                             interpolator,
                             teleop,
                             ctx,
-                            last_action,
+                            robot.last_applied_action,
                             timer,
                         )
-                        if new_phase == DAggerPhase.AUTONOMOUS:
-                            last_action = None
-                        elif new_phase == DAggerPhase.CORRECTING:
+                        if new_phase == DAggerPhase.CORRECTING:
                             # Every intervention opens with a recorded frame and
                             # then records every ``multiplier``-th tick, so each
                             # correction episode holds ``fps`` frames per second
@@ -653,7 +645,6 @@ class DAggerStrategy(RolloutStrategy):
                             )
                         with timer.section("send"):
                             robot.send_action(robot_action_to_send)
-                        last_action = robot_action_to_send
                         with timer.section("telemetry"):
                             self._log_telemetry(
                                 obs_processed, robot_action_to_transition(processed_teleop), ctx.runtime
@@ -689,10 +680,8 @@ class DAggerStrategy(RolloutStrategy):
 
                         step = send_next_action(obs_processed, obs, ctx, interpolator, timer)
                         if step is not None:
-                            action_dict = transition_to_robot_action(step)
                             with timer.section("telemetry"):
                                 self._log_telemetry(obs_processed, step, ctx.runtime)
-                            last_action = ctx.processors.robot_action_processor((action_dict, obs))
 
                         engine.pump_query(obs_processed)
 
@@ -767,17 +756,19 @@ class DAggerStrategy(RolloutStrategy):
             ctx.processors.teleop_action_processor.reset()
             # A joystick-only policy can run on a robot that also accepts arm targets.
             action_keys = prev_action or ctx.data.ordered_action_keys
-            if (
-                self.config.smooth_handover
-                and not teleop_supports_feedback(teleop)
-                and any(key.endswith((".pos", ".q")) for key in action_keys)
-            ):
-                logger.info("Smooth handover: sliding follower to teleop position")
-                obs = robot.get_observation()
-                teleop_action = get_teleop_action(teleop, obs)
-                processed = ctx.processors.teleop_action_processor((teleop_action, obs))
-                target = ctx.processors.robot_action_processor((processed, obs))
-                follower_smooth_move_to(robot, obs, target)
+            if self.config.smooth_handover and not teleop_supports_feedback(teleop):
+                if any(key.endswith((".pos", ".q")) for key in action_keys):
+                    logger.info("Smooth handover: sliding follower to teleop position")
+                    obs = robot.get_observation()
+                    teleop_action = get_teleop_action(teleop, obs)
+                    processed = ctx.processors.teleop_action_processor((teleop_action, obs))
+                    target = ctx.processors.robot_action_processor((processed, obs))
+                    # Keep the load on a gripper or arm. Use feedback only for joints without a target.
+                    follower_smooth_move_to(robot, {**obs, **(prev_action or {})}, target)
+                else:
+                    logger.warning(
+                        "Skipping smooth handover because the action has no joint position targets"
+                    )
 
             # unlock the teleop for human control
             if teleop_supports_feedback(teleop):

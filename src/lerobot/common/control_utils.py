@@ -252,7 +252,7 @@ def teleop_smooth_move_to(
 def follower_smooth_move_to(
     robot: Any, current: RobotObservation, target: RobotAction, duration_s: float = 1.0, fps: int = 30
 ) -> None:
-    """Move the follower's commanded joints from their measured positions to the teleop pose.
+    """Move the follower's commanded joints from their starting positions to the teleop pose.
 
     A mobile robot can accept joint positions and velocity commands together. Keep the base
     and joystick at rest while the arm moves. Never send observed but uncommanded joints.
@@ -261,7 +261,7 @@ def follower_smooth_move_to(
     if not positions:
         return
     if missing := set(positions) - current.keys():
-        raise ValueError(f"Smooth handover requires measured positions for {sorted(missing)}")
+        raise ValueError(f"Smooth handover requires starting positions for {sorted(missing)}")
     neutral = dict.fromkeys((key for key in target if key.endswith(".vel") or key.startswith("remote.")), 0.0)
     steps = max(int(duration_s * fps), 1)
     for step in range(steps + 1):
