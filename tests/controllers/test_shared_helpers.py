@@ -23,11 +23,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-onnx = pytest.importorskip("onnx")
-pytest.importorskip("onnxruntime")
-
-from lerobot.controllers import LowLevelState, StatefulController  # noqa: E402
-from lerobot.controllers.unitree_g1 import (  # noqa: E402
+from lerobot.controllers import LowLevelState, StatefulController
+from lerobot.controllers.unitree_g1 import (
     gr00t_locomotion,
     holosoma_locomotion,
     sonic_whole_body,
@@ -37,6 +34,8 @@ from lerobot.controllers.unitree_g1 import (  # noqa: E402
 @pytest.fixture
 def onnx_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     """A one-layer ONNX policy with JSON constants in its metadata, served in place of the Hub."""
+    onnx = pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
     from onnx import TensorProto, helper
 
     graph = helper.make_graph(
