@@ -114,6 +114,15 @@ def null_provider() -> FrameProvider:
     return _NullProvider()
 
 
+def _snap_clip_boundary(timestamp: float, fps: int) -> float:
+    """Correct an episode boundary one float past a frame on the dataset's time grid."""
+    frame_time = round(timestamp * fps) / fps
+    # Adding durations (e.g. 0.1 + 0.2) can assign the first frame to the previous clip.
+    if frame_time > 0 and timestamp == math.nextafter(frame_time, math.inf):
+        return frame_time
+    return timestamp
+
+
 @dataclass
 class VideoFrameProvider:
     """Decodes frames from the dataset's ``observation.images.*`` streams.
@@ -285,8 +294,8 @@ class VideoFrameProvider:
                 out_path,
                 video_encoder=encoder,
                 overwrite=True,
-                start_time_s=from_timestamp,
-                end_time_s=to_timestamp,
+                start_time_s=_snap_clip_boundary(from_timestamp, self._meta.fps),
+                end_time_s=_snap_clip_boundary(to_timestamp, self._meta.fps),
             )
         except Exception:
             logger.warning(

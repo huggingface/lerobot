@@ -183,7 +183,46 @@ def test_decode_returns_empty_list_on_missing_file(tmp_path: Path, monkeypatch) 
     assert provider._decode(0, [0.0], "observation.images.cam") == []
 
 
-def test_episode_clip_path_trims_via_reencode_video(tmp_path: Path, monkeypatch) -> None:
+def test_episode_clip_path_keeps_a_single_frame_after_summed_durations(
+    sample_video: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """At 10 fps, rounding up the start of [0.3, 0.4) loses the only frame."""
+    from types import SimpleNamespace
+
+    av = pytest.importorskip("av")
+    provider = _provider_for_video(tmp_path, sample_video, monkeypatch)
+    provider._meta.fps = 10
+    provider._meta.episodes[0]["videos/observation.images.cam/from_timestamp"] = 0.1 + 0.2
+    provider._meta.episodes[0]["videos/observation.images.cam/to_timestamp"] = 0.4
+
+    clip = provider.episode_clip_path(SimpleNamespace(episode_index=0), tmp_path / "clips")
+
+    assert clip is not None
+    with av.open(str(clip)) as container:
+        assert len(list(container.decode(video=0))) == 1
+
+
+@pytest.mark.parametrize(
+    ("fps", "start", "end", "expected_start", "expected_end"),
+    [
+        (30, 1.5, 4.0, 1.5, 4.0),
+        # Summing episode durations can put a cut just past the frame it belongs to.
+        (30, 0.1 + 0.2, 0.2 + 0.4, 0.3, 0.6),
+        (25, 1 / 25, 1 / 25 + 5 / 25, 1 / 25, 6 / 25),
+        # Rounding both ends of an off-grid cut can shift a clip by one frame.
+        (30, 5e-10, 1 / 30 + 5e-10, 5e-10, 1 / 30 + 5e-10),
+        (30, 0.3 + 5e-10, 10 / 30 + 5e-10, 0.3 + 5e-10, 10 / 30 + 5e-10),
+    ],
+)
+def test_episode_clip_path_trims_via_reencode_video(
+    tmp_path: Path,
+    monkeypatch,
+    fps: int,
+    start: float,
+    end: float,
+    expected_start: float,
+    expected_end: float,
+) -> None:
     """Clip extraction delegates to ``video_utils.reencode_video`` with the
     episode's ``[from_timestamp, to_timestamp)`` trim window — no subprocess.
     """
@@ -194,8 +233,9 @@ def test_episode_clip_path_trims_via_reencode_video(tmp_path: Path, monkeypatch)
     src = tmp_path / "src.mp4"
     src.write_bytes(b"src")
     fake = _FakeMeta(video_keys=["observation.images.cam"], image_keys=[], video_path=src)
-    fake.episodes[0]["videos/observation.images.cam/from_timestamp"] = 1.5
-    fake.episodes[0]["videos/observation.images.cam/to_timestamp"] = 4.0
+    fake.fps = fps
+    fake.episodes[0]["videos/observation.images.cam/from_timestamp"] = start
+    fake.episodes[0]["videos/observation.images.cam/to_timestamp"] = end
     monkeypatch.setattr("lerobot.datasets.LeRobotDatasetMetadata", lambda *a, **k: fake)
 
     captured = {}
@@ -224,8 +264,8 @@ def test_episode_clip_path_trims_via_reencode_video(tmp_path: Path, monkeypatch)
 
     assert out == tmp_path / "clips" / "ep_000000.mp4"
     assert captured["src"] == src
-    assert captured["start_time_s"] == 1.5
-    assert captured["end_time_s"] == 4.0
+    assert captured["start_time_s"] == expected_start
+    assert captured["end_time_s"] == expected_end
     # H.264 so the clip is decodable by vllm's libav build (sources are often AV1).
     assert captured["encoder"].vcodec == "h264"
 
