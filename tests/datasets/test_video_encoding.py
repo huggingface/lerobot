@@ -170,7 +170,7 @@ class TestCodecOptions:
 
     @require_qsv
     def test_qsv_options(self):
-        cfg = RGBEncoderConfig(vcodec="h264_qsv", crf=25, preset=None)
+        cfg = RGBEncoderConfig(vcodec="h264_qsv", pix_fmt="nv12", crf=25, preset=None)
         assert cfg.get_codec_options()["global_quality"] == 25
 
     @require_h264
