@@ -181,6 +181,11 @@ def test_the_recorded_device_follows_the_model(offline_components):
     assert core.device == torch.device("cpu")
 
 
+def test_policy_without_proprio_dim_ignores_the_state(offline_components):
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32, proprio_dim=None))
+    assert policy.predict_action_chunk(training_batch()).shape == (1, 8, 3)
+
+
 def test_cli_backbone_conversion_loads_weights_and_trains(offline_components, tmp_path, monkeypatch):
     torch.manual_seed(7)
     original = FastWAMPolicy(tiny_config(dtype=torch.float32))

@@ -495,7 +495,7 @@ def _batch_to_infer_kwargs(batch: dict[str, Tensor], config: FastWAMConfig) -> d
         "prompt": _prompt_from_batch(batch=batch, config=config),
         "input_image": _input_image_from_batch(batch, config),
         "action_horizon": config.action_horizon,
-        "proprio": batch.get("proprio", batch.get(OBS_STATE)),
+        "proprio": batch.get("proprio", None if config.proprio_dim is None else batch.get(OBS_STATE)),
         "context": batch.get("context"),
         "context_mask": batch.get("context_mask"),
         "negative_prompt": batch.get("negative_prompt", config.negative_prompt),
