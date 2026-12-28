@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 import re
 import subprocess
 import sys
@@ -33,7 +34,7 @@ from lerobot.robots.lekiwi import LeKiwiClient
 from lerobot.scripts.lerobot_calibrate import CalibrateConfig, calibrate
 from lerobot.scripts.lerobot_record import RecordConfig, record, record_loop
 from lerobot.scripts.lerobot_replay import DatasetReplayConfig, ReplayConfig, replay
-from lerobot.scripts.lerobot_teleoperate import TeleoperateConfig, teleoperate
+from lerobot.scripts.lerobot_teleoperate import TeleoperateConfig, teleop_loop, teleoperate
 from lerobot.teleoperators import Teleoperator
 from lerobot.teleoperators.composite import CompositeTeleoperator, CompositeTeleoperatorConfig
 from lerobot.teleoperators.keyboard import KeyboardTeleop, KeyboardTeleopConfig
@@ -41,7 +42,7 @@ from lerobot.teleoperators.so_leader import SO100Leader
 from lerobot.utils.feature_utils import hw_to_dataset_features
 from tests.fixtures.constants import DUMMY_REPO_ID
 from tests.mocks.mock_robot import MockRobotConfig
-from tests.mocks.mock_teleop import MockTeleopConfig
+from tests.mocks.mock_teleop import MockRemoteTeleop, MockTeleopConfig
 
 pytestmark = [pytest.mark.dataset, pytest.mark.hardware]
 
@@ -438,3 +439,28 @@ def test_record_loop_can_record_clamped_robot_actions(record_sent_action: bool, 
     )
     dataset.add_frame.assert_called_once()
     assert dataset.add_frame.call_args.args[0]["action"].tolist() == [expected]
+
+
+@pytest.mark.parametrize("command", ["record", "teleoperate"])
+def test_each_action_uses_the_remote_reading_of_its_own_tick(command: str) -> None:
+    robot = Mock(spec=Robot, record_sent_action=False, action_features={"m.pos": float})
+    robot.name = "unitree_g1"
+    ticks = itertools.count(1)
+    robot.get_observation.side_effect = lambda: {"wireless_remote": bytes([next(ticks)])}
+    teleop_processor, action_processor, observation_processor = make_default_processors()
+    kwargs = {
+        "robot": robot,
+        "teleop": MockRemoteTeleop(),
+        "fps": 200,
+        "teleop_action_processor": teleop_processor,
+        "robot_action_processor": action_processor,
+        "robot_observation_processor": observation_processor,
+    }
+    if command == "record":
+        record_loop(**kwargs, events={"exit_early": False}, control_time_s=0.05)
+    else:
+        teleop_loop(**kwargs, duration=0.05)
+
+    sent = [call.args[0]["m.pos"] for call in robot.send_action.call_args_list]
+    assert sent
+    assert sent == list(range(1, len(sent) + 1))

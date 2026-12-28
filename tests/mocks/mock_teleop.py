@@ -100,3 +100,21 @@ class MockTeleop(Teleoperator):
     @check_if_not_connected
     def disconnect(self) -> None:
         self._is_connected = False
+
+
+class MockRemoteTeleop(MockTeleop):
+    """Passive teleop like the G1's: its action is the first byte of the last remote reading it was sent."""
+
+    def __init__(self) -> None:
+        super().__init__(MockTeleopConfig())
+        self.reading = 0
+
+    @cached_property
+    def feedback_features(self) -> dict[str, type]:
+        return {"wireless_remote": bytes}
+
+    def get_action(self) -> RobotAction:
+        return {"m.pos": float(self.reading)}
+
+    def send_feedback(self, feedback: dict[str, Any]) -> None:
+        self.reading = feedback["wireless_remote"][0]

@@ -55,6 +55,7 @@ import numpy as np
 
 from lerobot.common.control_utils import (
     follower_smooth_move_to,
+    get_teleop_action,
     teleop_smooth_move_to,
     teleop_supports_feedback,
 )
@@ -431,7 +432,7 @@ class DAggerStrategy(RolloutStrategy):
                         with timer.section("process_obs"):
                             obs_processed = ctx.processors.robot_observation_processor(obs)
                         with timer.section("teleop"):
-                            teleop_action = teleop.get_action()
+                            teleop_action = get_teleop_action(teleop, obs)
                             processed_teleop = ctx.processors.teleop_action_processor((teleop_action, obs))
                             robot_action_to_send = ctx.processors.robot_action_processor(
                                 (processed_teleop, obs)
@@ -645,7 +646,7 @@ class DAggerStrategy(RolloutStrategy):
                         with timer.section("process_obs"):
                             obs_processed = ctx.processors.robot_observation_processor(obs)
                         with timer.section("teleop"):
-                            teleop_action = teleop.get_action()
+                            teleop_action = get_teleop_action(teleop, obs)
                             processed_teleop = ctx.processors.teleop_action_processor((teleop_action, obs))
                             robot_action_to_send = ctx.processors.robot_action_processor(
                                 (processed_teleop, obs)
@@ -773,7 +774,7 @@ class DAggerStrategy(RolloutStrategy):
             ):
                 logger.info("Smooth handover: sliding follower to teleop position")
                 obs = robot.get_observation()
-                teleop_action = teleop.get_action()
+                teleop_action = get_teleop_action(teleop, obs)
                 processed = ctx.processors.teleop_action_processor((teleop_action, obs))
                 target = ctx.processors.robot_action_processor((processed, obs))
                 follower_smooth_move_to(robot, obs, target)

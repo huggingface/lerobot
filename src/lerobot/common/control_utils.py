@@ -203,6 +203,24 @@ def teleop_supports_feedback(teleop: Teleoperator) -> TypeGuard[ActuatedTeleoper
     )
 
 
+def get_teleop_action(teleop: Teleoperator, observation: RobotObservation) -> RobotAction:
+    """Read the action for this observation, including any wireless remote input.
+
+    The remote arrives through the robot. Keep its original receipt time so that polling a cached
+    observation cannot renew a command. Joint feedback can move an actuated leader.
+    """
+    if (
+        "wireless_remote" in observation
+        and not teleop_supports_feedback(teleop)
+        and "wireless_remote" in teleop.feedback_features
+    ):
+        feedback = {"wireless_remote": observation["wireless_remote"]}
+        if "wireless_remote_received_at" in observation:
+            feedback["wireless_remote_received_at"] = observation["wireless_remote_received_at"]
+        teleop.send_feedback(feedback)
+    return teleop.get_action()
+
+
 def teleop_smooth_move_to(
     teleop: ActuatedTeleoperator, target_pos: RobotAction, duration_s: float = 2.0, fps: int = 30
 ) -> None:

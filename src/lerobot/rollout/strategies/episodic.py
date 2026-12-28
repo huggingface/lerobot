@@ -35,6 +35,7 @@ import time
 
 from lerobot.common.control_utils import (
     follower_smooth_move_to,
+    get_teleop_action,
     teleop_smooth_move_to,
     teleop_supports_feedback,
 )
@@ -184,7 +185,7 @@ class EpisodicStrategy(RolloutStrategy):
                                     teleop.disable_torque()
                                 elif any(key.endswith((".pos", ".q")) for key in robot.action_features):
                                     logger.info("Smooth handover: sliding follower to teleop position")
-                                    teleop_action = teleop.get_action()
+                                    teleop_action = get_teleop_action(teleop, obs)
                                     processed = ctx.processors.teleop_action_processor((teleop_action, obs))
                                     target = ctx.processors.robot_action_processor((processed, obs))
                                     follower_smooth_move_to(robot, obs, target, duration_s=1)
@@ -325,7 +326,7 @@ class EpisodicStrategy(RolloutStrategy):
             obs = robot.get_observation()
 
             if teleop is not None:
-                act = teleop.get_action()
+                act = get_teleop_action(teleop, obs)
                 act_teleop = processors.teleop_action_processor((act, obs))
                 robot_action = processors.robot_action_processor((act_teleop, obs))
                 robot.send_action(robot_action)

@@ -1447,6 +1447,86 @@ def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
     assert _recorded_actions(dataset) == [1.0, 42.0, 42.0, 42.0]
 
 
+def _use_remote_teleop(ctx: SimpleNamespace) -> None:
+    """Drive *ctx* with a remote whose n-th reading, reported in the n-th observation, commands ``n``."""
+    from tests.mocks.mock_teleop import MockRemoteTeleop
+
+    robot = ctx.hardware.robot_wrapper
+    robot.action_features = {"m.pos": float}
+    read = robot.get_observation.side_effect
+
+    def _get_observation() -> dict[str, float | bytes]:
+        obs = read()
+        return {**obs, "wireless_remote": bytes([int(obs["m.pos"])])}
+
+    robot.get_observation.side_effect = _get_observation
+    ctx.hardware.teleop = MockRemoteTeleop()
+
+
+@pytest.mark.parametrize("record_autonomous", [True, False])
+def test_dagger_correction_uses_the_current_remote_reading(
+    monkeypatch: pytest.MonkeyPatch, record_autonomous: bool
+) -> None:
+    from lerobot.rollout import DAggerStrategyConfig
+    from lerobot.rollout.strategies import DAggerStrategy
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    slide = MagicMock()
+    monkeypatch.setattr("lerobot.rollout.strategies.dagger.follower_smooth_move_to", slide)
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=record_autonomous, num_episodes=1))
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            strategy._events.request_transition("pause_resume")
+        elif n == 3:
+            strategy._events.request_transition("correction")
+
+    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=7, on_tick=on_tick)
+    _use_remote_teleop(ctx)
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+
+    strategy.run(ctx)
+
+    # The handover reads observation 4, then the correction records observations 5 to 7.
+    slide.assert_called_once()
+    assert slide.call_args.args[2] == {"m.pos": 4.0}
+    frames = [call.args[0] for call in dataset.add_frame.call_args_list]
+    assert [f["action"][0] for f in frames if f["intervention"].item()] == [5.0, 6.0, 7.0]
+
+
+def test_episodic_reset_uses_the_current_remote_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lerobot.rollout import EpisodicStrategyConfig
+    from lerobot.rollout.strategies import EpisodicStrategy
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    slide = MagicMock()
+    monkeypatch.setattr("lerobot.rollout.strategies.episodic.follower_smooth_move_to", slide)
+    strategy = EpisodicStrategy(EpisodicStrategyConfig())
+    strategy._events = {"stop_recording": False, "exit_early": False, "rerecord_episode": False}
+
+    # Observation 1 is the first episode, 2 the handover, 3 and 4 the reset, 5 the second episode.
+    def on_tick(n: int) -> None:
+        if n in (1, 4):
+            strategy._events["exit_early"] = True
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=5, on_tick=on_tick)
+    _use_remote_teleop(ctx)
+    ctx.runtime.cfg.dataset = SimpleNamespace(
+        single_task="task", episode_time_s=10.0, reset_time_s=10.0, num_episodes=2
+    )
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+
+    strategy.run(ctx)
+
+    slide.assert_called_once()
+    assert slide.call_args.args[2] == {"m.pos": 2.0}
+    sent = [call.args[0] for call in ctx.hardware.robot_wrapper.send_action.call_args_list]
+    assert sent[1:3] == [{"m.pos": 3.0}, {"m.pos": 4.0}]
+
+
 # ---------------------------------------------------------------------------
 # Cadence summaries through the real strategy loops
 # ---------------------------------------------------------------------------
