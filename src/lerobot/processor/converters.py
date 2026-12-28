@@ -178,6 +178,7 @@ _COMPLEMENTARY_KEYS = (
     "index",
     "task_index",
     "episode_index",
+    "dataset_index",
     "frame_index",
     "timestamp",
     "language_persistent",
