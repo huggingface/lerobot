@@ -491,7 +491,11 @@ class TestActionFeatures:
         """The G1 teleoperator reads the joystick from the robot's observation."""
         factory, mocks = make_robot
         robot = start(factory(controller=LocomotionOnlyController()), mocks)
-        assert "wireless_remote" in robot.get_observation()
+        before = g1(robot)._lowstate.received_at
+        observation = robot.get_observation()
+        assert "wireless_remote" in observation
+        assert before <= observation["wireless_remote_received_at"] <= g1(robot)._lowstate.received_at
+        assert "wireless_remote_received_at" not in robot.observation_features
 
     def test_token_spaces_match(self, make_robot: MakeRobot) -> None:
         """A token policy consumes its own previous action as state; both must be 64-D."""

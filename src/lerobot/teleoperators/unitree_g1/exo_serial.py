@@ -148,6 +148,7 @@ class ExoskeletonArm:
 
     def detect_joystick(self) -> bool:
         """Records the thumbstick's rest position. A fitted stick holds its button channel high."""
+        self._joystick_center = None
         raw = self.read_raw()
         if raw is None:
             logger.info(f"{self.side.capitalize()} exo joystick: no data available")

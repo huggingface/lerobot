@@ -236,6 +236,12 @@ The 23-joint G1 reports the same 29 state slots as the 29-joint model, but not e
 
 The G1 teleoperator represents their axes and buttons as `JoystickState`.
 
+The teleoperator tracks the wireless remote and each exoskeleton thumbstick independently. It keeps the last valid reading for up to `--teleop.joystick_timeout_s` (default 0.2 s). When a reading expires, the next action sets its axes to zero and releases its buttons. An active wireless remote takes priority. If it is idle or expires, the teleoperator uses any fresh thumbstick readings.
+
+The wireless timeout starts when the G1 driver receives the state packet. Reading the same packet again does not restart the timeout. A new packet with the same joystick values does.
+
+`UnitreeG1.get_observation()` includes the receipt time in `wireless_remote_received_at` alongside the `wireless_remote` bytes. Both fields are for teleoperator feedback only. The timestamp uses the driver's local `time.monotonic()` clock in seconds. If you send only the bytes, the teleoperator uses the time it receives them.
+
 With GR00T, pressing the right exo thumbstick raises the waist (`remote.button.0`, R1), and pressing the left lowers it (`remote.button.4`, R2).
 
 ### Run the Robot Server

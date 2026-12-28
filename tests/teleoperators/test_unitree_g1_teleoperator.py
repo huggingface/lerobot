@@ -17,6 +17,7 @@
 """Tests for Unitree G1 teleoperator. Meant to be run in an environment where the Unitree SDK is installed."""
 
 import struct
+from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -179,6 +180,11 @@ class TestTeleoperatorConfig:
         )
         assert cfg.left_arm_config.port == "/dev/ttyACM0"
         assert cfg.right_arm_config.port == "/dev/ttyACM1"
+
+    @pytest.mark.parametrize("timeout", [0.0, -0.1, float("inf"), float("nan")])
+    def test_joystick_timeout_must_be_positive_and_finite(self, timeout: float) -> None:
+        with pytest.raises(ValueError, match="joystick_timeout_s"):
+            UnitreeG1TeleoperatorConfig(joystick_timeout_s=timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -345,6 +351,101 @@ def test_missing_exo_sample_keeps_last_joystick_reading(teleop_with_exo):
     assert teleop.get_action()["remote.lx"] == pytest.approx(0.4)
 
 
+@pytest.fixture
+def clock() -> Iterator[MagicMock]:
+    with patch("lerobot.teleoperators.unitree_g1.unitree_g1.time") as mock_time:
+        mock_time.monotonic.return_value = 10.0
+        yield mock_time.monotonic
+
+
+def test_wireless_expires_and_recovers(teleop_remote_only: UnitreeG1Teleoperator, clock: MagicMock) -> None:
+    teleop = teleop_remote_only
+    teleop.config.joystick_timeout_s = 0.5
+    teleop.send_feedback({"wireless_remote": _wireless_bytes(ly=0.75, buttons=1 << 8)})
+
+    clock.return_value = 10.25
+    teleop.send_feedback({})
+    teleop.send_feedback({"wireless_remote": b"short"})
+    action = teleop.get_action()
+    assert (action["remote.ly"], action["remote.button.8"]) == (0.75, 1.0)
+
+    clock.return_value = 10.5
+    assert teleop.get_action() == dict.fromkeys(REMOTE_KEYS, 0.0)
+    teleop.send_feedback({"wireless_remote": _wireless_bytes(ly=0.5)})
+    assert teleop.get_action()["remote.ly"] == 0.5
+
+
+@pytest.mark.parametrize("new_packet", [False, True], ids=["cached", "same-values-new-packet"])
+def test_wireless_timeout_starts_at_packet_receipt(
+    teleop_remote_only: UnitreeG1Teleoperator, clock: MagicMock, new_packet: bool
+) -> None:
+    teleop = teleop_remote_only
+    teleop.config.joystick_timeout_s = 0.25
+    packet = _wireless_bytes(ly=0.75, buttons=1 << 8)
+    teleop.send_feedback({"wireless_remote": packet, "wireless_remote_received_at": 10.0})
+    clock.return_value = 10.125
+    teleop.send_feedback(
+        {"wireless_remote": packet, "wireless_remote_received_at": 10.125 if new_packet else 10.0}
+    )
+
+    clock.return_value = 10.25
+    action = teleop.get_action()
+    expected = (0.75, 1.0) if new_packet else (0.0, 0.0)
+    assert (action["remote.ly"], action["remote.button.8"]) == expected
+
+
+def test_invalid_or_delayed_feedback_cannot_replace_a_newer_sample(
+    teleop_remote_only: UnitreeG1Teleoperator, clock: MagicMock
+) -> None:
+    teleop = teleop_remote_only
+    teleop.config.joystick_timeout_s = 0.25
+    teleop.send_feedback({"wireless_remote": _wireless_bytes(ly=0.5), "wireless_remote_received_at": 9.875})
+    for timestamp in (9.75, 10.25, float("nan"), None):
+        teleop.send_feedback(
+            {"wireless_remote": _wireless_bytes(ly=0.75), "wireless_remote_received_at": timestamp}
+        )
+        assert teleop.get_action()["remote.ly"] == 0.5
+
+    clock.return_value = 10.125
+    assert teleop.get_action()["remote.ly"] == 0.0
+
+
+def test_exo_sticks_expire_independently(teleop_with_exo: UnitreeG1Teleoperator, clock: MagicMock) -> None:
+    teleop = teleop_with_exo
+    left = ExoJoystickState(x=0.25, y=-0.5, pressed=True)
+    right = ExoJoystickState(x=0.5, y=0.0, pressed=True)
+    with (
+        patch.object(teleop.left_arm, "joystick_from_raw", side_effect=[left, None]),
+        patch.object(teleop.right_arm, "joystick_from_raw", return_value=right),
+    ):
+        teleop.get_action()
+        clock.return_value = 10.2
+        action = teleop.get_action()
+    assert action["left_shoulder.q"] == 0.1
+    assert (action["remote.lx"], action["remote.ly"], action["remote.button.4"]) == (0.0, 0.0, 0.0)
+    assert (action["remote.rx"], action["remote.button.0"]) == (0.5, 1.0)
+
+
+def test_stale_wireless_falls_back_to_exo(teleop_with_exo: UnitreeG1Teleoperator, clock: MagicMock) -> None:
+    teleop = teleop_with_exo
+    left = ExoJoystickState(x=0.25, y=0.0, pressed=False)
+    with patch.object(teleop.left_arm, "joystick_from_raw", return_value=left):
+        teleop.send_feedback({"wireless_remote": _wireless_bytes(rx=0.75)})
+        assert teleop.get_action()["remote.rx"] == 0.75
+        clock.return_value = 10.2
+        action = teleop.get_action()
+    assert (action["remote.lx"], action["remote.rx"]) == (0.25, 0.0)
+
+
+def test_reconnect_clears_wireless_input(teleop_remote_only: UnitreeG1Teleoperator, clock: MagicMock) -> None:
+    teleop = teleop_remote_only
+    teleop.connect()
+    teleop.send_feedback({"wireless_remote": _wireless_bytes(ly=0.75)})
+    teleop.disconnect()
+    teleop.connect()
+    assert teleop.get_action() == dict.fromkeys(REMOTE_KEYS, 0.0)
+
+
 def _joint_targets_over_time(teleop, samples: list[tuple[float, float]]) -> list[float]:
     """Return actions for ``(time, IK target)`` samples."""
     clock = MagicMock()
@@ -473,10 +574,13 @@ class TestExoskeletonArm:
         assert stick.y == pytest.approx((1100 - 2100) / 2047.5, abs=1e-3)
         assert stick.pressed
 
-    def test_detect_joystick_absent(self):
+    def test_detect_joystick_absent(self) -> None:
         raw = [0] * 16
-        raw[12] = 100  # No stick fitted: the button channel reads low
+        raw[12] = 4000
         arm = self._arm_reading(raw)
+        assert arm.detect_joystick()
+
+        raw[12] = 100  # Reconnect without a stick fitted.
         assert not arm.detect_joystick()
         assert arm.joystick_from_raw(raw) is None
 
