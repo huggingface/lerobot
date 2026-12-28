@@ -126,6 +126,29 @@ def test_exclude_joints_supports_partial_name_matching():
     assert step._build_mask(len(names)) == [True, False, True, False]
 
 
+def test_trailing_action_dims_without_state_stay_absolute():
+    """Action dims past the state round-trip unchanged when excluded."""
+    names = ["joint_1.pos", "joint_2.pos", "aux_0", "aux_1"]
+    step = RelativeActionsProcessorStep(enabled=True, exclude_joints=["aux_"], action_names=names)
+    mask = step._build_mask(len(names))
+    actions = torch.randn(4, CHUNK_SIZE, len(names))
+    state = torch.randn(4, 2)
+
+    relative = to_relative_actions(actions, state, mask)
+    torch.testing.assert_close(relative[..., :2], actions[..., :2] - state.unsqueeze(1))
+    torch.testing.assert_close(relative[..., 2:], actions[..., 2:])
+    torch.testing.assert_close(to_absolute_actions(relative, state, mask), actions)
+
+
+def test_converting_an_action_dim_without_state_raises():
+    actions = torch.randn(4, CHUNK_SIZE, 4)
+    state = torch.randn(4, 2)
+    with pytest.raises(ValueError, match=r"action dims \[2, 3\]"):
+        to_relative_actions(actions, state, [True] * 4)
+    with pytest.raises(ValueError, match=r"action dims \[3\]"):
+        to_absolute_actions(actions, state, [True, True, False, True])
+
+
 # Chunk-level relative stats test
 
 

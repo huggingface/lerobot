@@ -41,6 +41,25 @@ __all__ = [
 ]
 
 
+def _mask_within_state(mask: Sequence[bool], state_dim: int) -> list[bool]:
+    """Trim ``mask`` to ``state_dim``; action dims past the state must stay absolute.
+
+    The action may carry trailing dims with no state counterpart.
+    They are fine as long as the mask leaves them absolute; asking to convert one is an error.
+    """
+    mask = [bool(m) for m in mask]
+    if len(mask) <= state_dim:
+        return mask
+    converted = [i for i, m in enumerate(mask[state_dim:], start=state_dim) if m]
+    if converted:
+        raise ValueError(
+            f"Relative conversion requested for action dims {converted}, but the state only has "
+            f"{state_dim} dims. Keep action dims without a state counterpart absolute "
+            "(e.g. via `exclude_joints`)."
+        )
+    return mask[:state_dim]
+
+
 def to_relative_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) -> Tensor:
     """Convert absolute actions to relative: relative = action - state (for masked dims).
 
@@ -50,8 +69,6 @@ def to_relative_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
             observation (collapsed to the current frame). Broadcast across time dimension.
         mask: Which dims to convert. Can be shorter than action_dim.
     """
-    mask_t = torch.tensor(mask, dtype=actions.dtype, device=actions.device)
-    dims = mask_t.shape[0]
     # Align state to the same device/dtype as actions. _last_state is cached before
     # DeviceProcessorStep moves the transition, so it can be on CPU while actions are on CUDA.
     if state.device != actions.device or state.dtype != actions.dtype:
@@ -62,6 +79,9 @@ def to_relative_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
     # broadcast over the action horizon. pi0/pi05 pass a 2D (B, state_dim) state and are unaffected.
     if state.ndim == 3:
         state = state[:, 0]
+    mask = _mask_within_state(mask, state.shape[-1])
+    mask_t = torch.tensor(mask, dtype=actions.dtype, device=actions.device)
+    dims = mask_t.shape[0]
     state_offset = state[..., :dims] * mask_t
     if actions.ndim == 3:
         state_offset = state_offset.unsqueeze(-2)
@@ -79,8 +99,6 @@ def to_absolute_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
             observation (collapsed to the current frame). Broadcast across time dimension.
         mask: Which dims to convert. Can be shorter than action_dim.
     """
-    mask_t = torch.tensor(mask, dtype=actions.dtype, device=actions.device)
-    dims = mask_t.shape[0]
     # Align state to the same device/dtype as actions. _last_state is cached before
     # DeviceProcessorStep moves the transition, so it can be on CPU while actions are on CUDA.
     if state.device != actions.device or state.dtype != actions.dtype:
@@ -91,6 +109,9 @@ def to_absolute_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
     # broadcast over the action horizon. pi0/pi05 pass a 2D (B, state_dim) state and are unaffected.
     if state.ndim == 3:
         state = state[:, 0]
+    mask = _mask_within_state(mask, state.shape[-1])
+    mask_t = torch.tensor(mask, dtype=actions.dtype, device=actions.device)
+    dims = mask_t.shape[0]
     state_offset = state[..., :dims] * mask_t
     if actions.ndim == 3:
         state_offset = state_offset.unsqueeze(-2)
