@@ -22,18 +22,18 @@ policy.
 
 Two parts of this protocol need justifying:
 
-:meth:`KVReuseAdapter.embed_views` covers every camera in one call
+[`KVReuseAdapter.embed_views`] covers every camera in one call
     A VLA's vision tower is usually run as a **single batched call over all cameras**, because one
     224x224 image underfills an accelerator. The adapter has to use that same path, or reuse would
     be measured against a baseline slower than the one the policy actually ships, overstating every
     speedup. It is also why reuse is per call rather than per camera: see
-    :mod:`lerobot.inference.kv_reuse.planner`.
+    [`lerobot.inference.kv_reuse.planner`].
 
-:attr:`Observation.meta`
+[`Observation.meta`]
     Per-camera padding masks and similar model-side bookkeeping that
-    :meth:`KVReuseAdapter.build_prefix` needs and no caller should interpret.
-    :attr:`Observation.raw` stays the untouched batch, so
-    :meth:`KVReuseAdapter.full` can hand it straight back to the policy.
+    [`KVReuseAdapter.build_prefix`] needs and no caller should interpret.
+    [`Observation.raw`] stays the untouched batch, so
+    [`KVReuseAdapter.full`] can hand it straight back to the policy.
 """
 
 from __future__ import annotations
@@ -53,23 +53,27 @@ PrefixKV = Any
 class Observation:
     """One observation, split into the parts that invalidate different caches.
 
-    Attributes:
-        images: Per camera, in **model space** — already resized and rescaled by the adapter —
-            shaped ``(B, C, H, W)``. These are what the frame check compares, so they have to be
-            the tensors the vision tower actually consumes: comparing the pre-resize frames would
-            measure a different image than the one the cached features came from.
-        prefix_ids: Every non-image input the prefix KV depends on, as one tensor compared for
-            exact equality (``torch.equal``), so integer ids and float inputs are both fine as
-            long as nothing is rounded on the way in. A change invalidates the prefix KV but not
-            the cached vision features, which is the ``L1`` path. For pi0.5 this is the language
-            token ids and their mask, because the discretised state is formatted into the prompt
-            string; that makes it a superset signal, since a task-text change lands here too. For
-            SmolVLA it is the tokens, their mask and the float state, which has a prefix token of
-            its own.
-        task_ids: Task identity per batch element. A change is treated as an episode-level event
-            and forces a full recompute. Plain strings, compared with ``==``.
-        raw: The original batch, untouched, for the reference path.
-        meta: Adapter-private bookkeeping, such as padding masks.
+    Args:
+        images (`dict[str, Tensor]`):
+            Per camera, in **model space** — already resized and rescaled by the adapter — shaped
+            ``(B, C, H, W)``. These are what the frame check compares, so they have to be the tensors the
+            vision tower actually consumes: comparing the pre-resize frames would measure a different image
+            than the one the cached features came from.
+        prefix_ids (`Tensor`):
+            Every non-image input the prefix KV depends on, as one tensor compared for exact equality
+            (``torch.equal``), so integer ids and float inputs are both fine as long as nothing is rounded on
+            the way in. A change invalidates the prefix KV but not the cached vision features, which is the
+            ``L1`` path. For pi0.5 this is the language token ids and their mask, because the discretised
+            state is formatted into the prompt string; that makes it a superset signal, since a task-text
+            change lands here too. For SmolVLA it is the tokens, their mask and the float state, which has a
+            prefix token of its own.
+        task_ids (`tuple[str, ...]`):
+            Task identity per batch element. A change is treated as an episode-level event and forces a full
+            recompute. Plain strings, compared with ``==``.
+        raw (`dict`):
+            The original batch, untouched, for the reference path.
+        meta (`dict`, *optional*):
+            Adapter-private bookkeeping, such as padding masks.
     """
 
     images: dict[str, Tensor]
@@ -96,7 +100,7 @@ class KVReuseAdapter(Protocol):
     """Multiplier taking an absolute difference in **this adapter's** image space into uint8 levels.
 
     ``tau`` is specified and calibrated in uint8 levels, because that is the unit a sensor's noise
-    floor is quoted in and the only one comparable across models, but :attr:`Observation.images`
+    floor is quoted in and the only one comparable across models, but [`Observation.images`]
     is in model space and models disagree about what that is. A policy normalising to ``[-1, 1]``
     delivers a one-level difference as ``2 / 255`` and so uses ``127.5``; a ``[0, 1]`` policy uses
     ``255``. Getting this wrong does not fail loudly — it silently rescales every threshold — which
@@ -107,7 +111,7 @@ class KVReuseAdapter(Protocol):
     """Cameras the policy declares but the batch does not supply, which it fills with a constant.
 
     A constant image matches forever, so counting these as reuse hits would overstate the
-    vision-skip rate by one camera's worth. :class:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReuseStats`
+    vision-skip rate by one camera's worth. [`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReuseStats`]
     reports both totals for that reason.
     """
 
@@ -115,18 +119,19 @@ class KVReuseAdapter(Protocol):
         """Return the camera names in prefix order, padded cameras included.
 
         Returns:
-            Feature names, in the order their tokens appear in the prefix.
+            `list[str]`: Feature names, in the order their tokens appear in the prefix.
         """
         ...
 
     def to_obs(self, batch: dict) -> Observation:
-        """Split a policy batch into an :class:`Observation`, doing the model's own preprocessing.
+        """Split a policy batch into an [`Observation`], doing the model's own preprocessing.
 
         Args:
-            batch: A batch as the policy's own ``select_action`` would receive it.
+            batch (`dict`):
+                A batch as the policy's own ``select_action`` would receive it.
 
         Returns:
-            The split observation.
+            `Observation`: The split observation.
         """
         ...
 
@@ -137,10 +142,11 @@ class KVReuseAdapter(Protocol):
         reuse rests on that.
 
         Args:
-            obs: The observation.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            Vision tokens per camera, ``(B, num_tokens, width)`` each.
+            `dict[str, Tensor]`: Vision tokens per camera, ``(B, num_tokens, width)`` each.
         """
         ...
 
@@ -150,12 +156,13 @@ class KVReuseAdapter(Protocol):
         Must not mutate ``views``.
 
         Args:
-            views: Vision tokens per camera, as returned by :meth:`embed_views`, possibly from an
-                earlier call.
-            obs: The observation.
+            views (`dict[str, Tensor]`):
+                Vision tokens per camera, as returned by [`embed_views`], possibly from an earlier call.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            The prefix KV, in this adapter's own layout.
+            `PrefixKV`: The prefix KV, in this adapter's own layout.
         """
         ...
 
@@ -167,10 +174,11 @@ class KVReuseAdapter(Protocol):
         measures the sampler instead of the reuse.
 
         Args:
-            obs: The observation, for the batch size and the device.
+            obs (`Observation`):
+                The observation, for the batch size and the device.
 
         Returns:
-            Noise in the shape, dtype and device :meth:`run_action` accepts.
+            `Tensor`: Noise in the shape, dtype and device [`run_action`] accepts.
         """
         ...
 
@@ -182,12 +190,15 @@ class KVReuseAdapter(Protocol):
         over the first call's own output.
 
         Args:
-            prefix: Prefix KV from :meth:`build_prefix`, possibly from an earlier call.
-            obs: The observation.
-            noise: Starting sample of the denoising loop, or ``None`` to draw fresh noise.
+            prefix (`PrefixKV`):
+                Prefix KV from [`build_prefix`], possibly from an earlier call.
+            obs (`Observation`):
+                The observation.
+            noise (`Tensor | None`):
+                Starting sample of the denoising loop, or ``None`` to draw fresh noise.
 
         Returns:
-            The action chunk, ``(B, chunk_size, action_dim)``.
+            `Tensor`: The action chunk, ``(B, chunk_size, action_dim)``.
         """
         ...
 
@@ -195,11 +206,13 @@ class KVReuseAdapter(Protocol):
         """Run the unmodified policy call. This is the reference path.
 
         Args:
-            obs: The observation.
-            noise: Starting sample of the denoising loop, or ``None`` to draw fresh noise.
+            obs (`Observation`):
+                The observation.
+            noise (`Tensor | None`):
+                Starting sample of the denoising loop, or ``None`` to draw fresh noise.
 
         Returns:
-            The action chunk, ``(B, chunk_size, action_dim)``.
+            `Tensor`: The action chunk, ``(B, chunk_size, action_dim)``.
         """
         ...
 
@@ -218,8 +231,10 @@ def register_kv_reuse_adapter(policy_type: str, factory: Callable[[Any], KVReuse
     """Register an adapter factory for a policy type.
 
     Args:
-        policy_type: The draccus-registered policy name, as in ``policy.config.type``.
-        factory: Called with the policy instance, returns its adapter.
+        policy_type (`str`):
+            The draccus-registered policy name, as in ``policy.config.type``.
+        factory (`Callable[[Any], KVReuseAdapter]`):
+            Called with the policy instance, returns its adapter.
     """
     _ADAPTERS[policy_type] = factory
 
@@ -228,10 +243,11 @@ def make_kv_reuse_adapter(policy: Any) -> KVReuseAdapter:
     """Build the adapter for a policy instance.
 
     Args:
-        policy: A policy whose config carries a registered ``type``.
+        policy (`Any`):
+            A policy whose config carries a registered ``type``.
 
     Returns:
-        The adapter.
+        `KVReuseAdapter`: The adapter.
 
     Raises:
         TypeError: If the policy has no ``config.type``.

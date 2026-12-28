@@ -57,18 +57,23 @@ def plan_level(
     """Return the level for this call.
 
     Args:
-        cameras: Per camera, whether its cached vision tokens are reusable, in prefix order. Why
-            a camera is reusable -- byte-identical, or within the noise threshold -- does not
-            change the plan, so :class:`~lerobot.inference.kv_reuse.frame_check.CameraDecision` is
-            collapsed to a bool before it gets here.
-        state_same: Whether every non-image input the prefix depends on is unchanged from what
-            the cached prefix KV was built from.
-        task_same: Whether the task instruction is unchanged.
-        refresh_due: Whether a forced full recompute is owed on this call.
-        state_in_prefix: Whether a state change invalidates the prefix KV.
+        cameras (`dict[str, bool]`):
+            Per camera, whether its cached vision tokens are reusable, in prefix order. Why a camera is
+            reusable -- byte-identical, or within the noise threshold -- does not change the plan, so
+            [`~lerobot.inference.kv_reuse.frame_check.CameraDecision`] is collapsed to a bool before it
+            gets here.
+        state_same (`bool`):
+            Whether every non-image input the prefix depends on is unchanged from what the cached prefix KV
+            was built from.
+        task_same (`bool`):
+            Whether the task instruction is unchanged.
+        refresh_due (`bool`):
+            Whether a forced full recompute is owed on this call.
+        state_in_prefix (`bool`):
+            Whether a state change invalidates the prefix KV.
 
     Returns:
-        The level to execute.
+        `ReuseLevel`: The level to execute.
 
     Note:
         The forced refresh is deliberately unconditional rather than gated on an accuracy

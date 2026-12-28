@@ -20,14 +20,14 @@ A VLA rebuilds its whole prefix on every decision, and most of that prefix is im
 cameras that barely moved since the last decision. One call here does: split the batch, ask each
 camera whether it moved, compare the non-image prefix inputs, pick a level, run only what that
 level needs, publish what it computed. The levels are
-:class:`~lerobot.inference.kv_reuse.planner.ReuseLevel`'s business and the model-specific work is
-the adapter's, a :class:`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter`; what lives here is
+[`~lerobot.inference.kv_reuse.planner.ReuseLevel`]'s business and the model-specific work is
+the adapter's, a [`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter`]; what lives here is
 the bookkeeping, which is where the ways to get this subtly wrong are concentrated.
 
 Three decisions in this module are load-bearing and are not obvious:
 
 **The cached frame is never re-based on a reuse hit.**
-    :attr:`~lerobot.inference.kv_reuse.cache.ViewEntry.image` is always the frame the cached vision
+    [`~lerobot.inference.kv_reuse.cache.ViewEntry.image`] is always the frame the cached vision
     tokens were actually computed from, not the most recent frame seen. If it were re-based, a
     camera drifting by just under ``tau`` on every call would be reused forever while its true
     deviation from the cached features grew without bound, and ``tau`` would stop bounding
@@ -67,22 +67,29 @@ class KVReuseStats:
     Plain counters: nothing here reads the clock or synchronises the accelerator, so collecting
     them does not perturb what they describe.
 
-    Attributes:
-        calls: Chunk calls served.
-        levels: How many calls took each :class:`~lerobot.inference.kv_reuse.planner.ReuseLevel`,
-            keyed by the level's value.
-        forced_refreshes: Calls that recomputed because a refresh was owed.
-        cameras_checked: Camera checks performed, summed over calls, excluding
-            :attr:`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter.padded_cameras`.
-        cameras_reused: Those checks that came out reusable. Padded cameras are left out of both
-            counts deliberately: one is a constant image and matches forever, so counting it
-            would overstate the vision-skip rate by a camera's worth.
-        max_patch_delta: Worst patch delta observed per camera, in uint8 levels. Compare against
-            the ``tau`` in force: a value far below it means ``tau`` has room, a value hugging it
-            means the gate is deciding on noise.
-        rel_rms: One relative-RMS deviation from the reference path per verification call, in the
-            order they ran. Empty unless ``verify_every`` is set.
-        max_abs: The matching maximum absolute deviations.
+    Args:
+        calls (`int`, *optional*, defaults to 0):
+            Chunk calls served.
+        levels (`Counter[str]`, *optional*):
+            How many calls took each [`~lerobot.inference.kv_reuse.planner.ReuseLevel`], keyed by the
+            level's value.
+        forced_refreshes (`int`, *optional*, defaults to 0):
+            Calls that recomputed because a refresh was owed.
+        cameras_checked (`int`, *optional*, defaults to 0):
+            Camera checks performed, summed over calls, excluding
+            [`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter.padded_cameras`].
+        cameras_reused (`int`, *optional*, defaults to 0):
+            Those checks that came out reusable. Padded cameras are left out of both counts deliberately: one
+            is a constant image and matches forever, so counting it would overstate the vision-skip rate by a
+            camera's worth.
+        max_patch_delta (`dict[str, float]`, *optional*):
+            Worst patch delta observed per camera, in uint8 levels. Compare against the ``tau`` in force: a
+            value far below it means ``tau`` has room, a value hugging it means the gate is deciding on noise.
+        rel_rms (`list[float]`, *optional*):
+            One relative-RMS deviation from the reference path per verification call, in the order they ran.
+            Empty unless ``verify_every`` is set.
+        max_abs (`list[float]`, *optional*):
+            The matching maximum absolute deviations.
     """
 
     calls: int = 0
@@ -99,7 +106,7 @@ class KVReuseStats:
         """Fraction of camera checks that came out reusable.
 
         Returns:
-            A value in ``[0, 1]``, or ``0.0`` before any check has run.
+            `float`: A value in ``[0, 1]``, or ``0.0`` before any check has run.
         """
         if self.cameras_checked == 0:
             return 0.0
@@ -109,8 +116,8 @@ class KVReuseStats:
         """Return a flat, JSON-serialisable summary.
 
         Returns:
-            The counters, the reuse rate, and the worst verified deviation, or ``None`` for the
-            last of those when no verification ran.
+            `dict[str, Any]`: The counters, the reuse rate, and the worst verified deviation, or ``None`` for
+            the last of those when no verification ran.
         """
         return {
             "calls": self.calls,
@@ -131,19 +138,17 @@ class KVReusePolicy:
 
     Attribute access falls through to the wrapped policy, so an instance can stand in for one in
     a control loop: ``config``, ``to``, ``eval`` and the rest keep working. The reuse settings
-    live under :attr:`reuse_config`, so they never shadow the policy's own ``config``. The
+    live under [`reuse_config`], so they never shadow the policy's own ``config``. The
     methods defined here are the ones reuse has to intercept.
 
     Example:
         ```python
-        from lerobot.inference import KVReuseConfig, KVReusePolicy
-        from lerobot.policies.pi05.modeling_pi05 import PI05Policy
-
-        policy = PI05Policy.from_pretrained("lerobot/pi05_libero")
-        policy = KVReusePolicy(policy, KVReuseConfig(reuse_mode="exact"))
-
-        action = policy.select_action(batch)
-        print(policy.stats.summary())
+        >>> from lerobot.inference import KVReuseConfig, KVReusePolicy
+        >>> from lerobot.policies.pi05.modeling_pi05 import PI05Policy
+        >>> policy = PI05Policy.from_pretrained("lerobot/pi05_libero")  # doctest: +SKIP
+        >>> policy = KVReusePolicy(policy, KVReuseConfig(reuse_mode="exact"))  # doctest: +SKIP
+        >>> action = policy.select_action(batch)  # doctest: +SKIP
+        >>> policy.stats.summary()  # doctest: +SKIP
         ```
 
     Note:
@@ -162,10 +167,12 @@ class KVReusePolicy:
         """Install the reuse layer around a policy.
 
         Args:
-            policy: The policy to wrap. Left unmodified.
-            config: Reuse settings. Defaults to :class:`KVReuseConfig`'s own defaults, which
-                never approximate.
-            adapter: The model adapter. Resolved from ``policy.config.type`` when omitted.
+            policy (`Any`):
+                The policy to wrap. Left unmodified.
+            config (`KVReuseConfig | None`, *optional*):
+                Reuse settings. Defaults to [`KVReuseConfig`]'s own defaults, which never approximate.
+            adapter (`KVReuseAdapter | None`, *optional*):
+                The model adapter. Resolved from ``policy.config.type`` when omitted.
 
         Raises:
             NotImplementedError: If no adapter is registered for this policy type.
@@ -188,10 +195,11 @@ class KVReusePolicy:
         """Fall through to the wrapped policy.
 
         Args:
-            name: Attribute name, not found on the wrapper itself.
+            name (`str`):
+                Attribute name, not found on the wrapper itself.
 
         Returns:
-            The wrapped policy's attribute.
+            `Any`: The wrapped policy's attribute.
 
         Raises:
             AttributeError: If the wrapped policy does not have it either, or if the wrapper is
@@ -206,7 +214,7 @@ class KVReusePolicy:
     def to(self, *args: Any, **kwargs: Any) -> Self:
         """Move or cast the wrapped policy, returning the wrapper.
 
-        Overridden rather than left to :meth:`__getattr__`, which would return the *inner*
+        Overridden rather than left to [`__getattr__`], which would return the *inner*
         module: ``policy = policy.to(device)`` is how LeRobot's own rollout path prepares a
         policy, and falling through would silently rebind the name to the unwrapped policy and
         turn reuse off with no error.
@@ -217,11 +225,13 @@ class KVReusePolicy:
         episode boundary.
 
         Args:
-            *args: As :meth:`torch.nn.Module.to`.
-            **kwargs: As :meth:`torch.nn.Module.to`.
+            *args (`Any`):
+                As [`torch.nn.Module.to`].
+            **kwargs (`Any`):
+                As [`torch.nn.Module.to`].
 
         Returns:
-            This wrapper.
+            `Self`: This wrapper.
         """
         self.policy.to(*args, **kwargs)
         self.cache.clear()
@@ -232,26 +242,27 @@ class KVReusePolicy:
         return self
 
     def eval(self) -> Self:
-        """Put the wrapped policy in eval mode, returning the wrapper. See :meth:`to`.
+        """Put the wrapped policy in eval mode, returning the wrapper. See [`to`].
 
         Returns:
-            This wrapper.
+            `Self`: This wrapper.
         """
         self.policy.eval()
         return self
 
     def train(self, mode: bool = True) -> Self:
-        """Put the wrapped policy in train mode, returning the wrapper. See :meth:`to`.
+        """Put the wrapped policy in train mode, returning the wrapper. See [`to`].
 
         Reuse is an inference-time optimisation and is not used by the training step, which calls
         ``forward`` and so bypasses the wrapper; this exists so that the save/restore of a
         training flag around an eval does not drop the wrapper.
 
         Args:
-            mode: Whether to enable training mode.
+            mode (`bool`, *optional*, defaults to `True`):
+                Whether to enable training mode.
 
         Returns:
-            This wrapper.
+            `Self`: This wrapper.
         """
         self.policy.train(mode)
         return self
@@ -278,7 +289,7 @@ class KVReusePolicy:
         self._last_level = None
 
     def drop_queued_actions(self) -> None:
-        """Discard actions precomputed by earlier :meth:`select_action` calls.
+        """Discard actions precomputed by earlier [`select_action`] calls.
 
         Also forces the next call to recompute in full. The caller is signalling that the
         conditioning changed; anything the adapter does not surface as a state or task change
@@ -292,8 +303,8 @@ class KVReusePolicy:
         """Return how many actions are computed and waiting to be served.
 
         Returns:
-            The length of this wrapper's queue. The wrapped policy's own queue stays empty,
-            because reuse owns the chunking.
+            `int`: The length of this wrapper's queue. The wrapped policy's own queue stays empty, because
+            reuse owns the chunking.
         """
         return len(self._action_queue)
 
@@ -305,11 +316,13 @@ class KVReusePolicy:
         ``select_action`` would call its own ``predict_action_chunk`` and bypass reuse entirely.
 
         Args:
-            batch: A batch as the policy's own ``select_action`` would receive it.
-            noise: Starting sample of the denoising loop, or ``None`` to draw fresh noise.
+            batch (`dict[str, Tensor]`):
+                A batch as the policy's own ``select_action`` would receive it.
+            noise (`Tensor | None`, *optional*):
+                Starting sample of the denoising loop, or ``None`` to draw fresh noise.
 
         Returns:
-            One action, ``(B, action_dim)``.
+            `Tensor`: One action, ``(B, action_dim)``.
         """
         if not self._action_queue:
             actions = self.predict_action_chunk(batch, noise=noise)
@@ -322,11 +335,13 @@ class KVReusePolicy:
         """Predict a chunk of actions, reusing whatever this frame allows.
 
         Args:
-            batch: A batch as the policy's own ``predict_action_chunk`` would receive it.
-            noise: Starting sample of the denoising loop, or ``None`` to draw fresh noise.
+            batch (`dict[str, Tensor]`):
+                A batch as the policy's own ``predict_action_chunk`` would receive it.
+            noise (`Tensor | None`, *optional*):
+                Starting sample of the denoising loop, or ``None`` to draw fresh noise.
 
         Returns:
-            The action chunk, ``(B, chunk_size, action_dim)``.
+            `Tensor`: The action chunk, ``(B, chunk_size, action_dim)``.
         """
         if self.reuse_config.reuse_mode == "off":
             actions = self.policy.predict_action_chunk(batch, noise=noise)
@@ -375,12 +390,15 @@ class KVReusePolicy:
         """Execute one level.
 
         Args:
-            level: The level to run.
-            obs: The observation.
-            noise: Starting sample of the denoising loop, or ``None``.
+            level (`ReuseLevel`):
+                The level to run.
+            obs (`Observation`):
+                The observation.
+            noise (`Tensor | None`):
+                Starting sample of the denoising loop, or ``None``.
 
         Returns:
-            The action chunk.
+            `Tensor`: The action chunk.
         """
         if level is ReuseLevel.L0:
             # No vision tower and no prefix forward, and nothing to publish: the cached prefix is
@@ -403,10 +421,11 @@ class KVReusePolicy:
         """Return one camera's cached vision tokens.
 
         Args:
-            camera: Feature name of the camera.
+            camera (`str`):
+                Feature name of the camera.
 
         Returns:
-            The cached tokens.
+            `Tensor`: The cached tokens.
 
         Raises:
             RuntimeError: If the camera has no cache entry, which would mean the planner picked a
@@ -426,10 +445,14 @@ class KVReusePolicy:
         reference frame included: see the module docstring on re-basing.
 
         Args:
-            prefix: The prefix KV just built.
-            views: Vision tokens per camera, as used to build ``prefix``.
-            obs: The observation.
-            level: The level that produced ``views``.
+            prefix (`PrefixKV`):
+                The prefix KV just built.
+            views (`dict[str, Tensor]`):
+                Vision tokens per camera, as used to build ``prefix``.
+            obs (`Observation`):
+                The observation.
+            level (`ReuseLevel`):
+                The level that produced ``views``.
         """
         self.cache.set_prefix(prefix)
         self._prefix_ids = obs.prefix_ids.detach().clone()
@@ -453,10 +476,11 @@ class KVReusePolicy:
         plan is the same either way.
 
         Args:
-            obs: The observation.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            Per camera, whether it is reusable, in prefix order.
+            `dict[str, bool]`: Per camera, whether it is reusable, in prefix order.
         """
         config = self.reuse_config
         level_scale = self.adapter.image_level_scale
@@ -499,8 +523,8 @@ class KVReusePolicy:
         """Report whether a forced full recompute is owed on this call.
 
         Returns:
-            ``True`` when :meth:`drop_queued_actions` asked for one, or when ``refresh_every``
-            calls have passed since the last full recompute.
+            `bool`: ``True`` when [`drop_queued_actions`] asked for one, or when ``refresh_every`` calls
+            have passed since the last full recompute.
         """
         if self._force_next:
             self._force_next = False
@@ -512,7 +536,7 @@ class KVReusePolicy:
         """Report whether the current call is one ``verify_every`` selects.
 
         Returns:
-            ``True`` on every ``verify_every``-th call once :attr:`KVReuseStats.calls` has been
+            `bool`: ``True`` on every ``verify_every``-th call once [`KVReuseStats.calls`] has been
             incremented for it; ``False`` when verification is off.
         """
         every = self.reuse_config.verify_every
@@ -525,9 +549,12 @@ class KVReusePolicy:
         of the reuse. In ``exact`` mode both recorded numbers must be ``0``.
 
         Args:
-            obs: The observation.
-            noise: The noise the measured call used.
-            actions: The actions the measured call produced.
+            obs (`Observation`):
+                The observation.
+            noise (`Tensor | None`):
+                The noise the measured call used.
+            actions (`Tensor`):
+                The actions the measured call produced.
         """
         if not self._verification_due():
             return
@@ -549,7 +576,7 @@ class KVReusePolicy:
         """Return a one-line summary naming the wrapped policy and the mode.
 
         Returns:
-            The representation.
+            `str`: The representation.
         """
         return f"{type(self).__name__}({type(self.policy).__name__}, reuse_mode={self.reuse_config.reuse_mode!r})"
 
@@ -562,11 +589,13 @@ def _same_ids(previous: Tensor | None, current: Tensor) -> bool:
     hit the two coincide, so only a prefix rebuild updates the baseline.
 
     Args:
-        previous: The ids the cached prefix was built from, or ``None`` on a cold cache.
-        current: This call's ids.
+        previous (`Tensor | None`):
+            The ids the cached prefix was built from, or ``None`` on a cold cache.
+        current (`Tensor`):
+            This call's ids.
 
     Returns:
-        Whether they are identical.
+        `bool`: Whether they are identical.
     """
     return previous is not None and previous.shape == current.shape and torch.equal(previous, current)
 

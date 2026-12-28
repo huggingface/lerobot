@@ -28,7 +28,7 @@ Where SmolVLA differs from pi0.5, and what that means for reuse:
   token** (``state_proj``). It therefore belongs to the prefix identity as a float, and a state
   change rebuilds the prefix KV while the vision tokens stay cached (``L1``).
 * ``embed_prefix`` runs the vision tower **once per camera** rather than once over all of them, so
-  :meth:`SmolVLAKVReuseAdapter.embed_views` does the same; there is no batched path to preserve.
+  [`SmolVLAKVReuseAdapter.embed_views`] does the same; there is no batched path to preserve.
 * The expert's self-attention layers append the suffix K/V to the cache **in place** during
   denoising, and ``denoise_step`` crops it back to the prefix length after every step. Replaying a
   cached prefix rests on that crop, which ``test_run_action_does_not_consume_the_prefix`` pins.
@@ -50,11 +50,14 @@ from ..adapter import Observation
 class SmolVLAPrefix:
     """The SmolVLA prefix, as the reuse cache stores it.
 
-    Attributes:
-        past_key_values: The prefix key/value cache, one entry per VLM layer.
-        pad_masks: Which prefix positions are real, ``(B, prefix_len)``. ``denoise_step`` needs
-            these alongside the KV, which is why the two travel together.
-        prefix_len: Number of prefix positions, padding included.
+    Args:
+        past_key_values (`Any`):
+            The prefix key/value cache, one entry per VLM layer.
+        pad_masks (`Tensor`):
+            Which prefix positions are real, ``(B, prefix_len)``. ``denoise_step`` needs these alongside the
+            KV, which is why the two travel together.
+        prefix_len (`int`):
+            Number of prefix positions, padding included.
     """
 
     past_key_values: Any
@@ -63,7 +66,7 @@ class SmolVLAPrefix:
 
 
 class SmolVLAKVReuseAdapter:
-    """Implement :class:`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter` for ``SmolVLAPolicy``."""
+    """Implement [`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter`] for ``SmolVLAPolicy``."""
 
     state_in_prefix = True
     """``state_proj`` turns the state into the last prefix token, inside the KV every denoising
@@ -71,14 +74,15 @@ class SmolVLAKVReuseAdapter:
     vision tokens, rebuild the prefix — is therefore the common case on a moving robot."""
 
     image_level_scale = 127.5
-    """``prepare_images`` ends with ``img * 2.0 - 1.0``, so :attr:`Observation.images` are in
+    """``prepare_images`` ends with ``img * 2.0 - 1.0``, so [`Observation.images`] are in
     ``[-1, 1]`` and one uint8 level of change arrives as ``2 / 255``."""
 
     def __init__(self, policy: Any) -> None:
         """Bind the adapter to a loaded SmolVLA policy.
 
         Args:
-            policy: A ``SmolVLAPolicy`` instance.
+            policy (`Any`):
+                A ``SmolVLAPolicy`` instance.
 
         Raises:
             NotImplementedError: If real-time chunking is enabled, since a chunk then depends on
@@ -147,7 +151,7 @@ class SmolVLAKVReuseAdapter:
         """The device the policy lives on right now.
 
         Resolved per call rather than captured at construction, because
-        :meth:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy.to` moves the policy
+        [`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy.to`] moves the policy
         after the adapter exists.
         """
         return next(self.policy.parameters()).device
@@ -156,7 +160,7 @@ class SmolVLAKVReuseAdapter:
         """Return the camera names in prefix order.
 
         Returns:
-            The order resolved against the first real batch. Before that, the static guess from
+            `list[str]`: The order resolved against the first real batch. Before that, the static guess from
             the config, with the placeholder cameras last.
         """
         if self._order is not None:
@@ -169,10 +173,11 @@ class SmolVLAKVReuseAdapter:
         """Split a SmolVLA batch, running the policy's own image and state preprocessing.
 
         Args:
-            batch: A batch as ``SmolVLAPolicy.predict_action_chunk`` would receive it.
+            batch (`dict`):
+                A batch as ``SmolVLAPolicy.predict_action_chunk`` would receive it.
 
         Returns:
-            The split observation.
+            `Observation`: The split observation.
         """
         from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
 
@@ -200,11 +205,12 @@ class SmolVLAKVReuseAdapter:
         """Run every camera through the vision tower, one call per camera as ``embed_prefix`` does.
 
         Args:
-            obs: The observation.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            Vision tokens per camera, unscaled: the ``sqrt(width)`` factor ``embed_prefix`` applies
-            is applied when the prefix is assembled.
+            `dict[str, Tensor]`: Vision tokens per camera, unscaled: the ``sqrt(width)`` factor
+            ``embed_prefix`` applies is applied when the prefix is assembled.
         """
         views = {camera: self.vlm_with_expert.embed_image(obs.images[camera]) for camera in self.cameras()}
         self._check_token_counts(views)
@@ -220,11 +226,13 @@ class SmolVLAKVReuseAdapter:
         from the cumulative pad mask, and a cache fill through every VLM layer.
 
         Args:
-            views: Vision tokens per camera.
-            obs: The observation.
+            views (`dict[str, Tensor]`):
+                Vision tokens per camera.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            The prefix.
+            `SmolVLAPrefix`: The prefix.
         """
         from lerobot.policies.common.vla_utils import make_att_2d_masks
 
@@ -252,10 +260,11 @@ class SmolVLAKVReuseAdapter:
         """Draw the denoising loop's starting sample the way ``sample_actions`` does.
 
         Args:
-            obs: The observation.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            Noise shaped ``(B, chunk_size, max_action_dim)`` on the policy's device.
+            `Tensor`: Noise shaped ``(B, chunk_size, max_action_dim)`` on the policy's device.
         """
         config = self.policy.config
         batch_size = obs.meta["tokens"].shape[0]
@@ -267,13 +276,15 @@ class SmolVLAKVReuseAdapter:
         """Run the denoising loop over a prefix, exactly as ``sample_actions`` runs it.
 
         Args:
-            prefix: The prefix, possibly built on an earlier call.
-            obs: The observation. Unused: SmolVLA's action expert reads state and text through
-                the prefix only.
-            noise: Starting sample of the denoising loop, or ``None`` to draw fresh noise.
+            prefix (`SmolVLAPrefix`):
+                The prefix, possibly built on an earlier call.
+            obs (`Observation`):
+                The observation. Unused: SmolVLA's action expert reads state and text through the prefix only.
+            noise (`Tensor | None`):
+                Starting sample of the denoising loop, or ``None`` to draw fresh noise.
 
         Returns:
-            The action chunk, ``(B, chunk_size, action_dim)``.
+            `Tensor`: The action chunk, ``(B, chunk_size, action_dim)``.
         """
         from lerobot.policies.common.flow_matching import euler_integrate
 
@@ -307,11 +318,13 @@ class SmolVLAKVReuseAdapter:
         """Run the unmodified policy call on the untouched batch.
 
         Args:
-            obs: The observation.
-            noise: Starting sample of the denoising loop, or ``None`` to draw fresh noise.
+            obs (`Observation`):
+                The observation.
+            noise (`Tensor | None`):
+                Starting sample of the denoising loop, or ``None`` to draw fresh noise.
 
         Returns:
-            The action chunk, ``(B, chunk_size, action_dim)``.
+            `Tensor`: The action chunk, ``(B, chunk_size, action_dim)``.
         """
         return self.policy.predict_action_chunk(obs.raw, noise=noise)
 
@@ -323,10 +336,11 @@ class SmolVLAKVReuseAdapter:
         loud failure beats silent corruption.
 
         Args:
-            batch: The batch.
+            batch (`dict`):
+                The batch.
 
         Returns:
-            The camera order.
+            `list[str]`: The camera order.
 
         Raises:
             ValueError: If the batch carries no image features, or if the set of present cameras
@@ -365,12 +379,15 @@ class SmolVLAKVReuseAdapter:
         equality, and a state rounded on the way in could reuse a prefix built for another one.
 
         Args:
-            tokens: Language token ids, ``(B, num_tokens)``.
-            language_mask: Their attention mask, ``(B, num_tokens)``.
-            state: The padded state, ``(B, max_state_dim)``.
+            tokens (`Tensor`):
+                Language token ids, ``(B, num_tokens)``.
+            language_mask (`Tensor`):
+                Their attention mask, ``(B, num_tokens)``.
+            state (`Tensor`):
+                The padded state, ``(B, max_state_dim)``.
 
         Returns:
-            One float64 tensor, ``(B, 2 * num_tokens + max_state_dim)``.
+            `Tensor`: One float64 tensor, ``(B, 2 * num_tokens + max_state_dim)``.
         """
         return torch.cat(
             [tokens.to(torch.float64), language_mask.to(torch.float64), state.to(torch.float64)], dim=1
@@ -381,15 +398,17 @@ class SmolVLAKVReuseAdapter:
         """Return the task identity per batch element.
 
         SmolVLA's processor pipeline leaves ``batch["task"]`` as the instruction itself, so the
-        string is the identity. A task change is also visible in :meth:`_prefix_ids` through the
+        string is the identity. A task change is also visible in [`_prefix_ids`] through the
         tokens, so reuse of a whole prefix under a stale task is not reachable either way.
 
         Args:
-            batch: The batch.
-            batch_size: Number of elements, for the case where no task is present.
+            batch (`dict`):
+                The batch.
+            batch_size (`int`):
+                Number of elements, for the case where no task is present.
 
         Returns:
-            One identity string per element.
+            `tuple[str, ...]`: One identity string per element.
         """
         task = batch.get("task")
         if task is None:
@@ -405,12 +424,14 @@ class SmolVLAKVReuseAdapter:
         ``prefix_length`` when one is configured.
 
         Args:
-            views: Vision tokens per camera.
-            obs: The observation.
+            views (`dict[str, Tensor]`):
+                Vision tokens per camera.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            ``(embeddings, pad_masks, att_masks)``, shaped ``(B, prefix_len, width)``,
-            ``(B, prefix_len)`` and ``(B, prefix_len)``.
+            `tuple[Tensor, Tensor, Tensor]`: ``(embeddings, pad_masks, att_masks)``, shaped
+            ``(B, prefix_len, width)``, ``(B, prefix_len)`` and ``(B, prefix_len)``.
         """
         from lerobot.policies.smolvla.modeling_smolvla import pad_tensor
 
@@ -462,7 +483,8 @@ class SmolVLAKVReuseAdapter:
         """Check that every camera contributes the number of prefix tokens the cache was laid out for.
 
         Args:
-            views: Vision tokens per camera.
+            views (`dict[str, Tensor]`):
+                Vision tokens per camera.
 
         Raises:
             ValueError: If a camera's token count differs from the expected one. Reusing tokens of

@@ -33,12 +33,14 @@ import torch
 class ViewEntry:
     """What is remembered about one camera between calls.
 
-    Attributes:
-        image: The frame ``tokens`` were computed from, ``(B, C, H, W)``, in model space. This is
-            the comparison reference and is deliberately **not** re-based to the most recent frame
-            seen: see :meth:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy.reset`.
-        tokens: Vision features for ``image``. They depend on that image alone, which is what
-            makes them exactly reusable whenever the image is unchanged.
+    Args:
+        image (`torch.Tensor`):
+            The frame ``tokens`` were computed from, ``(B, C, H, W)``, in model space. This is the comparison
+            reference and is deliberately **not** re-based to the most recent frame seen: see
+            [`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy.reset`].
+        tokens (`torch.Tensor`):
+            Vision features for ``image``. They depend on that image alone, which is what makes them exactly
+            reusable whenever the image is unchanged.
     """
 
     image: torch.Tensor
@@ -56,10 +58,11 @@ class ReuseCache:
         """Return the cached entry for one camera, or ``None`` if there is none.
 
         Args:
-            camera: Feature name of the camera.
+            camera (`str`):
+                Feature name of the camera.
 
         Returns:
-            The entry, or ``None``.
+            `ViewEntry | None`: The entry, or ``None``.
         """
         return self._views.get(camera)
 
@@ -67,8 +70,10 @@ class ReuseCache:
         """Replace the cached entry for one camera.
 
         Args:
-            camera: Feature name of the camera.
-            entry: The new entry.
+            camera (`str`):
+                Feature name of the camera.
+            entry (`ViewEntry`):
+                The new entry.
         """
         self._views[camera] = entry
 
@@ -76,7 +81,7 @@ class ReuseCache:
         """Return the live prefix KV, or ``None`` on a cold cache.
 
         Returns:
-            The prefix KV in the adapter's own layout, or ``None``.
+            `Any`: The prefix KV in the adapter's own layout, or ``None``.
         """
         return self._prefix
 
@@ -84,7 +89,8 @@ class ReuseCache:
         """Publish a freshly built prefix KV, retiring the previous one.
 
         Args:
-            kv: The prefix key/value cache, in whatever layout the adapter uses.
+            kv (`Any`):
+                The prefix key/value cache, in whatever layout the adapter uses.
         """
         self._prefix = kv
 

@@ -18,5 +18,5 @@
 
 Each module here is imported only when its policy type is wrapped, so a policy's optional
 dependencies stay optional. See ``_BUILTIN_ADAPTERS`` in
-:mod:`lerobot.inference.kv_reuse.adapter`.
+[`lerobot.inference.kv_reuse.adapter`].
 """

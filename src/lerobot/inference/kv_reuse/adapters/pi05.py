@@ -50,10 +50,11 @@ def _task_identity(prompt: object) -> str:
     """Return the task-identifying part of a pi0.5 prompt, with any trailing state block removed.
 
     Args:
-        prompt: The prompt, as the processor pipeline left it in ``batch["task"]``.
+        prompt (`object`):
+            The prompt, as the processor pipeline left it in ``batch["task"]``.
 
     Returns:
-        The prompt without its state block.
+        `str`: The prompt without its state block.
     """
     return _STATE_SUFFIX.sub("", str(prompt))
 
@@ -62,11 +63,14 @@ def _task_identity(prompt: object) -> str:
 class PI05Prefix:
     """The pi0.5 prefix, as the reuse cache stores it.
 
-    Attributes:
-        past_key_values: The prefix key/value cache.
-        pad_masks: Which prefix positions are real, ``(B, prefix_len)``. The action head needs
-            these alongside the KV, which is why the two travel together.
-        prefix_len: Number of prefix positions, padding included.
+    Args:
+        past_key_values (`Any`):
+            The prefix key/value cache.
+        pad_masks (`Tensor`):
+            Which prefix positions are real, ``(B, prefix_len)``. The action head needs these alongside the
+            KV, which is why the two travel together.
+        prefix_len (`int`):
+            Number of prefix positions, padding included.
     """
 
     past_key_values: Any
@@ -75,7 +79,7 @@ class PI05Prefix:
 
 
 class PI05KVReuseAdapter:
-    """Implement :class:`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter` for ``PI05Policy``."""
+    """Implement [`~lerobot.inference.kv_reuse.adapter.KVReuseAdapter`] for ``PI05Policy``."""
 
     state_in_prefix = True
     """The discretised state is formatted into the prompt string, so it sits inside the fully
@@ -84,7 +88,7 @@ class PI05KVReuseAdapter:
     than ``L0``."""
 
     image_level_scale = 127.5
-    """``_preprocess_images`` ends with ``img * 2.0 - 1.0``, so :attr:`Observation.images` are in
+    """``_preprocess_images`` ends with ``img * 2.0 - 1.0``, so [`Observation.images`] are in
     ``[-1, 1]`` and one uint8 level of change arrives as ``2 / 255``. Using ``255`` instead would
     double every measured delta and so halve the effective ``tau``."""
 
@@ -92,7 +96,8 @@ class PI05KVReuseAdapter:
         """Bind the adapter to a loaded pi0.5 policy.
 
         Args:
-            policy: A ``PI05Policy`` instance.
+            policy (`Any`):
+                A ``PI05Policy`` instance.
 
         Raises:
             NotImplementedError: If the checkpoint keeps an observation history, or if real-time
@@ -139,7 +144,7 @@ class PI05KVReuseAdapter:
         """The device the policy lives on right now.
 
         Resolved per call rather than captured at construction, because
-        :meth:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy.to` moves the policy
+        [`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy.to`] moves the policy
         after the adapter exists.
         """
         return next(self.policy.parameters()).device
@@ -148,7 +153,7 @@ class PI05KVReuseAdapter:
         """Return the camera names in prefix order.
 
         Returns:
-            The order resolved against the first real batch. Before that, the static guess from
+            `list[str]`: The order resolved against the first real batch. Before that, the static guess from
             the config, with the placeholder cameras last.
         """
         if self._order is not None:
@@ -161,10 +166,11 @@ class PI05KVReuseAdapter:
         """Split a pi0.5 batch, running the policy's own image preprocessing.
 
         Args:
-            batch: A batch as ``PI05Policy.predict_action_chunk`` would receive it.
+            batch (`dict`):
+                A batch as ``PI05Policy.predict_action_chunk`` would receive it.
 
         Returns:
-            The split observation.
+            `Observation`: The split observation.
         """
         from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
 
@@ -190,10 +196,11 @@ class PI05KVReuseAdapter:
         """Run every camera through the model's own batched vision path.
 
         Args:
-            obs: The observation.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            Vision tokens per camera.
+            `dict[str, Tensor]`: Vision tokens per camera.
         """
         order = self.cameras()
         images = [obs.images[camera] for camera in order]
@@ -211,11 +218,13 @@ class PI05KVReuseAdapter:
         fully bidirectional prefix, ``position_ids`` from the cumulative pad mask, eager attention.
 
         Args:
-            views: Vision tokens per camera.
-            obs: The observation.
+            views (`dict[str, Tensor]`):
+                Vision tokens per camera.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            The prefix.
+            `PI05Prefix`: The prefix.
         """
         from lerobot.policies.common.vla_utils import make_att_2d_masks
 
@@ -250,10 +259,11 @@ class PI05KVReuseAdapter:
         """Draw the denoising loop's starting sample the way ``sample_actions`` does.
 
         Args:
-            obs: The observation.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            Noise shaped ``(B, chunk_size, max_action_dim)`` on the policy's device.
+            `Tensor`: Noise shaped ``(B, chunk_size, max_action_dim)`` on the policy's device.
         """
         config = self.policy.config
         batch_size = obs.meta["tokens"].shape[0]
@@ -265,13 +275,15 @@ class PI05KVReuseAdapter:
         """Run the denoising loop over a prefix, exactly as ``sample_actions`` runs it.
 
         Args:
-            prefix: The prefix, possibly built on an earlier call.
-            obs: The observation. Unused: pi0.5's action expert reads state and text through the
-                prefix only.
-            noise: Starting sample of the denoising loop, or ``None`` to draw fresh noise.
+            prefix (`PI05Prefix`):
+                The prefix, possibly built on an earlier call.
+            obs (`Observation`):
+                The observation. Unused: pi0.5's action expert reads state and text through the prefix only.
+            noise (`Tensor | None`):
+                Starting sample of the denoising loop, or ``None`` to draw fresh noise.
 
         Returns:
-            The action chunk, ``(B, chunk_size, action_dim)``.
+            `Tensor`: The action chunk, ``(B, chunk_size, action_dim)``.
 
         Note:
             ``denoise_step`` clones the key/value cache on every step, so replaying a cached
@@ -311,11 +323,13 @@ class PI05KVReuseAdapter:
         """Run the unmodified policy call on the untouched batch.
 
         Args:
-            obs: The observation.
-            noise: Starting sample of the denoising loop, or ``None`` to draw fresh noise.
+            obs (`Observation`):
+                The observation.
+            noise (`Tensor | None`):
+                Starting sample of the denoising loop, or ``None`` to draw fresh noise.
 
         Returns:
-            The action chunk, ``(B, chunk_size, action_dim)``.
+            `Tensor`: The action chunk, ``(B, chunk_size, action_dim)``.
         """
         return self.policy.predict_action_chunk(obs.raw, noise=noise)
 
@@ -327,10 +341,11 @@ class PI05KVReuseAdapter:
         loud failure beats silent corruption.
 
         Args:
-            batch: The batch.
+            batch (`dict`):
+                The batch.
 
         Returns:
-            The camera order.
+            `list[str]`: The camera order.
 
         Raises:
             ValueError: If the batch carries no image features, or if the set of present cameras
@@ -362,14 +377,16 @@ class PI05KVReuseAdapter:
 
         For pi0.5 that is the language tokens *and* their mask, because the discretised state is
         inside the prompt string. It is therefore a superset signal — a task-text change lands
-        here too — which is what lets :meth:`_task_ids` stay a cheap string compare.
+        here too — which is what lets [`_task_ids`] stay a cheap string compare.
 
         Args:
-            tokens: Language token ids, ``(B, num_tokens)``.
-            language_mask: Their attention mask, ``(B, num_tokens)``.
+            tokens (`Tensor`):
+                Language token ids, ``(B, num_tokens)``.
+            language_mask (`Tensor`):
+                Their attention mask, ``(B, num_tokens)``.
 
         Returns:
-            One integer tensor, ``(B, 2 * num_tokens)``.
+            `Tensor`: One integer tensor, ``(B, 2 * num_tokens)``.
         """
         return torch.cat([tokens.to(torch.int64), language_mask.to(torch.int64)], dim=1)
 
@@ -385,17 +402,19 @@ class PI05KVReuseAdapter:
         reuse, and a slower policy than the one being wrapped.
 
         Args:
-            batch: The batch.
-            batch_size: Number of elements, for the case where no task is present.
+            batch (`dict`):
+                The batch.
+            batch_size (`int`):
+                Number of elements, for the case where no task is present.
 
         Returns:
-            One identity string per element.
+            `tuple[str, ...]`: One identity string per element.
 
         Note:
             Correctness does not rest on this parse. If the prompt format drifts and the strip
             stops matching, every call looks like a task change and recomputes in full — slow,
             never wrong. Conversely a task change that slipped through here is still caught by
-            :meth:`_prefix_ids`, which carries the tokenised prompt, so reuse of a whole prefix
+            [`_prefix_ids`], which carries the tokenised prompt, so reuse of a whole prefix
             under a stale task is not reachable.
         """
         task = batch.get("task")
@@ -409,11 +428,13 @@ class PI05KVReuseAdapter:
         """Concatenate vision tokens and language embeddings into prefix inputs.
 
         Args:
-            views: Vision tokens per camera.
-            obs: The observation.
+            views (`dict[str, Tensor]`):
+                Vision tokens per camera.
+            obs (`Observation`):
+                The observation.
 
         Returns:
-            ``(embeddings, pad_masks)``, shaped ``(B, prefix_len, width)`` and
+            `tuple[Tensor, Tensor]`: ``(embeddings, pad_masks)``, shaped ``(B, prefix_len, width)`` and
             ``(B, prefix_len)``.
         """
         embeddings: list[Tensor] = []
@@ -437,7 +458,8 @@ class PI05KVReuseAdapter:
         """Check that every camera contributes the number of prefix tokens the config implies.
 
         Args:
-            views: Vision tokens per camera.
+            views (`dict[str, Tensor]`):
+                Vision tokens per camera.
 
         Raises:
             ValueError: If a camera's token count differs from the config's. Reusing tokens of one

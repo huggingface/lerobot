@@ -64,12 +64,14 @@ def _to_levels(img: torch.Tensor, level_scale: float) -> torch.Tensor:
     encoding, and a uint8 image does not have one.
 
     Args:
-        img: Image of any shape, uint8 or float.
-        level_scale: Multiplier taking the float encoding into uint8 levels.
+        img (`torch.Tensor`):
+            Image of any shape, uint8 or float.
+        level_scale (`float`):
+            Multiplier taking the float encoding into uint8 levels.
 
     Returns:
-        A float32 tensor of the same shape. For a ``[-1, 1]`` input this is offset (``-1`` maps to
-        ``-127.5``, not ``0``), which does not matter: only differences are read from it.
+        `torch.Tensor`: A float32 tensor of the same shape. For a ``[-1, 1]`` input this is offset (``-1``
+        maps to ``-127.5``, not ``0``), which does not matter: only differences are read from it.
     """
     if img.dtype == torch.uint8:
         return img.to(torch.float32)
@@ -85,15 +87,19 @@ def patch_delta(
     """Compute the mean absolute difference per patch, in uint8 levels.
 
     Args:
-        prev: Reference image, ``(C, H, W)``, uint8 or float scaled by ``level_scale``.
-        cur: Current image, same shape and dtype as ``prev``.
-        patch: Side of the pooling window, in pixels.
-        level_scale: Multiplier taking the float encoding into uint8 levels.
+        prev (`torch.Tensor`):
+            Reference image, ``(C, H, W)``, uint8 or float scaled by ``level_scale``.
+        cur (`torch.Tensor`):
+            Current image, same shape and dtype as ``prev``.
+        patch (`int`):
+            Side of the pooling window, in pixels.
+        level_scale (`float`, *optional*, defaults to 255.0):
+            Multiplier taking the float encoding into uint8 levels.
 
     Returns:
-        A ``(ceil(H / patch), ceil(W / patch))`` float32 tensor. ``ceil_mode=True`` keeps a ragged
-        edge strip, when ``H`` or ``W`` is not a multiple of ``patch``, in its own partial patch
-        rather than dropping those pixels: a change there still has to be detected.
+        `torch.Tensor`: A ``(ceil(H / patch), ceil(W / patch))`` float32 tensor. ``ceil_mode=True`` keeps a
+        ragged edge strip, when ``H`` or ``W`` is not a multiple of ``patch``, in its own partial patch rather
+        than dropping those pixels: a change there still has to be detected.
 
     Note:
         The statistic is a patch *mean*, so it shrinks with patch area (as
@@ -120,18 +126,24 @@ def check_camera(
     """Decide whether one camera's image is reusable.
 
     Args:
-        prev_img: The frame the cached vision tokens were computed from, ``(C, H, W)``, or
-            ``None`` when nothing is cached for this camera.
-        cur_img: This call's frame, ``(C, H, W)``.
-        mode: A :data:`~lerobot.inference.kv_reuse.configuration_kv_reuse.KVReuseMode`.
-        tau: Threshold in uint8 levels. Only read in ``"strict"`` mode.
-        patch: Side of the pooling window, in pixels.
-        level_scale: Multiplier taking ``cur_img``'s encoding into uint8 levels.
+        prev_img (`torch.Tensor | None`):
+            The frame the cached vision tokens were computed from, ``(C, H, W)``, or ``None`` when nothing is
+            cached for this camera.
+        cur_img (`torch.Tensor`):
+            This call's frame, ``(C, H, W)``.
+        mode (`str`):
+            A [`~lerobot.inference.kv_reuse.configuration_kv_reuse.KVReuseMode`].
+        tau (`float`):
+            Threshold in uint8 levels. Only read in ``"strict"`` mode.
+        patch (`int`):
+            Side of the pooling window, in pixels.
+        level_scale (`float`, *optional*, defaults to 255.0):
+            Multiplier taking ``cur_img``'s encoding into uint8 levels.
 
     Returns:
-        ``(decision, delta_map)``, where ``delta_map`` is :func:`patch_delta`'s output, or ``None``
-        when it was not computed. An exact hit therefore stays cheap, and a caller that wants to
-        report how far a camera moved gets the map it already paid for.
+        `tuple[CameraDecision, torch.Tensor | None]`: ``(decision, delta_map)``, where ``delta_map`` is
+        [`patch_delta`]'s output, or ``None`` when it was not computed. An exact hit therefore stays
+        cheap, and a caller that wants to report how far a camera moved gets the map it already paid for.
 
     Note:
         A resolution or camera-set change is a change, never a shape-mismatched reuse:

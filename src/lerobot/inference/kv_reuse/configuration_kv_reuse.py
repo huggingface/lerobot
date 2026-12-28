@@ -31,7 +31,7 @@ KVReuseMode = Literal["off", "exact", "strict"]
     Reuse only on a byte-identical image. Produces bit-identical actions.
 ``strict``
     Also reuse when every patch of the image moved by at most ``tau`` uint8 levels. Approximate;
-    see :class:`KVReuseConfig.strict_tau`. At the default ``tau`` of ``0`` this reduces to
+    see [`KVReuseConfig.strict_tau`]. At the default ``tau`` of ``0`` this reduces to
     ``exact``, for a little more work, so it is worth selecting only alongside a calibrated
     ``tau``.
 """
@@ -39,39 +39,41 @@ KVReuseMode = Literal["off", "exact", "strict"]
 
 @dataclass(frozen=True)
 class KVReuseConfig:
-    """Settings for :class:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy`.
+    """Settings for [`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReusePolicy`].
 
     Frozen, because a run's reuse settings must not drift mid-episode: the cached features were
     computed under the settings in force when they were admitted.
 
-    Attributes:
-        reuse_mode: See :data:`KVReuseMode`. Defaults to ``"exact"``, so the default
-            configuration never approximates: it reuses a camera's features only when the tensor
-            they were computed from is unchanged. Opting into ``"strict"`` is opting into a
+    Args:
+        reuse_mode (`KVReuseMode`, *optional*, defaults to `"exact"`):
+            See [`KVReuseMode`]. The default never approximates: it reuses a camera's features only when
+            the tensor they were computed from is unchanged. Opting into ``"strict"`` is opting into a
             calibrated tolerance.
-        strict_tau: Per-camera reuse threshold, in **uint8 levels**, keyed by the camera's
-            feature name. Only read in ``"strict"`` mode.
-        strict_tau_default: Threshold for cameras absent from ``strict_tau``. ``tau`` must be at
-            most the camera's own noise floor, or the gate stops bounding anything: a camera
-            drifting by just under ``tau`` on every call would be reused forever while its true
-            deviation from the cached features grew without bound. On a lossless source the floor
-            is ``0`` and ``"exact"`` already admits everything ``"strict"`` could; on a compressed
-            source it is not what :func:`~lerobot.inference.kv_reuse.frame_check.patch_delta`
-            returns over a stationary scene, since block refresh and exposure drift are spatially
-            correlated and survive a patch mean. ``docs/source/kv_reuse.mdx`` has the procedure
-            and the trap.
-        refresh_every: Force a full recompute every ``refresh_every`` calls, so no cache entry
-            can be chained indefinitely. ``0`` disables the forced refresh, which is only sound
-            in ``"exact"`` mode.
-        verify_every: Every ``verify_every``-th call, re-run the unmodified policy on the same
-            observation and the same noise and record the relative deviation in
-            :class:`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReuseStats`. ``0`` disables
-            it. This roughly triples the cost of the calls it runs on, and is how a ``tau`` is
-            justified on a new camera rather than assumed.
-        patch_size: Side of the block the ``"strict"`` check averages over, in pixels. A patch
-            mean rather than a per-pixel max, because a single hot pixel is sensor noise while a
-            moved object dirties a whole block. The statistic shrinks with patch area, so a
-            ``tau`` is only meaningful alongside the ``patch_size`` it was measured at.
+        strict_tau (`dict[str, float]`, *optional*):
+            Per-camera reuse threshold, in **uint8 levels**, keyed by the camera's feature name. Only read in
+            ``"strict"`` mode.
+        strict_tau_default (`float`, *optional*, defaults to 0.0):
+            Threshold for cameras absent from ``strict_tau``. ``tau`` must be at most the camera's own noise
+            floor, or the gate stops bounding anything: a camera drifting by just under ``tau`` on every call
+            would be reused forever while its true deviation from the cached features grew without bound. On a
+            lossless source the floor is ``0`` and ``"exact"`` already admits everything ``"strict"`` could;
+            on a compressed source it is not what [`~lerobot.inference.kv_reuse.frame_check.patch_delta`]
+            returns over a stationary scene, since block refresh and exposure drift are spatially correlated
+            and survive a patch mean. ``docs/source/kv_reuse.mdx`` has the procedure and the trap.
+        refresh_every (`int`, *optional*, defaults to 10):
+            Force a full recompute every ``refresh_every`` calls, so no cache entry can be chained
+            indefinitely. ``0`` disables the forced refresh, which is only sound in ``"exact"`` mode.
+        verify_every (`int`, *optional*, defaults to 0):
+            Every ``verify_every``-th call, re-run the unmodified policy on the same observation and the same
+            noise and record the relative deviation in
+            [`~lerobot.inference.kv_reuse.modeling_kv_reuse.KVReuseStats`]. ``0`` disables it. This
+            roughly triples the cost of the calls it runs on, and is how a ``tau`` is justified on a new
+            camera rather than assumed.
+        patch_size (`int`, *optional*, defaults to 14):
+            Side of the block the ``"strict"`` check averages over, in pixels. A patch mean rather than a
+            per-pixel max, because a single hot pixel is sensor noise while a moved object dirties a whole
+            block. The statistic shrinks with patch area, so a ``tau`` is only meaningful alongside the
+            ``patch_size`` it was measured at.
     """
 
     reuse_mode: KVReuseMode = "exact"
@@ -87,7 +89,7 @@ class KVReuseConfig:
         """Reject settings that would silently produce meaningless reuse.
 
         Raises:
-            ValueError: If ``reuse_mode`` is not a :data:`KVReuseMode`, if ``patch_size`` is not
+            ValueError: If ``reuse_mode`` is not a [`KVReuseMode`], if ``patch_size`` is not
                 positive, if ``refresh_every`` or ``verify_every`` is negative, or if any
                 threshold is negative.
         """
@@ -109,10 +111,11 @@ class KVReuseConfig:
         """Return the ``"strict"`` threshold for one camera, in uint8 levels.
 
         Args:
-            camera: Feature name of the camera.
+            camera (`str`):
+                Feature name of the camera.
 
         Returns:
-            ``strict_tau[camera]`` when present, else ``strict_tau_default``.
+            `float`: ``strict_tau[camera]`` when present, else ``strict_tau_default``.
         """
         return self.strict_tau.get(camera, self.strict_tau_default)
 
