@@ -1300,7 +1300,7 @@ class FastWAM(torch.nn.Module):
         if self.proprio_dim is None or proprio.shape[1] != self.proprio_dim:
             raise ValueError(f"`proprio` last dim must be {self.proprio_dim}, got {proprio.shape[1]}")
         proprio_token = self.proprio_encoder(
-            proprio.to(device=self.device, dtype=context.dtype).unsqueeze(1)
+            proprio.to(device=self.device, dtype=self.proprio_encoder.weight.dtype).unsqueeze(1)
         ).to(dtype=context.dtype)  # [B, 1, D]
         proprio_mask = torch.ones((context_mask.shape[0], 1), dtype=torch.bool, device=context_mask.device)
         return (
