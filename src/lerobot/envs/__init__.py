@@ -22,26 +22,49 @@ from .configs import (
     AlohaEnvConfig,
     EnvClientConfig,
     EnvConfig,
+    G1EndEffector,
     HILSerlRobotEnvConfig,
     HubEnvConfig,
     PushtEnvConfig,
+    UnitreeG1MujocoEnvConfig,
 )
-from .factory import make_env, make_env_config, make_env_pre_post_processors, make_task_env
-from .utils import check_env_attributes_and_types, close_envs, env_to_policy_features, preprocess_observation
+from .factory import (
+    descriptor_features,
+    make_env,
+    make_env_config,
+    make_env_pre_post_processors,
+    make_task_env,
+)
+from .utils import (
+    check_env_attributes_and_types,
+    close_envs,
+    env_to_policy_features,
+    prepare_canonical_observation,
+    preprocess_observation,
+    validate_checkpoint,
+)
+
+# TODO: rename configs.RewardClassifierConfig so it is not homonymic with
+# rewards.classifier.configuration_classifier.RewardClassifierConfig.
 
 __all__ = [
     "AlohaEnvConfig",
     "EnvClientConfig",
     "EnvConfig",
+    "G1EndEffector",
     "HILSerlRobotEnvConfig",
     "HubEnvConfig",
     "PushtEnvConfig",
+    "UnitreeG1MujocoEnvConfig",
     "check_env_attributes_and_types",
     "close_envs",
+    "descriptor_features",
     "env_to_policy_features",
     "make_env",
     "make_env_config",
     "make_env_pre_post_processors",
     "make_task_env",
+    "prepare_canonical_observation",
     "preprocess_observation",
+    "validate_checkpoint",
 ]

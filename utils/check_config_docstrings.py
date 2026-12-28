@@ -56,7 +56,6 @@ OBJECTS_TO_IGNORE: set[str] = {
     "LeKiwiConfig",
     "OmxFollowerConfig",
     "OpenArmFollowerConfig",
-    "Reachy2RobotConfig",
     "RebotB601FollowerRobotConfig",
     "SOFollowerRobotConfig",
 }

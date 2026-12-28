@@ -108,7 +108,9 @@ class EO1Policy(PreTrainedPolicy):
         state = self.prepare_state(batch[OBS_STATE])
         actions = self.prepare_action(batch[ACTION])
         model_inputs = self._get_model_inputs(batch, {OBS_STATE, ACTION})
-        outputs = self.model(states=state, action=actions, **model_inputs)
+        outputs = self.model(
+            states=state, action=actions, action_is_pad=batch.get("pad.time.action"), **model_inputs
+        )
         loss = None
         if outputs.flow_loss is not None:
             loss = self.config.flow_loss_weight * outputs.flow_loss

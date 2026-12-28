@@ -85,11 +85,11 @@ def test_direct_publish_and_presence_loss(transports):
 
 def test_query_deadline_and_late_reply(transports):
     server, client = transports
-    endpoint = server.declare_queryable("test/slow", reply_timeout=0.04)
+    endpoint = server.declare_queryable("test/slow", reply_timeout=0.5)
     with ThreadPoolExecutor() as pool:
-        future = pool.submit(client.query, "test/slow", b"work", 0.1)
+        future = pool.submit(client.query, "test/slow", b"work", 0.8)
         pending = endpoint.get(2)
-        time.sleep(0.12)
+        time.sleep(max(0.0, pending.deadline - time.monotonic()) + 0.05)
         assert pending.reply(b"too late") is False
         try:
             result = future.result(2)

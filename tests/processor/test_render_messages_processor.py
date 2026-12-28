@@ -337,7 +337,7 @@ def test_training_filter_keeps_boolean_padding_masks_aligned() -> None:
     transition = create_transition(
         action=torch.tensor([[1.0], [2.0], [3.0]]),
         complementary_data={
-            "action_is_pad": padding,
+            "pad.time.action": padding,
             "language_persistent": [
                 [],
                 [],
@@ -351,11 +351,11 @@ def test_training_filter_keeps_boolean_padding_masks_aligned() -> None:
     output = RenderTrainingMessagesStep(recipe)(transition)
 
     torch.testing.assert_close(output[TransitionKey.ACTION], torch.tensor([[3.0]]))
-    torch.testing.assert_close(output[TransitionKey.COMPLEMENTARY_DATA]["action_is_pad"], padding[2:3])
+    torch.testing.assert_close(output[TransitionKey.COMPLEMENTARY_DATA]["pad.time.action"], padding[2:3])
     assert output[TransitionKey.COMPLEMENTARY_DATA]["messages_rendered"] == [
         [{"role": "assistant", "content": "keep me"}]
     ]
-    assert transition[TransitionKey.COMPLEMENTARY_DATA]["action_is_pad"] is padding
+    assert transition[TransitionKey.COMPLEMENTARY_DATA]["pad.time.action"] is padding
 
 
 def _task_aug_transition(index: int, rephrasings: list[str]) -> dict:

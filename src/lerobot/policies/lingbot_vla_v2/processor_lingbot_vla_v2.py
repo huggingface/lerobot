@@ -32,6 +32,7 @@ from lerobot.configs import FeatureType, PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import TransitionKey
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
+    ObservationProcessorStep,
     PolicyAction,
     PolicyActionProcessorStep,
     PolicyProcessorPipeline,
@@ -197,7 +198,7 @@ class LingbotVLAV2InverseSlotMappingProcessorStep(PolicyActionProcessorStep):
 
 @dataclass
 @ProcessorStepRegistry.register(name=IMAGE_STEP)
-class LingbotVLAV2ImageProcessorStep(ProcessorStep):
+class LingbotVLAV2ImageProcessorStep(ObservationProcessorStep):
     """Run the standard Qwen3-VL image processor over the canonical cameras.
 
     Each camera is resized to ``resize_imgs_with_padding`` and scaled to [0, 255],
@@ -233,9 +234,8 @@ class LingbotVLAV2ImageProcessorStep(ProcessorStep):
             code_revision=revision,
         )
 
-    def __call__(self, transition):
-        transition = transition.copy()
-        new_obs = dict(transition[TransitionKey.OBSERVATION])
+    def observation(self, observation: dict[str, Any]) -> dict[str, Any]:
+        new_obs = observation
 
         keys = [f"{OBS_IMAGES}.{cam}" for cam in self.cameras]
         present = [key for key in keys if key in new_obs]
@@ -266,8 +266,7 @@ class LingbotVLAV2ImageProcessorStep(ProcessorStep):
         new_obs["images"] = torch.stack(images, dim=1)
         new_obs["img_masks"] = torch.tensor([key in index for key in keys]).expand(batch_size, -1)
         new_obs["image_grid_thw"] = torch.stack(grids, dim=1)
-        transition[TransitionKey.OBSERVATION] = new_obs
-        return transition
+        return new_obs
 
     def get_config(self) -> dict[str, Any]:
         return {

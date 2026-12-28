@@ -34,6 +34,8 @@ OBS_LANGUAGE_SUBTASK = OBS_STR + ".subtask"
 OBS_LANGUAGE_SUBTASK_TOKENS = OBS_LANGUAGE_SUBTASK + ".tokens"
 OBS_LANGUAGE_SUBTASK_ATTENTION_MASK = OBS_LANGUAGE_SUBTASK + ".attention_mask"
 
+PAD_TIME = "pad.time"
+
 ACTION = "action"
 ACTION_PREFIX = ACTION + "."
 # Batch key of a policy's prediction (see ``PolicyOutput``), and the prefix naming what it predicts:
@@ -60,6 +62,7 @@ QUERY_TEXT = "query_text"
 # processors do not need to import the optional datasets/pyarrow stack.
 LANGUAGE_PERSISTENT: Final = "language_persistent"
 LANGUAGE_EVENTS: Final = "language_events"
+LANGUAGE_COLUMNS: Final = (LANGUAGE_PERSISTENT, LANGUAGE_EVENTS)
 MESSAGES_RENDERED = "messages_rendered"
 
 ROBOTS = "robots"

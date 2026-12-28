@@ -60,7 +60,7 @@ action = model.select_action(obs)
 robot.send_action(action)
 ```
 
-**Supported Hardware:** SO101, OpenARM, LeKiwi, Unitree G1, reBot B601, Koch, HopeJR, OMX, EarthRover, Reachy2, Gamepads, Keyboards, Phones and more.
+**Supported Hardware:** SO101, OpenARM, LeKiwi, Unitree G1, reBot B601, Koch, HopeJR, OMX, EarthRover, Gamepads, Keyboards, Phones and more.
 
 While these devices are natively integrated into the LeRobot codebase, the library is designed to be extensible. You can easily implement the Robot interface to utilize LeRobot's data collection, training, and visualization tools for your own custom robot.
 
@@ -115,6 +115,22 @@ lerobot-train \
 Similarly to the hardware, you can easily implement your own policy & leverage LeRobot's data collection, training, and visualization tools, and share your model to the HF Hub.
 
 For detailed policy setup guides, see the [Policy Documentation](https://huggingface.co/docs/lerobot/bring_your_own_policies). For GPU/RAM requirements and expected training time per policy, see the [Compute Hardware Guide](https://huggingface.co/docs/lerobot/hardware_guide).
+
+### Third-Party Policies
+
+Beyond the natively supported policies, the community maintains plugins for other policies, such as ACTSmooth, OpenVLA-OFT, TurboVLA, DiTFlow and SeGo-WAM.
+
+Plugins are auto-discovered by package name: LeRobot imports any installed package prefixed with `lerobot_policy_`. Install one and use the `type` it registers straight from the CLI:
+
+```bash
+pip install lerobot_policy_<name>
+
+lerobot-train \
+  --policy.type=<policy_name> \
+  --dataset.repo_id=${HF_USER}/my-dataset
+```
+
+Browse the full list in the [Third-Party Policies](https://huggingface.co/docs/lerobot/main/third_party_policies) documentation.
 
 ## Inference & Evaluation
 

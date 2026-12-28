@@ -61,10 +61,10 @@ def mock_hardware(arm: YamFollower, monkeypatch):
     monkeypatch.setattr(arm.controller, "_run", lambda: None)
 
 
-def mark_running(controller: mit_control.MitController):
-    """Make the controller report active, with a finished thread that stop() can join."""
-    controller._thread = threading.Thread(target=lambda: None)
-    controller._thread.start()
+def mark_running(controller: mit_control.MitController) -> None:
+    """Make the controller report active with a joinable thread stub."""
+    controller._thread = MagicMock(spec=threading.Thread)
+    controller._thread.is_alive.return_value = False
 
 
 def make_ready(arm: YamFollower):

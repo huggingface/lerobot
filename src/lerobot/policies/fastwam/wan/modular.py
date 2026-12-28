@@ -1389,15 +1389,15 @@ class FastWAM(torch.nn.Module):
                 f"`sample['action']` temporal dimension must be divisible by video transitions ({num_frames - 1}), got {action_horizon}"
             )
 
-        action_is_pad = sample.get("action_is_pad", None)
+        action_is_pad = sample.get("pad.time.action", None)
         if action_is_pad is not None:
             if action_is_pad.ndim != 2:
                 raise ValueError(
-                    f"`sample['action_is_pad']` must be 2D [B, T], got shape {tuple(action_is_pad.shape)}"
+                    f"`sample['pad.time.action']` must be 2D [B, T], got shape {tuple(action_is_pad.shape)}"
                 )
             if action_is_pad.shape[0] != batch_size or action_is_pad.shape[1] != action_horizon:
                 raise ValueError(
-                    "`sample['action_is_pad']` shape mismatch: "
+                    "`sample['pad.time.action']` shape mismatch: "
                     f"got {tuple(action_is_pad.shape)} vs expected ({batch_size}, {action_horizon})"
                 )
 

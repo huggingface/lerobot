@@ -60,6 +60,17 @@ def split_hub_reference(
     return name, revision
 
 
+def validate_dataset_subfolder(subfolder: str | None) -> None:
+    """Validate that ``subfolder`` is ``None`` or a clean relative POSIX path."""
+    if subfolder is None:
+        return
+    if "\\" in subfolder or any(part in ("", ".", "..") for part in subfolder.split("/")):
+        raise ValueError(
+            f"subfolder={subfolder!r} must be a relative POSIX path "
+            "without leading or trailing '/', backslashes, '.', '..' or empty segments."
+        )
+
+
 # Sharded-training resume artifacts (torch DCP shard dirs + shard files). Published model repos
 # carry safetensors only, so publishing uploads exclude these — checkpoint pushes (which exist
 # for resume, not distribution) deliberately do not.
@@ -256,7 +267,7 @@ class HubMixin:
         """
         # Lazy import: hub code must not import the distributed package at module load
         # (configs -> hub is on the import path of lerobot.distributed itself).
-        from lerobot.distributed.utils import is_main_process
+        from lerobot.distributed import is_main_process
 
         # Distributed contract: `save_pretrained` runs on EVERY rank — for sharded policies it
         # contains a collective gather (rank-gating it would deadlock) and it writes into this

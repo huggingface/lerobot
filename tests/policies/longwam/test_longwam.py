@@ -108,10 +108,10 @@ def batch(cfg, temporal=False, value=0.25, task="pick"):
     }
     if temporal:
         result["action"] = torch.randn(1, cfg.action_horizon, cfg.action_dim)
-        result["action_is_pad"] = torch.tensor([[False, False, True, True]])
+        result["pad.time.action"] = torch.tensor([[False, False, True, True]])
         for key in cfg.camera_keys:
-            result[f"{key}_is_pad"] = torch.zeros(shape, dtype=torch.bool)
-            result[f"{key}_is_pad"][:, -2:] = True
+            result[f"pad.time.{key}"] = torch.zeros(shape, dtype=torch.bool)
+            result[f"pad.time.{key}"][:, -2:] = True
     return result
 
 
@@ -400,9 +400,9 @@ def test_history_eviction_and_padding(config, mode):
     expected_pixels = (torch.tensor([8, 12, 16, 20, 24]) / 25 * 255).round()
     torch.testing.assert_close(values, expected_pixels * (2 / 255) - 1)
     data = pre(batch(config, temporal=True))
-    data["action_is_pad"].fill_(True)
+    data["pad.time.action"].fill_(True)
     for key in config.camera_keys:
-        data[f"{key}_is_pad"].fill_(True)
+        data[f"pad.time.{key}"].fill_(True)
     loss, _ = policy(data)
     assert loss.item() == 0
 

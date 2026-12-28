@@ -145,7 +145,7 @@ The environment processor (`env_processor`) handles incoming observations and en
 1. **VanillaObservationProcessorStep**: Converts raw robot observations into standardized format
 2. **JointVelocityProcessorStep** (optional): Adds joint velocity information to observations
 3. **MotorCurrentProcessorStep** (optional): Adds motor current readings to observations
-4. **ForwardKinematicsJointsToEE** (optional): Computes end-effector pose from joint positions
+4. **ForwardKinematicsJointsToEEObservation** (optional): Computes end-effector pose from joint positions
 5. **ImageCropResizeProcessorStep** (optional): Crops and resizes camera images
 6. **TimeLimitProcessorStep** (optional): Enforces episode time limits
 7. **GripperPenaltyProcessorStep** (optional): Applies penalties for inappropriate gripper usage
@@ -428,7 +428,7 @@ We support using a gamepad or a keyboard or the leader arm of the robot.
 
 HIL-Serl learns actions in the end-effector space of the robot. Therefore, the teleoperation will control the end-effector's x,y,z displacements.
 
-The end-effector transformation is applied by the processor pipeline (`InverseKinematicsRLStep`, `EEBoundsAndSafety`, `EEReferenceAndDelta`, `GripperVelocityToJoint`) configured under `env.processor.inverse_kinematics` (`InverseKinematicsConfig`) and `env.processor.gripper` / `env.processor.max_gripper_pos`. The defaults related to the end-effector space are:
+The end-effector transformation is applied by the processor pipeline (`EEReferenceAndDelta`, `EEBoundsAndSafety`, `GripperVelocityToJoint`, `InverseKinematicsEEToJoints`, `AddIKSolutionStep`) configured under `env.processor.inverse_kinematics` (`InverseKinematicsConfig`) and `env.processor.gripper` / `env.processor.max_gripper_pos`. The defaults related to the end-effector space are:
 
 <!-- prettier-ignore-start -->
 ```python
@@ -454,6 +454,8 @@ The `Teleoperator` defines the teleoperation device. You can check the list of a
 **Setting up the Gamepad**
 
 The gamepad provides a very convenient way to control the robot and the episode state.
+
+The pygame backend uses SDL's controller mappings, with Xbox-style names for the button positions. Hold the right shoulder button for intervention; use the left trigger to close the gripper and the right trigger to open it. Y marks success, A marks failure, and X requests rerecording. The left stick controls X/Y motion, and the right stick controls Z motion vertically by default. Exit with Ctrl+C. A detected disconnect or read error clears movement and button commands until the teleoperator is reconnected.
 
 To setup the gamepad, you need to set the `control_mode` to `"gamepad"` and define the `teleop` section in the configuration file.
 
