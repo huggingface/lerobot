@@ -123,8 +123,7 @@ class ControlledRobot(Robot):
 
     - Lost input. A command value not sent again within the controller's `command_timeout_s` is
       dropped, and the controller falls back to its neutral command (zero velocity, SONIC's neutral
-      token): the robot keeps balancing in place. Only controller commands refresh that deadline, a
-      direct joint target never extends a walking command. A step whose command ran out while it was
+      token). Direct joint targets never extend a walking command. A step whose command ran out while it was
       computing is not published.
     - Late input. If an action expires before dispatch, `send_action` rejects the entire action,
       including direct targets, and raises `TimeoutError`.
@@ -722,8 +721,8 @@ class ControlledRobot(Robot):
         """End the session, disconnect the robot, then wait for the controller thread.
 
         The session ends first, under the lock that authorizes writes: from then on neither a step in
-        flight nor a queued `send_action` can reach the motors, so the robot's own shutdown command is
-        the last one published. It does not wait for the step, which may be stuck. The thread is then
+        flight nor a queued `send_action` can reach the motors, so the driver can request a stop
+        without waiting for the step, which may be stuck. The thread is then
         given `step_timeout_s` to return.
 
         Raises:
