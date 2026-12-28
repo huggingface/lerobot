@@ -33,8 +33,7 @@ POLICY_CONFIGS = [
     config_cls
     for name in lerobot.policies.__all__
     if isinstance(config_cls := getattr(lerobot.policies, name), type)
-    and issubclass(config_cls, PreTrainedConfig)
-    and config_cls is not PreTrainedConfig
+    and config_cls in PreTrainedConfig.get_known_choices().values()
 ]
 
 

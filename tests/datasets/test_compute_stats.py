@@ -28,13 +28,14 @@ from lerobot.datasets.compute_stats import (
     aggregate_feature_stats,
     aggregate_stats,
     compute_episode_stats,
+    compute_relative_action_stats,
     estimate_num_samples,
     get_feature_stats,
     sample_images,
     sample_indices,
 )
 from lerobot.datasets.io_utils import load_stats, write_stats
-from lerobot.utils.constants import OBS_IMAGE, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
 
 pytestmark = pytest.mark.dataset
 
@@ -982,3 +983,17 @@ def test_aggregate_stats_incremental_resume():
     # Bounds should widen monotonically
     np.testing.assert_allclose(cumulative2["action"]["q01"], np.array([-25.0, -18.0]))
     np.testing.assert_allclose(cumulative2["action"]["q99"], np.array([35.0, 22.0]))
+
+
+def test_relative_action_stats_exclude_joints_with_grouped_names():
+    frames = {
+        ACTION: [[11, 1], [14, 2], [19, 3]],
+        OBS_STATE: [[10, 5], [12, 5], [16, 5]],
+        "episode_index": [0, 0, 0],
+    }
+    features = {ACTION: {"shape": (2,), "names": {"arm": ["joint"], "hand": ["gripper"]}}}
+
+    stats = compute_relative_action_stats(frames, features, chunk_size=2, exclude_joints=["gripper"])
+
+    # Chunks: joint [11, 14] - 10 and [14, 19] - 12, gripper kept absolute as [1, 2] and [2, 3].
+    np.testing.assert_allclose(stats["mean"], [3.5, 2])

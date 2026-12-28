@@ -1590,7 +1590,9 @@ def test_delta_timestamps_with_episodes_filter(tmp_path, empty_lerobot_dataset_f
     # Check that no frames are marked as padded (since delta=0 should always be valid)
     for idx in range(len(filtered_dataset)):
         frame = filtered_dataset[idx]
-        assert frame["observation.state_is_pad"].item() is False, f"Frame {idx} incorrectly marked as padded"
+        assert frame["pad.time.observation.state"].item() is False, (
+            f"Frame {idx} incorrectly marked as padded"
+        )
         # Verify we're getting data from episode 1
         assert frame["episode_index"].item() == 1
 
@@ -1635,18 +1637,18 @@ def test_delta_timestamps_padding_at_episode_boundaries(tmp_path, empty_lerobot_
 
     # Check padding at the start of the episode (first frame)
     first_frame = filtered_dataset[0]
-    is_pad = first_frame["observation.state_is_pad"].tolist()
+    is_pad = first_frame["pad.time.observation.state"].tolist()
     # At frame 0 of episode 1: delta -2 and -1 should be padded, 0, +1, +2 should not
     assert is_pad == [True, True, False, False, False], f"First frame padding incorrect: {is_pad}"
 
     # Check middle frame (no padding expected)
     mid_frame = filtered_dataset[2]
-    is_pad = mid_frame["observation.state_is_pad"].tolist()
+    is_pad = mid_frame["pad.time.observation.state"].tolist()
     assert is_pad == [False, False, False, False, False], f"Middle frame padding incorrect: {is_pad}"
 
     # Check padding at the end of the episode (last frame)
     last_frame = filtered_dataset[4]
-    is_pad = last_frame["observation.state_is_pad"].tolist()
+    is_pad = last_frame["pad.time.observation.state"].tolist()
     # At frame 4 of episode 1: delta -2, -1, 0 should not be padded, +1, +2 should be
     assert is_pad == [False, False, False, True, True], f"Last frame padding incorrect: {is_pad}"
 
@@ -1688,7 +1690,7 @@ def test_delta_timestamps_multiple_episodes_filter(tmp_path, empty_lerobot_datas
     # All frames should have valid (non-padded) data for delta=0
     for idx in range(len(filtered_dataset)):
         frame = filtered_dataset[idx]
-        assert frame["observation.state_is_pad"].item() is False
+        assert frame["pad.time.observation.state"].item() is False
 
     # Verify we're getting the correct episodes
     episode_indices = [filtered_dataset[i]["episode_index"].item() for i in range(len(filtered_dataset))]
@@ -1741,7 +1743,7 @@ def test_delta_timestamps_query_returns_correct_values(tmp_path, empty_lerobot_d
     # Check first frame - previous frame should be clamped to episode start (padded)
     first_frame = filtered_dataset[0]
     state_values = first_frame["observation.state"].tolist()
-    is_pad = first_frame["observation.state_is_pad"].tolist()
+    is_pad = first_frame["pad.time.observation.state"].tolist()
     # Previous frame is outside episode, so it's clamped to first frame and marked as padded
     assert state_values == [10.0, 10.0], f"Expected [10.0, 10.0], got {state_values}"
     assert is_pad == [True, False], f"Expected [True, False], got {is_pad}"
@@ -1775,7 +1777,7 @@ def test_dataset_slice_with_delta_timestamps(tmp_path, empty_lerobot_dataset_fac
     items = sliced_dataset[:2]
 
     assert items[0]["observation.state"].tolist() == [0.0, 0.0]
-    assert items[0]["observation.state_is_pad"].tolist() == [True, False]
+    assert items[0]["pad.time.observation.state"].tolist() == [True, False]
     assert items[1]["observation.state"].tolist() == [0.0, 1.0]
 
 

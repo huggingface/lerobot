@@ -102,7 +102,7 @@ def test_busy_admission_releases_connected_hardware_before_propagating(remote_se
     )
     monkeypatch.setattr("lerobot.rollout.context.RemoteClient.connect", lambda _: rejected)
     monkeypatch.setattr("lerobot.rollout.context.make_robot_from_config", lambda _: robot)
-    monkeypatch.setattr("lerobot.rollout.context.make_teleoperator_from_config", lambda _: teleop)
+    monkeypatch.setattr("lerobot.rollout.context.make_teleoperator_from_config", lambda _, **kwargs: teleop)
     monkeypatch.setattr("lerobot.rollout.configs.parser.get_path_arg", lambda _: None)
     cfg = RolloutConfig(
         robot=SimpleNamespace(type="test_position_robot"),

@@ -27,16 +27,24 @@ pytestmark = pytest.mark.dataset
 
 
 @pytest.mark.parametrize(
-    ("repo_type", "root", "expected_repo_type"),
+    ("repo_type", "root", "subfolder", "expected_repo_type", "expected_root", "expected_subfolder"),
     [
-        ("dataset", None, "dataset"),
-        ("bucket", None, "bucket"),
-        # A bucket URI root selects bucket mode, as repo_type="bucket" does.
-        ("dataset", "hf://buckets/owner/dataset", "bucket"),
+        ("dataset", None, None, "dataset", None, None),
+        ("bucket", None, None, "bucket", None, None),
+        ("bucket", None, "datasets/dataset-a", "bucket", None, "datasets/dataset-a"),
+        ("dataset", "hf://buckets/owner/dataset", None, "bucket", None, None),
+        ("dataset", "hf://buckets/owner/dataset", "datasets/dataset-a", "bucket", None, "datasets/dataset-a"),
+        ("bucket", "/tmp/cache", "datasets/dataset-a", "bucket", "/tmp/cache", "datasets/dataset-a"),
     ],
 )
 def test_factory_wires_production_streaming_settings(
-    monkeypatch: pytest.MonkeyPatch, repo_type: str, root: str | None, expected_repo_type: str
+    monkeypatch: pytest.MonkeyPatch,
+    repo_type: str,
+    root: str | None,
+    subfolder: str | None,
+    expected_repo_type: str,
+    expected_root: str | None,
+    expected_subfolder: str | None,
 ) -> None:
     captured = {}
 
@@ -58,6 +66,7 @@ def test_factory_wires_production_streaming_settings(
         repo_id="owner/dataset",
         repo_type=repo_type,
         root=root,
+        subfolder=subfolder,
         streaming=True,
         video_backend="pyav",
         streaming_episode_pool_size=7,
@@ -85,11 +94,13 @@ def test_factory_wires_production_streaming_settings(
     assert isinstance(dataset, DummyStreamingDataset)
     assert captured["args"] == ("owner/dataset",)
     assert captured["kwargs"]["repo_type"] == expected_repo_type
-    assert captured["kwargs"]["root"] is None
+    assert captured["kwargs"]["root"] == expected_root
+    assert captured["kwargs"]["subfolder"] == expected_subfolder
     assert "data_root" not in captured["kwargs"]
     assert captured["metadata_repo_id"] == "owner/dataset"
     assert captured["metadata_kwargs"]["repo_type"] == expected_repo_type
-    assert captured["metadata_kwargs"]["root"] is None
+    assert captured["metadata_kwargs"]["root"] == expected_root
+    assert captured["metadata_kwargs"]["subfolder"] == expected_subfolder
     assert captured["kwargs"]["episode_pool_size"] == 7
     assert captured["kwargs"]["sampling_strategy"] == "round_robin"
     assert captured["kwargs"]["prefetch_episodes"] == 3
@@ -194,7 +205,7 @@ def test_is_bucket_root() -> None:
     assert not is_bucket_root("owner/data", None)
     assert not is_bucket_root("owner/data", "local/dir")
     assert is_bucket_root("owner/data", "hf://buckets/owner/data/")
-    with pytest.raises(ValueError, match="sub-directory"):
-        is_bucket_root("owner/data", "hf://buckets/owner/data/sub")
+    with pytest.raises(ValueError, match="subfolder='a/b'"):
+        is_bucket_root("owner/data", "hf://buckets/owner/data/a/b")
     with pytest.raises(ValueError, match="does not match repo_id"):
         is_bucket_root("owner/data", "hf://buckets/owner/other")

@@ -23,7 +23,12 @@ import numpy as np
 
 from lerobot.cameras import make_cameras_from_configs
 from lerobot.lerobot_types import RobotAction, RobotObservation
-from lerobot.motors import Motor, MotorCalibration, MotorNormMode, SerialMotorsBus
+from lerobot.motors import (
+    Motor,
+    MotorCalibration,
+    MotorNormMode,
+    SerialMotorsBus,
+)
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
 
 from ..robot import Robot
@@ -43,6 +48,7 @@ class LeKiwi(Robot):
 
     config_class = LeKiwiConfig
     name = "lekiwi"
+    arm_action_prefix = "arm_"
 
     def __init__(self, config: LeKiwiConfig):
         super().__init__(config)

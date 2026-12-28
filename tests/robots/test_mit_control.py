@@ -16,11 +16,13 @@
 
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from lerobot.robots.yam_follower import mit_control
+from tests.fixtures.cadence import FakeClock
 
 
 def gripper(closed=1.0, opened=3.0):
@@ -249,6 +251,21 @@ def test_controller_copies_submitted_target():
     assert controller._target[0] == 0.5
 
 
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_clip_rejects_non_finite_values(bad):
+    with pytest.raises(ValueError, match="finite"):
+        mit_control.clip_to_limits(np.array([bad, 0.5, 0.5]), np.array([[-1.0, 1.0], [0.0, 2.0]]))
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_controller_rejects_non_finite_target(bad):
+    controller = make_controller()
+    controller.set_target(np.array([0.5, 0.5, 1.0]))
+    with pytest.raises(ValueError, match="finite"):
+        controller.set_target(np.array([bad, 0.5, 1.0]))
+    assert controller._target[0] == 0.5
+
+
 def test_float_step_compensates_gravity_and_friction_without_stiffness():
     state = mit_control.JointState(
         position=np.array([0.2, 0.5, 0.5]), velocity=np.array([1.0, 1.0, 0.0]), torque=np.zeros(3)
@@ -391,10 +408,12 @@ def test_gripper_params_change_only_while_stopped():
     )  # raw 2.0 read with the new limits
 
 
-def test_foreground_watchdog_allows_one_late_feedback_window():
+def test_foreground_watchdog_allows_one_late_feedback_window(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(mit_control, "time", SimpleNamespace(monotonic=clock.perf_counter))
     controller = make_controller()
-    controller._updated_at = time.monotonic() - 1.5 * 0.2
+    clock.advance(1.5 * 0.2)
     controller.latest()
-    controller._updated_at = time.monotonic() - 3 * 0.2
+    clock.advance(1.5 * 0.2)
     with pytest.raises(ConnectionError, match="stale"):
         controller.latest()
