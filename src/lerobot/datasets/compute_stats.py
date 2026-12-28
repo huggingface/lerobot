@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from decimal import Decimal
 
 import numpy as np
 
@@ -29,6 +30,29 @@ from .io_utils import load_image_as_numpy
 logger = logging.getLogger(__name__)
 
 DEFAULT_QUANTILES = [0.01, 0.10, 0.50, 0.90, 0.99]
+
+
+def _build_quantile_keys(quantile_list: Sequence[float]) -> list[str]:
+    """Build unique stats dictionary keys (e.g. ``'q29'``) for ``quantile_list``.
+
+    Scales ``q`` in base 10 via ``Decimal(str(float(q))) * 100`` before integer
+    truncation so binary floating-point artifacts (e.g. ``0.29 * 100 == 28.999999999999996``)
+    do not shift whole percentiles down by 1, while preserving exact truncation for
+    fractional values such as ``0.005`` (``'q00'``), ``0.995`` (``'q99'``), and
+    near-boundary sub-percentiles like ``0.289999999999`` (``'q28'``).
+    Raises ``ValueError`` if two entries map to the same key.
+    """
+    keys: list[str] = []
+    seen: dict[str, float] = {}
+    for q in quantile_list:
+        key = f"q{int(Decimal(str(float(q))) * 100):02d}"
+        if key in seen:
+            raise ValueError(
+                f"Quantile key collision for '{key}': quantiles {seen[key]} and {q} both map to the same key."
+            )
+        seen[key] = q
+        keys.append(key)
+    return keys
 
 
 class RunningQuantileStats:
@@ -53,7 +77,7 @@ class RunningQuantileStats:
         self._num_quantile_bins = num_quantile_bins
 
         self._quantile_list = quantile_list if quantile_list is not None else DEFAULT_QUANTILES
-        self._quantile_keys = [f"q{int(q * 100):02d}" for q in self._quantile_list]
+        self._quantile_keys = _build_quantile_keys(self._quantile_list)
 
     def update(self, batch: np.ndarray) -> None:
         """Update the running statistics with a batch of vectors.
@@ -433,7 +457,7 @@ def _compute_basic_stats(
     """
     if quantile_list is None:
         quantile_list = DEFAULT_QUANTILES
-    quantile_list_keys = [f"q{int(q * 100):02d}" for q in quantile_list]
+    quantile_list_keys = _build_quantile_keys(quantile_list)
 
     stats = {
         "min": np.min(array, axis=0),
