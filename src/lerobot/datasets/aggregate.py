@@ -45,7 +45,7 @@ from .io_utils import (
     write_stats,
     write_tasks,
 )
-from .robot_settings import ROBOT_SETTINGS_COLUMN, episode_files_have_robot_settings
+from .robot_settings import ROBOT_SETTINGS_COLUMN, episode_files_have_robot_settings, write_episode_parquet
 from .utils import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_DATA_FILE_SIZE_IN_MB,
@@ -808,7 +808,7 @@ def append_or_create_parquet_file(
         elif one_row_group_per_episode:
             to_parquet_one_row_group_per_episode(df, dst_path)
         else:
-            df.to_parquet(dst_path)
+            write_episode_parquet(df, dst_path)
         return idx, (dst_chunk, dst_file)
 
     src_size = get_parquet_file_size_in_mb(src_path)
@@ -836,7 +836,7 @@ def append_or_create_parquet_file(
     elif one_row_group_per_episode:
         to_parquet_one_row_group_per_episode(final_df, target_path)
     else:
-        final_df.to_parquet(target_path)
+        write_episode_parquet(final_df, target_path)
 
     return idx, (dst_chunk, dst_file)
 

@@ -282,7 +282,7 @@ class SOFollower(Robot):
         motors: dict[str, dict] = {}
         bus = self.bus
         for name, motor in bus.motors.items():
-            entry: dict = {"model": motor.model}
+            entry: dict = {"model": motor.model, "norm_mode": motor.norm_mode.value}
             calibration = self.calibration.get(name)
             if calibration is not None:
                 entry["calibration"] = {key: int(getattr(calibration, key)) for key in _CALIBRATION_KEYS}

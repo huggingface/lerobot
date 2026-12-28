@@ -107,7 +107,7 @@ from lerobot.datasets import (
     create_initial_features,
     safe_stop_image_writer,
 )
-from lerobot.datasets.robot_settings import episode_files_have_robot_settings, settings_text
+from lerobot.datasets.robot_settings import settings_text
 from lerobot.processor import (
     KeyboardToBaseActionProcessorStep,
     RobotAction,
@@ -418,8 +418,6 @@ def record(
 
     dataset = None
     listener = None
-    # None until the first episode of a new dataset decides. False keeps an old dataset unchanged.
-    record_settings: bool | None = None
     # One timer for the whole session, so its statistics describe the recording rather
     # than one episode's slice of it.  The reset phases below deliberately run on their
     # own private timers: they write no frames, so folding their ticks in would dilute
@@ -477,15 +475,12 @@ def record(
             teleop.connect()
         robot.connect()
 
-        # Robot settings are read at the episode boundary below, not inside the control loop.
-        # Resume keeps the dataset's existing format, including an empty dataset.
-        if cfg.resume:
-            record_settings = episode_files_have_robot_settings(dataset.root)
-            if not record_settings:
-                logging.warning(
-                    "Not recording robot settings: this dataset has no "
-                    "robot_settings column. Start a new dataset to record them."
-                )
+        writer = dataset.writer
+        if cfg.resume and writer is not None and not writer.accepts_robot_settings:
+            logging.warning(
+                "Not recording robot settings: this dataset has no "
+                "robot_settings column. Start a new dataset to record them."
+            )
 
         reserved_keys = {
             key
@@ -504,14 +499,9 @@ def record(
             while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
                 episode_index = dataset.num_episodes
                 start_episode(robot)
-                # Episode boundary, before the control loop. One read.
-                episode_settings = None
-                if record_settings is not False:
-                    episode_settings = settings_text(robot)
-                    if record_settings is None:
-                        record_settings = episode_settings is not None
-                    elif episode_settings is None:
-                        episode_settings = '{"error":"robot returned no settings"}'
+                episode_settings = (
+                    settings_text(robot) if writer is not None and writer.accepts_robot_settings else None
+                )
                 log_say(f"Recording episode {episode_index}", cfg.play_sounds)
                 record_loop(
                     robot=robot,
@@ -561,7 +551,7 @@ def record(
                     timer.restart()
                     continue
 
-                dataset.save_episode(robot_settings=episode_settings if record_settings else None)
+                dataset.save_episode(robot_settings=episode_settings)
                 recorded_episodes += 1
                 # Close the window on the episode just saved.  The digest is emitted on
                 # the next episode's first tick, so the reset phase, `save_episode` and

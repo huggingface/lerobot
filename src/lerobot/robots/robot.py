@@ -66,8 +66,9 @@ class Robot(abc.ABC):
         Return None to record nothing. That is the default. A robot that records
         settings returns a dict with ``robot_type`` (this robot's type name),
         ``robot_id``, and ``motors``.
-        Each motor has ``model``, ``calibration``, and ``registers`` (setting names
-        to raw integers). Leave out live readings and commands: position, speed,
+        Each motor can include its ``model``, position convention (``norm_mode``),
+        ``calibration``, and ``registers`` (setting names to raw integers).
+        Leave out live readings and commands such as position, speed,
         load, voltage, temperature, current, goal values, and the torque switch.
         Do not call this from the control loop. ``lerobot-record`` stores the dict
         as one JSON string on the episode.

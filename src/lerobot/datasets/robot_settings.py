@@ -24,10 +24,12 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    import pyarrow as pa
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-    from lerobot.robots.robot import Robot
+if TYPE_CHECKING:
+    from lerobot.robots import Robot
 
 ROBOT_SETTINGS_COLUMN = "robot_settings"
 
@@ -44,17 +46,14 @@ def episode_files_have_robot_settings(root: Path) -> bool:
     paths = _episode_files(root)
     if not paths:
         return False
-    import pyarrow.parquet as pq
-
     return ROBOT_SETTINGS_COLUMN in pq.read_schema(paths[0]).names
 
 
 def read_robot_settings(root: Path) -> list[str] | None:
     """Each episode's settings string, in episode order, or None if the column is absent."""
     paths = _episode_files(root)
-    if not paths or not episode_files_have_robot_settings(root):
+    if not paths or ROBOT_SETTINGS_COLUMN not in pq.read_schema(paths[0]).names:
         return None
-    import pyarrow.parquet as pq
 
     rows: list[tuple[int, str]] = []
     for path in paths:
@@ -84,9 +83,15 @@ def cast_robot_settings_table(table: pa.Table) -> pa.Table:
     """Store ``robot_settings`` as an Arrow string."""
     if ROBOT_SETTINGS_COLUMN not in table.column_names:
         return table
-    import pyarrow as pa
-
     index = table.schema.get_field_index(ROBOT_SETTINGS_COLUMN)
     return table.set_column(
         index, ROBOT_SETTINGS_COLUMN, table.column(ROBOT_SETTINGS_COLUMN).cast(pa.string())
     )
+
+
+def write_episode_parquet(df: pd.DataFrame, path: Path, *, index: bool | None = None) -> None:
+    """Keep the Arrow string type when pandas rewrites episode metadata."""
+    if ROBOT_SETTINGS_COLUMN in df:
+        # Pandas 3 infers large_string for text, which changes the schema on append.
+        df[ROBOT_SETTINGS_COLUMN] = df[ROBOT_SETTINGS_COLUMN].astype(pd.ArrowDtype(pa.string()))
+    df.to_parquet(path, index=index)

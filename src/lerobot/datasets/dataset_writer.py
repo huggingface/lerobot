@@ -54,7 +54,7 @@ from .io_utils import (
     load_episodes,
     write_info,
 )
-from .robot_settings import ROBOT_SETTINGS_COLUMN
+from .robot_settings import ROBOT_SETTINGS_COLUMN, episode_files_have_robot_settings, write_episode_parquet
 from .utils import (
     DEFAULT_DEPTH_PATH,
     DEFAULT_EPISODES_PATH,
@@ -115,7 +115,7 @@ class DatasetWriter:
         encoder_threads: int | None,
         batch_encoding_size: int,
         streaming_encoder: StreamingVideoEncoder | None = None,
-        initial_frames: int = 0,
+        initial_frames: int | None = None,
     ):
         """Initialize the writer with metadata, codec, and encoder config.
 
@@ -134,7 +134,7 @@ class DatasetWriter:
                 batch-encoding videos.
             streaming_encoder: Optional pre-built :class:`StreamingVideoEncoder`
                 for real-time encoding. ``None`` disables streaming mode.
-            initial_frames: Starting frame count (non-zero when resuming).
+            initial_frames: Frame count on resume, including zero. Use ``None`` for a new dataset.
         """
         self._meta = meta
         self._root = root
@@ -151,8 +151,15 @@ class DatasetWriter:
         self._latest_episode: dict | None = None
         self._current_file_start_frame: int | None = None
         self._episodes_since_last_encoding: int = 0
-        self._recorded_frames: int = initial_frames
+        self._recorded_frames: int = initial_frames or 0
+        # Only the first saved episode of a new dataset can establish the column.
+        self._has_robot_settings = None if initial_frames is None else episode_files_have_robot_settings(root)
         self._finalized = False
+
+    @property
+    def accepts_robot_settings(self) -> bool:
+        """Whether a settings snapshot can be saved for the next episode."""
+        return self._has_robot_settings is not False
 
     def _create_episode_buffer(self, episode_index: int | None = None) -> dict:
         current_ep_idx = self._meta.total_episodes if episode_index is None else episode_index
@@ -280,6 +287,13 @@ class DatasetWriter:
 
         validate_episode_buffer(episode_buffer, self._meta.total_episodes, self._meta.features)
 
+        if robot_settings is not None and not self.accepts_robot_settings:
+            raise ValueError(
+                "Cannot add robot_settings to a dataset without that column. Start a new dataset."
+            )
+        if robot_settings is None and self._has_robot_settings:
+            robot_settings = '{"error":"no settings provided for this episode"}'
+
         # size and task are special cases that won't be added to hf_dataset
         episode_length = episode_buffer.pop("size")
         tasks = episode_buffer.pop("task")
@@ -376,11 +390,11 @@ class DatasetWriter:
                 for video_key in self._meta.video_keys:
                     ep_metadata.update(self._save_episode_video(video_key, episode_index))
 
-        # `meta.save_episode` need to be executed after encoding the videos.
-        # The value was read at the episode boundary, before the control loop.
+        # Save episode metadata after encoding the videos.
         if robot_settings is not None:
             ep_metadata[ROBOT_SETTINGS_COLUMN] = robot_settings
         self._meta.save_episode(episode_index, episode_length, episode_tasks, ep_stats, ep_metadata)
+        self._has_robot_settings = robot_settings is not None
 
         if has_video_keys and use_batched_encoding:
             self._episodes_since_last_encoding += 1
@@ -421,7 +435,7 @@ class DatasetWriter:
                 self._meta.episodes[ep_idx]["data/chunk_index"] != chunk_idx
                 or self._meta.episodes[ep_idx]["data/file_index"] != file_idx
             ):
-                episode_df.to_parquet(episode_df_path)
+                write_episode_parquet(episode_df, episode_df_path)
                 self._meta.episodes = load_episodes(self._root)
 
                 chunk_idx = self._meta.episodes[ep_idx]["data/chunk_index"]
@@ -440,7 +454,7 @@ class DatasetWriter:
             )
 
             episode_df = episode_df.combine_first(video_ep_df)
-            episode_df.to_parquet(episode_df_path)
+            write_episode_parquet(episode_df, episode_df_path)
             self._meta.episodes = load_episodes(self._root)
 
     def _save_episode_data(self, episode_buffer: dict) -> dict:

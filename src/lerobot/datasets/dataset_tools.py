@@ -68,7 +68,7 @@ from .io_utils import (
     write_tasks,
 )
 from .lerobot_dataset import LeRobotDataset
-from .robot_settings import ROBOT_SETTINGS_COLUMN, read_robot_settings
+from .robot_settings import ROBOT_SETTINGS_COLUMN, read_robot_settings, write_episode_parquet
 from .utils import (
     DATA_DIR,
     DEFAULT_CHUNK_SIZE,
@@ -1769,7 +1769,7 @@ def modify_tasks(
 
         # Update tasks column
         df["tasks"] = df["episode_index"].apply(lambda ep_idx: [episode_to_task[ep_idx]])
-        df.to_parquet(parquet_path, index=False)
+        write_episode_parquet(df, parquet_path, index=False)
 
     # Write new tasks.parquet
     write_tasks(new_task_df, root)
@@ -2117,13 +2117,7 @@ def convert_image_to_video_dataset(
         episodes_df = pd.DataFrame(list(all_episode_metadata.values()))
         episodes_path = new_meta.root / "meta" / "episodes" / "chunk-000" / "file-000.parquet"
         episodes_path.parent.mkdir(parents=True, exist_ok=True)
-        if ROBOT_SETTINGS_COLUMN in episodes_df.columns:
-            import pyarrow as pa
-
-            episodes_df[ROBOT_SETTINGS_COLUMN] = episodes_df[ROBOT_SETTINGS_COLUMN].astype(
-                pd.ArrowDtype(pa.string())
-            )
-        episodes_df.to_parquet(episodes_path, index=False)
+        write_episode_parquet(episodes_df, episodes_path, index=False)
 
         # Update metadata info
         new_meta.info.total_episodes = len(episode_indices)

@@ -32,15 +32,17 @@ from datasets import Dataset
 
 from lerobot.configs.dataset import DatasetRecordConfig
 from lerobot.configs.video import RGBEncoderConfig
+from lerobot.datasets import read_robot_settings
 from lerobot.datasets.dataset_tools import (
     convert_image_to_video_dataset,
     delete_episodes,
     merge_datasets,
+    modify_tasks,
     split_dataset,
 )
 from lerobot.datasets.io_utils import load_episodes
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.datasets.robot_settings import ROBOT_SETTINGS_COLUMN, read_robot_settings, settings_text
+from lerobot.datasets.robot_settings import ROBOT_SETTINGS_COLUMN, settings_text
 from lerobot.scripts.lerobot_record import RecordConfig, record
 from tests.datasets.test_video_encoding import require_h264
 from tests.fixtures.constants import DUMMY_REPO_ID
@@ -122,11 +124,13 @@ def test_default_robot_reports_no_settings():
 
 
 def test_so_follower_reads_the_explicit_sts3215_list():
-    pytest.importorskip("rustypot")
+    rustypot = pytest.importorskip("rustypot")
     from lerobot.motors.motors_bus import Motor, MotorCalibration, MotorNormMode
     from lerobot.robots.so_follower.config_so_follower import SOFollowerRobotConfig
     from lerobot.robots.so_follower.so_follower import _STS3215_SETTING_REGISTERS, SOFollower
 
+    _, definition = rustypot.find_model("sts3215")
+    assert set(_STS3215_SETTING_REGISTERS) <= {reg.name for reg in definition.registers()}
     assert "acceleration" in _STS3215_SETTING_REGISTERS
     assert "maximum_acceleration" in _STS3215_SETTING_REGISTERS
     assert "p_coefficient" in _STS3215_SETTING_REGISTERS
@@ -180,6 +184,24 @@ def test_so_follower_reads_the_explicit_sts3215_list():
     assert json.loads(text)["motors"]["shoulder"]["registers"]["p_coefficient"] == 7
 
 
+@pytest.mark.parametrize(("use_degrees", "arm_mode"), [(True, "degrees"), (False, "range_m100_100")])
+def test_so_follower_records_each_motor_coordinate_mode(tmp_path, use_degrees, arm_mode):
+    from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
+
+    with patch("lerobot.robots.so_follower.so_follower.SerialMotorsBus") as make_bus:
+        robot = SO101Follower(
+            SO101FollowerConfig(port="mock", calibration_dir=tmp_path, use_degrees=use_degrees)
+        )
+        robot.bus.is_connected = False
+        robot.bus.motors = make_bus.call_args.kwargs["motors"]
+        robot.bus.sync_read.return_value = dict.fromkeys(robot.bus.motors, 7)
+        motors = json.loads(settings_text(robot))["motors"]
+
+    assert motors["gripper"]["norm_mode"] == "range_0_100"
+    for name in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"):
+        assert motors[name]["norm_mode"] == arm_mode
+
+
 def test_a_failed_read_still_writes_text(tmp_path):
     def boom(self):
         raise RuntimeError("bus down")
@@ -190,6 +212,65 @@ def test_a_failed_read_still_writes_text(tmp_path):
     stored = _column(root)
     assert len(stored) == 1
     assert json.loads(stored[0])["error"] == "bus down"
+
+
+def test_settings_follow_the_episode_even_when_the_robot_id_is_unchanged(tmp_path):
+    root = tmp_path / "recalibrated"
+    setups = [
+        {
+            "robot_type": "so_follower",
+            "robot_id": "arm-a",
+            "motors": {
+                "elbow_flex": {
+                    "calibration": {"homing_offset": offset},
+                    "registers": {"p_coefficient": gain},
+                }
+            },
+        }
+        for offset, gain in [(11, 16), (22, 32)]
+    ]
+    with patch.object(MockRobot, "read_settings", side_effect=[*setups, RuntimeError("bus down")]) as read:
+        record(_record_cfg(root, episodes=3))
+
+    assert read.call_count == 3
+    assert [json.loads(row) for row in read_robot_settings(root)] == [*setups, {"error": "bus down"}]
+
+
+@pytest.mark.parametrize("discarded", [None, {"robot_id": "discarded"}])
+def test_rerecord_uses_only_the_saved_attempt(tmp_path, discarded):
+    root = tmp_path / "retry"
+    events = {"stop_recording": False, "rerecord_episode": True, "exit_early": False}
+    saved = {"robot_id": "saved"}
+    with (
+        patch("lerobot.scripts.lerobot_record.init_keyboard_listener", return_value=(None, events)),
+        patch.object(MockRobot, "read_settings", side_effect=[discarded, saved]) as read,
+    ):
+        record(_record_cfg(root))
+
+    assert read.call_count == 2
+    assert [json.loads(row) for row in read_robot_settings(root)] == [saved]
+
+
+def test_stopping_before_resume_preserves_previous_settings(tmp_path):
+    root = tmp_path / "stopped"
+    with patch.object(MockRobot, "read_settings", return_value={"robot_id": "first"}):
+        record(_record_cfg(root))
+    before = _file_hashes(root)
+    cfg = _record_cfg(root)
+    cfg.resume = True
+    with (
+        _local_dataset(),
+        patch(
+            "lerobot.scripts.lerobot_record.init_keyboard_listener",
+            return_value=(None, {"stop_recording": True}),
+        ),
+        patch.object(MockRobot, "read_settings") as read,
+    ):
+        record(cfg)
+
+    read.assert_not_called()
+    assert _file_hashes(root) == before
+    assert [json.loads(row) for row in read_robot_settings(root)] == [{"robot_id": "first"}]
 
 
 def test_record_and_resume_keep_the_earlier_episode_file(tmp_path):
@@ -288,7 +369,7 @@ def test_resume_of_an_empty_dataset_writes_no_column(tmp_path):
     assert loaded.num_rows == 1
 
 
-def test_delete_split_and_conversion_keep_the_column(tmp_path):
+def test_delete_split_and_task_edits_keep_the_column(tmp_path):
     _counting_settings.n = 0
     root = tmp_path / "tools"
     with patch.object(MockRobot, "read_settings", _counting_settings):
@@ -298,6 +379,9 @@ def test_delete_split_and_conversion_keep_the_column(tmp_path):
         dataset = LeRobotDataset(DUMMY_REPO_ID, root=root)
         deleted = delete_episodes(dataset, [1], output_dir=tmp_path / "deleted", repo_id="dummy/deleted")
         splits = split_dataset(dataset, {"train": [0], "val": [1]}, output_dir=tmp_path / "split")
+        modify_tasks(dataset, new_task="updated")
+    assert [json.loads(value)["episode"] for value in _column(root)] == original
+    assert pq.read_schema(_episode_files(root)[0]).field(COLUMN).type == pa.string()
     assert json.loads(_column(deleted.root)[0])["episode"] == original[0]
     assert json.loads(_column(splits["train"].root)[0])["episode"] == original[0]
     assert json.loads(_column(splits["val"].root)[0])["episode"] == original[1]
@@ -383,6 +467,36 @@ def test_merge_keeps_the_column_when_every_source_has_it(tmp_path):
     stored = [json.loads(value)["episode"] for value in _column(merged.root)]
     assert stored == [1, 2]
     assert pq.read_schema(_episode_files(merged.root)[0]).field(COLUMN).type == pa.string()
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("with_settings", [False, True])
+def test_python_writer_keeps_the_first_episode_schema(tmp_path, resume, with_settings):
+    root = tmp_path / "schema"
+    features = {"action": {"dtype": "float32", "shape": (1,), "names": None}}
+    dataset = LeRobotDataset.create(repo_id=DUMMY_REPO_ID, fps=10, root=root, features=features)
+    frame = {"action": np.zeros(1, dtype=np.float32), "task": "move"}
+    dataset.add_frame(frame.copy())
+    dataset.save_episode(robot_settings='{"robot_id":"first"}' if with_settings else None)
+    if resume:
+        dataset.finalize()
+        with _local_dataset():
+            dataset = LeRobotDataset.resume(DUMMY_REPO_ID, root=root)
+
+    dataset.add_frame(frame.copy())
+    if not with_settings:
+        with pytest.raises(ValueError, match="robot_settings"):
+            dataset.save_episode(robot_settings='{"robot_id":"late"}')
+    dataset.save_episode()
+    dataset.finalize()
+
+    assert len(load_episodes(root)) == 2
+    rows = read_robot_settings(root)
+    if with_settings:
+        assert json.loads(rows[0]) == {"robot_id": "first"}
+        assert "error" in json.loads(rows[1])
+    else:
+        assert rows is None
 
 
 def test_many_episodes_rotate_files_and_stay_strings(tmp_path):

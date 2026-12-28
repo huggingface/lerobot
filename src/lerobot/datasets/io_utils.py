@@ -66,7 +66,7 @@ def load_nested_dataset(
     pq_dir: Path,
     features: datasets.Features | None = None,
     episodes: list[int] | None = None,
-    columns: list[str] | None = None,
+    exclude_columns: tuple[str, ...] = (),
 ) -> Dataset:
     """Find parquet files in provided directory {pq_dir}/chunk-xxx/file-xxx.parquet
     Convert parquet files to pyarrow memory mapped in a cache folder for efficient RAM usage
@@ -76,6 +76,7 @@ def load_nested_dataset(
         pq_dir: Directory containing parquet files
         features: Optional features schema to ensure consistent loading of complex types like images
         episodes: Optional list of episode indices to filter. Uses PyArrow predicate pushdown for efficiency.
+        exclude_columns: Columns to omit before decoding the Parquet data into the cache.
     """
     paths = sorted(pq_dir.glob("*/*.parquet"))
     if len(paths) == 0:
@@ -84,6 +85,9 @@ def load_nested_dataset(
     with SuppressProgressBars():
         # We use .from_parquet() memory-mapped loading for efficiency
         filters = pa_ds.field("episode_index").isin(episodes) if episodes is not None else None
+        columns = None
+        if exclude_columns:
+            columns = [name for name in pq.read_schema(paths[0]).names if name not in exclude_columns]
         return Dataset.from_parquet(
             [str(path) for path in paths], filters=filters, features=features, columns=columns
         )
@@ -217,19 +221,11 @@ def write_episodes(episodes: Dataset, local_dir: Path) -> None:
 
 
 def load_episodes(local_dir: Path) -> datasets.Dataset:
-    pq_dir = local_dir / EPISODES_DIR
-    paths = sorted(pq_dir.glob("*/*.parquet"))
-    if len(paths) == 0:
-        raise FileNotFoundError(f"Provided directory does not contain any parquet file: {pq_dir}")
-    # Skip the settings strings at read time. select_columns would drop them
-    # only after from_parquet had already decoded every episode into the cache.
-    columns = [name for name in pq.read_schema(paths[0]).names if name != ROBOT_SETTINGS_COLUMN]
-    episodes = load_nested_dataset(pq_dir, columns=columns)
+    # select_columns alone would leave the settings strings in the training cache.
+    episodes = load_nested_dataset(local_dir / EPISODES_DIR, exclude_columns=(ROBOT_SETTINGS_COLUMN,))
     # Select episode features/columns containing references to episode data and videos
     # (e.g. tasks, dataset_from_index, dataset_to_index, data/chunk_index, data/file_index, etc.)
     # This is to speedup access to these data, instead of having to load episode stats.
-    # Stats are decoded with the episode files, then dropped from this table.
-    # Settings are omitted from the column list above, so they are not decoded.
     episodes = episodes.select_columns([key for key in episodes.features if not key.startswith("stats/")])
     return episodes
 

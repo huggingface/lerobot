@@ -561,10 +561,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 internal episode buffer populated by :meth:`add_frame`.
             parallel_encoding: If ``True`` and multiple cameras exist, encode
                 videos in parallel using a process pool.
-            robot_settings: JSON text recorded once for this episode, when this
-                dataset stores robot settings. ``None`` leaves the column out.
+            robot_settings: JSON text for this episode. Supply it on the first save
+                to enable the column. Later omissions record an unknown setup.
+                Resuming preserves the original schema.
 
         Raises:
+            ValueError: If settings are supplied to a dataset without the column.
             RuntimeError: If the dataset is read-only (no writer).
         """
         self._require_writer("save_episode").save_episode(
