@@ -734,6 +734,57 @@ class TestConcatenateVideoFiles:
         assert not created[0].exists()
         assert all(Path(path).exists() for path in inputs)
 
+    def test_containers_closed_before_cleanup_when_mux_fails(self, tmp_path, monkeypatch):
+        """Windows can't remove open files, so both containers must be closed before the cleanup."""
+        created = self._record_mkdtemp(monkeypatch)
+        real_open, real_rmtree = av.open, shutil.rmtree
+        events = []
+
+        class TrackedContainer:
+            def __init__(self, container, name):
+                self._container = container
+                self._name = name
+
+            def __getattr__(self, attr):
+                return getattr(self._container, attr)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                self.close()
+
+            def mux(self, packet):
+                self._container.mux(packet)  # writes the file header, so the output file exists
+                raise OSError("disk full")
+
+            def close(self):
+                self._container.close()
+                events.append(f"close {self._name}")
+
+        def tracking_open(file, *args, **kwargs):
+            container = real_open(file, *args, **kwargs)
+            name = Path(file).name
+            return (
+                TrackedContainer(container, name) if name in ("inputs.ffconcat", "output.mp4") else container
+            )
+
+        def tracking_rmtree(path, *args, **kwargs):
+            events.append("cleanup")
+            real_rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(video_utils.av, "open", tracking_open)
+        monkeypatch.setattr(video_utils.shutil, "rmtree", tracking_rmtree)
+        inputs = [TEST_ARTIFACTS_DIR / "clip_6frames.mp4", TEST_ARTIFACTS_DIR / "clip_4frames.mp4"]
+
+        with pytest.raises(OSError, match="disk full"):
+            concatenate_video_files(inputs, tmp_path / "out.mp4")
+
+        assert sorted(events[:2]) == ["close inputs.ffconcat", "close output.mp4"]
+        assert events[2:] == ["cleanup"]
+        assert not created[0].exists()
+        assert not (tmp_path / "out.mp4").exists()
+
     def test_intermediate_files_removed_when_final_move_fails(self, tmp_path, monkeypatch):
         scratch = tmp_path / "scratch"
         scratch.mkdir()

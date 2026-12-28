@@ -810,43 +810,42 @@ def concatenate_video_files(
                 path = Path(input_path).resolve().as_posix().replace("'", "'\\''")
                 tmp_concatenate_file.write(f"file '{path}'\n")
 
-        # Create input and output containers
-        input_container = av.open(
-            str(tmp_concatenate_path), mode="r", format="concat", options={"safe": "0"}
-        )  # safe = 0 allows absolute paths as well as relative paths
-
         tmp_output_video_path = tmp_dir / "output.mp4"
-        output_container = av.open(
-            str(tmp_output_video_path), mode="w", options={"movflags": "faststart"}
-        )  # faststart is to move the metadata to the beginning of the file to speed up loading
+        # Close both containers before the cleanup below, even when muxing fails: Windows can't remove
+        # files that are still open.
+        with (
+            av.open(
+                str(tmp_concatenate_path), mode="r", format="concat", options={"safe": "0"}
+            ) as input_container,  # safe = 0 allows absolute paths as well as relative paths
+            av.open(
+                str(tmp_output_video_path), mode="w", options={"movflags": "faststart"}
+            ) as output_container,  # faststart is to move the metadata to the beginning of the file to speed up loading
+        ):
+            # Replicate input streams in output container
+            stream_map = {}
+            for input_stream in input_container.streams:
+                if input_stream.type in _CONCAT_STREAM_TYPES:  # only copy compatible streams
+                    stream_map[input_stream.index] = output_container.add_stream_from_template(
+                        template=input_stream, opaque=True
+                    )
 
-        # Replicate input streams in output container
-        stream_map = {}
-        for input_stream in input_container.streams:
-            if input_stream.type in _CONCAT_STREAM_TYPES:  # only copy compatible streams
-                stream_map[input_stream.index] = output_container.add_stream_from_template(
-                    template=input_stream, opaque=True
-                )
+                    # set the time base to the input stream time base (missing in the codec context)
+                    stream_map[input_stream.index].time_base = input_stream.time_base
 
-                # set the time base to the input stream time base (missing in the codec context)
-                stream_map[input_stream.index].time_base = input_stream.time_base
+            # Demux + remux packets (no re-encode)
+            for packet in input_container.demux():
+                # Skip packets from un-mapped streams
+                if packet.stream.index not in stream_map:
+                    continue
 
-        # Demux + remux packets (no re-encode)
-        for packet in input_container.demux():
-            # Skip packets from un-mapped streams
-            if packet.stream.index not in stream_map:
-                continue
+                # Skip demux flushing packets
+                if packet.dts is None:
+                    continue
 
-            # Skip demux flushing packets
-            if packet.dts is None:
-                continue
+                output_stream = stream_map[packet.stream.index]
+                packet.stream = output_stream
+                output_container.mux(packet)
 
-            output_stream = stream_map[packet.stream.index]
-            packet.stream = output_stream
-            output_container.mux(packet)
-
-        input_container.close()
-        output_container.close()
         shutil.move(tmp_output_video_path, output_video_path)
     finally:
         # Remove the intermediate files even when a step fails.
