@@ -170,6 +170,17 @@ def test_public_dtype_train_infer_and_checkpoint(offline_components, tmp_path, f
     assert loaded.config.dtype == dtype
 
 
+def test_the_recorded_device_follows_the_model(offline_components):
+    policy = FastWAMPolicy(tiny_config(dtype=torch.float32))
+    core = policy.model
+    object.__setattr__(core, "vae", nn.Linear(2, 2))  # not registered, as in FastWAM
+    core.mot._apply = lambda fn, recurse=True: core.mot  # as if FSDP2 CPU offload put the weights back
+    policy.to("meta")  # meta stands in for a GPU
+    assert core.device == torch.device("meta")
+    policy.to_empty(device="cpu")
+    assert core.device == torch.device("cpu")
+
+
 def test_cli_backbone_conversion_loads_weights_and_trains(offline_components, tmp_path, monkeypatch):
     torch.manual_seed(7)
     original = FastWAMPolicy(tiny_config(dtype=torch.float32))

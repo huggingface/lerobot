@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from itertools import chain
 from typing import Any
 
 import torch
@@ -1247,6 +1248,8 @@ class FastWAM(torch.nn.Module):
         # while staying out of `state_dict()` / `parameters()`.
         super()._apply(fn, *args, **kwargs)
         self.vae._apply(fn)
+        # The VAE first: FSDP2 CPU offload keeps the other weights on the CPU.
+        self.device = next(chain(self.vae.parameters(), self.parameters())).device
         # A pinned text encoder (e.g. on CPU) must NOT follow device moves — leave it put.
         if self.text_encoder is not None and self._text_encoder_device is None:
             self.text_encoder._apply(fn)
