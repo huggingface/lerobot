@@ -114,6 +114,19 @@ def null_provider() -> FrameProvider:
     return _NullProvider()
 
 
+def _snap_clip_boundary(timestamp: float, fps: int) -> float:
+    """Correct small positive drift from summing episode durations in a video file."""
+    frame_index = round(timestamp * fps)
+    frame_time = frame_index / fps
+    # Each episode contributes at least one frame, so at most frame_index
+    # durations have been added. Allow one ULP per addition, but keep cuts
+    # half a nanosecond or more off the grid even in a long video.
+    roundoff_s = frame_index * math.ulp(frame_time)
+    if frame_time < timestamp < frame_time + 0.5e-9 and timestamp - frame_time <= roundoff_s:
+        return frame_time
+    return timestamp
+
+
 @dataclass
 class VideoFrameProvider:
     """Decodes frames from the dataset's ``observation.images.*`` streams.
@@ -285,8 +298,8 @@ class VideoFrameProvider:
                 out_path,
                 video_encoder=encoder,
                 overwrite=True,
-                start_time_s=from_timestamp,
-                end_time_s=to_timestamp,
+                start_time_s=_snap_clip_boundary(from_timestamp, self._meta.fps),
+                end_time_s=_snap_clip_boundary(to_timestamp, self._meta.fps),
             )
         except Exception:
             logger.warning(

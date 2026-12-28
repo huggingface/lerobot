@@ -29,6 +29,7 @@ LeRobot dataset on disk.
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -38,7 +39,10 @@ import torch
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
-from lerobot.annotations.steerable_pipeline.frames import VideoFrameProvider  # noqa: E402
+from lerobot.annotations.steerable_pipeline.frames import (  # noqa: E402
+    VideoFrameProvider,
+    _snap_clip_boundary,
+)
 
 pytestmark = pytest.mark.dataset
 
@@ -183,7 +187,72 @@ def test_decode_returns_empty_list_on_missing_file(tmp_path: Path, monkeypatch) 
     assert provider._decode(0, [0.0], "observation.images.cam") == []
 
 
-def test_episode_clip_path_trims_via_reencode_video(tmp_path: Path, monkeypatch) -> None:
+def test_episode_clip_path_keeps_a_single_frame_after_summed_durations(
+    sample_video: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """At 10 fps, rounding up the start of [0.3, 0.4) loses the only frame."""
+    from types import SimpleNamespace
+
+    av = pytest.importorskip("av")
+    provider = _provider_for_video(tmp_path, sample_video, monkeypatch)
+    provider._meta.fps = 10
+    provider._meta.episodes[0]["videos/observation.images.cam/from_timestamp"] = 0.1 + 0.2
+    provider._meta.episodes[0]["videos/observation.images.cam/to_timestamp"] = 0.4
+
+    clip = provider.episode_clip_path(SimpleNamespace(episode_index=0), tmp_path / "clips")
+
+    assert clip is not None
+    with av.open(str(clip)) as container:
+        assert len(list(container.decode(video=0))) == 1
+
+
+@pytest.mark.parametrize(
+    ("fps", "lengths"),
+    [
+        (30, [50] * 18),
+        (30, [13] * 7 + [1, 13]),
+        (25, [13] * 500),
+        (30, [496] * 496 + [1, 13]),
+        (10, [1] * 5384),
+    ],
+)
+def test_accumulated_clip_boundaries_keep_the_next_frame(fps: int, lengths: list[int]) -> None:
+    """Small errors in successive episode durations can add up to several ULPs."""
+    timestamp = 0.0
+    frame_count = 0
+    for length in lengths:
+        timestamp += length / fps  # Add each episode duration as the dataset writer does.
+        frame_count += length
+        cut = _snap_clip_boundary(timestamp, fps)
+        # The previous frame belongs to the clip ending here, the next one does not.
+        assert (frame_count - 1) / fps < cut <= frame_count / fps
+
+
+@pytest.mark.parametrize(
+    ("fps", "start", "end", "expected_start", "expected_end"),
+    [
+        (30, 1.5, 4.0, 1.5, 4.0),
+        # Summing episode durations can put a cut just past the frame it belongs to.
+        (30, 0.1 + 0.2, 0.2 + 0.4, 0.3, 0.6),
+        (25, 1 / 25, 1 / 25 + 5 / 25, 1 / 25, 6 / 25),
+        # After seven 13-frame episodes both cuts are two ULPs late. The count stays 13.
+        (30, 3.033333333333334, 3.4666666666666677, 91 / 30, 104 / 30),
+        (30, math.nextafter(0.3, 0.0), 0.6 + 1e-11, math.nextafter(0.3, 0.0), 0.6 + 1e-11),
+        # Rounding both ends of an off-grid cut can shift a clip by one frame.
+        (30, 5e-10, 1 / 30 + 5e-10, 5e-10, 1 / 30 + 5e-10),
+        (30, 0.3 + 5e-10, 10 / 30 + 5e-10, 0.3 + 5e-10, 10 / 30 + 5e-10),
+        (30, 10_000 + 5e-10, 10_001.0, 10_000 + 5e-10, 10_001.0),
+    ],
+)
+def test_episode_clip_path_trims_via_reencode_video(
+    tmp_path: Path,
+    monkeypatch,
+    fps: int,
+    start: float,
+    end: float,
+    expected_start: float,
+    expected_end: float,
+) -> None:
     """Clip extraction delegates to ``video_utils.reencode_video`` with the
     episode's ``[from_timestamp, to_timestamp)`` trim window — no subprocess.
     """
@@ -194,8 +263,9 @@ def test_episode_clip_path_trims_via_reencode_video(tmp_path: Path, monkeypatch)
     src = tmp_path / "src.mp4"
     src.write_bytes(b"src")
     fake = _FakeMeta(video_keys=["observation.images.cam"], image_keys=[], video_path=src)
-    fake.episodes[0]["videos/observation.images.cam/from_timestamp"] = 1.5
-    fake.episodes[0]["videos/observation.images.cam/to_timestamp"] = 4.0
+    fake.fps = fps
+    fake.episodes[0]["videos/observation.images.cam/from_timestamp"] = start
+    fake.episodes[0]["videos/observation.images.cam/to_timestamp"] = end
     monkeypatch.setattr("lerobot.datasets.LeRobotDatasetMetadata", lambda *a, **k: fake)
 
     captured = {}
@@ -224,8 +294,8 @@ def test_episode_clip_path_trims_via_reencode_video(tmp_path: Path, monkeypatch)
 
     assert out == tmp_path / "clips" / "ep_000000.mp4"
     assert captured["src"] == src
-    assert captured["start_time_s"] == 1.5
-    assert captured["end_time_s"] == 4.0
+    assert captured["start_time_s"] == expected_start
+    assert captured["end_time_s"] == expected_end
     # H.264 so the clip is decodable by vllm's libav build (sources are often AV1).
     assert captured["encoder"].vcodec == "h264"
 
