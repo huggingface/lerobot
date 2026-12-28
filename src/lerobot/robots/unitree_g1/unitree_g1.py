@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
@@ -28,6 +29,7 @@ import numpy as np
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.controllers import LowLevelState, require_controlled
 from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _unitree_sdk_available, require_package
 
 from ..robot import Robot
@@ -529,28 +531,40 @@ class UnitreeG1(Robot):
         return obs
 
     def send_action(self, action: RobotAction) -> RobotAction:
-        # One hold from reading the ease-in to committing it: a reset() in between would be overwritten.
         with self._control_lock:
-            action_to_publish, ease_in_from, ease_in_start = self._ease_in(action)
+            write = self.prepare_direct_action(action)
+            return write()
 
-            tau: np.ndarray | None = None
-            if self.config.gravity_compensation and self.arm_ik is not None:
-                tau = np.zeros(NUM_MOTORS, dtype=np.float32)
-                action_np = np.array(
-                    [
-                        action_to_publish.get(f"{joint.name}.q", self.msg.motor_cmd[joint.value].q)
-                        for joint in self.arm_index
-                    ],
-                    dtype=np.float32,
-                )
-                arm_tau = self.arm_ik.solve_tau(action_np)
-                for local_idx, joint in enumerate(self.arm_index):
-                    tau[joint.value] = arm_tau[local_idx]
+    def prepare_direct_action(self, action: RobotAction) -> Callable[[], RobotAction]:
+        """Compute arm torque without holding the controller's motor write lock."""
+        solver = self.arm_ik if self.config.gravity_compensation else None
+        with self._control_lock:
+            if self._shutdown_event.is_set() or self.msg is None:
+                raise DeviceNotConnectedError("G1 command channel is closed")
+            msg = self.msg
+            targets, origins, started = self._ease_in(action)
+            if solver is not None:
+                # The solver needs both arms, including joints omitted from this update.
+                positions = [
+                    targets.get(f"{joint.name}.q", msg.motor_cmd[joint.value].q) for joint in self.arm_index
+                ]
 
-            self.publish_lowcmd(action_to_publish, tau=tau)
-            # A failed command must not start, advance or end the ease-in.
-            self._ease_in_from, self._ease_in_start = ease_in_from, ease_in_start
-        return {**action, **action_to_publish}
+        tau: np.ndarray | None = None
+        if solver is not None:
+            arm_tau = solver.solve_tau(np.asarray(positions, dtype=np.float32))
+            tau = np.zeros(NUM_MOTORS, dtype=np.float32)
+            for i, joint in enumerate(self.arm_index):
+                tau[joint.value] = arm_tau[i]
+
+        def write() -> RobotAction:
+            with self._control_lock:
+                if self._shutdown_event.is_set() or self.msg is not msg:
+                    raise DeviceNotConnectedError("G1 session ended while preparing the action")
+                self.publish_lowcmd(targets, tau=tau)
+                self._ease_in_from, self._ease_in_start = origins, started
+                return targets
+
+        return write
 
     @property
     def is_calibrated(self) -> bool:

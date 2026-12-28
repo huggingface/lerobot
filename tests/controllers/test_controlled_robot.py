@@ -619,6 +619,29 @@ class TestValidation:
 
 
 class TestCommandTimeout:
+    def test_command_that_expires_during_preparation_is_discarded(
+        self, clocked: Callable[[Controller], ControlledRobot], clock: FakeClock
+    ) -> None:
+        controller = JoystickController()
+        controller.feedback_timeout_s = 5.0
+        robot = clocked(controller)
+        driver = robot.robot
+        prepare = driver.prepare_direct_action
+
+        def slow_prepare(action: dict[str, float]) -> Callable[[], dict[str, float]]:
+            clock.advance(controller.command_timeout_s)
+            return prepare(action)
+
+        with (
+            patch.object(driver, "prepare_direct_action", side_effect=slow_prepare),
+            pytest.raises(TimeoutError, match="expired"),
+        ):
+            robot.send_action({"remote.ly": 0.75, "elbow.q": 0.4})
+
+        assert "direct" not in driver.kinds()
+        assert controller.wait_steps() == {}
+        assert robot.send_action({"elbow.q": 0.2}) == {"elbow.q": 0.2}
+
     def test_command_not_sent_again_falls_back_to_neutral(self, clocked: Any, clock: FakeClock) -> None:
         controller = JoystickController()
         robot = clocked(controller)

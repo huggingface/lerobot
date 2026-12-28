@@ -144,6 +144,9 @@ class FakeDriver(Robot):
     def passthrough_features(self) -> dict[str, type]:
         return dict.fromkeys(self.direct_joint_names, float)
 
+    def prepare_direct_action(self, action: RobotAction) -> Callable[[], RobotAction]:
+        return lambda: self.send_action(action)
+
     def read_state(self) -> LowLevelState | None:
         return LowLevelState(
             q=self.q.copy(),

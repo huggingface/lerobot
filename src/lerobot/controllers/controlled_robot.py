@@ -70,6 +70,10 @@ class LowLevelControl(Protocol):
         """The joint targets callers can still send while a controller runs (the G1's arms)."""
         ...
 
+    def prepare_direct_action(self, action: RobotAction) -> Callable[[], RobotAction]:
+        """Prepare a direct command without writing it. The returned function publishes it under `control_lock`."""
+        ...
+
     def read_state(self) -> LowLevelState | None:
         """The latest low-level state, decoded into arrays, or None before the first one.
 
@@ -209,6 +213,8 @@ class ControlledRobot(Robot):
         self._step_timeout_s = step_timeout_s
         # Held while the controller computes, so reset() can wait for a step in flight.
         self._stepping = threading.Lock()
+        # Keep calls in order while a direct target is prepared outside the motor write lock.
+        self._sending = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -439,13 +445,16 @@ class ControlledRobot(Robot):
             logger.exception("Failed to stop the robot after controller failure")
 
     @contextmanager
-    def _stop_on_failure(self) -> Iterator[None]:
-        """Stop the session if a caller's operation fails or is interrupted. Requires `control_lock`."""
+    def _stop_on_failure(self, generation: int | None = None) -> Iterator[None]:
+        """Fail only the session that started this operation, including slow command preparation."""
+        if generation is None:
+            generation = self._generation
         try:
             yield
         except BaseException as exc:
-            if self._session_open and self._controller_error is None:
-                self._fail(exc)
+            with self.robot.control_lock:
+                if self._session_open and self._controller_error is None and generation == self._generation:
+                    self._fail(exc)
             raise
 
     def _loop(self, stop: threading.Event) -> None:
@@ -591,20 +600,42 @@ class ControlledRobot(Robot):
         if self._resetting:
             self._raise_if_failed()
             raise RuntimeError("Reset in progress. Send a new action after reset() returns.")
-        with self.robot.control_lock:
-            self._require_session()
-            if generation != self._generation:
-                raise RuntimeError("Control was interrupted. Send a new action.")
-            command, direct = self._split(action)
-            if direct:
-                self._require_feedback()
-            if self._clock() >= expiry:
-                raise TimeoutError("Action expired before it could be sent. Send a new action.")
-            with self._stop_on_failure():
-                accepted = self.robot.send_action(direct) if direct else {}
-                self._command.update(command)
-                self._command_expiry.update(dict.fromkeys(command, expiry))
-            return {**command, **accepted}
+        if not self._sending.acquire(timeout=min(self.controller.command_timeout_s, threading.TIMEOUT_MAX)):
+            raise TimeoutError("Action expired while waiting for a previous action. Send a new action.")
+        try:
+            with self.robot.control_lock:
+                self._check_action_window(generation, expiry)
+                command, direct = self._split(action)
+                if not direct:
+                    self._buffer_command(command, expiry)
+                    return command
+
+            # A stop or a reset must still be able to take the lock during gravity compensation.
+            with self._stop_on_failure(generation):
+                write = self.robot.prepare_direct_action(direct)
+
+            with self.robot.control_lock:
+                self._check_action_window(generation, expiry, direct=True)
+                with self._stop_on_failure():
+                    accepted = write()
+                    self._buffer_command(command, expiry)
+                return {**command, **accepted}
+        finally:
+            self._sending.release()
+
+    def _buffer_command(self, command: RobotAction, expiry: float) -> None:
+        self._command.update(command)
+        self._command_expiry.update(dict.fromkeys(command, expiry))
+
+    def _check_action_window(self, generation: int, expiry: float, *, direct: bool = False) -> None:
+        """Check authority before preparation and publication. Requires `control_lock`."""
+        self._require_session()
+        if generation != self._generation:
+            raise RuntimeError("Control was interrupted. Send a new action.")
+        if direct:
+            self._require_feedback()
+        if self._clock() >= expiry:
+            raise TimeoutError("Action expired before it could be sent. Send a new action.")
 
     def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
         """Move to the controller's home pose (or `default_positions`), then start over from its neutral command.

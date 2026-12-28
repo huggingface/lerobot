@@ -24,6 +24,7 @@ Pure helper/config tests live in ``test_unitree_g1_utils.py``.
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -1418,6 +1419,35 @@ class TestPublishLowcmd:
 
 
 class TestSendAction:
+    def test_disconnect_can_stop_the_robot_during_arm_gravity_computation(
+        self, make_robot: MakeRobot
+    ) -> None:
+        factory, mocks = make_robot
+        robot = start(hardware_mode(factory(controller=LocomotionOnlyController(), ease_in_s=0.0)), mocks)
+        inner = g1(robot)
+        inner.config.gravity_compensation = True
+        inner.arm_ik = MagicMock()
+        entered, resume = threading.Event(), threading.Event()
+
+        def solve_tau(positions: np.ndarray) -> np.ndarray:
+            entered.set()
+            assert resume.wait(timeout=3)
+            return np.zeros_like(positions)
+
+        inner.arm_ik.solve_tau.side_effect = solve_tau
+        packets = record_packets(mocks)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            send = pool.submit(robot.send_action, {"kLeftElbow.q": 0.9, "remote.ly": 0.7})
+            try:
+                assert entered.wait(timeout=1)
+                pool.submit(robot.disconnect).result(timeout=1)
+                assert len(packets) == 1 and is_passive(packets[0])
+            finally:
+                resume.set()
+            with pytest.raises(ConnectionError):
+                send.result(timeout=1)
+        assert len(packets) == 1, "an old arm target was published after the stop"
+
     def test_token_only_action_stays_off_the_wire(self, make_robot: MakeRobot) -> None:
         """With a controller loaded, a token-only action has nothing for send_action to publish.
 
@@ -1533,14 +1563,16 @@ class TestReset:
         robot = start(factory(controller=controller, ease_in_s=2.0), mocks)
         shoulder = G1_29_JointArmIndex.kLeftShoulderPitch
         target = {f"{shoulder.name}.q": 1.25}
-        clock = MagicMock(return_value=100.0)
+        sender = threading.current_thread()
 
         robot.reset()
-        with patch("lerobot.robots.unitree_g1.unitree_g1.time.monotonic", clock):
-            sent = [robot.send_action(target)[f"{shoulder.name}.q"]]
-            for now in (101.0, 102.0, 103.0):
-                clock.return_value = now
-                sent.append(robot.send_action(target)[f"{shoulder.name}.q"])
+        # Advance only the arm's ease-in clock. The subscriber must timestamp real feedback normally.
+        with patch("lerobot.robots.unitree_g1.unitree_g1.time", wraps=time) as clock:
+            times = iter((100.0, 101.0, 102.0, 103.0))
+            clock.monotonic.side_effect = (
+                lambda: next(times) if threading.current_thread() is sender else time.monotonic()
+            )
+            sent = [robot.send_action(target)[f"{shoulder.name}.q"] for _ in range(4)]
 
         assert sent == pytest.approx([0.25, 0.75, 1.25, 1.25])
         assert robot.msg.motor_cmd[shoulder.value].q == pytest.approx(1.25)
