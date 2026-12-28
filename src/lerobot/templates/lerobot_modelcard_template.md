@@ -59,6 +59,8 @@ FLUX 3 Action (`flux3`) is Black Forest Labs' video-action model: the FLUX.3 vid
 [DM05](https://huggingface.co/Dexmal/DM05) is Dexmal's Vision-Language-Action model for robot control. It conditions on camera observations, robot state, and language instructions to predict continuous action chunks with a flow-matching action expert.
 {% elif model_name == "fineart_vla" %}
 FineART-VLA is a single end-to-end policy from Scale AI and Hugging Face that extends π₀.₅ with a trained language head: it predicts its next subtask in language (System 2) and executes it with a flow-matching action expert (System 1), using knowledge insulation to protect the pretrained VLM. It is mid-trained on the densely subtask-annotated FineART bimanual dataset.
+{% elif model_name == "ora" %}
+[Ora](https://ora-omni.github.io) is Amazon FAR's vision-language-action model on a Qwen3.5-9B backbone. It runs an episode as one multi-turn conversation in which it chooses at each step between reasoning in text and acting with action tokens decoded by a learned codec.
 {% elif model_name == "g05" %}
 [G0.5](https://huggingface.co/OpenGalaxea/G05) is a vision-language-action model from Galaxea that generates chain-of-thought text and robot actions in a single autoregressive stream on a Qwen3.5 backbone.
 
@@ -125,6 +127,7 @@ This policy has been trained and pushed to the Hub using [LeRobot](https://githu
   "dm05": "dm05",
   "fineart_vla": "fineart_vla",
   "g05": "g05",
+  "ora": "ora",
   "nat_vla": "nat_vla",
   "cosmos3_nano": "cosmos3",
   "cosmos3_edge": "cosmos3"

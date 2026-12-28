@@ -175,9 +175,9 @@ class SyncInferenceEngine(InferenceEngine):
         with torch.inference_mode(), autocast_ctx:
             observation = prepare_observation_for_inference(obs_frame, self._device, task, self._robot_type)
             observation = self._mark_query(observation, query)
-            # Reusing the action path's preprocessor is safe only while its steps are
-            # stateless per call; the one that is not (an enabled RelativeActionsProcessorStep)
-            # is rejected for this backend at context-build time.
+            # Reuses the action path's preprocessor. An enabled RelativeActionsProcessorStep caches
+            # this observation's state, which is harmless: the queue was just dropped, so the next
+            # action re-anchors on its own observation.
             observation = self._preprocessor(observation)
             # No str() coercion: _service_query validates the return value.
             return self._policy.generate_text(observation)

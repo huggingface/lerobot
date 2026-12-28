@@ -67,7 +67,7 @@ def test_validate_feature_language_warns_only_on_non_empty_value(caplog):
 
 def test_style_registry_routes_columns():
     assert {"subtask", "plan", "memory", "motion", "task_aug"} == PERSISTENT_STYLES
-    assert {"interjection", "vqa", "trace"} == EVENT_ONLY_STYLES
+    assert {"interjection", "vqa", "trace", "cot"} == EVENT_ONLY_STYLES
     assert PERSISTENT_STYLES | EVENT_ONLY_STYLES <= STYLE_REGISTRY
 
     assert column_for_style("subtask") == LANGUAGE_PERSISTENT
@@ -78,6 +78,7 @@ def test_style_registry_routes_columns():
     assert column_for_style("interjection") == LANGUAGE_EVENTS
     assert column_for_style("vqa") == LANGUAGE_EVENTS
     assert column_for_style("trace") == LANGUAGE_EVENTS
+    assert column_for_style("cot") == LANGUAGE_EVENTS
     assert column_for_style(None) == LANGUAGE_EVENTS
 
 

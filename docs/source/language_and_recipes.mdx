@@ -31,7 +31,7 @@ The two optional columns live next to frame data in
 `data/chunk-*/file-*.parquet`:
 
 - `language_persistent`: a list of rows broadcast across every frame in an episode for state that remains active, such as `subtask`, `plan`, and `memory`.
-- `language_events`: a list of rows only on the exact frame where an event was emitted, such as `interjection`, `vqa`, and speech tool calls.
+- `language_events`: a list of rows only on the exact frame where an event was emitted, such as `interjection`, `vqa`, `cot` (a chain of thought: the free-text reasoning a policy writes before acting), and speech tool calls.
 
 Both columns share the same row shape (event rows omit `timestamp` because the
 frame the row sits on already provides it):
@@ -77,6 +77,27 @@ messages:
   - { role: assistant, content: "${subtask}", stream: low_level, target: true }
 ```
 
+`if_present: <binding>` skips a turn when that binding resolves to nothing, and `if_absent: <binding>` skips it
+when the binding resolves to a row, so one turn can stand in for another:
+
+```yaml
+messages:
+  - role: user
+    content: "${task}"
+    stream: high_level
+  - role: assistant
+    content: "${cot}"
+    stream: high_level
+    target: true
+    if_present: cot
+  - role: assistant
+    content: "${subtask}"
+    stream: high_level
+    target: true
+    if_present: subtask
+    if_absent: cot
+```
+
 A recipe can also branch into a weighted **blend** of sub-recipes. At sample
 time, exactly one branch is selected deterministically from the sample index,
 so different frames train different objectives (e.g. memory updates vs.
@@ -94,6 +115,7 @@ Event styles only exist on their exact timestamp:
 
 - `emitted_at(t, style=interjection)`
 - `emitted_at(t, style=vqa, role=user, camera=observation.images.top)`
+- `emitted_at(t, style=cot, role=assistant)`
 - `emitted_at(t, role=assistant, tool_name=say)`
 
 Exact event matching has no tolerance window, so writers must stamp event rows with frame timestamps from the parquet data.
