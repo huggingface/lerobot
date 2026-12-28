@@ -326,6 +326,41 @@ To re-encode only one stream type and leave the other untouched, use the Python 
 > [!NOTE]
 > When re-encoding depth videos, the existing depth quantization parameters (`depth_min`, `depth_max`, `shift`, `use_log`) and the `is_depth_map` flag are **preserved** — re-encoding only changes the codec/quality of the stored stream, not how depth is dequantized on load.
 
+### Edit one dataset of a repository that holds several
+
+When a repository stores its datasets in subfolders, select the one to edit with `--subfolder`. `--root` and `--new_root` are then the local copies of the repositories, and the datasets live in `root/subfolder` and `new_root/new_subfolder`. Every operation supports it, and the other datasets of the repository are left untouched.
+
+```bash
+# Save the edited dataset to another folder of the same repository
+lerobot-edit-dataset \
+    --repo_id lab/cup \
+    --root /data/cup \
+    --subfolder real/corrections \
+    --new_repo_id lab/cup \
+    --new_root /data/cup \
+    --new_subfolder release/corrections \
+    --operation.type delete_episodes \
+    --operation.episode_indices "[7]"
+
+# Merge two datasets of the same repository
+lerobot-edit-dataset \
+    --new_repo_id lab/cup \
+    --new_root /data/cup \
+    --new_subfolder release/all \
+    --operation.type merge \
+    --operation.repo_ids "['lab/cup', 'lab/cup']" \
+    --operation.roots "['/data/cup', '/data/cup']" \
+    --operation.subfolders "['real/history', 'release/corrections']"
+```
+
+- `--new_subfolder` defaults to `--subfolder`, so the edited dataset keeps its path inside the output repository. For `merge`, it defaults to the repository root.
+- `modify_tasks` only works in place, so it refuses a different `--new_subfolder`.
+- `split` writes each split to its own repository, e.g. `lab/cup_train` and `lab/cup_val`, under the same subfolder.
+- An existing output folder is never replaced, and neither is an existing `<subfolder>_old` backup of an in-place edit: rename or remove it first.
+- Quote a folder name made only of digits, e.g. `--subfolder "'0010'"`: the command line reads a bare `0010` as the number 8.
+
+The functions of `lerobot.datasets.dataset_tools` that create a dataset take this path as `output_subfolder`. Unlike `--new_subfolder`, it does not default to the subfolder of the source dataset: without it, the dataset is stored in `output_dir` itself.
+
 ### Show the information of datasets
 
 Show the information of datasets such as number of episode, number of frame, File size and so on.
