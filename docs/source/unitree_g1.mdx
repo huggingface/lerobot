@@ -481,10 +481,10 @@ During `reset()`, `send_action()` raises `RuntimeError` immediately. A reset or 
 
 `connect()` and `disconnect()` can be called again safely:
 
-- `connect()` on a running session does nothing.
+- `connect()` on a running session does nothing if the driver is connected.
 - If `connect()` fails partway, the robot is disconnected again before the error is raised.
 - After a controller failure, `connect()` raises until `disconnect()` has been called.
-- `send_action()` and `reset()` raise `DeviceNotConnectedError` outside a session.
+- `send_action()`, `reset()` and `get_observation()` raise `DeviceNotConnectedError` outside a session.
 - If the controller thread is stuck inside a step for more than two seconds, `disconnect()` still disconnects the robot and then raises `TimeoutError`. Nothing the stuck step computes is published, and `connect()` refuses to start a new session until it returns.
 
 ### Holding and Recording
@@ -509,6 +509,15 @@ Recording stores the action as it was requested, in the units of the robot's act
 | The controller raises, or returns nonfinite or incomplete joint targets | The session fails the same way, before any target of that step is written.                                                                                                       |
 | A direct arm write or `reset()` fails or is interrupted                 | The session fails. LeRobot requests the same stop and propagates the error.                                                                                                      |
 | An action with an unknown key or a value that is not a finite number    | `send_action()` raises `ValueError` and ignores the whole action. The last valid command stays in force until its own deadline.                                                  |
+
+If the driver reports a disconnect during a session, `ControlledRobot` discards buffered inputs,
+waiting actions and predictions in progress. It pauses joint writes. Calls to `connect()`, `send_action()`,
+`reset()` and `get_observation()` raise `RuntimeError` until the driver recovers. Send a new action to resume
+motion. If the driver stays offline or stops providing motor states, the control loop requests a stop
+once the last accepted feedback exceeds `feedback_timeout_s`. Disconnect and reconnect after a failure.
+
+The G1 driver still reports a connection after receiving its first motor state. LeRobot checks the age
+of that state before direct arm commands and homing as well as during controller steps.
 
 Commands and feedback age separately. Arm targets sent next to a locomotion controller do not refresh
 the command deadline, so moving the arms never keeps a walking command alive. Both deadlines are checked

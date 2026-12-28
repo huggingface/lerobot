@@ -703,11 +703,10 @@ def test_local_rollout_dispatches_and_records_the_policy_keys(
     from lerobot.utils.action_interpolator import ActionInterpolator
 
     factory, _ = make_robot
-    robot = factory(controller=LocomotionOnlyController())
-    with patch.object(robot, "connect") as connect:
-        ctx = build_g1_rollout(robot, policy_keys, named=named, strategy=strategy)
+    robot = hardware_mode(factory(controller=LocomotionOnlyController()))
+    ctx = build_g1_rollout(robot, policy_keys, named=named, strategy=strategy)
 
-    connect.assert_called_once()
+    assert robot.is_connected
     assert ctx.data.dataset_features[ACTION]["names"] == list(policy_keys)
     observation = {f"{joint.name}.q": 0.0 for joint in G1_29_JointIndex}
     assert ctx.data.dataset_features[OBS_STATE]["names"] == list(observation)

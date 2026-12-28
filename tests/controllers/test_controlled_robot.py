@@ -271,32 +271,35 @@ class TestFreshSession:
         assert ("direct", {"elbow.q": 0.4}) in driver.packets
         assert controller.wait_steps() == {"remote.ly": 0.25}
 
-    @pytest.mark.parametrize("reconnect", [False, True], ids=["reset", "reconnect"])
-    def test_action_waiting_for_the_lock_cannot_cross_a_reset_or_reconnect(
-        self, connected: Callable[[Controller], ControlledRobot], driver: FakeDriver, reconnect: bool
+    @pytest.mark.parametrize("event", ["reset", "reconnect", "driver-loss"])
+    def test_action_waiting_for_the_lock_cannot_cross_a_restart_or_driver_loss(
+        self, connected: Callable[[Controller], ControlledRobot], driver: FakeDriver, event: str
     ) -> None:
         controller = JoystickController()
         robot = connected(controller)
         sender = threading.current_thread()
         lock = driver.control_lock
 
-        def restart() -> None:
-            if reconnect:
+        def interrupt() -> None:
+            if event == "reconnect":
                 robot.disconnect()
                 robot.connect()
-            else:
+            elif event == "reset":
                 robot.reset()
+            else:
+                with patch.object(driver, "_connected", False):
+                    assert not robot.is_connected
 
-        def control_lock(_: FakeDriver) -> threading.RLock:
-            # Let the other thread finish the reset before the sender acquires the lock.
-            if threading.current_thread() is sender:
-                pool.submit(restart).result(timeout=WAIT_S)
+        def control_lock(current: FakeDriver) -> threading.RLock:
+            # Finish the interruption before this sender acquires the lock.
+            if current is driver and threading.current_thread() is sender:
+                pool.submit(interrupt).result(timeout=WAIT_S)
             return lock
 
         with (
             ThreadPoolExecutor(max_workers=1) as pool,
             patch.object(FakeDriver, "control_lock", property(control_lock)),
-            pytest.raises(RuntimeError, match="reset or reconnected"),
+            pytest.raises(RuntimeError, match="Send a new action"),
         ):
             robot.send_action({"remote.ly": 0.75, "elbow.q": 0.9})
 
@@ -771,6 +774,147 @@ class TestFeedbackTimeout:
 
         assert "stop" not in driver.kinds()
         assert driver.wait_for("targets") == NEUTRAL_LEGS
+
+
+class TestDriverLoss:
+    def test_driver_loss_rejects_calls_and_discards_buffered_input(
+        self, connected: Callable[[Controller], ControlledRobot], driver: FakeDriver
+    ) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        robot.send_action({"remote.lx": 0.5})
+        controller.wait_steps()
+
+        with patch.object(driver, "_connected", False):
+            for call in (robot.connect, robot.get_observation, robot.reset):
+                with pytest.raises(RuntimeError, match="driver is not ready"):
+                    call()
+            with pytest.raises(RuntimeError, match="driver is not ready"):
+                robot.send_action({"remote.ly": 0.9, "elbow.q": 0.3})
+
+        assert not {"direct", "home"} & set(driver.kinds())
+        assert controller.wait_steps() == {}
+        fresh = {"remote.ly": 0.25, "elbow.q": 0.4}
+        assert robot.send_action(fresh) == fresh
+        assert controller.wait_steps() == {"remote.ly": 0.25}
+
+    @pytest.mark.parametrize("observer", ["caller", "worker"])
+    def test_brief_loss_during_inference_discards_the_prediction(
+        self, connected: Callable[[Controller], ControlledRobot], driver: FakeDriver, observer: str
+    ) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        robot.send_action({"remote.lx": 0.5})
+        controller.wait_steps()
+        controller.pause()
+        published = len(driver.packets)
+
+        # Only the caller or only the worker sees the loss before the driver recovers.
+        ready = iter([False])
+        with patch.object(FakeDriver, "is_connected", property(lambda _: next(ready, True))):
+            try:
+                if observer == "caller":
+                    assert not robot.is_connected
+            finally:
+                controller.gate.set()
+            driver.wait_for("targets", count=2)
+
+        assert all(packet == NEUTRAL_LEGS for packet in driver.packets[published:])
+
+    def test_loss_while_reset_waits_for_a_step_keeps_the_session(
+        self, connected: Callable[[Controller], ControlledRobot], driver: FakeDriver
+    ) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        controller.pause()
+        answers = iter([True, False])  # Connected when reset() starts, lost once the step returns.
+
+        def is_connected(_: FakeDriver) -> bool:
+            controller.gate.set()
+            return next(answers, True)
+
+        with (
+            patch.object(FakeDriver, "is_connected", property(is_connected)),
+            pytest.raises(RuntimeError, match="driver is not ready"),
+        ):
+            robot.reset()
+
+        robot.send_action({"remote.lx": 0.25})
+        assert controller.wait_steps() == {"remote.lx": 0.25}
+        assert not {"home", "stop"} & set(driver.kinds())
+
+    @pytest.mark.parametrize("loss", ["driver", "feedback"])
+    def test_prolonged_loss_stops_the_session(
+        self,
+        clocked: Callable[[Controller], ControlledRobot],
+        clock: FakeClock,
+        loss: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        assert isinstance(driver, FakeDriver)
+
+        def lose_feedback() -> None:
+            if loss == "driver":
+                driver._connected = False  # The fake still provides fresh samples.
+            else:
+                monkeypatch.setattr(driver, "read_state", lambda: None)
+            clock.advance(controller.feedback_timeout_s + 0.1)
+
+        # Start the outage just after a successful write, with no pending step.
+        driver.after_targets = lose_feedback
+        driver.wait_until("stop")
+        assert driver.kinds()[-2:] == ["targets", "stop"]
+        with pytest.raises(RuntimeError, match="Controller stopped") as exc:
+            robot.get_observation()
+        assert isinstance(exc.value.__cause__, TimeoutError)
+
+    @pytest.mark.parametrize("startup", [True, False], ids=["connect", "reset"])
+    def test_stale_feedback_blocks_homing(self, driver: FakeDriver, clock: FakeClock, startup: bool) -> None:
+        driver.clock = clock
+        controller = JoystickController()
+        controller.default_angles = np.zeros(4, np.float32)
+        robot = ControlledRobot(driver, controller, clock=clock)
+        try:
+            if not startup:
+                robot.connect()
+            homes = driver.kinds().count("home")
+            with driver.control_lock:
+                driver.feedback_at = clock.now
+                clock.advance(controller.feedback_timeout_s + 0.1)
+                with pytest.raises(TimeoutError, match="feedback"):
+                    if startup:
+                        robot.connect()
+                    else:
+                        robot.reset()
+            assert driver.kinds().count("home") == homes
+            assert driver.kinds()[-1] == "stop"
+        finally:
+            robot.disconnect()
+
+    def test_stale_feedback_blocks_a_direct_target_while_inference_stalls(
+        self, clocked: Callable[[Controller], ControlledRobot], clock: FakeClock
+    ) -> None:
+        """The driver still reports connected, on its last cached state."""
+        controller = JoystickController()
+        robot = clocked(controller)
+        driver = robot.robot
+        assert isinstance(driver, FakeDriver)
+        controller.pause()
+        published = len(driver.packets)
+
+        driver.feedback_at = clock.now
+        clock.advance(0.6)
+        try:
+            with pytest.raises(TimeoutError, match="feedback"):
+                robot.send_action({"elbow.q": 0.3})
+        finally:
+            controller.gate.set()
+        wait_for_controller_threads_to_exit()
+
+        assert driver.packets[published:] == [("stop",)]
 
 
 class TestLifecycle:
