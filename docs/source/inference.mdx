@@ -151,10 +151,11 @@ lerobot-rollout \
 During a DAgger pause, rollout uses the robot's configured hold when available. Otherwise it stops
 sending actions. For GR00T and Holosoma the previous velocity can remain active until the controller's
 command timeout. A robot without a hold or a command timeout can keep moving. A pause is not an
-emergency stop. For a passive leader, smooth handover starts from the joint targets the driver last
-accepted. This keeps the commanded grip when an object prevents the fingers from closing fully.
-Joints without a previous target start from their measured position. Base velocity and joystick inputs
-stay at zero during the transition. Actions without joint position targets skip this interpolation.
+emergency stop. For a passive leader, smooth handover starts from the held joint targets when the
+robot supports position hold. This preserves the initial grip on an object. Otherwise, handover starts
+from measured joint positions because a remote host may have clipped the request. Base velocity and
+joystick inputs stay at zero during the transition. Actions without joint position targets skip this
+interpolation.
 
 **Keyboard controls** (default input device):
 

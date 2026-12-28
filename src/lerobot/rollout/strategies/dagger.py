@@ -405,7 +405,7 @@ class DAggerStrategy(RolloutStrategy):
                             interpolator,
                             teleop,
                             ctx,
-                            robot.last_applied_action,
+                            robot.last_sent_action,
                             timer,
                         )
                         if new_phase == DAggerPhase.CORRECTING:
@@ -591,7 +591,7 @@ class DAggerStrategy(RolloutStrategy):
                             interpolator,
                             teleop,
                             ctx,
-                            robot.last_applied_action,
+                            robot.last_sent_action,
                             timer,
                         )
                         if new_phase == DAggerPhase.CORRECTING:
@@ -763,8 +763,9 @@ class DAggerStrategy(RolloutStrategy):
                     teleop_action = get_teleop_action(teleop, obs)
                     processed = ctx.processors.teleop_action_processor((teleop_action, obs))
                     target = ctx.processors.robot_action_processor((processed, obs))
-                    # Keep the load on a gripper or arm. Use feedback only for joints without a target.
-                    follower_smooth_move_to(robot, {**obs, **(prev_action or {})}, target)
+                    # Only a position hold can retain the sent target through the pause.
+                    start = prev_action if robot.supports_position_hold and prev_action else obs
+                    follower_smooth_move_to(robot, start, target)
                 else:
                     logger.warning(
                         "Skipping smooth handover because the action has no joint position targets"

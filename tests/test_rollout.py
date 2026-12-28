@@ -533,7 +533,7 @@ def test_thread_safe_robot_delegates():
     action = {"motor_1.pos": 0.0, "motor_2.pos": 1.0, "motor_3.pos": 2.0}
     result = wrapper.send_action(action)
     assert result == action
-    assert wrapper.last_applied_action == action
+    assert wrapper.last_sent_action == action
 
     robot.disconnect()
 
@@ -1092,7 +1092,7 @@ def _make_loop_ctx(fps: float, multiplier: int, num_ticks: int, on_tick=None):
         display_port=None,
         use_torch_compile=False,
     )
-    robot = MagicMock(last_applied_action=None)
+    robot = MagicMock(last_sent_action=None)
     calls = {"n": 0}
 
     def _get_observation():
@@ -1353,8 +1353,9 @@ def test_dagger_pause_never_replays_the_policy_action(record_autonomous: bool, s
 
 
 @pytest.mark.parametrize("record_autonomous", [True, False])
-def test_dagger_holds_and_hands_over_the_applied_target(
-    monkeypatch: pytest.MonkeyPatch, record_autonomous: bool
+@pytest.mark.parametrize("position_hold", [True, False], ids=["held-gripper", "remote-arm"])
+def test_dagger_starts_handover_from_held_or_measured_positions(
+    monkeypatch: pytest.MonkeyPatch, record_autonomous: bool, position_hold: bool
 ) -> None:
     from lerobot.rollout import DAggerStrategyConfig
     from lerobot.rollout.robot_wrapper import ThreadSafeRobot
@@ -1378,9 +1379,13 @@ def test_dagger_holds_and_hands_over_the_applied_target(
     driver = ctx.hardware.robot_wrapper
     driver.action_features = {"m.pos": float}
     driver.supports_command_hold = False
-    driver.supports_position_hold = True
-    # The driver clips the first request. A loaded gripper never reaches that target.
-    driver.send_action.side_effect = lambda action: {"m.pos": min(action["m.pos"], 0.75)}
+    driver.supports_position_hold = position_hold
+    if position_hold:
+        # A loaded gripper may never reach the clipped target.
+        driver.send_action.side_effect = lambda action: {"m.pos": min(action["m.pos"], 0.75)}
+    else:
+        # A remote client can echo the request without knowing what the host applied.
+        driver.send_action.side_effect = lambda action: action
     ctx.hardware.robot_wrapper = ThreadSafeRobot(driver)
     ctx.hardware.teleop.feedback_features = {}
     ctx.hardware.teleop.get_action.return_value = {"m.pos": 0.5}
@@ -1393,9 +1398,11 @@ def test_dagger_holds_and_hands_over_the_applied_target(
     finally:
         strategy.teardown(ctx)
 
-    # Policy request, two holds, first handover target and final human target.
     sent = [call.args[0]["m.pos"] for call in driver.send_action.call_args_list]
-    assert sent[:4] == [1.0, 0.75, 0.75, 0.75]
+    if position_hold:
+        assert sent[:4] == [1.0, 0.75, 0.75, 0.75]  # Request, two holds, first handover target.
+    else:
+        assert sent[:2] == [1.0, 3.0]  # Request and measured position at handover.
     assert sent[-1] == 0.5
 
 
