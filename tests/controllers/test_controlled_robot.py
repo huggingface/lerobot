@@ -89,9 +89,10 @@ def clocked(tmp_path: Path, clock: FakeClock) -> Iterator[Any]:
 
 
 def wait_for_controller_threads_to_exit() -> None:
+    names = {"fake_driver-controller", "fake_driver-watchdog"}
     deadline = time.monotonic() + WAIT_S
-    while any(thread.name == "fake_driver-controller" for thread in threading.enumerate()):
-        assert time.monotonic() < deadline, "controller thread never returned"
+    while any(thread.name in names for thread in threading.enumerate()):
+        assert time.monotonic() < deadline, "controller or watchdog thread never returned"
         time.sleep(0.001)
 
 
@@ -857,6 +858,200 @@ class TestFeedbackTimeout:
         assert driver.wait_for("targets") == NEUTRAL_LEGS
 
 
+class WatchedClock(FakeClock):
+    """A fake clock that tells when the watchdog reads it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._read = threading.Event()
+
+    def __call__(self) -> float:
+        if threading.current_thread().name.endswith("-watchdog"):
+            self._read.set()
+        return super().__call__()
+
+    def wait_for_watchdog(self) -> None:
+        """Return once the watchdog has made a full check at the current time."""
+        # A check reads the clock at most twice, and one may already be under way.
+        for _ in range(3):
+            self._read.clear()
+            assert self._read.wait(WAIT_S), "the watchdog stopped checking"
+
+
+class TestInferenceWatchdog:
+    @pytest.fixture
+    def clock(self) -> WatchedClock:
+        return WatchedClock()
+
+    @pytest.fixture
+    def controller(self) -> Iterator[JoystickController]:
+        """The timeout is also how often the watchdog wakes in real time while the clock stands still."""
+        controller = JoystickController()
+        controller.feedback_timeout_s = 0.05
+        yield controller
+        controller.gate.set()
+
+    def test_stuck_step_stops_the_robot_before_it_returns(
+        self, clocked: Any, clock: WatchedClock, controller: JoystickController
+    ) -> None:
+        robot = clocked(controller)
+        driver = robot.robot
+        controller.pause()
+        published = len(driver.packets)
+
+        try:
+            clock.advance(0.1)
+            driver.wait_until("stop")  # The step is still held.
+            with pytest.raises(RuntimeError, match="Controller stopped") as err:
+                robot.send_action({"elbow.q": 0.3})
+        finally:
+            controller.gate.set()
+        wait_for_controller_threads_to_exit()
+
+        assert isinstance(err.value.__cause__, TimeoutError)
+        assert driver.packets[published:] == [("stop",)], "the late step was published"
+
+    def test_reconnected_session_starts_clean_and_is_watched(
+        self, clocked: Any, clock: WatchedClock, controller: JoystickController
+    ) -> None:
+        robot = clocked(controller)
+        driver = robot.robot
+        for _ in range(2):
+            controller.pause()
+            driver.packets.clear()
+            try:
+                clock.advance(0.1)
+                driver.wait_until("stop")
+            finally:
+                controller.gate.set()
+            robot.disconnect()
+
+            robot.connect()
+            robot.send_action({"remote.lx": 0.25})
+            assert controller.wait_steps() == {"remote.lx": 0.25}
+
+    def test_direct_input_flows_while_the_pending_step_is_fresh(
+        self, clocked: Any, clock: WatchedClock, controller: JoystickController
+    ) -> None:
+        robot = clocked(controller)
+        driver = robot.robot
+        controller.pause()
+
+        try:
+            clock.advance(0.04)
+            clock.wait_for_watchdog()
+            assert robot.send_action({"elbow.q": 0.3}) == {"elbow.q": 0.3}
+        finally:
+            controller.gate.set()
+
+        driver.wait_for("targets")
+        assert ("direct", {"elbow.q": 0.3}) in driver.packets
+        assert "stop" not in driver.kinds()
+
+    def test_time_between_steps_is_not_a_stuck_step(
+        self, clocked: Any, clock: WatchedClock, controller: JoystickController
+    ) -> None:
+        robot = clocked(controller)
+        driver = robot.robot
+        read_state = driver.read_state
+        reading, release = threading.Event(), threading.Event()
+
+        def held_read() -> Any:
+            reading.set()
+            assert release.wait(WAIT_S)
+            return read_state()
+
+        with patch.object(driver, "read_state", side_effect=held_read):
+            assert reading.wait(WAIT_S)
+            clock.advance(0.1)  # The last feedback is stale, but no step is running on it.
+            clock.wait_for_watchdog()
+            release.set()
+            controller.wait_steps()
+
+        assert "stop" not in driver.kinds()
+
+    def test_homing_time_does_not_count_against_the_next_step(
+        self, clocked: Any, clock: WatchedClock, controller: JoystickController
+    ) -> None:
+        robot = clocked(controller)
+        driver = robot.robot
+        with patch.object(driver, "reset", side_effect=lambda **kwargs: clock.advance(3.0)):
+            robot.reset()
+
+        controller.pause()
+        clock.wait_for_watchdog()
+        controller.gate.set()
+
+        controller.wait_steps()
+        assert "stop" not in driver.kinds()
+
+    def test_reset_does_not_outwait_the_feedback_of_a_stuck_step(
+        self, clocked: Any, clock: WatchedClock, controller: JoystickController
+    ) -> None:
+        robot = clocked(controller)
+        driver = robot.robot
+        controller.pause()
+        published = len(driver.packets)
+
+        with driver.control_lock:  # The watchdog cannot act before reset() does.
+            clock.advance(0.1)
+            with pytest.raises(RuntimeError, match="Controller stopped") as err:
+                robot.reset()
+        controller.gate.set()
+        wait_for_controller_threads_to_exit()
+
+        assert "still running after 0.000 s" in str(err.value.__cause__)
+        assert driver.packets[published:] == [("stop",)]
+
+    def test_disconnect_stops_the_motors_before_waiting_for_a_stuck_step(
+        self, driver: FakeDriver, controller: JoystickController
+    ) -> None:
+        controller.feedback_timeout_s = 5.0  # Only disconnect() stops the robot here.
+        robot = ControlledRobot(driver, controller, step_timeout_s=0.5)
+        robot.connect()
+        controller.pause()
+        disconnect = driver.disconnect
+
+        def disconnect_then_release() -> None:
+            disconnect()
+            controller.gate.set()
+
+        # The step only returns once the driver is disconnected, so waiting first would time out.
+        with patch.object(driver, "disconnect", side_effect=disconnect_then_release):
+            robot.disconnect()
+
+        assert driver.packets[-1] == ("stop",)
+
+    def test_watchdog_waiting_for_the_lock_cannot_fail_an_ended_session(
+        self, driver: FakeDriver, clock: WatchedClock, controller: JoystickController
+    ) -> None:
+        driver.clock = clock
+        robot = ControlledRobot(driver, controller, step_timeout_s=0.05, clock=clock)
+        robot.connect()
+        controller.pause()
+        published = len(driver.packets)
+        lock = driver.control_lock
+        waiting, ended = threading.Event(), threading.Event()
+
+        def control_lock(_: FakeDriver) -> threading.RLock:
+            # Park the watchdog just before it takes the lock, until the session has ended.
+            if threading.current_thread().name.endswith("-watchdog"):
+                waiting.set()
+                assert ended.wait(WAIT_S)
+            return lock
+
+        with patch.object(FakeDriver, "control_lock", property(control_lock)):
+            assert waiting.wait(WAIT_S)
+            clock.advance(0.1)
+            with pytest.raises(TimeoutError, match="did not stop"):
+                robot.disconnect()
+            ended.set()
+            controller.gate.set()
+        wait_for_controller_threads_to_exit()
+
+        assert driver.packets[published:] == [("stop",)], "the watchdog stopped an ended session"
+
+
 class TestDriverLoss:
     def test_driver_loss_rejects_calls_and_discards_buffered_input(
         self, connected: Callable[[Controller], ControlledRobot], driver: FakeDriver
@@ -987,10 +1182,12 @@ class TestDriverLoss:
         published = len(driver.packets)
 
         driver.feedback_at = clock.now
-        clock.advance(0.6)
         try:
-            with pytest.raises(TimeoutError, match="feedback"):
-                robot.send_action({"elbow.q": 0.3})
+            # Hold the lock so the caller sees the stale feedback before the watchdog does.
+            with driver.control_lock:
+                clock.advance(0.6)
+                with pytest.raises(TimeoutError, match="feedback"):
+                    robot.send_action({"elbow.q": 0.3})
         finally:
             controller.gate.set()
         wait_for_controller_threads_to_exit()
