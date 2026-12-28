@@ -339,3 +339,85 @@ def test_submitting_text_pins_the_prefix_in_the_same_step_that_reads_it(make_wor
     assert request.prefix is not None
     assert request.prefix.version == request.prefix_version
     assert request.prefix.refs == 1
+
+
+# -- failures and interruptions mid-token --------------------------------------------------------
+
+
+def test_a_rejected_request_does_not_pin_the_prefix(make_worker):
+    # The prefix is pinned so that the request can read it. A request that is refused never
+    # reads anything, so leaving the pin would keep that frame's KV alive for as long as the
+    # worker lives, with nothing to ever release it.
+    worker, store, _adapter = make_worker()
+    store.publish(_kv(1))
+
+    with pytest.raises(ValueError, match="max_new_tokens must be positive"):
+        worker.submit_text(prompt(1), 0)
+
+    assert store.latest().refs == 0
+    assert worker.pending_text == 0
+
+
+def test_a_failing_decode_finishes_the_request_with_its_error(make_worker):
+    # One request's failure is that request's problem: it ends with the error attached and its
+    # prefix released, and the schedule keeps serving everything else.
+    boom = RuntimeError("the model fell over")
+
+    def explode(step):
+        if step == 1:  # the first token decoded is the failing request's
+            raise boom
+
+    worker, store, _adapter = make_worker(on_text_step=explode)
+    store.publish(_kv(1))
+    failing = worker.submit_text(prompt(1), 4)
+    healthy = worker.submit_text(prompt(2), 4)
+
+    worker.drain_text()
+
+    assert failing.done
+    assert failing.error is boom
+    assert failing.pending == 4
+    assert healthy.done
+    assert healthy.error is None
+    assert len(healthy.tokens) == 4
+    assert store.latest().refs == 0
+
+
+def test_a_failing_decode_does_not_kill_the_worker_thread(make_worker):
+    def explode(step):
+        raise RuntimeError("the model fell over")
+
+    worker, store, _adapter = make_worker(on_text_step=explode)
+    store.publish(_kv(1))
+
+    with worker:
+        request = worker.submit_text(prompt(1), 4)
+        assert _wait_until(lambda: request.done)
+        future = worker.submit_action(lambda: "still here")
+        assert worker.wait(future, timeout=5.0) == "still here"
+
+    assert isinstance(request.error, RuntimeError)
+
+
+def test_dropping_text_mid_token_also_drops_the_request_being_decoded(make_worker):
+    # While a token is in flight its request is in neither queue — it has been popped and not
+    # yet requeued. A drop that only looked at the queue would miss it, and when the token
+    # finished the request would carry on against a prefix the caller thought was gone.
+    worker, store, _adapter = make_worker()
+    store.publish(_kv(1))
+
+    def drop_everything(step):
+        worker.drop_text()
+        store.clear()
+
+    worker.adapter._on_text_step = drop_everything
+    request = worker.submit_text(prompt(1), 4)
+
+    worker.tick()  # the token in flight is the one the drop lands on
+    worker.adapter._on_text_step = None
+    worker.drain_text()
+
+    assert request.done
+    assert request.pending == 3  # abandoned, not answered
+    assert store.live_versions() == 0
+    assert worker.pending_text == 0

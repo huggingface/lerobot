@@ -44,7 +44,10 @@ round-robin, re-checking the action queue after **every token**. Two modes:
 | threaded (`start()`) | a worker thread | text runs in the gaps by itself, and an action can arrive _mid-token_ — which is the only state where preemption is observable |
 
 One worker, not two streams: priority needs a single point of admission, and two threads
-submitting to one accelerator queue is the interleaving that makes an action wait.
+submitting to one accelerator queue is the interleaving that makes an action wait. In threaded mode
+`reset()` and `to()` run on that same worker, between tokens; a request whose decode raises ends
+with the exception on `request.error` and the schedule continues; and the caller's autocast state
+travels with each decision and the text that reads its prefix.
 
 ## License
 

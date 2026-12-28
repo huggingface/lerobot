@@ -270,3 +270,112 @@ def test_moving_the_policy_drops_the_published_prefixes_and_the_queues(make_wrap
     assert wrapped.policy.moved == [("cpu",)]
     assert wrapped.policy.resets == 0
     assert wrapped.stats.actions == 1
+
+
+# -- interruptions in threaded mode ---------------------------------------------------------------
+
+
+def _wait_until(predicate, *, timeout=5.0):
+    import time
+
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.001)
+    return False
+
+
+def test_reset_during_an_in_flight_token_abandons_that_request(make_wrapped):
+    # An episode boundary can land while a token is being decoded. The request being decoded is
+    # in neither queue at that moment; it must still be abandoned, and the worker must not trip
+    # over its prefix afterwards.
+    wrapped = make_wrapped()
+    wrapped.predict_action_chunk(make_batch(shift=1.0))
+    request = wrapped.submit_text(prompt(1, 2), 4)
+
+    wrapped.adapter._on_text_step = lambda step: wrapped.reset()
+    wrapped.tick()
+    wrapped.adapter._on_text_step = None
+    wrapped.worker.drain_text()
+
+    assert request.done
+    assert request.pending == 3
+    assert wrapped.store.latest() is None
+    assert wrapped.policy.resets == 1
+
+    # and the wrapper is still serviceable
+    wrapped.predict_action_chunk(make_batch(shift=2.0))
+    later = wrapped.submit_text(prompt(3), 2)
+    wrapped.worker.drain_text()
+    assert later.done
+    assert later.error is None
+
+
+def test_a_failing_text_request_does_not_stall_the_threaded_wrapper(make_wrapped):
+    def explode(step):
+        raise RuntimeError("the model fell over")
+
+    wrapped = make_wrapped(on_text_step=explode)
+    wrapped.predict_action_chunk(make_batch(shift=1.0))
+
+    with wrapped:
+        request = wrapped.submit_text(prompt(1, 2), 4)
+        assert _wait_until(lambda: request.done)
+        actions = wrapped.predict_action_chunk(make_batch(shift=1.0))
+
+    assert isinstance(request.error, RuntimeError)
+    assert torch.equal(actions, FakePolicy().predict_action_chunk(make_batch(shift=1.0)))
+
+
+def test_moving_the_policy_waits_for_the_token_in_flight(make_wrapped):
+    # `to()` moves the parameters a forward may be using right now. In threaded mode the move
+    # has to be serialised with the worker: it runs between tokens, never during one.
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold(step):
+        entered.set()
+        release.wait(timeout=5.0)
+
+    wrapped = make_wrapped(on_text_step=hold)
+    wrapped.predict_action_chunk(make_batch(shift=1.0))
+
+    with wrapped:
+        request = wrapped.submit_text(prompt(1, 2), 4)
+        assert entered.wait(timeout=5.0)
+
+        mover = threading.Thread(target=lambda: wrapped.to("cpu"))
+        mover.start()
+        mover.join(timeout=0.2)
+        assert mover.is_alive(), "to() returned while a token was in flight"
+        assert wrapped.policy.moved == []
+
+        release.set()
+        mover.join(timeout=5.0)
+
+    assert wrapped.policy.moved == [("cpu",)]
+    assert request.done and request.pending > 0  # dropped with the prefixes it read
+    assert wrapped.store.latest() is None
+
+
+def test_the_threaded_decision_keeps_the_callers_autocast_state(make_wrapped):
+    # Autocast is thread-local. A caller that enables it for `use_amp` and then switches the
+    # wrapper to threaded mode would otherwise silently change the precision of every decision.
+    wrapped = make_wrapped()
+    adapter = wrapped.adapter
+
+    with wrapped:
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            wrapped.predict_action_chunk(make_batch(shift=1.0))
+            request = wrapped.submit_text(prompt(1, 2), 2)
+        assert _wait_until(lambda: request.done)
+        wrapped.predict_action_chunk(make_batch(shift=2.0))
+
+    actions = [enabled for stage, enabled in adapter.autocast_seen if stage == "action"]
+    texts = [enabled for stage, enabled in adapter.autocast_seen if stage == "text"]
+    assert actions == [True, False]
+    # text decodes under the state of the decision that published the prefix it reads
+    assert texts == [True, True]

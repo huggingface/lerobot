@@ -125,6 +125,7 @@ class FakeAdapter:
         self.run_action_calls = 0
         self.text_steps = 0
         self.fed: list[list[int]] = []
+        self.autocast_seen: list[tuple[str, bool]] = []
         self._on_text_step = on_text_step
 
     def prefill(self, batch):
@@ -135,12 +136,14 @@ class FakeAdapter:
     def run_action(self, prefix, batch, noise):
         del batch  # the fake's action head reads state through the prefix, as pi0.5's does
         self.run_action_calls += 1
+        self.autocast_seen.append(("action", torch.is_autocast_enabled("cpu")))
         return _actions_from(prefix, noise)
 
     def text_step(self, prefix, text_kv, token_ids):
         """One decode step whose output depends on the prefix and on the history, not on time."""
         before = prefix.clone()
         self.text_steps += 1
+        self.autocast_seen.append(("text", torch.is_autocast_enabled("cpu")))
 
         fed = [int(value) for value in token_ids.reshape(-1)]
         self.fed.append(fed)

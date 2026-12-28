@@ -36,11 +36,14 @@ of one text token; with each consumer prefilling for itself it holds every task 
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -48,6 +51,8 @@ from torch import Tensor
 
 from .prefix_store import PrefixStore
 from .text_decode import TextRequest, decode_one
+
+logger = logging.getLogger(__name__)
 
 
 class TickResult(NamedTuple):
@@ -76,6 +81,7 @@ class _ActionJob:
     fn: Callable[[], Any]
     future: Future
     t_submit: float
+    record: bool = True
 
 
 @dataclass
@@ -185,28 +191,40 @@ class UnifiedCacheWorker:
         self._lock = threading.Lock()
         self._actions: deque[_ActionJob] = deque()
         self._texts: deque[TextRequest] = deque()
+        self._active: TextRequest | None = None  # popped for a token, not yet requeued or finished
         self._next_id = 1
+        self.text_context: Callable[[], AbstractContextManager[Any]] = contextlib.nullcontext
+        """Entered around every text decode step.
+
+        Thread-local state such as autocast does not follow a request onto the worker thread. The
+        wrapper sets this to replay the state of the decision that published the prefix, so text
+        decodes in the precision the prefix was built in.
+        """
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
 
     # -- submission ----------------------------------------------------------------------------
 
-    def submit_action(self, fn: Callable[[], Any]) -> Future:
-        """Queue an action job at top priority.
+    def submit_action(self, fn: Callable[[], Any], *, record: bool = True) -> Future:
+        """Queue a job at top priority.
 
         ``fn`` is opaque and runs whole: in threaded mode only the worker thread touches the
         device, so the caller submits the entire decision — frame check, prefix build, denoise —
-        rather than the parts of it that are not text.
+        rather than the parts of it that are not text. The same queue serialises anything else
+        that must not overlap a forward pass, such as moving the policy.
 
         Args:
             fn (`Callable[[], Any]`):
                 The call to run on the worker.
+            record (`bool`, *optional*, defaults to `True`):
+                Whether to count the job as a decision in [`UnifiedCacheStats`]. ``False`` for
+                housekeeping that borrows the queue for its ordering.
 
         Returns:
             `Future`: Its future, resolved with ``fn``'s return value or its exception.
         """
-        job = _ActionJob(fn=fn, future=Future(), t_submit=self._clock())
+        job = _ActionJob(fn=fn, future=Future(), t_submit=self._clock(), record=record)
         with self._lock:
             self._actions.append(job)
         self._wake.set()
@@ -233,6 +251,9 @@ class UnifiedCacheWorker:
             RuntimeError: If no prefix has been published yet. The shared prefix is the one the
                 action path built, so a decision has to have run first.
         """
+        # Validated before anything is pinned: a refused request never reads the prefix, and a
+        # reference nobody holds would keep that frame's KV alive for the life of the worker.
+        request = TextRequest(prompt_ids=prompt_ids, max_new_tokens=max_new_tokens)
         # Looked up and pinned as one step: in threaded mode the worker may publish the next frame
         # between the two, which would free the version just read.
         entry = self.store.acquire_latest()
@@ -243,7 +264,7 @@ class UnifiedCacheWorker:
             )
 
         with self._lock:
-            request = TextRequest(prompt_ids=prompt_ids, max_new_tokens=max_new_tokens, id=self._next_id)
+            request.id = self._next_id
             self._next_id += 1
             request.prefix_version = entry.version
             request.prefix = entry
@@ -255,7 +276,8 @@ class UnifiedCacheWorker:
     def pending_text(self) -> int:
         """How many submitted requests have not finished."""
         with self._lock:
-            return sum(1 for request in self._texts if not request.done)
+            queued = [*self._texts, *([self._active] if self._active is not None else [])]
+            return sum(1 for request in queued if not request.done)
 
     # -- the schedule --------------------------------------------------------------------------
 
@@ -360,7 +382,11 @@ class UnifiedCacheWorker:
             `int`: Requests dropped.
         """
         with self._lock:
-            dropped = [request for request in self._texts if not request.done]
+            # The request being decoded is in neither queue: popped for its token, not yet put
+            # back. It is abandoned with the rest, and the token in flight is discarded when it
+            # lands (see `_decode_token`).
+            candidates = [*self._texts, *([self._active] if self._active is not None else [])]
+            dropped = [request for request in candidates if not request.done]
             self._texts.clear()
         for request in dropped:
             self._finish(request)
@@ -408,6 +434,11 @@ class UnifiedCacheWorker:
             raise RuntimeError(f"worker thread still running {timeout}s after stop()")
         self._thread = None
 
+    @property
+    def running(self) -> bool:
+        """Whether the worker thread is running."""
+        return self._thread is not None
+
     def on_worker_thread(self) -> bool:
         """Whether the caller is the worker thread."""
         return self._thread is not None and threading.current_thread() is self._thread
@@ -424,7 +455,16 @@ class UnifiedCacheWorker:
     def _loop(self) -> None:
         """Tick until stopped, sleeping briefly when idle."""
         while not self._stop.is_set():
-            if self.tick().idle:
+            try:
+                idle = self.tick().idle
+            except Exception:  # noqa: BLE001 -- a dead worker would stall every later action
+                # Per-request and per-job failures are already caught and handed to their owners;
+                # anything reaching here is a bug in the schedule itself. Logged with its
+                # traceback and survived, because the alternative is every subsequent
+                # `predict_action_chunk` waiting out its timeout on a thread that is gone.
+                logger.exception("unified-cache worker: tick() raised; continuing")
+                idle = False
+            if idle:
                 # A short wait rather than a spin: busy-waiting here takes a core from the
                 # device's own submission thread, and that shows up as latency in the thing
                 # being measured.
@@ -447,14 +487,16 @@ class UnifiedCacheWorker:
                 return ran
 
             t_start = self._clock()
-            self.stats.action_wait_ms.append((t_start - job.t_submit) * 1e3)
+            if job.record:
+                self.stats.action_wait_ms.append((t_start - job.t_submit) * 1e3)
             if not job.future.set_running_or_notify_cancel():
                 continue
             try:
                 job.future.set_result(job.fn())
             except BaseException as exc:  # noqa: BLE001 -- re-raised to whoever holds the future
                 job.future.set_exception(exc)
-            self.stats.actions += 1
+            if job.record:
+                self.stats.actions += 1
             ran += 1
 
     def _next_text(self) -> TextRequest | None:
@@ -467,6 +509,7 @@ class UnifiedCacheWorker:
             while self._texts:
                 request = self._texts.popleft()
                 if not request.done:
+                    self._active = request
                     return request
         return None
 
@@ -477,14 +520,27 @@ class UnifiedCacheWorker:
             request (`TextRequest`):
                 A request popped by [`_next_text`].
         """
-        decode_one(self.adapter, request.prefix.kv, request)
-        self.stats.tokens += 1
-
-        if request.pending <= 0:
-            self._finish(request)
+        prefix = request.prefix
+        try:
+            with self.text_context():
+                decode_one(self.adapter, prefix.kv, request)
+        except Exception as exc:  # noqa: BLE001 -- one request's failure is that request's alone
+            request.error = exc
         else:
-            with self._lock:
+            self.stats.tokens += 1
+
+        with self._lock:
+            self._active = None
+            if request.done:
+                # Dropped while its token was in flight. The request has already been finished
+                # and its prefix released; the token it just produced is discarded with it.
+                request.text_kv = None
+                return
+            requeue = request.error is None and request.pending > 0
+            if requeue:
                 self._texts.append(request)  # round-robin: back of the queue, not the front
+        if not requeue:
+            self._finish(request)
 
     def _finish(self, request: TextRequest) -> None:
         """Mark a request finished, releasing its prefix reference exactly once.
@@ -493,9 +549,10 @@ class UnifiedCacheWorker:
             request (`TextRequest`):
                 The request.
         """
-        if request.done:
-            return
-        request.done = True
+        with self._lock:
+            if request.done:
+                return
+            request.done = True
         request.text_kv = None
         request.prefix = None
         self.store.release(request.prefix_version)

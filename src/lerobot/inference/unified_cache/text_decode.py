@@ -66,6 +66,9 @@ class TextRequest:
         text_kv (`Any`, *optional*):
             This request's own KV block — its tokens only, never the prefix's. Scheduler
             state; dropped on completion.
+        error (`BaseException | None`, *optional*):
+            What the decode raised, if it failed. A failed request is ``done`` with ``pending``
+            tokens still owed, like a dropped one, and this says why.
     """
 
     prompt_ids: Tensor
@@ -76,6 +79,7 @@ class TextRequest:
     prefix_version: int = 0
     prefix: Any = None
     text_kv: Any = None
+    error: BaseException | None = None
 
     def __post_init__(self) -> None:
         """Reject a budget that would make the request complete without ever being scheduled.

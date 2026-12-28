@@ -47,8 +47,11 @@ path with one copy of the prefix work removed.
 
 from __future__ import annotations
 
+import contextlib
 from collections import deque
-from typing import Any, Self
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from typing import Any, NamedTuple, Self
 
 import torch
 from torch import Tensor
@@ -57,6 +60,31 @@ from .adapter import UnifiedCacheAdapter, check_adapter, make_unified_cache_adap
 from .prefix_store import PrefixStore
 from .text_decode import TextRequest
 from .worker import TickResult, UnifiedCacheWorker
+
+
+class _Autocast(NamedTuple):
+    """A caller's autocast state for one device type, captured so a worker thread can replay it.
+
+    Args:
+        device_type (`str`):
+            The device type the state is for, e.g. ``"cuda"``.
+        enabled (`bool`):
+            Whether autocast was on.
+        dtype (`torch.dtype`):
+            The autocast dtype.
+    """
+
+    device_type: str
+    enabled: bool
+    dtype: torch.dtype
+
+    def context(self) -> AbstractContextManager[Any]:
+        """Enter this state.
+
+        Returns:
+            `AbstractContextManager[Any]`: ``torch.autocast`` with these settings.
+        """
+        return torch.autocast(device_type=self.device_type, dtype=self.dtype, enabled=self.enabled)
 
 
 class UnifiedCachePolicy:
@@ -144,7 +172,8 @@ class UnifiedCachePolicy:
 
         The published prefixes, the queued actions and any pending text were built on the old
         device and in the old dtype, so they are dropped. Stats are kept; a move is not an episode
-        boundary.
+        boundary. In threaded mode the move runs on the worker, between tokens: the parameters
+        are never moved under a forward pass that is using them.
 
         Args:
             *args (`Any`):
@@ -155,13 +184,17 @@ class UnifiedCachePolicy:
         Returns:
             `Self`: This wrapper.
         """
-        self.policy.to(*args, **kwargs)
-        # Everything built so far lives on the old device and in the old dtype: the published
-        # prefixes, the actions queued from them, and any text request still reading one. Stats
-        # are kept; a move is not an episode boundary.
-        self.worker.drop_text()
-        self.store.clear()
-        self._action_queue.clear()
+
+        def move() -> None:
+            self.policy.to(*args, **kwargs)
+            # Everything built so far lives on the old device and in the old dtype: the
+            # published prefixes, the actions queued from them, and any text request still
+            # reading one. Stats are kept; a move is not an episode boundary.
+            self.worker.drop_text()
+            self.store.clear()
+            self._action_queue.clear()
+
+        self._on_worker(move)
         return self
 
     def eval(self) -> Self:
@@ -200,12 +233,18 @@ class UnifiedCachePolicy:
         """Reset at an episode boundary, abandoning pending text and dropping every prefix.
 
         Text first, then the store: a request about the previous scene has no answer worth
-        computing, and its reference has to come off a version that still exists.
+        computing, and its reference has to come off a version that still exists. In threaded
+        mode this runs on the worker, between tokens, so a request whose token is in flight is
+        abandoned with the rest rather than finishing against a prefix that is gone.
         """
-        self.worker.drop_text()
-        self.store.clear()
-        self._action_queue.clear()
-        self.policy.reset()
+
+        def reset() -> None:
+            self.worker.drop_text()
+            self.store.clear()
+            self._action_queue.clear()
+            self.policy.reset()
+
+        self._on_worker(reset)
 
     def drop_queued_actions(self) -> None:
         """Discard actions precomputed by earlier [`select_action`] calls."""
@@ -249,6 +288,11 @@ class UnifiedCachePolicy:
         in flight and is charged a measured wait rather than an assumed one. In threaded mode this
         also keeps the device single-threaded: the caller submits and blocks.
 
+        The caller's autocast state travels with the job. Autocast is thread-local, so a caller
+        that enables it (as ``SyncInferenceEngine`` does for ``use_amp``) and then switches to
+        threaded mode would otherwise get a decision in a different precision. The text requests
+        that read this decision's prefix decode under the same state, so their KV matches it.
+
         Args:
             batch (`dict[str, Tensor]`):
                 A batch as the policy's own ``predict_action_chunk`` would receive it.
@@ -258,7 +302,9 @@ class UnifiedCachePolicy:
         Returns:
             `Tensor`: The action chunk, ``(B, chunk_size, action_dim)``.
         """
-        future = self.worker.submit_action(lambda: self._decide(batch, noise))
+        autocast = self._autocast()
+        self.worker.text_context = autocast.context if autocast is not None else contextlib.nullcontext
+        future = self.worker.submit_action(lambda: self._decide(batch, noise, autocast))
         return self.worker.wait(future)
 
     def submit_text(self, prompt_ids: Tensor, max_new_tokens: int) -> TextRequest:
@@ -309,17 +355,20 @@ class UnifiedCachePolicy:
         self.stop()
 
     @torch.no_grad()
-    def _decide(self, batch: dict[str, Tensor], noise: Tensor | None) -> Tensor:
+    def _decide(self, batch: dict[str, Tensor], noise: Tensor | None, autocast: _Autocast | None) -> Tensor:
         """Run one decision on the worker and publish the prefix it used.
 
         Decorated here rather than on [`predict_action_chunk`], because grad mode is
-        thread-local and this body runs on the worker thread.
+        thread-local and this body runs on the worker thread; autocast is replayed for the same
+        reason.
 
         Args:
             batch (`dict[str, Tensor]`):
                 The batch.
             noise (`Tensor | None`):
                 Starting sample of the denoising loop, or ``None``.
+            autocast (`_Autocast | None`):
+                The caller's autocast state, or ``None`` if it could not be read.
 
         Returns:
             `Tensor`: The action chunk.
@@ -329,9 +378,41 @@ class UnifiedCachePolicy:
             # bypasses it, so a policy built from its config rather than ``from_pretrained`` would
             # otherwise run the prefix in training mode.
             self.policy.eval()
-        prefix = self.adapter.prefill(batch)
-        self.store.publish(prefix)
-        return self.adapter.run_action(prefix, batch, noise)
+        with autocast.context() if autocast is not None else contextlib.nullcontext():
+            prefix = self.adapter.prefill(batch)
+            self.store.publish(prefix)
+            return self.adapter.run_action(prefix, batch, noise)
+
+    def _autocast(self) -> _Autocast | None:
+        """Read the caller's autocast state for the policy's device type.
+
+        Returns:
+            `_Autocast | None`: The state, or ``None`` if the policy has no parameters or the
+            device type has no autocast.
+        """
+        try:
+            device_type = next(self.policy.parameters()).device.type
+            return _Autocast(
+                device_type, torch.is_autocast_enabled(device_type), torch.get_autocast_dtype(device_type)
+            )
+        except (StopIteration, AttributeError, RuntimeError, TypeError):
+            return None
+
+    def _on_worker(self, fn: Callable[[], None]) -> None:
+        """Run housekeeping that must not overlap a forward pass.
+
+        Inline, nothing is in flight and ``fn`` just runs. In threaded mode it goes through the
+        worker's queue, so it runs between tokens; from the worker thread itself it runs inline,
+        since that is already between tokens.
+
+        Args:
+            fn (`Callable[[], None]`):
+                The housekeeping.
+        """
+        if self.worker.running and not self.worker.on_worker_thread():
+            self.worker.wait(self.worker.submit_action(fn, record=False))
+        else:
+            fn()
 
     def __repr__(self) -> str:
         """Return a one-line summary naming the wrapped policy and the text budget.

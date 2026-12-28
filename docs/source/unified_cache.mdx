@@ -69,6 +69,18 @@ Both modes run everything on one worker, never two streams. Priority needs a sin
 admission: two threads submitting to one accelerator queue is precisely the interleaving that makes
 an action wait behind whatever text went in first.
 
+Three consequences of that in threaded mode, each tested:
+
+- **`reset()` and `to()` run on the worker, between tokens.** Parameters are never moved under a
+  forward pass that is using them, and a request whose token is in flight is abandoned with the
+  rest rather than finishing against a prefix that is gone.
+- **A failing request fails alone.** If a decode step raises, that request ends with the exception
+  on `request.error` and its prefix released; the schedule continues and actions keep running. A
+  dead worker would otherwise have every later decision waiting out its timeout.
+- **The caller's autocast state travels with the decision.** Autocast is thread-local, so a caller
+  that enables it (as `SyncInferenceEngine` does for `use_amp`) keeps the same precision after
+  `start()`, and the text that reads a decision's prefix decodes under the same state.
+
 `policy.stats.summary()` reports `actions`, `tokens`, `preemptions` and the action wait
 (`action_wait_ms_p50` / `_p95`, submit → start), so "text does not delay actions" is a number you
 can read rather than a claim you have to take.
@@ -152,7 +164,8 @@ policy.reset()  # abandons live text, drops every prefix, forwards to the wrappe
 As with any chunked policy, call it between episodes. It abandons pending requests rather than
 answering them: they are questions about a scene that no longer exists. An abandoned request is
 marked `done` with `pending` tokens still owed, so a caller holding one can tell it was dropped and
-not answered.
+not answered; a request that failed looks the same and additionally carries the exception on
+`error`.
 
 ## Limitations
 
