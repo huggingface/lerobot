@@ -1328,15 +1328,18 @@ class TestLifecycle:
         robot.disconnect()
         assert robot.robot.kinds().count("stop") == 1
 
-    def test_failed_startup_leaves_the_robot_disconnected(self, driver: FakeDriver, monkeypatch: Any) -> None:
+    @pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+    def test_failed_startup_leaves_the_robot_disconnected(
+        self, driver: FakeDriver, monkeypatch: Any, error: type[BaseException]
+    ) -> None:
         controller = TokenController()
         controller.default_angles = np.zeros(4, np.float32)
         robot = ControlledRobot(driver, controller)
-        homing = OSError("homing failed")
+        homing = error("homing failed")
         with monkeypatch.context() as patched:
             patched.setattr(driver, "reset", lambda **kwargs: (_ for _ in ()).throw(homing))
 
-            with pytest.raises(OSError, match="homing failed") as err:
+            with pytest.raises(error, match="homing failed") as err:
                 robot.connect()
 
         assert err.value is homing

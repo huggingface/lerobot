@@ -335,13 +335,13 @@ class ControlledRobot(Robot):
             self._thread = None
         try:
             self._start_session(calibrate)
-        except Exception as connect_error:
+        except BaseException as connect_error:
             connect_error.add_note(f"while connecting {self}")
             try:
                 self.disconnect()
-            except Exception as disconnect_error:
+            except BaseException as disconnect_error:
                 disconnect_error.add_note(f"while rolling back the connection of {self}")
-                raise ExceptionGroup(
+                raise BaseExceptionGroup(
                     f"Failed to connect {self} and to fully roll back", [connect_error, disconnect_error]
                 ) from None
             raise
