@@ -115,10 +115,14 @@ def null_provider() -> FrameProvider:
 
 
 def _snap_clip_boundary(timestamp: float, fps: int) -> float:
-    """Correct an episode boundary one float past a frame on the dataset's time grid."""
-    frame_time = round(timestamp * fps) / fps
-    # Adding durations (e.g. 0.1 + 0.2) can assign the first frame to the previous clip.
-    if frame_time > 0 and timestamp == math.nextafter(frame_time, math.inf):
+    """Correct small positive drift from summing episode durations in a video file."""
+    frame_index = round(timestamp * fps)
+    frame_time = frame_index / fps
+    # Each episode contributes at least one frame, so at most frame_index
+    # durations have been added. Allow one ULP per addition, but keep cuts
+    # half a nanosecond or more off the grid even in a long video.
+    roundoff_s = frame_index * math.ulp(frame_time)
+    if frame_time < timestamp < frame_time + 0.5e-9 and timestamp - frame_time <= roundoff_s:
         return frame_time
     return timestamp
 
