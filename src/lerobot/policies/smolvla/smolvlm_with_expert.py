@@ -142,13 +142,9 @@ class SmolVLMWithExpertModel(nn.Module):
         # Remove unused embed_tokens
         self.lm_expert.embed_tokens = None
 
-        # The expert is built from `config.text_config`, which carries the VLM's bfloat16, so by
-        # default the trainable weights are stored in bf16 too. With no fp32 master copy, AdamW adds
-        # each step straight into bf16 and rounds away every update smaller than |w|/512
-        # (arXiv:2610.31859). `--policy.dtype=float32` keeps the expert in fp32; pair it with
-        # `--accelerator.mixed_precision=bf16` so compute still runs in bf16.
+        # Cast after replacing the cross-attention projections so they match the rest of the expert.
         if dtype is not None:
-            self.lm_expert.to(dtype)
+            self.lm_expert.to(dtype=dtype)
 
         self.num_attention_heads = self.config.text_config.num_attention_heads
         self.num_key_value_heads = self.config.text_config.num_key_value_heads

@@ -13,22 +13,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""SmolVLA must apply `PreTrainedConfig.dtype` to its trainable action expert.
+"""Offline regression tests for SmolVLA action expert parameter storage."""
 
-The expert is built from a copy of the VLM's text config, which carries bfloat16. Without
-this wiring the trainable weights stay in bf16 no matter what `--policy.dtype` says, and
-AdamW keeps no fp32 master copy to protect small updates (arXiv:2610.31859).
-"""
-
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 import torch
 
 pytest.importorskip("transformers")
 
-from transformers import AutoModelForImageTextToText, SmolVLMConfig  # noqa: E402
+from transformers import SmolVLMConfig  # noqa: E402
 
 from lerobot.configs.types import FeatureType, PolicyFeature  # noqa: E402
 from lerobot.policies.smolvla import smolvlm_with_expert  # noqa: E402
@@ -64,15 +59,9 @@ def _tiny_vlm_config() -> SmolVLMConfig:
 
 @pytest.fixture
 def tiny_smolvla_config(monkeypatch: pytest.MonkeyPatch) -> SmolVLAConfig:
-    def fake_from_pretrained(*_: Any, **kwargs: Any):
-        dtype = kwargs.get("dtype", kwargs.get("torch_dtype"))
-        if isinstance(dtype, str):
-            dtype = getattr(torch, dtype)
-        config = _tiny_vlm_config()
-        return AutoModelForImageTextToText.from_config(config, **({"dtype": dtype} if dtype else {}))
-
-    monkeypatch.setattr(smolvlm_with_expert.AutoConfig, "from_pretrained", lambda *a, **kw: _tiny_vlm_config())
-    monkeypatch.setattr(smolvlm_with_expert.AutoModelForImageTextToText, "from_pretrained", fake_from_pretrained)
+    monkeypatch.setattr(
+        smolvlm_with_expert.AutoConfig, "from_pretrained", lambda *a, **kw: _tiny_vlm_config()
+    )
     monkeypatch.setattr(
         smolvlm_with_expert.AutoProcessor,
         "from_pretrained",
@@ -99,29 +88,34 @@ def tiny_smolvla_config(monkeypatch: pytest.MonkeyPatch) -> SmolVLAConfig:
     )
 
 
-def test_unset_dtype_keeps_todays_inherited_bfloat16(tiny_smolvla_config: SmolVLAConfig) -> None:
-    """`dtype=None` must not change existing behaviour: the expert inherits the VLM's bf16."""
-    tiny_smolvla_config.dtype = None
+def test_unset_dtype_preserves_expert_initialization(tiny_smolvla_config: SmolVLAConfig) -> None:
     policy = SmolVLAPolicy(tiny_smolvla_config)
+    layers = policy.model.vlm_with_expert.lm_expert.layers
+    assert layers[0].self_attn.q_proj.weight.dtype is torch.bfloat16
+    # Cross-attention projections are constructed separately with the default dtype.
+    assert layers[1].self_attn.k_proj.weight.dtype is torch.float32
 
-    weights = policy.model.vlm_with_expert.lm_expert.layers[0].self_attn.q_proj.weight
-    assert weights.dtype is torch.bfloat16
 
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_expert_dtype_override(tiny_smolvla_config: SmolVLAConfig, dtype: str, tmp_path: Path) -> None:
+    tiny_smolvla_config.save_pretrained(tmp_path)
+    config = SmolVLAConfig.from_pretrained(tmp_path, cli_overrides=[f"--dtype={dtype}"])
+    policy = SmolVLAPolicy(config)
+    model = policy.model.vlm_with_expert
+    assert {p.dtype for p in model.lm_expert.parameters()} == {getattr(torch, dtype)}
+    assert model.get_vlm_model().text_model.layers[0].self_attn.q_proj.weight.dtype is torch.bfloat16
 
-@pytest.mark.parametrize(
-    "dtype", [torch.float32, torch.bfloat16], ids=["float32", "bfloat16"]
-)
-def test_explicit_dtype_applies_to_every_trainable_expert_param(
-    tiny_smolvla_config: SmolVLAConfig, dtype: torch.dtype
-) -> None:
-    """When set, the dtype covers the whole expert -- including the cross-attention k/v
-    projections, which are rebuilt outside the config and would otherwise stay fp32."""
-    tiny_smolvla_config.dtype = dtype
-    policy = SmolVLAPolicy(tiny_smolvla_config)
-
-    trainable = [p for p in policy.model.vlm_with_expert.lm_expert.parameters() if p.requires_grad]
-    assert trainable, "the action expert should carry the trainable weights"
-    assert {p.dtype for p in trainable} == {dtype}
+    loss = policy.model(
+        images=[torch.randn(1, 3, 16, 16)],
+        img_masks=[torch.ones(1, dtype=torch.bool)],
+        lang_tokens=torch.ones(1, 2, dtype=torch.long),
+        lang_masks=torch.ones(1, 2, dtype=torch.bool),
+        state=torch.randn(1, 4),
+        actions=torch.randn(1, 2, 4),
+    ).mean()
+    loss.backward()
+    grad = model.lm_expert.layers[0].self_attn.q_proj.weight.grad
+    assert grad is not None and torch.isfinite(grad).all()
 
 
 def test_fp32_dtype_keeps_optimizer_moments_in_fp32(tiny_smolvla_config: SmolVLAConfig) -> None:
