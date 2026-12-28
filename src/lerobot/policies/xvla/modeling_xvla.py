@@ -29,11 +29,15 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor, nn
 
-from lerobot.configs import FeatureType, NormalizationMode, PreTrainedConfig
+from lerobot.configs import (
+    FeatureType,
+    NormalizationMode,
+    PreTrainedConfig,
+)
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_TOKENS, OBS_STATE
+from lerobot.utils.feature_spec import FeatureSpec
 from lerobot.utils.import_utils import _transformers_available, require_package
 
-from ..chunk import FeatureSpec
 from ..common.vla_utils import pad_vector, resize_with_pad
 from ..pretrained import PreTrainedPolicy, T
 from ..utils import populate_queues

@@ -1,0 +1,108 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+name: Model Profiling
+
+on:
+  schedule:
+    - cron: "0 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      policies:
+        description: Comma-separated policies (empty profiles every policy in benchmarks/policies.json)
+        type: string
+        default: ""
+      mode:
+        description: Operations to profile
+        type: choice
+        options: [both, inference, training]
+        default: both
+      trace:
+        description: Collect a separate Torch trace after measuring latency
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-profiling-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      policies: ${{ steps.matrix.outputs.policies }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - id: matrix
+        env:
+          POLICIES: ${{ inputs.policies }}
+        run: |
+          jq -c --arg sel "$POLICIES" '
+            ($sel | split(",") | map(gsub("\\s"; "")) | map(select(. != ""))) as $names
+            | {policy: [.policies | to_entries[] | select(($names | length) == 0 or (.key as $k | $names | index($k))) | .key]}
+          ' benchmarks/policies.json | sed 's/^/policies=/' >> "$GITHUB_OUTPUT"
+
+  profile:
+    needs: matrix
+    runs-on:
+      group: ${{ vars.MODEL_PROFILING_RUNNER_GROUP || 'aws-g6e-4xlarge-cache' }}
+    container:
+      # The nightly image. Not pinned by digest: the registry deletes the untagged images a moving tag leaves behind.
+      image: cr.hf.co/lerobot/lerobot-images:latest-gpu # zizmor: ignore[unpinned-images]
+      options: --gpus all --shm-size=16g
+    defaults:
+      run:
+        shell: bash
+    env:
+      UV_PROJECT_ENVIRONMENT: /tmp/venv
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.matrix.outputs.policies) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Profile ${{ matrix.policy }}
+        env:
+          POLICY: ${{ matrix.policy }}
+          # Some policies start from gated checkpoints.
+          HF_TOKEN: ${{ secrets.LEROBOT_HF_USER }}
+          MODE: ${{ inputs.mode || 'both' }}
+          TRACE: ${{ inputs.trace || 'false' }}
+          PROFILE_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # The image has no jq. The values are shell-quoted, so the output is safe to eval.
+          eval "$(uv run --no-project python - <<'PY'
+          import json, os, shlex
+          config = json.load(open("benchmarks/policies.json"))
+          policy = config["policies"][os.environ["POLICY"]]
+          print(f"extra={shlex.quote(policy.get('extra', ''))}")
+          print(f"args=({shlex.join(config['defaults'] + policy.get('args', []))})")
+          print(f"pip_install=({shlex.join(policy.get('pip_install', []))})")
+          for key, value in policy.get("env", {}).items():
+              print(f"export {key}={shlex.quote(value)}")
+          PY
+          )"
+          extras=(--extra training)
+          if [[ -n "$extra" ]]; then extras+=(--extra "$extra"); fi
+          uv sync --locked "${extras[@]}"
+          if (( ${#pip_install[@]} > 0 )); then
+            uv pip install --python /tmp/venv/bin/python "${pip_install[@]}"
+          fi
+          uv run --no-sync python benchmarks/profile_policies.py --policy.type="$POLICY" "${args[@]}" \
+            --profile_mode="$MODE" --trace="$TRACE" --output_dir="profiling-results/$POLICY"
+      - name: Upload results even when profiling fails
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: model-profiling-${{ matrix.policy }}
+          path: profiling-results/
+          if-no-files-found: warn

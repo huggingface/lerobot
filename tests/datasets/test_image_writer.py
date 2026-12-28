@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import queue
-import time
 from multiprocessing import queues
+from threading import Event
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -383,18 +383,24 @@ def test_safe_stop_image_writer_decorator():
     dataset.writer.image_writer.stop.assert_called_once()
 
 
-def test_main_process_time(tmp_path, img_tensor_factory):
+def test_save_image_returns_before_write_finishes(tmp_path, img_tensor_factory):
     writer = AsyncImageWriter()
+    release = Event()
+
+    def blocked_write(*args, **kwargs):
+        assert release.wait(10)
+        write_image(*args, **kwargs)
+
     try:
         image_tensor = img_tensor_factory()
         fpath = tmp_path / DUMMY_IMAGE
-        start_time = time.perf_counter()
-        writer.save_image(image_tensor, fpath)
-        end_time = time.perf_counter()
-        time_spent = end_time - start_time
-        # Might need to adjust this threshold depending on hardware
-        assert time_spent < 0.01, f"Main process time exceeded threshold: {time_spent}s"
-        writer.wait_until_done()
+        with patch("lerobot.datasets.image_writer.write_image", side_effect=blocked_write):
+            try:
+                writer.save_image(image_tensor, fpath)
+                assert not fpath.exists()
+            finally:
+                release.set()
+            writer.wait_until_done()
         assert fpath.exists()
     finally:
         writer.stop()

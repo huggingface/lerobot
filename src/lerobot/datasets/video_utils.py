@@ -29,7 +29,7 @@ from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, Literal, cast
 
 import av
 import fsspec
@@ -118,6 +118,25 @@ def apply_rgb_transforms(
             item[key] = transforms(item[key])
 
 
+def resolve_video_backend(backend: str | None) -> Literal["torchcodec", "pyav"]:
+    """Resolve a requested decoder name to one ``decode_video_frames`` can dispatch on.
+
+    ``None`` picks the platform default, ``'video_reader'`` is the deprecated alias for
+    ``'pyav'``, and unknown names are rejected. This only resolves the name: whether
+    TorchCodec can load its FFmpeg libraries is checked separately by
+    :func:`lerobot.utils.import_utils.is_torchcodec_available`, so callers that need
+    an early error keep that decision local.
+    """
+    if backend is None:
+        return get_safe_default_video_backend()
+    if backend == "video_reader":
+        logger.warning("backend='video_reader' is deprecated and now aliases to 'pyav'.")
+        return "pyav"
+    if backend not in ("torchcodec", "pyav"):
+        raise ValueError(f"Unsupported video backend: {backend}")
+    return cast(Literal["torchcodec", "pyav"], backend)
+
+
 def decode_video_frames(
     video_path: Path | str,
     timestamps: list[float],
@@ -152,21 +171,12 @@ def decode_video_frames(
             video_path, timestamps, tolerance_s, return_uint8=False, is_depth=True
         )
 
-    if backend is None:
-        backend = get_safe_default_video_backend()
+    backend = resolve_video_backend(backend)
     if backend == "torchcodec":
         return decode_video_frames_torchcodec(video_path, timestamps, tolerance_s, return_uint8=return_uint8)
-    elif backend == "pyav":
-        return decode_video_frames_pyav(
-            video_path, timestamps, tolerance_s, return_uint8=return_uint8, is_depth=is_depth
-        )
-    elif backend == "video_reader":
-        logger.warning("backend='video_reader' is deprecated and now aliases to 'pyav'.")
-        return decode_video_frames_pyav(
-            video_path, timestamps, tolerance_s, return_uint8=return_uint8, is_depth=is_depth
-        )
-    else:
-        raise ValueError(f"Unsupported video backend: {backend}")
+    return decode_video_frames_pyav(
+        video_path, timestamps, tolerance_s, return_uint8=return_uint8, is_depth=is_depth
+    )
 
 
 def decode_video_frames_pyav(
@@ -743,10 +753,14 @@ def concatenate_video_files(
                 )
 
     # Create a temporary .ffconcat file to list the input video paths
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".ffconcat", delete=False) as tmp_concatenate_file:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=".ffconcat", delete=False
+    ) as tmp_concatenate_file:
         tmp_concatenate_file.write("ffconcat version 1.0\n")
         for input_path in input_video_paths:
-            tmp_concatenate_file.write(f"file '{Path(input_path).resolve()}'\n")
+            # FFmpeg single-quoted tokens require quotes to be escaped outside the token.
+            path = Path(input_path).resolve().as_posix().replace("'", "'\\''")
+            tmp_concatenate_file.write(f"file '{path}'\n")
         tmp_concatenate_file.flush()
         tmp_concatenate_path = tmp_concatenate_file.name
 
@@ -944,6 +958,7 @@ class StreamingVideoEncoder:
         depth_encoder: DepthEncoderConfig | None = None,
         queue_maxsize: int = 30,
         encoder_threads: int | None = None,
+        drop_on_full: bool = True,
     ):
         """
         Args:
@@ -953,16 +968,23 @@ class StreamingVideoEncoder:
             depth_encoder: Video encoder settings applied to all depth cameras,
                 including the depth quantization parameters. When ``None``,
                 :func:`depth_encoder_defaults` is used.
-            queue_maxsize: Max frames to buffer per camera before
-                back-pressure drops frames.
+            queue_maxsize: Max frames to buffer per camera.
             encoder_threads: Number of encoder threads (global setting).
                 ``None`` lets the codec decide.
+            drop_on_full: What to do when a camera's queue is full. ``True``
+                (default) drops the frame, keeping :meth:`feed_frame`
+                non-blocking for live capture, where stalling the control loop
+                is worse than losing a frame. ``False`` waits for a free slot
+                instead, which offline conversion needs: it has no real-time
+                deadline, and a dropped frame there leaves the video shorter
+                than the recorded data.
         """
         self.fps = fps
         self._rgb_encoder = rgb_encoder or rgb_encoder_defaults()
         self._depth_encoder = depth_encoder or depth_encoder_defaults()
         self._encoder_threads = encoder_threads
         self.queue_maxsize = queue_maxsize
+        self.drop_on_full = drop_on_full
 
         self._frame_queues: dict[str, queue.Queue] = {}
         self._result_queues: dict[str, queue.Queue] = {}
@@ -1026,7 +1048,8 @@ class StreamingVideoEncoder:
         A copy of the image is made before enqueueing to prevent race conditions
         with camera drivers that may reuse buffers. If the encoder queue is full
         (encoder can't keep up), the frame is dropped with a warning instead of
-        crashing the recording session.
+        crashing the recording session, unless ``drop_on_full=False`` was passed
+        to the constructor, in which case this blocks until a slot frees up.
 
         Args:
             video_key: The video feature key
@@ -1049,8 +1072,23 @@ class StreamingVideoEncoder:
                 pass
             raise RuntimeError(f"Encoder thread for {video_key} is not alive")
 
+        frame = image.copy()
+
+        if not self.drop_on_full:
+            # Poll rather than block indefinitely: an encoder thread that dies while the
+            # queue is full would otherwise never drain it, hanging the caller forever.
+            while True:
+                try:
+                    self._frame_queues[video_key].put(frame, timeout=1.0)
+                    return
+                except queue.Full:
+                    if not thread.is_alive():
+                        raise RuntimeError(
+                            f"Encoder thread for {video_key} died while waiting to enqueue a frame"
+                        ) from None
+
         try:
-            self._frame_queues[video_key].put(image.copy(), timeout=0.1)
+            self._frame_queues[video_key].put(frame, timeout=0.1)
         except queue.Full:
             self._dropped_frames[video_key] = self._dropped_frames.get(video_key, 0) + 1
             count = self._dropped_frames[video_key]
@@ -1058,7 +1096,8 @@ class StreamingVideoEncoder:
             if count == 1 or count % 10 == 0:
                 logger.warning(
                     f"Encoder queue full for {video_key}, dropped {count} frame(s). "
-                    f"Consider using vcodec='auto' for hardware encoding or increasing encoder_queue_maxsize."
+                    f"Consider using vcodec='auto' for hardware encoding, increasing "
+                    f"encoder_queue_maxsize, or drop_on_full=False when not capturing live."
                 )
 
     def finish_episode(self) -> dict[str, tuple[Path, dict | None]]:

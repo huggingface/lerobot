@@ -28,22 +28,24 @@ the public entry point is ``LeRobotDataset`` (see :mod:`lerobot.datasets.storage
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
+import math
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from itertools import batched
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import numpy as np
+import pyarrow as pa
 import torch
 
-from lerobot.configs.video import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
-from lerobot.streaming.location import hf_dataset_uri
-from lerobot.utils.import_utils import _lancedb_available, require_package
+from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
+from lerobot.streaming import hf_dataset_uri
+from lerobot.utils.constants import PAD_TIME
+from lerobot.utils.import_utils import _lancedb_available, is_torchcodec_available, require_package
 
 if TYPE_CHECKING or _lancedb_available:
     from lancedb.permutation import Permutation
@@ -54,9 +56,9 @@ from .dataset_reader import BaseDatasetReader
 from .depth_utils import dequantize_depth
 from .feature_utils import check_delta_timestamps, get_delta_indices
 
-# Re-exported: storage.py resolves localize_root on this module; the others are
-# this format's public helpers (converters, DataLoader worker context).
-from .lance_utils import (  # noqa: F401
+# Re-exported: storage.py resolves localize_root on this module; build_video_byte_index
+# and lance_mp_context are this format's public helpers (converters, DataLoader worker context).
+from .lance_utils import (
     _OPEN_PROBE_BYTES,
     _RANGE_SLACK,
     FRAMES_TABLE,
@@ -68,14 +70,14 @@ from .lance_utils import (  # noqa: F401
     _RangeReader,
     _SparseBlobSource,
     _VideoDecoderLRU,
-    build_video_byte_index,
-    lance_mp_context,
-    localize_root,
-    resolve_lance_root,
+    build_video_byte_index,  # noqa: F401
+    lance_mp_context,  # noqa: F401
+    localize_root,  # noqa: F401
+    resolve_lance_uri,
     to_lance_column,
 )
 from .utils import resolve_episode_indices
-from .video_utils import FrameTimestampError, decode_video_frames_pyav
+from .video_utils import FrameTimestampError, decode_video_frames_pyav, resolve_video_backend
 
 # Per-call limits for multi-sample RGB decoding within each DataLoader worker.
 # Concurrent file decodes have independent budgets; final sample outputs,
@@ -91,6 +93,123 @@ _DEPTH_DECODE_MAX_BYTES = 64 << 20
 # PyAV retains decoded uint16 frames while dequantization creates float32 output.
 # Leave extra headroom for the selected-frame stack and allocator overhead.
 _DEPTH_DECODE_BYTES_PER_VALUE = 8
+
+
+def _is_list_type(arrow_type: pa.DataType) -> bool:
+    """True for Arrow fixed-size, variable-length, and list-view array types."""
+    return (
+        pa.types.is_fixed_size_list(arrow_type)
+        or pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
+        or pa.types.is_list_view(arrow_type)
+        or pa.types.is_large_list_view(arrow_type)
+    )
+
+
+def _unpack_list_column(
+    array: pa.Array | pa.ChunkedArray,
+    *,
+    key: str,
+    expected_shape: tuple[int, ...] = (),
+) -> np.ndarray:
+    """Recursively unpack a (possibly nested) Arrow list column into a dense numpy array.
+
+    Supports arbitrary-depth ``FixedSizeList`` columns as well as uniform-width
+    variable-length list columns, raising ``ValueError`` on nulls, ragged rows,
+    non-primitive leaf types, or shape mismatches instead of silently misaligning rows.
+    """
+    if isinstance(array, pa.ChunkedArray):
+        array = array.combine_chunks()
+    num_rows = len(array)
+    current = array
+    inferred_dims: list[int] = []
+    depth = 0
+
+    while _is_list_type(current.type):
+        if current.null_count > 0:
+            raise ValueError(
+                f"Column {key!r} contains {current.null_count} null list value(s) at nesting depth "
+                f"{depth} (type {array.type}); cannot unpack into a dense array."
+            )
+        if pa.types.is_fixed_size_list(current.type):
+            inferred_dims.append(int(current.type.list_size))
+        elif len(current) == 0:
+            inferred_dims.append(expected_shape[depth] if depth < len(expected_shape) else 0)
+        else:
+            if pa.types.is_list_view(current.type) or pa.types.is_large_list_view(current.type):
+                lengths = current.sizes.to_numpy(zero_copy_only=False)
+            else:
+                offsets = current.offsets.to_numpy(zero_copy_only=False)
+                lengths = np.diff(offsets)
+            width = int(lengths[0])
+            if not np.all(lengths == width):
+                raise ValueError(
+                    f"Column {key!r} has ragged list lengths at nesting depth {depth} "
+                    f"(type {array.type}); cannot unpack into a dense array."
+                )
+            inferred_dims.append(width)
+        current = current.flatten()
+        depth += 1
+
+    if current.null_count > 0:
+        raise ValueError(
+            f"Column {key!r} contains {current.null_count} null leaf value(s) "
+            f"(type {array.type}); cannot unpack into a dense numeric array."
+        )
+    if pa.types.is_nested(current.type):
+        raise ValueError(
+            f"Column {key!r} has unsupported nested leaf type {current.type} "
+            f"(from {array.type}); expected a primitive array."
+        )
+
+    values = current.to_numpy(zero_copy_only=False)
+    inferred_shape = tuple(inferred_dims)
+    inferred_row_size = math.prod(inferred_shape)
+
+    if expected_shape:
+        expected_row_size = math.prod(expected_shape)
+        if inferred_row_size != expected_row_size:
+            raise ValueError(
+                f"Column {key!r} unpacked row width {inferred_row_size} (list dims {inferred_shape}) "
+                f"does not match feature shape {expected_shape} (expected {expected_row_size} values/row)."
+            )
+        if len(inferred_shape) > 1 and inferred_shape != expected_shape:
+            raise ValueError(
+                f"Column {key!r} nested list dims {inferred_shape} do not match feature shape "
+                f"{expected_shape}."
+            )
+        target_shape = expected_shape
+        row_size = expected_row_size
+    else:
+        target_shape = inferred_shape
+        row_size = inferred_row_size
+
+    expected_total = num_rows * row_size
+    if len(values) != expected_total:
+        raise ValueError(
+            f"Column {key!r} flattened to {len(values)} value(s), expected {expected_total} "
+            f"for {num_rows} row(s) of shape {target_shape}."
+        )
+    return values.reshape((num_rows, *target_shape))
+
+
+def _unpack_numeric_column(
+    array: pa.Array | pa.ChunkedArray,
+    *,
+    key: str,
+    expected_shape: tuple[int, ...] = (),
+) -> np.ndarray:
+    """Unpack an Arrow scalar or (possibly nested) list column into a dense numpy array."""
+    if isinstance(array, pa.ChunkedArray):
+        array = array.combine_chunks()
+    if _is_list_type(array.type):
+        return _unpack_list_column(array, key=key, expected_shape=expected_shape)
+    if array.null_count > 0:
+        raise ValueError(
+            f"Column {key!r} contains {array.null_count} null value(s) "
+            f"(type {array.type}); cannot unpack into a dense numeric array."
+        )
+    return array.to_numpy(zero_copy_only=False)
 
 
 def _decode_frame_limit(
@@ -116,6 +235,7 @@ class _SamplePlan(TypedDict):
 
     abs_idx: int
     ep_idx: int
+    video_locations: dict[str, tuple[tuple[str, int, int], float]]
     rows: set[int]
     windows: dict[str, list[int]]
     padding: dict[str, torch.Tensor]
@@ -195,6 +315,9 @@ class LanceDatasetReader(BaseDatasetReader):
         return_uint8: Return RGB frames as raw uint8 instead of normalized float32.
         depth_output_unit: Unit depth features dequantize to (``'mm'`` or ``'m'``).
             Depth decodes through pyav (16-bit planes torchcodec cannot emit).
+        video_backend: RGB decoder, ``'torchcodec'`` or ``'pyav'``. ``None`` uses
+            torchcodec when it can load FFmpeg and pyav otherwise. An explicitly
+            requested torchcodec that cannot decode on this platform fails at open.
         storage_options: Extra options forwarded to ``lancedb.connect``.
         video_decoder_cache_size: Max open video decoders per worker (default 256, also
             bounded by a 2 GiB per-worker byte budget). Each cached decoder costs a few MB, so
@@ -213,7 +336,8 @@ class LanceDatasetReader(BaseDatasetReader):
         revision: str | None = None,
         return_uint8: bool = False,
         depth_output_unit: str = DEFAULT_DEPTH_UNIT,
-        storage_options: dict | None = None,
+        video_backend: str | None = None,
+        storage_options: dict[str, str] | None = None,
         video_decoder_cache_size: int | None = None,
         token: str | bool | None = None,
     ):
@@ -221,10 +345,10 @@ class LanceDatasetReader(BaseDatasetReader):
         self.meta = meta
         self.repo_id = meta.repo_id
         self.tolerance_s = tolerance_s
-        self._storage_options = storage_options
+        self._storage_options = dict(storage_options) if storage_options is not None else None
         self._token = token
 
-        self._db_uri, _ = resolve_lance_root(self.repo_id, root, self._storage_options, revision, token)
+        self._db_uri = resolve_lance_uri(self.repo_id, root)
         self._hub_revision = meta.revision if self._db_uri == hf_dataset_uri(self.repo_id) else None
 
         if self.meta.image_keys:
@@ -232,15 +356,18 @@ class LanceDatasetReader(BaseDatasetReader):
                 f"Image-backed features are not supported by the lance backend: {self.meta.image_keys}. "
                 "Re-encode them as video."
             )
-        if self.meta.video_keys:
-            try:
-                importlib.import_module("torchcodec")
-            except Exception as error:
-                raise ImportError(
-                    "The lance reader decodes RGB video with torchcodec, which is not available "
-                    "on this platform. Video lance datasets cannot be read here; the default "
-                    "storage format supports video_backend='pyav'."
-                ) from error
+        self._video_backend = resolve_video_backend(video_backend)
+        # Depth videos always decode through pyav and never need torchcodec, so only
+        # an RGB camera backed by torchcodec has to prove the decoder can load.
+        if (
+            self._video_backend == "torchcodec"
+            and any(key not in self.meta.depth_keys for key in self.meta.video_keys)
+            and not is_torchcodec_available()
+        ):
+            raise ImportError(
+                "video_backend='torchcodec' was requested, but TorchCodec cannot decode videos "
+                "on this platform. Pass video_backend='pyav' to decode RGB video with PyAV."
+            )
         # Depth videos decode through pyav over the same prefetched sources.
         self._depth_output_unit = depth_output_unit
         self._depth_encoder_configs = {
@@ -304,17 +431,6 @@ class LanceDatasetReader(BaseDatasetReader):
             key for key in self._tabular_keys if self.meta.features[key].get("dtype") == "language"
         }
 
-        # Which (chunk, file) mp4 holds each episode and where it starts inside
-        # it (episodes share files in v3.0; timestamps shift by from_timestamp).
-        self._video_locator = {
-            key: (
-                self._episode_numpy(f"videos/{key}/chunk_index", np.int64),
-                self._episode_numpy(f"videos/{key}/file_index", np.int64),
-                self._episode_numpy(f"videos/{key}/from_timestamp", np.float64),
-            )
-            for key in self.meta.video_keys
-        }
-
         # Resolved once here so DataLoader workers inherit the map instead of each
         # scanning the videos table.
         self._video_row_ids: dict[tuple, int] = {}
@@ -333,8 +449,12 @@ class LanceDatasetReader(BaseDatasetReader):
             }
             referenced = {
                 (key, int(chunk), int(file))
-                for key, (chunks, files, _) in self._video_locator.items()
-                for chunk, file in zip(chunks, files, strict=True)
+                for key in self.meta.video_keys
+                for chunk, file in zip(
+                    self._episode_numpy(f"videos/{key}/chunk_index", np.int64),
+                    self._episode_numpy(f"videos/{key}/file_index", np.int64),
+                    strict=True,
+                )
             }
             missing = referenced - self._video_row_ids.keys()
             if missing:
@@ -358,6 +478,23 @@ class LanceDatasetReader(BaseDatasetReader):
         # Read straight from the underlying Arrow column, not HF Dataset __getitem__
         column = self.meta.episodes.data.column(name).to_numpy(zero_copy_only=False)
         return column.astype(dtype, copy=False)
+
+    def _episode_video_location(self, key: str, ep_idx: int) -> tuple[tuple[str, int, int], float]:
+        """Read one episode's video location from Arrow-backed metadata.
+
+        ``meta.episodes`` is loaded from Parquet as a memory-mapped Arrow table.
+        Keeping the location there avoids copying three arrays per camera into the
+        reader and serializing those arrays into every DataLoader worker.
+        """
+        episodes = self.meta.episodes
+        if episodes is None:
+            raise ValueError("Video features require episode metadata.")
+        columns = episodes.data
+        prefix = f"videos/{key}"
+        chunk = int(columns.column(f"{prefix}/chunk_index")[ep_idx].as_py())
+        file = int(columns.column(f"{prefix}/file_index")[ep_idx].as_py())
+        from_timestamp = float(columns.column(f"{prefix}/from_timestamp")[ep_idx].as_py())
+        return (key, chunk, file), from_timestamp
 
     def _ensure_open(self) -> None:
         if self._frames_perm is not None:
@@ -471,13 +608,19 @@ class LanceDatasetReader(BaseDatasetReader):
     def _plan_batch(self, indices: list[int]) -> list[_SamplePlan]:
         """Resolve each sample to the absolute rows it needs and its padding masks."""
         plans: list[_SamplePlan] = []
+        video_locations_by_episode: dict[int, dict[str, tuple[tuple[str, int, int], float]]] = {}
         for idx in indices:
             abs_idx = self._resolve_abs_idx(idx)
             ep_idx = self._episode_index_for_abs_idx(abs_idx)
             start, end = self._episode_bounds(ep_idx)
+            if ep_idx not in video_locations_by_episode:
+                video_locations_by_episode[ep_idx] = {
+                    key: self._episode_video_location(key, ep_idx) for key in self.meta.video_keys
+                }
             plan: _SamplePlan = {
                 "abs_idx": abs_idx,
                 "ep_idx": ep_idx,
+                "video_locations": video_locations_by_episode[ep_idx],
                 "rows": {abs_idx},
                 "windows": {},
                 "padding": {},
@@ -487,7 +630,7 @@ class LanceDatasetReader(BaseDatasetReader):
                     window = [min(max(abs_idx + delta, start), end - 1) for delta in deltas]
                     plan["windows"][key] = window
                     plan["rows"].update(window)
-                    plan["padding"][f"{key}_is_pad"] = torch.BoolTensor(
+                    plan["padding"][f"{PAD_TIME}.{key}"] = torch.BoolTensor(
                         [not (start <= abs_idx + delta < end) for delta in deltas]
                     )
             plans.append(plan)
@@ -515,18 +658,18 @@ class LanceDatasetReader(BaseDatasetReader):
         self, key: str, ep_idx: int, plan: _SamplePlan, fps: float
     ) -> tuple[tuple[str, int, int], tuple[int, int]]:
         ep_start, _ = self._episode_bounds(ep_idx)
-        _, _, from_ts_arr = self._video_locator[key]
+        file_key, from_timestamp = plan["video_locations"][key]
         window = plan["windows"].get(key, [plan["abs_idx"]])
-        base = round(float(from_ts_arr[ep_idx]) * fps) - ep_start
+        base = round(from_timestamp * fps) - ep_start
         first = base + min(window) - (1 if key in self.meta.depth_keys else 0)
-        return self._video_file_key(key, ep_idx), (first, base + max(window))
+        return file_key, (first, base + max(window))
 
-    def _fetch_rows(self, rows: list[int]) -> dict[str, np.ndarray]:
+    def _fetch_rows(self, rows: list[int]) -> dict[str, Any]:
         batch = _opened(self._frames_perm).__getitems__(rows)
-        columns = {}
+        columns: dict[str, Any] = {}
         for key, lance_name in zip(self._tabular_keys, self._fetch_columns, strict=True):
             array = batch.column(lance_name)
-            if hasattr(array, "combine_chunks"):
+            if isinstance(array, pa.ChunkedArray):
                 array = array.combine_chunks()
             if key in self._language_keys:
                 language_rows = array.to_pylist()
@@ -538,11 +681,12 @@ class LanceDatasetReader(BaseDatasetReader):
                                 for call in msg["tool_calls"]
                             ]
                 columns[key] = language_rows
-            elif hasattr(array, "flatten") and hasattr(array.type, "value_type"):
-                values = array.flatten().to_numpy(zero_copy_only=False)
-                columns[key] = values.reshape(len(array), -1)
-            else:
+            elif key in self._string_keys:
                 columns[key] = array.to_numpy(zero_copy_only=False)
+            else:
+                columns[key] = _unpack_numeric_column(
+                    array, key=key, expected_shape=self._feature_shapes[key]
+                )
         return columns
 
     def _decode_videos(
@@ -552,7 +696,11 @@ class LanceDatasetReader(BaseDatasetReader):
         row_pos: dict[int, int],
         prepared: dict[tuple, tuple],
     ) -> list[dict[str, torch.Tensor]]:
-        """Decode all camera frames a batch needs, one blob fetch + one decode pass per file."""
+        """Decode the camera frames a batch needs.
+
+        TorchCodec reuses a decoder across a file's RGB samples. PyAV opens a
+        container per RGB sample over the same prefetched blob ranges.
+        """
         requests = self._build_video_requests(plans, columns["timestamp"], row_pos)
         entries = prepared
 
@@ -564,6 +712,16 @@ class LanceDatasetReader(BaseDatasetReader):
             if key in self.meta.depth_keys:
                 for sample_idx, frames in self._decode_depth_file_requests(source, file_requests, file_key):
                     results[sample_idx][key] = frames
+                return
+            if self._video_backend == "pyav":
+                for sample_idx, shifted_ts in file_requests:
+                    # A fresh container reads the same blob stream from the start; the
+                    # sparse source keeps already-fetched ranges, so only new bytes hit
+                    # the blob's ranged-read fallback.
+                    source.seek(0)
+                    results[sample_idx][key] = decode_video_frames_pyav(
+                        source, shifted_ts, self.tolerance_s, return_uint8=self.return_uint8
+                    ).squeeze(0)
                 return
             fps = decoder.metadata.average_fps
             request_indices = [[round(ts * fps) for ts in shifted_ts] for _, shifted_ts in file_requests]
@@ -678,11 +836,14 @@ class LanceDatasetReader(BaseDatasetReader):
     ) -> dict[tuple, list[tuple[int, list[float]]]]:
         requests: dict[tuple, list[tuple[int, list[float]]]] = defaultdict(list)
         for sample_idx, plan in enumerate(plans):
-            ep_idx = plan["ep_idx"]
             for key in self.meta.video_keys:
                 window = plan["windows"].get(key, [plan["abs_idx"]])
-                requests[self._video_file_key(key, ep_idx)].append(
-                    (sample_idx, self._shifted_video_timestamps(key, ep_idx, window, timestamps, row_pos))
+                file_key, from_timestamp = plan["video_locations"][key]
+                requests[file_key].append(
+                    (
+                        sample_idx,
+                        [from_timestamp + float(timestamps[row_pos[row]]) for row in window],
+                    )
                 )
         return requests
 
@@ -690,9 +851,6 @@ class LanceDatasetReader(BaseDatasetReader):
         self, file_keys: list[tuple], windows: dict[tuple, list[tuple[int, int]]] | None = None
     ) -> dict[tuple, tuple]:
         """Stage 1 of video decoding: everything that doesn't need timestamps"""
-        # Lazy load torchcodec
-        from torchcodec.decoders import VideoDecoder
-
         file_meta = self._load_file_meta(file_keys)
 
         prepared: dict[tuple, tuple] = {}
@@ -726,11 +884,18 @@ class LanceDatasetReader(BaseDatasetReader):
             self._fetch_spans(spans_by_key, sources)
 
             rgb_files = [key for key in new_files if key[0] not in self.meta.depth_keys]
-            created = _opened(self._decode_pool).map(
-                lambda key: VideoDecoder(sources[key], seek_mode="approximate"), rgb_files
-            )
-            for key, decoder in zip(rgb_files, created, strict=True):
-                prepared[key] = (decoder, sources[key])
+            if rgb_files and self._video_backend == "torchcodec":
+                from torchcodec.decoders import VideoDecoder  # noqa: PLC0415
+
+                created = _opened(self._decode_pool).map(
+                    lambda key: VideoDecoder(sources[key], seek_mode="approximate"), rgb_files
+                )
+                for key, decoder in zip(rgb_files, created, strict=True):
+                    prepared[key] = (decoder, sources[key])
+            else:
+                # PyAV opens the blob per decode; the source carries the prefetched ranges.
+                for key in rgb_files:
+                    prepared[key] = (None, sources[key])
             for key in new_files:
                 if key[0] in self.meta.depth_keys:
                     prepared[key] = (None, sources[key])
@@ -758,22 +923,6 @@ class LanceDatasetReader(BaseDatasetReader):
     def _blob_handle(self, key: tuple) -> _RangeReader:
         videos_table = _opened(self._videos_table)
         return videos_table.fetch_blob_files(VIDEO_BLOB_COLUMN, [self._video_row_ids[key]])[0]
-
-    def _video_file_key(self, key: str, ep_idx: int) -> tuple[str, int, int]:
-        chunk_arr, file_arr, _ = self._video_locator[key]
-        return key, int(chunk_arr[ep_idx]), int(file_arr[ep_idx])
-
-    def _shifted_video_timestamps(
-        self,
-        key: str,
-        ep_idx: int,
-        window: list[int],
-        timestamps: np.ndarray,
-        row_pos: dict[int, int],
-    ) -> list[float]:
-        _, _, from_ts_arr = self._video_locator[key]
-        base = float(from_ts_arr[ep_idx])
-        return [base + float(timestamps[row_pos[row]]) for row in window]
 
     def _decode_depth_frames(self, source, shifted_ts: list[float], file_key: tuple) -> torch.Tensor:
         """Decode and dequantize to (N, C, H, W), preserving timestamp order and the time axis."""
@@ -909,7 +1058,7 @@ class LanceDatasetReader(BaseDatasetReader):
         slack = _RANGE_SLACK * 4 if key in self.meta.depth_keys else _RANGE_SLACK
         return int(kf_positions[start_idx]), min(end + slack, meta["file_size"])
 
-    def _build_item(self, plan: _SamplePlan, columns: dict[str, np.ndarray], row_pos: dict[int, int]) -> dict:
+    def _build_item(self, plan: _SamplePlan, columns: dict[str, Any], row_pos: dict[int, int]) -> dict:
         base = row_pos[plan["abs_idx"]]
         item: dict = {}
         for key in self._tabular_keys:

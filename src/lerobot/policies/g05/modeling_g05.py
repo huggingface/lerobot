@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn.functional as functional
 from huggingface_hub import snapshot_download
-from safetensors.torch import load_file
 from torch import Tensor, nn
 
 from lerobot.utils.import_utils import _transformers_available, require_package
@@ -48,7 +47,7 @@ if TYPE_CHECKING or _transformers_available:
         get_vision_position_ids,
     )
 
-    from lerobot.policies.pi_gemma import PiGemmaRMSNorm
+    from ..pi_gemma import PiGemmaRMSNorm
 else:
     # `pi_gemma` subclasses Transformers classes at module scope, so importing it
     # without the extra raises; PiGemmaRMSNorm is only used at runtime.
@@ -73,19 +72,20 @@ else:
     get_vision_position_ids = None
     Qwen3_5GatedDeltaNet = nn.Module  # subclassed at module scope
 
-from lerobot.configs.policies import PreTrainedConfig
+from lerobot.configs import PreTrainedConfig
 from lerobot.lerobot_types import BboxAnswer, Detection, PolicyOutput, PolicyPrediction
-from lerobot.optim.optimizers import OptimizerParams
-from lerobot.policies.common.flow_matching import (
+from lerobot.optim import OptimizerParams
+from lerobot.utils.constants import ACTION, PREDICTION
+from lerobot.utils.device_utils import resolve_safetensors_device
+
+from ..checkpoint import SafetensorsCheckpoint
+from ..common.flow_matching import (
     FlowConvention,
     make_flow_matching_inputs,
     sample_beta,
     sample_noise,
 )
-from lerobot.policies.pretrained import PreTrainedPolicy
-from lerobot.utils.constants import ACTION, PREDICTION
-from lerobot.utils.device_utils import resolve_safetensors_device
-
+from ..pretrained import PreTrainedPolicy
 from .action_codec_g05 import G05NativeActionCodec, g05_codec_parts
 from .configuration_g05 import (
     G05Config,
@@ -1667,7 +1667,7 @@ class G05NativeBackend(nn.Module):
             actions = batch.get(ACTION)
             if not isinstance(actions, Tensor):
                 raise ValueError("G0.5 flow training requires an action tensor.")
-            action_is_pad = batch.get("action_is_pad")
+            action_is_pad = batch.get("pad.time.action")
             if not isinstance(action_is_pad, Tensor):
                 action_is_pad = torch.zeros(actions.shape[:2], dtype=torch.bool, device=actions.device)
             action_dim_is_pad = batch.get("action_dim_is_pad")
@@ -1804,16 +1804,16 @@ class G05Policy(PreTrainedPolicy):
         return _cot_subtask(text) or text
 
     @classmethod
-    def _load_as_safetensor(
+    def _load_checkpoint(
         cls,
         model: G05Policy,
-        model_file: str,
+        checkpoint: SafetensorsCheckpoint,
         map_location: str,
         strict: bool,
     ) -> G05Policy:
         """Load the weights from a safetensors file."""
         device = resolve_safetensors_device(map_location)
-        state_dict = load_file(model_file, device=device, backend="pread")
+        state_dict = checkpoint.load_state_dict(device=device, backend="pread")
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False, assign=True)
         model.backend.materialize_runtime_buffers(device)
         remaining_meta = [name for name, parameter in model.named_parameters() if parameter.is_meta]

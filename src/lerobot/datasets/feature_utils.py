@@ -37,6 +37,9 @@ from .utils import (
 
 logger = logging.getLogger(__name__)
 
+# Frame geometry stored in a video feature's ``info``; the feature's ``shape`` already holds it.
+_VIDEO_GEOMETRY_INFO_KEYS = frozenset({"video.height", "video.width", "video.channels"})
+
 
 def get_hf_features_from_features(features: dict) -> datasets.Features:
     """Convert a LeRobot features dictionary to a `datasets.Features` object.
@@ -140,6 +143,18 @@ def canonicalize_depth_marker(feature: dict) -> None:
     info["is_depth_map"] = depth
 
 
+def drop_legacy_layout(feature: dict) -> None:
+    """Rewrite a feature from the older layout to the current one, in place.
+
+    Older datasets carry a per-feature ``fps`` (now only stored at the dataset level) and keep
+    video info in a separate ``video_info`` dict (now ``info``).
+    """
+    feature.pop("fps", None)
+    video_info = feature.pop("video_info", None)
+    if video_info:
+        feature["info"] = {**video_info, **(feature.get("info") or {})}
+
+
 def features_equal_for_merge(features_a: dict[str, dict], features_b: dict[str, dict]) -> bool:
     """Return whether two LeRobotDatasetMetadata ``features`` dicts are compatible for aggregation.
 
@@ -147,15 +162,19 @@ def features_equal_for_merge(features_a: dict[str, dict], features_b: dict[str, 
     comparison as they do not prevent aggregation. The legacy depth marker (``video.is_depth_map``,
     in ``info`` or a separate ``video_info`` dict) is canonicalized so datasets that only differ in
     how they flag depth remain mergeable.
+
+    Features are compared in the current layout (see ``drop_legacy_layout``). Older datasets don't
+    record the frame geometry in their video info, so it is ignored: ``shape`` already covers it.
     """
 
     def _normalized(feature: dict) -> dict:
         normalized = deepcopy(feature)
+        drop_legacy_layout(normalized)
         canonicalize_depth_marker(normalized)
         normalized["info"] = {
             info_key: info_value
             for info_key, info_value in normalized["info"].items()
-            if info_key not in VIDEO_ENCODER_INFO_KEYS
+            if info_key not in VIDEO_ENCODER_INFO_KEYS and info_key not in _VIDEO_GEOMETRY_INFO_KEYS
         }
         return normalized
 

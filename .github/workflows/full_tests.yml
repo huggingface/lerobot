@@ -37,7 +37,6 @@ on:
 env:
   UV_VERSION: "0.11.30"
   PYTHON_VERSION: "3.12"
-  DOCKER_IMAGE_NAME: huggingface/lerobot-gpu
 
 # Ensures that only the latest action is built, canceling older runs.
 concurrency:
@@ -104,143 +103,70 @@ jobs:
       - name: Run end-to-end tests
         run: uv run make test-end-to-end
 
-  # This job builds a GPU enabled image for testing
+  # This job runs pytest with all extras in a GPU enabled host
   # It runs everytime a PR is approved or a push to main
   # TODO(Steven): For now we skip this job for community PRs
-  build-and-push-docker:
+  gpu-tests:
     permissions:
       contents: read
-    name: Build and Push Docker
+    name: GPU Tests
     runs-on:
-      group: aws-general-8-plus
+      group: aws-g6-4xlarge-plus
     if: |
       github.repository == 'huggingface/lerobot' && (
         (github.event_name == 'pull_request_review' && github.event.review.state == 'approved' && github.event.pull_request.head.repo.fork == false) ||
         github.event_name == 'push' ||
         github.event_name == 'workflow_dispatch'
       )
-    outputs:
-      image_tag: ${{ steps.set_tag.outputs.image_tag }}
     env:
-      GITHUB_EVENT_NAME: ${{ github.event_name }}
-      GITHUB_REF: ${{ github.ref }}
-      GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
-    steps:
-      - name: Set Docker image tag
-        id: set_tag
-        run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-            TAG="${DOCKER_IMAGE_NAME}:latest"
-          elif [[ -n "${GITHUB_PR_NUMBER}" ]]; then
-            TAG="${DOCKER_IMAGE_NAME}:pr-${GITHUB_PR_NUMBER}"
-          else
-            TAG="${DOCKER_IMAGE_NAME}:pr-${GITHUB_REF##*/}"
-          fi
-          echo "image_tag=$TAG" >> $GITHUB_OUTPUT
-      - name: Install Git LFS
-        run: |
-          sudo apt-get update
-          sudo apt-get install git-lfs
-          git lfs install
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          lfs: true
-          persist-credentials: false
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c  # v4.2.0
-        with:
-          cache-binary: false
-      - name: Login to Docker Hub
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0  # v4.4.0
-        with:
-          username: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
-      - name: Build and push Docker image
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7.3.0
-        with:
-          context: .
-          file: ./docker/Dockerfile.internal
-          push: true
-          tags: ${{ steps.set_tag.outputs.image_tag }}
-
-  # This job runs pytest with all extras in a GPU enabled host
-  # It runs everytime a test image is created
-  gpu-tests:
-    permissions: {}
-    name: GPU Tests
-    needs: [build-and-push-docker]
-    runs-on:
-      group: aws-g6-4xlarge-plus
-    env:
+      # Where the tests download models and datasets inside the container (the image sets the same values).
       HF_HOME: /home/user_lerobot/.cache/huggingface
       HF_LEROBOT_HOME: /home/user_lerobot/.cache/huggingface/lerobot
       TORCH_HOME: /home/user_lerobot/.cache/torch
       TRITON_CACHE_DIR: /home/user_lerobot/.cache/triton
       HF_USER_TOKEN: ${{ secrets.LEROBOT_HF_USER }}
-    container:
-      image: ${{ needs.build-and-push-docker.outputs.image_tag }} # zizmor: ignore[unpinned-images]
-      options: --gpus all --shm-size "16gb"
-      credentials:
-        username: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
-    defaults:
-      run:
-        shell: bash
-        working-directory: /lerobot
+      # Named per run, so runs sharing a host don't collide.
+      TEST_IMAGE: lerobot-gpu:${{ github.run_id }}-${{ github.run_attempt }}
+      TEST_CONTAINER: lerobot-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          lfs: true
+          persist-credentials: false
+      - name: Login to Docker Hub
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          username: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver: docker
+          cache-binary: false
+      # Built on this runner instead of pushed and pulled. The nightly image provides the cached layers.
+      - name: Build test image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./docker/Dockerfile.internal
+          tags: ${{ env.TEST_IMAGE }}
+          cache-from: type=registry,ref=cr.hf.co/lerobot/lerobot-images:latest-gpu
+          # Cached layers keep their blobs; only the new layers are compressed, with zstd.
+          outputs: type=docker,compression=zstd,compression-level=3,oci-mediatypes=true
+      # CI and GITHUB_ACTIONS are passed on as a job container would: some tests skip on CI (see tests/).
+      - name: Start test container
+        run: |
+          docker run -d --name "$TEST_CONTAINER" --gpus all --shm-size 16g -e CI -e GITHUB_ACTIONS \
+            -e HF_HOME -e HF_LEROBOT_HOME -e TORCH_HOME -e TRITON_CACHE_DIR "$TEST_IMAGE" sleep infinity
       - name: Login to Hugging Face
         if: env.HF_USER_TOKEN != ''
-        run: |
-          hf auth login --token "$HF_USER_TOKEN" --add-to-git-credential
-          hf auth whoami
-      - name: Fix ptxas permissions
-        run: chmod +x /lerobot/.venv/lib/python3.12/site-packages/triton/backends/nvidia/bin/ptxas
+        run: docker exec -e HF_USER_TOKEN "$TEST_CONTAINER" bash -c 'hf auth login --token "$HF_USER_TOKEN" --add-to-git-credential && hf auth whoami'
       # Tests without the `gpu` mark do not use the GPU and already ran in the Full Tests job (see tests/conftest.py)
       - name: Run pytest on GPU
-        run: pytest tests -vv --maxfail=10 -m gpu
+        run: docker exec "$TEST_CONTAINER" pytest tests -vv --maxfail=10 -m gpu
       - name: Run end-to-end tests
-        run: make test-end-to-end
-
-  # This job deletes the test image recently created
-  # It runs everytime after the gpu-tests have finished
-  delete-pr-image:
-    permissions: {}
-    name: Delete PR Image
-    needs: [gpu-tests, build-and-push-docker]
-    if: always() && ((github.event.review.state == 'approved') || (github.event_name == 'workflow_dispatch')) && needs.build-and-push-docker.result == 'success'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Get Docker Hub Token and Delete Image
-        # zizmor: ignore[template-injection]
-        env:
-          DOCKERHUB_LEROBOT_USERNAME: ${{ secrets.DOCKERHUB_LEROBOT_USERNAME }}
-          DOCKERHUB_LEROBOT_PASSWORD: ${{ secrets.DOCKERHUB_LEROBOT_PASSWORD }}
-          IMAGE_FULL: ${{ needs.build-and-push-docker.outputs.image_tag }}
-        run: |
-          IMAGE_NAME=$(echo "${IMAGE_FULL}" | cut -d':' -f1)
-          IMAGE_TAG=$(echo "${IMAGE_FULL}" | cut -d':' -f2-)
-          echo "Attempting to delete image: $IMAGE_NAME:$IMAGE_TAG"
-
-          TOKEN=$(curl -s -H "Content-Type: application/json" \
-                       -X POST \
-                       -d "{\"username\": \"$DOCKERHUB_LEROBOT_USERNAME\", \"password\": \"$DOCKERHUB_LEROBOT_PASSWORD\"}" \
-                       https://hub.docker.com/v2/users/login/ | jq -r .token)
-
-          if [ "$TOKEN" == "null" ] || [ -z "$TOKEN" ]; then
-            echo "::error::Failed to get Docker Hub token."
-            exit 1
-          fi
-
-          HTTP_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" \
-                               -H "Authorization: JWT ${TOKEN}" \
-                               -X DELETE \
-                               https://hub.docker.com/v2/repositories/${IMAGE_NAME}/tags/$IMAGE_TAG)
-
-          if [ "$HTTP_RESPONSE" -eq 204 ]; then
-            echo "Successfully deleted Docker image tag: $IMAGE_NAME:$IMAGE_TAG"
-          else
-            echo "::error::Failed to delete Docker image. HTTP status: $HTTP_RESPONSE"
-            exit 1
-          fi
+        run: docker exec "$TEST_CONTAINER" make test-end-to-end
+      - name: Remove test container and image
+        if: always()
+        run: docker rm -f "$TEST_CONTAINER" && docker image rm -f "$TEST_IMAGE"
 
 # TODO(Steven): Check dockerimages pull in ubuntu

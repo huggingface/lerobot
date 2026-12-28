@@ -585,8 +585,8 @@ def test_evo1_forward_masks_padded_action_timesteps(monkeypatch):
     # Give the padded (past-episode-end) timestep a huge value: if it leaked into the loss, the
     # loss would blow up far beyond 1.0.
     batch[ACTION][:, -1, :] = 100.0
-    batch["action_is_pad"] = torch.zeros(2, CHUNK_SIZE, dtype=torch.bool)
-    batch["action_is_pad"][:, -1] = True
+    batch["pad.time.action"] = torch.zeros(2, CHUNK_SIZE, dtype=torch.bool)
+    batch["pad.time.action"][:, -1] = True
 
     loss, metrics = policy.forward(batch)
 

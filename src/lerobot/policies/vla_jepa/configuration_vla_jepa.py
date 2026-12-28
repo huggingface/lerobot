@@ -21,10 +21,8 @@ from typing import Any
 
 import torch
 
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
-from lerobot.optim.optimizers import AdamWConfig
-from lerobot.optim.schedulers import CosineDecayWithWarmupSchedulerConfig
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
+from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 logger = logging.getLogger(__name__)
@@ -172,6 +170,8 @@ class VLAJEPAConfig(PreTrainedConfig):
             )
         if self.n_action_steps > self.chunk_size:
             raise ValueError("`n_action_steps` must be <= `chunk_size`.")
+        if self.num_inference_timesteps < 1:
+            raise ValueError("`num_inference_timesteps` must be >= 1.")
         if self.num_video_frames < 2 * self.jepa_tubelet_size:
             raise ValueError(
                 f"`video_horizon` ({self.num_video_frames}) must be >= 2 * `jepa_tubelet_size` "
@@ -219,7 +219,7 @@ class VLAJEPAConfig(PreTrainedConfig):
                 )
 
     def set_dataset_feature_metadata(self, dataset_features: dict[str, Any]) -> None:
-        """Derive action/state dims and dimension names from the dataset actually being used.
+        """Derive action/state dims from the dataset actually being used.
 
         `input_features` keeps the *pretrained* feature keys (rename_map needs them), so
         `validate_features` would otherwise read stale dims off a pretrained config. Called by
@@ -234,9 +234,6 @@ class VLAJEPAConfig(PreTrainedConfig):
             self.input_features[OBS_STATE] = PolicyFeature(type=FeatureType.STATE, shape=shape)
         if ACTION in dataset_features:
             self.action_dim = dataset_features[ACTION]["shape"][0]
-            names = dataset_features[ACTION].get("names")
-            if names:
-                self.action_feature_names = list(names)
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(

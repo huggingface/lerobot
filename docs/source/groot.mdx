@@ -64,7 +64,7 @@ This command is using the `new_embodiment` flag, which is used for the SO-101 ro
 pip install "lerobot[training]"
 
 hf auth login
-# Trackio needs no login for local runs; pass --trackio.space_id=<user>/<space> to sync runs to a Hugging Face Space.
+# Once logged in, Trackio syncs runs to your private <user>/lerobot-trackio Space; pass --trackio.push_to_hub=false to keep them local.
 
 export DATASET_NAME=your_data_set
 export HF_USER=your_hf_username
