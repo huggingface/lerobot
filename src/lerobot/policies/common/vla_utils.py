@@ -138,7 +138,7 @@ def pad_vector(vector: Tensor, new_dim: int, *, truncate: bool = False) -> Tenso
     return new_vector
 
 
-def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
+def resize_with_pad_torch(  # based on openpi `resize_with_pad_torch`; antialiases downscaling to match PIL
     images: torch.Tensor,
     height: int,
     width: int,
@@ -177,12 +177,14 @@ def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
     resized_height = int(cur_height / ratio)
     resized_width = int(cur_width / ratio)
 
-    # Resize
+    # Resize — antialias bilinear/bicubic downscaling to match openpi's PIL resize.
+    is_downscale = resized_height < cur_height or resized_width < cur_width
     resized_images = F.interpolate(
         images,
         size=(resized_height, resized_width),
         mode=mode,
         align_corners=False if mode == "bilinear" else None,
+        antialias=is_downscale and mode in ("bilinear", "bicubic"),
     )
 
     # Handle dtype-specific clipping

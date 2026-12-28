@@ -24,8 +24,10 @@ behavior change that would silently affect released checkpoints.
 
 import math
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 
 from lerobot.policies.common.vla_utils import (
     create_sinusoidal_pos_embedding,
@@ -155,6 +157,65 @@ def test_resize_with_pad_torch_uint8_roundtrip():
     assert out.dtype == torch.uint8 and out.shape == (1, 3, 40, 40)
     with pytest.raises(ValueError, match="Unsupported image dtype"):
         resize_with_pad_torch(torch.rand(1, 3, 8, 8, dtype=torch.float64), 16, 16)
+
+
+def _make_high_freq_test_image(height: int = 480, width: int = 640) -> np.ndarray:
+    """Deterministic uint8 RGB image with fine stripes/checkerboard to expose aliasing."""
+    yy, xx = np.mgrid[0:height, 0:width]
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    img[..., 0] = ((xx % 3 == 0) * 255).astype(np.uint8)
+    img[..., 1] = (((xx // 2 + yy // 2) % 2) * 255).astype(np.uint8)
+    img[..., 2] = ((yy % 4 < 2) * 200).astype(np.uint8)
+    return img
+
+
+def _pil_resize_with_pad(img: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Reference matching openpi's ``openpi_client.image_tools._resize_with_pad_pil``."""
+    cur_h, cur_w = img.shape[:2]
+    ratio = max(cur_w / width, cur_h / height)
+    resized_h, resized_w = int(cur_h / ratio), int(cur_w / ratio)
+    top, left = (height - resized_h) // 2, (width - resized_w) // 2
+    canvas = Image.new("RGB", (width, height), 0)
+    canvas.paste(Image.fromarray(img).resize((resized_w, resized_h), resample=Image.BILINEAR), (left, top))
+    return np.array(canvas, dtype=np.uint8)
+
+
+@pytest.mark.parametrize("channels_last", [True, False])
+def test_resize_with_pad_torch_downscale_matches_pil_bilinear(channels_last):
+    """Downscaling 640x480 -> 224x224 must antialias to match openpi's PIL bilinear resize."""
+    arr0 = _make_high_freq_test_image()
+    arr1 = 255 - arr0
+    expected = np.stack([_pil_resize_with_pad(arr0, 224, 224), _pil_resize_with_pad(arr1, 224, 224)])
+    expected_f32 = torch.from_numpy(expected).float() / 255.0
+
+    batch = torch.from_numpy(np.stack([arr0, arr1])).float() / 255.0
+    if not channels_last:
+        batch = batch.permute(0, 3, 1, 2)
+        expected_f32 = expected_f32.permute(0, 3, 1, 2)
+
+    out = resize_with_pad_torch(batch, 224, 224)
+    assert out.shape == expected_f32.shape
+    assert out.dtype == torch.float32
+    torch.testing.assert_close(out, expected_f32, rtol=0.0, atol=1.0 / 255.0)
+    if channels_last:
+        assert not out[:, :28].any() and not out[:, -28:].any()
+    else:
+        assert not out[:, :, :28].any() and not out[:, :, -28:].any()
+
+
+def test_resize_with_pad_torch_downscale_uint8_matches_pil_bilinear():
+    arr = _make_high_freq_test_image()
+    expected = torch.from_numpy(_pil_resize_with_pad(arr, 224, 224)).unsqueeze(0)
+    out = resize_with_pad_torch(torch.from_numpy(arr).unsqueeze(0), 224, 224)
+    assert out.dtype == torch.uint8 and out.shape == expected.shape
+    assert (out.int() - expected.int()).abs().max().item() <= 1
+
+
+def test_resize_with_pad_torch_downscale_nearest_mode():
+    img = torch.rand(1, 3, 64, 64)
+    out = resize_with_pad_torch(img, 32, 32, mode="nearest")
+    assert out.shape == (1, 3, 32, 32)
+    assert out.dtype == torch.float32
 
 
 def test_resize_with_pad_top_left():
