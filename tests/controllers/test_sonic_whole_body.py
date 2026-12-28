@@ -42,7 +42,7 @@ from lerobot.robots.unitree_g1.g1_utils import (  # noqa: E402
     G1_29_JointIndex,
     get_gravity_orientation,
 )
-from tests.mocks.mock_low_level_robot import FakeDriver, FakeDriverConfig  # noqa: E402
+from tests.mocks.mock_low_level_robot import FakeClock, FakeDriver, FakeDriverConfig  # noqa: E402
 
 HISTORY_LEN = 10
 
@@ -367,6 +367,53 @@ class TestSessionToken:
         robot.connect()
 
         np.testing.assert_allclose(decoder.wait_token(), NEUTRAL_TOKEN)
+
+    def test_expired_token_is_neither_reported_nor_fed_back(
+        self, make_controller: MakeController, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The step after a discarded one still sees the last published token and action."""
+        clock = FakeClock()
+        config = swb.SonicWholeBodyConfig(command_timeout_s=0.3, feedback_timeout_s=5.0)
+        controller, decoder = make_controller(action=np.ones(NUM_MOTORS, np.float32), config=config)
+        driver = FakeDriver(
+            FakeDriverConfig(id="fake", calibration_dir=tmp_path),
+            clock=clock,
+            joints=G1_POLICY_JOINTS,
+            direct=(),
+        )
+        robot = ControlledRobot(driver, controller, clock=clock)
+        published = token_action(np.full(swb.TOKEN_DIM, 0.25, np.float32))
+        expired = token_action(np.full(swb.TOKEN_DIM, 1.0, np.float32))
+        original = decoder.run
+        discarded, resumed = threading.Event(), threading.Event()
+        next_input: list[np.ndarray] = []
+        reported: list[dict[str, float]] = []
+
+        def run(names: list[str] | None, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            if discarded.is_set() and not resumed.is_set():
+                next_input.append(feed["obs"][0].copy())
+                reported.append(robot.get_observation())
+                resumed.set()
+            elif feed["obs"][0][0] == 1.0:
+                clock.advance(0.4)  # The token expires during inference.
+                discarded.set()
+                return [np.full((1, NUM_MOTORS), 9.0, np.float32)]
+            return original(names, feed)
+
+        monkeypatch.setattr(decoder, "run", run)
+        robot.connect()
+        try:
+            robot.send_action(published)
+            driver.wait_for("targets", count=2)
+            robot.send_action(expired)
+            assert resumed.wait(2.0), "no step followed the discarded one"
+        finally:
+            robot.disconnect()
+
+        assert reported == [published]
+        np.testing.assert_array_equal(next_input[0][TOKEN_SLICE], NEUTRAL_TOKEN)
+        np.testing.assert_array_equal(next_input[0][NEWEST_ACT], 1.0)
+        assert 9.0 not in next_input[0][ACT_START:GRAVITY_START]
 
 
 class TestDeploymentProfile:

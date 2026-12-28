@@ -46,7 +46,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
 )
 
 from ..configs import SonicWholeBodyConfig
-from ..controller import Controller, LowLevelState
+from ..controller import LowLevelState, PreparedStep, StatefulController
 from ..history import FrameHistory
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
@@ -97,12 +97,12 @@ def load_policy(
     return decoder, arr["kp"], arr["kd"], arr["default_angles"], arr["action_scale"], arr["neutral_token"]
 
 
-class SonicWholeBodyController(Controller):
+class SonicWholeBodyController(StatefulController):
     """Full-body SONIC decoder controller for UnitreeG1's background controller thread.
 
-    Token-only deploy (encoder bypassed): each tick it appends the latest robot state to
-    10-frame history buffers, then maps the policy-supplied 64-D token + that history to a
-    residual action added onto ``default_angles`` -> 50 Hz joint-position targets.
+    Token-only deploy (encoder bypassed): each tick it maps the policy-supplied 64-D token + the
+    last 10 frames of robot state to a residual action added onto ``default_angles`` -> 50 Hz
+    joint-position targets. The frame, action and token are kept once the step is accepted.
     """
 
     control_dt = CONTROL_DT
@@ -157,12 +157,12 @@ class SonicWholeBodyController(Controller):
         self._token: np.ndarray = self.neutral_token.copy()
 
     def observation_state(self) -> dict[str, float]:
-        """Echo the last decoded token as ``observation.state`` so a token-output VLA closes
+        """Echo the last accepted token as ``observation.state`` so a token-output VLA closes
         the loop on its own previous token. Before the first tick this is the neutral token the
         decoder is about to decode; an all-zeros token decodes to a bent-over pose, not a stand."""
         return {f"{TOKEN_STATE_PREFIX}.{i}.pos": float(v) for i, v in enumerate(self._token)}
 
-    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
+    def prepare_step(self, action: RobotAction, state: LowLevelState) -> PreparedStep:
         """Decode one control tick into absolute joint-position targets.
 
         Args:
@@ -173,43 +173,46 @@ class SonicWholeBodyController(Controller):
 
         Returns:
             Absolute joint targets keyed ``<joint>.q`` for all 29 joints: ``default_angles``
-            plus the decoder's residual, scaled by ``action_scale``.
+            plus the decoder's residual, scaled by ``action_scale``. Accepting the step records its
+            frame, action and token.
         """
         # Token: reassemble the dense 64-D latent from motion_token.{i}.pos. Without a complete one
         # there is no command, and the neutral token decodes to a stand.
         keys = [f"{TOKEN_ACTION_PREFIX}.{i}.pos" for i in range(TOKEN_DIM)]
         if all(key in action for key in keys):
-            self._token = np.fromiter((float(action[key]) for key in keys), dtype=np.float32, count=TOKEN_DIM)
+            token = np.fromiter((float(action[key]) for key in keys), dtype=np.float32, count=TOKEN_DIM)
         else:
-            self._token = self.neutral_token.copy()
+            token = self.neutral_token.copy()
 
         # Map the decoded proprioception (IsaacLab joint order) into the decoder's MuJoCo order.
         mj = self.preprocessor({"observation.joint_pos": state.q, "observation.joint_vel": state.dq})
         quat = state.quat / (np.linalg.norm(state.quat) + 1e-8)
 
-        self.h_q_mj.push(mj["observation.joint_pos"])
-        self.h_dq_mj.push(mj["observation.joint_vel"])
-        self.h_ang.push(state.ang_vel)
-        self.h_act_mj.push(self.last_action_mj)
-        self.h_quat.push(quat)
+        # This tick's frame of each history, in decoder input order.
+        frames = (
+            (self.h_ang, state.ang_vel),
+            (self.h_q_mj, mj["observation.joint_pos"]),
+            (self.h_dq_mj, mj["observation.joint_vel"]),
+            (self.h_act_mj, self.last_action_mj),
+        )
 
         # Assemble the 994-D decoder input: token + oldest->newest history + gravity.
-        gravity = [get_gravity_orientation(hquat) for hquat in self.h_quat]
+        gravity = [get_gravity_orientation(hquat) for hquat in self.h_quat.preview(quat)]
         obs: np.ndarray = np.concatenate(
-            [
-                self._token,
-                self.h_ang.stacked(),
-                self.h_q_mj.stacked(),
-                self.h_dq_mj.stacked(),
-                self.h_act_mj.stacked(),
-                *gravity,
-            ]
+            [token, *(past for history, frame in frames for past in history.preview(frame)), *gravity]
         ).astype(np.float32)
 
         # Decode -> residual action (MuJoCo order) added onto the standing pose.
         action_mj = (
             self.decoder.run(None, {self.decoder_input: obs.reshape(1, -1)})[0].squeeze().astype(np.float32)
         )
-        self.last_action_mj = action_mj.copy()
         target = self.postprocessor(torch.from_numpy(action_mj)).numpy()
-        return dict(zip(self.target_joint_names, map(float, target), strict=True))
+
+        def accept() -> None:
+            for history, frame in frames:
+                history.push(frame)
+            self.h_quat.push(quat)
+            self.last_action_mj = action_mj
+            self._token = token
+
+        return PreparedStep(dict(zip(self.target_joint_names, map(float, target), strict=True)), accept)

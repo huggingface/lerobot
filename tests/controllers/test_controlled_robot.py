@@ -30,7 +30,8 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from lerobot.controllers import ControlledRobot, Controller, LowLevelControl
+from lerobot.controllers import ControlledRobot, Controller, LowLevelControl, LowLevelState, PreparedStep
+from lerobot.lerobot_types import RobotAction
 from lerobot.utils.errors import DeviceNotConnectedError
 from tests.mocks.mock_low_level_robot import (
     ARMS,
@@ -1193,6 +1194,88 @@ class TestDriverLoss:
         wait_for_controller_threads_to_exit()
 
         assert driver.packets[published:] == [("stop",)]
+
+
+class AcceptingController(JoystickController):
+    """Records the targets of the steps the wrapper accepts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.accepted: list[dict[str, float]] = []
+
+    def prepare_step(self, action: RobotAction, state: LowLevelState) -> PreparedStep:
+        targets = self.run_step(action, state)
+        return PreparedStep(targets, lambda: self.accepted.append(targets))
+
+
+class TestStepAcceptance:
+    """A step enters the controller's history if and only if its targets were published."""
+
+    @staticmethod
+    def pause_while_walking(robot: ControlledRobot, controller: AcceptingController) -> int:
+        """Hold a walking step inside inference, and return how many were accepted before it."""
+        robot.send_action({"remote.lx": 0.5})
+        controller.wait_steps()
+        controller.pause()
+        return len(controller.accepted)
+
+    @pytest.mark.parametrize("event", ["command-age", "driver-loss", "reset"])
+    def test_discarded_step_is_not_accepted(
+        self, clocked: Callable[[Controller], ControlledRobot], clock: FakeClock, event: str
+    ) -> None:
+        controller = AcceptingController()
+        controller.feedback_timeout_s = 5.0
+        robot = clocked(controller)
+        driver = robot.robot
+        assert isinstance(driver, FakeDriver)
+        before = self.pause_while_walking(robot, controller)
+
+        if event == "reset":
+            threading.Timer(0.05, controller.gate.set).start()
+            robot.reset()
+        elif event == "driver-loss":
+            with patch.object(driver, "_connected", False):
+                assert not robot.is_connected
+        else:
+            clock.advance(1.0)
+        controller.gate.set()
+        driver.wait_for("targets")
+        robot.disconnect()
+
+        assert controller.accepted == [packet[1] for packet in driver.packets if packet[0] == "targets"]
+        resumed = controller.accepted[before:]
+        assert resumed and all(targets == NEUTRAL_LEGS[1] for targets in resumed)
+
+    @pytest.mark.parametrize("failure", ["inference", "targets", "feedback-age", "write"])
+    def test_failed_step_is_not_accepted(
+        self,
+        clocked: Callable[[Controller], ControlledRobot],
+        clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch,
+        failure: str,
+    ) -> None:
+        controller = AcceptingController()
+        robot = clocked(controller)
+        driver = robot.robot
+        assert isinstance(driver, FakeDriver)
+        before = self.pause_while_walking(robot, controller)
+
+        def failing_write(*args: Any, **kwargs: Any) -> None:
+            raise OSError("write failed")
+
+        if failure == "inference":
+            controller.failure = ValueError("inference failed")
+        elif failure == "targets":
+            monkeypatch.setattr(controller, "targets", lambda action, state: {"knee.q": math.nan})
+        elif failure == "feedback-age":
+            clock.advance(0.6)
+        else:
+            monkeypatch.setattr(driver, "write_joint_targets", failing_write)
+        controller.gate.set()
+        driver.wait_until("stop")
+        wait_for_controller_threads_to_exit()
+
+        assert len(controller.accepted) == before
 
 
 class TestLifecycle:

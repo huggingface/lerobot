@@ -16,8 +16,9 @@
 
 import abc
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, final
 
 import numpy as np
 
@@ -67,7 +68,7 @@ class LowLevelState:
     The robot decodes its transport messages into these arrays, so controllers (and the sims and
     tests feeding them) never parse robot-specific messages. Joint arrays are in the robot's
     declared ``state_joint_names`` order. The wrapper presents q and dq in the controller's
-    declared order before calling ``run_step``.
+    declared order before calling ``prepare_step``.
     """
 
     q: np.ndarray
@@ -83,6 +84,21 @@ class LowLevelState:
     received_at: float
     """``time.monotonic()`` when the robot's transport delivered this sample. The robot stamps it
     on arrival, not when ``read_state()`` is called, so a state read twice keeps aging."""
+
+
+def _nothing_to_accept() -> None:
+    """The default ``PreparedStep.accept``: no state was deferred."""
+
+
+@dataclass(frozen=True)
+class PreparedStep:
+    """One prediction, and the state change to apply once its targets are published."""
+
+    targets: dict[str, float]
+    """Absolute joint targets, as ``run_step`` returns them."""
+    accept: Callable[[], None] = _nothing_to_accept
+    """Advances the controller past this step. Call it at most once, before the next step. Dropping
+    the step instead leaves the controller as it was."""
 
 
 class Controller(abc.ABC):
@@ -162,10 +178,39 @@ class Controller(abc.ABC):
         ``action`` is empty until the first command of a session arrives, and again after every
         reset: the controller must then fall back to its neutral command (zero velocity, SONIC's
         neutral token) rather than to one it remembers.
+
+        Any per-episode state advances at once, so a caller can step a controller with this alone.
         """
         ...
+
+    def prepare_step(self, action: RobotAction, state: LowLevelState) -> PreparedStep:
+        """Compute one step for a caller that may still discard it, as ``ControlledRobot`` does.
+
+        This default runs ``run_step``, which suits a controller without memory. One whose next step
+        depends on this one should derive from :class:`StatefulController`.
+        """
+        return PreparedStep(self.run_step(action, state))
 
     @abc.abstractmethod
     def reset(self) -> None:
         """Drop per-episode state, e.g. history buffers. Called on every connect and reset."""
         ...
+
+
+class StatefulController(Controller):
+    """Advance model history only after the driver accepts a step.
+
+    Implement ``prepare_step`` to compute targets and return the update to apply on success.
+    Standalone callers can use ``run_step`` to accept the result immediately.
+    """
+
+    @abc.abstractmethod
+    def prepare_step(self, action: RobotAction, state: LowLevelState) -> PreparedStep:
+        """Predict targets without changing controller state."""
+        ...
+
+    @final
+    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
+        step = self.prepare_step(action, state)
+        step.accept()
+        return step.targets

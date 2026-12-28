@@ -14,9 +14,14 @@
 
 from collections import deque
 from collections.abc import Iterator
+from itertools import islice
 
 import numpy as np
 import torch
+
+
+def _as_numpy(frame: np.ndarray | torch.Tensor) -> np.ndarray:
+    return frame.detach().cpu().numpy() if isinstance(frame, torch.Tensor) else frame
 
 
 class FrameHistory:
@@ -38,9 +43,11 @@ class FrameHistory:
 
     def push(self, frame: np.ndarray | torch.Tensor) -> None:
         """Add a copy of the newest frame, dropping the oldest. A tensor (a processor's output) becomes NumPy."""
-        if isinstance(frame, torch.Tensor):
-            frame = frame.detach().cpu().numpy()
-        self._frames.append(np.array(frame))
+        self._frames.append(np.array(_as_numpy(frame)))
+
+    def preview(self, frame: np.ndarray | torch.Tensor) -> list[np.ndarray]:
+        """The frames `push(frame)` would leave, oldest first, without changing the history."""
+        return [*islice(self._frames, 1, None), _as_numpy(frame)]
 
     def stacked(self) -> np.ndarray:
         """All frames concatenated, oldest first."""

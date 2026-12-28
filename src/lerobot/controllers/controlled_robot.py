@@ -534,8 +534,8 @@ class ControlledRobot(Robot):
             self._last_feedback_at = state.received_at
             self._inference_deadline = state.received_at + self.controller.feedback_timeout_s
             try:
-                targets = self._joints.targets(self.controller.run_step(command, self._joints.state(state)))
-                controller_state = self.controller.observation_state()
+                step = self.controller.prepare_step(command, self._joints.state(state))
+                targets = self._joints.targets(step.targets)
             finally:
                 self._inference_deadline = None
         with self.robot.control_lock:
@@ -548,7 +548,9 @@ class ControlledRobot(Robot):
                 return False
             self._check_feedback(state.received_at)
             self.robot.write_joint_targets(targets, kp=kp, kd=kd)
-            self._controller_state = controller_state
+            # Only a published step enters the controller's history and its reported state.
+            step.accept()
+            self._controller_state = self.controller.observation_state()
         return True
 
     def get_observation(self) -> RobotObservation:

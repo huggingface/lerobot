@@ -135,6 +135,17 @@ class TestFrameHistory:
         frame[:] = 5.0
         np.testing.assert_array_equal(history.newest, [1.0, 1.0])
 
+    def test_preview_matches_a_push_without_changing_the_history(self) -> None:
+        history = FrameHistory(3, np.zeros(1, np.float32))
+        history.push(np.ones(1, np.float32))
+        before = history.stacked()
+
+        preview = np.concatenate(history.preview(torch.tensor([2.0])))
+
+        np.testing.assert_array_equal(history.stacked(), before)
+        history.push(torch.tensor([2.0]))
+        np.testing.assert_array_equal(preview, history.stacked())
+
     def test_reset_refills_with_the_initial_frame(self) -> None:
         history = FrameHistory(2, np.array([1.0, 0.0, 0.0, 0.0]))
         history.push(np.zeros(4))
