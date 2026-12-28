@@ -416,7 +416,7 @@ def test_complementary_data_preserved():
         "task": "pick_object",
         "episode_id": 42,
         "metadata": {"sensor": "camera_1"},
-        "observation_is_pad": torch.tensor([False, False, True]),  # This should be moved to device
+        "pad.time.observation": torch.tensor([False, False, True]),  # This should be moved to device
     }
 
     transition = create_transition(

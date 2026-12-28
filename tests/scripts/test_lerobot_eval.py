@@ -13,8 +13,8 @@
 # limitations under the License.
 
 import json
+import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 
 import gymnasium as gym
 import numpy as np
@@ -24,12 +24,28 @@ from torch import nn
 
 pytest.importorskip("datasets")
 
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
+from lerobot.datasets.io_utils import load_info
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.envs import make_env
 from lerobot.lerobot_types import TransitionKey
+from lerobot.policies import PreTrainedPolicy
 from lerobot.policies.flux3 import make_flux3_pre_post_processors
-from lerobot.processor import PolicyProcessorPipeline, ProcessorStep
+from lerobot.processor import (
+    PolicyProcessorPipeline,
+    ProcessorStep,
+    UnnormalizerProcessorStep,
+    policy_action_to_transition,
+    transition_to_policy_action,
+)
 from lerobot.processor.factory import make_policy_processor_pipelines
-from lerobot.scripts.lerobot_eval import get_eval_provenance, rollout
+from lerobot.scripts import lerobot_eval
+from lerobot.scripts.lerobot_eval import eval_policy, eval_policy_all, get_eval_provenance, rollout
 from lerobot.utils.constants import ACTION, OBS_STATE
+from tests.fixtures.dummy_checkpoint_policy import (
+    make_dummy_policy,
+)
+from tests.fixtures.toy_env import ToyEnvConfig
 from tests.policies.flux3.helpers import task_config
 
 pytestmark = pytest.mark.dataset
@@ -174,6 +190,51 @@ def test_rollout_reports_what_the_environment_measures():
     assert result["metrics"]["tick"].tolist() == [[1.0, 2.0]]
 
 
+def _eval_all(env_cls) -> dict:
+    """Run `eval_policy_all`, which is what `lerobot-eval` writes to eval_info.json."""
+
+    class _Policy(_RecordingPolicy):
+        pass
+
+    PreTrainedPolicy.register(_Policy)  # eval_policy checks the type; no weights are needed here
+    preprocessor, postprocessor = make_policy_processor_pipelines([], [])
+    env = gym.vector.SyncVectorEnv([env_cls])
+    try:
+        return eval_policy_all(
+            {"move": {0: env}},
+            _Policy(),
+            env_preprocessor=PolicyProcessorPipeline(steps=[]),
+            env_postprocessor=PolicyProcessorPipeline(steps=[]),
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            n_episodes=1,
+            start_seed=0,
+        )
+    finally:
+        env.close()
+
+
+def test_eval_info_keeps_what_the_environment_measures():
+    class _MeasuringEnv(_TwoStepEnv):
+        def step(self, action):
+            observation, reward, terminated, truncated, _ = super().step(action)
+            return observation, reward, terminated, truncated, {"metrics": {"tick": float(self.tick)}}
+
+    info = _eval_all(_MeasuringEnv)
+    assert info["per_task"][0]["metrics"]["per_episode"][0]["metrics"] == {"tick": 2.0}
+    json.dumps(info)  # eval_info.json must stay serializable
+
+
+def test_eval_info_keeps_each_episode_seed_when_the_environment_measures_nothing():
+    # Pairing two runs episode by episode needs each episode's seed and success, for every benchmark.
+    info = _eval_all(_TwoStepEnv)
+    metrics = info["per_task"][0]["metrics"]
+    (episode,) = metrics["per_episode"]
+    assert episode["seed"] == 0 and episode["success"] == metrics["successes"][0]
+    assert "metrics" not in episode
+    json.dumps(info)  # eval_info.json must stay serializable
+
+
 def test_rollout_ends_at_the_step_cap_below_the_env_limit():
     class _LongEnv(_TwoStepEnv):
         _max_episode_steps = 500
@@ -204,83 +265,196 @@ def test_eval_consent_is_the_env_own():
         EvalPipelineConfig(env=PushtEnvConfig(), trust_remote_code=True)
 
 
-def test_get_eval_provenance_schema():
-    """Verify that get_eval_provenance extracts all expected metadata fields."""
-    mock_cfg = SimpleNamespace(
-        policy=SimpleNamespace(
-            path="lerobot/diffusion_pusht",
-            pretrained_path=Path("lerobot/diffusion_pusht"),
-            type="diffusion",
-            device="cpu",
-        ),
-        env=SimpleNamespace(
-            type="pusht",
-            task="PushT-v0",
-            fps=10,
-        ),
-        eval=SimpleNamespace(
-            n_episodes=10,
-            batch_size=2,
-            recording=False,
-            recording_repo_id=None,
-            recording_private=False,
-        ),
-        seed=1000,
-        output_dir=Path("/tmp/eval_test"),
-        trust_remote_code=False,
+def test_rollout_saves_recordings_at_the_step_cap(tmp_path):
+    class _Policy(_RecordingPolicy):
+        def select_action(self, observation):
+            return torch.tensor([[2.0, 0.0], [0.0, 0.0]])
+
+    env = make_env(ToyEnvConfig(), n_envs=2)["reach"][0]
+    preprocessor, postprocessor = make_policy_processor_pipelines([], [])
+    try:
+        result = rollout(
+            env,
+            _Policy(),
+            env_preprocessor=PolicyProcessorPipeline(steps=[]),
+            env_postprocessor=PolicyProcessorPipeline(steps=[]),
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            seeds=[4, 5],
+            recording_dir=tmp_path / "recordings",
+            env_features={
+                OBS_STATE: PolicyFeature(FeatureType.STATE, (2,)),
+                ACTION: PolicyFeature(FeatureType.ACTION, (2,)),
+            },
+            max_episode_steps=3,
+        )
+    finally:
+        env.close()
+
+    assert result["done"].tolist() == [[True, True, True], [False, False, True]]
+    for index, expected in enumerate(([True], [False, False, True])):
+        root = tmp_path / "recordings" / f"env_{index}"
+        assert load_info(root).total_episodes == 1
+        dataset = LeRobotDataset(repo_id=f"eval_recording_env_{index}", root=root)
+        assert [bool(dataset[i]["next.done"].item()) for i in range(len(dataset))] == expected
+        assert bool(dataset[len(dataset) - 1]["next.success"].item()) == (index == 0)
+
+
+class DummyCountingEnv(gym.Env):
+    metadata = {"render_fps": 10}
+
+    def __init__(self, max_steps: int = 3):
+        super().__init__()
+        self.max_steps = max_steps
+        self.step_count = 0
+        self.action_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32)
+        self.observation_space = gym.spaces.Dict(
+            {
+                "agent_pos": gym.spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32),
+            }
+        )
+
+    def _max_episode_steps(self) -> int:
+        return self.max_steps
+
+    def reset(self, seed: int | None = None, options: dict | None = None):
+        super().reset(seed=seed)
+        self.step_count = 0
+        obs = {"agent_pos": np.zeros(4, dtype=np.float32)}
+        info = {"is_success": False}
+        return obs, info
+
+    def step(self, action: np.ndarray):
+        self.step_count += 1
+        terminated = self.step_count >= self.max_steps
+        truncated = False
+        reward = 1.0 if terminated else 0.0
+        obs = {"agent_pos": np.ones(4, dtype=np.float32) * self.step_count}
+        info = {"is_success": terminated}
+        return obs, reward, terminated, truncated, info
+
+
+def _action_postprocessor() -> PolicyProcessorPipeline:
+    return PolicyProcessorPipeline(
+        [],
+        to_transition=policy_action_to_transition,
+        to_output=transition_to_policy_action,
     )
 
-    provenance = get_eval_provenance(mock_cfg)
 
-    # Tool identification
-    assert "tool" in provenance
-    assert provenance["tool"]["name"] == "lerobot-eval"
-    assert "version" in provenance["tool"]
-
-    # Policy metadata
-    assert "policy" in provenance
-    assert provenance["policy"]["path"] == "lerobot/diffusion_pusht"
-    assert provenance["policy"]["type"] == "diffusion"
-
-    # Environment metadata
-    assert "environment" in provenance
-    assert provenance["environment"]["type"] == "pusht"
-    assert provenance["environment"]["task"] == "PushT-v0"
-    assert provenance["environment"]["fps"] == 10
-
-    # System metadata
-    assert "system" in provenance
-    assert "os" in provenance["system"]
-    assert "python_version" in provenance["system"]
-    assert "torch_version" in provenance["system"]
-
-    # Eval settings
-    assert "eval_settings" in provenance
-    assert provenance["eval_settings"]["n_episodes"] == 10
-    assert provenance["eval_settings"]["batch_size"] == 2
-    assert provenance["eval_settings"]["seed"] == 1000
-
-    # Timestamp
-    assert "timestamp_utc" in provenance
-
-    # JSON serializability check
-    serialized = json.dumps(provenance)
-    deserialized = json.loads(serialized)
-    assert deserialized["environment"]["task"] == "PushT-v0"
+def _make_dummy_env_features() -> dict:
+    return {
+        "agent_pos": PolicyFeature(type=FeatureType.STATE, shape=(4,)),
+        "action": PolicyFeature(type=FeatureType.ACTION, shape=(4,)),
+    }
 
 
-def test_get_eval_provenance_with_none_policy():
-    """Verify that get_eval_provenance gracefully handles minimal/None policy configuration."""
-    mock_cfg = SimpleNamespace(
-        policy=None,
-        env=SimpleNamespace(type="aloha_sim", task="AlohaTransferCube-v0", fps=50),
-        eval=SimpleNamespace(n_episodes=5, batch_size=1),
-        seed=42,
+@pytest.mark.parametrize(
+    ("n_envs", "n_episodes", "expected_per_env"),
+    [
+        (1, 2, [2]),  # sequential batches append to the same dataset
+        (2, 3, [2, 1]),  # partial last batch records only the episodes asked for
+        (2, 5, [3, 2]),
+        (2, 1, [1]),  # fewer episodes than envs: no empty dataset for the unused env
+    ],
+)
+def test_eval_policy_recording_across_batches(tmp_path: Path, n_envs, n_episodes, expected_per_env):
+    vec_env = gym.vector.SyncVectorEnv([lambda: DummyCountingEnv(max_steps=3)] * n_envs)
+    pipeline = PolicyProcessorPipeline([])
+    recording_dir = tmp_path / "recordings"
+    try:
+        info = eval_policy(
+            env=vec_env,
+            policy=make_dummy_policy(),
+            env_preprocessor=pipeline,
+            env_postprocessor=pipeline,
+            preprocessor=pipeline,
+            postprocessor=_action_postprocessor(),
+            n_episodes=n_episodes,
+            max_episodes_rendered=0,
+            recording_dir=recording_dir,
+            env_features=_make_dummy_env_features(),
+        )
+    finally:
+        vec_env.close()
+
+    assert len(info["per_episode"]) == n_episodes
+    for i, expected in enumerate(expected_per_env):
+        root = recording_dir / f"env_{i}" if n_envs > 1 else recording_dir
+        repo_id = f"eval_recording_env_{i}" if n_envs > 1 else "eval_recording"
+        dataset = LeRobotDataset(repo_id, root=str(root))
+        assert dataset.meta.total_episodes == expected
+        assert dataset.meta.total_frames == expected * 3
+    if n_envs > 1:
+        assert len(list(recording_dir.iterdir())) == len(expected_per_env)
+
+
+def _unnormalizer(mode: NormalizationMode, stats: dict) -> PolicyProcessorPipeline:
+    step = UnnormalizerProcessorStep(
+        features={ACTION: PolicyFeature(FeatureType.ACTION, (2,))},
+        norm_map={FeatureType.ACTION: mode},
+        stats=stats,
     )
+    return PolicyProcessorPipeline([step])
 
-    provenance = get_eval_provenance(mock_cfg)
 
-    assert provenance["policy"]["path"] is None
-    assert provenance["policy"]["type"] is None
-    assert provenance["environment"]["type"] == "aloha_sim"
-    assert provenance["eval_settings"]["seed"] == 42
+@pytest.mark.parametrize(
+    ("mode", "stats", "expected"),
+    [
+        (
+            NormalizationMode.MEAN_STD,
+            {ACTION: {"mean": [1.0, 2.0], "std": [3.0, 4.0], "min": [0.0, 0.0]}},
+            {"stats": {"mean": [1.0, 2.0], "std": [3.0, 4.0]}},
+        ),
+        (
+            NormalizationMode.MIN_MAX,
+            {ACTION: {"min": [-1.0, -2.0], "max": [1.0, 2.0]}},
+            {"stats": {"min": [-1.0, -2.0], "max": [1.0, 2.0]}},
+        ),
+        (NormalizationMode.IDENTITY, {}, {"reason": "identity mode"}),
+        (NormalizationMode.MEAN_STD, {ACTION: {"mean": [1.0, 2.0]}}, {"reason": "missing action stats: std"}),
+    ],
+)
+def test_provenance_records_the_action_unnormalization(mode, stats, expected):
+    entries = lerobot_eval._action_unnormalization(_unnormalizer(mode, stats))
+
+    assert entries == [{"step_index": 0, "mode": mode.value, **expected}]
+
+
+def test_provenance_of_a_local_checkpoint(tmp_path):
+    from lerobot.configs.eval import EvalPipelineConfig
+    from lerobot.envs.configs import PushtEnvConfig
+    from lerobot.policies.act.configuration_act import ACTConfig
+
+    policy = ACTConfig(device="cpu", n_action_steps=7, chunk_size=10)
+    policy.pretrained_path = tmp_path
+    cfg = EvalPipelineConfig(env=PushtEnvConfig(), policy=policy, seed=42, output_dir=tmp_path)
+    stats = {ACTION: {"mean": [0.0, 0.0], "std": [1.0, 1.0]}}
+
+    provenance = get_eval_provenance(cfg, _unnormalizer(NormalizationMode.MEAN_STD, stats))
+
+    assert provenance["seed"] == 42
+    assert provenance["policy"]["type"] == "act"
+    assert provenance["policy"]["policy_revision"] is None
+    assert provenance["config"]["policy"]["n_action_steps"] == 7
+    assert provenance["system"]["gpu_model"] is None
+    json.dumps(provenance)  # eval_info.json must stay serializable
+
+
+def test_provenance_resolves_the_hub_commit(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # so that the repo id is not a local directory
+    cached = tmp_path / "snapshots" / "abc123" / "config.json"
+    monkeypatch.setattr(lerobot_eval, "try_to_load_from_cache", lambda *args, **kwargs: str(cached))
+
+    assert lerobot_eval._resolved_hub_revision(Path("user/model"), None) == "abc123"
+
+
+def test_provenance_ignores_the_callers_git_repository(tmp_path, monkeypatch):
+    # A pip install inside another project's repository: the package is not tracked there.
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    package = tmp_path / "site-packages" / "lerobot"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    monkeypatch.setattr(lerobot_eval.lerobot, "__file__", str(package / "__init__.py"))
+
+    assert lerobot_eval._lerobot_git_commit() is None

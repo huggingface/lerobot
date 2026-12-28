@@ -19,9 +19,16 @@ from uuid import uuid4
 import fsspec
 from huggingface_hub import HfApi
 
-from lerobot.streaming.location import LocationKind, StorageLocation, hf_dataset_uri
-from lerobot.streaming.manifest import EpisodeVideoManifest, video_file_groups
-from lerobot.streaming.sidecar import SidecarSpec, ensure_mp4_sidecar, sidecar_cache_path
+from lerobot.streaming import (
+    EpisodeVideoManifest,
+    LocationKind,
+    SidecarSpec,
+    StorageLocation,
+    ensure_mp4_sidecar,
+    hf_dataset_uri,
+    sidecar_cache_path,
+    video_file_groups,
+)
 from lerobot.utils.constants import HF_LEROBOT_HOME
 
 from .dataset_metadata import LeRobotDatasetMetadata
@@ -43,7 +50,8 @@ def streaming_data_root(
         meta (`LeRobotDatasetMetadata`):
             Dataset identity and resolved metadata revision.
         requested_root (`str | Path | None`):
-            Explicit local payload directory, if provided.
+            Explicit local copy of the repository, if provided. The payload lives in its
+            ``meta.subfolder`` when the dataset has one.
         configured_data_root (`str | None`):
             Payload override, taking precedence over the local root and metadata URL.
         token (`str | bool | None`, *optional*):
@@ -54,17 +62,19 @@ def streaming_data_root(
     """
     if configured_data_root is not None:
         return StorageLocation.parse(configured_data_root.rstrip("/")).pinned(token=token).uri
-    if requested_root is not None:
-        return str(Path(requested_root).expanduser())
-    if getattr(meta, "repo_type", "dataset") == "bucket":
+    if meta.repo_type == "bucket":
         return meta.url_root
+    subfolder = meta.subfolder
+    if requested_root is not None:
+        return str(Path(requested_root).expanduser() / (subfolder or ""))
     revision = meta.revision
-    metadata_root = Path(meta.root) if hasattr(meta, "root") else None
-    if metadata_root is not None and metadata_root.parent.name == "snapshots":
+    metadata_root = meta.root
+    if subfolder:
+        metadata_root = metadata_root.parents[subfolder.count("/")]
+    if metadata_root.parent.name == "snapshots":
         revision = metadata_root.name
     # Pin to an immutable commit for both sidecar identity and payload reads.
-    url_root = getattr(meta, "url_root", hf_dataset_uri(meta.repo_id))
-    return StorageLocation.parse(f"{url_root}@{revision}").pinned(token=token).uri
+    return StorageLocation.parse(hf_dataset_uri(meta.repo_id, revision, subfolder)).pinned(token=token).uri
 
 
 def make_sidecar_spec(
@@ -188,8 +198,7 @@ def published_sidecar_url(spec: SidecarSpec, cache_root: str | Path = DEFAULT_SI
         if commit is None or location.repo_id is None:
             raise ValueError("Repository sidecar publication requires a pinned source commit")
         spec = replace(spec, revision=commit)
-        suffix = f"/{location.path_in_repo}" if location.path_in_repo else ""
-        root = f"{hf_dataset_uri(location.repo_id, SIDECAR_REPO_BRANCH)}{suffix}"
+        root = hf_dataset_uri(location.repo_id, SIDECAR_REPO_BRANCH, location.path_in_repo)
     return f"{root}/meta/mp4-sidecars/{sidecar_cache_path(cache_root, spec).name}"
 
 
