@@ -235,7 +235,6 @@ def test_write_calibration_verifies_each_motor_before_writing_next_one(dummy_mot
     with (
         patch.object(bus, "write", side_effect=record_write),
         patch.object(bus, "read", side_effect=record_read),
-        patch("lerobot.motors.motors_bus.time.sleep"),
     ):
         bus.write_calibration(dummy_calibration)
 
@@ -246,9 +245,7 @@ def test_write_calibration_verifies_each_motor_before_writing_next_one(dummy_mot
         for register in ("Homing_Offset", "Min_Position_Limit", "Max_Position_Limit"):
             expected_events.append(("read", motor, register))
 
-    # The turn count reset (Operating_Mode writes) comes after every motor is verified.
-    assert events[: len(expected_events)] == expected_events
-    assert {event[2] for event in events[len(expected_events) :]} == {"Operating_Mode"}
+    assert events == expected_events
     assert bus.calibration == dummy_calibration
     for calibration in dummy_calibration.values():
         assert written(bus, "Homing_Offset", calibration.id) == calibration.homing_offset
@@ -505,24 +502,18 @@ def test_scs_has_no_homing_offset():
     assert all(register != "homing_offset" for _, register in bus._bus.sync_reads)
 
 
-def mode_writes(bus: SerialMotorsBus) -> list[tuple[int, int]]:
-    return [
-        (motor_id, value) for motor_id, register, value in bus._bus.writes if register == "operating_mode"
-    ]
-
-
 def test_write_calibration_zeroes_the_turn_count_once_every_motor_is_verified(
     dummy_motors, dummy_calibration
 ):
     """A joint moved by hand through the encoder's zero during the calibration leaves the
-    STS3215 counting a turn: once the registers are checked, with the torque read first, each
-    motor is switched to velocity mode and, after a dwell, back to the mode it had."""
+    STS3215 counting a turn: the RESET instruction goes out after the registers are checked,
+    with the torque read first."""
     bus = make_bus(dummy_motors)
-    seed(bus, "Operating_Mode", 3, 3)  # dummy_3 is in step mode and gets it back
     events = []
     write_register = bus._bus.write_register_with_error
     read_register = bus._bus.read_register_with_error
     sync_read = bus._bus.sync_read_register_with_error
+    reset = bus._bus.reset_turn_count
 
     def record(name, call):
         def recorded(*args, **kwargs):
@@ -534,22 +525,16 @@ def test_write_calibration_zeroes_the_turn_count_once_every_motor_is_verified(
     with (
         patch.object(bus._bus, "write_register_with_error", side_effect=record("write", write_register)),
         patch.object(bus._bus, "read_register_with_error", side_effect=record("read", read_register)),
-        patch.object(bus._bus, "sync_read_register_with_error", side_effect=record("sync_read", sync_read)),
-        patch("lerobot.motors.motors_bus.time.sleep", side_effect=lambda s: events.append(("sleep", s))),
+        patch.object(bus._bus, "sync_read_register_with_error", side_effect=record("torque", sync_read)),
+        patch.object(bus._bus, "reset_turn_count", side_effect=record("reset", reset)),
     ):
         bus.write_calibration(dummy_calibration)
 
-    per_motor = ["write"] * 3 + ["read"] * 3
-    dwell = ("sleep", SerialMotorsBus._TURN_COUNT_RESET_DWELL_S)
-    assert events == per_motor * 3 + ["sync_read"] * 2 + ["write"] * 3 + [dwell] + ["write"] * 3 + [
-        "sync_read"
-    ]
-    assert bus._bus.sync_reads == [
-        ([1, 2, 3], "torque_enable"),
-        ([1, 2, 3], "operating_mode"),
-        ([1, 2, 3], "operating_mode"),
-    ]
-    assert mode_writes(bus) == [(1, 1), (2, 1), (3, 1), (1, 0), (2, 0), (3, 3)]
+    assert events == ["write"] * 3 + ["read"] * 3 + ["write"] * 3 + ["read"] * 3 + ["write"] * 3 + [
+        "read"
+    ] * 3 + ["torque", "reset"]
+    assert bus._bus.sync_reads == [([1, 2, 3], "torque_enable")]
+    assert bus._bus.turn_resets == [([1, 2, 3], 0)]
     assert bus.calibration == dummy_calibration
 
 
@@ -560,50 +545,27 @@ def test_write_calibration_refuses_to_zero_a_turn_count_with_the_torque_on(dummy
     with pytest.raises(RuntimeError, match=r"dummy_2.*torque is on"):
         bus.write_calibration(dummy_calibration)
 
-    assert mode_writes(bus) == []
+    assert bus._bus.turn_resets == []
     assert bus.calibration == {}
 
 
 def test_a_turn_count_reset_that_fails_fails_the_calibration(dummy_motors, dummy_calibration):
     previous_calibration = dummy_calibration.copy()
     bus = make_bus(dummy_motors, previous_calibration)
-    write_register = bus._bus.write_register_with_error
-
-    def silent_on_mode(motor_id, register, value, retries=0):
-        if register == "operating_mode" and motor_id == 2:
-            raise RuntimeError("Timeout error")
-        return write_register(motor_id, register, value, retries)
 
     with (
-        patch.object(bus._bus, "write_register_with_error", side_effect=silent_on_mode),
-        pytest.raises(ConnectionError, match=r"'Operating_Mode' of motor ID 2.*Timeout error"),
+        patch.object(bus._bus, "reset_turn_count", return_value={2: "Timeout error"}),
+        pytest.raises(ConnectionError, match=r"dummy_2.*Timeout error"),
     ):
         bus.write_calibration(dummy_calibration)
 
     assert bus.calibration is previous_calibration
 
 
-def test_a_turn_count_reset_that_does_not_restore_the_mode_is_reported(dummy_motors):
-    bus = make_bus(dummy_motors)
-    write_register = bus._bus.write_register_with_error
-
-    def stuck_in_velocity(motor_id, register, value, retries=0):
-        status = write_register(motor_id, register, value, retries)
-        if register == "operating_mode" and motor_id == 2:
-            bus._bus.seed(2, "operating_mode", 1)
-        return status
-
-    with (
-        patch.object(bus._bus, "write_register_with_error", side_effect=stuck_in_velocity),
-        patch("lerobot.motors.motors_bus.time.sleep"),
-        pytest.raises(RuntimeError, match=r"not restored.*'dummy_2': \(0, 1\)"),
-    ):
-        bus.reset_turn_count()
-
-
 def test_only_the_feetech_sts_motors_get_their_turn_count_zeroed():
-    """A Dynamixel keeps no turn count in position mode, and the Feetech SCS0009 has no
-    operating modes: both are left out of the reset, and refused when asked for by name."""
+    """A Dynamixel keeps no turn count in position mode, though rustypot can clear the turns of
+    an XL330, and the Feetech SCS0009 has no such instruction: both are left out of the reset,
+    and refused when asked for by name."""
     motors = {
         "sts": Motor(1, "sts3215", MotorNormMode.RANGE_M100_100),
         "xl": Motor(2, "xl330-m288", MotorNormMode.RANGE_M100_100),
@@ -614,16 +576,16 @@ def test_only_the_feetech_sts_motors_get_their_turn_count_zeroed():
         for motor, m in motors.items()
     }
 
-    with patch("lerobot.motors.motors_bus.time.sleep"):
-        bus.write_calibration(calibration)
-        assert mode_writes(bus) == [(1, 1), (1, 0)]
-        assert bus.reset_turn_count() == ["sts"]
-    with pytest.raises(ValueError, match=r"\['xl'\] keep no turn count"):
+    bus.write_calibration(calibration)
+
+    assert bus._bus.turn_resets == [([1], 0)]
+    assert bus.reset_turn_count() == ["sts"]
+    with pytest.raises(ValueError, match=r"\['xl'\] are not Feetech motors"):
         bus.reset_turn_count("xl")
-    assert mode_writes(bus) == [(1, 1), (1, 0)] * 2
+    assert bus._bus.turn_resets == [([1], 0), ([1], 0)]
 
     scs = make_bus({"scs": Motor(3, "scs0009", MotorNormMode.RANGE_M100_100)})
     assert scs.reset_turn_count() == []
-    with pytest.raises(ValueError, match=r"\['scs'\] keep no turn count"):
+    with pytest.raises(ValueError, match=r"\['scs'\] are not Feetech motors"):
         scs.reset_turn_count("scs")
-    assert scs._bus.writes == []
+    assert scs._bus.turn_resets == []
