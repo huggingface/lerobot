@@ -182,6 +182,19 @@ progress = load_scores(
 See [Offline Reward-Model Scoring](./reward_scoring) for the `lerobot-score` command, resuming an
 interrupted run, scoring in parallel and uploading scores.
 
+### Check padding at episode boundaries
+
+With `delta_timestamps`, a full stack can contain repeated boundary frames.
+For the image window above, inspect `sample["pad.time.observation.image"]`.
+Each `True` marks an offset outside the episode. The reader repeats the
+nearest boundary row to keep the window length fixed.
+
+For example, request `"action": [0, 1 / fps, 2 / fps]` using the dataset's
+frame rate. At the second-to-last frame of an episode with rows 10 through
+13, the reader returns rows `[12, 13, 13]` and `sample["pad.time.action"]`
+is `[False, False, True]`. Check each feature's mask separately when images
+and actions use different offsets.
+
 ## Stream a dataset during training
 
 Set `--dataset.streaming=true` to train without first downloading the dataset's Parquet and video
