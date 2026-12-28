@@ -326,9 +326,9 @@ To re-encode only one stream type and leave the other untouched, use the Python 
 > [!NOTE]
 > When re-encoding depth videos, the existing depth quantization parameters (`depth_min`, `depth_max`, `shift`, `use_log`) and the `is_depth_map` flag are **preserved** — re-encoding only changes the codec/quality of the stored stream, not how depth is dequantized on load.
 
-### Edit one dataset of a repository that holds several
+### Edit a dataset in a subfolder
 
-When a repository stores its datasets in subfolders, select the one to edit with `--subfolder`. `--root` and `--new_root` are then the local copies of the repositories, and the datasets live in `root/subfolder` and `new_root/new_subfolder`. Every operation supports it, and the other datasets of the repository are left untouched.
+Use `--subfolder` to edit one dataset of a repository that holds several.
 
 ```bash
 # Save the edited dataset to another folder of the same repository
@@ -353,14 +353,11 @@ lerobot-edit-dataset \
     --operation.subfolders "['real/history', 'release/corrections']"
 ```
 
-- `--new_subfolder` defaults to `--subfolder`, so the edited dataset keeps its path inside the output repository. For `merge`, it defaults to the repository root.
-- `modify_tasks` only works in place, so it refuses a different `--new_subfolder`. It also refuses a dataset that is only in the Hub cache, where the datasets of a repository share files: download the repository and pass its `--root`.
-- `split` writes each split to its own repository, e.g. `lab/cup_train` and `lab/cup_val`, under the same subfolder.
-- An existing output folder is never replaced, and neither is an existing `<subfolder>_old` backup of an in-place edit: rename or remove it first.
-- Only local folders are checked. Pushing to a folder that already exists on the Hub keeps its old files, which can bring deleted episodes back: push to a new folder instead.
-- Quote a folder name made only of digits, e.g. `--subfolder "'0010'"`: the command line reads a bare `0010` as the number 8.
+**Parameters:**
 
-The functions of `lerobot.datasets.dataset_tools` that create a dataset take this path as `output_subfolder`. Unlike `--new_subfolder`, it does not default to the subfolder of the source dataset: without it, the dataset is stored in `output_dir` itself.
+- `subfolder`: Path of the dataset to edit, inside `root`.
+- `new_subfolder`: Path of the edited dataset, inside `new_root`. Defaults to `subfolder`, or to `new_root` itself for `merge`.
+- `operation.subfolders`: Paths of the datasets to merge, one per entry of `operation.repo_ids`.
 
 ### Show the information of datasets
 
