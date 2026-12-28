@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import abc
 import builtins
 import logging
 import os
 import warnings
+from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -26,7 +26,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from safetensors.torch import load_model as load_model_as_safetensor, save_model as save_model_as_safetensor
 from torch import Tensor, nn
 
-from lerobot.configs.rewards import RewardModelConfig
+from lerobot.configs import RewardModelConfig
 from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.hub import HubMixin
 
@@ -36,8 +36,11 @@ if TYPE_CHECKING:
 T = TypeVar("T", bound="PreTrainedRewardModel")
 
 
-class PreTrainedRewardModel(nn.Module, HubMixin, abc.ABC):
-    """Base class for reward models."""
+class PreTrainedRewardModel(nn.Module, HubMixin):
+    """Base class for reward models: configuration, Hub save and load, and training.
+
+    Each model exposes inference methods named after what it predicts, such as `predict_progress()`.
+    """
 
     config_class: type[RewardModelConfig]
     name: str
@@ -69,7 +72,7 @@ class PreTrainedRewardModel(nn.Module, HubMixin, abc.ABC):
             save_directory (Path): Target directory for the reward model config (`config.json`)
                 and `model.safetensors`.
         """
-        from lerobot.distributed.utils import is_main_process
+        from lerobot.distributed import is_main_process
 
         # save_checkpoint calls this on every rank; replicas carry identical
         # weights, so the main process is the only writer. Sharded reward models are rejected
@@ -93,6 +96,7 @@ class PreTrainedRewardModel(nn.Module, HubMixin, abc.ABC):
         cache_dir: str | Path | None = None,
         local_files_only: bool = False,
         revision: str | None = None,
+        trust_remote_code: bool | None = None,
         strict: bool = False,
         **kwargs,
     ) -> T:
@@ -101,6 +105,7 @@ class PreTrainedRewardModel(nn.Module, HubMixin, abc.ABC):
         deactivated). To train it, you should first set it back in training mode with `reward.train()`.
         """
         if config is None:
+            cli_overrides = kwargs.pop("cli_overrides", [])
             config = RewardModelConfig.from_pretrained(
                 pretrained_name_or_path=pretrained_name_or_path,
                 force_download=force_download,
@@ -110,8 +115,13 @@ class PreTrainedRewardModel(nn.Module, HubMixin, abc.ABC):
                 cache_dir=cache_dir,
                 local_files_only=local_files_only,
                 revision=revision,
+                cli_overrides=cli_overrides,
+                trust_remote_code=bool(trust_remote_code),
                 **kwargs,
             )
+        elif trust_remote_code is not None:
+            config = copy(config)
+            config.trust_remote_code = trust_remote_code
         model_id = str(pretrained_name_or_path)
         instance = cls(config, **kwargs)
         if os.path.isdir(model_id):
@@ -160,23 +170,22 @@ class PreTrainedRewardModel(nn.Module, HubMixin, abc.ABC):
         """Reset any internal state."""
         pass
 
-    @abc.abstractmethod
     def compute_reward(self, batch: dict[str, Tensor]) -> Tensor:
-        """Compute a scalar reward signal for a batch of observations.
+        """Removed: each reward model now has its own prediction method, such as `predict_progress()`.
 
-        Args:
-            batch: Dictionary containing at minimum observation tensors.
-                   May also contain "action", "next_observation.*", etc.
-
-        Returns:
-            Tensor of shape ``(batch_size,)`` with reward values.
+        Raises:
+            NotImplementedError: Always, naming the method to use instead.
         """
-        ...
+        raise NotImplementedError(
+            f"{self.__class__.__name__}.compute_reward() was removed. Use the model's own prediction method "
+            "instead: `predict_progress()` for RoboMeter and SARM, `compute_log_probability()` for TOPReward, "
+            "or `predict_reward()` for the reward classifier."
+        )
 
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict[str, Any]]:
         """Training forward pass — override for trainable reward models."""
         raise NotImplementedError(
-            f"{self.__class__.__name__} is not trainable. Only use compute_reward() for inference."
+            f"{self.__class__.__name__} is not trainable: it is used for inference only."
         )
 
     @property

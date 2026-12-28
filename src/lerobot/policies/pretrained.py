@@ -19,6 +19,7 @@ import dataclasses
 import logging
 import os
 import warnings
+from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, TypeVar, Unpack
 
@@ -30,7 +31,7 @@ from torch import Tensor, nn
 
 from lerobot.configs import FeatureType, PreTrainedConfig
 from lerobot.lerobot_types import PolicyOutput
-from lerobot.optim.optimizers import OptimizerParams
+from lerobot.optim import OptimizerParams
 from lerobot.utils.constants import ACTION
 from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.feature_spec import FeatureSpec
@@ -50,7 +51,7 @@ else:
 
 if TYPE_CHECKING:
     from lerobot.configs.train import TrainPipelineConfig
-    from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
+    from lerobot.datasets import LeRobotDatasetMetadata
 
 T = TypeVar("T", bound="PreTrainedPolicy")
 
@@ -178,8 +179,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
                 safetensors weight file(s).
         """
         # Lazy imports: the persistence layer pulls in lerobot.distributed only when saving.
-        from lerobot.distributed.checkpoint import full_model_state_dict, is_sharded_module
-        from lerobot.distributed.utils import is_main_process
+        from lerobot.distributed import full_model_state_dict, is_main_process, is_sharded_module
 
         model_to_save = self.module if hasattr(self, "module") else self
         if is_sharded_module(model_to_save):
@@ -206,6 +206,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         cache_dir: str | Path | None = None,
         local_files_only: bool = False,
         revision: str | None = None,
+        trust_remote_code: bool | None = None,
         strict: bool = False,
         **kwargs,
     ) -> T:
@@ -227,8 +228,13 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
                 cache_dir=cache_dir,
                 local_files_only=local_files_only,
                 revision=revision,
+                trust_remote_code=bool(trust_remote_code),
                 **kwargs,
             )
+        elif trust_remote_code is not None:
+            config = copy(config)
+            config.trust_remote_code = trust_remote_code
+
         model_id = str(pretrained_name_or_path)
         instance = cls(config, **kwargs)
         device = config.device

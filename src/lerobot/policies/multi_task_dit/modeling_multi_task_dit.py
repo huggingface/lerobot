@@ -717,8 +717,8 @@ class DiffusionObjective(nn.Module):
         predicted = model(noisy_actions, timesteps, conditioning_vec=conditioning_vec)
         loss = F.mse_loss(predicted, target, reduction="none")
 
-        if self.do_mask_loss_for_padding and "action_is_pad" in batch:
-            mask = ~batch["action_is_pad"].unsqueeze(-1)
+        if self.do_mask_loss_for_padding and "pad.time.action" in batch:
+            mask = ~batch["pad.time.action"].unsqueeze(-1)
             num_valid = mask.sum() * loss.shape[-1]
             return (loss * mask).sum() / num_valid.clamp_min(1)
 
@@ -786,8 +786,8 @@ class FlowMatchingObjective(nn.Module):
         predicted_velocity = model(x_t, t, conditioning_vec=conditioning_vec)
         loss = F.mse_loss(predicted_velocity, target_velocity, reduction="none")
 
-        if self.do_mask_loss_for_padding and "action_is_pad" in batch:
-            mask = ~batch["action_is_pad"].unsqueeze(-1)
+        if self.do_mask_loss_for_padding and "pad.time.action" in batch:
+            mask = ~batch["pad.time.action"].unsqueeze(-1)
             num_valid = mask.sum() * loss.shape[-1]
             return (loss * mask).sum() / num_valid.clamp_min(1)
 

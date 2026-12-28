@@ -14,9 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from typing import Any
 
-from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from .decorators import check_if_already_connected
+
+logger = logging.getLogger(__name__)
 
 
 class BimanualMixin:
@@ -46,8 +49,15 @@ class BimanualMixin:
 
     @check_if_already_connected
     def connect(self, calibrate: bool = True) -> None:
-        self.left_arm.connect(calibrate)
-        self.right_arm.connect(calibrate)
+        try:
+            self.left_arm.connect(calibrate)
+            self.right_arm.connect(calibrate)
+        except BaseException:
+            try:
+                self.disconnect()
+            except Exception:
+                logger.exception("Failed to clean up bimanual connection")
+            raise
 
     def calibrate(self) -> None:
         self.left_arm.calibrate()
@@ -57,7 +67,11 @@ class BimanualMixin:
         self.left_arm.configure()
         self.right_arm.configure()
 
-    @check_if_not_connected
     def disconnect(self) -> None:
-        self.left_arm.disconnect()
-        self.right_arm.disconnect()
+        # A partially connected pair is not ready for actions, but still needs cleanup.
+        try:
+            if self.left_arm.is_connected:
+                self.left_arm.disconnect()
+        finally:
+            if self.right_arm.is_connected:
+                self.right_arm.disconnect()

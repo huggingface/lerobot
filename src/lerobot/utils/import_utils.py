@@ -17,6 +17,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import logging
+from types import ModuleType
 from typing import Any, Literal, overload
 
 from draccus.choice_types import ChoiceRegistry
@@ -88,27 +89,42 @@ def is_package_available(
         return package_exists
 
 
+def _import_torchcodec_core() -> ModuleType:
+    """Import TorchCodec's core extension and verify it loaded the FFmpeg libraries."""
+    # Recent releases import even when FFmpeg fails to load; older ones raise here instead.
+    core = importlib.import_module("torchcodec._core")
+    if getattr(core, "ffmpeg_major_version", True) is None:
+        raise RuntimeError("TorchCodec could not load the FFmpeg libraries.")
+    return core
+
+
+def is_torchcodec_available() -> bool:
+    """Whether TorchCodec can decode video here: installed and able to load FFmpeg."""
+    if importlib.util.find_spec("torchcodec") is None:
+        return False
+    try:
+        _import_torchcodec_core()
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return True
+
+
 def get_safe_default_video_backend() -> Literal["torchcodec", "pyav"]:
     logger = logging.getLogger(__name__)
-    if importlib.util.find_spec("torchcodec"):
-        # Despite being installed, torchcodec may not be loadable at runtime.
-        try:
-            # Recent releases import even when FFmpeg fails to load; older ones raise here instead.
-            core = importlib.import_module("torchcodec._core")
-            if getattr(core, "ffmpeg_major_version", True) is None:
-                raise RuntimeError("TorchCodec could not load the FFmpeg libraries.")
-            return "torchcodec"
-        except (ImportError, OSError, RuntimeError) as e:
-            logger.warning(
-                f"{e}\n'torchcodec' is installed but cannot decode videos (see the error above). "
-                "Falling back to 'pyav' as a default decoder."
-            )
-            return "pyav"
-    else:
+    if importlib.util.find_spec("torchcodec") is None:
         logger.warning(
             "'torchcodec' is not available in your platform, falling back to 'pyav' as a default decoder"
         )
         return "pyav"
+    try:
+        _import_torchcodec_core()
+    except (ImportError, OSError, RuntimeError) as e:
+        logger.warning(
+            f"{e}\n'torchcodec' is installed but cannot decode videos (see the error above). "
+            "Falling back to 'pyav' as a default decoder."
+        )
+        return "pyav"
+    return "torchcodec"
 
 
 _require_package_cache: dict[str, bool] = {}
@@ -147,13 +163,13 @@ _kernels_available = is_package_available("kernels")
 _serial_available = is_package_available("pyserial", import_name="serial")
 _deepdiff_available = is_package_available("deepdiff")
 _rustypot_available = is_package_available("rustypot")
-_reachy2_sdk_available = is_package_available("reachy2_sdk")
 _can_available = is_package_available("python-can", "can")
 _motorbridge_available = is_package_available("motorbridge")
 _motorbridge_smart_servo_available = is_package_available(
     "motorbridge-smart-servo", import_name="motorbridge_smart_servo"
 )
 _unitree_sdk_available = is_package_available("unitree-sdk2py", "unitree_sdk2py")
+_menlo_sdk_available = is_package_available("menlo-sdk", import_name="menlo")
 _pyrealsense2_available = is_package_available("pyrealsense2") or is_package_available(
     "pyrealsense2-macosx", import_name="pyrealsense2"
 )
@@ -166,6 +182,7 @@ _hidapi_available = is_package_available("hidapi", import_name="hid")
 # Data / serialization
 _datasets_available = is_package_available("datasets")
 _pandas_available = is_package_available("pandas")
+_pyarrow_available = is_package_available("pyarrow")
 _faker_available = is_package_available("faker")
 _msgpack_available = is_package_available("msgpack")
 _zenoh_available = is_package_available("eclipse-zenoh", import_name="zenoh")
@@ -175,7 +192,8 @@ _av_available = is_package_available("av")
 
 # Misc
 _pynput_available = is_package_available("pynput")
-_pygame_available = is_package_available("pygame")
+_pygame_available = is_package_available("pygame-ce", import_name="pygame")
+_matplotlib_available = is_package_available("matplotlib")
 _qwen_vl_utils_available = is_package_available("qwen-vl-utils", import_name="qwen_vl_utils")
 _grpc_available = is_package_available("grpcio", import_name="grpc")
 _wallx_deps_available = _transformers_available and _peft_available and _qwen_vl_utils_available

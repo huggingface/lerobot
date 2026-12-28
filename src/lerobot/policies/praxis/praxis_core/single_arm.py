@@ -50,7 +50,9 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from lerobot.policies.praxis.praxis_core.robot_io import (
+from lerobot.utils.rotation import Rotation
+
+from .robot_io import (
     ACTION_CHUNK,
     ASPECT_TOL,
     FPS,
@@ -68,7 +70,6 @@ from lerobot.policies.praxis.praxis_core.robot_io import (
     text_encoder_prompt,
     unit_quat_wxyz_to_matrix,
 )
-from lerobot.utils.rotation import Rotation
 
 # ---------------------------------------------------------------------------
 # Geometry constants
@@ -625,8 +626,11 @@ class SingleArmServeSession:
         self._boundary_poses = []
         self.stream.reset()
 
-    def prepare(self, obs: dict) -> SingleArmChunkInputs:
-        """Update the context from ``obs`` and return the inputs of this chunk."""
+    def prepare(
+        self, obs: dict, *, encode: Callable[[torch.Tensor], torch.Tensor] | None = None
+    ) -> SingleArmChunkInputs:
+        """Update the context and optionally reuse an encode of matching frames."""
+        encode = self.encode if encode is None else encode
         if bool(obs.get("reset_context") or obs.get("__reset_context__")):
             self.restart()
         override = obs.get("task") or obs.get("prompt")
@@ -650,14 +654,14 @@ class SingleArmServeSession:
                 if rows is not None:
                     rows = pose8_to_model(rows)
                 self.stream.append_executed(clip, rows)
-        cur = self.encode(cur_clip)
+        cur = encode(cur_clip)
         self._boundary_latents = [*self._boundary_latents, cur.detach()][-self._cap :]
         pose = np.asarray(pose8, dtype=np.float32)
         self._boundary_poses = [*self._boundary_poses, pose][-self._cap :]
-        cleans = self.stream.cleans(self.encode)
+        cleans = self.stream.cleans(encode)
         d = len(cleans)
         af = self.stream.anchor_frame()
-        anchor = self._boundary_latents[-1] if af is None else self.encode(af)
+        anchor = self._boundary_latents[-1] if af is None else encode(af)
         bp = self.stream.boundary_poses() if d else None
         poses: np.ndarray
         if d == 0:

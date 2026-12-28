@@ -24,6 +24,7 @@ import datasets
 import torch
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT
+from lerobot.utils.constants import LANGUAGE_COLUMNS, PAD_TIME
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .feature_utils import (
@@ -239,8 +240,6 @@ class DatasetReader(BaseDatasetReader):
 
         # LeRobot shards are schema-uniform, so one schema represents the dataset.
         schema_names = set(_pq.read_schema(sample).names)
-        from .language import LANGUAGE_COLUMNS  # noqa: PLC0415
-
         missing = sorted(set(LANGUAGE_COLUMNS) & schema_names - set(features))
         if missing:
             raise ValueError(
@@ -307,7 +306,9 @@ class DatasetReader(BaseDatasetReader):
         query_indices: dict[str, list[int]] = {}
         padding: dict[str, torch.Tensor] = {}
         for key, delta_idx in self.delta_indices.items():
-            query_indices[key], padding[f"{key}_is_pad"] = delta_window(abs_idx, delta_idx, ep_start, ep_end)
+            query_indices[key], padding[f"{PAD_TIME}.{key}"] = delta_window(
+                abs_idx, delta_idx, ep_start, ep_end
+            )
         return query_indices, padding
 
     def _to_relative(self, indices: list[int]) -> list[int]:

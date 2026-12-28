@@ -25,27 +25,29 @@ from PIL import Image
 from torch import Tensor
 
 from lerobot.configs import PipelineFeatureType, PolicyFeature
-from lerobot.lerobot_types import EnvTransition, TransitionKey
+from lerobot.lerobot_types import TransitionKey
 from lerobot.processor import (
     AddBatchDimensionProcessorStep,
     DeviceProcessorStep,
+    ObservationProcessorStep,
     PolicyAction,
     PolicyProcessorPipeline,
-    ProcessorStep,
     ProcessorStepRegistry,
     policy_action_to_transition,
 )
-from lerobot.rewards.robometer.configuration_robometer import (
-    ROBOMETER_SPECIAL_TOKENS,
-    RobometerConfig,
-)
-from lerobot.rewards.robometer.modeling_robometer import ROBOMETER_FEATURE_PREFIX
 from lerobot.utils.constants import (
     OBS_IMAGES,
     POLICY_POSTPROCESSOR_DEFAULT_NAME,
     POLICY_PREPROCESSOR_DEFAULT_NAME,
 )
+from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
+
+from .configuration_robometer import (
+    ROBOMETER_SPECIAL_TOKENS,
+    RobometerConfig,
+)
+from .modeling_robometer import ROBOMETER_FEATURE_PREFIX
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import AutoProcessor
@@ -105,7 +107,7 @@ def _expand_tasks(task: Any, *, batch_size: int, default: str | None) -> list[st
 
 @dataclass
 @ProcessorStepRegistry.register(name="robometer_encoder")
-class RobometerEncoderProcessorStep(ProcessorStep):
+class RobometerEncoderProcessorStep(ObservationProcessorStep):
     """Encode raw frames + task into Qwen-VL tensors for the Robometer model.
 
     Loads a :class:`~transformers.AutoProcessor` matching ``base_model_id`` and
@@ -128,6 +130,7 @@ class RobometerEncoderProcessorStep(ProcessorStep):
     """
 
     base_model_id: str = "Qwen/Qwen3-VL-4B-Instruct"
+    trust_remote_code: bool = False
     image_key: str = OBS_IMAGES + ".top"
     task_key: str = "task"
     default_task: str | None = None
@@ -142,11 +145,14 @@ class RobometerEncoderProcessorStep(ProcessorStep):
         require_package("transformers", extra="robometer")
         require_package("qwen-vl-utils", extra="robometer", import_name="qwen_vl_utils")
 
+        repo_id, revision = split_hub_reference(self.base_model_id)
         self._processor = AutoProcessor.from_pretrained(
-            self.base_model_id,
-            trust_remote_code=True,
+            repo_id,
+            trust_remote_code=self.trust_remote_code,
             do_sample_frames=False,
             padding_side="right",
+            revision=revision,
+            code_revision=revision,
         )
 
         # Register Robometer's special tokens on the tokenizer. The matching
@@ -160,11 +166,8 @@ class RobometerEncoderProcessorStep(ProcessorStep):
             if token not in tokenizer.get_vocab():
                 tokenizer.add_special_tokens({"additional_special_tokens": [token]})
 
-    def __call__(self, transition: EnvTransition) -> EnvTransition:
-        observation = transition.get(TransitionKey.OBSERVATION)
-        complementary = transition.get(TransitionKey.COMPLEMENTARY_DATA) or {}
-        if not isinstance(observation, dict):
-            raise ValueError("RobometerEncoderProcessorStep requires an observation dict")
+    def observation(self, observation: dict[str, Any]) -> dict[str, Any]:
+        complementary = self.transition.get(TransitionKey.COMPLEMENTARY_DATA) or {}
 
         if self.image_key not in observation:
             raise KeyError(f"Robometer expected image key {self.image_key!r} in observation")
@@ -190,13 +193,9 @@ class RobometerEncoderProcessorStep(ProcessorStep):
         ]
         encoded = self.encode_samples(samples)
 
-        new_observation = dict(observation)
         for key, value in encoded.items():
-            new_observation[f"{ROBOMETER_FEATURE_PREFIX}{key}"] = value
-
-        new_transition = transition.copy()
-        new_transition[TransitionKey.OBSERVATION] = new_observation
-        return new_transition
+            observation[f"{ROBOMETER_FEATURE_PREFIX}{key}"] = value
+        return observation
 
     def encode_samples(self, samples: list[tuple[np.ndarray, str]]) -> dict[str, Tensor]:
         """Run the Qwen-VL processor on a list of ``(frames, task)`` samples."""
@@ -310,8 +309,8 @@ def make_robometer_pre_post_processors(
 
     The preprocessor adds a batch dimension if needed, runs Robometer's
     encoder, and moves everything to the configured device. The
-    postprocessor is the identity since Robometer outputs a single reward
-    tensor.
+    postprocessor is the identity: `predict_progress()` returns a
+    `RobometerOutput`.
     """
     del dataset_stats  # Robometer has its own normalisation inside the Qwen-VL processor.
 
@@ -320,6 +319,7 @@ def make_robometer_pre_post_processors(
             AddBatchDimensionProcessorStep(),
             RobometerEncoderProcessorStep(
                 base_model_id=config.base_model_id,
+                trust_remote_code=config.trust_remote_code,
                 image_key=config.image_key,
                 task_key=config.task_key,
                 default_task=config.default_task,

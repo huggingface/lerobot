@@ -337,6 +337,13 @@ class ContiguousStreamContext:
             : self.depth
         ]
 
+    def next_window_prefix(self) -> tuple[torch.Tensor | None, int]:
+        """Return the old frames and count of new frames retained at the next boundary."""
+        new_frames = min(self.expected_next_rows, self.max_raws)
+        keep = self.max_raws - new_frames
+        prefix = None if self._clip is None or keep == 0 else self._clip[:, :, -keep:]
+        return prefix, new_frames
+
     def append_executed(self, clip: torch.Tensor, poses: np.ndarray | None = None) -> None:
         """Append the executed chunk and slide the window when it overflows.
 

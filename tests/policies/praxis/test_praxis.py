@@ -80,11 +80,33 @@ def _praxis_session_cls():
     return pipeline.Session
 
 
+#: Options of the praxis repository's own sampler that its newer ``Session`` passes to
+#: ``sample_window_joint`` (a context cache, the expert passes on a side stream, paired guidance
+#: passes). Each gives the same bits there; the vendored sampler does not have them. The parity tests
+#: compare the glue around one model (the LeRobot one), so the reference model drops them.
+REFERENCE_ONLY_SAMPLER_OPTIONS = ("ctx_cache", "overlap_expert", "pair_cfg")
+
+
+class _ReferenceModel:
+    """The LeRobot model as the reference ``Session`` calls it."""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        self._model = model
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        return getattr(self._model, name)
+
+    def sample_window_joint(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
+        for name in REFERENCE_ONLY_SAMPLER_OPTIONS:
+            kwargs.pop(name, None)
+        return self._model.sample_window_joint(*args, **kwargs)
+
+
 class _ReferencePipeline:
     """What the praxis repository's ``PraxisPipeline`` exposes to a ``Session``, with the same parts."""
 
     def __init__(self, policy: PraxisPolicy) -> None:
-        self.policy = policy.model
+        self.policy = _ReferenceModel(policy.model)
         self.vae = FakeAutoencoder()
         self.text = FakeTextEncoder()
         self.device = torch.device("cpu")
@@ -653,6 +675,33 @@ def test_predict_action_chunk_takes_the_executed_frames_as_a_stack() -> None:
     bad = dict(stack, **{OBS_STATE: stack[OBS_STATE][:, :3]})
     with pytest.raises(ValueError, match="state of every frame"):
         chunked.predict_action_chunk(bad)
+
+
+def test_predict_action_chunk_drops_the_frames_of_the_padded_rows() -> None:
+    """The first chunk of a window has 21 real commands, padded to 24 with the last one. A caller
+    that executes all 24 rows and hands over the 24 frames gets the chunk of a caller that executed
+    the 21 real ones: the frames of the padded rows would shift the context by 3 frames."""
+
+    def stack_of(steps: range) -> dict:
+        since = [fake_observation(s) for s in steps]
+        return {
+            key: torch.stack([obs[key][0] for obs in since])[None]
+            if isinstance(value, torch.Tensor)
+            else value
+            for key, value in since[0].items()
+        }
+
+    chunks = []
+    for executed in (21, 24):
+        policy = make_tiny_policy(seed=7)
+        policy.reset()
+        policy.predict_action_chunk(fake_observation(0))
+        chunks.append(policy.predict_action_chunk(stack_of(range(1, executed + 1)))[0])
+        assert policy.sessions()[0].state.stream.depth == 1
+        # the second chunk has 24 real rows: 24 frames after it are all context
+        chunks.append(policy.predict_action_chunk(stack_of(range(executed + 1, executed + 25)))[0])
+    assert torch.equal(chunks[0], chunks[2])
+    assert not torch.equal(chunks[1], chunks[3])  # the frames differ (steps 22-45 against 25-48)
 
 
 def test_tokenizer_step_strips_the_instruction() -> None:

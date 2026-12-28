@@ -16,6 +16,7 @@
 
 import json
 import logging
+import os
 import re
 import shlex
 import sqlite3
@@ -24,12 +25,19 @@ import sys
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, sentinel
+from unittest.mock import DEFAULT, MagicMock, call, sentinel
 
 import draccus
 import pytest
+from huggingface_hub.errors import RepositoryNotFoundError
+from huggingface_hub.utils import httpx
 
-from lerobot.common.trackio_utils import TrackioLogger, cfg_to_group, get_safe_artifact_name
+from lerobot.common.trackio_utils import (
+    TrackioLogger,
+    cfg_to_group,
+    get_safe_artifact_name,
+    make_trackio_logger,
+)
 from lerobot.configs.default import TrackioConfig
 from lerobot.configs.train import TRAIN_CONFIG_NAME, TrainPipelineConfig
 from lerobot.policies.act.configuration_act import ACTConfig  # noqa: F401  (registers `--policy.type=act`)
@@ -42,12 +50,15 @@ def trackio(monkeypatch):
 
     The fast CI tiers do not install the ``training`` extra, so the module-level ``trackio`` name may be
     missing and the installed-package check is patched out. ``init`` returns a local run (``url`` is None)
-    unless a test says otherwise.
+    unless a test says otherwise. The Hub looks logged out, so no test picks a default Space for real.
     """
     module = MagicMock()
     module.init.return_value.url = None
     monkeypatch.setattr("lerobot.common.trackio_utils.trackio", module, raising=False)
     monkeypatch.setattr("lerobot.common.trackio_utils.require_package", lambda *args, **kwargs: None)
+    monkeypatch.setattr("lerobot.common.trackio_utils.get_token", lambda: None)
+    monkeypatch.delenv("TRACKIO_SPACE_ID", raising=False)
+    monkeypatch.delenv("TRACKIO_SERVER_URL", raising=False)
     return module
 
 
@@ -121,6 +132,26 @@ def test_cfg_to_group(tmp_path, overrides, expected):
 )
 def test_get_safe_artifact_name(name, expected):
     assert get_safe_artifact_name(name) == expected
+
+
+def test_make_trackio_logger_enabled_by_default(trackio, tmp_path):
+    assert isinstance(make_trackio_logger(make_cfg(tmp_path)), TrackioLogger)
+    trackio.init.assert_called_once()
+
+
+@pytest.mark.parametrize("enable", [True, False])
+def test_make_trackio_logger_requires_trackio_only_when_enabled(tmp_path, monkeypatch, enable):
+    def missing(*args, **kwargs):
+        raise ImportError("'trackio' is required but not installed.")
+
+    monkeypatch.setattr("lerobot.common.trackio_utils.require_package", missing)
+    cfg = make_cfg(tmp_path, trackio=TrackioConfig(enable=enable))
+
+    if enable:
+        with pytest.raises(ImportError, match="trackio"):
+            make_trackio_logger(cfg)
+    else:
+        assert make_trackio_logger(cfg) is None
 
 
 # --- TrackioLogger.__init__ ---
@@ -206,6 +237,70 @@ def test_trackio_logger_reports_run_location(
 
     assert cfg.trackio.space_id == expected_space_id
     assert caplog.messages[-1] == f"Track this run --> {expected_target}"
+
+
+# --- default Space / push_to_hub ---
+
+
+def _space(private=True, sdk="gradio"):
+    return SimpleNamespace(private=private, sdk=sdk)
+
+
+@pytest.mark.parametrize(
+    ("env", "token", "space", "expected"),
+    [
+        pytest.param({}, None, None, (None, None), id="logged-out-stays-local"),
+        pytest.param({}, "tok", None, ("alice/lerobot-trackio", True), id="creates-private-space"),
+        pytest.param({}, "tok", _space(), ("alice/lerobot-trackio", True), id="reuses-private-space"),
+        pytest.param({}, "tok", _space(private=False), (None, None), id="public-space-stays-local"),
+        pytest.param({}, "tok", _space(sdk="static"), (None, None), id="frozen-space-stays-local"),
+        pytest.param({"TRACKIO_SPACE_ID": "a/b"}, "tok", None, (None, None), id="space-env-wins"),
+        pytest.param({"TRACKIO_SERVER_URL": "https://x"}, "tok", None, (None, None), id="server-env-wins"),
+    ],
+)
+def test_trackio_logger_default_space(trackio, tmp_path, monkeypatch, env, token, space, expected):
+    """With no Space configured, a logged-in run syncs to its private ``<user>/lerobot-trackio`` Space
+    (``space=None``: not created yet); otherwise nothing is picked."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    def space_info(space_id):
+        if space is None:
+            response = httpx.Response(404, request=httpx.Request("GET", "https://huggingface.co"))
+            raise RepositoryNotFoundError("not found", response=response)
+        return space
+
+    hub = SimpleNamespace(whoami=lambda: {"name": "alice"}, space_info=space_info)
+    monkeypatch.setattr("lerobot.common.trackio_utils.get_token", lambda: token)
+    monkeypatch.setattr("lerobot.common.trackio_utils.HfApi", lambda token: hub)
+    cfg = make_cfg(tmp_path)
+
+    TrackioLogger(cfg)
+
+    assert trackio.init.call_args.kwargs["space_id"] == expected[0]
+    assert (cfg.trackio.space_id, cfg.trackio.private) == expected
+
+
+def test_trackio_logger_push_to_hub_false_stays_local(trackio, tmp_path, monkeypatch):
+    """push_to_hub=false hides Trackio's remote env vars from init and keeps the configured Space."""
+    env = {"TRACKIO_SPACE_ID": "env/space", "TRACKIO_SERVER_URL": "https://tracker.example.com"}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    env_during_init = []
+
+    def init(**kwargs):
+        env_during_init.append({name: os.environ.get(name) for name in env})
+        return DEFAULT
+
+    trackio.init.side_effect = init
+    cfg = make_cfg(tmp_path, trackio=TrackioConfig(space_id="user/space", push_to_hub=False))
+
+    TrackioLogger(cfg)
+
+    assert trackio.init.call_args.kwargs["space_id"] is None
+    assert env_during_init == [dict.fromkeys(env)]
+    assert {name: os.environ[name] for name in env} == env
+    assert cfg.trackio.space_id == "user/space"
 
 
 # --- log_dict ---
@@ -385,6 +480,7 @@ def test_train_config_parses_trackio_flags_and_round_trips(tmp_path):
         "--trackio.disable_artifact=true",
         "--trackio.project=my-project",
         "--trackio.space_id=user/space",
+        "--trackio.push_to_hub=false",
         "--trackio.private=true",
         "--trackio.run_name=my-run",
         "--trackio.resume=allow",
@@ -395,6 +491,7 @@ def test_train_config_parses_trackio_flags_and_round_trips(tmp_path):
         disable_artifact=True,
         project="my-project",
         space_id="user/space",
+        push_to_hub=False,
         private=True,
         run_name="my-run",
         resume="allow",
