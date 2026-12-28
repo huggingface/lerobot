@@ -25,11 +25,12 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 pytest.importorskip("av", reason="av is required (install lerobot[dataset])")
 
 from lerobot.datasets import LeRobotDataset
-from lerobot.envs.configs import GripperConfig, HILSerlProcessorConfig, HILSerlRobotEnvConfig
+from lerobot.envs.configs import GripperConfig, HILSerlProcessorConfig, HILSerlRobotEnvConfig, ResetConfig
 from lerobot.rl import gym_manipulator
 from lerobot.teleoperators.gamepad import GamepadTeleop
 from lerobot.teleoperators.utils import TeleopEvents
 from lerobot.utils.constants import ACTION, OBS_STATE
+from tests.mocks.mock_robot import MockRobot, MockRobotConfig
 
 pytestmark = pytest.mark.dataset
 
@@ -104,3 +105,25 @@ def test_record_packs_processed_gamepad_action(
     env.step.assert_called_once()
     torch.testing.assert_close(env.step.call_args.args[0], expected_action)
     assert teleop.action_features == original_features
+
+
+@pytest.mark.parametrize(
+    "reset,expected_reset_time_s",
+    [(ResetConfig(reset_time_s=1.5), 1.5), (ResetConfig(), 5.0), (None, 5.0)],
+)
+def test_make_robot_env_uses_configured_reset_time(
+    monkeypatch: pytest.MonkeyPatch, reset: ResetConfig | None, expected_reset_time_s: float
+) -> None:
+    """The environment must wait for `processor.reset.reset_time_s` on reset."""
+    sleeps: list[float] = []
+    monkeypatch.setattr(gym_manipulator, "make_robot_from_config", MockRobot)
+    monkeypatch.setattr(gym_manipulator, "make_teleoperator_from_config", lambda _: Mock(spec=GamepadTeleop))
+    monkeypatch.setattr(gym_manipulator, "precise_sleep", sleeps.append)
+    cfg = HILSerlRobotEnvConfig(
+        robot=MockRobotConfig(), teleop=Mock(), processor=HILSerlProcessorConfig(reset=reset)
+    )
+
+    env, _ = gym_manipulator.make_robot_env(cfg)
+    env.reset()
+
+    assert sleeps == [pytest.approx(expected_reset_time_s, abs=0.1)]
