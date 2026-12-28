@@ -182,12 +182,12 @@ class EpisodicStrategy(RolloutStrategy):
                                     logger.info("Smooth handover: moving leader arm to follower position")
                                     teleop_smooth_move_to(teleop, current_pos, duration_s=2)
                                     teleop.disable_torque()
-                                else:
+                                elif any(key.endswith((".pos", ".q")) for key in robot.action_features):
                                     logger.info("Smooth handover: sliding follower to teleop position")
                                     teleop_action = teleop.get_action()
                                     processed = ctx.processors.teleop_action_processor((teleop_action, obs))
                                     target = ctx.processors.robot_action_processor((processed, obs))
-                                    follower_smooth_move_to(robot, current_pos, target, duration_s=1)
+                                    follower_smooth_move_to(robot, obs, target, duration_s=1)
 
                         elif self.config.reset_to_initial_position:
                             # No teleop: return the robot to its startup position.

@@ -36,7 +36,7 @@ else:
 if TYPE_CHECKING:
     from lerobot.datasets import LeRobotDataset
     from lerobot.teleoperators import Teleoperator
-from lerobot.lerobot_types import PolicyAction, RobotAction
+from lerobot.lerobot_types import PolicyAction, RobotAction, RobotObservation
 from lerobot.processor import (
     PolicyProcessorPipeline,
     policy_output_to_transition,
@@ -232,21 +232,22 @@ def teleop_smooth_move_to(
 
 
 def follower_smooth_move_to(
-    robot, current: dict, target: dict, duration_s: float = 1.0, fps: int = 30
+    robot: Any, current: RobotObservation, target: RobotAction, duration_s: float = 1.0, fps: int = 30
 ) -> None:
-    """Smoothly move the follower robot from ``current`` to ``target`` action.
+    """Move the follower's commanded joints from their measured positions to the teleop pose.
 
-    Used when the teleop is non-actuated: instead of driving the leader arm to
-    the follower, the follower is brought to the teleop's current pose so the
-    robot meets the operator's hand rather than jumping to it on the first frame.
-
-    Both ``current`` and ``target`` must be in the robot action key space
-    (i.e. the output of ``robot_action_processor``).
+    A mobile robot can accept joint positions and velocity commands together. Keep the base
+    and joystick at rest while the arm moves. Never send observed but uncommanded joints.
     """
+    positions = [key for key in target if key.endswith((".pos", ".q"))]
+    if not positions:
+        return
+    if missing := set(positions) - current.keys():
+        raise ValueError(f"Smooth handover requires measured positions for {sorted(missing)}")
+    neutral = dict.fromkeys((key for key in target if key.endswith(".vel") or key.startswith("remote.")), 0.0)
     steps = max(int(duration_s * fps), 1)
-
     for step in range(steps + 1):
         t = step / steps
-        interp = {k: current[k] * (1 - t) + target[k] * t if k in target else current[k] for k in current}
-        robot.send_action(interp)
+        interp = {key: current[key] * (1 - t) + target[key] * t for key in positions}
+        robot.send_action({**neutral, **interp})
         time.sleep(1 / fps)

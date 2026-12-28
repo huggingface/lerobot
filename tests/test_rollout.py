@@ -1350,6 +1350,28 @@ def test_dagger_refreshes_a_hold_when_paused_again_before_a_new_action() -> None
     assert robot.hold.call_count >= 5
 
 
+@pytest.mark.parametrize(
+    ("joint", "other"),
+    [
+        ("arm_elbow.pos", {"x.vel": 0.3, "y.vel": -0.5, "theta.vel": 1.0}),
+        ("kLeftElbow.q", {"remote.ly": 0.5, "remote.button.1": 1.0}),
+    ],
+)
+def test_handover_moves_only_the_arm_from_its_measured_pose(
+    monkeypatch: pytest.MonkeyPatch, joint: str, other: dict[str, float]
+) -> None:
+    from lerobot.common.control_utils import follower_smooth_move_to
+
+    monkeypatch.setattr("lerobot.common.control_utils.time.sleep", lambda _: None)
+    robot = MagicMock()
+    current = {joint: 0.25, "kLeftHip.q": 0.6, **other}
+    follower_smooth_move_to(robot, current, {joint: 0.75, **other}, fps=2)
+
+    assert [call.args[0] for call in robot.send_action.call_args_list] == [
+        {joint: value, **dict.fromkeys(other, 0.0)} for value in (0.25, 0.5, 0.75)
+    ]
+
+
 @pytest.mark.parametrize("correction_ticks", [1, 2, 3])
 def test_dagger_records_policy_actions_after_a_correction_of_any_length(correction_ticks):
     from lerobot.rollout import DAggerStrategyConfig

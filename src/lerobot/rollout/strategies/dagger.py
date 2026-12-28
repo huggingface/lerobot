@@ -38,8 +38,8 @@ Teleoperator handover:
     ``feedback_features``, e.g. SO-101, OpenArmMini) are smoothly driven to
     the follower's last position via ``send_feedback`` so the operator takes
     over without a jerk.  Non-actuated teleops cannot be driven,
-    so on PAUSED → CORRECTING the follower is instead slid to the teleop's
-    current pose before the correction begins.
+    so on PAUSED → CORRECTING the follower moves its joints to the
+    teleop's current pose before the correction begins.
 """
 
 from __future__ import annotations
@@ -732,7 +732,7 @@ class DAggerStrategy(RolloutStrategy):
             Pause the engine, then drive the leader arm to the follower's last
             commanded position so the operator takes over without a jerk.
 
-        PAUSED -> CORRECTING (non-actuated teleop):
+        PAUSED -> CORRECTING (non-actuated teleop, position targets):
             Slide the follower to the teleop's current pose so the robot meets
             the operator's hand rather than jumping to it on the first frame.
 
@@ -764,17 +764,19 @@ class DAggerStrategy(RolloutStrategy):
             logger.info("Entering correction mode - human teleop control")
             # The policy may have moved the robot: drop targets held from the previous correction.
             ctx.processors.teleop_action_processor.reset()
+            # A joystick-only policy can run on a robot that also accepts arm targets.
+            action_keys = prev_action or ctx.data.ordered_action_keys
             if (
                 self.config.smooth_handover
                 and not teleop_supports_feedback(teleop)
-                and prev_action is not None
+                and any(key.endswith((".pos", ".q")) for key in action_keys)
             ):
                 logger.info("Smooth handover: sliding follower to teleop position")
                 obs = robot.get_observation()
                 teleop_action = teleop.get_action()
                 processed = ctx.processors.teleop_action_processor((teleop_action, obs))
                 target = ctx.processors.robot_action_processor((processed, obs))
-                follower_smooth_move_to(robot, prev_action, target)
+                follower_smooth_move_to(robot, obs, target)
 
             # unlock the teleop for human control
             if teleop_supports_feedback(teleop):
