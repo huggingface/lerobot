@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import warnings
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import torch
 
@@ -37,6 +38,7 @@ class Evo1Config(PreTrainedConfig):
     # inference) in a bfloat16 autocast block, so its numerics do not depend on the dtype of any
     # outer autocast context opened by lerobot-train/lerobot-eval.
     use_amp: bool = True
+    _uses_amp_in_training: ClassVar[bool] = True
 
     n_obs_steps: int = 1
     chunk_size: int = 50

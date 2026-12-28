@@ -66,6 +66,8 @@ lerobot-train \
     --accelerator.mixed_precision=bf16 ...
 ```
 
+`--policy.use_amp` only applies to standalone evaluation (`lerobot-eval`) and inference (except for policies that manage their own internal autocast such as EVO1); `lerobot-train` ignores it and logs a warning if `policy.use_amp=true` is set while `--accelerator.mixed_precision=no`.
+
 `fp16` requires an accelerator: it is rejected on `--policy.device=cpu`, where accelerate builds no loss scaler and the run would silently fall back to full precision. `bf16` autocasts on CPU too, so it is not restricted.
 
 `bf16` requires hardware support (Ampere or newer on NVIDIA GPUs). On older accelerators such as V100 or T4, use `fp16`.

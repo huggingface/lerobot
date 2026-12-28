@@ -19,7 +19,7 @@ import tempfile
 from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 import draccus
 import torch
@@ -65,9 +65,13 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
     device: str | None = None  # e.g. "cuda", "cuda:0", "cpu", or "mps"
     # Parameter storage dtype. None uses PyTorch's default when constructing a policy.
     dtype: torch.dtype | None = None  # e.g. torch.float32, torch.bfloat16
-    # `use_amp` determines whether to use Automatic Mixed Precision (AMP) for training and evaluation. With AMP,
-    # automatic gradient scaling is used.
+    # `use_amp` toggles Automatic Mixed Precision (`torch.autocast`) for standalone evaluation
+    # (`lerobot-eval`) and inference. Training mixed precision is controlled by
+    # `--accelerator.mixed_precision` (unless a policy explicitly reads `use_amp` during training).
     use_amp: bool = False
+    # True for policies (e.g. EVO1) whose training `forward()` wraps itself in `torch.autocast`
+    # gated on `self.config.use_amp` instead of relying on `accelerator.autocast()`.
+    _uses_amp_in_training: ClassVar[bool] = False
 
     # Whether the policy employed PEFT for training.
     use_peft: bool = False
