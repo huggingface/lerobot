@@ -437,7 +437,13 @@ def get_output_path(
 
     # In case of in-place modification, create a backup of the original dataset (if it exists).
     backup_path: Path | None = None
-    if _is_in_place(input_path, output_path / (new_subfolder or "")):
+    output_dataset = output_path / (new_subfolder or "")
+    if _is_in_place(input_path, output_dataset):
+        # A link to the input would still occupy the output path once the input is moved.
+        if new_subfolder is not None and not (
+            input_path.name == output_dataset.name and _is_in_place(input_path.parent, output_dataset.parent)
+        ):
+            raise ValueError(f"{input_path} and {output_dataset} are the same dataset: use the same path.")
         backup_path = input_path.with_name(input_path.name + "_old")
         if backup_path.exists():
             if new_subfolder is not None:

@@ -120,6 +120,12 @@ def test_in_place_edit_only_touches_the_subfolder(repo_root, monkeypatch):
         "--operation.episode_indices=[1]",
     ]
 
+    # A link to the dataset is refused before anything is moved.
+    (repo_root / "link").symlink_to(repo_root / "real/corrections")
+    with pytest.raises(ValueError, match="same dataset"):
+        _edit(*source, *args, "--new_subfolder=link")
+    assert _files(repo_root) == originals
+
     _edit(*source, *args)
     assert _episodes(repo_root, "real/corrections") == [10, 12]
     edited = _files(repo_root)
