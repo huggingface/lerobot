@@ -1202,7 +1202,68 @@ class TestReadState:
 # ---------------------------------------------------------------------------
 
 
+def packet_state(robot: Any) -> tuple[Any, list[tuple[Any, ...]]]:
+    """The CRC and every motor field that publish_lowcmd reuses from one packet to the next."""
+    fields = ("mode", "q", "dq", "kp", "kd", "tau")
+    return robot.msg.crc, [tuple(getattr(cmd, name) for name in fields) for cmd in robot.msg.motor_cmd]
+
+
+failed_publish = pytest.mark.parametrize(
+    "mock,method,failure",
+    [
+        pytest.param("crc_mock", "Crc", {"side_effect": OSError("crc failed")}, id="crc-error"),
+        pytest.param("publisher_mock", "Write", {"side_effect": OSError("write failed")}, id="write-error"),
+        pytest.param("publisher_mock", "Write", {"return_value": False}, id="write-false"),
+    ],
+)
+
+
 class TestPublishLowcmd:
+    @failed_publish
+    @pytest.mark.parametrize("embodiment", ["g1_29", "g1_23"])
+    def test_failed_command_never_reaches_the_next_packet(
+        self, make_robot: MakeRobot, embodiment: str, mock: str, method: str, failure: dict[str, Any]
+    ) -> None:
+        """Partial commands resend every slot, so the shared message must be rolled back in full."""
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(embodiment=embodiment), mocks)
+        robot.msg.crc, mocks["crc_mock"].Crc.return_value = 11, 22
+        before = packet_state(robot)
+        overrides = {name: np.full(NUM_MOTORS, 9.0, np.float32) for name in ("kp", "kd", "tau")}
+
+        with patch.object(mocks[mock], method, **failure), pytest.raises(OSError, match="failed"):
+            robot.publish_lowcmd({"kLeftElbow.q": 0.9}, **overrides)
+        assert packet_state(robot) == before
+
+        packets = record_slots(mocks)  # Its Write returns None, which is a success.
+        robot.publish_lowcmd({"kLeftKnee.q": 0.2})
+        assert packets[0][MOTOR_SLOTS["kLeftElbow"]][0] == -1.0
+        assert packets[0][MOTOR_SLOTS["kLeftKnee"]] == pytest.approx((0.2, 50.0, 1.0))
+        assert robot.msg.crc == 22
+
+    @pytest.mark.parametrize("gain", ["kp", "kd"])
+    def test_nonfinite_default_gain_is_never_serialized(self, make_robot: MakeRobot, gain: str) -> None:
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(), mocks)
+        getattr(robot, gain)[MOTOR_SLOTS["kLeftElbow"]] = np.nan
+        before = packet_state(robot)
+
+        with pytest.raises(ValueError, match=f"nonfinite {gain} for \\['kLeftElbow'\\]"):
+            robot.publish_lowcmd({"kLeftKnee.q": 0.2, "kLeftElbow.q": 0.9})
+
+        mocks["publisher_mock"].Write.assert_not_called()
+        assert packet_state(robot) == before
+
+    @pytest.mark.parametrize("field,value", [("kp", -1.0), ("kd", -1.0), ("tau", 1e40)])
+    def test_invalid_motor_field_is_rejected_before_publication(
+        self, make_robot: MakeRobot, field: str, value: float
+    ) -> None:
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(), mocks)
+        with pytest.raises(ValueError, match=field):
+            robot.publish_lowcmd({"kLeftElbow.q": 0.1}, **{field: [value] * NUM_MOTORS})
+        mocks["publisher_mock"].Write.assert_not_called()
+
     def test_writes_only_present_joints(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)
@@ -1483,6 +1544,32 @@ class TestReset:
 
         assert sent == pytest.approx([0.25, 0.75, 1.25, 1.25])
         assert robot.msg.motor_cmd[shoulder.value].q == pytest.approx(1.25)
+
+    @failed_publish
+    def test_failed_command_does_not_change_the_ease_in(
+        self, make_robot: MakeRobot, mock: str, method: str, failure: dict[str, Any]
+    ) -> None:
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(ease_in_s=2.0), mocks)
+        robot._arm_ease_in()
+        clock = MagicMock()
+
+        def fail_at(now: float) -> None:
+            clock.return_value = now
+            with patch.object(mocks[mock], method, **failure), pytest.raises(OSError, match="failed"):
+                robot.send_action({"kLeftElbow.q": 1.0, "kLeftKnee.q": 1.0})
+
+        with patch("lerobot.robots.unitree_g1.unitree_g1.time.monotonic", clock):
+            fail_at(100.0)
+            assert (robot._ease_in_from, robot._ease_in_start) == ({}, None)
+
+            # The first written command starts the blend, from the pose held before the failure.
+            clock.return_value = 105.0
+            assert robot.send_action({"kLeftElbow.q": 1.0})["kLeftElbow.q"] == pytest.approx(-1.0)
+
+            for now in (106.0, 110.0):  # Halfway through the blend, then past its end.
+                fail_at(now)
+                assert (robot._ease_in_from, robot._ease_in_start) == ({"kLeftElbow.q": -1.0}, 105.0)
 
     def test_zero_ease_in_publishes_targets_directly(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot

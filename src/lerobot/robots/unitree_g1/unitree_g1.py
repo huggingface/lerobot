@@ -100,6 +100,8 @@ class G1LowState:
     received_at: float = field(default_factory=time.monotonic)
 
 
+_MAX_FLOAT32 = float(np.finfo(np.float32).max)
+
 # Preserve imports used by existing G1-29 controllers and downstream integrations.
 G1_29_LowState = G1LowState
 
@@ -218,39 +220,50 @@ class UnitreeG1(Robot):
         tau: np.ndarray | list[float] | None = None,
     ) -> None:  # writes robot command whenever requested
         # The last gate before the wire, for every writer: a nonfinite value is never serialized.
+        kp = self.kp if kp is None else kp
+        kd = self.kd if kd is None else kd
         joints = [motor for motor in self.joint_index if f"{motor.name}.q" in action]
-        fields = {"q": [action[f"{motor.name}.q"] for motor in joints]}
-        for name, values in (("kp", kp), ("kd", kd), ("tau", tau)):
-            if values is not None:
-                fields[name] = [values[motor.value] for motor in joints]
+        fields: dict[str, list[float]] = {
+            "q": [float(action[f"{motor.name}.q"]) for motor in joints],
+            "kp": [float(kp[motor.value]) for motor in joints],
+            "kd": [float(kd[motor.value]) for motor in joints],
+            "tau": [0.0 if tau is None else float(tau[motor.value]) for motor in joints],
+        }
         for name, values in fields.items():
             if bad := [
                 motor.name for motor, value in zip(joints, values, strict=True) if not np.isfinite(value)
             ]:
                 raise ValueError(f"Refusing to publish a nonfinite {name} for {bad}")
+            if any(abs(value) > _MAX_FLOAT32 for value in values):
+                raise ValueError(f"G1 motor {name} must fit in float32")
+            if name in ("kp", "kd") and any(value < 0 for value in values):
+                raise ValueError(f"G1 motor {name} must be nonnegative")
         with self._lowcmd_lock:
-            for motor in self.joint_index:
-                key = f"{motor.name}.q"
-                if key in action:
-                    self.msg.motor_cmd[motor.value].q = action[key]
-                    self.msg.motor_cmd[motor.value].dq = 0
-                    self.msg.motor_cmd[motor.value].kp = (
-                        kp[motor.value] if kp is not None else self.kp[motor.value]
-                    )
-                    self.msg.motor_cmd[motor.value].kd = (
-                        kd[motor.value] if kd is not None else self.kd[motor.value]
-                    )
-                    self.msg.motor_cmd[motor.value].tau = tau[motor.value] if tau is not None else 0.0
+            # Every packet resends all slots: a failed command must not ride along in the next one.
+            previous_crc = self.msg.crc
+            previous = [(cmd.mode, cmd.q, cmd.dq, cmd.kp, cmd.kd, cmd.tau) for cmd in self.msg.motor_cmd]
+            try:
+                for i, motor in enumerate(joints):
+                    command = self.msg.motor_cmd[motor.value]
+                    command.q, command.dq = fields["q"][i], 0
+                    command.kp, command.kd, command.tau = fields["kp"][i], fields["kd"][i], fields["tau"][i]
 
-            if len(self.joint_index) < NUM_MOTORS:
-                active = {joint.value for joint in self.joint_index}
-                for index, command in enumerate(self.msg.motor_cmd):
-                    if index not in active:
-                        command.mode = 0
-                        command.q = command.dq = command.kp = command.kd = command.tau = 0.0
+                if len(self.joint_index) < NUM_MOTORS:
+                    active = {joint.value for joint in self.joint_index}
+                    for index, command in enumerate(self.msg.motor_cmd):
+                        if index not in active:
+                            command.mode = 0
+                            command.q = command.dq = command.kp = command.kd = command.tau = 0.0
 
-            self.msg.crc = self.crc.Crc(self.msg)
-            self.lowcmd_publisher.Write(self.msg)
+                self.msg.crc = self.crc.Crc(self.msg)
+                # Only False is a failure: the socket bridge returns None on success.
+                if self.lowcmd_publisher.Write(self.msg) is False:
+                    raise ConnectionError("G1 command write failed")
+            except BaseException:
+                for cmd, saved in zip(self.msg.motor_cmd, previous, strict=True):
+                    cmd.mode, cmd.q, cmd.dq, cmd.kp, cmd.kd, cmd.tau = saved
+                self.msg.crc = previous_crc
+                raise
 
     @property
     def _cameras_ft(self) -> dict[str, tuple]:
@@ -516,23 +529,27 @@ class UnitreeG1(Robot):
         return obs
 
     def send_action(self, action: RobotAction) -> RobotAction:
-        action_to_publish = self._ease_in(action)
+        # One hold from reading the ease-in to committing it: a reset() in between would be overwritten.
+        with self._control_lock:
+            action_to_publish, ease_in_from, ease_in_start = self._ease_in(action)
 
-        tau: np.ndarray | None = None
-        if self.config.gravity_compensation and self.arm_ik is not None:
-            tau = np.zeros(NUM_MOTORS, dtype=np.float32)
-            action_np = np.array(
-                [
-                    action_to_publish.get(f"{joint.name}.q", self.msg.motor_cmd[joint.value].q)
-                    for joint in self.arm_index
-                ],
-                dtype=np.float32,
-            )
-            arm_tau = self.arm_ik.solve_tau(action_np)
-            for local_idx, joint in enumerate(self.arm_index):
-                tau[joint.value] = arm_tau[local_idx]
+            tau: np.ndarray | None = None
+            if self.config.gravity_compensation and self.arm_ik is not None:
+                tau = np.zeros(NUM_MOTORS, dtype=np.float32)
+                action_np = np.array(
+                    [
+                        action_to_publish.get(f"{joint.name}.q", self.msg.motor_cmd[joint.value].q)
+                        for joint in self.arm_index
+                    ],
+                    dtype=np.float32,
+                )
+                arm_tau = self.arm_ik.solve_tau(action_np)
+                for local_idx, joint in enumerate(self.arm_index):
+                    tau[joint.value] = arm_tau[local_idx]
 
-        self.publish_lowcmd(action_to_publish, tau=tau)
+            self.publish_lowcmd(action_to_publish, tau=tau)
+            # A failed command must not start, advance or end the ease-in.
+            self._ease_in_from, self._ease_in_start = ease_in_from, ease_in_start
         return {**action, **action_to_publish}
 
     @property
@@ -612,27 +629,29 @@ class UnitreeG1(Robot):
             self._ease_in_from = {}
             self._ease_in_start = None
 
-    def _ease_in(self, action: RobotAction) -> RobotAction:
-        """Blend joint targets from the last commanded pose."""
+    def _ease_in(self, action: RobotAction) -> tuple[RobotAction, dict[str, float] | None, float | None]:
+        """Blend joint targets from the last commanded pose.
+
+        Also returns the ease-in origins and start time to keep once the command is written.
+        """
         if self._ease_in_from is None:
-            return action
+            return action, None, None
 
         now = time.monotonic()
-        if self._ease_in_start is None:
-            # Start on the first action to exclude homing time.
-            self._ease_in_start = now
-        alpha = (now - self._ease_in_start) / self.config.ease_in_s
+        # Start on the first action to exclude homing time.
+        started = now if self._ease_in_start is None else self._ease_in_start
+        alpha = (now - started) / self.config.ease_in_s
         if alpha >= 1.0:
-            self._ease_in_from = None
-            return action
+            return action, None, None
 
         eased = dict(action)
+        origins = self._ease_in_from.copy()
         for motor in self.joint_index:
             key = f"{motor.name}.q"
             if key in eased:
-                start = self._ease_in_from.setdefault(key, float(self.msg.motor_cmd[motor.value].q))
+                start = origins.setdefault(key, float(self.msg.motor_cmd[motor.value].q))
                 eased[key] = (1.0 - alpha) * start + alpha * float(eased[key])
-        return eased
+        return eased, origins, started
 
 
 if TYPE_CHECKING:
