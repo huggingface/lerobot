@@ -729,6 +729,23 @@ class TestCommandTimeout:
         assert controller.wait_steps() == {"remote.lx": 0.25}
         assert "stop" not in driver.kinds()
 
+    def test_action_expiring_during_validation_is_rejected(
+        self, clocked: Callable[[Controller], ControlledRobot], clock: FakeClock
+    ) -> None:
+        controller = JoystickController()
+        controller.feedback_timeout_s = 5.0
+        robot = clocked(controller)
+
+        class SlowScalar(float):
+            def __float__(self) -> float:
+                clock.advance(controller.command_timeout_s)
+                return super().__float__()
+
+        with pytest.raises(TimeoutError, match="Action expired"):
+            robot.send_action({"remote.lx": SlowScalar(0.9)})
+        assert controller.wait_steps() == {}
+        assert robot.send_action({"remote.lx": 0.3}) == {"remote.lx": 0.3}
+
     def test_lock_wait_does_not_extend_axis_deadlines(
         self, clocked: Callable[[Controller], ControlledRobot], clock: FakeClock
     ) -> None:

@@ -637,9 +637,10 @@ class ControlledRobot(Robot):
         if not self._sending.acquire(timeout=min(self.controller.command_timeout_s, threading.TIMEOUT_MAX)):
             raise TimeoutError("Action expired while waiting for a previous action. Send a new action.")
         try:
+            # Converting device scalars can block. Validate before taking the motor lock.
+            command, direct = self._split(action)
             with self.robot.control_lock:
                 self._check_action_window(generation, expiry)
-                command, direct = self._split(action)
                 if not direct:
                     self._buffer_command(command, expiry)
                     return command
