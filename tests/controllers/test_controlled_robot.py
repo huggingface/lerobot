@@ -844,17 +844,19 @@ class TestFeedbackTimeout:
         assert isinstance(err.value.__cause__, TimeoutError)
         assert "0.600 s old" in str(err.value.__cause__)
 
+    @pytest.mark.parametrize("elapsed_s", [0.5, 1.1], ids=["feedback-deadline", "both-expired"])
     def test_step_is_not_published_from_feedback_that_aged_while_it_computed(
-        self, clocked: Any, clock: FakeClock
+        self, clocked: Any, clock: FakeClock, elapsed_s: float
     ) -> None:
         controller = JoystickController()
         robot = clocked(controller)
         driver = robot.robot
-        driver.wait_for("targets")
+        robot.send_action({"remote.lx": 0.5})
+        assert controller.wait_steps() == {"remote.lx": 0.5}
         controller.pause()
         published = len(driver.packets)
 
-        clock.advance(0.6)
+        clock.advance(elapsed_s)
         controller.gate.set()
         driver.wait_until("stop")
         wait_for_controller_threads_to_exit()

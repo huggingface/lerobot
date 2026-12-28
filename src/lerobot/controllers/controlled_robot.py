@@ -403,8 +403,9 @@ class ControlledRobot(Robot):
         return dict(self._command), min(self._command_expiry.values(), default=math.inf)
 
     def _check_feedback(self, received_at: float) -> None:
-        age = self._clock() - received_at
-        if age > self.controller.feedback_timeout_s:
+        now = self._clock()
+        if now >= received_at + self.controller.feedback_timeout_s:
+            age = now - received_at
             raise TimeoutError(
                 f"Robot feedback is {age:.3f} s old, past the {self.controller.feedback_timeout_s} s "
                 f"{type(self.controller).__name__} tolerates"
@@ -542,11 +543,10 @@ class ControlledRobot(Robot):
             # The session or the driver's connection may have changed during inference.
             if generation != self._generation or not self._driver_ready():
                 return False
-            # Time passed as well. Both ages are checked again here, so they hold however long the
-            # step took: a stalled controller cannot publish on an expired command or a stale state.
+            # Stale feedback fails the session even when the command has also expired.
+            self._check_feedback(state.received_at)
             if self._clock() >= expires_at:
                 return False
-            self._check_feedback(state.received_at)
             self.robot.write_joint_targets(targets, kp=kp, kd=kd)
             # Only a published step enters the controller's history and its reported state.
             step.accept()
