@@ -52,6 +52,18 @@ policy.type=pi05
 
 ## Training
 
+### Choosing a LIBERO checkpoint
+
+For the [published results](./libero#reproducing-published-results), the LeRobot team fine-tuned
+a checkpoint that Physical Intelligence had already trained on LIBERO.
+The general-purpose [`lerobot/pi05_base`](https://huggingface.co/lerobot/pi05_base) is a different starting point.
+
+| Checkpoint                                                                                        | How it relates to LIBERO                                                                                                                                                                                                                            |
+| ------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`lerobot/pi05_libero_base`](https://huggingface.co/lerobot/pi05_libero_base)                     | To fine-tune the LIBERO starting checkpoint, use `--policy.type=pi05` and `--policy.pretrained_path=lerobot/pi05_libero_base` as in the quickstart below.                                                                                           |
+| [`lerobot/pi05_libero_finetuned_v044`](https://huggingface.co/lerobot/pi05_libero_finetuned_v044) | Evaluate the published model with `lerobot-eval` and `--policy.path=lerobot/pi05_libero_finetuned_v044`. Its [training configuration](https://huggingface.co/lerobot/pi05_libero_finetuned_v044/blob/main/train_config.json) specifies 6,000 steps. |
+| [`lerobot/pi05-libero`](https://huggingface.co/lerobot/pi05-libero)                               | Its [training configuration](https://huggingface.co/lerobot/pi05-libero/blob/main/train_config.json) lists `lerobot/pi05_libero_finetuned` as the starting checkpoint and specifies 20,000 steps.                                                   |
+
 ### Quickstart on LIBERO
 
 Finetune the LIBERO base model on [lerobot/libero](https://huggingface.co/datasets/lerobot/libero), a ~1.9 GB video-encoded copy of the demonstrations behind the [results below](#libero-benchmark-results).
