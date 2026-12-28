@@ -280,7 +280,7 @@ from lerobot.datasets import (
     remove_feature,
     split_dataset,
 )
-from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.utils.constants import HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE
 from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.utils import init_logging
 
@@ -676,6 +676,9 @@ def handle_modify_tasks(cfg: EditDatasetConfig) -> None:
 
     repo_id = _require_repo_id(cfg)
     dataset = _load_dataset(repo_id, cfg.root, cfg.subfolder)
+    if cfg.subfolder is not None and dataset.root.resolve().is_relative_to(HF_LEROBOT_HUB_CACHE.resolve()):
+        # The datasets of a repository share their identical files there.
+        raise ValueError(f"modify_tasks cannot edit the Hub cache: download {repo_id} and pass its --root.")
     logging.warning(f"Modifying dataset in-place at {dataset.root}. Original data will be overwritten.")
 
     # Convert episode_tasks keys from string to int if needed (CLI passes strings)
@@ -795,10 +798,9 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
         logging.warning(
             f"Overwriting dataset stats in-place at {input_root}. The original stats will be lost."
         )
-        # Open it with the output repo_id and subfolder: they decide where push_to_hub uploads.
-        dataset = LeRobotDataset(
-            cfg.new_repo_id or repo_id, root=output_repo_root, subfolder=cfg.new_subfolder
-        )
+        dataset = LeRobotDataset(repo_id, root=input_repo_root, subfolder=cfg.subfolder)
+        # Missing files come from the input repository, but push_to_hub uploads to the output one.
+        dataset.repo_id, dataset.meta.subfolder = cfg.new_repo_id or repo_id, cfg.new_subfolder
     else:
         if cfg.new_subfolder is not None:
             _check_copy_target(input_root, output_root)
@@ -863,10 +865,9 @@ def handle_reencode_videos(cfg: EditDatasetConfig) -> None:
         logging.warning(
             f"Overwriting dataset videos in-place at {input_root}. The original videos will be lost."
         )
-        # Open it with the output repo_id and subfolder: they decide where push_to_hub uploads.
-        dataset = LeRobotDataset(
-            cfg.new_repo_id or repo_id, root=output_repo_root, subfolder=cfg.new_subfolder
-        )
+        dataset = LeRobotDataset(repo_id, root=input_repo_root, subfolder=cfg.subfolder)
+        # Missing files come from the input repository, but push_to_hub uploads to the output one.
+        dataset.repo_id, dataset.meta.subfolder = cfg.new_repo_id or repo_id, cfg.new_subfolder
     else:
         if cfg.new_subfolder is not None:
             _check_copy_target(input_root, output_root)

@@ -147,8 +147,21 @@ def test_in_place_edit_only_touches_the_subfolder(repo_root, monkeypatch):
             "--operation.type=modify_tasks",
             "--operation.new_task=pick",
         )
+    # It also refuses the Hub cache, where the datasets of a repository share their identical files.
+    monkeypatch.setattr("lerobot.scripts.lerobot_edit_dataset.HF_LEROBOT_HUB_CACHE", repo_root)
+    with pytest.raises(ValueError, match="Hub cache"):
+        _edit(*source, f"--repo_id={REPO_ID}", "--operation.type=modify_tasks", "--operation.new_task=pick")
     assert _files(repo_root) == edited
 
+    # Missing files come from the input repository.
+    hub_data = (repo_root / "sim/data").rename(repo_root.parent / "hub_data")
+
+    def download(repo_id, **kwargs):
+        assert repo_id == REPO_ID
+        hub_data.rename(repo_root / "sim/data")
+
+    monkeypatch.setattr("lerobot.datasets.dataset_metadata.get_safe_version", lambda *args: "v3.0")
+    monkeypatch.setattr("lerobot.datasets.lerobot_dataset.snapshot_download", download)
     # The upload follows the output location, even when the source names the same folder differently.
     hub_api = MagicMock()
     monkeypatch.setattr("lerobot.datasets.lerobot_dataset.HfApi", lambda: hub_api)
