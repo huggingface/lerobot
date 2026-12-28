@@ -99,11 +99,25 @@ def test_the_prefix_ids_carry_the_prompt_and_its_mask():
     # not reachable even if the prompt format drifts and the identity parse stops matching.
     tokens = torch.tensor([[5, 6, 0]])
     mask = torch.tensor([[True, True, False]])
+    img_masks = torch.tensor([[True, False]])
 
-    ids = PI05KVReuseAdapter._prefix_ids(tokens, mask)  # noqa: SLF001
+    ids = PI05KVReuseAdapter._prefix_ids(tokens, mask, img_masks)  # noqa: SLF001
 
     assert ids.dtype == torch.int64
-    assert ids.tolist() == [[5, 6, 0, 1, 1, 0]]
+    assert ids.tolist() == [[5, 6, 0, 1, 1, 0, 1, 0]]
+
+
+def test_a_camera_presence_mask_flip_changes_the_prefix_ids():
+    # The pad masks shape the prefix attention and positions. A camera that drops out while its
+    # pixels happen to stay byte-identical (an all-black frame replaced by the all-black padding)
+    # must therefore rebuild the prefix rather than replay it.
+    tokens = torch.tensor([[5, 6, 0]])
+    mask = torch.tensor([[True, True, False]])
+
+    present = PI05KVReuseAdapter._prefix_ids(tokens, mask, torch.tensor([[True, True]]))  # noqa: SLF001
+    dropped = PI05KVReuseAdapter._prefix_ids(tokens, mask, torch.tensor([[True, False]]))  # noqa: SLF001
+
+    assert not torch.equal(present, dropped)
 
 
 @pytest.mark.parametrize("task", [None, "pick up the cube", ["pick up the cube", "open the drawer"]])

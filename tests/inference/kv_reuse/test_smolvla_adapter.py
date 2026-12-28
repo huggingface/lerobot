@@ -101,10 +101,24 @@ def test_the_prefix_ids_carry_the_prompt_its_mask_and_the_state():
     tokens = torch.tensor([[5, 6, 0]])
     mask = torch.tensor([[True, True, False]])
     state = torch.tensor([[0.25, -1.5]])
+    img_masks = torch.tensor([[True, False]])
 
-    ids = SmolVLAKVReuseAdapter._prefix_ids(tokens, mask, state)  # noqa: SLF001
+    ids = SmolVLAKVReuseAdapter._prefix_ids(tokens, mask, state, img_masks)  # noqa: SLF001
 
-    assert ids.tolist() == [[5.0, 6.0, 0.0, 1.0, 1.0, 0.0, 0.25, -1.5]]
+    assert ids.tolist() == [[5.0, 6.0, 0.0, 1.0, 1.0, 0.0, 0.25, -1.5, 1.0, 0.0]]
+
+
+def test_a_camera_presence_mask_flip_changes_the_prefix_ids():
+    # The pad masks shape the prefix attention and positions, so a camera that drops out while its
+    # pixels stay byte-identical has to rebuild the prefix rather than replay it.
+    tokens = torch.tensor([[5]])
+    mask = torch.tensor([[True]])
+    state = torch.tensor([[0.25]])
+
+    present = SmolVLAKVReuseAdapter._prefix_ids(tokens, mask, state, torch.tensor([[True, True]]))  # noqa: SLF001
+    dropped = SmolVLAKVReuseAdapter._prefix_ids(tokens, mask, state, torch.tensor([[True, False]]))  # noqa: SLF001
+
+    assert not torch.equal(present, dropped)
 
 
 def test_the_prefix_ids_tell_apart_states_that_differ_by_one_float32_ulp():
@@ -115,8 +129,10 @@ def test_the_prefix_ids_tell_apart_states_that_differ_by_one_float32_ulp():
     state = torch.tensor([[1.0]], dtype=torch.float32)
     nudged = torch.nextafter(state, torch.tensor([[2.0]], dtype=torch.float32))
 
-    before = SmolVLAKVReuseAdapter._prefix_ids(tokens, mask, state)  # noqa: SLF001
-    after = SmolVLAKVReuseAdapter._prefix_ids(tokens, mask, nudged)  # noqa: SLF001
+    img_masks = torch.tensor([[True]])
+
+    before = SmolVLAKVReuseAdapter._prefix_ids(tokens, mask, state, img_masks)  # noqa: SLF001
+    after = SmolVLAKVReuseAdapter._prefix_ids(tokens, mask, nudged, img_masks)  # noqa: SLF001
 
     assert not torch.equal(before, after)
 

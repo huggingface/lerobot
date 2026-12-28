@@ -353,6 +353,12 @@ class KVReusePolicy:
         self.stats.calls += 1
         self._since_full += 1
 
+        if getattr(self.policy, "training", False):
+            # The policy's own ``predict_action_chunk`` begins with ``self.eval()``. The staged path
+            # bypasses it and has to match, or a policy built from its config rather than loaded
+            # with ``from_pretrained`` would run the stages on the training branch.
+            self.policy.eval()
+
         obs = self.adapter.to_obs(batch)
         if noise is None and self._verification_due():
             # The reference re-run in `_verify` must see the same sample as this call, or the

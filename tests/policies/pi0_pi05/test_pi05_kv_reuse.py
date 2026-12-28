@@ -163,6 +163,39 @@ def test_exact_reuse_is_bit_identical_to_the_unwrapped_policy(policy):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
+def test_a_camera_that_drops_out_with_identical_pixels_rebuilds_the_prefix(policy):
+    # `_preprocess_images` pads an absent camera with the same -1 constant an all-black frame
+    # normalises to, so the pixels stay byte-identical while the pad mask flips. The mask shapes the
+    # prefix attention and positions, so replaying the prefix would serve the wrong actions.
+    noise = _noise()
+    present = _batch()
+    present[WRIST] = torch.zeros_like(present[WRIST])
+    dropped = _batch()
+    del dropped[WRIST]  # the last camera, so the pinned order is unchanged
+    expected = policy.predict_action_chunk(dropped, noise=noise)
+
+    wrapped = KVReusePolicy(policy, KVReuseConfig(reuse_mode="exact", refresh_every=0))
+    wrapped.predict_action_chunk(present, noise=noise)
+    actual = wrapped.predict_action_chunk(dropped, noise=noise)
+
+    assert wrapped.last_level is ReuseLevel.L1  # the pixels are reusable, the prefix is not
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_the_staged_path_runs_in_eval_mode_even_when_handed_a_training_mode_policy(policy):
+    # `PI05Policy.predict_action_chunk` starts with `self.eval()`; the staged path has to match.
+    noise = _noise()
+    expected = policy.predict_action_chunk(_batch(), noise=noise)
+    policy.train()
+    try:
+        wrapped = KVReusePolicy(policy, KVReuseConfig(reuse_mode="exact", refresh_every=0))
+        actual = wrapped.predict_action_chunk(_batch(), noise=noise)
+        assert policy.training is False
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        policy.eval()
+
+
 def test_verification_confirms_exactness_against_the_policy_itself(policy):
     # The same claim, measured the way a user would measure it on their own camera.
     wrapped = KVReusePolicy(policy, KVReuseConfig(reuse_mode="exact", refresh_every=0, verify_every=1))

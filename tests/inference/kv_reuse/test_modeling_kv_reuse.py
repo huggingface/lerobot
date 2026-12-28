@@ -394,6 +394,18 @@ def test_moving_the_policy_returns_the_wrapper_rather_than_the_wrapped_module(ma
     assert wrapped.policy.training is True
 
 
+def test_the_staged_path_puts_the_policy_in_eval_mode_like_its_own_entry_point(make_wrapped, batch_factory):
+    # `PI05Policy.predict_action_chunk` and `SmolVLAPolicy.predict_action_chunk` both begin with
+    # `self.eval()`. The staged path bypasses them, so it has to do the same, or a policy built from
+    # its config rather than `from_pretrained` runs the staged stages on the training branch.
+    wrapped = make_wrapped()
+    assert wrapped.policy.training is True
+
+    wrapped.predict_action_chunk(batch_factory())
+
+    assert wrapped.policy.training is False
+
+
 # --- the adapter registry -----------------------------------------------------------------------
 
 

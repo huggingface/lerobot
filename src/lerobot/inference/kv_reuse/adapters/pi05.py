@@ -179,9 +179,10 @@ class PI05KVReuseAdapter:
 
         tokens = batch[OBS_LANGUAGE_TOKENS]
         language_mask = batch[OBS_LANGUAGE_ATTENTION_MASK]
+        presence = torch.cat([mask.reshape(mask.shape[0], -1) for mask in img_masks], dim=1)
         return Observation(
             images=dict(zip(order, images, strict=True)),
-            prefix_ids=self._prefix_ids(tokens, language_mask),
+            prefix_ids=self._prefix_ids(tokens, language_mask, presence),
             task_ids=self._task_ids(batch, tokens.shape[0]),
             raw=batch,
             meta={
@@ -372,23 +373,30 @@ class PI05KVReuseAdapter:
         return list(self._order)
 
     @staticmethod
-    def _prefix_ids(tokens: Tensor, language_mask: Tensor) -> Tensor:
+    def _prefix_ids(tokens: Tensor, language_mask: Tensor, img_masks: Tensor) -> Tensor:
         """Return the exactly comparable non-image prefix inputs.
 
         For pi0.5 that is the language tokens *and* their mask, because the discretised state is
         inside the prompt string. It is therefore a superset signal — a task-text change lands
-        here too — which is what lets [`_task_ids`] stay a cheap string compare.
+        here too — which is what lets [`_task_ids`] stay a cheap string compare. The camera
+        presence masks belong here as well: they shape the prefix attention and positions, and a
+        camera can drop out while its pixels stay byte-identical (an all-black frame is the same
+        ``-1`` constant the padding uses), so the frame check alone would not notice.
 
         Args:
             tokens (`Tensor`):
                 Language token ids, ``(B, num_tokens)``.
             language_mask (`Tensor`):
                 Their attention mask, ``(B, num_tokens)``.
+            img_masks (`Tensor`):
+                Camera presence masks, ``(B, num_cameras)``, in prefix order.
 
         Returns:
-            `Tensor`: One integer tensor, ``(B, 2 * num_tokens)``.
+            `Tensor`: One integer tensor, ``(B, 2 * num_tokens + num_cameras)``.
         """
-        return torch.cat([tokens.to(torch.int64), language_mask.to(torch.int64)], dim=1)
+        return torch.cat(
+            [tokens.to(torch.int64), language_mask.to(torch.int64), img_masks.to(torch.int64)], dim=1
+        )
 
     @staticmethod
     def _task_ids(batch: dict, batch_size: int) -> tuple[str, ...]:

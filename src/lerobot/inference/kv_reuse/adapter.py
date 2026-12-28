@@ -66,7 +66,9 @@ class Observation:
             ``L1`` path. For pi0.5 this is the language token ids and their mask, because the discretised
             state is formatted into the prompt string; that makes it a superset signal, since a task-text
             change lands here too. For SmolVLA it is the tokens, their mask and the float state, which has a
-            prefix token of its own.
+            prefix token of its own. Both also carry the per-camera presence masks: they shape the prefix
+            attention and positions, and a camera can drop out while its pixels stay byte-identical, which the
+            frame check alone would not notice.
         task_ids (`tuple[str, ...]`):
             Task identity per batch element. A change is treated as an episode-level event and forces a full
             recompute. Plain strings, compared with ``==``.

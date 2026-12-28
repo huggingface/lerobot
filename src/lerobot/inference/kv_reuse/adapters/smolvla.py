@@ -187,9 +187,10 @@ class SmolVLAKVReuseAdapter:
 
         tokens = batch[OBS_LANGUAGE_TOKENS]
         language_mask = batch[OBS_LANGUAGE_ATTENTION_MASK]
+        presence = torch.cat([mask.reshape(mask.shape[0], -1) for mask in img_masks], dim=1)
         return Observation(
             images=dict(zip(order, images, strict=True)),
-            prefix_ids=self._prefix_ids(tokens, language_mask, state),
+            prefix_ids=self._prefix_ids(tokens, language_mask, state, presence),
             task_ids=self._task_ids(batch, tokens.shape[0]),
             raw=batch,
             meta={
@@ -370,13 +371,15 @@ class SmolVLAKVReuseAdapter:
         return list(self._order)
 
     @staticmethod
-    def _prefix_ids(tokens: Tensor, language_mask: Tensor, state: Tensor) -> Tensor:
+    def _prefix_ids(tokens: Tensor, language_mask: Tensor, state: Tensor, img_masks: Tensor) -> Tensor:
         """Return the exactly comparable non-image prefix inputs.
 
-        For SmolVLA that is the language tokens, their mask, and the state, because the state is
-        projected to a prefix token of its own. Carried as float64 so that integer ids and a
-        float32 state share one tensor without either being rounded: the comparison is exact
-        equality, and a state rounded on the way in could reuse a prefix built for another one.
+        For SmolVLA that is the language tokens, their mask, the state, because the state is
+        projected to a prefix token of its own, and the camera presence masks, which shape the
+        prefix attention and positions and can flip (``<camera>_padding_mask``) while the pixels
+        stay byte-identical. Carried as float64 so that integer ids and a float32 state share one
+        tensor without either being rounded: the comparison is exact equality, and a state rounded
+        on the way in could reuse a prefix built for another one.
 
         Args:
             tokens (`Tensor`):
@@ -385,12 +388,20 @@ class SmolVLAKVReuseAdapter:
                 Their attention mask, ``(B, num_tokens)``.
             state (`Tensor`):
                 The padded state, ``(B, max_state_dim)``.
+            img_masks (`Tensor`):
+                Camera presence masks, ``(B, num_cameras)``, in prefix order.
 
         Returns:
-            `Tensor`: One float64 tensor, ``(B, 2 * num_tokens + max_state_dim)``.
+            `Tensor`: One float64 tensor, ``(B, 2 * num_tokens + max_state_dim + num_cameras)``.
         """
         return torch.cat(
-            [tokens.to(torch.float64), language_mask.to(torch.float64), state.to(torch.float64)], dim=1
+            [
+                tokens.to(torch.float64),
+                language_mask.to(torch.float64),
+                state.to(torch.float64),
+                img_masks.to(torch.float64),
+            ],
+            dim=1,
         )
 
     @staticmethod
