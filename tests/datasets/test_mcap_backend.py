@@ -19,6 +19,7 @@ items as over the default parquet/mp4 layout, through the same public class."""
 import io
 import json
 import pickle
+import sys
 from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
@@ -1658,3 +1659,45 @@ def test_materialize_workers_and_file_rollover_give_same_frames(gop_ingest_root,
     assert len(list((split.root / "data").rglob("*.parquet"))) == len(GOP_EPISODE_FRAMES)
     for idx in range(len(baseline)):
         assert_items_equal(split[idx], baseline[idx])
+
+
+def test_ingest_rejects_episodes_with_different_camera_resolutions(tmp_path, monkeypatch):
+    """A feature has one shape: an episode recorded at another resolution (e.g. a different
+    rig) must be rejected at ingest, not stored as frames that don't match the feature."""
+    paths = []
+    for ep_idx, size in enumerate((GOP_FRAME_SIZE, GOP_FRAME_SIZE // 2)):
+        monkeypatch.setattr(sys.modules[__name__], "GOP_FRAME_SIZE", size)
+        packets, _ = _encode_gop_h264(GOP_SIZE * 2, GOP_FPS, GOP_SIZE, seed=ep_idx)
+        paths.append(tmp_path / f"ep_{ep_idx}.mcap")
+        _write_raw_gop_mcap(paths[-1], packets, GOP_FPS)
+
+    with pytest.raises(ValueError, match="same resolution"):
+        ingest_mcap_episodes(
+            mcap_paths=paths,
+            channels=[ChannelSpec(key=GOP_VIDEO_KEY, topic=GOP_TOPIC, kind="video", codec="h264")],
+            dst_root=tmp_path / "mixed",
+            fps=GOP_FPS,
+            tasks="mixed resolutions",
+        )
+
+
+def test_mcap_reader_defaults_to_pyav_and_honors_an_explicit_backend(gop_ingest_root):
+    dst_root, _ = gop_ingest_root
+    assert LeRobotDataset("gop/mcap", root=dst_root).reader._video_backend == "pyav"
+    explicit = LeRobotDataset("gop/mcap", root=dst_root, video_backend="torchcodec")
+    assert explicit.reader._video_backend == "torchcodec"
+
+
+def test_memory_limit_honors_container_cgroup_limit(tmp_path, monkeypatch):
+    """Inside a container, os.sysconf reports the host's RAM: a lower cgroup limit wins,
+    and an unlimited ("max") one is ignored."""
+    import lerobot.datasets.mcap_backend as mcap_backend
+
+    unlimited, limited = tmp_path / "memory.max", tmp_path / "memory.limit_in_bytes"
+    unlimited.write_text("max\n")
+    limited.write_text(f"{1 << 30}\n")
+    monkeypatch.setattr(mcap_backend, "_CGROUP_MEMORY_LIMIT_FILES", (unlimited, tmp_path / "missing"))
+    host = mcap_backend._physical_memory_bytes()
+    assert host is not None and host > 1 << 30
+    monkeypatch.setattr(mcap_backend, "_CGROUP_MEMORY_LIMIT_FILES", (unlimited, limited))
+    assert mcap_backend._physical_memory_bytes() == 1 << 30

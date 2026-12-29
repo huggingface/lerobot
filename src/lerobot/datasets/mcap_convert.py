@@ -37,6 +37,7 @@ import base64
 import io
 import itertools
 import multiprocessing
+import os
 import shutil
 import tempfile
 from collections.abc import Iterator, Mapping
@@ -385,6 +386,22 @@ def ingest_mcap_episodes(
         access.close()
 
 
+def _check_episode_frame_shape(
+    feature_shape: tuple[int, ...], frame_shape: tuple[int, ...], c: ChannelSpec, ep_idx: int, src_path: Path
+) -> None:
+    """A dataset feature has one shape: reject an episode whose camera was recorded at
+    another resolution (e.g. episodes from different rigs) instead of storing frames
+    that don't match it."""
+    if tuple(feature_shape) != frame_shape:
+        origin = "its ChannelSpec" if c.shape else "the first episode"
+        raise ValueError(
+            f"Episode {ep_idx} ({src_path}): channel '{c.key}' (topic '{c.topic}') has frames of shape "
+            f"{frame_shape}, but the '{c.key}' feature has shape {tuple(feature_shape)} (from {origin}). "
+            "Every episode of a channel must be recorded at the same resolution: ingest episodes with "
+            "different camera resolutions into separate datasets."
+        )
+
+
 def _ingest_mcap_episodes(
     mcap_paths: list[Path],
     channels: list[ChannelSpec],
@@ -490,6 +507,12 @@ def _ingest_mcap_episodes(
                         "names": ["channels", "height", "width"],
                         "video_codec": c.codec,
                     }
+                _check_episode_frame_shape(features[c.key]["shape"], tuple(ep_shape), c, ep_idx, src_path)
+            elif c.kind == "video":
+                first = access.first_message(src_path, c.topic)
+                if first is not None:
+                    shape = load_image_as_numpy(first, dtype=np.uint8, is_depth=False).shape
+                    _check_episode_frame_shape(features[c.key]["shape"], tuple(shape), c, ep_idx, src_path)
 
         missing = [c.key for c in channels if len(time_index[c.topic]) == 0]
         if missing:
@@ -572,6 +595,7 @@ def materialize_mcap_dataset(
     tolerance_s: float = 1e-4,
     rgb_encoder: RGBEncoderConfig | None = None,
     num_workers: int = 1,
+    encoder_threads: int | None = None,
 ) -> LeRobotDataset:
     """Materialize an mcap-format LeRobotDataset into the default parquet/mp4 format.
 
@@ -591,6 +615,10 @@ def materialize_mcap_dataset(
     Cameras of an episode encode concurrently; ``num_workers > 1`` also converts
     episodes in parallel worker processes. ``rgb_encoder`` defaults to
     :func:`~lerobot.configs.video.rgb_encoder_defaults`, as for recorded datasets.
+    ``encoder_threads`` is each encoder's thread count; by default the CPU cores are
+    split between the ``num_workers x cameras`` encoders running at once (an encoder
+    left to size itself to the whole machine oversubscribes it, and SVT-AV1 can fail
+    to allocate its buffers).
 
     ``use_videos=False`` (images stored in parquet) goes through the regular
     ``add_frame``/``save_episode`` writer instead, reading ``batch_size`` frames at a
@@ -608,6 +636,9 @@ def materialize_mcap_dataset(
     reader = _open_mcap_reader(src_root, repo_id, tolerance_s)
     meta = reader.meta
     encoder = rgb_encoder if rgb_encoder is not None else rgb_encoder_defaults()
+    if encoder_threads is None:
+        concurrent_encoders = max(num_workers, 1) * max(len(reader._video_keys), 1)
+        encoder_threads = max(1, (os.cpu_count() or 1) // concurrent_encoders)
     features = {
         key: {field: ft[field] for field in _DEFAULT_FORMAT_FEATURE_FIELDS if field in ft}
         for key, ft in meta.features.items()
@@ -625,7 +656,7 @@ def materialize_mcap_dataset(
     try:
         writer = _DefaultFormatWriter(dst_meta, encoder)
         for episode in _materialized_episodes(
-            reader, src_root, repo_id, tolerance_s, tmp_dir, encoder, num_workers
+            reader, src_root, repo_id, tolerance_s, tmp_dir, encoder, encoder_threads, num_workers
         ):
             writer.add_episode(episode)
         writer.finish()
@@ -666,6 +697,7 @@ def _materialized_episodes(
     tolerance_s: float,
     tmp_dir: Path,
     encoder: RGBEncoderConfig,
+    encoder_threads: int,
     num_workers: int,
 ) -> Iterator[_MaterializedEpisode]:
     """Every episode, in order: in this process, or in ``num_workers`` spawned processes
@@ -673,7 +705,7 @@ def _materialized_episodes(
     episode_indices = range(reader.meta.total_episodes)
     if num_workers <= 1:
         for ep_idx in episode_indices:
-            yield _materialize_episode(reader, ep_idx, tmp_dir, encoder)
+            yield _materialize_episode(reader, ep_idx, tmp_dir, encoder, encoder_threads)
         return
     with ProcessPoolExecutor(
         max_workers=num_workers,
@@ -686,6 +718,7 @@ def _materialized_episodes(
             episode_indices,
             itertools.repeat(tmp_dir),
             itertools.repeat(encoder),
+            itertools.repeat(encoder_threads),
         )
 
 
@@ -698,14 +731,14 @@ def _init_materialize_worker(src_root: Path, repo_id: str, tolerance_s: float) -
 
 
 def _materialize_episode_in_worker(
-    ep_idx: int, tmp_dir: Path, encoder: RGBEncoderConfig
+    ep_idx: int, tmp_dir: Path, encoder: RGBEncoderConfig, encoder_threads: int
 ) -> _MaterializedEpisode:
     assert _WORKER_READER is not None, "_init_materialize_worker must run first"
-    return _materialize_episode(_WORKER_READER, ep_idx, tmp_dir, encoder)
+    return _materialize_episode(_WORKER_READER, ep_idx, tmp_dir, encoder, encoder_threads)
 
 
 def _materialize_episode(
-    reader: McapDatasetReader, ep_idx: int, tmp_dir: Path, encoder: RGBEncoderConfig
+    reader: McapDatasetReader, ep_idx: int, tmp_dir: Path, encoder: RGBEncoderConfig, encoder_threads: int
 ) -> _MaterializedEpisode:
     start, end = reader._episode_bounds(ep_idx)
     grid: np.ndarray = np.arange(start, end, dtype=np.int64)
@@ -731,6 +764,7 @@ def _materialize_episode(
                 fetched.get(key, {}),
                 out_path,
                 encoder,
+                encoder_threads,
             )
             for key, out_path in video_paths.items()
         }
@@ -757,6 +791,7 @@ def _encode_episode_camera(
     fetched: dict[int, bytes],
     out_path: Path,
     encoder: RGBEncoderConfig,
+    encoder_threads: int,
 ) -> dict[str, np.ndarray]:
     """Encode one camera's episode at one frame per grid slot (``slot_ns[i]`` is the
     matched message for slot ``i``); returns its :func:`compute_episode_stats`-style
@@ -764,6 +799,7 @@ def _encode_episode_camera(
     the first slot's frame."""
     fps = reader.meta.fps
     n = len(slot_ns)
+    expected_hw = reader.meta.features[key]["shape"][1:]
     sampled = set(sample_indices(n))
     samples: list[np.ndarray] = []
     container = av.open(str(out_path), "w", options={"movflags": "faststart"})
@@ -775,8 +811,13 @@ def _encode_episode_camera(
         nonlocal stream, next_slot
         while next_slot < n and slot_ns[next_slot] == ns:
             if stream is None:
+                if (frame.height, frame.width) != tuple(expected_hw):
+                    raise ValueError(
+                        f"Episode {ep_idx}, '{key}': frames are {frame.height}x{frame.width}, but the "
+                        f"feature's shape is {tuple(reader.meta.features[key]['shape'])}."
+                    )
                 stream = container.add_stream(
-                    encoder.vcodec, fps, options=encoder.get_codec_options(None, as_strings=True)
+                    encoder.vcodec, fps, options=encoder.get_codec_options(encoder_threads, as_strings=True)
                 )
                 stream.pix_fmt = encoder.pix_fmt
                 stream.width, stream.height = frame.width, frame.height

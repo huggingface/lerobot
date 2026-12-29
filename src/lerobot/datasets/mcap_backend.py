@@ -47,6 +47,7 @@ public entry point is ``LeRobotDataset`` (see :mod:`lerobot.datasets.storage`).
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import os
 from collections import OrderedDict, defaultdict
@@ -64,7 +65,6 @@ from lerobot.configs.video import DEFAULT_DEPTH_UNIT
 from lerobot.utils.import_utils import (
     _mcap_available,
     _mcap_protobuf_available,
-    get_safe_default_video_backend,
     require_package,
 )
 
@@ -235,12 +235,25 @@ _GOP_FRAME_CACHE_CEILING_BYTES = 24 << 30  # 24GB/worker
 _GOP_FRAME_CACHE_RAM_FRACTION = 0.25
 
 
+_CGROUP_MEMORY_LIMIT_FILES = (
+    Path("/sys/fs/cgroup/memory.max"),  # cgroup v2
+    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),  # cgroup v1
+)
+
+
 def _physical_memory_bytes() -> int | None:
-    """Total physical RAM, or ``None`` where ``os.sysconf`` can't tell (e.g. Windows)."""
-    try:
-        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    except (AttributeError, ValueError, OSError):
-        return None
+    """Memory this process may use: physical RAM, or the container's cgroup memory limit
+    when lower (``os.sysconf`` reports the host's RAM inside Docker/Kubernetes). ``None``
+    where neither can be read (e.g. Windows)."""
+    limits = []
+    with contextlib.suppress(AttributeError, ValueError, OSError):
+        limits.append(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    for path in _CGROUP_MEMORY_LIMIT_FILES:
+        try:
+            limits.append(int(path.read_text().strip()))  # "max" (no limit) fails int()
+        except (OSError, ValueError):
+            continue
+    return min(limits) if limits else None
 
 
 def _dataloader_num_workers() -> int:
@@ -334,13 +347,14 @@ class McapDatasetReader(BaseDatasetReader):
         depth_output_unit: Accepted for constructor-contract uniformity; unused
             (depth features are not supported in v1).
         token: Accepted for constructor-contract uniformity; unused (local-disk only, v1).
-        video_backend: GOP-encoded video decode backend, ``"pyav"`` or ``"torchcodec"``.
-            Defaults to whatever :func:`get_safe_default_video_backend` picks (torchcodec
-            when usable on this platform, otherwise pyav), the same default the default
-            format's own reader uses. Both backends decode through the identical muxed,
-            SEI-stripped in-memory container (see ``mux_and_decode_by_position`` /
-            ``mux_and_decode_by_position_torchcodec``) and recover the same frame content;
-            this only picks which library actually runs the decode.
+        video_backend: GOP-encoded video decode backend, ``"pyav"`` (the default) or
+            ``"torchcodec"``. Both decode through the identical muxed, SEI-stripped
+            in-memory container (see ``mux_and_decode_by_position`` /
+            ``mux_and_decode_by_position_torchcodec``) and recover the same frame content.
+            pyav is the default, unlike the default format's reader: a decode window runs
+            from the preceding keyframe, and pyav's frames are cached as decoded and
+            converted to RGB only when served, while torchcodec converts the whole window
+            (about twice slower per random read).
         decode_pool_size: Max threads used to fetch/decode messages per batch.
         gop_frame_cache_bytes: Byte budget for the per-worker decoded-GOP-frame LRU
             (see ``_GopFrameLRU``), each DataLoader worker gets its own. Left as
@@ -377,7 +391,7 @@ class McapDatasetReader(BaseDatasetReader):
         self.root = Path(root) if root is not None else meta.root
         self.tolerance_s = tolerance_s
         self.return_uint8 = return_uint8
-        self._video_backend = video_backend if video_backend else get_safe_default_video_backend()
+        self._video_backend = video_backend if video_backend else "pyav"
         if self._video_backend not in ("pyav", "torchcodec"):
             raise ValueError(f"video_backend must be 'pyav' or 'torchcodec', got {self._video_backend!r}.")
         self.set_image_transforms(image_transforms)

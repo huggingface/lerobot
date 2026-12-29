@@ -326,7 +326,8 @@ class LeRobotDataset(torch.utils.data.Dataset):
                     "through torchcodec)."
                 )
             if self.meta.storage_format == "mcap":
-                reader_kwargs["video_backend"] = self._video_backend
+                # The caller's own choice (None = the mcap reader's default, see McapDatasetReader).
+                reader_kwargs["video_backend"] = video_backend
             if features is not None:
                 if self.meta.storage_format != "mcap":
                     raise ValueError(
