@@ -229,3 +229,224 @@ def test_dataset_playback_logs_each_score_on_its_own_topic(monkeypatch):
     )
 
     assert ("/scores/robometer-4b", {"robometer.progress": 0.25}) in logged
+
+
+@pytest.fixture
+def playback(monkeypatch):
+    """Interrupt a real playback thread during the first read of the final batch."""
+    import threading
+    import time
+    from itertools import count
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    foxglove = pytest.importorskip("foxglove")
+
+    decoding = threading.Event()
+    resume = threading.Event()
+    tick_finished = threading.Event()
+    reads = []
+
+    class Dataset:
+        repo_id = "test/dataset"
+        fps = 20
+        meta = SimpleNamespace(camera_keys=["front"], depth_keys=[], features={})
+
+        def __len__(self):
+            return 5
+
+        def __getitem__(self, index):
+            reads.append(index)
+            if index == 0:
+                # A client can subscribe while the startup frame is still decoding.
+                start_server.call_args.kwargs["server_listener"].on_subscribe(None, None)
+            if index == 1 and not resume.is_set():
+                decoding.set()
+                resume.wait(timeout=5)
+            return {"frame_index": index, "front": np.zeros((8, 8, 3), dtype=np.uint8)}
+
+    start_server = Mock()
+    server = start_server.return_value
+    log_image = Mock()
+    main_thread = threading.current_thread()
+
+    monkeypatch.setattr(foxglove, "start_server", start_server)
+    monkeypatch.setattr(fv, "_log_foxglove_image", log_image)
+
+    def run(command=None, seek_time=None, *, resume_playback=False, pause_during_read=False):
+        from foxglove.websocket import PlaybackCommand
+
+        def control(command, seek_time=None):
+            listener = start_server.call_args.kwargs["server_listener"]
+            return listener.on_playback_control_request(
+                SimpleNamespace(
+                    seek_time=seek_time, playback_command=command, playback_speed=None, request_id="1"
+                )
+            )
+
+        def sleep(seconds):
+            if threading.current_thread() is not main_thread:
+                if resume.is_set():
+                    tick_finished.set()
+                return time.sleep(seconds)
+            try:
+                assert decoding.wait(timeout=5)
+                result.ack = control(command, seek_time)
+                if pause_during_read:
+                    # Simulate a long pause followed by 60 ms of playback before the next tick.
+                    clock.monotonic = lambda: 10.0
+                    control(PlaybackCommand.Play)
+                    clock.monotonic = lambda: 10.06
+            finally:
+                resume.set()
+            # Wait for the interrupted batch to exit before testing the next tick.
+            assert tick_finished.wait(timeout=5)
+            if resume_playback:
+                result.reads_while_paused = list(reads)
+                result.frames_while_paused = [c.kwargs["log_time"] for c in log_image.call_args_list]
+                control(PlaybackCommand.Play)
+            tick_finished.clear()
+            assert tick_finished.wait(timeout=5)
+            raise KeyboardInterrupt
+
+        # One tick covers the whole episode, so the interrupted batch would also announce Ended.
+        result = SimpleNamespace(reads=reads)
+        ticks = count(step=0.25)
+        clock = SimpleNamespace(monotonic=lambda: next(ticks), sleep=sleep)
+        monkeypatch.setattr(fv, "time", clock)
+        fv.serve_foxglove_dataset_playback(Dataset(), 0)
+        result.frames = [c.kwargs["log_time"] for c in log_image.call_args_list]
+        result.times = [c.args[0] for c in server.broadcast_time.call_args_list]
+        result.statuses = [c.args[0].status for c in server.broadcast_playback_state.call_args_list]
+        return result
+
+    return run
+
+
+@pytest.mark.viz
+def test_seek_during_decode_discards_stale_frames_and_end_state(playback):
+    from foxglove.websocket import PlaybackCommand, PlaybackStatus
+
+    result = playback(PlaybackCommand.Pause, seek_time=100_000_000)
+    assert result.reads == [0, 1, 2]
+    assert result.frames == result.times == [0, 100_000_000]
+    assert PlaybackStatus.Ended not in result.statuses
+
+
+@pytest.mark.viz
+def test_seek_during_final_batch_keeps_playing(playback):
+    from foxglove.websocket import PlaybackStatus
+
+    result = playback(seek_time=100_000_000)
+    assert result.ack.status == PlaybackStatus.Playing
+    assert result.ack.current_time == 100_000_000
+    assert result.frames == [0, 100_000_000, 150_000_000, 200_000_000]
+    assert result.statuses.count(PlaybackStatus.Ended) == 1
+
+
+@pytest.mark.viz
+def test_pause_during_final_batch_resumes_from_last_published_frame(playback):
+    from foxglove.websocket import PlaybackCommand, PlaybackStatus
+
+    result = playback(PlaybackCommand.Pause, resume_playback=True)
+    assert result.ack.status == PlaybackStatus.Paused
+    assert result.ack.current_time == 0
+    assert result.reads_while_paused == [0, 1]
+    assert result.frames_while_paused == [0]
+    assert result.times == [0, 200_000_000]
+    assert result.frames == [0, 50_000_000, 100_000_000, 150_000_000, 200_000_000]
+    assert result.statuses.count(PlaybackStatus.Ended) == 1
+
+
+@pytest.mark.viz
+def test_subscribe_during_startup_keeps_playing(playback):
+    from foxglove.websocket import PlaybackStatus
+
+    result = playback()
+    assert result.statuses[0] == PlaybackStatus.Playing
+    assert PlaybackStatus.Paused not in result.statuses
+
+
+@pytest.mark.viz
+def test_resume_excludes_time_paused_during_decode(playback):
+    from foxglove.websocket import PlaybackCommand
+
+    result = playback(PlaybackCommand.Pause, pause_during_read=True)
+    assert result.frames == [0, 50_000_000]
+    assert result.times[-1] == pytest.approx(60_000_000, abs=1)
+
+
+@pytest.mark.viz
+@pytest.mark.parametrize("seek_time", [200_000_000, 260_000_000])
+def test_explicit_seek_with_play_at_end_does_not_rewind(playback, seek_time):
+    from foxglove.websocket import PlaybackCommand, PlaybackStatus
+
+    result = playback(PlaybackCommand.Play, seek_time=seek_time)
+    assert result.ack.current_time == 200_000_000
+    assert result.frames == [0, 200_000_000]
+    assert result.statuses.count(PlaybackStatus.Ended) == 1
+
+
+@pytest.mark.viz
+@pytest.mark.parametrize("pause_first", [False, True])
+def test_single_frame_subscription_respects_manual_pause(monkeypatch, pause_first):
+    import threading
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    foxglove = pytest.importorskip("foxglove")
+    from foxglove.websocket import PlaybackCommand, PlaybackStatus
+
+    reads = []
+
+    class Dataset:
+        repo_id = "test/single"
+        fps = 20
+        meta = SimpleNamespace(camera_keys=[], depth_keys=[], features={})
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            reads.append(index)
+            return {"frame_index": index}
+
+    start_server = Mock()
+    main_thread = threading.current_thread()
+    ended = threading.Event()
+
+    def on_state(state):
+        if state.status == PlaybackStatus.Ended:
+            ended.set()
+
+    start_server.return_value.broadcast_playback_state.side_effect = on_state
+
+    def sleep(seconds):
+        if threading.current_thread() is not main_thread:
+            return time.sleep(seconds)
+        listener = start_server.call_args.kwargs["server_listener"]
+        if pause_first:
+            listener.on_playback_control_request(
+                SimpleNamespace(
+                    playback_command=PlaybackCommand.Pause,
+                    seek_time=None,
+                    playback_speed=None,
+                    request_id="1",
+                )
+            )
+        listener.on_subscribe(None, None)
+        if not pause_first:
+            assert ended.wait(timeout=5)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(foxglove, "start_server", start_server)
+    monkeypatch.setattr(fv, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+    fv.serve_foxglove_dataset_playback(Dataset(), 0)
+    server = start_server.return_value
+    statuses = [c.args[0].status for c in server.broadcast_playback_state.call_args_list]
+    expected = [PlaybackStatus.Paused]
+    if not pause_first:
+        expected.extend([PlaybackStatus.Playing, PlaybackStatus.Ended])
+    assert statuses == expected
+    assert reads == ([0] if pause_first else [0, 0])
