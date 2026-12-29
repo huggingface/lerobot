@@ -279,8 +279,8 @@ def test_training_batch_validation() -> None:
     with pytest.raises(ValueError, match="training window"):
         policy._training_windows(short)
     padded = dict(batch)
-    padded[f"{ACTION}_is_pad"] = torch.zeros(1, 93, dtype=torch.bool)
-    padded[f"{ACTION}_is_pad"][0, -1] = True
+    padded[f"pad.time.{ACTION}"] = torch.zeros(1, 93, dtype=torch.bool)
+    padded[f"pad.time.{ACTION}"][0, -1] = True
     with pytest.raises(ValueError, match="drop_n_last_frames"):
         policy._training_windows(padded)
 
@@ -420,7 +420,7 @@ def test_local_flat_follows_the_fsdp_and_hsdp_placements() -> None:
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import Replicate, Shard, distribute_tensor
 
-    from lerobot.policies.praxis.praxis_core.train.optim import _local_flat
+    from lerobot.optim.praxis_adamw import _local_flat
 
     if dist.is_initialized():
         pytest.skip("a process group is already initialized")

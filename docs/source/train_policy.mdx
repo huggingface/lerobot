@@ -37,8 +37,7 @@ lerobot-train \
     --steps=30000 \
     --save_freq=10000 \
     --output_dir=outputs/train/my_first_policy \
-    --job_name=my_first_policy \
-    --trackio.enable=true
+    --job_name=my_first_policy
 ```
 
 What the options mean:
@@ -49,7 +48,6 @@ What the options mean:
 - `--policy.repo_id`: where the trained policy is uploaded on the Hub when training ends.
 - `--steps` and `--save_freq`: train for 30,000 steps, and save a checkpoint every 10,000.
 - `--output_dir` and `--job_name`: where the checkpoints are saved on your computer, and the name of the run.
-- `--trackio.enable=true`: log training curves to [Trackio](https://huggingface.co/docs/trackio), which you can watch in your browser (see Step 4).
 
 **On Hugging Face Jobs**, the same training runs on a rented cloud GPU. Add `--job.target` with the GPU you want, here an A10G:
 
@@ -69,35 +67,35 @@ Jobs are billed per second of use: `hf jobs hardware` lists the GPUs and their p
 
 Every 200 steps, the training log prints a line with the current `step` and `loss`. The **loss** measures how far the policy's actions are from yours: it should drop quickly at first, then flatten out.
 
-With `--trackio.enable=true`, open the training curves in your browser with:
+LeRobot also draws the training curves with [Trackio](https://huggingface.co/docs/trackio), in a private Space on your Hugging Face account. To watch them in your browser, open the link the training log prints after `Track this run`, or go to `https://huggingface.co/spaces/YOUR_HF_USERNAME/lerobot-trackio`.
+
+<details>
+<summary>More about Trackio (and moving from Weights & Biases)</summary>
+
+**Keep the curves on your computer:** add `--trackio.push_to_hub=false`. It's also what happens when you aren't logged in to Hugging Face. Then open them with:
 
 ```bash
 trackio show --project lerobot
 ```
 
-<details>
-<summary>More about Trackio (and moving from Weights & Biases)</summary>
+This doesn't work on Hugging Face Jobs, because the job's files are deleted when it ends.
 
-[Trackio](https://huggingface.co/docs/trackio) is included in the `training` extra. Local runs need no account or login: they are stored in a local database under `~/.cache/huggingface/trackio`.
+**Use another Space:** add `--trackio.space_id=YOUR_USER_OR_ORG/YOUR_SPACE`. It's created if it doesn't exist. Add `--trackio.private=true` to make sure a new Space is private.
 
-To sync your runs to a Hugging Face Space instead, log in with `hf auth login` and add `--trackio.space_id=${HF_USER}/lerobot-training`. The Space is created if it doesn't exist. Training on Hugging Face Jobs with Trackio needs a Space, because the job's local database is lost when the job ends.
-
-New Spaces are public, unless your organization makes them private by default. Add `--trackio.private=true` to create a private Space.
-
-Each run records the command that started it and its console output (prints, logs, errors), both shown on the run's page in the dashboard. On a Space, they're as visible as the Space itself: add `--trackio.capture_console=false` to leave the console output out.
+**What is saved:** besides the curves, each run records the command that started it and its console output (prints, logs, errors). Add `--trackio.capture_console=false` to leave the console output out, or `--trackio.enable=false` to turn Trackio off.
 
 **Coming from Weights & Biases?** Use these Trackio settings instead:
 
-| W&B setting                     | Trackio setting                                                                                    |
-| ------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `--wandb.enable=true`           | `--trackio.enable=true`                                                                            |
-| `--wandb.project=YOUR_PROJECT`  | `--trackio.project=YOUR_PROJECT`                                                                   |
-| `--wandb.disable_artifact=true` | Already the default; use `--trackio.disable_artifact=false` to opt in                              |
-| `--wandb.entity=YOUR_TEAM`      | `--trackio.space_id=YOUR_USER_OR_ORG/YOUR_SPACE` to log to a Space                                 |
-| `--wandb.run_id=YOUR_RUN_ID`    | `--trackio.run_name=YOUR_RUN_NAME` to continue an existing **Trackio** run                         |
-| `--wandb.mode=offline`          | Leave out `space_id` to log locally; also unset `TRACKIO_SPACE_ID` and `TRACKIO_SERVER_URL` if set |
-| `--wandb.mode=disabled`         | `--trackio.enable=false`                                                                           |
-| `--wandb.console=off`           | `--trackio.capture_console=false`                                                                  |
+| W&B setting                     | Trackio setting                                                            |
+| ------------------------------- | -------------------------------------------------------------------------- |
+| `--wandb.enable=true`           | Already the default                                                        |
+| `--wandb.project=YOUR_PROJECT`  | `--trackio.project=YOUR_PROJECT`                                           |
+| `--wandb.disable_artifact=true` | Already the default; use `--trackio.disable_artifact=false` to opt in      |
+| `--wandb.entity=YOUR_TEAM`      | `--trackio.space_id=YOUR_USER_OR_ORG/YOUR_SPACE` to log to a Space         |
+| `--wandb.run_id=YOUR_RUN_ID`    | `--trackio.run_name=YOUR_RUN_NAME` to continue an existing **Trackio** run |
+| `--wandb.mode=offline`          | `--trackio.push_to_hub=false`                                              |
+| `--wandb.mode=disabled`         | `--trackio.enable=false`                                                   |
+| `--wandb.console=off`           | `--trackio.capture_console=false`                                          |
 
 </details>
 
@@ -151,7 +149,6 @@ hf upload ${HF_USER}/my_first_policy outputs/train/my_first_policy/checkpoints/l
 - Add `--save_checkpoint_to_hub=true` to upload every checkpoint as it's saved, so you can follow progress during the run.
 - Add your own tags to the job with `--job.tags='["my-tag"]'`.
 - The policy's repository is created before training starts. If a job fails before uploading the policy, the empty repository stays on the Hub: delete it with `hf repos delete REPO_ID`.
-- To log training curves from a job, add `--trackio.enable=true --trackio.space_id=${HF_USER}/lerobot-training`: the runs are saved in that Hugging Face Space.
 
 **Train another policy:** [Choose a policy](./policies) compares them all. **Train faster on several GPUs:** see [Train on multiple GPUs](./multi_gpu_training).
 

@@ -449,6 +449,22 @@ def test_train_pipeline_config_trainable_config_returns_policy_when_set():
     assert cfg.trainable_config.device == "cpu"
 
 
+def test_reward_training_cannot_upload_checkpoints_to_an_inactive_policy_repo():
+    from lerobot.configs.default import DatasetConfig
+    from lerobot.configs.train import TrainPipelineConfig
+    from lerobot.policies.act.configuration_act import ACTConfig
+
+    cfg = TrainPipelineConfig(
+        dataset=DatasetConfig(repo_id="user/data"),
+        policy=ACTConfig(device="cpu", repo_id="user/policy"),
+        reward_model=_DummyHubRewardConfig(device="cpu", repo_id="user/reward"),
+        save_checkpoint_to_hub=True,
+    )
+
+    with pytest.raises(ValueError, match="on a policy training run"):
+        cfg.validate()
+
+
 def test_train_pipeline_config_from_pretrained_migrates_legacy_rabc_fields(tmp_path):
     """Legacy top-level RA-BC fields should be migrated into ``sample_weighting``, except the progress file."""
     from lerobot.configs.default import DatasetConfig
@@ -724,7 +740,7 @@ def test_from_pretrained_records_loaded_checkpoint(tmp_path):
 def test_save_pretrained_writes_nothing_off_main_rank(tmp_path, monkeypatch):
     """save_checkpoint calls save_pretrained on every rank; the
     reward serializer must gate its writes so DDP replicas do not race on the same files."""
-    import lerobot.distributed.utils as dist_utils
+    import lerobot.distributed as dist_utils
 
     model, _ = _make_dummy_reward_model()
     monkeypatch.setattr(dist_utils, "is_main_process", lambda: False)

@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from lerobot.configs.rewards import RewardModelConfig
+from lerobot.configs import RewardModelConfig
 from lerobot.processor import PolicyAction, PolicyProcessorPipeline
 
 from .classifier.configuration_classifier import RewardClassifierConfig
@@ -203,7 +203,7 @@ def make_reward_pre_post_processors(
 
     # Create a new processor based on reward model type
     if isinstance(reward_cfg, RewardClassifierConfig):
-        from lerobot.rewards.classifier.processor_classifier import make_classifier_processor
+        from .classifier.processor_classifier import make_classifier_processor
 
         return make_classifier_processor(
             config=reward_cfg,
@@ -211,7 +211,7 @@ def make_reward_pre_post_processors(
         )
 
     elif isinstance(reward_cfg, SARMConfig):
-        from lerobot.rewards.sarm.processor_sarm import make_sarm_pre_post_processors
+        from .sarm.processor_sarm import make_sarm_pre_post_processors
 
         return make_sarm_pre_post_processors(
             config=reward_cfg,
@@ -219,7 +219,7 @@ def make_reward_pre_post_processors(
             dataset_meta=kwargs.get("dataset_meta"),
         )
     elif isinstance(reward_cfg, RobometerConfig):
-        from lerobot.rewards.robometer.processor_robometer import make_robometer_pre_post_processors
+        from .robometer.processor_robometer import make_robometer_pre_post_processors
 
         return make_robometer_pre_post_processors(
             config=reward_cfg,
@@ -227,7 +227,7 @@ def make_reward_pre_post_processors(
         )
 
     elif isinstance(reward_cfg, TOPRewardConfig):
-        from lerobot.rewards.topreward.processor_topreward import make_topreward_pre_post_processors
+        from .topreward.processor_topreward import make_topreward_pre_post_processors
 
         return make_topreward_pre_post_processors(
             config=reward_cfg,

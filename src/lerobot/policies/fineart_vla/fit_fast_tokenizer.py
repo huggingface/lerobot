@@ -33,7 +33,7 @@ from huggingface_hub import snapshot_download
 
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import (
-    _datasets_available,
+    _pyarrow_available,
     _scipy_available,
     _transformers_available,
     require_package,
@@ -46,7 +46,7 @@ if TYPE_CHECKING or _transformers_available:
 if TYPE_CHECKING or _scipy_available:
     from scipy.fft import dct
 # pyarrow ships with the dataset extra; tokenizer fitting reads training parquet shards.
-if TYPE_CHECKING or _datasets_available:
+if TYPE_CHECKING or _pyarrow_available:
     import pyarrow as pa
     import pyarrow.parquet as pq
 

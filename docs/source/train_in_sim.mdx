@@ -47,8 +47,7 @@ lerobot-train \
     --save_freq=10000 \
     --num_workers=8 \
     --output_dir=outputs/train/act_so101_sim_blue_cube \
-    --job_name=act_so101_sim_blue_cube \
-    --trackio.enable=true
+    --job_name=act_so101_sim_blue_cube
 ```
 
 What the options mean:
@@ -91,7 +90,7 @@ The job takes about 1.5 hours, which costs about $3.50. The training logs stream
 
 ## Step 4: Watch the loss go down
 
-Every 200 steps, the training log prints a line with the `loss`: how far the actions the policy predicts are from the ones in the dataset. With `--trackio.enable=true`, `trackio show --project lerobot` draws it as a curve. In our run, it went like this:
+Every 200 steps, the training log prints a line with the `loss`: how far the actions the policy predicts are from the ones in the dataset. To see it as a curve, open the link the log prints after `Track this run` or, if you aren't logged in to Hugging Face, run `trackio show --project lerobot`. In our run, it went like this:
 
 | Step   | 200 | 2,000 | 10,000 | 20,000 | 30,000 |
 | ------ | --- | ----- | ------ | ------ | ------ |

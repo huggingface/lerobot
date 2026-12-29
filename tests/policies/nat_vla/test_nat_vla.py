@@ -253,7 +253,9 @@ def test_tokens_of_fully_padded_latents_are_not_trained(policy, preprocessor):
 
     batch = preprocessor(observations(with_actions=True))
     with torch.no_grad():
-        assert policy.forward({**batch, "action_is_pad": padded_after_step_10})[0] != policy.forward(batch)[0]
+        assert (
+            policy.forward({**batch, "pad.time.action": padded_after_step_10})[0] != policy.forward(batch)[0]
+        )
 
 
 def test_predicted_chunks_and_queued_actions(policy, preprocessor):

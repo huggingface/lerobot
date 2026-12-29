@@ -179,8 +179,7 @@ lerobot-train \
     --steps=30000 \
     --save_freq=10000 \
     --output_dir=outputs/train/my_first_policy \
-    --job_name=my_first_policy \
-    --trackio.enable=true
+    --job_name=my_first_policy
 ```
 
 Or on a rented GPU with [Hugging Face Jobs](https://huggingface.co/docs/hub/jobs), billed per second (`hf jobs hardware` lists the GPUs and prices):
@@ -195,7 +194,7 @@ lerobot-train \
     --job.target=a10g-small
 ```
 
-Watch the training curves in your browser:
+Watch the training curves in your private Space, `https://huggingface.co/spaces/YOUR_HF_USERNAME/lerobot-trackio`. If you trained with `--trackio.push_to_hub=false`, open them on your computer instead:
 
 ```bash
 trackio show --project lerobot

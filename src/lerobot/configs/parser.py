@@ -29,7 +29,7 @@ import draccus
 import torch
 import yaml
 from draccus.help_formatter import SimpleHelpFormatter
-from draccus.utils import DecodingError
+from draccus.utils import DecodingError, ParsingError
 from draccus.wrappers import DataclassWrapper
 from draccus.wrappers.choice_wrapper import ChoiceWrapper, UnionWrapper
 from draccus.wrappers.field_wrapper import FieldWrapper
@@ -469,6 +469,13 @@ def wrap(config_path: Path | None = None) -> Callable[[F], F]:
                         )
                 except DecodingError as e:
                     print(f"error: {e}", file=sys.stderr)
+                    # draccus reports an exception raised by a config's `__post_init__` as a `ParsingError`
+                    # ("Couldn't instantiate class ...") and keeps the exception itself only as the cause.
+                    cause = e.__cause__
+                    while isinstance(cause, DecodingError):
+                        cause = cause.__cause__
+                    if isinstance(cause, ParsingError) and cause.__cause__ is not None:
+                        print(f"{type(cause.__cause__).__name__}: {cause.__cause__}", file=sys.stderr)
                     sys.exit(1)
             response = fn(cfg, *args, **kwargs)
             return response

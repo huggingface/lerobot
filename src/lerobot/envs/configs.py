@@ -25,7 +25,7 @@ from lerobot.configs import FeatureType, PolicyFeature
 from lerobot.env_server import DEFAULT_MAX_PAYLOAD_BYTES
 from lerobot.processor import IsaaclabArenaProcessorStep, PolicyProcessorPipeline
 from lerobot.robots import RobotConfig
-from lerobot.teleoperators.config import TeleoperatorConfig
+from lerobot.teleoperators import TeleoperatorConfig
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
 
@@ -775,5 +775,42 @@ class RoboLabEnvConfig(EnvConfig):
                 "instruction_type": self.instruction_type,
                 "observation_height": self.observation_height,
                 "observation_width": self.observation_width,
+            },
+        }
+
+
+@EnvConfig.register_subclass("robowild")
+@dataclass
+class RoboWildEnvConfig(EnvConfig):
+    """RoboWild: 239 household manipulation tasks in 38 scenes, for mobile manipulators on Isaac Lab.
+
+    Each task is its own suite; `task` is a comma-separated list of task ids (e.g. `01-01`), or empty for all 239.
+    The envs of a task share one Isaac Lab world on the GPU. Actions are absolute joint-position targets, plus the
+    mobile base's planar pose. The control rate comes from the task (5 Hz, 2.5 Hz in tasks 03-01 to 03-11).
+
+    Requires Isaac Sim and RoboWild, best run from the robowild_native stage of docker/Dockerfile.sim.
+    Benchmark: https://github.com/xlang-ai/RoboWild
+    """
+
+    task: str | None = None
+    # Dexmate, Aloha or franka_mobile.
+    robot: str = "Dexmate"
+    # Comma-separated camera names of the robot, or empty for all of them.
+    cameras: str = ""
+    # Resize camera frames on the GPU before sending them; Dexmate renders 640x400.
+    observation_height: int | None = None
+    observation_width: int | None = None
+    episode_length: int = 600
+
+    def sim_settings(self) -> dict[str, Any]:
+        return {
+            "type": "robowild",
+            "task": self.task or "",
+            "kwargs": {
+                "robot": self.robot,
+                "cameras": self.cameras,
+                "observation_height": self.observation_height,
+                "observation_width": self.observation_width,
+                "episode_length": self.episode_length,
             },
         }

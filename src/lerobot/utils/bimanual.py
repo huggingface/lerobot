@@ -17,7 +17,7 @@
 import logging
 from typing import Any
 
-from lerobot.utils.decorators import check_if_already_connected
+from .decorators import check_if_already_connected
 
 logger = logging.getLogger(__name__)
 

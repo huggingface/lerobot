@@ -16,8 +16,13 @@
 
 from __future__ import annotations
 
-import pytest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import pytest
+import torch
+
+import lerobot.policies.factory as policy_factory
 from conftest import ACTION_DIM, ACTION_HORIZON, IMAGE_SIZE, NUM_VIDEO_FRAMES, STATE_DIM, make_config
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.vla_jepa.configuration_vla_jepa import VLAJEPAConfig
@@ -104,3 +109,19 @@ def test_dataset_metadata_survives_validate_features() -> None:
     assert config.state_dim == 14
     assert config.action_dim == 14
     assert config.input_features[OBS_STATE].shape == (14,)
+
+
+def test_make_policy_flattens_grouped_action_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dataset feature hook must not overwrite the names set by `make_policy` with the group keys."""
+    config = make_config(action_dim=3, state_dim=3)
+    feature = {"dtype": "float32", "shape": (3,), "names": {"motors": ["shoulder", "gripper", "wrist"]}}
+    monkeypatch.setattr(
+        policy_factory, "get_policy_class", lambda _: MagicMock(return_value=torch.nn.Linear(1, 1))
+    )
+
+    policy_factory.make_policy(
+        config, ds_meta=SimpleNamespace(features={OBS_STATE: feature, ACTION: feature}, stats={})
+    )
+
+    assert config.action_feature_names == ["shoulder", "gripper", "wrist"]
+    assert config.resolved_gripper_dim == 1

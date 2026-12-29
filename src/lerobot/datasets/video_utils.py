@@ -29,7 +29,7 @@ from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, ClassVar, Literal, cast
 
 import av
 import fsspec
@@ -118,6 +118,25 @@ def apply_rgb_transforms(
             item[key] = transforms(item[key])
 
 
+def resolve_video_backend(backend: str | None) -> Literal["torchcodec", "pyav"]:
+    """Resolve a requested decoder name to one ``decode_video_frames`` can dispatch on.
+
+    ``None`` picks the platform default, ``'video_reader'`` is the deprecated alias for
+    ``'pyav'``, and unknown names are rejected. This only resolves the name: whether
+    TorchCodec can load its FFmpeg libraries is checked separately by
+    :func:`lerobot.utils.import_utils.is_torchcodec_available`, so callers that need
+    an early error keep that decision local.
+    """
+    if backend is None:
+        return get_safe_default_video_backend()
+    if backend == "video_reader":
+        logger.warning("backend='video_reader' is deprecated and now aliases to 'pyav'.")
+        return "pyav"
+    if backend not in ("torchcodec", "pyav"):
+        raise ValueError(f"Unsupported video backend: {backend}")
+    return cast(Literal["torchcodec", "pyav"], backend)
+
+
 def decode_video_frames(
     video_path: Path | str,
     timestamps: list[float],
@@ -152,21 +171,12 @@ def decode_video_frames(
             video_path, timestamps, tolerance_s, return_uint8=False, is_depth=True
         )
 
-    if backend is None:
-        backend = get_safe_default_video_backend()
+    backend = resolve_video_backend(backend)
     if backend == "torchcodec":
         return decode_video_frames_torchcodec(video_path, timestamps, tolerance_s, return_uint8=return_uint8)
-    elif backend == "pyav":
-        return decode_video_frames_pyav(
-            video_path, timestamps, tolerance_s, return_uint8=return_uint8, is_depth=is_depth
-        )
-    elif backend == "video_reader":
-        logger.warning("backend='video_reader' is deprecated and now aliases to 'pyav'.")
-        return decode_video_frames_pyav(
-            video_path, timestamps, tolerance_s, return_uint8=return_uint8, is_depth=is_depth
-        )
-    else:
-        raise ValueError(f"Unsupported video backend: {backend}")
+    return decode_video_frames_pyav(
+        video_path, timestamps, tolerance_s, return_uint8=return_uint8, is_depth=is_depth
+    )
 
 
 def decode_video_frames_pyav(

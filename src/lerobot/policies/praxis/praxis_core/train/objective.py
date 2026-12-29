@@ -69,21 +69,21 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from lerobot.policies.praxis.praxis_core.action_expert import run_expert_on_taps_k
-from lerobot.policies.praxis.praxis_core.backbone import FRAME_STRIDE, ROW_STRIDE
-from lerobot.policies.praxis.praxis_core.model import PraxisModel
-from lerobot.policies.praxis.praxis_core.robot_io import (
+from ..action_expert import run_expert_on_taps_k
+from ..backbone import FRAME_STRIDE, ROW_STRIDE
+from ..model import PraxisModel
+from ..robot_io import (
     NormStats,
     contiguous_chunk_geometry,
     pack_action_tokens,
     proprio_normalize,
     q99_normalize,
 )
-from lerobot.policies.praxis.praxis_core.train.moe import take_sequence_balance_losses, track_routing
-from lerobot.policies.praxis.praxis_core.vae import Autoencoder
+from ..vae import Autoencoder
+from .moe import take_sequence_balance_losses, track_routing
 
 if TYPE_CHECKING:
-    from lerobot.policies.praxis.praxis_core.train.data import TrainingWindow
+    from .data import TrainingWindow
 
 __all__ = [
     "EXPERT_FLEX_BACKWARD_OPTIONS",

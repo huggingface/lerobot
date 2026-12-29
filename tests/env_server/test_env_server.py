@@ -432,3 +432,49 @@ def test_an_absent_server_is_reported_within_the_handshake_timeout():
         assert time.monotonic() - start < 5
     finally:
         client.close()
+
+
+def test_a_simulator_sets_how_long_opening_a_session_may_take(monkeypatch):
+    # Building a slow simulator (e.g. Isaac Sim) outlasts the server's request timeout; its setup timeout is longer.
+    pytest.importorskip("zenoh")
+    pytest.importorskip("msgpack")
+    original = ToyEnv.reset
+
+    def slow_reset(self, seed=None):
+        time.sleep(1.0)
+        return original(self, seed=seed)
+
+    endpoint = f"tcp/127.0.0.1:{free_port()}"
+    server = EnvServer(
+        EnvServerConfig(
+            sim=SimSettings(**ToyEnvConfig().sim_settings(), setup_timeout_s=150),
+            deployment="toy",
+            zenoh=ZenohConfig(listen_endpoints=[endpoint]),
+            request_timeout_s=0.5,
+        )
+    )
+    thread = threading.Thread(target=server.serve)
+    thread.start()
+    assert server.ready.wait(5)
+    monkeypatch.setattr(ToyEnv, "reset", slow_reset)
+    setup_timeouts = []
+    original_init = EnvClient.__init__
+
+    def recording_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        setup_timeouts.append(self.setup_timeout_s)
+
+    monkeypatch.setattr(EnvClient, "__init__", recording_init)
+    try:
+        envs = make_env(ToyEnvConfig(server=EnvClientConfig(endpoint)), n_envs=1)
+        env = next(iter(next(iter(envs.values())).values()))
+        try:
+            env.reset(seed=0)
+        finally:
+            env.close()
+        # The client waits as long as the server allows, which its describe reply carries.
+        assert setup_timeouts[-1] == 150
+    finally:
+        server.stop()
+        thread.join(5)
+    assert not thread.is_alive()

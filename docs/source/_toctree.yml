@@ -51,6 +51,8 @@
       title: OpenArm
     - local: yam
       title: YAM (I2RT)
+    - local: metal
+      title: Metal (MakerMods)
     title: Robot arms
   - isExpanded: false
     sections:
@@ -60,11 +62,11 @@
       title: EarthRover Mini Plus
     - local: unitree_g1
       title: Unitree G1
+    - local: asimov
+      title: Asimov 1 (Menlo)
     title: Mobile and humanoid robots
   - isExpanded: false
     sections:
-    - local: reachy2
-      title: Reachy 2
     - local: hope_jr
       title: Hope Jr
     title: More robots
@@ -166,6 +168,8 @@
     - local: praxis
       title: Praxis-1
     title: World action models (WAMs)
+  - local: third_party_policies
+    title: Community policies (plugins)
   title: Policies
 - sections:
   - local: simulation_overview
@@ -196,6 +200,8 @@
       title: RoboLab (NVIDIA)
     - local: robomme
       title: RoboMME
+    - local: robowild
+      title: RoboWild
     - local: vlabench
       title: VLABench
     - local: robocolosseum

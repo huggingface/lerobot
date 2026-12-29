@@ -61,16 +61,15 @@ def make_env_pre_post_processors(
     ``env_cfg.get_env_processors()``.  The XVLAConfig and Cosmos3Config overrides for LIBERO environments
     stay here because they depend on the *policy* config, not the env config.
     """
-    from lerobot.policies.cosmos3.configuration_cosmos3 import Cosmos3Config
-    from lerobot.policies.xvla.configuration_xvla import XVLAConfig
+    from lerobot.policies import Cosmos3Config, XVLAConfig
 
     if isinstance(policy_cfg, XVLAConfig) and isinstance(env_cfg, LiberoEnvConfig):
-        from lerobot.policies.xvla.processor_xvla import make_xvla_libero_pre_post_processors
+        from lerobot.policies import make_xvla_libero_pre_post_processors
 
         return make_xvla_libero_pre_post_processors()
 
     if isinstance(policy_cfg, Cosmos3Config) and isinstance(env_cfg, LiberoEnvConfig):
-        from lerobot.policies.cosmos3.processor_cosmos3 import make_cosmos3_libero_pre_post_processors
+        from lerobot.policies import make_cosmos3_libero_pre_post_processors
 
         return make_cosmos3_libero_pre_post_processors()
 
@@ -213,8 +212,14 @@ def _env_factory(
             if group not in descriptors:
                 descriptors[group] = describe(group)
                 descriptor.check_suite(group, descriptors[group])
+            # Opening the session may build the simulator: wait as long as the server allows it.
+            setup_timeout_s = descriptors[group].config.get("setup_timeout_s")
             return RemoteVectorEnv(
-                connect(encoding=server.encoding, jpeg_quality=server.jpeg_quality),
+                connect(
+                    encoding=server.encoding,
+                    jpeg_quality=server.jpeg_quality,
+                    setup_timeout_s=setup_timeout_s,
+                ),
                 n_envs,
                 group,
                 task_id,

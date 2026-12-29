@@ -74,16 +74,17 @@ from tqdm import trange
 
 from lerobot.configs import FeatureType, PolicyFeature, parser
 from lerobot.configs.eval import EvalPipelineConfig
-from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets import LeRobotDataset
 from lerobot.envs import (
     check_env_attributes_and_types,
     close_envs,
+    descriptor_features,
     make_env,
     make_env_pre_post_processors,
+    prepare_canonical_observation,
     preprocess_observation,
+    validate_checkpoint,
 )
-from lerobot.envs.factory import descriptor_features
-from lerobot.envs.utils import prepare_canonical_observation, validate_checkpoint
 from lerobot.lerobot_types import PolicyAction
 from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
 from lerobot.processor import (
@@ -98,10 +99,7 @@ from lerobot.utils.eval_stats import success_summary
 from lerobot.utils.import_utils import _peft_available, register_third_party_plugins, require_package
 from lerobot.utils.io_utils import write_video
 from lerobot.utils.random_utils import set_seed
-from lerobot.utils.utils import (
-    init_logging,
-    inside_slurm,
-)
+from lerobot.utils.utils import init_logging, inside_slurm
 
 if TYPE_CHECKING or _peft_available:
     from peft import PeftModel
@@ -171,6 +169,15 @@ def _build_raw_frame(
     return frame
 
 
+def _push_recordings_to_hub(datasets: list[LeRobotDataset], private: bool) -> None:
+    """Push finalized recording datasets, skipping any that recorded no episodes."""
+    for ds in datasets:
+        if ds.num_episodes > 0:
+            ds.push_to_hub(private=private)
+        else:
+            logging.warning("No episodes recorded for %s — skipping push to hub.", ds.repo_id)
+
+
 def rollout(
     env: gym.vector.VectorEnv,
     policy: PreTrainedPolicy,
@@ -187,6 +194,7 @@ def rollout(
     recording_private: bool = False,
     predicted_latents_callback: Callable[[PreTrainedPolicy], None] | None = None,
     max_episode_steps: int | None = None,
+    recording_datasets: list[LeRobotDataset] | None = None,
 ) -> dict:
     """Run a batched policy rollout once through a batch of environments.
 
@@ -219,6 +227,9 @@ def rollout(
         predicted_latents_callback: Optional callback invoked after every ``select_action`` with the policy
             itself. World-model policies (e.g. LingBot-VA) stash predicted video latents on
             ``policy.last_predicted_latents``; this lets the caller concatenate chunks and decode once.
+        recording_datasets: Optional pre-created LeRobotDataset instances, one per recorded environment
+            worker. Only the first ``len(recording_datasets)`` workers are recorded. When provided, the
+            caller owns their lifecycle (finalization/push).
     Returns:
         The dictionary described above.
     """
@@ -235,10 +246,10 @@ def rollout(
     if render_callback is not None:
         render_callback(env)
 
-    recording_datasets: list[LeRobotDataset] | None = None
+    owned_datasets: list[LeRobotDataset] = []  # datasets created here, so this call must finalize them
     raw_observation = None
     task_desc = ""
-    if recording_dir is not None and env_features is not None:
+    if recording_datasets is None and recording_dir is not None and env_features is not None:
         features = _env_features_to_dataset_features(env_features)
         fps = env.unwrapped.metadata.get("render_fps", 30)
         recording_datasets = []
@@ -256,6 +267,9 @@ def rollout(
                     use_videos=True,
                 )
             )
+        owned_datasets = recording_datasets
+
+    if recording_datasets is not None:
         raw_observation = deepcopy(observation)
         try:
             task_desc = list(env.call("task_description"))[0]
@@ -380,7 +394,7 @@ def rollout(
                 episode_ends = np.ones_like(episode_ends, dtype=bool)
 
             if recording_datasets is not None and raw_observation is not None:
-                for env_idx in range(env.num_envs):
+                for env_idx in range(len(recording_datasets)):
                     if done[env_idx]:
                         continue
                     frame = _build_raw_frame(
@@ -420,14 +434,11 @@ def rollout(
             progbar.set_postfix({"running_success_rate": f"{running_success_rate.item() * 100:.1f}%"})
             progbar.update()
     finally:
-        if recording_datasets is not None:
-            for ds in recording_datasets:
-                ds.finalize()
-                if recording_repo_id is not None:
-                    if ds.num_episodes > 0:
-                        ds.push_to_hub(private=recording_private)
-                    else:
-                        logging.warning("No episodes recorded for %s — skipping push to hub.", ds.repo_id)
+        for ds in owned_datasets:
+            ds.finalize()
+
+    if owned_datasets and recording_repo_id is not None:
+        _push_recordings_to_hub(owned_datasets, recording_private)
 
     # Track the final observation.
     if return_observations:
@@ -566,151 +577,187 @@ def eval_policy(
     if return_episode_data:
         episode_data: dict | None = None
 
-    # we dont want progress bar when we use slurm, since it clutters the logs
-    progbar = trange(n_batches, desc="Stepping through eval batches", disable=inside_slurm())
-    for batch_ix in progbar:
-        # Cache frames for rendering videos. Each item will be (b, h, w, c), and the list indexes the rollout
-        # step.
-        if max_episodes_rendered > 0:
-            ep_frames: list[np.ndarray] = []
-
-        if save_predicted_video:
-            pred_latents: list[torch.Tensor] = []
-
-        if start_seed is None:
-            seeds = None
-        else:
-            seeds = range(
-                start_seed + (batch_ix * env.num_envs), start_seed + ((batch_ix + 1) * env.num_envs)
+    recording_datasets: list[LeRobotDataset] | None = None
+    if recording_dir is not None and env_features is not None:
+        features = _env_features_to_dataset_features(env_features)
+        fps = env.unwrapped.metadata.get("render_fps", 30)
+        recording_datasets = []
+        multi_env = env.num_envs > 1
+        base_repo_id = recording_repo_id or "eval_recording"
+        for i in range(min(env.num_envs, n_episodes)):
+            root = str(recording_dir / f"env_{i}") if multi_env else str(recording_dir)
+            repo_id = f"{base_repo_id}_env_{i}" if multi_env else base_repo_id
+            recording_datasets.append(
+                LeRobotDataset.create(
+                    repo_id=repo_id,
+                    fps=fps,
+                    features=features,
+                    root=root,
+                    use_videos=True,
+                )
             )
-        rollout_data = rollout(
-            env=env,
-            policy=policy,
-            env_preprocessor=env_preprocessor,
-            env_postprocessor=env_postprocessor,
-            preprocessor=preprocessor,
-            postprocessor=postprocessor,
-            seeds=list(seeds) if seeds else None,
-            return_observations=return_episode_data,
-            render_callback=render_frame if max_episodes_rendered > 0 else None,
-            recording_dir=recording_dir,
-            env_features=env_features,
-            recording_repo_id=recording_repo_id,
-            recording_private=recording_private,
-            predicted_latents_callback=collect_predicted_latents if save_predicted_video else None,
-            max_episode_steps=max_episode_steps,
-        )
 
-        # Figure out where in each rollout sequence the first done condition was encountered (results after
-        # this won't be included).
-        n_steps = rollout_data["done"].shape[1]
-        # Note: this relies on a property of argmax: that it returns the first occurrence as a tiebreaker.
-        done_indices = torch.argmax(rollout_data["done"].to(int), dim=1)
+    try:
+        # we dont want progress bar when we use slurm, since it clutters the logs
+        progbar = trange(n_batches, desc="Stepping through eval batches", disable=inside_slurm())
+        for batch_ix in progbar:
+            # Cache frames for rendering videos. Each item will be (b, h, w, c), and the list indexes the rollout
+            # step.
+            if max_episodes_rendered > 0:
+                ep_frames: list[np.ndarray] = []
 
-        # Make a mask with shape (batch, n_steps) to mask out rollout data after the first done
-        # (batch-element-wise). Note the `done_indices + 1` to make sure to keep the data from the done step.
-        mask = (torch.arange(n_steps) <= einops.repeat(done_indices + 1, "b -> b s", s=n_steps)).int()
-        # Extend metrics.
-        batch_sum_rewards = einops.reduce((rollout_data["reward"] * mask), "b n -> b", "sum")
-        sum_rewards.extend(batch_sum_rewards.tolist())
-        batch_max_rewards = einops.reduce((rollout_data["reward"] * mask), "b n -> b", "max")
-        max_rewards.extend(batch_max_rewards.tolist())
-        batch_successes = einops.reduce((rollout_data["success"] * mask), "b n -> b", "any")
-        all_successes.extend(batch_successes.tolist())
-        if seeds:
-            all_seeds.extend(seeds)
-        else:
-            all_seeds.extend([None] * env.num_envs)
-        batch_metrics = {
-            name: values.gather(1, done_indices[:, None]).squeeze(1).tolist()
-            for name, values in rollout_data.get("metrics", {}).items()
-        }
-        episode_metrics.extend(
-            {name: values[index] for name, values in batch_metrics.items()} for index in range(env.num_envs)
-        )
+            if save_predicted_video:
+                pred_latents: list[torch.Tensor] = []
 
-        # FIXME: episode_data is either None or it doesn't exist
-        if return_episode_data:
-            this_episode_data = _compile_episode_data(
-                rollout_data,
-                done_indices,
-                start_episode_index=batch_ix * env.num_envs,
-                start_data_index=(0 if episode_data is None else (episode_data["index"][-1].item() + 1)),
-                fps=env.unwrapped.metadata["render_fps"],
-            )
-            if episode_data is None:
-                episode_data = this_episode_data
+            if start_seed is None:
+                seeds = None
             else:
-                # Some sanity checks to make sure we are correctly compiling the data.
-                assert episode_data["episode_index"][-1] + 1 == this_episode_data["episode_index"][0]
-                assert episode_data["index"][-1] + 1 == this_episode_data["index"][0]
-                # Concatenate the episode data.
-                episode_data = {k: torch.cat([episode_data[k], this_episode_data[k]]) for k in episode_data}
+                seeds = range(
+                    start_seed + (batch_ix * env.num_envs), start_seed + ((batch_ix + 1) * env.num_envs)
+                )
+            rollout_data = rollout(
+                env=env,
+                policy=policy,
+                env_preprocessor=env_preprocessor,
+                env_postprocessor=env_postprocessor,
+                preprocessor=preprocessor,
+                postprocessor=postprocessor,
+                seeds=list(seeds) if seeds else None,
+                return_observations=return_episode_data,
+                render_callback=render_frame if max_episodes_rendered > 0 else None,
+                recording_dir=None,
+                env_features=None,
+                recording_repo_id=None,
+                recording_private=recording_private,
+                predicted_latents_callback=collect_predicted_latents if save_predicted_video else None,
+                max_episode_steps=max_episode_steps,
+                recording_datasets=(
+                    recording_datasets[: n_episodes - batch_ix * env.num_envs]
+                    if recording_datasets is not None
+                    else None
+                ),
+            )
 
-        # Maybe render video for visualization.
-        if max_episodes_rendered > 0 and len(ep_frames) > 0:
-            batch_stacked_frames = np.stack(ep_frames, axis=1)  # (b, t, *)
-            for stacked_frames, done_index in zip(
-                batch_stacked_frames, done_indices.flatten().tolist(), strict=False
-            ):
-                if n_episodes_rendered >= max_episodes_rendered:
-                    break
+            # Figure out where in each rollout sequence the first done condition was encountered (results after
+            # this won't be included).
+            n_steps = rollout_data["done"].shape[1]
+            # Note: this relies on a property of argmax: that it returns the first occurrence as a tiebreaker.
+            done_indices = torch.argmax(rollout_data["done"].to(int), dim=1)
+
+            # Make a mask with shape (batch, n_steps) to mask out rollout data after the first done
+            # (batch-element-wise). Note the `done_indices + 1` to make sure to keep the data from the done step.
+            mask = (torch.arange(n_steps) <= einops.repeat(done_indices + 1, "b -> b s", s=n_steps)).int()
+            # Extend metrics.
+            batch_sum_rewards = einops.reduce((rollout_data["reward"] * mask), "b n -> b", "sum")
+            sum_rewards.extend(batch_sum_rewards.tolist())
+            batch_max_rewards = einops.reduce((rollout_data["reward"] * mask), "b n -> b", "max")
+            max_rewards.extend(batch_max_rewards.tolist())
+            batch_successes = einops.reduce((rollout_data["success"] * mask), "b n -> b", "any")
+            all_successes.extend(batch_successes.tolist())
+            if seeds:
+                all_seeds.extend(seeds)
+            else:
+                all_seeds.extend([None] * env.num_envs)
+            batch_metrics = {
+                name: values.gather(1, done_indices[:, None]).squeeze(1).tolist()
+                for name, values in rollout_data.get("metrics", {}).items()
+            }
+            episode_metrics.extend(
+                {name: values[index] for name, values in batch_metrics.items()}
+                for index in range(env.num_envs)
+            )
+
+            # FIXME: episode_data is either None or it doesn't exist
+            if return_episode_data:
+                this_episode_data = _compile_episode_data(
+                    rollout_data,
+                    done_indices,
+                    start_episode_index=batch_ix * env.num_envs,
+                    start_data_index=(0 if episode_data is None else (episode_data["index"][-1].item() + 1)),
+                    fps=env.unwrapped.metadata["render_fps"],
+                )
+                if episode_data is None:
+                    episode_data = this_episode_data
+                else:
+                    # Some sanity checks to make sure we are correctly compiling the data.
+                    assert episode_data["episode_index"][-1] + 1 == this_episode_data["episode_index"][0]
+                    assert episode_data["index"][-1] + 1 == this_episode_data["index"][0]
+                    # Concatenate the episode data.
+                    episode_data = {
+                        k: torch.cat([episode_data[k], this_episode_data[k]]) for k in episode_data
+                    }
+
+            # Maybe render video for visualization.
+            if max_episodes_rendered > 0 and len(ep_frames) > 0:
+                batch_stacked_frames = np.stack(ep_frames, axis=1)  # (b, t, *)
+                for stacked_frames, done_index in zip(
+                    batch_stacked_frames, done_indices.flatten().tolist(), strict=False
+                ):
+                    if n_episodes_rendered >= max_episodes_rendered:
+                        break
+                    if videos_dir is None:  # already validated above
+                        raise ValueError("If max_episodes_rendered > 0, videos_dir must be provided.")
+
+                    videos_dir.mkdir(parents=True, exist_ok=True)
+                    video_path = videos_dir / f"eval_episode_{n_episodes_rendered}.mp4"
+                    video_paths.append(str(video_path))
+                    thread = threading.Thread(
+                        target=write_video,
+                        args=(
+                            str(video_path),
+                            stacked_frames[: done_index + 1],  # + 1 to capture the last observation
+                            env.unwrapped.metadata["render_fps"],
+                        ),
+                    )
+                    thread.start()
+                    threads.append(thread)
+                    n_episodes_rendered += 1
+
+            # Maybe save the policy's predicted (imagined) video for this batch's rollout.
+            if save_predicted_video and len(pred_latents) > 0:
+                predicted_latent = torch.cat(pred_latents, dim=2)
+                decoder = getattr(policy, "decode_predicted_latents", None) or getattr(
+                    policy, "_decode_predicted_video", None
+                )
+                if decoder is None:
+                    raise AttributeError(
+                        "Policy config requested predicted-video saving, but the policy does not expose "
+                        "`decode_predicted_latents` or `_decode_predicted_video`."
+                    )
+                predicted_video = decoder(predicted_latent)
+                if hasattr(predicted_video, "detach"):
+                    predicted_video = predicted_video.detach().to("cpu").numpy()
                 if videos_dir is None:  # already validated above
-                    raise ValueError("If max_episodes_rendered > 0, videos_dir must be provided.")
-
+                    raise ValueError("If save_predicted_video is True, videos_dir must be provided.")
                 videos_dir.mkdir(parents=True, exist_ok=True)
-                video_path = videos_dir / f"eval_episode_{n_episodes_rendered}.mp4"
-                video_paths.append(str(video_path))
+                predicted_video_path = videos_dir / f"pred_episode_{n_predicted_rendered}.mp4"
+                predicted_video_paths.append(str(predicted_video_path))
                 thread = threading.Thread(
                     target=write_video,
                     args=(
-                        str(video_path),
-                        stacked_frames[: done_index + 1],  # + 1 to capture the last observation
+                        str(predicted_video_path),
+                        predicted_video,
                         env.unwrapped.metadata["render_fps"],
                     ),
                 )
                 thread.start()
                 threads.append(thread)
-                n_episodes_rendered += 1
+                n_predicted_rendered += 1
 
-        # Maybe save the policy's predicted (imagined) video for this batch's rollout.
-        if save_predicted_video and len(pred_latents) > 0:
-            predicted_latent = torch.cat(pred_latents, dim=2)
-            decoder = getattr(policy, "decode_predicted_latents", None) or getattr(
-                policy, "_decode_predicted_video", None
+            progbar.set_postfix(
+                {"running_success_rate": f"{np.mean(all_successes[:n_episodes]).item() * 100:.1f}%"}
             )
-            if decoder is None:
-                raise AttributeError(
-                    "Policy config requested predicted-video saving, but the policy does not expose "
-                    "`decode_predicted_latents` or `_decode_predicted_video`."
-                )
-            predicted_video = decoder(predicted_latent)
-            if hasattr(predicted_video, "detach"):
-                predicted_video = predicted_video.detach().to("cpu").numpy()
-            if videos_dir is None:  # already validated above
-                raise ValueError("If save_predicted_video is True, videos_dir must be provided.")
-            videos_dir.mkdir(parents=True, exist_ok=True)
-            predicted_video_path = videos_dir / f"pred_episode_{n_predicted_rendered}.mp4"
-            predicted_video_paths.append(str(predicted_video_path))
-            thread = threading.Thread(
-                target=write_video,
-                args=(
-                    str(predicted_video_path),
-                    predicted_video,
-                    env.unwrapped.metadata["render_fps"],
-                ),
-            )
-            thread.start()
-            threads.append(thread)
-            n_predicted_rendered += 1
+    finally:
+        # Wait till all video rendering threads are done.
+        for thread in threads:
+            thread.join()
 
-        progbar.set_postfix(
-            {"running_success_rate": f"{np.mean(all_successes[:n_episodes]).item() * 100:.1f}%"}
-        )
+        if recording_datasets is not None:
+            for ds in recording_datasets:
+                ds.finalize()
 
-    # Wait till all video rendering threads are done.
-    for thread in threads:
-        thread.join()
+    if recording_datasets is not None and recording_repo_id is not None:
+        _push_recordings_to_hub(recording_datasets, recording_private)
 
     # Compile eval info.
     success_stats = success_summary(all_successes[:n_episodes])

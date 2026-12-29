@@ -631,7 +631,7 @@ def test_recorded_sim_episodes_can_train_and_reload_a_policy(where, request, tmp
     )
     batch = {name: torch.stack([sample[name] for sample in samples]) for name in policy.config.input_features}
     batch["action"] = torch.stack([sample["action"] for sample in samples]).unsqueeze(1)
-    batch["action_is_pad"] = torch.zeros((len(samples), 1), dtype=torch.bool)
+    batch["pad.time.action"] = torch.zeros((len(samples), 1), dtype=torch.bool)
     optimizer = torch.optim.Adam(policy.parameters(), lr=1e-4)
     loss, _ = policy(batch)
     assert torch.isfinite(loss)
