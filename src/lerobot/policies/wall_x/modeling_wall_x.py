@@ -17,7 +17,7 @@
 """
 Wall-X: Cross-embodiment robotic control using Qwen2.5-VL with flow matching.
 
-[Paper](https://github.com/x2-robot/wall-x)
+[Paper](https://arxiv.org/abs/2509.11766) | [Original code](https://github.com/X-Square-Robot/wall-x)
 
 Install wall-x extra dependencies:
 ```bash
