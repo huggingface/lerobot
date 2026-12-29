@@ -331,6 +331,43 @@ class DummyCountingEnv(gym.Env):
         return obs, reward, terminated, truncated, info
 
 
+@pytest.mark.parametrize("use_descriptions", [True, False], ids=["task_description", "task"])
+def test_eval_policy_records_each_env_task(tmp_path: Path, use_descriptions: bool) -> None:
+    class _DescribedEnv(DummyCountingEnv):
+        task: str
+
+        @property
+        def task_description(self) -> str:
+            return f"{self.task} at step {self.step_count}"
+
+    env_cls = _DescribedEnv if use_descriptions else DummyCountingEnv
+    env = gym.vector.SyncVectorEnv([lambda: env_cls(max_steps=2)] * 2)
+    tasks = ["push", "pull"]
+    pipeline = PolicyProcessorPipeline([])
+    try:
+        env.set_attr("task", tasks)
+        eval_policy(
+            env=env,
+            policy=make_dummy_policy(),
+            env_preprocessor=pipeline,
+            env_postprocessor=pipeline,
+            preprocessor=pipeline,
+            postprocessor=_action_postprocessor(),
+            n_episodes=3,
+            max_episodes_rendered=0,
+            recording_dir=tmp_path,
+            env_features=_make_dummy_env_features(),
+        )
+    finally:
+        env.close()
+
+    # Only the first environment is recorded again in the partial last batch.
+    for i, task in enumerate(tasks):
+        dataset = LeRobotDataset(f"eval_recording_env_{i}", root=tmp_path / f"env_{i}")
+        expected = [f"{task} at step {step}" if use_descriptions else task for step in range(2)]
+        assert [dataset[j]["task"] for j in range(len(dataset))] == expected * (2 if i == 0 else 1)
+
+
 def _action_postprocessor() -> PolicyProcessorPipeline:
     return PolicyProcessorPipeline(
         [],
