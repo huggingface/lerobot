@@ -19,6 +19,33 @@ Either runs **locally**, in your Python environment, or **served** by `lerobot-e
 | Use or publish a simulator from the Hugging Face Hub | [EnvHub](./envhub)                                                                           |
 | Add a benchmark that LeRobot maintains in its CI     | [Adding a benchmark](./adding_benchmarks)                                                    |
 
+## Try PushT on CPU
+
+In PushT, a blue circle pushes a gray T onto a green target. Run one episode with the pretrained [VQ-BeT policy](https://huggingface.co/lerobot/vqbet_pusht) to see how it steers the circle. You don't need a robot, a GPU, or a Hugging Face account.
+
+From the root of a [LeRobot checkout](./installation#from-source), use [uv](https://docs.astral.sh/uv/) to run the command for your platform. The first run installs the dependencies and downloads the model (about 158 MB).
+
+**macOS and Linux**
+
+```bash
+uv run --extra evaluation --extra pusht lerobot-eval \
+  --env.type=pusht --policy.path=lerobot/vqbet_pusht --policy.device=cpu \
+  --eval.n_episodes=1 --seed=42 --output_dir=outputs/pusht-demo
+```
+
+**Windows**
+
+Download the checkpoint to a local directory first to avoid a [path separator issue](https://github.com/huggingface/lerobot/issues/2552) with Hub model IDs.
+
+```powershell
+uv run hf download lerobot/vqbet_pusht --local-dir outputs/models/vqbet_pusht
+uv run --extra evaluation --extra pusht lerobot-eval `
+  --env.type=pusht --policy.path=outputs/models/vqbet_pusht --policy.device=cpu `
+  --eval.n_episodes=1 --seed=42 --output_dir=outputs/pusht-demo
+```
+
+Open `outputs/pusht-demo/videos/PushT-v0_0/eval_episode_0.mp4` to watch the rollout. In `outputs/pusht-demo/eval_info.json`, `overall.n_success` tells you whether the policy reached the target. Change `--seed` to try a different starting position.
+
 ## Evaluate a checkpoint
 
 Locally, with the simulator installed next to LeRobot (see [LIBERO](./libero)):
