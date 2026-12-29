@@ -280,6 +280,7 @@ class GrootConfig(PreTrainedConfig):
     # `config.json` carries a `type` field, whereas a raw NVIDIA GR00T checkpoint has no such
     # field and so can only be loaded through `base_model_path` (`--policy.base_model_path`).
     # Defaults to GROOT_N1_7_BASE_MODEL when unset (resolved in __post_init__).
+    # For a full fine-tune, a folder with only the base model's config.json and processor_config.json is enough.
     base_model_path: str | None = None
 
     # Optional named action transform applied after raw N1.7 checkpoint decoding and before env.step().

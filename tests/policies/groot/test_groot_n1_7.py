@@ -3014,10 +3014,10 @@ def test_gr00t_n1_7_from_pretrained_defers_backbone_weight_loading(monkeypatch, 
         classmethod(fake_super_from_pretrained),
     )
 
-    loaded = groot_n1_7.GR00TN17.from_pretrained(str(tmp_path))
+    loaded = groot_n1_7.GR00TN17.from_pretrained(str(tmp_path / "missing"))
 
     assert isinstance(loaded, FakeLoadedModel)
-    assert called["pretrained_model_name_or_path"] == str(tmp_path)
+    assert called["pretrained_model_name_or_path"] == str(tmp_path / "missing")
     assert called["load_backbone_weights"] is False
     assert called["transformers_loading_kwargs"]["trust_remote_code"] is False
 
