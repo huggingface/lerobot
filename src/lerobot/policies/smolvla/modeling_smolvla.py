@@ -601,12 +601,10 @@ class VLAFlowMatching(nn.Module):
     def sample_time(self, bsize, device):
         return sample_time_beta(bsize, device, alpha=1.5, beta=1.0, scale=0.999, offset=0.001)
 
-    def embed_prefix(
-        self, images, img_masks, lang_tokens, lang_masks, state: torch.Tensor = None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Embed images with SigLIP and language tokens with embedding layer to prepare
-        for SmolVLM transformer processing.
-        """
+    def _embed_vl_prefix(
+        self, images, img_masks, lang_tokens, lang_masks
+    ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+        """Embed the vision and language tokens that precede the robot state token."""
         embs = []
         pad_masks = []
         att_masks = []
@@ -630,7 +628,6 @@ class VLAFlowMatching(nn.Module):
                 pad_masks.append(image_start_mask)
 
             img_emb = self.vlm_with_expert.embed_image(img)
-            img_emb = img_emb
 
             # Normalize image embeddings
             img_emb_dim = img_emb.shape[-1]
@@ -667,21 +664,41 @@ class VLAFlowMatching(nn.Module):
 
         num_lang_embs = lang_emb.shape[1]
         att_masks += [0] * num_lang_embs
+        return torch.cat(embs, dim=1), torch.cat(pad_masks, dim=1), att_masks
+
+    def _embed_prefix_with_vl_len(
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        lang_masks,
+        state: torch.Tensor = None,
+        *,
+        freeze_vl: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        if freeze_vl:
+            with torch.no_grad():
+                vl_embs, vl_pad_masks, att_masks = self._embed_vl_prefix(
+                    images, img_masks, lang_tokens, lang_masks
+                )
+        else:
+            vl_embs, vl_pad_masks, att_masks = self._embed_vl_prefix(
+                images, img_masks, lang_tokens, lang_masks
+            )
+        vl_len = vl_embs.shape[1]
 
         state_emb = self.state_proj(state)
         state_emb = state_emb[:, None, :] if state_emb.ndim == 2 else state_emb
-        embs.append(state_emb)
         bsize = state_emb.shape[0]
         device = state_emb.device
 
         states_seq_len = state_emb.shape[1]
         state_mask = torch.ones(bsize, states_seq_len, dtype=torch.bool, device=device)
-        pad_masks.append(state_mask)
 
         # Set attention masks so that image and language inputs do not attend to state or actions
         att_masks += [1] * (states_seq_len)
-        embs = torch.cat(embs, dim=1)
-        pad_masks = torch.cat(pad_masks, dim=1)
+        embs = torch.cat([vl_embs, state_emb], dim=1)
+        pad_masks = torch.cat([vl_pad_masks, state_mask], dim=1)
         att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks.device)
         att_masks = att_masks[None, :]
 
@@ -693,6 +710,17 @@ class VLAFlowMatching(nn.Module):
 
         att_masks = att_masks.expand(bsize, -1)
 
+        return embs, pad_masks, att_masks, vl_len
+
+    def embed_prefix(
+        self, images, img_masks, lang_tokens, lang_masks, state: torch.Tensor = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Embed images with SigLIP and language tokens with embedding layer to prepare
+        for SmolVLM transformer processing.
+        """
+        embs, pad_masks, att_masks, _ = self._embed_prefix_with_vl_len(
+            images, img_masks, lang_tokens, lang_masks, state=state
+        )
         return embs, pad_masks, att_masks
 
     def embed_suffix(self, noisy_actions, timestep):
@@ -738,6 +766,18 @@ class VLAFlowMatching(nn.Module):
         att_masks = att_masks[None, :].expand(bsize, len(att_masks))
         return embs, pad_masks, att_masks
 
+    def _can_prefill_frozen_vl_prefix(self) -> bool:
+        """Return True when the entire VLM backbone is frozen and autograd is active.
+
+        Because vision and language tokens have `att_mask == 0` and never attend to the robot
+        state or action suffix, prefilling their K/V cache under `torch.no_grad()` is
+        mathematically identical to the full joint pass while avoiding saving/backpropagating
+        activations across all frozen VLM layers for the image+language tokens.
+        """
+        if not torch.is_grad_enabled() or not self.vlm_with_expert.train_expert_only:
+            return False
+        return not any(p.requires_grad for p in self.vlm_with_expert.vlm.parameters())
+
     def forward(
         self, images, img_masks, lang_tokens, lang_masks, state, actions, noise=None, time=None
     ) -> Tensor:
@@ -749,23 +789,50 @@ class VLAFlowMatching(nn.Module):
             time = self.sample_time(actions.shape[0], actions.device)
 
         x_t, u_t, _ = make_flow_matching_inputs(actions, noise, time, convention=FlowConvention.NOISE_AT_ONE)
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks, state=state
-        )
-        suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(x_t, time)
+        if self._can_prefill_frozen_vl_prefix():
+            prefix_embs, prefix_pad_masks, prefix_att_masks, vl_len = self._embed_prefix_with_vl_len(
+                images, img_masks, lang_tokens, lang_masks, state=state, freeze_vl=True
+            )
+            suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(x_t, time)
+            pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
+            att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+            att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+            position_ids = torch.cumsum(pad_masks, dim=1) - 1
 
-        pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
-        att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+            with torch.no_grad():
+                _, vl_kv_cache = self.vlm_with_expert.forward(
+                    attention_mask=att_2d_masks[:, :vl_len, :vl_len],
+                    position_ids=position_ids[:, :vl_len],
+                    past_key_values=None,
+                    inputs_embeds=[prefix_embs[:, :vl_len], None],
+                    use_cache=True,
+                )
 
-        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
-        position_ids = torch.cumsum(pad_masks, dim=1) - 1
-        (_, suffix_out), _ = self.vlm_with_expert.forward(
-            attention_mask=att_2d_masks,
-            position_ids=position_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, suffix_embs],
-            use_cache=False,
-        )
+            (_, suffix_out), _ = self.vlm_with_expert.forward(
+                attention_mask=att_2d_masks[:, vl_len:, :],
+                position_ids=position_ids[:, vl_len:],
+                past_key_values=vl_kv_cache,
+                inputs_embeds=[prefix_embs[:, vl_len:], suffix_embs],
+                use_cache=True,
+            )
+        else:
+            prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+                images, img_masks, lang_tokens, lang_masks, state=state
+            )
+            suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(x_t, time)
+
+            pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
+            att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+
+            att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+            position_ids = torch.cumsum(pad_masks, dim=1) - 1
+            (_, suffix_out), _ = self.vlm_with_expert.forward(
+                attention_mask=att_2d_masks,
+                position_ids=position_ids,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs, suffix_embs],
+                use_cache=False,
+            )
         suffix_out = suffix_out[:, -self.config.chunk_size :]
         # Original openpi code, upcast attention output
         suffix_out = suffix_out.to(dtype=torch.float32)
