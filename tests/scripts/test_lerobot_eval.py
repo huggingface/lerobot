@@ -339,6 +339,33 @@ def _action_postprocessor() -> PolicyProcessorPipeline:
     )
 
 
+@pytest.mark.parametrize("next_reward", [-4.0, np.nan])
+def test_eval_policy_ignores_autoreset_episodes(next_reward: float) -> None:
+    class OneStepEnv(DummyCountingEnv):
+        episodes = 0
+
+        def step(self, action: np.ndarray):
+            obs, *_ = super().step(action)
+            self.episodes += 1
+            success = self.episodes > 1
+            return obs, next_reward if success else -2.0, True, False, {"is_success": success}
+
+    # The short environment starts new episodes while the other finishes its first.
+    env = gym.vector.SyncVectorEnv([DummyCountingEnv, OneStepEnv], autoreset_mode="SameStep")
+    pipeline = PolicyProcessorPipeline([])
+    try:
+        info = eval_policy(env, make_dummy_policy(), pipeline, pipeline, pipeline, _action_postprocessor(), 2)
+    finally:
+        env.close()
+
+    long, short = info["per_episode"]
+    assert (long["sum_reward"], long["max_reward"], long["success"]) == (1.0, 1.0, True)
+    assert (short["sum_reward"], short["max_reward"], short["success"]) == (-2.0, -2.0, False)
+    assert info["aggregated"]["avg_sum_reward"] == -0.5
+    assert info["aggregated"]["avg_max_reward"] == -0.5
+    assert info["aggregated"]["pc_success"] == 50.0
+
+
 def _make_dummy_env_features() -> dict:
     return {
         "agent_pos": PolicyFeature(type=FeatureType.STATE, shape=(4,)),

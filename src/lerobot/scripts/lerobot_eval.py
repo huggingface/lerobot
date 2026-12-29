@@ -64,7 +64,6 @@ from pathlib import Path
 from pprint import pformat
 from typing import TYPE_CHECKING, Any, TypedDict
 
-import einops
 import gymnasium as gym
 import numpy as np
 import torch
@@ -299,6 +298,7 @@ def rollout(
     step = 0
     # Keep track of which environments are done.
     done = np.array([False] * env.num_envs)
+    succeeded = np.zeros_like(done)
     max_steps = env.call("_max_episode_steps")[0]
     if max_episode_steps is not None:
         max_steps = min(max_steps, max_episode_steps)
@@ -412,6 +412,7 @@ def rollout(
                         recording_datasets[env_idx].save_episode()
                 raw_observation = deepcopy(observation)
 
+            succeeded |= np.asarray(successes, dtype=bool) & ~done
             done = episode_ends | done
 
             all_actions.append(torch.from_numpy(action_numpy))
@@ -428,10 +429,7 @@ def rollout(
             )
 
             step += 1
-            running_success_rate = (
-                einops.reduce(torch.stack(all_successes, dim=1), "b n -> b", "any").numpy().mean()
-            )
-            progbar.set_postfix({"running_success_rate": f"{running_success_rate.item() * 100:.1f}%"})
+            progbar.set_postfix({"running_success_rate": f"{succeeded.mean():.1%}"})
             progbar.update()
     finally:
         for ds in owned_datasets:
@@ -638,22 +636,14 @@ def eval_policy(
                 ),
             )
 
-            # Figure out where in each rollout sequence the first done condition was encountered (results after
-            # this won't be included).
-            n_steps = rollout_data["done"].shape[1]
-            # Note: this relies on a property of argmax: that it returns the first occurrence as a tiebreaker.
+            # Include the first terminal transition, then ignore any auto-reset episodes.
             done_indices = torch.argmax(rollout_data["done"].to(int), dim=1)
-
-            # Make a mask with shape (batch, n_steps) to mask out rollout data after the first done
-            # (batch-element-wise). Note the `done_indices + 1` to make sure to keep the data from the done step.
-            mask = (torch.arange(n_steps) <= einops.repeat(done_indices + 1, "b -> b s", s=n_steps)).int()
-            # Extend metrics.
-            batch_sum_rewards = einops.reduce((rollout_data["reward"] * mask), "b n -> b", "sum")
-            sum_rewards.extend(batch_sum_rewards.tolist())
-            batch_max_rewards = einops.reduce((rollout_data["reward"] * mask), "b n -> b", "max")
-            max_rewards.extend(batch_max_rewards.tolist())
-            batch_successes = einops.reduce((rollout_data["success"] * mask), "b n -> b", "any")
-            all_successes.extend(batch_successes.tolist())
+            rewards = rollout_data["reward"]
+            valid = torch.arange(rewards.shape[1], device=rewards.device) <= done_indices[:, None]
+            sum_rewards.extend(rewards.masked_fill(~valid, 0).sum(dim=1).tolist())
+            # The first reward is always valid, even when all rewards are negative.
+            max_rewards.extend(torch.where(valid, rewards, rewards[:, :1]).amax(dim=1).tolist())
+            all_successes.extend((rollout_data["success"].bool() & valid).any(dim=1).tolist())
             if seeds:
                 all_seeds.extend(seeds)
             else:
