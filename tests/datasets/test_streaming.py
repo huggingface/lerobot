@@ -71,7 +71,7 @@ def test_streaming_dataset_forwards_token_to_metadata_and_remote_worker_io(
     assert ensure_sidecar.call_args.kwargs["token"] is (None if from_local else token)
     assert dataset._streaming_io_token is (None if from_local else token)
     assert dataset._data_root == (
-        f"{requested_root}{in_repo}" if from_local else f"hf://datasets/{DUMMY_REPO_ID}@{'a' * 40}{in_repo}"
+        str(metadata.root) if from_local else f"hf://datasets/{DUMMY_REPO_ID}@{'a' * 40}{in_repo}"
     )
 
 
