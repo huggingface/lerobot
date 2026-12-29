@@ -16,6 +16,7 @@
 
 import math
 import time
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, Self, cast, runtime_checkable
 
@@ -25,6 +26,7 @@ import torchvision.transforms.functional as F  # noqa: N812
 
 from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.teleoperators import TeleopEvents
+from lerobot.utils.constants import OBS_IMAGE
 
 if TYPE_CHECKING:
     from lerobot.teleoperators import Teleoperator
@@ -587,7 +589,8 @@ class RewardClassifierProcessorStep(ProcessorStep):
     Applies a pretrained reward classifier to image observations to predict success.
 
     This step uses a model to determine if the current state is successful, updating
-    the reward and potentially terminating the episode.
+    the reward and potentially terminating the episode. If a required camera image
+    is missing, the step preserves the existing reward and termination state.
 
     Attributes:
         pretrained_path: Path to the pretrained reward classifier model.
@@ -639,6 +642,17 @@ class RewardClassifierProcessorStep(ProcessorStep):
         images = {key: value for key, value in observation.items() if "image" in key}
 
         if not images:
+            return new_transition
+
+        # The classifier indexes every configured view. An unrelated camera cannot replace a missing one.
+        config = getattr(self.reward_classifier, "config", None)
+        features = getattr(config, "input_features", None) or {}
+        missing = [key for key in features if key.startswith(OBS_IMAGE) and images.get(key) is None]
+        if missing:
+            warnings.warn(
+                f"Skipping reward classification for this step. Missing images: {', '.join(missing)}",
+                stacklevel=2,
+            )
             return new_transition
 
         # Run reward classifier
