@@ -5,9 +5,11 @@ This guide uses `conda` (via miniforge) to manage environments (recommended). If
 ## Step 1 (`conda` only): Install [`miniforge`](https://conda-forge.org/download/)
 
 ```bash
-wget "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh"
+curl -fsSLO "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh"
 bash Miniforge3-$(uname)-$(uname -m).sh
 ```
+
+`curl` ships with both macOS and Linux, so this works without installing `wget`. When the installer finishes, open a new terminal (or run `source ~/.bashrc`, or `source ~/.zshrc` on macOS) so the `conda` command is found in the next step.
 
 ## Step 2: Environment Setup
 
