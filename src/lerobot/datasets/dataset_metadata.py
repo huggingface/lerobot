@@ -15,6 +15,7 @@
 # limitations under the License.
 import contextlib
 import logging
+import re
 from collections.abc import Callable, Iterable
 from copy import deepcopy
 from pathlib import Path
@@ -128,6 +129,8 @@ class LeRobotDatasetMetadata:
         self.repo_type = repo_type
         self._requested_revision: str | None = revision or None
         self.revision: str | None = self._requested_revision or CODEBASE_VERSION
+        # Hub-cache snapshot commit; the public revision remains the selected branch/tag.
+        self._snapshot_revision: str | None = None
         self._requested_root = Path(root) if root is not None else None
         if self._requested_root is not None:
             repo_root = self._requested_root
@@ -301,7 +304,7 @@ class LeRobotDatasetMetadata:
             return
         token_kwargs = {} if token is None else {"token": token}
         if self._requested_root is None:
-            self.root = Path(
+            snapshot_root = Path(
                 snapshot_download(
                     self.repo_id,
                     repo_type="dataset",
@@ -311,7 +314,10 @@ class LeRobotDatasetMetadata:
                     ignore_patterns=ignore_patterns,
                     **token_kwargs,
                 )
-            ) / (self.subfolder or "")
+            )
+            self.root = snapshot_root / (self.subfolder or "")
+            if snapshot_root.parent.name == "snapshots" and re.fullmatch(r"[0-9a-f]{40}", snapshot_root.name):
+                self._snapshot_revision = snapshot_root.name
             return
 
         self._requested_root.mkdir(exist_ok=True, parents=True)
@@ -902,6 +908,7 @@ class LeRobotDatasetMetadata:
         write_info(obj.info, obj.root)
         obj._requested_revision = None
         obj.revision = None
+        obj._snapshot_revision = None
         obj._pq_writer = None
         obj.latest_episode = None
         obj._metadata_buffer = []
