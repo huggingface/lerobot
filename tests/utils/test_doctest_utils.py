@@ -90,6 +90,7 @@ def test_hardware_examples_are_dropped_when_requested():
     for source in [
         '>>> robot = SO101Follower(SO101FollowerConfig(port="/dev/ttyACM0"))',
         ">>> robot.connect()",
+        '>>> path = hf_hub_download(repo_id="lerobot/act", filename="config.json")',
         '>>> policy = ACTPolicy.from_pretrained("lerobot/act")',
     ]:
         string = f"""
