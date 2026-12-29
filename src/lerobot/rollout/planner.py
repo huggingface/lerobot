@@ -197,6 +197,19 @@ class VlmPlanner:
         return rendered[MESSAGES_RENDERED]
 
     def build_user_content(self, obs_processed: dict, query: PolicyQuery, task: str) -> list[dict]:
+        # Validate the current frame before trimming assessments to the requested history window.
+        camera_key = self.config.camera_key
+        try:
+            current = self.observation_blocks("Current observation:", obs_processed)
+        except (TypeError, ValueError) as exc:
+            if camera_key is None:
+                raise
+            raise ValueError(f"Invalid current image for camera {camera_key!r}: {exc}") from exc
+        if camera_key is not None and not any(
+            block["type"] == "image" and all(block["image"].size) for block in current
+        ):
+            raise ValueError(f"No valid image for camera {camera_key!r} in the current observation")
+
         content = [text_block(self.request_text(query, task))]
         assessments = self.recent_assessments(query)
         for index, (observation, instruction) in enumerate(query.history, start=1):
@@ -206,7 +219,7 @@ class VlmPlanner:
                 content.append(
                     text_block(f"Your assessment after observation {index}: {assessments[index - 1]}")
                 )
-        content += self.observation_blocks("Current observation:", obs_processed)
+        content += current
         return content
 
     def request_text(self, query: PolicyQuery, task: str) -> str:
