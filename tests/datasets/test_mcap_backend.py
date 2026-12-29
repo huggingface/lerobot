@@ -57,10 +57,12 @@ from lerobot.datasets.mcap_utils import (
     _recover_frames_by_position,
     _strip_sei_nal_units,
     build_gop_time_and_keyframe_index,
+    iter_decode_by_position_torchcodec,
     keyframe_index_column,
     log_time_column,
     mux_and_decode_by_position,
     mux_and_decode_by_position_torchcodec,
+    torchcodec_decodes_raw_frames,
 )
 from lerobot.datasets.video_utils import FrameTimestampError
 from lerobot.utils.import_utils import get_safe_default_video_backend
@@ -672,13 +674,61 @@ def test_pyav_cache_keeps_decoder_frames_and_serves_identical_pixels(gop_ingest_
     )
 
 
-@pytest.mark.parametrize("video_backend", ["pyav", "torchcodec"])
-def test_ingest_gop_video_random_access_correctness(gop_ingest_root, video_backend):
+def test_torchcodec_cache_keeps_raw_frames_and_serves_matching_pixels(gop_ingest_root):
+    """With TorchCodec 0.17+, the cache holds every decoded frame as a ``RawFrame`` (the
+    decoder's own YUV) and converts to RGB only when one is served, like the pyav path."""
+    if get_safe_default_video_backend() != "torchcodec" or not torchcodec_decodes_raw_frames():
+        pytest.skip("needs TorchCodec 0.17+ able to decode on this platform")
+    from torchcodec.decoders import RawFrame
+
+    dst_root, ground_truth = gop_ingest_root
+    ds = LeRobotDataset("gop/mcap", root=dst_root, return_uint8=True, video_backend="torchcodec")
+    start = int(ds.meta.episodes[0]["dataset_from_index"])
+    target = GOP_SIZE - 1  # decoding it decodes (and caches) the whole first GOP
+    for local_idx in (target, target, 1):  # fresh decode, cache hit, earlier frame of the window
+        actual = ds[start + local_idx][GOP_VIDEO_KEY].numpy().astype(int)
+        assert np.abs(actual - np.transpose(ground_truth[0][local_idx], (2, 0, 1))).max() <= 2
+    cached = list(ds.reader._gop_frame_cache._items.values())
+    assert len(cached) == GOP_SIZE
+    assert all(isinstance(frame, RawFrame) for frame, _nbytes in cached)
+    h, w = ground_truth[0][0].shape[:2]
+    assert all(nbytes == h * w * 3 // 2 for _frame, nbytes in cached)  # YUV 4:2:0, not RGB
+
+
+@pytest.mark.parametrize("leading_parameter_sets", [False, True])
+def test_torchcodec_raw_frames_match_pyav_by_position(leading_parameter_sets):
+    if get_safe_default_video_backend() != "torchcodec" or not torchcodec_decodes_raw_frames():
+        pytest.skip("needs TorchCodec 0.17+ able to decode on this platform")
+    from torchcodec.decoders import ColorConverter
+
+    packets, _ = _encode_gop_h264(GOP_SIZE * 3 + 5, GOP_FPS, GOP_SIZE, seed=5)
+    if leading_parameter_sets:
+        packets = [_sps_pps_only(packets[0])] + packets
+    expected = {
+        pos: frame.to_ndarray(format="rgb24").transpose(2, 0, 1)
+        for pos, frame in mux_and_decode_by_position(packets, "h264").items()
+    }
+    raw = dict(iter_decode_by_position_torchcodec(packets, "h264"))
+    assert sorted(raw) == sorted(expected)
+    converter = ColorConverter()
+    for pos, frame in raw.items():
+        actual = converter.convert(frame).data.numpy().astype(int)
+        assert np.abs(actual - expected[pos].astype(int)).max() <= 2, pos
+
+
+@pytest.mark.parametrize("video_backend", ["pyav", "torchcodec", "torchcodec-rgb-only"])
+def test_ingest_gop_video_random_access_correctness(gop_ingest_root, video_backend, monkeypatch):
     """Decoded frames at scattered/shuffled indices -- not just sequential ones -- must
     match what a plain, from-scratch decode of the same packets produces (exactly for
-    pyav; torchcodec's own RGB conversion may round a pixel differently)."""
-    if video_backend == "torchcodec" and get_safe_default_video_backend() != "torchcodec":
+    pyav; torchcodec's own RGB conversion may round a pixel differently).
+    ``torchcodec-rgb-only`` is the path for TorchCodec before 0.17 (no raw frames)."""
+    if video_backend != "pyav" and get_safe_default_video_backend() != "torchcodec":
         pytest.skip("torchcodec cannot decode on this platform")
+    if video_backend == "torchcodec-rgb-only":
+        import lerobot.datasets.mcap_backend as mcap_backend
+
+        monkeypatch.setattr(mcap_backend, "torchcodec_decodes_raw_frames", lambda: False)
+        video_backend = "torchcodec"
     dst_root, ground_truth = gop_ingest_root
     ds = LeRobotDataset("gop/mcap", root=dst_root, return_uint8=True, video_backend=video_backend)
     max_diff = 0 if video_backend == "pyav" else 2

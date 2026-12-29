@@ -82,6 +82,7 @@ from .mcap_utils import (  # noqa: F401
     build_channel_time_index,
     episode_mcap_path,
     iter_decode_by_position,
+    iter_decode_by_position_torchcodec,
     keyframe_index_column,
     load_topic_map,
     localize_root,
@@ -89,6 +90,7 @@ from .mcap_utils import (  # noqa: F401
     mux_and_decode_by_position,
     mux_and_decode_by_position_torchcodec,
     topic_for_key,
+    torchcodec_decodes_raw_frames,
     unpack_tensor,
 )
 from .utils import resolve_episode_indices
@@ -96,6 +98,8 @@ from .video_utils import FrameTimestampError
 
 if TYPE_CHECKING or _mcap_available:
     from mcap.records import Schema
+if TYPE_CHECKING:
+    from torchcodec.decoders import RawFrame
 if TYPE_CHECKING or _mcap_protobuf_available:
     from mcap_protobuf.decoder import DecoderFactory
 
@@ -132,8 +136,8 @@ class _GopFrameLRU:
     The pyav path caches frames as the decoder produced them (``av.VideoFrame``, YUV
     4:2:0 for typical streams: half the bytes of RGB) and converts to RGB only when a
     frame is actually served -- most frames of a window are cached but never served.
-    The torchcodec path only returns RGB, so it decodes only the requested frames to
-    RGB and caches those.
+    The torchcodec path does the same with ``RawFrame``s (TorchCodec 0.17+). Older
+    TorchCodec only outputs RGB, so it converts only the requested frames and caches those.
     """
 
     def __init__(self, byte_budget: int):
@@ -149,7 +153,7 @@ class _GopFrameLRU:
         return self._items[key][0]
 
     def put(self, key: tuple[int, str, int], frame: _CachedFrame) -> None:
-        nbytes = frame.nbytes if isinstance(frame, np.ndarray) else sum(p.buffer_size for p in frame.planes)
+        nbytes = _cached_frame_nbytes(frame)
         if key in self._items:
             self._total_bytes -= self._items[key][1]
         self._items[key] = (frame, nbytes)
@@ -290,15 +294,30 @@ def _default_gop_frame_cache_bytes(
     return min(int(total_bytes * _GOP_FRAME_CACHE_MARGIN), _GOP_FRAME_CACHE_CEILING_BYTES)
 
 
-type _CachedFrame = np.ndarray | av.VideoFrame
+type _CachedFrame = np.ndarray | av.VideoFrame | RawFrame
+
+
+def _cached_frame_nbytes(frame: _CachedFrame) -> int:
+    if isinstance(frame, np.ndarray):
+        return frame.nbytes
+    if isinstance(frame, av.VideoFrame):
+        return sum(p.buffer_size for p in frame.planes)
+    return sum(p.numel() * p.element_size() for p in frame.planes)
 
 
 def _frame_to_uint8_chw(frame: _CachedFrame) -> np.ndarray:
-    """Cached frame -> channel-first uint8 RGB array. An ``av.VideoFrame`` (pyav path) is
-    converted here, at serve time; an array (torchcodec path) already is in this form."""
+    """Cached frame -> channel-first uint8 RGB array. A decoder frame (``av.VideoFrame``
+    or TorchCodec ``RawFrame``) is converted here, at serve time; an array (TorchCodec
+    before 0.17) already is in this form."""
     if isinstance(frame, np.ndarray):
         return frame
-    return np.transpose(frame.to_ndarray(format="rgb24"), (2, 0, 1))
+    if isinstance(frame, av.VideoFrame):
+        return np.transpose(frame.to_ndarray(format="rgb24"), (2, 0, 1))
+    from torchcodec.decoders import ColorConverter
+
+    # A converter is stateless per frame and costs microseconds: one per call keeps it
+    # out of thread-shared and pickled state.
+    return ColorConverter().convert(frame).data.numpy()
 
 
 def _convert_frame_dtype(array_uint8_chw: np.ndarray, dtype: DTypeLike) -> np.ndarray:
@@ -971,7 +990,7 @@ class McapDatasetReader(BaseDatasetReader):
                 # this call needed: it was decoded either way, and a later sample
                 # landing elsewhere in the same window (very likely -- see
                 # _GopFrameLRU's docstring) gets it for free instead of re-decoding.
-                # torchcodec only returns the targets (see _decode_messages_muxed).
+                # TorchCodec before 0.17 only returns the targets (see _decode_messages_muxed).
                 # Frames are consumed as they're decoded, and targets converted right
                 # away, so memory stays within the cache budget instead of also holding a
                 # whole window (and a target can't be evicted before it's served).
@@ -1019,14 +1038,17 @@ class McapDatasetReader(BaseDatasetReader):
 
         Dispatches on ``self._video_backend``: ``iter_decode_by_position`` (pyav, streams
         every frame of the window as an ``av.VideoFrame``, still in the decoder's pixel
-        format) or ``mux_and_decode_by_position_torchcodec``. TorchCodec only outputs RGB,
-        so converting a whole window would cost more than the decode itself: with
-        ``targets`` (log times), it returns only those frames.
+        format), ``iter_decode_by_position_torchcodec`` (TorchCodec 0.17+, same, as
+        ``RawFrame``s) or, for older TorchCodec, ``mux_and_decode_by_position_torchcodec``:
+        that one only outputs RGB, and converting a whole window would cost more than the
+        decode itself, so with ``targets`` (log times) it returns only those frames.
         """
         message_log_times = [t for t, _d in messages]
         raw_messages = [d for _t, d in messages]
         frames: Iterable[tuple[int, _CachedFrame]]
-        if self._video_backend == "torchcodec":
+        if self._video_backend == "torchcodec" and torchcodec_decodes_raw_frames():
+            frames = iter_decode_by_position_torchcodec(raw_messages, codec_name)
+        elif self._video_backend == "torchcodec":
             positions = (
                 None if targets is None else [i for i, t in enumerate(message_log_times) if t in targets]
             )

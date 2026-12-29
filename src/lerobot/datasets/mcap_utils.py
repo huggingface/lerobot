@@ -26,6 +26,7 @@ ingest and the reader.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import io
 import json
@@ -48,6 +49,8 @@ if TYPE_CHECKING or _mcap_available:
     from mcap.reader import SeekingReader, make_reader
 if TYPE_CHECKING or _av_available:
     import av
+if TYPE_CHECKING:
+    from torchcodec.decoders import RawFrame
 
 # One mcap file per episode, chunked the same way as the default/lance formats.
 DEFAULT_MCAP_PATH = DATA_DIR + "/" + CHUNK_FILE_PATTERN + ".mcap"
@@ -675,6 +678,58 @@ def _enable_frame_threading(stream: av.video.stream.VideoStream, thread_count: i
     stream.codec_context.thread_count = thread_count
 
 
+@functools.cache
+def torchcodec_decodes_raw_frames() -> bool:
+    """Whether the installed TorchCodec can hand out frames before color conversion
+    (``Demuxer`` + ``VideoPacketDecoder`` -> ``RawFrame``, public since TorchCodec 0.17)."""
+    try:
+        from torchcodec.decoders import ColorConverter, Demuxer, RawFrame, VideoPacketDecoder  # noqa: F401
+    except (ImportError, RuntimeError):  # RuntimeError: TorchCodec can't load FFmpeg here
+        return False
+    return True
+
+
+def iter_decode_by_position_torchcodec(
+    messages: list[bytes], codec: str, thread_count: int = 0
+) -> Iterator[tuple[int, RawFrame]]:
+    """TorchCodec counterpart of :func:`iter_decode_by_position`: yields
+    ``(position, frame)`` for every frame of the muxed run, as decoded, with each frame
+    still in the decoder's own pixel format (a ``RawFrame``, typically YUV 4:2:0: half
+    the bytes of RGB). Convert with ``torchcodec.decoders.ColorConverter`` only the
+    frames actually served. Needs :func:`torchcodec_decodes_raw_frames`.
+
+    Same mux step and position recovery as :func:`mux_and_decode_by_position_torchcodec`:
+    each message is muxed with one integer pts "second" per position, read back from the
+    frame's ``pts_seconds``.
+
+    ``thread_count`` is passed as ``num_ffmpeg_threads`` (0: FFmpeg picks; TorchCodec's
+    own default of 1 decodes on a single core).
+    """
+    require_package("av", extra="av-dep")  # still used to mux
+    require_package("torchcodec", extra="dataset")
+    from torchcodec.decoders import Demuxer
+
+    demuxer = Demuxer(_mux_annexb_to_buffer(messages, codec).getvalue())
+    decoder = demuxer.streams[0].make_decoder(num_ffmpeg_threads=thread_count)
+    seen: set[int] = set()
+
+    def positioned(frames: list[RawFrame]) -> Iterator[tuple[int, RawFrame]]:
+        for frame in frames:
+            position = round(frame.pts_seconds)
+            if position in seen:
+                raise ValueError(
+                    f"Two decoded frames (codec={codec!r}, {len(messages)} input messages) both "
+                    f"recovered position {position} -- the pts identity mapping is not unique "
+                    "for this stream, refusing to silently pick one."
+                )
+            seen.add(position)
+            yield position, frame
+
+    for packet in demuxer:
+        yield from positioned(decoder.decode(packet))
+    yield from positioned(decoder.drain())
+
+
 def mux_and_decode_by_position_torchcodec(
     messages: list[bytes], codec: str, thread_count: int = 0, positions: Iterable[int] | None = None
 ) -> dict[int, np.ndarray]:
@@ -682,8 +737,9 @@ def mux_and_decode_by_position_torchcodec(
     (:func:`_mux_annexb_to_buffer`, SEI-stripped, one integer pts "second" per message
     position), and each frame's position is read back from its ``pts_seconds``.
 
-    Returns ``{position: frame}`` as channel-first (``C, H, W``) uint8 RGB arrays: TorchCodec
-    only outputs RGB, so every frame it returns pays a color conversion. ``positions``
+    Returns ``{position: frame}`` as channel-first (``C, H, W``) uint8 RGB arrays: before
+    TorchCodec 0.17 (see :func:`iter_decode_by_position_torchcodec`), it only outputs RGB, so
+    every frame it returns pays a color conversion. ``positions``
     restricts the output to those message positions: TorchCodec still decodes from the
     window's keyframe but converts only the requested frames. A requested position that
     holds no picture of its own (a parameter-set-only message merged into the next one,
