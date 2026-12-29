@@ -177,6 +177,15 @@
         "--dataset.repo_id=lerobot/libero_plus"
       ]
     },
+    "reki": {
+      "extra": "reki",
+      "args": [
+        "--dataset.repo_id=lerobot/libero_plus",
+        "--compute_missing_quantiles=true",
+        "--policy.fps=20",
+        "--policy.chunk_size=20"
+      ]
+    },
     "smolvla": {
       "extra": "smolvla",
       "args": [
