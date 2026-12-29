@@ -175,6 +175,47 @@ def test_prediction_logs_the_first_env_on_prediction_topics(monkeypatch):
 
 
 @pytest.mark.viz
+@pytest.mark.parametrize("failed_index", [0, 1], ids=["startup", "worker"])
+def test_playback_propagates_read_errors_and_stops_server(monkeypatch, failed_index):
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    foxglove = pytest.importorskip("foxglove")
+    start_server = Mock()
+    error = ValueError("failed to decode frame")
+
+    class Dataset:
+        repo_id = "test/dataset"
+        fps = 30
+        meta = SimpleNamespace(camera_keys=[], depth_keys=[], features={})
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, index):
+            if index == failed_index:
+                raise error
+            start_server.call_args.kwargs["server_listener"].on_subscribe(None, None)
+            return {"frame_index": index}
+
+    # Bound the test if a worker exits without notifying the serving thread.
+    deadline = time.monotonic() + 5
+
+    def sleep(seconds):
+        if time.monotonic() >= deadline:
+            pytest.fail("playback did not exit after a read error")
+        time.sleep(min(seconds, 0.01))
+
+    monkeypatch.setattr(foxglove, "start_server", start_server)
+    monkeypatch.setattr(fv, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+    with pytest.raises(ValueError) as exc:
+        fv.serve_foxglove_dataset_playback(Dataset(), 0)
+    assert exc.value is error
+    start_server.return_value.stop.assert_called_once_with()
+
+
+@pytest.mark.viz
 def test_dataset_playback_logs_each_score_on_its_own_topic(monkeypatch):
     pytest.importorskip("foxglove")
     import threading
