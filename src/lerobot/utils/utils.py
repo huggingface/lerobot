@@ -314,10 +314,14 @@ class SuppressProgressBars:
     ```
     """
 
+    def __init__(self):
+        self._enabled_stack: list[bool] = []
+
     def __enter__(self):
         try:
-            from datasets.utils.logging import disable_progress_bar
+            from datasets.utils.logging import disable_progress_bar, is_progress_bar_enabled
 
+            self._enabled_stack.append(is_progress_bar_enabled())
             disable_progress_bar()
         except ImportError:
             logging.getLogger(__name__).debug(
@@ -325,12 +329,10 @@ class SuppressProgressBars:
             )
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        try:
+        if self._enabled_stack and self._enabled_stack.pop():
             from datasets.utils.logging import enable_progress_bar
 
             enable_progress_bar()
-        except ImportError:
-            pass
 
 
 class TimerManager:
