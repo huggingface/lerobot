@@ -40,6 +40,8 @@ Links:
 - Grip: hold the phone in **both hands**, one thumb on the enable button (`B1`) and the other on the gripper slider (`A3`), so you can drive the arm and the gripper at the same time without changing grip. Keep the phone flat while you do it — its pose is the command, so re-gripping mid-motion moves the robot.
 - Robot start pose: `teleoperate.py` moves the arm to its [homing pose](./so101#calibrate) on startup (before the phone is calibrated), and on Ctrl+C moves it back to the position it was found in when the script started. Homing commands each body joint to the half-turn value that `set_half_turn_homings()` centred on during calibration — the pose held in the calibration diagram — while the gripper is left where it is so homing never closes it on something. This matters because targets are solved with IK from wherever the arm is when you press the enable button — a folded or fully stretched arm has little room left and runs into its joint limits. The other example scripts (`record.py`, `evaluate.py`, `replay.py`) do not home the arm, so place it there yourself before starting them.
 
+The teleoperation and recording examples skip frames when the phone has no valid pose. On iOS, a packet with a missing or invalid pose clears the stored button and slider values. After tracking recovers, the arm and gripper each wait for a fresh reading of their control.
+
 <img src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/phone_teleop.webp" alt="Phone teleop orientation" title="Phone teleop orientation" width="40%">
 
 ### Step 1: Choose the platform

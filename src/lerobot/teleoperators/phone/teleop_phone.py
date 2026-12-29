@@ -276,7 +276,10 @@ class IOSPhone(BasePhone, Teleoperator):
         pose = fbk[0]
         ar_pos = getattr(pose, "ar_position", None)
         ar_quat = getattr(pose, "ar_orientation", None)
-        if ar_pos is None or ar_quat is None:
+        # A packet we skip can contain the release of B1 or A3. Don't replay
+        # an older command when tracking returns with those pins omitted.
+        if ar_pos is None or not np.isfinite(ar_pos).all() or ar_quat is None:
+            self._clear_latched_inputs()
             return None
         # HEBI provides orientation in w, x, y, z format.
         # Scipy's Rotation expects x, y, z, w.
@@ -287,6 +290,7 @@ class IOSPhone(BasePhone, Teleoperator):
         try:
             rot = Rotation.from_quat(quat_xyzw)
         except ValueError:
+            self._clear_latched_inputs()
             return None
         pos = ar_pos - rot.apply(self.config.camera_offset)
         return pos, rot, pose
@@ -325,6 +329,9 @@ class IOSPhone(BasePhone, Teleoperator):
     def disconnect(self) -> None:
         self._group = None
         self._feedback = None
+        self._clear_latched_inputs()
+
+    def _clear_latched_inputs(self) -> None:
         self._digital_state.clear()
         self._digital_seen_at.clear()
         self._analog_state.clear()
