@@ -25,6 +25,9 @@ When new_repo_id is specified, creates a new dataset.
 
 Path semantics (v2): --root and --new_root are exact dataset folders containing
 meta/, data/, videos/. When omitted, defaults to $HF_LEROBOT_HOME/{repo_id}.
+For a repository that holds several datasets, --subfolder and --new_subfolder select one of them: --root and
+--new_root are then the local copies of the repositories, and the datasets live in root/subfolder and
+new_root/new_subfolder. --new_subfolder defaults to --subfolder.
 
 Usage Examples:
 
@@ -48,6 +51,15 @@ Delete episodes and save to a new dataset at a specific path and with a new repo
         --new_root /path/to/pusht_filtered \
         --operation.type delete_episodes \
         --operation.episode_indices "[0, 2, 5]"
+
+Delete episodes from one dataset of a repository and save the result to another folder of this repository:
+    lerobot-edit-dataset \
+        --repo_id lab/cup \
+        --subfolder real/corrections \
+        --new_repo_id lab/cup \
+        --new_subfolder release/corrections \
+        --operation.type delete_episodes \
+        --operation.episode_indices "[7]"
 
 Split dataset by fractions (pusht_train, pusht_val):
     lerobot-edit-dataset \
@@ -243,6 +255,7 @@ import logging
 import os
 import shutil
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -256,6 +269,7 @@ from lerobot.configs import (
     rgb_encoder_defaults,
 )
 from lerobot.datasets import (
+    INFO_PATH,
     LeRobotDataset,
     convert_image_to_video_dataset,
     delete_episodes,
@@ -266,7 +280,8 @@ from lerobot.datasets import (
     remove_feature,
     split_dataset,
 )
-from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.utils.constants import HF_LEROBOT_HOME, HF_LEROBOT_HUB_CACHE
+from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.utils import init_logging
 
 
@@ -297,6 +312,8 @@ class MergeConfig(OperationConfig):
     # When False, keep one file per source file instead of packing into shards.
     concatenate_videos: bool = True
     concatenate_data: bool = True
+    # Path of each dataset inside its repository, null for a dataset at the repository root.
+    subfolders: list[str | None] | None = None
 
 
 @OperationConfig.register_subclass("remove_feature")
@@ -366,6 +383,16 @@ class EditDatasetConfig:
     new_root: str | None = None
     # Upload dataset to Hugging Face hub.
     push_to_hub: bool = False
+    # Path of the input dataset inside its repository, for repositories that hold several datasets. root is then the local copy of the repository and the dataset lives in root/subfolder.
+    subfolder: str | None = None
+    # Path of the edited dataset inside its repository: it is stored in new_root/new_subfolder. Defaults to subfolder, except for the Merge operation.
+    new_subfolder: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_dataset_subfolder(self.subfolder)
+        validate_dataset_subfolder(self.new_subfolder)
+        if self.new_subfolder is None and not isinstance(self.operation, MergeConfig):
+            self.new_subfolder = self.subfolder
 
 
 def _resolve_io_paths(
@@ -402,18 +429,48 @@ def get_output_path(
     new_repo_id: str | None,
     root: Path | str | None,
     new_root: Path | str | None,
+    subfolder: str | None = None,
+    new_subfolder: str | None = None,
 ) -> tuple[str, Path, Path | None]:
     output_repo_id, input_path, output_path = _resolve_io_paths(repo_id, new_repo_id, root, new_root)
+    input_path = input_path / (subfolder or "")
 
     # In case of in-place modification, create a backup of the original dataset (if it exists).
     backup_path: Path | None = None
-    if _is_in_place(input_path, output_path):
+    output_dataset = output_path / (new_subfolder or "")
+    if _is_in_place(input_path, output_dataset):
+        # A link to the input would still occupy the output path once the input is moved.
+        if new_subfolder is not None and not (
+            input_path.name == output_dataset.name and _is_in_place(input_path.parent, output_dataset.parent)
+        ):
+            raise ValueError(f"{input_path} and {output_dataset} are the same dataset: use the same path.")
         backup_path = input_path.with_name(input_path.name + "_old")
         if backup_path.exists():
+            if new_subfolder is not None:
+                # The neighbours of a subfolder can be other datasets of the repository.
+                raise FileExistsError(f"Cannot back up {input_path}: {backup_path} already exists.")
             shutil.rmtree(backup_path)
         shutil.move(input_path, backup_path)
 
     return output_repo_id, output_path, backup_path
+
+
+def _load_dataset(repo_id: str, root: str | None, subfolder: str | None) -> LeRobotDataset:
+    """Load an input dataset, from the local copy that the operations edit when there is one."""
+    # Without a root, LeRobotDataset skips a local repository downloaded from the Hub and reads the Hub version.
+    local_root = HF_LEROBOT_HOME / repo_id
+    if not root and subfolder is not None and (local_root / subfolder / INFO_PATH).is_file():
+        logging.info(f"Using the local copy at {local_root / subfolder}")
+        root = str(local_root)
+    return LeRobotDataset(repo_id, root=root, subfolder=subfolder)
+
+
+def _check_copy_target(input_path: Path, output_path: Path) -> None:
+    """Refuse to copy a dataset over an existing folder, or inside itself."""
+    if output_path.exists():
+        raise FileExistsError(f"The output dataset folder {output_path} already exists.")
+    if input_path.resolve() in output_path.resolve().parents:
+        raise ValueError(f"The output dataset {output_path} is inside the input dataset {input_path}.")
 
 
 def _require_repo_id(cfg: EditDatasetConfig) -> str:
@@ -440,12 +497,14 @@ def handle_delete_episodes(cfg: EditDatasetConfig) -> None:
         raise ValueError("episode_indices must be specified for delete_episodes operation")
 
     repo_id = _require_repo_id(cfg)
-    dataset = LeRobotDataset(repo_id, root=cfg.root)
+    dataset = _load_dataset(repo_id, cfg.root, cfg.subfolder)
     output_repo_id, output_dir, backup_path = get_output_path(
         repo_id,
         new_repo_id=cfg.new_repo_id,
         root=cfg.root,
         new_root=cfg.new_root,
+        subfolder=cfg.subfolder,
+        new_subfolder=cfg.new_subfolder,
     )
 
     # In case of in-place modification, make the dataset point to the backup directory
@@ -458,14 +517,15 @@ def handle_delete_episodes(cfg: EditDatasetConfig) -> None:
         episode_indices=cfg.operation.episode_indices,
         output_dir=output_dir,
         repo_id=output_repo_id,
+        output_subfolder=cfg.new_subfolder,
     )
 
-    logging.info(f"Dataset saved to {output_dir}")
+    logging.info(f"Dataset saved to {new_dataset.root}")
     logging.info(f"Episodes: {new_dataset.meta.total_episodes}, Frames: {new_dataset.meta.total_frames}")
 
     if cfg.push_to_hub:
         logging.info(f"Pushing to hub as {output_repo_id}")
-        LeRobotDataset(output_repo_id, root=output_dir).push_to_hub()
+        new_dataset.push_to_hub()
 
 
 def handle_split(cfg: EditDatasetConfig) -> None:
@@ -483,13 +543,14 @@ def handle_split(cfg: EditDatasetConfig) -> None:
         )
 
     repo_id = _require_repo_id(cfg)
-    dataset = LeRobotDataset(repo_id, root=cfg.root)
+    dataset = _load_dataset(repo_id, cfg.root, cfg.subfolder)
 
     logging.info(f"Splitting dataset {repo_id} with splits: {cfg.operation.splits}")
     split_datasets = split_dataset(
         dataset,
         splits=cfg.operation.splits,
         output_dir=cfg.new_root,
+        output_subfolder=cfg.new_subfolder,
     )
 
     for split_name, split_ds in split_datasets.items():
@@ -499,7 +560,7 @@ def handle_split(cfg: EditDatasetConfig) -> None:
 
         if cfg.push_to_hub:
             logging.info(f"Pushing {split_name} split to hub as {split_ds.repo_id}")
-            LeRobotDataset(split_ds.repo_id, root=split_ds.root).push_to_hub()
+            split_ds.push_to_hub()
 
 
 def handle_merge(cfg: EditDatasetConfig) -> None:
@@ -509,22 +570,25 @@ def handle_merge(cfg: EditDatasetConfig) -> None:
     if not cfg.operation.repo_ids:
         raise ValueError("repo_ids must be specified for merge operation")
 
+    if cfg.subfolder is not None:
+        raise ValueError(
+            "merge selects its source datasets with --operation.subfolders, not with --subfolder."
+        )
     if cfg.repo_id is not None or cfg.root is not None:
         logging.warning(
             "merge uses --new_repo_id and --new_root for the merged dataset. The --repo_id and --root parameters are ignored."
         )
 
-    if cfg.operation.roots:
-        if len(cfg.operation.roots) != len(cfg.operation.repo_ids):
-            raise ValueError("repo_ids and roots must have the same length for merge operation")
-        logging.info(f"Loading {len(cfg.operation.roots)} datasets to merge")
-        datasets = [
-            LeRobotDataset(repo_id=repo_id, root=root)
-            for repo_id, root in zip(cfg.operation.repo_ids, cfg.operation.roots, strict=True)
-        ]
-    else:
-        logging.info(f"Loading {len(cfg.operation.repo_ids)} datasets to merge")
-        datasets = [LeRobotDataset(repo_id) for repo_id in cfg.operation.repo_ids]
+    repo_ids = cfg.operation.repo_ids
+    roots: Sequence[str | None] = cfg.operation.roots or [None] * len(repo_ids)
+    subfolders = cfg.operation.subfolders or [None] * len(repo_ids)
+    if not len(repo_ids) == len(roots) == len(subfolders):
+        raise ValueError("repo_ids, roots and subfolders must have the same length for merge operation")
+    logging.info(f"Loading {len(repo_ids)} datasets to merge")
+    datasets = [
+        _load_dataset(repo_id, root, subfolder)
+        for repo_id, root, subfolder in zip(repo_ids, roots, subfolders, strict=True)
+    ]
 
     new_repo_id = _require_new_repo_id(cfg)
     output_dir = Path(cfg.new_root) if cfg.new_root else HF_LEROBOT_HOME / new_repo_id
@@ -536,16 +600,17 @@ def handle_merge(cfg: EditDatasetConfig) -> None:
         output_dir=output_dir,
         concatenate_videos=cfg.operation.concatenate_videos,
         concatenate_data=cfg.operation.concatenate_data,
+        output_subfolder=cfg.new_subfolder,
     )
 
-    logging.info(f"Merged dataset saved to {output_dir}")
+    logging.info(f"Merged dataset saved to {merged_dataset.root}")
     logging.info(
         f"Episodes: {merged_dataset.meta.total_episodes}, Frames: {merged_dataset.meta.total_frames}"
     )
 
     if cfg.push_to_hub:
         logging.info(f"Pushing to hub as {cfg.new_repo_id}")
-        LeRobotDataset(merged_dataset.repo_id, root=output_dir).push_to_hub()
+        merged_dataset.push_to_hub()
 
 
 def handle_remove_feature(cfg: EditDatasetConfig) -> None:
@@ -556,12 +621,14 @@ def handle_remove_feature(cfg: EditDatasetConfig) -> None:
         raise ValueError("feature_names must be specified for remove_feature operation")
 
     repo_id = _require_repo_id(cfg)
-    dataset = LeRobotDataset(repo_id, root=cfg.root)
+    dataset = _load_dataset(repo_id, cfg.root, cfg.subfolder)
     output_repo_id, output_dir, backup_path = get_output_path(
         repo_id,
         new_repo_id=cfg.new_repo_id,
         root=cfg.root,
         new_root=cfg.new_root,
+        subfolder=cfg.subfolder,
+        new_subfolder=cfg.new_subfolder,
     )
 
     # In case of in-place modification, make the dataset point to the backup directory
@@ -574,14 +641,15 @@ def handle_remove_feature(cfg: EditDatasetConfig) -> None:
         feature_names=cfg.operation.feature_names,
         output_dir=output_dir,
         repo_id=output_repo_id,
+        output_subfolder=cfg.new_subfolder,
     )
 
-    logging.info(f"Dataset saved to {output_dir}")
+    logging.info(f"Dataset saved to {new_dataset.root}")
     logging.info(f"Remaining features: {list(new_dataset.meta.features.keys())}")
 
     if cfg.push_to_hub:
         logging.info(f"Pushing to hub as {output_repo_id}")
-        LeRobotDataset(output_repo_id, root=output_dir).push_to_hub()
+        new_dataset.push_to_hub()
 
 
 def handle_modify_tasks(cfg: EditDatasetConfig) -> None:
@@ -597,13 +665,20 @@ def handle_modify_tasks(cfg: EditDatasetConfig) -> None:
             "Must specify at least one of new_task, episode_tasks, or task_replacements for modify_tasks operation"
         )
 
+    if cfg.new_subfolder != cfg.subfolder:
+        raise ValueError(
+            "modify_tasks modifies datasets in-place: it cannot save to a different --new_subfolder."
+        )
     if cfg.new_repo_id is not None or cfg.new_root is not None:
         logging.warning(
             "modify_tasks modifies datasets in-place. The --new_repo_id and --new_root parameters are ignored."
         )
 
     repo_id = _require_repo_id(cfg)
-    dataset = LeRobotDataset(repo_id, root=cfg.root)
+    dataset = _load_dataset(repo_id, cfg.root, cfg.subfolder)
+    if cfg.subfolder is not None and dataset.root.resolve().is_relative_to(HF_LEROBOT_HUB_CACHE.resolve()):
+        # The datasets of a repository share their identical files there.
+        raise ValueError(f"modify_tasks cannot edit the Hub cache: download {repo_id} and pass its --root.")
     logging.warning(f"Modifying dataset in-place at {dataset.root}. Original data will be overwritten.")
 
     # Convert episode_tasks keys from string to int if needed (CLI passes strings)
@@ -638,7 +713,7 @@ def handle_convert_image_to_video(cfg: EditDatasetConfig) -> None:
     # Note: Parser may create any config type with the right fields, so we access fields directly
     # instead of checking isinstance()
     repo_id = _require_repo_id(cfg)
-    dataset = LeRobotDataset(repo_id, root=cfg.root)
+    dataset = _load_dataset(repo_id, cfg.root, cfg.subfolder)
 
     # Determine output directory and repo_id
     # Priority: 1) new_root, 2) new_repo_id, 3) operation.output_dir, 4) auto-generated name
@@ -678,10 +753,11 @@ def handle_convert_image_to_video(cfg: EditDatasetConfig) -> None:
         num_workers=getattr(cfg.operation, "num_workers", 4),
         max_episodes_per_batch=getattr(cfg.operation, "max_episodes_per_batch", None),
         max_frames_per_batch=getattr(cfg.operation, "max_frames_per_batch", None),
+        output_subfolder=cfg.new_subfolder,
     )
 
     logging.info("Video dataset created successfully!")
-    logging.info(f"Location: {output_dir}")
+    logging.info(f"Location: {new_dataset.root}")
     logging.info(f"Episodes: {new_dataset.meta.total_episodes}")
     logging.info(f"Frames: {new_dataset.meta.total_frames}")
 
@@ -699,13 +775,15 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
 
     repo_id = _require_repo_id(cfg)
     # Determine whether this is an in-place operation
-    output_repo_id, input_root, output_root = _resolve_io_paths(
+    output_repo_id, input_repo_root, output_repo_root = _resolve_io_paths(
         repo_id,
         cfg.new_repo_id,
         cfg.root,
         cfg.new_root,
         default_new_repo_id=f"{repo_id}_recomputed_stats",
     )
+    input_root = input_repo_root / (cfg.subfolder or "")
+    output_root = output_repo_root / (cfg.new_subfolder or "")
     in_place = _is_in_place(input_root, output_root)
 
     if in_place and not cfg.operation.overwrite:
@@ -720,8 +798,13 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
         logging.warning(
             f"Overwriting dataset stats in-place at {input_root}. The original stats will be lost."
         )
-        dataset = LeRobotDataset(repo_id, root=input_root)
+        dataset = LeRobotDataset(repo_id, root=input_repo_root, subfolder=cfg.subfolder)
+        if cfg.new_subfolder is not None:
+            # Missing files come from the input repository, but push_to_hub uploads to the output one.
+            dataset.repo_id, dataset.meta.subfolder = cfg.new_repo_id or repo_id, cfg.new_subfolder
     else:
+        if cfg.new_subfolder is not None:
+            _check_copy_target(input_root, output_root)
         logging.info(f"Copying dataset from {input_root} to {output_root}")
         if output_root.exists():
             backup_path = output_root.with_name(output_root.name + "_old")
@@ -730,7 +813,7 @@ def handle_recompute_stats(cfg: EditDatasetConfig) -> None:
                 shutil.rmtree(backup_path)
             shutil.move(output_root, backup_path)
         shutil.copytree(input_root, output_root)
-        dataset = LeRobotDataset(output_repo_id, root=output_root)
+        dataset = LeRobotDataset(output_repo_id, root=output_repo_root, subfolder=cfg.new_subfolder)
 
     logging.info(f"Recomputing stats for {cfg.repo_id}")
     if cfg.operation.relative_action:
@@ -760,13 +843,15 @@ def handle_reencode_videos(cfg: EditDatasetConfig) -> None:
         raise ValueError("Operation config must be ReencodeVideosConfig")
 
     repo_id = _require_repo_id(cfg)
-    output_repo_id, input_root, output_root = _resolve_io_paths(
+    output_repo_id, input_repo_root, output_repo_root = _resolve_io_paths(
         repo_id,
         cfg.new_repo_id,
         cfg.root,
         cfg.new_root,
         default_new_repo_id=f"{repo_id}_reencoded",
     )
+    input_root = input_repo_root / (cfg.subfolder or "")
+    output_root = output_repo_root / (cfg.new_subfolder or "")
     in_place = _is_in_place(input_root, output_root)
 
     if in_place and not cfg.operation.overwrite:
@@ -781,8 +866,13 @@ def handle_reencode_videos(cfg: EditDatasetConfig) -> None:
         logging.warning(
             f"Overwriting dataset videos in-place at {input_root}. The original videos will be lost."
         )
-        dataset = LeRobotDataset(repo_id, root=input_root)
+        dataset = LeRobotDataset(repo_id, root=input_repo_root, subfolder=cfg.subfolder)
+        if cfg.new_subfolder is not None:
+            # Missing files come from the input repository, but push_to_hub uploads to the output one.
+            dataset.repo_id, dataset.meta.subfolder = cfg.new_repo_id or repo_id, cfg.new_subfolder
     else:
+        if cfg.new_subfolder is not None:
+            _check_copy_target(input_root, output_root)
         logging.info(f"Copying dataset from {input_root} to {output_root}")
         if output_root.exists():
             backup_path = output_root.with_name(output_root.name + "_old")
@@ -791,10 +881,10 @@ def handle_reencode_videos(cfg: EditDatasetConfig) -> None:
                 shutil.rmtree(backup_path)
             shutil.move(output_root, backup_path)
         shutil.copytree(input_root, output_root)
-        dataset = LeRobotDataset(output_repo_id, root=output_root)
+        dataset = LeRobotDataset(output_repo_id, root=output_repo_root, subfolder=cfg.new_subfolder)
 
     logging.info(
-        f"Re-encoding videos in {output_repo_id} with RGB encoder {cfg.operation.rgb_encoder} "
+        f"Re-encoding videos in {dataset.repo_id} with RGB encoder {cfg.operation.rgb_encoder} "
         f"and depth encoder {cfg.operation.depth_encoder}"
     )
     reencode_dataset(
@@ -808,7 +898,7 @@ def handle_reencode_videos(cfg: EditDatasetConfig) -> None:
     logging.info(f"All videos re-encoded at {dataset.root}")
 
     if cfg.push_to_hub:
-        logging.info(f"Pushing to hub as {output_repo_id}...")
+        logging.info(f"Pushing to hub as {dataset.repo_id}...")
         dataset.push_to_hub()
 
 
@@ -830,9 +920,11 @@ def handle_info(cfg: EditDatasetConfig) -> None:
         raise ValueError("Operation config must be InfoConfig")
 
     repo_id = _require_repo_id(cfg)
-    dataset = LeRobotDataset(repo_id, root=cfg.root)
+    dataset = _load_dataset(repo_id, cfg.root, cfg.subfolder)
     sys.stdout.write(f"======Info {dataset.meta.repo_id}\n")
     sys.stdout.write(f"Repository ID: {dataset.meta.repo_id} \n")
+    if cfg.subfolder is not None:
+        sys.stdout.write(f"Subfolder: {cfg.subfolder} \n")
     sys.stdout.write(f"Total episode: {dataset.meta.total_episodes} \n")
     sys.stdout.write(f"Total task: {dataset.meta.total_tasks} \n")
     sys.stdout.write(f"Total frame(Actual Count): {dataset.meta.total_frames}({len(dataset)}) \n")

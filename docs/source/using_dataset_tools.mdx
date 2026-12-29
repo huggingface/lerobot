@@ -326,6 +326,39 @@ To re-encode only one stream type and leave the other untouched, use the Python 
 > [!NOTE]
 > When re-encoding depth videos, the existing depth quantization parameters (`depth_min`, `depth_max`, `shift`, `use_log`) and the `is_depth_map` flag are **preserved** — re-encoding only changes the codec/quality of the stored stream, not how depth is dequantized on load.
 
+### Edit a dataset in a subfolder
+
+Use `--subfolder` to edit one dataset of a repository that holds several.
+
+```bash
+# Save the edited dataset to another folder of the same repository
+lerobot-edit-dataset \
+    --repo_id lab/cup \
+    --root /data/cup \
+    --subfolder real/corrections \
+    --new_repo_id lab/cup \
+    --new_root /data/cup \
+    --new_subfolder release/corrections \
+    --operation.type delete_episodes \
+    --operation.episode_indices "[7]"
+
+# Merge two datasets of the same repository
+lerobot-edit-dataset \
+    --new_repo_id lab/cup \
+    --new_root /data/cup \
+    --new_subfolder release/all \
+    --operation.type merge \
+    --operation.repo_ids "['lab/cup', 'lab/cup']" \
+    --operation.roots "['/data/cup', '/data/cup']" \
+    --operation.subfolders "['real/history', 'release/corrections']"
+```
+
+**Parameters:**
+
+- `subfolder`: Path of the dataset to edit, inside `root`.
+- `new_subfolder`: Path of the edited dataset, inside `new_root`. Defaults to `subfolder`, or to `new_root` itself for `merge`.
+- `operation.subfolders`: Paths of the datasets to merge, one per entry of `operation.repo_ids`.
+
 ### Show the information of datasets
 
 Show the information of datasets such as number of episode, number of frame, File size and so on.
