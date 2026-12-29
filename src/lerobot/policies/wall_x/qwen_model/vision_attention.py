@@ -77,8 +77,10 @@ def _varlen_unavailable_reason(
         return "torch.nn.attention.varlen is unavailable (PyTorch 2.10 or newer is required)"
     if position_embeddings is None:
         return "precomputed vision position embeddings were not provided"
-    if hidden_states.device.type != "cuda" or torch.version.cuda is None:
-        return "packed varlen attention requires an NVIDIA CUDA device"
+    if hidden_states.device.type != "cuda" or (
+        torch.version.cuda is None and getattr(torch.version, "hip", None) is None
+    ):
+        return "packed varlen attention requires a CUDA or ROCm device"
     if hidden_states.dtype not in {torch.float16, torch.bfloat16}:
         return f"packed varlen attention requires float16 or bfloat16 inputs, got {hidden_states.dtype}"
     major, _minor = torch.cuda.get_device_capability(hidden_states.device)
