@@ -157,6 +157,38 @@ def test_load_episode_scores_returns_one_value_per_frame(tmp_path):
         load_episode_scores(dataset, "experiment", 1, ["missing"])
 
 
+@pytest.mark.parametrize("empty_episode", [False, True], ids=["unscored-episode", "empty-episode"])
+def test_load_episode_scores_returns_nan_for_episode_without_rows(tmp_path, empty_episode):
+    dataset = FakeDataset(tmp_path / "dataset", [3, 4])
+    frames = np.asarray([] if empty_episode else [0, 2], dtype=np.int64)
+    add_scores(
+        dataset,
+        "experiment",
+        lambda _: (
+            frames,
+            {
+                COLUMN: np.ones(len(frames), dtype=np.float32),
+                "success": np.zeros(len(frames), dtype=np.float32),
+            },
+        ),
+        info=INFO,
+        episodes=[0],
+    )
+
+    episode_index = 0 if empty_episode else 1
+    expected_length = 3 if empty_episode else 4
+    every = load_episode_scores(dataset, "experiment", episode_index)
+    one = load_episode_scores(dataset, "experiment", episode_index, ["success"])
+
+    assert list(every) == [COLUMN, "success"]
+    for values in every.values():
+        assert values.shape == (expected_length,)
+        assert np.isnan(values).all()
+    assert list(one) == ["success"]
+    assert one["success"].shape == (expected_length,)
+    assert np.isnan(one["success"]).all()
+
+
 def test_scores_load_selected_columns(tmp_path):
     dataset = FakeDataset(tmp_path / "dataset", [2])
     add_scores(dataset, "test", dense(dataset), info=INFO)
