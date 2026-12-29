@@ -294,7 +294,7 @@ class RolloutConfig:
     # or any name registered by a third-party package)
     strategy: RolloutStrategyConfig = field(default_factory=BaseStrategyConfig)
 
-    # Inference backend (polymorphic: --inference.type=sync|rtc|remote)
+    # Inference backend (polymorphic: --inference.type=sync|rtc|remote|duort)
     inference: InferenceEngineConfig = field(default_factory=SyncInferenceConfig)
     planner: PlannerConfig | None = None
 

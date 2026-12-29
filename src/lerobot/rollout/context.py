@@ -40,6 +40,8 @@ from lerobot.datasets import (
 )
 from lerobot.envs import make_env_pre_post_processors, validate_checkpoint
 from lerobot.inference import (
+    DuoRTInferenceConfig,
+    DuoRTInferenceEngine,
     FeatureSpec,
     InferenceEngine,
     RemoteInferenceConfig,
@@ -503,12 +505,16 @@ def build_rollout_context(
             cfg, shutdown_event, teleop_action_processor, robot_action_processor, robot_observation_processor
         )
     is_rtc = isinstance(cfg.inference, RTCInferenceConfig)
+    is_duort = isinstance(cfg.inference, DuoRTInferenceConfig)
 
     # --- 1. Policy (heavy I/O, but no hardware yet) -------------------
     policy_config = cfg.policy
     if policy_config is None:
         raise ValueError("--policy.path is required for rollout")
-    logger.info("Loading policy from '%s'...", policy_config.pretrained_path)
+    logger.info(
+        "Loading policy from '%s'...",
+        policy_config.pretrained_path or getattr(policy_config, "base_model_path", None),
+    )
     # Policy constructors and custom processors must use the resolved rollout device too.
     policy_config.device = cfg.device
 
@@ -527,33 +533,37 @@ def build_rollout_context(
             "Please use `cpu` or `cuda` backend."
         )
 
-    policy = _load_pretrained_policy(policy_config)
+    duort_compile = cfg.use_torch_compile
+    policy: PreTrainedPolicy | None = None
+    torch_compile_active = False
+    if not is_duort:
+        policy = _load_pretrained_policy(policy_config)
 
-    if is_rtc:
-        validate_local_chunk_policy(policy)
+        if is_rtc:
+            validate_local_chunk_policy(policy)
 
-    if is_rtc and cfg.inference.rtc.enabled:
-        if not supports_rtc_inference(policy):
-            raise ValueError(
-                f"RTC inference is not supported by policy type '{policy_config.type}': "
-                "the policy must implement RTC semantics and predict_action_chunk must accept "
-                "inference_delay and prev_chunk_left_over. Use '--inference.type=sync' instead."
+        if is_rtc and cfg.inference.rtc.enabled:
+            if not supports_rtc_inference(policy):
+                raise ValueError(
+                    f"RTC inference is not supported by policy type '{policy_config.type}': "
+                    "the policy must implement RTC semantics and predict_action_chunk must accept "
+                    "inference_delay and prev_chunk_left_over. Use '--inference.type=sync' instead."
+                )
+            policy.config.rtc_config = cfg.inference.rtc
+            if hasattr(policy, "init_rtc_processor"):
+                policy.init_rtc_processor()
+
+        policy = policy.to(cfg.device)
+        policy.eval()
+        logger.info("Policy loaded: type=%s, device=%s", policy_config.type, cfg.device)
+
+        torch_compile_active = cfg.use_torch_compile
+        if cfg.use_torch_compile and policy.type not in ("pi0", "pi05"):
+            torch_compile_active = _wrap_predict_action_chunk_with_torch_compile(
+                policy,
+                backend=cfg.torch_compile_backend,
+                mode=cfg.torch_compile_mode,
             )
-        policy.config.rtc_config = cfg.inference.rtc
-        if hasattr(policy, "init_rtc_processor"):
-            policy.init_rtc_processor()
-
-    policy = policy.to(cfg.device)
-    policy.eval()
-    logger.info("Policy loaded: type=%s, device=%s", policy_config.type, cfg.device)
-
-    torch_compile_active = cfg.use_torch_compile
-    if cfg.use_torch_compile and policy.type not in ("pi0", "pi05"):
-        torch_compile_active = _wrap_predict_action_chunk_with_torch_compile(
-            policy,
-            backend=cfg.torch_compile_backend,
-            mode=cfg.torch_compile_mode,
-        )
 
     if cfg.use_torch_compile and not torch_compile_active:
         # RolloutConfig.__post_init__ reloads the policy configuration, so avoid
@@ -564,10 +574,32 @@ def build_rollout_context(
     processors = _resolve_robot_processors(
         teleop_action_processor, robot_action_processor, robot_observation_processor
     )
-    robot_wrapper, teleop = _prepare_rollout_devices(cfg, processors=processors)
+
+    def _validate_duort_simulator(sim_robot: SimRobot) -> None:
+        env_pre, env_post = make_env_pre_post_processors(sim_robot.config.env, policy_config)
+        if env_pre.steps or env_post.steps:
+            raise ValueError(
+                "DuoRT inference does not run custom simulator env processor steps; "
+                "use --inference.type=sync or --inference.type=rtc for this simulator."
+            )
+        if policy_config.output_features:
+            validate_checkpoint(
+                sim_robot.descriptor,
+                policy_config,
+                cfg.rename_map,
+                env_preprocessor=env_pre,
+                env_postprocessor=env_post,
+            )
+
+    robot_wrapper, teleop = _prepare_rollout_devices(
+        cfg,
+        validate_simulator=_validate_duort_simulator if is_duort else None,
+        processors=processors,
+    )
     robot = robot_wrapper.inner
     dataset: LeRobotDataset | None = None
     hardware: HardwareContext | None = None
+    inference_strategy: InferenceEngine | None = None
 
     try:
         # Retain position and base-velocity channels for mobile manipulators, plus cameras.
@@ -601,15 +633,13 @@ def build_rollout_context(
         _assert_state_matches_action_order(dataset_features, ordered_action_keys)
 
         # Validate visual features if no rename_map is active
+        provided_visuals = {
+            f"observation.images.{k}" for k, v in robot.observation_features.items() if isinstance(v, tuple)
+        }
         rename_map = cfg.rename_map
         if not rename_map:
             expected_visuals = {
                 k for k, v in (policy_config.input_features or {}).items() if v.type == FeatureType.VISUAL
-            }
-            provided_visuals = {
-                f"observation.images.{k}"
-                for k, v in robot.observation_features.items()
-                if isinstance(v, tuple)
             }
             policy_subset = expected_visuals.issubset(provided_visuals)
             hw_subset = provided_visuals.issubset(expected_visuals)
@@ -624,56 +654,74 @@ def build_rollout_context(
 
         dataset = _build_rollout_dataset(cfg, robot, dataset_features)
 
-        # Policy processors use recording statistics when available.
-        dataset_stats = None
-        if dataset is not None:
-            dataset_stats = rename_stats(
-                dataset.meta.stats,
-                cfg.rename_map,
-            )
-
-        preprocessor, postprocessor = make_pre_post_processors(
-            policy_cfg=policy_config,
-            pretrained_path=policy_config.pretrained_path,
-            pretrained_revision=policy_config.pretrained_revision,
-            dataset_stats=dataset_stats,
-            preprocessor_overrides={
-                "device_processor": {"device": cfg.device},
-                "rename_observations_processor": {"rename_map": cfg.rename_map},
-            },
-        )
-        # TODO: Consider compatibility for remote inference
-        if isinstance(robot, SimRobot):
-            # A sim robot runs the processors of its env around the policy's, in the order of evaluation.
-            env_preprocessor, env_postprocessor = make_env_pre_post_processors(
-                robot.config.env, policy_config
-            )
-            preprocessor.steps = [*env_preprocessor.steps, *preprocessor.steps]
-            postprocessor.steps = [*postprocessor.steps, *env_postprocessor.steps]
-
-        # Keep relative-action anchors fixed while the local policy's queued chunk drains.
-        bind_relative_anchor(policy, preprocessor)
-
+        preprocessor: PolicyProcessorPipeline | None = None
+        postprocessor: PolicyProcessorPipeline | None = None
         logger.info(
             "Creating inference engine (type=%s)...",
             cfg.inference.type if hasattr(cfg.inference, "type") else "sync",
         )
         task_str = cfg.dataset.single_task if cfg.dataset else cfg.task
-        inference_strategy = create_inference_engine(
-            cfg.inference,
-            policy=policy,
-            preprocessor=preprocessor,
-            postprocessor=postprocessor,
-            robot_wrapper=robot_wrapper,
-            dataset_features=dataset_features,
-            ordered_action_keys=ordered_action_keys,
-            task=task_str,
-            fps=cfg.fps,
-            device=cfg.device,
-            use_torch_compile=torch_compile_active,
-            compile_warmup_inferences=cfg.compile_warmup_inferences,
-            shutdown_event=shutdown_event,
-        )
+
+        if isinstance(cfg.inference, DuoRTInferenceConfig):
+            inference_strategy = DuoRTInferenceEngine(
+                config=cfg.inference,
+                policy_config=policy_config,
+                ordered_action_keys=ordered_action_keys,
+                task=task_str,
+                fps=cfg.fps,
+                device=cfg.device,
+                rename_map=cfg.rename_map,
+                visual_observation_keys=sorted(provided_visuals),
+                use_torch_compile=duort_compile,
+            )
+        else:
+            if policy is None:
+                raise RuntimeError("Local rollout policy was not loaded")
+            # Policy processors use recording statistics when available.
+            dataset_stats = None
+            if dataset is not None:
+                dataset_stats = rename_stats(
+                    dataset.meta.stats,
+                    cfg.rename_map,
+                )
+
+            preprocessor, postprocessor = make_pre_post_processors(
+                policy_cfg=policy_config,
+                pretrained_path=policy_config.pretrained_path,
+                pretrained_revision=policy_config.pretrained_revision,
+                dataset_stats=dataset_stats,
+                preprocessor_overrides={
+                    "device_processor": {"device": cfg.device},
+                    "rename_observations_processor": {"rename_map": cfg.rename_map},
+                },
+            )
+            # TODO: Consider compatibility for remote inference
+            if isinstance(robot, SimRobot):
+                # A sim robot runs the processors of its env around the policy's, in the order of evaluation.
+                env_preprocessor, env_postprocessor = make_env_pre_post_processors(
+                    robot.config.env, policy_config
+                )
+                preprocessor.steps = [*env_preprocessor.steps, *preprocessor.steps]
+                postprocessor.steps = [*postprocessor.steps, *env_postprocessor.steps]
+
+            # Keep relative-action anchors fixed while the local policy's queued chunk drains.
+            bind_relative_anchor(policy, preprocessor)
+
+            inference_strategy = create_inference_engine(
+                cfg.inference,
+                policy=policy,
+                preprocessor=preprocessor,
+                postprocessor=postprocessor,
+                robot_wrapper=robot_wrapper,
+                dataset_features=dataset_features,
+                ordered_action_keys=ordered_action_keys,
+                task=task_str,
+                fps=cfg.fps,
+                device=cfg.device,
+                use_torch_compile=torch_compile_active,
+                compile_warmup_inferences=cfg.compile_warmup_inferences,
+                shutdown_event=shutdown_event,
+            )
         _attach_planner(cfg, inference_strategy, robot_wrapper, preprocessor, policy_config)
 
         # Keep hardware closed while loading resources that may block robot control threads.
@@ -698,6 +746,11 @@ def build_rollout_context(
             ),
         )
     except BaseException:
+        if inference_strategy is not None:
+            try:
+                inference_strategy.stop()
+            except Exception:
+                logger.exception("Could not stop inference engine after rollout setup failed")
         # Also before connecting: a sim robot holds its simulator from construction.
         _disconnect_setup_hardware(robot, hardware.teleop if hardware is not None else teleop)
         if dataset is not None:
@@ -737,7 +790,11 @@ def _attach_planner(
     planner_cfg: PlannerConfig | None = getattr(cfg, "planner", None)
     if planner_cfg is None:
         return
-    pretrained_path = None if policy_config is None else str(policy_config.pretrained_path)
+    pretrained_path = (
+        None
+        if (policy_config is None or policy_config.pretrained_path is None)
+        else str(policy_config.pretrained_path)
+    )
     runtime_messages = None
     if preprocessor is not None:
         runtime_messages = next(
