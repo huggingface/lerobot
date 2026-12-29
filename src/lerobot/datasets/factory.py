@@ -179,6 +179,8 @@ def make_dataset(cfg: "TrainPipelineConfig") -> LeRobotDataset | StreamingLeRobo
                 cfg.dataset.repo_id,
                 root=root,
                 episodes=episodes,
+                drop_n_first_frames=getattr(cfg.trainable_config, "drop_n_first_frames", 0),
+                drop_n_last_frames=getattr(cfg.trainable_config, "drop_n_last_frames", 0),
                 delta_timestamps=delta_timestamps,
                 image_transforms=image_transforms,
                 revision=cfg.dataset.revision,

@@ -206,6 +206,8 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
     # Set in __init__; class defaults keep partially built instances (tests) on the one-worker path.
     _worker_pool_size: int | None = None
     _explicit_decoder_cache_size: int | None = None
+    _drop_n_first_frames = 0
+    _drop_n_last_frames = 0
     # Logical worker offset of DataLoader worker 0 for the current iterator (see `_worker_share`).
     _worker_rotation = 0
 
@@ -244,6 +246,8 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         sidecar_lock_timeout_s: float = 30 * 60,
         sampling_strategy: StreamingSamplingStrategy | str = StreamingSamplingStrategy.REMAINING,
         subfolder: str | None = None,
+        drop_n_first_frames: int = 0,
+        drop_n_last_frames: int = 0,
     ) -> None:
         """Initialize an episode-scoped streaming reader.
 
@@ -327,8 +331,18 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 or buckets that hold several datasets. ``root`` is then the local copy of the
                 repository or local metadata cache and the dataset lives in ``root/subfolder``. A
                 ``data_root`` override points at the dataset itself.
+            drop_n_first_frames (`int`, *optional*, defaults to `0`):
+                Exclude this many frames at the start of each episode from sampling.
+            drop_n_last_frames (`int`, *optional*, defaults to `0`):
+                Exclude this many frames at the end. Excluded frames remain available to temporal windows.
         """
         super().__init__()
+        if drop_n_first_frames < 0:
+            raise ValueError(f"drop_n_first_frames must be >= 0, got {drop_n_first_frames}")
+        if drop_n_last_frames < 0:
+            raise ValueError(f"drop_n_last_frames must be >= 0, got {drop_n_last_frames}")
+        self._drop_n_first_frames = drop_n_first_frames
+        self._drop_n_last_frames = drop_n_last_frames
         if repo_type not in ("dataset", "bucket"):
             raise ValueError(f"repo_type must be 'dataset' or 'bucket', got {repo_type!r}")
         if is_bucket_root(repo_id, root):
@@ -424,6 +438,14 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
             if resolved_episodes is None
             else list(dict.fromkeys(resolved_episodes))
         )
+        if drop_n_first_frames or drop_n_last_frames:
+            self._selected_episodes = [
+                episode for episode in self._selected_episodes if self._episode_sample_count(episode) > 0
+            ]
+            if not self._selected_episodes:
+                raise ValueError(
+                    "No valid frames remain after applying drop_n_first_frames and drop_n_last_frames."
+                )
 
         self.delta_timestamps: dict[str, list[float]] | None = None
         self.delta_indices: dict[str, list[int]] | None = None
@@ -461,8 +483,8 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
 
     @property
     def num_frames(self) -> int:
-        """Return the frame count across all selected episodes, before rank sharding."""
-        return sum(self._episode_frame_count(episode) for episode in self._selected_episodes)
+        """Return the number of eligible samples across all selected episodes, before rank sharding."""
+        return sum(self._episode_sample_count(episode) for episode in self._selected_episodes)
 
     @property
     def num_episodes(self) -> int:
@@ -510,7 +532,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         share, resume_offset = self._worker_share(rank_episodes, self._resume_offset)
         consumer_episodes = share.episodes
         self._resume_offset = 0
-        consumer_frame_count = sum(self._episode_frame_count(episode) for episode in consumer_episodes)
+        consumer_frame_count = sum(self._episode_sample_count(episode) for episode in consumer_episodes)
         if not self.repeat and resume_offset >= consumer_frame_count:
             return  # this worker already gave all its frames; without repeat there is no next epoch
         if consumer_frame_count:
@@ -535,7 +557,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 else None
             )
             planner = ExactCoveragePool(
-                [(episode, self._episode_frame_count(episode)) for episode in consumer_episodes],
+                [(episode, self._episode_sample_count(episode)) for episode in consumer_episodes],
                 pool_size=share.pool_size,
                 sampling_strategy=self.sampling_strategy,
                 seed=self.seed,
@@ -604,7 +626,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 return self._make_episode_item(
                     episode_future.result(),
                     episode_index,
-                    frame_index,
+                    frame_index + self._drop_n_first_frames,
                     video_cache=video_cache,
                     apply_transforms=not transform_on_consumer,
                 )
@@ -694,7 +716,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
             world_size = int(os.environ.get("WORLD_SIZE", "1"))
         if world_size <= 0 or rank < 0 or rank >= world_size:
             raise ValueError(f"Invalid distributed rank/world size: rank={rank}, world_size={world_size}")
-        counts = {episode: self._episode_frame_count(episode) for episode in self._selected_episodes}
+        counts = {episode: self._episode_sample_count(episode) for episode in self._selected_episodes}
         shards = _balanced_episode_shards(self._selected_episodes, counts, world_size=world_size)
         return shards[rank], rank, world_size
 
@@ -718,7 +740,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
             )
         episodes, offset = rank_episodes, rank_offset
         if num_workers > 1:
-            counts = {episode: self._episode_frame_count(episode) for episode in rank_episodes}
+            counts = {episode: self._episode_sample_count(episode) for episode in rank_episodes}
             shards = _balanced_episode_shards(rank_episodes, counts, world_size=num_workers)
             # Repeat epochs of one iterator keep the rotation that the resume of its first epoch set.
             batches, next_worker = [0] * num_workers, self._worker_rotation
@@ -766,11 +788,17 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         """Return the complete episode length from its absolute dataset boundaries."""
         return int(self._episode_frame_counts[episode_index])
 
+    def _episode_sample_count(self, episode_index: int) -> int:
+        """Count eligible anchors while retaining the full episode for history and lookahead."""
+        return max(
+            0, self._episode_frame_count(episode_index) - self._drop_n_first_frames - self._drop_n_last_frames
+        )
+
     def num_frames_for_rank(self, rank: int, world_size: int, num_workers: int) -> int:
         """Return frames owned by one training rank under balanced whole-episode sharding."""
         if world_size <= 0 or rank < 0 or rank >= world_size:
             raise ValueError(f"Invalid distributed rank/world size: rank={rank}, world_size={world_size}")
-        counts = {episode: self._episode_frame_count(episode) for episode in self._selected_episodes}
+        counts = {episode: self._episode_sample_count(episode) for episode in self._selected_episodes}
         shards = _balanced_episode_shards(self._selected_episodes, counts, world_size=world_size)
         if num_workers > 1 and len(shards[rank]) < num_workers:
             raise ValueError(
@@ -783,7 +811,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         """Return the number of whole episodes one training rank owns."""
         if world_size <= 0 or rank < 0 or rank >= world_size:
             raise ValueError(f"Invalid distributed rank/world size: rank={rank}, world_size={world_size}")
-        counts = {episode: self._episode_frame_count(episode) for episode in self._selected_episodes}
+        counts = {episode: self._episode_sample_count(episode) for episode in self._selected_episodes}
         return len(_balanced_episode_shards(self._selected_episodes, counts, world_size=world_size)[rank])
 
     def _load_episode_dataset(
