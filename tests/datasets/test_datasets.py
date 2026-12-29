@@ -633,8 +633,8 @@ def test_factory(env_name, repo_id, policy_name):
         ("timestamp", 0, True),
         # TODO(rcadene): should we rename it agent_pos?
         (OBS_STATE, 1, True),
-        (REWARD, 0, False),
-        (DONE, 0, False),
+        (REWARD, 1, False),
+        (DONE, 1, False),
     ]
 
     # test number of dimensions
