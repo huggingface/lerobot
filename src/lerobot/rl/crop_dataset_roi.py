@@ -228,15 +228,20 @@ def convert_lerobot_dataset_to_cropped_lerobot_dataset(
             new_frame[key] = value
 
         new_frame["task"] = task
-        new_dataset.add_frame(new_frame)
 
+        # Save the previous episode before adding the first frame of the new one. Nothing is pending on the
+        # first frame, whose episode index is not 0 if the source is a subset of episodes.
         if frame["episode_index"].item() != prev_episode_index:
-            # Save the episode
-            new_dataset.save_episode()
+            if new_dataset.has_pending_frames():
+                new_dataset.save_episode()
             prev_episode_index = frame["episode_index"].item()
+
+        new_dataset.add_frame(new_frame)
 
     # Save the last episode
     new_dataset.save_episode()
+    # Flush the buffered episode metadata, otherwise the last episodes are missing from meta/episodes/.
+    new_dataset.finalize()
 
     if push_to_hub:
         new_dataset.push_to_hub()
