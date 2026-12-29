@@ -24,6 +24,7 @@ from typing import Any
 import gymnasium as gym
 import metaworld
 import metaworld.policies as policies
+import mujoco
 import numpy as np
 from gymnasium import spaces
 
@@ -77,6 +78,13 @@ TASK_POLICY_MAPPING: dict[str, Any] = {
 }
 ACTION_DIM = 4
 OBS_DIM = 4
+
+# In MetaWorld 3.0.0, stick-pull-v3 and stick-push-v3 clear the wrong qvel slice when they place the
+# thermos (Farama-Foundation/Metaworld#584). From MuJoCo 3.7 the thermos leaves the reset with an x
+# velocity, so it starts the episode sliding (about 18 cm in 50 idle steps with MuJoCo 3.8.1).
+# Remove once MetaWorld ships the fix from #584.
+STICK_TASKS_WITH_THERMOS = ("stick-pull-v3", "stick-push-v3")
+THERMOS_SLIDE_JOINTS = ("obj_slidex", "obj_slidey")
 
 
 class MetaworldEnv(gym.Env):
@@ -161,6 +169,8 @@ class MetaworldEnv(gym.Env):
         env._freeze_rand_vec = False  # otherwise no randomization
         env.seeded_rand_vec = True  # use seeded RNG so reset(seed=X) controls object positions
         self._env = env
+        if self._env_name in STICK_TASKS_WITH_THERMOS:
+            self._stop_thermos()
 
     def render(self) -> np.ndarray:
         """Render the current environment frame.
@@ -226,11 +236,22 @@ class MetaworldEnv(gym.Env):
         if seed is not None:
             self._env.seed(seed)
         raw_obs, info = self._env.reset(seed=seed)
+        if self._env_name in STICK_TASKS_WITH_THERMOS:
+            self._stop_thermos()
 
         observation = self._format_raw_obs(raw_obs)
 
         info = {"is_success": False}
         return observation, info
+
+    def _stop_thermos(self) -> None:
+        """Zero the thermos slide velocities left by the MetaWorld reset (see STICK_TASKS_WITH_THERMOS)."""
+        model, data = self._env.model, self._env.data
+        for joint in THERMOS_SLIDE_JOINTS:
+            data.qvel[model.joint(joint).dofadr[0]] = 0.0
+        # Recompute what depends on the velocities (cvel, qacc). Positions are skipped: updating them would
+        # also move the goal marker in the first image.
+        mujoco.mj_forwardSkip(model, data, mujoco.mjtStage.mjSTAGE_POS, 0)
 
     def step(self, action: np.ndarray) -> tuple[RobotObservation, float, bool, bool, dict[str, Any]]:
         """Perform one environment step.
