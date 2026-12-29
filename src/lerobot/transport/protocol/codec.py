@@ -194,8 +194,10 @@ def _encode_value(value: Any, budget: _Budget, depth: int = 0) -> Any:
             "endianness": "little",
             "data": data,
         }
-    if value is None or isinstance(value, bool):
-        return value
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
     if isinstance(value, (float, np.floating)):
         if not math.isfinite(value):
             raise _malformed("Non-finite scalar")

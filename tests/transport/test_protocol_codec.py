@@ -210,3 +210,12 @@ def test_noncanonical_boolean_wire_bytes_are_rejected():
     with pytest.raises(ProtocolError, match="Boolean tensor bytes must be 0 or 1") as exc:
         codec.decode_message(msgpack.packb(envelope, use_bin_type=True))
     assert exc.value.code is ErrorCode.MALFORMED
+
+
+@pytest.mark.parametrize("value", [False, True])
+def test_numpy_boolean_scalar_matches_python_boolean_on_wire(value):
+    source = message({"status": {"ready": np.bool_(value)}})
+    expected = message({"status": {"ready": value}})
+    encoded = encode_message(source)
+    assert encoded == encode_message(expected)
+    assert decode_message(encoded).body["status"]["ready"] is value

@@ -96,3 +96,9 @@ def test_both_encoders_enforce_payload_limits(encoder):
 def test_non_finite_torch_rejected():
     with pytest.raises(ProtocolError, match="finite"):
         encode_message(message({"action": torch.tensor([float("nan")])}))
+
+
+@pytest.mark.parametrize("value", [False, True])
+def test_numpy_boolean_scalar_through_remote_codec(value):
+    encoded = encode_message(message({"ready": np.bool_(value)}))
+    assert decode_message(encoded).body["ready"] is value
