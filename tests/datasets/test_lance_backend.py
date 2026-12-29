@@ -171,6 +171,26 @@ def _depth_decode_reader(
     return reader, calls
 
 
+def test_length_one_features(tmp_path, empty_lerobot_dataset_factory):
+    feature = {"dtype": "float32", "shape": (1,), "names": None}
+    dataset = empty_lerobot_dataset_factory(
+        root=tmp_path / "src", features={"state": feature, "action": feature}, use_videos=False
+    )
+    for value in range(4):
+        frame = {key: np.full(1, value, dtype=np.float32) for key in ("state", "action")}
+        dataset.add_frame({**frame, "task": "test"})
+    dataset.save_episode()
+    dataset.finalize()
+    convert(tmp_path / "lance", root=tmp_path / "src")
+
+    delta_timestamps = {"action": [0.0, 1 / dataset.fps]}
+    expected = LeRobotDataset(DUMMY_REPO_ID, root=tmp_path / "src", delta_timestamps=delta_timestamps)[1]
+    actual = LeRobotDataset(DUMMY_REPO_ID, root=tmp_path / "lance", delta_timestamps=delta_timestamps)[1]
+    assert_items_equal(actual, expected)
+    assert actual["state"].shape == (1,)
+    assert actual["action"].shape == (2, 1)
+
+
 def test_tabular_parity(dataset_roots):
     src_root, lance_root = dataset_roots
     upstream = LeRobotDataset(DUMMY_REPO_ID, root=src_root)

@@ -49,7 +49,7 @@ from lerobot.envs.factory import make_env_config
 from lerobot.policies.factory import make_policy_config
 from lerobot.robots import make_robot_from_config
 from lerobot.transforms import ImageTransforms, ImageTransformsConfig
-from lerobot.utils.constants import ACTION, DONE, OBS_IMAGES, OBS_STATE, OBS_STR, REWARD
+from lerobot.utils.constants import ACTION, DEFAULT_FEATURES, DONE, OBS_IMAGES, OBS_STATE, OBS_STR, REWARD
 from lerobot.utils.feature_utils import hw_to_dataset_features
 from tests.fixtures.constants import DUMMY_CHW, DUMMY_HWC, DUMMY_MOTOR_FEATURES, DUMMY_REPO_ID
 from tests.mocks.mock_robot import MockRobotConfig
@@ -252,9 +252,11 @@ def test_add_frame(tmp_path, empty_lerobot_dataset_factory):
     dataset.finalize()
 
     assert len(dataset) == 1
-    assert dataset[0]["task"] == "Dummy task"
-    assert dataset[0]["task_index"] == 0
-    assert dataset[0]["state"].ndim == 0
+    item = dataset[0]
+    assert item["task"] == "Dummy task"
+    assert item["task_index"] == 0
+    assert item["state"].shape == dataset.meta.features["state"]["shape"]
+    assert all(item[key].ndim == 0 for key in DEFAULT_FEATURES)
 
 
 def test_add_frame_state_1d(tmp_path, empty_lerobot_dataset_factory):
@@ -314,7 +316,7 @@ def test_add_frame_state_numpy(tmp_path, empty_lerobot_dataset_factory):
     dataset.save_episode()
     dataset.finalize()
 
-    assert dataset[0]["state"].ndim == 0
+    assert dataset[0]["state"].shape == (1,)
 
 
 def test_add_frame_string(tmp_path, empty_lerobot_dataset_factory):
@@ -1737,15 +1739,15 @@ def test_delta_timestamps_query_returns_correct_values(tmp_path, empty_lerobot_d
     # Check frame 2 of episode 1 (which has absolute index 7, value 12)
     frame = filtered_dataset[2]
     state_values = frame["observation.state"].tolist()
-    # Should get [11, 12] - the previous and current values within episode 1
-    assert state_values == [11.0, 12.0], f"Expected [11.0, 12.0], got {state_values}"
+    # Should get [[11], [12]] - the previous and current values within episode 1
+    assert state_values == [[11.0], [12.0]], f"Expected [[11.0], [12.0]], got {state_values}"
 
     # Check first frame - previous frame should be clamped to episode start (padded)
     first_frame = filtered_dataset[0]
     state_values = first_frame["observation.state"].tolist()
     is_pad = first_frame["pad.time.observation.state"].tolist()
     # Previous frame is outside episode, so it's clamped to first frame and marked as padded
-    assert state_values == [10.0, 10.0], f"Expected [10.0, 10.0], got {state_values}"
+    assert state_values == [[10.0], [10.0]], f"Expected [[10.0], [10.0]], got {state_values}"
     assert is_pad == [True, False], f"Expected [True, False], got {is_pad}"
 
 
@@ -1776,9 +1778,9 @@ def test_dataset_slice_with_delta_timestamps(tmp_path, empty_lerobot_dataset_fac
 
     items = sliced_dataset[:2]
 
-    assert items[0]["observation.state"].tolist() == [0.0, 0.0]
+    assert items[0]["observation.state"].tolist() == [[0.0], [0.0]]
     assert items[0]["pad.time.observation.state"].tolist() == [True, False]
-    assert items[1]["observation.state"].tolist() == [0.0, 1.0]
+    assert items[1]["observation.state"].tolist() == [[0.0], [1.0]]
 
 
 def test_episode_filter_filters_dataset(tmp_path, lerobot_dataset_factory):

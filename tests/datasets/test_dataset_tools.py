@@ -361,8 +361,8 @@ def test_merge_empty_list(tmp_path):
 @pytest.mark.parametrize(
     "values, feature_shape, expected_item_shape",
     [
-        (np.random.randn(50).astype(np.float32), (1,), ()),
-        (np.random.randn(50, 1).astype(np.float32), (1,), ()),
+        (np.random.randn(50).astype(np.float32), (1,), (1,)),
+        (np.random.randn(50, 1).astype(np.float32), (1,), (1,)),
         (np.random.randn(50, 7).astype(np.float32), (7,), (7,)),
         (np.random.randn(50, 1, 4).astype(np.float32), (1, 4), (1, 4)),
     ],

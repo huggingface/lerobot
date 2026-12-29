@@ -85,6 +85,19 @@ def get_hf_features_from_features(features: dict) -> datasets.Features:
     return datasets.Features(hf_features)
 
 
+def length_one_vector_keys(features: dict) -> set[str]:
+    """Return the keys of the numeric features with shape ``(1,)``, which are stored as scalars.
+
+    Readers give them their dimension back. The ``DEFAULT_FEATURES`` are left out: they are filled in by
+    the writer and returned as scalars.
+    """
+    return {
+        key
+        for key, ft in features.items()
+        if ft["shape"] == (1,) and ft["dtype"] not in ("string", "language") and key not in DEFAULT_FEATURES
+    }
+
+
 def create_empty_dataset_info(
     codebase_version: str,
     fps: int,
