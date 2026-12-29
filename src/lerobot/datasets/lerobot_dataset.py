@@ -637,21 +637,24 @@ class LeRobotDataset(torch.utils.data.Dataset):
     def __getitems__(self, indices: list[int]) -> list[dict]:
         return self._ensure_reader().get_items(list(indices))
 
-    def select_columns(self, column_names: str | list[str]):
+    def select_columns(self, column_names: str | list[str]) -> datasets.Dataset:
         """Select specific columns from the underlying dataset.
 
         Useful for extracting action sequences during replay without loading all features.
-        Returns a ``datasets.Dataset`` containing only the requested columns.
+        Returns a ``datasets.Dataset`` containing only the requested columns of the selected
+        episodes. The default format memory-maps it; the Lance format reads the columns into
+        memory on each call, so keep the result instead of calling this in a loop.
         """
-        return self.hf_dataset.select_columns(column_names)
+        return self._ensure_reader().select_columns(column_names)
 
-    def get_raw_item(self, idx) -> dict:
+    def get_raw_item(self, idx: int) -> dict:
         """Get a raw frame without image transforms applied.
 
-        Unlike ``__getitem__``, this returns the raw HF dataset row at the given
+        Unlike ``__getitem__``, this returns the stored tabular row at the given
         index with no delta-timestamp expansion, video decoding, or image transforms.
+        To read many rows, use :meth:`select_columns`, which fetches them at once.
         """
-        return self.hf_dataset[idx]
+        return self._ensure_reader().get_raw_item(idx)
 
     def __repr__(self):
         feature_keys = list(self.features)

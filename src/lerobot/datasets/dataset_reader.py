@@ -95,6 +95,14 @@ class BaseDatasetReader(ABC):
         """
         return [self.get_item(idx) for idx in indices]
 
+    def select_columns(self, column_names: str | list[str]) -> datasets.Dataset:
+        """Return tabular columns of the selected frames as a ``datasets.Dataset`` of torch values."""
+        raise NotImplementedError(f"{type(self).__name__} does not support select_columns().")
+
+    def get_raw_item(self, idx: int) -> dict:
+        """Return the stored tabular row for a relative index: no delta windows, video or transforms."""
+        raise NotImplementedError(f"{type(self).__name__} does not support get_raw_item().")
+
     def __len__(self) -> int:
         return self.num_frames
 
@@ -193,6 +201,16 @@ class DatasetReader(BaseDatasetReader):
         self.hf_dataset = self._load_hf_dataset()
         self._build_index_mapping()
         return self.hf_dataset
+
+    def _loaded_hf_dataset(self) -> datasets.Dataset:
+        """Return ``hf_dataset``, loading it on the first read after ``finalize()``."""
+        return self.hf_dataset if self.hf_dataset is not None else self.load_and_activate()
+
+    def select_columns(self, column_names: str | list[str]) -> datasets.Dataset:
+        return self._loaded_hf_dataset().select_columns(column_names)
+
+    def get_raw_item(self, idx: int) -> dict:
+        return self._loaded_hf_dataset()[idx]
 
     def _build_index_mapping(self) -> None:
         """Build absolute-to-relative index mapping from loaded hf_dataset."""
@@ -493,8 +511,7 @@ class DatasetReader(BaseDatasetReader):
         Returns:
             One fully assembled frame dict per entry in ``indices``, in order.
         """
-        # One-shot load after finalize()
-        hf_dataset = self.hf_dataset if self.hf_dataset is not None else self.load_and_activate()
+        hf_dataset = self._loaded_hf_dataset()
         if len(indices) == 0:
             return []
 

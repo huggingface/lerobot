@@ -190,7 +190,16 @@ def apply_normalization(
 
 def process_episode(args):
     """Process single episode and return action chunks."""
-    dataset, ep_idx, action_horizon, relative_dims, sample_fraction, state_key, use_relative_transform = args
+    (
+        dataset,
+        frames,
+        ep_idx,
+        action_horizon,
+        relative_dims,
+        sample_fraction,
+        state_key,
+        use_relative_transform,
+    ) = args
 
     try:
         # get episode info
@@ -202,51 +211,25 @@ def process_episode(args):
         if ep_length < action_horizon:
             return None
 
-        # load all frames in episode
-        # if dataset has episode filtering, we need to use the mapping
-        states = []
-        actions = []
-
+        # if dataset has episode filtering, map the episode's first frame to its row
         absolute_to_relative_idx = dataset.absolute_to_relative_idx
+        if absolute_to_relative_idx is not None:
+            if from_idx not in absolute_to_relative_idx:
+                # this episode's frames aren't in the filtered dataset
+                return None
+            from_idx = absolute_to_relative_idx[from_idx]
 
-        for abs_idx in range(from_idx, to_idx):
-            # map absolute index to relative index if needed
-            if absolute_to_relative_idx is not None:
-                if abs_idx not in absolute_to_relative_idx:
-                    # this episode's frames aren't in the filtered dataset
-                    return None
-                rel_idx = absolute_to_relative_idx[abs_idx]
-            else:
-                rel_idx = abs_idx
-
-            frame = dataset.get_raw_item(rel_idx)
-
-            # get state (could be from observation.state or other state key)
-            if state_key in frame:
-                state = (
-                    frame[state_key].numpy()
-                    if torch.is_tensor(frame[state_key])
-                    else np.array(frame[state_key])
-                )
-            else:
-                # if no state key, use zeros (no relative transform)
-                state = np.zeros_like(
-                    frame[ACTION].numpy() if torch.is_tensor(frame[ACTION]) else np.array(frame[ACTION])
-                )
-
-            action = frame[ACTION].numpy() if torch.is_tensor(frame[ACTION]) else np.array(frame[ACTION])
-
-            states.append(state)
-            actions.append(action)
-
-        states = np.array(states)
-        actions = np.array(actions)
+        # load all frames in episode
+        episode = frames[from_idx : from_idx + ep_length]
+        actions = torch.stack(episode[ACTION]).numpy()
+        # if no state key, use zeros (no relative transform)
+        states = torch.stack(episode[state_key]).numpy() if state_key in episode else np.zeros_like(actions)
 
         # create action chunks (sliding window)
         # all actions in a chunk are relative to the FIRST state in that chunk
         action_chunks = []
 
-        for i in range(len(states) - action_horizon + 1):
+        for i in range(len(actions) - action_horizon + 1):
             current_state = states[i]  # First state in chunk
             future_absolute_actions = actions[i : i + action_horizon]
 
@@ -389,7 +372,8 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
     """
     # load dataset
     logger.info(f"Loading dataset: {cfg.repo_id}")
-    dataset = LeRobotDataset(repo_id=cfg.repo_id, root=cfg.root)
+    episodes = list(range(cfg.max_episodes)) if cfg.max_episodes is not None else None
+    dataset = LeRobotDataset(repo_id=cfg.repo_id, root=cfg.root, episodes=episodes)
     logger.info(f"Dataset loaded: {dataset.num_episodes} episodes, {dataset.num_frames} frames")
 
     # parse normalization mode
@@ -431,10 +415,14 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
 
     # determine episodes to process
     num_episodes = dataset.num_episodes
-    if cfg.max_episodes is not None:
-        num_episodes = min(cfg.max_episodes, num_episodes)
 
     logger.info(f"Processing {num_episodes} episodes...")
+
+    # read only the needed columns, once for all episodes; absolute actions don't use the state
+    columns = [ACTION]
+    if cfg.use_relative_transform and cfg.state_key in dataset.features:
+        columns.append(cfg.state_key)
+    frames = dataset.select_columns(columns)
 
     # process episodes sequentially (to avoid pickling issues with dataset)
     all_chunks = []
@@ -445,6 +433,7 @@ def train_tokenizer(cfg: TokenizerTrainingConfig) -> None:
         chunks = process_episode(
             (
                 dataset,
+                frames,
                 ep_idx,
                 cfg.action_horizon,
                 relative_dim_list,

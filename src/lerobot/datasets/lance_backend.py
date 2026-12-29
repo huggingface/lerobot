@@ -38,9 +38,12 @@ from itertools import batched
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+import datasets
 import numpy as np
 import pyarrow as pa
 import torch
+from datasets.fingerprint import generate_random_fingerprint
+from datasets.table import table_cast
 
 from lerobot.configs import DEFAULT_DEPTH_UNIT, DepthEncoderConfig
 from lerobot.streaming import hf_dataset_uri
@@ -55,7 +58,8 @@ if TYPE_CHECKING or _lancedb_available:
 from .dataset_metadata import LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader
 from .depth_utils import dequantize_depth
-from .feature_utils import check_delta_timestamps, get_delta_indices
+from .feature_utils import check_delta_timestamps, get_delta_indices, get_hf_features_from_features
+from .io_utils import hf_transform_to_torch
 
 # Re-exported: storage.py resolves localize_root on this module; build_video_byte_index
 # and lance_mp_context are this format's public helpers (converters, DataLoader worker context).
@@ -596,6 +600,43 @@ class LanceDatasetReader(BaseDatasetReader):
                             continue
                         item[cam_key] = self._image_transforms(item[cam_key])
             return items
+
+    def select_columns(self, column_names: str | list[str]) -> datasets.Dataset:
+        """Read whole columns of the selected episodes into memory with one column-pruned scan."""
+        keys = [column_names] if isinstance(column_names, str) else list(column_names)
+        missing = set(keys) - set(self._tabular_keys)
+        if missing:
+            raise ValueError(
+                f"Column name {sorted(missing)} not in the dataset. "
+                f"Current columns in the dataset: {self._tabular_keys}."
+            )
+        with _translate_lance_hub_rate_limit(self.repo_id, self._db_uri):
+            self._ensure_open()
+            # Filters answered by a scalar index may reorder rows unless storage order is required.
+            query = _opened(self._frames_perm).base_table.search().scan_in_order(True)
+            query = query.select([to_lance_column(key) for key in keys])
+            if self.episodes is not None:
+                query = query.where(f"episode_index IN ({', '.join(map(str, self.episodes))})")
+            frames = query.to_arrow()
+        return self._to_hf_dataset(frames, keys)
+
+    def get_raw_item(self, idx: int) -> dict:
+        with _translate_lance_hub_rate_limit(self.repo_id, self._db_uri):
+            self._ensure_open()
+            row = _opened(self._frames_perm).__getitems__([self._resolve_abs_idx(idx)])
+        return self._to_hf_dataset(pa.Table.from_batches([row]), self._tabular_keys)[0]
+
+    def _to_hf_dataset(self, frames: pa.Table, keys: list[str]) -> datasets.Dataset:
+        """Wrap frames-table rows with the default reader's features and torch conversion."""
+        features = get_hf_features_from_features({key: self.meta.features[key] for key in keys})
+        frames = frames.select([to_lance_column(key) for key in keys]).rename_columns(keys)
+        hf_dataset = datasets.Dataset(
+            table_cast(frames, features.arrow_schema),
+            # Without a fingerprint, ``datasets`` hashes the whole in-memory table.
+            fingerprint=generate_random_fingerprint(),
+        )
+        hf_dataset.set_transform(hf_transform_to_torch)
+        return hf_dataset
 
     def _plan_file_windows(self, plans: list[_SamplePlan]) -> dict[tuple, list[tuple[int, int]]]:
         """Map each batch sample's video windows to (file key -> frame spans).
