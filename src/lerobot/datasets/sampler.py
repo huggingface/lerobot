@@ -122,8 +122,11 @@ class EpisodeAwareSampler:
         return {"epoch": self._epoch, "start_index": self._start_index}
 
     def load_state_dict(self, state: dict) -> None:
+        start_index = state["start_index"]
+        if not 0 <= start_index <= self._num_frames:
+            raise ValueError(f"start_index must be between 0 and {self._num_frames}, got {start_index}")
         self._epoch = state["epoch"]
-        self._start_index = state["start_index"]
+        self._start_index = start_index
 
     def _epoch_generator(self, epoch: int) -> torch.Generator:
         # Derive a per-epoch seed from (seed, epoch) so the permutation is a pure function of both
