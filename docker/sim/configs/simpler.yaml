@@ -1,0 +1,9 @@
+# Settings left out (fps, control mode, component names, robot type) come from the integration's sim_settings().
+deployment: simpler
+sim:
+  type: simpler
+  task: google_robot_pick_coke_can
+  kwargs:
+    episode_length: 80
+    observation_height: 256
+    observation_width: 256

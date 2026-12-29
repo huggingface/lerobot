@@ -147,6 +147,8 @@
     title: LIBERO-plus
   - local: metaworld
     title: Meta-World
+  - local: simpler
+    title: SIMPLER
   - local: robotwin
     title: RoboTwin 2.0
   - local: robocasa

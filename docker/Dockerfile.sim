@@ -119,6 +119,23 @@ FROM base AS metaworld_native
 # MuJoCo 3.17 changed the equality-constraint data layout, which metaworld 3.0.0's mocap welds assume.
 RUN uv pip install "metaworld==3.0.0" "mujoco==3.15.0"
 
+# ---------------------------------------------------------------------------- SIMPLER
+FROM base AS simpler_native
+# SIMPLER pins numpy<2 and SAPIEN 2.2.2; both conflict with LeRobot's numpy>=2 base and with each
+# other's newer stacks, so it lives in its own server image. The pinned revisions are the ones its
+# published evaluation scripts use.
+ARG SIMPLER_SHA=eddb5690749a1e34267807c0f7b5eede323918d7
+ARG MANISKILL2_REAL2SIM_SHA=ef7a4d4fdf4b69f2c2154db5b15b9ac8dfe10682
+RUN git clone https://github.com/simpler-env/SimplerEnv.git ~/SimplerEnv \
+    && git -C ~/SimplerEnv checkout ${SIMPLER_SHA} \
+    && git -C ~/SimplerEnv submodule update --init --recursive \
+    && git -C ~/SimplerEnv/ManiSkill2_real2sim checkout ${MANISKILL2_REAL2SIM_SHA} \
+    && printf 'numpy==1.24.4\ngymnasium==0.29.1\nscipy==1.15.3\n' > /tmp/simpler_override.txt \
+    && uv pip install --no-cache --override /tmp/simpler_override.txt \
+         -e ~/SimplerEnv/ManiSkill2_real2sim -e ~/SimplerEnv
+# SIMPLER loads its custom scenes from MS2_REAL2SIM_ASSET_DIR; the checkout keeps them in data/.
+ENV MS2_REAL2SIM_ASSET_DIR=/home/user_lerobot/SimplerEnv/ManiSkill2_real2sim/data
+
 # ---------------------------------------------------------------------------- EnvHub
 # Any EnvHub Space (user/repo[@revision][:env.py]), from the `envhub` build context that
 # `lerobot-env-server --envhub=... --docker=true` downloads on the host. Each layer is rebuilt only when the files it
@@ -422,7 +439,7 @@ RUN case "${SIM}" in libero|robocerebra|libero_plus) \
 # The server must import without torch, except in images whose simulator ships its own.
 RUN case "${SIM}" in \
         libero|robocerebra|libero_plus) module=libero ;; \
-        robolab|robowild|robomme|robotwin) module= ;; \
+        robolab|robowild|robomme|robotwin|simpler) module= ;; \
         *) module=${SIM} ;; \
     esac \
     && if [ -n "$module" ]; then python -c "import sys; sys.modules['torch'] = None; \
@@ -430,6 +447,7 @@ import lerobot.scripts.lerobot_env_server; import lerobot.sim.integrations.$modu
 # Simulators with their own torch import environment dependencies lazily; import those here. A build has
 # no GPU driver, so RoboTwin's planner (CuRobo's motion generator) is only importable at runtime.
 RUN case "${SIM}" in \
+        simpler) python -c "import lerobot.env_server.server, simpler_env, mani_skill2_real2sim.envs" ;; \
         robolab) python -c "import lerobot.env_server.server, lerobot.sim.integrations.robolab, robolab.constants, isaacsim" ;; \
         robowild) python -c "import lerobot.env_server.server, lerobot.sim.integrations.robowild, robowild.tasks, isaacsim" ;; \
         robomme) python -c "import lerobot.env_server.server, scipy.sparse, trimesh, mani_skill.utils.common" ;; \

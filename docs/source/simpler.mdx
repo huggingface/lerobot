@@ -1,0 +1,83 @@
+# SIMPLER
+
+<Tip>
+  The commands below run the simulator locally. To keep its dependencies away
+  from your policy's, serve it instead with `lerobot-env-server
+  --config_path=docker/sim/configs/simpler.yaml --sim.task=<task> --docker=true`, where `<task>`
+  is the command's `--env.task`, and add `--env.server.endpoint=tcp/127.0.0.1:7448` to
+  the command. A server runs the task it was started with (see [Simulation: local or served](./simulation)).
+</Tip>
+
+SIMPLER (Simulated Manipulation Policy Evaluation for Real Robot Setups) evaluates robot
+manipulation policies in simulation against real-world setups. It provides Google Robot and
+WidowX tasks with visual matching and variant aggregation configurations.
+
+- Paper: [Evaluating Real-World Robot Manipulation Policies in Simulation](https://arxiv.org/abs/2405.05941)
+- GitHub: [simpler-env/SimplerEnv](https://github.com/simpler-env/SimplerEnv)
+- Project website: [simpler-env.github.io](https://simpler-env.github.io)
+
+## Available tasks
+
+| Robot        | Task names                                                                                   | CLI examples                                                                    |
+| ------------ | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Google Robot | `google_robot_pick_coke_can`, `google_robot_move_near`, `google_robot_open_drawer`, ...      | `--env.task=google_robot_pick_coke_can`                                         |
+| WidowX       | `widowx_spoon_on_towel`, `widowx_carrot_on_plate`, `widowx_stack_cube`, `widowx_put_eggplant_in_basket` | `--env.task=widowx_stack_cube`                                       |
+
+`--env.task` accepts a comma-separated list of tasks; each task runs as its own suite. The full list
+is `simpler_env.ENVIRONMENTS` after installing SIMPLER.
+
+## Installation
+
+SIMPLER pins `numpy<2` and SAPIEN 2.2.2, which conflict with LeRobot's base dependencies. Install it
+in its own environment, or use the `simpler_native` stage of `docker/Dockerfile.sim`:
+
+```bash
+git clone --recursive https://github.com/simpler-env/SimplerEnv.git
+pip install -e SimplerEnv/ManiSkill2_real2sim -e SimplerEnv
+export MS2_REAL2SIM_ASSET_DIR=$PWD/SimplerEnv/ManiSkill2_real2sim/data
+```
+
+Then install LeRobot with `--no-deps` in the same environment, or run the simulator in its own
+container with `--docker=true`.
+
+## Evaluation
+
+```bash
+lerobot-eval \
+  --policy.path=lerobot/xvla-widowx \
+  --env.type=simpler \
+  --env.task=widowx_stack_cube \
+  --eval.batch_size=1 \
+  --eval.n_episodes=10
+```
+
+### Key CLI options for `env.type=simpler`
+
+| Option               | Default                         | Description                                                  |
+| -------------------- | ------------------------------- | ------------------------------------------------------------ |
+| `env.task`           | `google_robot_pick_coke_can`    | A SIMPLER task name, or a comma-separated list               |
+| `env.fps`            | `3`                             | Native SIMPLER control rate (5 for put-on-table tasks)       |
+| `env.episode_length` | task default (80)               | Episode limit                                                |
+| `env.observation_height` / `env.observation_width` | `256` | Camera resolution sent to the policy                         |
+| `env.camera_name`    | `overhead_camera` / `3rd_view_camera` | Raw camera(s) to read from SIMPLER                     |
+| `env.camera_name_mapping` | `{<camera>: "image"}`      | Raw camera -> LeRobot image name                             |
+| `env.rgb_overlay_path` | `None`                        | Real-world background image for Visual Matching evaluation   |
+
+### Policy inputs and outputs
+
+- `observation.images.image` — the main camera view (HWC `uint8`). Google Robot uses `overhead_camera`;
+  WidowX uses `3rd_view_camera`.
+- `observation.state` — 8-dim state: end-effector position (3), axis-angle orientation (3) and the
+  two finger joint positions (2).
+- Action: 7-dim end-effector delta (`Box(-1, 1, shape=(7,))`): delta position, axis-angle delta
+  rotation, gripper command.
+
+The action rate is the environment's native control rate (3 Hz for most tasks, 5 Hz for
+put-on-table), and the action is relative to the current end-effector pose. Use a checkpoint trained
+with that convention, such as `lerobot/xvla-widowx` or `lerobot/xvla-google-robot`.
+
+<Tip>
+  SIMPLER evaluates at 3 Hz while many VLA checkpoints were trained at 10–20 Hz and expect absolute
+  or ee6d poses. Check your checkpoint's action convention and rate before comparing success rates;
+  the LeRobot adapter passes actions through unchanged.
+</Tip>
