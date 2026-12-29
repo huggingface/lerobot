@@ -22,6 +22,7 @@ import os
 import sys
 import time
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
@@ -149,8 +150,14 @@ def test_stdin_listener_unusable_stream_treated_as_eof(monkeypatch):
     broken.stop()
 
     monkeypatch.setattr(sys, "stdin", None)
-    missing_eof = Event()
-    missing = StdinCommandListener(lambda line: None, on_eof=missing_eof.set)
+    missing_eof = Mock()
+    missing = StdinCommandListener(lambda line: None, on_eof=missing_eof)
     missing.start()
-    assert missing_eof.is_set()
+    missing.start()
+    missing_eof.assert_called_once_with()
+    missing.stop()
+
+    missing_eof.reset_mock()
+    missing.start()
+    missing_eof.assert_called_once_with()
     missing.stop()
