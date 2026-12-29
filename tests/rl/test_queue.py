@@ -226,14 +226,23 @@ def test_get_last_item_macos_no_timeout(monkeypatch, block):
 @pytest.mark.parametrize("block", [True, False])
 def test_get_last_item_macos_stops_while_items_keep_arriving(monkeypatch, block):
     """A producer that never pauses must not keep the macOS drain running."""
-    monkeypatch.setattr("lerobot.rl.queue.platform.system", lambda: "Darwin")
-    monkeypatch.setattr("lerobot.rl.queue.MACOS_DRAIN_MAX_S", 0.1, raising=False)
+    now = 0.0
+
+    class _FakeTime:
+        @staticmethod
+        def monotonic():
+            return now
 
     class _SlowQueue(_PipeLikeQueue):
         def get(self, timeout=None):
-            time.sleep(0.01)
+            nonlocal now
+            now += 0.01
             return super().get(timeout)
 
+    monkeypatch.setattr("lerobot.rl.queue.platform.system", lambda: "Darwin")
+    # Replace the module's `time`, not `time.monotonic`, so that nothing else sees the fake clock.
+    monkeypatch.setattr("lerobot.rl.queue.time", _FakeTime)
+    monkeypatch.setattr("lerobot.rl.queue.MACOS_DRAIN_MAX_S", 0.1, raising=False)
     queue = _SlowQueue(range(100))
 
     result = get_last_item_from_queue(queue, block=block)
