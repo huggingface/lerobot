@@ -17,6 +17,9 @@ Every camera requires a unique identifier to be instantiated, allowing you to di
 
 `OpenCVCamera` and `RealSenseCamera` support auto-discovery. Run the command below to list available devices and their identifiers. Note that these identifiers may change after rebooting your computer or re-plugging the camera, depending on your operating system.
 
+> [!NOTE]
+> If each USB camera works alone but both together raise a frame timeout, treat that as a dual-camera limit on that machine. After reconnecting cameras, re-run `lerobot-find-cameras opencv`, because camera indices can swap.
+
 ```bash
 lerobot-find-cameras opencv # or realsense for Intel Realsense cameras
 ```
@@ -127,6 +130,9 @@ with OpenCVCamera(config) as camera:
 
 ```
 <!-- prettier-ignore-end -->
+
+> [!NOTE]
+> On macOS, setting `fourcc="MJPG"` may fail. LeRobot warns and continues with the default camera format.
 
 </hfoption>
 <hfoption id="Intel Realsense Camera">
