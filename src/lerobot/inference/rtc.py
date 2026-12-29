@@ -580,8 +580,14 @@ class RTCInferenceEngine(InferenceEngine):
                     self._task_changed = False
                 frame = build_dataset_frame(self._obs_features, obs, prefix="observation")
                 observation = ObservationSnapshot(frame, capture_time, task, task_version)
-                with self._obs_lock:
-                    if epoch_before != self._reset_epoch or self._reset_pending:
+                # A task change can land while we copy the frame. Check the version
+                # and register the pending request together so set_task sees it.
+                with self._task_lock, self._obs_lock:
+                    if (
+                        task_version != self._task_version
+                        or epoch_before != self._reset_epoch
+                        or self._reset_pending
+                    ):
                         continue
                     request = self._runtime.begin(observation)
                 if request is None:

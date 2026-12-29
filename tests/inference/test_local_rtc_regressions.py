@@ -96,6 +96,39 @@ def test_local_rtc_without_hold_runs_actions_but_rejects_language(caplog):
         robot.disconnect()
 
 
+def test_task_change_during_frame_preparation_skips_old_prediction(monkeypatch):
+    engine = make_engine()
+    preparing, resume = Event(), Event()
+    build = rtc.build_dataset_frame
+
+    def build_frame(*args, **kwargs):
+        frame = build(*args, **kwargs)
+        preparing.set()
+        assert resume.wait(2)
+        return frame
+
+    monkeypatch.setattr(rtc, "build_dataset_frame", build_frame)
+    try:
+        engine.start()
+        engine.resume()
+        observe(engine)
+        assert preparing.wait(2)
+        assert engine._runtime.pending is None
+        assert engine.set_task("place")
+        resume.set()
+
+        # One prediction must suffice, even if no second observation arrives.
+        assert wait_for(lambda: len(engine._policy.calls) == 1)
+        assert engine._runtime.pending.observation.task == "place"
+        engine._policy.release.release()
+        assert wait_for(lambda: not engine.action_queue.empty())
+        assert engine.get_action(None) is not None
+        assert engine.dispatched_task == "place"
+    finally:
+        resume.set()
+        stop(engine)
+
+
 def test_task_change_during_compile_warmup_needs_no_hold_acknowledgment():
     engine = make_engine(use_torch_compile=True, compile_warmup_inferences=1)
     engine.start()
