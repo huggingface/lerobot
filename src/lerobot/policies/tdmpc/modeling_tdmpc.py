@@ -328,7 +328,7 @@ class TDMPCPolicy(PreTrainedPolicy):
                 batch[key] = batch[key].transpose(1, 0)
 
         action = batch[ACTION]  # (t, b, action_dim)
-        reward = batch[REWARD]  # (t, b)
+        reward = batch[REWARD].squeeze(-1)  # (t, b)
         observations = {k: v for k, v in batch.items() if k.startswith(OBS_PREFIX)}
 
         # Apply random image augmentations.

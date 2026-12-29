@@ -710,7 +710,8 @@ class ReplayBuffer:
                     val = current_sample[key]
                     # Handle tensor and non-tensor values differently
                     if isinstance(val, torch.Tensor):
-                        complementary_info[clean_key] = val.unsqueeze(0)  # Add batch dimension
+                        # A value of shape (1,) already is a batch of one, as the actor sends it.
+                        complementary_info[clean_key] = val if val.shape == (1,) else val.unsqueeze(0)
                     else:
                         # TODO: (azouitine) Check if it's necessary to convert to tensor
                         # For non-tensor values, use directly

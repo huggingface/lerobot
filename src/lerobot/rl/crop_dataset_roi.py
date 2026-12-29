@@ -20,12 +20,10 @@ from copy import deepcopy
 from pathlib import Path
 
 import cv2
-import torch
 import torchvision.transforms.functional as F  # type: ignore  # noqa: N812
 from tqdm import tqdm  # type: ignore
 
 from lerobot.datasets import LeRobotDataset
-from lerobot.utils.constants import DONE, REWARD
 
 
 def select_rect_roi(img):
@@ -213,18 +211,12 @@ def convert_lerobot_dataset_to_cropped_lerobot_dataset(
         for key, value in frame.items():
             if key in ("task_index", "timestamp", "episode_index", "frame_index", "index", "task"):
                 continue
-            if key in (DONE, REWARD):
-                # if not isinstance(value, str) and len(value.shape) == 0:
-                value = value.unsqueeze(0)
-
             if key in crop_params_dict:
                 top, left, height, width = crop_params_dict[key]
                 # Apply crop then resize.
                 cropped = F.crop(value, top, left, height, width)
                 value = F.resize(cropped, resize_size)
                 value = value.clamp(0, 1)
-            if key.startswith("complementary_info") and isinstance(value, torch.Tensor) and value.dim() == 0:
-                value = value.unsqueeze(0)
             new_frame[key] = value
 
         new_frame["task"] = task
