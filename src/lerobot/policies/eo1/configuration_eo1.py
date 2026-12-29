@@ -103,7 +103,7 @@ class EO1Config(PreTrainedConfig):
     min_period: float = 4e-3
     max_period: float = 4.0
     supervise_padding_action_dims: bool = True
-    supervise_padding_actions: bool = True
+    supervise_padding_actions: bool = False
 
     # Policy-level dtype request for the Qwen backbone. `torch.bfloat16` is set as the default because
     # `Qwen/Qwen2.5-VL-3B-Instruct` is published in bf16. The EO1 flow-matching head still keeps its own
