@@ -442,6 +442,16 @@ def convert_episodes_metadata(root, new_root, episodes_metadata, episodes_video_
     write_stats(stats, new_root)
 
 
+def infer_visual_names(shape: list[int]) -> list[str] | None:
+    """Infer the axis names of an image from its shape, or None if the channel axis is ambiguous."""
+    if len(shape) != 3:
+        return None
+    channels_first, channels_last = (shape[axis] in (1, 3, 4) for axis in (0, -1))
+    if channels_first == channels_last:
+        return None
+    return ["height", "width", "channels"] if channels_last else ["channels", "height", "width"]
+
+
 def convert_info(root, new_root, data_file_size_in_mb, video_file_size_in_mb):
     # Load as raw dict to remove legacy v2.1 fields before constructing DatasetInfo.
     info = load_json(root / INFO_PATH)
@@ -454,11 +464,19 @@ def convert_info(root, new_root, data_file_size_in_mb, video_file_size_in_mb):
     info["video_path"] = DEFAULT_VIDEO_PATH if info["video_path"] is not None else None
     info["fps"] = int(info["fps"])
     logging.info(f"Converting info from {root} to {new_root}")
-    for key in info["features"]:
-        if info["features"][key]["dtype"] == "video":
+    for key, feature in info["features"].items():
+        # Training finds the channel axis by name. Some v2.1 datasets do not name it (null, ["video"], "rgb"...).
+        names = feature.get("names") or []
+        if feature["dtype"] in ("image", "video") and not any(n in ("channel", "channels") for n in names):
+            if inferred := infer_visual_names(feature["shape"]):
+                feature["names"] = inferred
+                logging.warning(f"'{key}': axis names {names} replaced by {inferred}")
+            else:
+                logging.warning(f"'{key}': no channel axis in {names}, training may fail on this dataset")
+        if feature["dtype"] == "video":
             # already has fps in video_info
             continue
-        info["features"][key]["fps"] = info["fps"]
+        feature["fps"] = info["fps"]
     # Convert raw dict to typed DatasetInfo before writing
     dataset_info = DatasetInfo.from_dict(info)
     write_info(dataset_info, new_root)
