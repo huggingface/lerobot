@@ -776,6 +776,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
         second_per_grid_ts: torch.Tensor | None = None,
         dof_mask: torch.FloatTensor | None = None,
         agent_pos_mask: torch.FloatTensor | None = None,
+        action_is_pad: torch.BoolTensor | None = None,
         **kwargs: Any,
     ) -> tuple | Qwen2_5_VLACausalLMOutputWithPast:
         """
@@ -808,6 +809,7 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
             second_per_grid_ts (torch.Tensor, optional): Time interval per temporal grid
             dof_mask (torch.FloatTensor, optional): Degrees of freedom mask for action tokens
             agent_pos_mask (torch.FloatTensor, optional): Agent position mask for proprioceptive data
+            action_is_pad (torch.BoolTensor, optional): [B, T] steps past the episode end, left out of the flow loss
             **kwargs: Additional keyword arguments
 
         Returns:
@@ -1015,7 +1017,13 @@ class Qwen2_5_VLMoEForAction(Qwen2_5_VLForConditionalGeneration):  # noqa: N801
                 _flow_loss = self.action_preprocessor.flow_loss(action_hidden_states, flow, active_dof_mask)
                 if not isinstance(_flow_loss, torch.Tensor):
                     raise TypeError("ActionHead.flow_loss must return a tensor.")
-                flow_loss = _flow_loss.mean()
+                valid_flow_loss = _flow_loss
+                if action_is_pad is not None:
+                    # One row per action token, i.e. per step of the samples in `action_rows`.
+                    valid_flow_loss = _flow_loss[
+                        ~action_is_pad[action_rows].reshape(-1).to(_flow_loss.device)
+                    ]
+                flow_loss = valid_flow_loss.mean()
                 if loss is not None:
                     loss = loss + self.flow_loss_weight * flow_loss.to(torch.float32)
                 else:
@@ -1904,10 +1912,11 @@ class WallXPolicy(PreTrainedPolicy):
             tuple: (loss, loss_dict)
         """
         recipe_supervision = MESSAGES_RENDERED in batch
+        action_is_pad = batch.get(f"{ACTION}_is_pad")
         batch = self._pretokenized_inputs(batch, compute_position_ids=True)
 
         # Call the underlying model's forward with mode="train"
-        outputs = self.model(**batch, mode="train")
+        outputs = self.model(**batch, action_is_pad=action_is_pad, mode="train")
 
         flow_loss = outputs.flow_loss
         text_loss = outputs.cross_entropy_loss

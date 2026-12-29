@@ -486,6 +486,8 @@ class LaWAMPrepareBatchProcessorStep(ProcessorStep):
                 batch_size=batch_size,
                 device=primary_video.device,
             )
+            if (action_is_pad := comp.get("action_is_pad")) is not None:
+                prepared["action_is_pad"] = action_is_pad
 
         result = transition.copy()
         result[TransitionKey.OBSERVATION] = {}

@@ -810,3 +810,43 @@ def test_world_model_view_merge_keeps_each_sample_with_its_own_views(
         assert blocks == [sample * 10 + view for view in range(v)], (
             f"sample {sample} received views from other samples: {blocks}"
         )
+
+
+@pytest.mark.parametrize("reduction", ["mean", "none"])
+def test_world_model_loss_leaves_padded_frames_out(
+    patch_vla_jepa_external_models: None, reduction: str
+) -> None:
+    """Frames past the episode end are clamped repeats flagged in `<camera>_is_pad`: a target tubelet
+    holding one gets no gradient, and the other targets share the loss evenly."""
+    num_frames, tubelet = 6, 2  # target positions 1 (frames 2, 3) and 2 (frames 4, 5)
+    policy = VLAJEPAPolicy(make_config(num_video_frames=num_frames))
+    model = policy.model
+    model.video_encoder.config.tubelet_size = tubelet
+    captured = {}
+
+    class _ZeroPredictor(nn.Module):
+        def forward(self, frame_tokens: Tensor, action_tokens: Tensor) -> Tensor:
+            captured["pred"] = torch.zeros_like(frame_tokens, requires_grad=True)
+            return captured["pred"]
+
+    model.video_predictor = _ZeroPredictor()
+    batch = make_train_batch(batch_size=2, num_video_frames=num_frames)
+    camera = next(iter(policy.config.image_features))
+    is_pad = torch.zeros(2, num_frames, dtype=torch.bool)
+    is_pad[0, 5] = True  # sample 0: the last tubelet holds one clamped frame
+    batch[f"{camera}_is_pad"] = is_pad
+    inputs = policy._prepare_model_inputs(batch, training=True)
+    assert torch.equal(inputs["video_is_pad"], is_pad[:, None])
+
+    action_tokens = torch.zeros(2, model.config.num_action_tokens_per_timestep, 8)
+    loss = model._world_model_loss(
+        inputs["videos"], action_tokens, reduction=reduction, video_is_pad=inputs["video_is_pad"]
+    )
+    loss.sum().backward()
+    grad = captured["pred"].grad.abs().unflatten(1, (num_frames // tubelet - 1, -1))  # [B, target, token, D]
+    per_target = grad[0, 0].numel()
+    assert grad[0, 1].eq(0).all()
+    # L1 against a zero prediction: |d loss / d pred| is 1 / (number of valid elements averaged over).
+    expected = {"mean": [1 / (3 * per_target)] * 2, "none": [1 / per_target, 1 / (2 * per_target)]}[reduction]
+    torch.testing.assert_close(grad[0, 0], torch.full_like(grad[0, 0], expected[0]))
+    torch.testing.assert_close(grad[1], torch.full_like(grad[1], expected[1]))
