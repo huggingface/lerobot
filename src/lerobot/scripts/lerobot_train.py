@@ -978,7 +978,7 @@ def train(cfg: TrainPipelineConfig) -> None:
                         postprocessor=postprocessor,
                         n_episodes=cfg.eval.n_episodes,
                         videos_dir=cfg.output_dir / "eval" / f"videos_step_{step_id}",
-                        max_episodes_rendered=4,
+                        max_episodes_rendered=cfg.eval.render_limit(default=4),
                         start_seed=cfg.seed,
                         max_parallel_tasks=cfg.env.max_parallel_tasks,
                         max_episode_steps=cfg.eval.max_episode_steps,
@@ -1010,7 +1010,8 @@ def train(cfg: TrainPipelineConfig) -> None:
                 if trackio_logger:
                     metrics_to_log = {**eval_tracker.to_dict(), **eval_info}
                     trackio_logger.log_dict(metrics_to_log, step, mode="eval")
-                    trackio_logger.log_video(eval_info["overall"]["video_paths"][0], step, mode="eval")
+                    if video_paths := aggregated["video_paths"]:
+                        trackio_logger.log_video(video_paths[0], step, mode="eval")
 
             accelerator.wait_for_everyone()
 

@@ -34,6 +34,15 @@ lerobot-eval \
   --output_dir=outputs/eval_libero
 ```
 
+To evaluate 50 episodes and save a video of just the first one for each task, use
+`--eval.n_episodes=50 --eval.max_episodes_rendered=1`. Set `--eval.max_episodes_rendered=0` to skip
+rollout videos. `lerobot-eval` still writes the metrics and episode seeds to `eval_info.json`.
+
+By default, `lerobot-eval` saves up to 10 rollout videos per task. During training, `lerobot-train`
+saves up to 4 per task at each environment evaluation. The same flag controls both limits.
+With `lerobot-eval --eval.recording=true`, the rollouts are saved as datasets instead of preview
+videos. The video limit does not change dataset recording or a policy's predicted videos.
+
 Served: start the server with the same environment (see [Serve an environment](#serve-an-environment)), and add its endpoint:
 
 ```bash

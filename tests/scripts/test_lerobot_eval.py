@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import sys
 from pathlib import Path
 
 import gymnasium as gym
@@ -23,7 +24,7 @@ from torch import nn
 
 pytest.importorskip("datasets")
 
-from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.configs import EvalConfig, FeatureType, PolicyFeature
 from lerobot.datasets.io_utils import load_info
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.envs import make_env
@@ -37,6 +38,7 @@ from lerobot.processor import (
     transition_to_policy_action,
 )
 from lerobot.processor.factory import make_policy_processor_pipelines
+from lerobot.scripts import lerobot_eval
 from lerobot.scripts.lerobot_eval import eval_policy, eval_policy_all, rollout
 from lerobot.utils.constants import ACTION, OBS_STATE
 from tests.fixtures.dummy_checkpoint_policy import (
@@ -344,6 +346,74 @@ def _make_dummy_env_features() -> dict:
         "agent_pos": PolicyFeature(type=FeatureType.STATE, shape=(4,)),
         "action": PolicyFeature(type=FeatureType.ACTION, shape=(4,)),
     }
+
+
+def test_negative_render_limit_is_rejected():
+    with pytest.raises(ValueError, match=r"eval\.max_episodes_rendered"):
+        EvalConfig(max_episodes_rendered=-1)
+
+
+@pytest.mark.parametrize(
+    ("limit", "n_episodes", "recording", "expected"),
+    [(None, 11, False, 10), (0, 3, False, 0), (1, 3, False, 1), (10, 3, False, 3), (1, 3, True, 0)],
+)
+def test_eval_cli_limits_videos_per_task(tmp_path, monkeypatch, limit, n_episodes, recording, expected):
+    class RenderableEnv(DummyCountingEnv):
+        def render(self):
+            assert expected > 0, "A metrics-only run should never request a frame"
+            return np.zeros((8, 8, 3), dtype=np.uint8)
+
+    def make_counting_env(cfg, n_envs, use_async_envs):
+        cfg.features = _make_dummy_env_features()
+        return {"move": {i: gym.vector.SyncVectorEnv([RenderableEnv] * n_envs) for i in range(2)}}
+
+    output = tmp_path / "eval"
+    args = [
+        "lerobot-eval",
+        "--env.type=toy",
+        "--policy.type=dummy_checkpoint",
+        "--policy.device=cpu",
+        f"--eval.n_episodes={n_episodes}",
+        "--eval.batch_size=2",
+        "--eval.use_async_envs=false",
+        "--seed=42",
+        "--tf32=null",
+        f"--output_dir={output}",
+    ]
+    if limit is not None:
+        args.append(f"--eval.max_episodes_rendered={limit}")
+    if recording:
+        args.append("--eval.recording=true")
+    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(lerobot_eval, "set_seed", lambda seed: None)
+    monkeypatch.setattr(lerobot_eval, "make_policy", lambda **kwargs: make_dummy_policy())
+    monkeypatch.setattr(lerobot_eval, "make_env", make_counting_env)
+    monkeypatch.setattr(
+        lerobot_eval,
+        "make_pre_post_processors",
+        lambda **kwargs: (PolicyProcessorPipeline([]), _action_postprocessor()),
+    )
+    monkeypatch.setattr(lerobot_eval, "write_video", lambda path, frames, fps: Path(path).touch())
+
+    benchmark = torch.backends.cudnn.benchmark
+    try:
+        lerobot_eval.eval_main()
+    finally:
+        torch.backends.cudnn.benchmark = benchmark
+
+    info = json.loads((output / "eval_info.json").read_text())
+    assert info["overall"]["n_success"] == 2 * n_episodes
+    assert len(info["overall"]["video_paths"]) == 2 * expected
+    assert (output / "videos").exists() == bool(expected)
+    assert {task["task_id"] for task in info["per_task"]} == {0, 1}
+    for task in info["per_task"]:
+        episodes = task["metrics"]["per_episode"]
+        assert [ep["seed"] for ep in episodes] == list(range(42, 42 + n_episodes))
+        task_dir = f"move_{task['task_id']}"
+        assert len(list((output / "videos" / task_dir).glob("*.mp4"))) == expected
+        if recording:
+            datasets = sorted((output / "recordings" / task_dir).glob("env_*"))
+            assert [load_info(root).total_episodes for root in datasets] == [2, 1]
 
 
 @pytest.mark.parametrize(
