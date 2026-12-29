@@ -580,13 +580,16 @@ def load_episode_scores(
     rows = load_scores(
         dataset, name, ["frame_index", *columns], episodes=[episode_index], download=download, token=token
     )
-    rows = rows.with_format("numpy")[:]
+    # Read through Arrow: the NumPy formatter narrows float64 columns to
+    # float32, which would round distinct stored scores to the same value.
+    table = rows.with_format("arrow")[:]
+    frame_index = table["frame_index"].to_numpy(zero_copy_only=False)
     episode = dataset.meta.episodes[episode_index]
     num_frames = int(episode["dataset_to_index"]) - int(episode["dataset_from_index"])
     values = {}
     for column in columns:
         values[column] = np.full(num_frames, np.nan)
-        values[column][rows["frame_index"]] = rows[column]
+        values[column][frame_index] = table[column].to_numpy(zero_copy_only=False)
     return values
 
 
