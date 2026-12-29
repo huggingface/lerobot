@@ -213,8 +213,8 @@ def test_get_observation_eye_hand_sync_is_camera_order_independent(follower, mon
     # Joint samples at 10.000 s (value 0) and 10.040 s (value 1). Camera timestamps
     # 10.018 s and 10.021 s straddle the midpoint: picking either camera directly selects
     # a different joint sample, while the median (10.0195 s) is nearest to the 10.000 s one.
-    joints_early = {motor: 0 for motor in follower.bus.motors}
-    joints_late = {motor: 1 for motor in follower.bus.motors}
+    joints_early = dict.fromkeys(follower.bus.motors, 0)
+    joints_late = dict.fromkeys(follower.bus.motors, 1)
     timestamps = {"wrist": 10.018, "front": 10.021}
 
     follower.config.eye_hand_sync = True

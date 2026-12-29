@@ -353,9 +353,11 @@ def test_read_latest_with_timestamp_too_old():
     camera.latest_frame = np.zeros((160, 120, 3), dtype=np.uint8)
     camera.latest_timestamp = 0.0  # extremely old
 
-    with patch.object(OpenCVCamera, "is_connected", new_callable=PropertyMock, return_value=True):
-        with pytest.raises(TimeoutError):
-            _ = camera.read_latest_with_timestamp(max_age_ms=0)  # immediately too old
+    with (
+        patch.object(OpenCVCamera, "is_connected", new_callable=PropertyMock, return_value=True),
+        pytest.raises(TimeoutError),
+    ):
+        _ = camera.read_latest_with_timestamp(max_age_ms=0)  # immediately too old
 
 
 def test_fourcc_configuration():
