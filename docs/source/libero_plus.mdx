@@ -62,11 +62,16 @@ sudo apt install libexpat1 libfontconfig1-dev libmagickwand-dev
 ### Python package
 
 ```bash
-pip install -e ".[libero]" "robosuite==1.4.1" bddl easydict mujoco wand scikit-image gym
+pip install -e ".[dataset,transformers-dep,scipy-dep]" "robosuite==1.4.1" "mujoco>=3.0.0,<3.4.0" \
+  "bddl==1.0.1" easydict matplotlib wand scikit-image gym future
 git clone https://github.com/sylvestf/LIBERO-plus.git
 cd LIBERO-plus && pip install --no-deps -e .
-pip uninstall -y hf-libero  # so `import libero` resolves to the fork
+pip uninstall -y hf-libero  # if an earlier install left it: `import libero` must resolve to the fork
 ```
+
+Keep MuJoCo below 3.4: from 3.4.0 some LIBERO start states settle differently
+([#4390](https://github.com/huggingface/lerobot/issues/4390)). The command does not use the `libero` extra,
+because its `hf-libero` requires `robosuite==1.4.0` and the fork needs 1.4.1.
 
 LIBERO-plus is installed from its GitHub fork rather than a pyproject extra — the fork ships as a namespace package that pip can't handle, so it must be cloned and added to `PYTHONPATH`. See the `libero_plus_native` stage of `docker/Dockerfile.sim` for the canonical install. MuJoCo is required, so only Linux is supported.
 
