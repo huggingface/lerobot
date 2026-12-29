@@ -477,6 +477,14 @@ dataset = LeRobotDataset("my-org/pusht-lance", repo_type="bucket")
 dataset = LeRobotDataset("lerobot/pusht", root="hf://buckets/my-org/pusht-lance")
 ```
 
+`select_columns` and `get_raw_item` read the tabular data without touching the videos and return the same values as the default format. `select_columns` loads the requested columns of the selected episodes into memory:
+
+```python
+dataset = LeRobotDataset("lance-format/pusht-lance", episodes=[0])
+actions = dataset.select_columns("action")  # a datasets.Dataset
+row = dataset.get_raw_item(0)  # tabular features of one frame
+```
+
 The HF Storage Bucket options work in `lerobot-train`:
 
 ```bash
@@ -504,6 +512,8 @@ A backend is a module exposing two names:
   when the caller supplies a nonempty dictionary of connection settings (such as credentials or
   an endpoint).
   It must be picklable, so `DataLoader` workers can reopen their own connections.
+  Implement `select_columns` and `get_raw_item` as well to support the `LeRobotDataset` methods of
+  the same name. Without them, those two calls raise `NotImplementedError`.
 - `localize_root(repo_id, root, revision, token=..., force_cache_sync=..., storage_options=...)` — materializes
   `meta/` locally for an object-store root and returns the directory holding it. Raise
   `FileNotFoundError` if the root is not yours, or `ImportError` if your optional dependencies

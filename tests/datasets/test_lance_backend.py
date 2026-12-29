@@ -125,6 +125,17 @@ def assert_items_equal(actual: dict, expected: dict, atol: float = 0.0) -> None:
             torch.testing.assert_close(actual[key], expected_val, rtol=0, atol=atol, msg=key)
 
 
+def assert_rows_equal(actual: dict, expected: dict) -> None:
+    """Like :func:`assert_items_equal` for raw rows, whose language columns are Python lists."""
+    assert list(actual) == list(expected)
+    for col in LANGUAGE_COLUMNS & expected.keys():
+        assert actual[col] == expected[col], col
+    assert_items_equal(
+        {k: v for k, v in actual.items() if k not in LANGUAGE_COLUMNS},
+        {k: v for k, v in expected.items() if k not in LANGUAGE_COLUMNS},
+    )
+
+
 class _ImportlibProxy:
     """``importlib`` with selected lookups replaced; every other attribute stays real.
 
@@ -1185,6 +1196,45 @@ def test_language_columns_parity(tmp_path, lerobot_dataset_factory):
             {k: v for k, v in lance_item.items() if k not in LANGUAGE_COLUMNS},
             {k: v for k, v in up_item.items() if k not in LANGUAGE_COLUMNS},
         )
+
+
+def test_select_columns_and_raw_item_parity(tmp_path, info_factory, lerobot_dataset_factory):
+    """Both accessors return the default format's types, values, row order and errors."""
+    motor_features = {
+        "action": {"dtype": "float32", "shape": (6,), "names": None},
+        "observation.state": {"dtype": "float64", "shape": (4,), "names": None},
+        "observation.counts": {"dtype": "int32", "shape": (2,), "names": None},
+    }
+    info = info_factory(
+        total_episodes=3, total_frames=90, total_tasks=1, motor_features=motor_features, camera_features={}
+    )
+    src_root, lance_root = tmp_path / "src", tmp_path / "lance"
+    lerobot_dataset_factory(root=src_root, info=info)
+    add_language_columns(src_root)
+    convert(lance_root, root=src_root)
+
+    delta_timestamps = {"action": [0.0, 1 / info.fps]}  # must not affect either accessor
+    for episodes in (None, [2, 0]):
+        kwargs = {"episodes": episodes, "delta_timestamps": delta_timestamps}
+        upstream = LeRobotDataset(DUMMY_REPO_ID, root=src_root, **kwargs)
+        lance_ds = LeRobotDataset(DUMMY_REPO_ID, root=lance_root, **kwargs)
+
+        for columns in ("action", ["observation.state", "index"], list(upstream.hf_dataset.features)):
+            expected, actual = upstream.select_columns(columns), lance_ds.select_columns(columns)
+            assert type(actual) is type(expected)
+            assert actual.features == expected.features
+            assert len(actual) == len(expected) == len(lance_ds)
+            for actual_row, expected_row in zip(actual, expected, strict=True):
+                assert_rows_equal(actual_row, expected_row)
+
+        for idx in (0, len(upstream) // 2, -1):
+            assert_rows_equal(lance_ds.get_raw_item(idx), upstream.get_raw_item(idx))
+
+        for dataset in (upstream, lance_ds):
+            with pytest.raises(IndexError):
+                dataset.get_raw_item(len(dataset))
+            with pytest.raises(ValueError, match="observation_state"):
+                dataset.select_columns(["action", "observation_state"])
 
 
 def test_materialize_meta_rejects_escaping_paths(tmp_path):
