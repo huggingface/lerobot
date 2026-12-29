@@ -194,7 +194,9 @@ To share the result on the Hub, replace `--policy.push_to_hub=false` with `--pol
 
 We reproduce the results of Pi0.5 on the LIBERO benchmark. We take the Physical Intelligence LIBERO base model (`pi05_libero`) and finetune for an additional 6k steps in bfloat16, with batch size of 256 on 8 H100 GPUs using the [HuggingFace LIBERO dataset](https://huggingface.co/datasets/HuggingFaceVLA/libero).
 
-The finetuned model: [lerobot/pi05_libero_finetuned](https://huggingface.co/lerobot/pi05_libero_finetuned)
+Use [`lerobot/pi05_libero_finetuned_v044`](https://huggingface.co/lerobot/pi05_libero_finetuned_v044)
+for this evaluation. The older [`lerobot/pi05_libero_finetuned`](https://huggingface.co/lerobot/pi05_libero_finetuned)
+link redirects to this checkpoint. For fine-tuning, see [Choosing a LIBERO checkpoint](./pi05#choosing-a-libero-checkpoint).
 
 ### Evaluation command
 
@@ -205,12 +207,14 @@ lerobot-eval \
   --env.task=libero_spatial,libero_object,libero_goal,libero_10 \
   --eval.batch_size=1 \
   --eval.n_episodes=10 \
-  --policy.path=lerobot/pi05_libero_finetuned \
+  --policy.path=lerobot/pi05_libero_finetuned_v044 \
   --policy.n_action_steps=10 \
   --env.max_parallel_tasks=1
 ```
 
-We set `n_action_steps=10`, matching the original OpenPI implementation.
+The [saved configuration](https://huggingface.co/lerobot/pi05_libero_finetuned_v044/blob/main/config.json)
+sets both `chunk_size` and `n_action_steps` to 50. With `--policy.n_action_steps=10`, the policy
+still predicts 50 actions at a time. It queues the first 10 and predicts a new chunk when the queue is empty.
 
 ### Results
 
