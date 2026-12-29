@@ -95,6 +95,16 @@ Each episode goes like this:
 1. **Recording** (up to 30 s): do the task with the leader arm. When you're done, press <kbd>→</kbd> on your keyboard to end the episode early.
 2. **Reset** (10 s): put the object back in its starting position. The robot still follows the leader arm, but nothing is recorded. Press <kbd>→</kbd> to skip the rest of the reset.
 
+<video
+  src="https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/docs/record-episodes.mp4"
+  aria-label="Recording episode 1 with the leader arm, putting the pen back by hand, then recording episode 2"
+  autoplay
+  loop
+  muted
+  playsinline
+  width="640"
+/>
+
 LeRobot announces each episode out loud. Use the keyboard to control the session:
 
 | Key                         | What it does                                                         |
@@ -108,6 +118,9 @@ Made a mistake? Press <kbd>←</kbd>, reset the environment and press <kbd>→</
 While you record:
 
 - **Keep almost everything the same:** the cameras, the lighting, the way you do the task. Change only where the object starts, a little, so the policy learns to find it. For example, record 10 episodes at each of 5 starting positions. If you stick to one initial position only the policy won't generalize and pick objects in different positions.
+
+  ![The start of four episodes: the robot and the pencil holder stay in place, only the pen's position changes](https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/lerobot/docs/vary-positions.webp)
+
 - **Add variety later.** Once a first policy works, record more with one new kind of variation at a time: new positions, then new lighting, then new objects.
 - **Take breaks.** Tired episodes are sloppy episodes.
 
