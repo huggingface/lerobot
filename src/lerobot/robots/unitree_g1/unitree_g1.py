@@ -221,7 +221,7 @@ class UnitreeG1(Robot):
 
     def _subscribe_lowstate(self):  # polls robot state @ 250Hz
         while not self._shutdown_event.is_set():
-            start_time = time.time()
+            start_time = time.perf_counter()
 
             # Step simulation if in simulation mode
             if self.config.is_simulation and self.sim_env is not None:
@@ -255,7 +255,7 @@ class UnitreeG1(Robot):
                 with self._lowstate_lock:
                     self._lowstate = lowstate
 
-            current_time = time.time()
+            current_time = time.perf_counter()
             all_t_elapsed = current_time - start_time
             sleep_time = max(0, (self.control_dt - all_t_elapsed))  # maintain constant control dt
             time.sleep(sleep_time)
@@ -335,23 +335,23 @@ class UnitreeG1(Robot):
         logger.info(f"Controller loop starting with control_dt={control_dt} ({1.0 / control_dt:.1f}Hz)")
 
         loop_count = 0
-        last_log_time = time.time()
+        last_log_time = time.perf_counter()
 
         while not self._shutdown_event.is_set():
-            start_time = time.time()
+            start_time = time.perf_counter()
 
             with self._lowstate_lock:
                 lowstate = self._lowstate
 
             if lowstate is not None and self.controller is not None:
                 loop_count += 1
-                if time.time() - last_log_time >= 5.0:  # Log every 5 seconds
-                    actual_hz = loop_count / (time.time() - last_log_time)
+                if time.perf_counter() - last_log_time >= 5.0:  # Log every 5 seconds
+                    actual_hz = loop_count / (time.perf_counter() - last_log_time)
                     logger.info(
                         f"Controller actual rate: {actual_hz:.1f}Hz (target: {1.0 / control_dt:.1f}Hz)"
                     )
                     loop_count = 0
-                    last_log_time = time.time()
+                    last_log_time = time.perf_counter()
                 # Read controller input snapshot
                 with self._controller_action_lock:
                     controller_input = dict(self.controller_input)
@@ -369,7 +369,7 @@ class UnitreeG1(Robot):
                     ctrl_kd = self.controller.kd if hasattr(self.controller, "kd") else None
                     self.publish_lowcmd(controller_action, kp=ctrl_kp, kd=ctrl_kd)
 
-            elapsed = time.time() - start_time
+            elapsed = time.perf_counter() - start_time
             sleep_time = max(0, control_dt - elapsed)
             time.sleep(sleep_time)
 
@@ -419,12 +419,12 @@ class UnitreeG1(Robot):
 
         # Wait for first state message to arrive
         lowstate = None
-        deadline = time.time() + 10.0
+        deadline = time.perf_counter() + 10.0
         while lowstate is None:
             with self._lowstate_lock:
                 lowstate = self._lowstate
             if lowstate is None:
-                if time.time() > deadline:
+                if time.perf_counter() > deadline:
                     raise TimeoutError("Timed out waiting for robot state (10s)")
                 logger.warning("[UnitreeG1] Waiting for robot state...")
                 time.sleep(0.01)
@@ -680,7 +680,7 @@ class UnitreeG1(Robot):
 
                 # Interpolate to default position
                 for step in range(num_steps):
-                    start_time = time.time()
+                    start_time = time.perf_counter()
 
                     alpha = step / num_steps
                     action_dict = {}
@@ -692,7 +692,7 @@ class UnitreeG1(Robot):
                     self.publish_lowcmd(action_dict)
 
                     # Maintain constant control rate
-                    elapsed = time.time() - start_time
+                    elapsed = time.perf_counter() - start_time
                     sleep_time = max(0, control_dt - elapsed)
                     time.sleep(sleep_time)
 
