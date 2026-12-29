@@ -60,8 +60,10 @@ from lerobot.datasets.mcap_utils import (
     keyframe_index_column,
     log_time_column,
     mux_and_decode_by_position,
+    mux_and_decode_by_position_torchcodec,
 )
 from lerobot.datasets.video_utils import FrameTimestampError
+from lerobot.utils.import_utils import get_safe_default_video_backend
 
 REPO_ID = "dummy/mcap-test"
 FPS = 10
@@ -670,11 +672,16 @@ def test_pyav_cache_keeps_decoder_frames_and_serves_identical_pixels(gop_ingest_
     )
 
 
-def test_ingest_gop_video_random_access_correctness(gop_ingest_root):
+@pytest.mark.parametrize("video_backend", ["pyav", "torchcodec"])
+def test_ingest_gop_video_random_access_correctness(gop_ingest_root, video_backend):
     """Decoded frames at scattered/shuffled indices -- not just sequential ones -- must
-    exactly match what a plain, from-scratch decode of the same packets produces."""
+    match what a plain, from-scratch decode of the same packets produces (exactly for
+    pyav; torchcodec's own RGB conversion may round a pixel differently)."""
+    if video_backend == "torchcodec" and get_safe_default_video_backend() != "torchcodec":
+        pytest.skip("torchcodec cannot decode on this platform")
     dst_root, ground_truth = gop_ingest_root
-    ds = LeRobotDataset("gop/mcap", root=dst_root, return_uint8=True)
+    ds = LeRobotDataset("gop/mcap", root=dst_root, return_uint8=True, video_backend=video_backend)
+    max_diff = 0 if video_backend == "pyav" else 2
 
     rng = np.random.default_rng(0)
     for ep_idx, n_frames in enumerate(GOP_EPISODE_FRAMES):
@@ -685,7 +692,7 @@ def test_ingest_gop_video_random_access_correctness(gop_ingest_root):
             item = ds[start + int(local_idx)]
             actual = item[GOP_VIDEO_KEY].numpy()
             expected = np.transpose(ground_truth[ep_idx][local_idx], (2, 0, 1))
-            np.testing.assert_array_equal(actual, expected)
+            assert np.abs(actual.astype(int) - expected.astype(int)).max() <= max_diff, local_idx
 
     # Batched + duplicated + out-of-order indices across both episodes in one call.
     ep0_start = int(ds.meta.episodes[0]["dataset_from_index"])
@@ -1701,3 +1708,39 @@ def test_memory_limit_honors_container_cgroup_limit(tmp_path, monkeypatch):
     assert host is not None and host > 1 << 30
     monkeypatch.setattr(mcap_backend, "_CGROUP_MEMORY_LIMIT_FILES", (unlimited, limited))
     assert mcap_backend._physical_memory_bytes() == 1 << 30
+
+
+@pytest.mark.parametrize("leading_parameter_sets", [False, True])
+def test_torchcodec_decode_matches_pyav_by_position(leading_parameter_sets):
+    """The torchcodec path (approximate seek mode, no index scan) recovers the same
+    positions and pixels as the pyav path, including when a parameter-set-only message
+    merges into the next picture."""
+    if get_safe_default_video_backend() != "torchcodec":
+        pytest.skip("torchcodec cannot decode on this platform")
+    packets, _ = _encode_gop_h264(GOP_SIZE * 3 + 5, GOP_FPS, GOP_SIZE, seed=3)
+    if leading_parameter_sets:
+        packets = [_sps_pps_only(packets[0])] + packets
+
+    expected = {
+        pos: frame.to_ndarray(format="rgb24").transpose(2, 0, 1)
+        for pos, frame in mux_and_decode_by_position(packets, "h264").items()
+    }
+    actual = mux_and_decode_by_position_torchcodec(packets, "h264")
+    assert sorted(actual) == sorted(expected)
+    for pos, frame in expected.items():
+        assert np.abs(actual[pos].astype(int) - frame.astype(int)).max() <= 2, pos
+
+
+@pytest.mark.parametrize("leading_parameter_sets", [False, True])
+def test_torchcodec_decodes_only_requested_positions(leading_parameter_sets):
+    if get_safe_default_video_backend() != "torchcodec":
+        pytest.skip("torchcodec cannot decode on this platform")
+    packets, _ = _encode_gop_h264(GOP_SIZE * 2, GOP_FPS, GOP_SIZE, seed=4)
+    if leading_parameter_sets:
+        packets = [_sps_pps_only(packets[0])] + packets
+    every = mux_and_decode_by_position_torchcodec(packets, "h264")
+    wanted = [p for p in (1, 5, len(packets) - 1) if p in every]
+    some = mux_and_decode_by_position_torchcodec(packets, "h264", positions=wanted)
+    assert sorted(some) == wanted
+    for p in wanted:
+        np.testing.assert_array_equal(some[p], every[p])

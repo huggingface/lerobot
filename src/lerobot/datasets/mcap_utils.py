@@ -676,30 +676,18 @@ def _enable_frame_threading(stream: av.video.stream.VideoStream, thread_count: i
 
 
 def mux_and_decode_by_position_torchcodec(
-    messages: list[bytes], codec: str, thread_count: int = 0
+    messages: list[bytes], codec: str, thread_count: int = 0, positions: Iterable[int] | None = None
 ) -> dict[int, np.ndarray]:
-    """TorchCodec counterpart of :func:`mux_and_decode_by_position`, used by the reader's
-    hot path when ``video_backend="torchcodec"`` (never at ingest time, which always uses
-    the pyav demux-only scan regardless of read-time backend). Shares the identical mux
-    step (:func:`_mux_annexb_to_buffer`, including SEI-stripping) and the same
-    position-identity-recovery principle, just reading each decoded frame's recovered
-    position off TorchCodec's own ``pts_seconds`` instead of PyAV's raw
-    ``frame.pts``/``frame.dts``: the synthetic per-message pts this format mints (one
-    integer "second" per position, see ``_mux_annexb_to_buffer``) survives TorchCodec's
-    own container-clock rescale exactly like it does PyAV's, so ``round(pts_seconds)``
-    recovers the same position ``_recover_frames_by_position`` does.
+    """TorchCodec counterpart of :func:`mux_and_decode_by_position`: same mux step
+    (:func:`_mux_annexb_to_buffer`, SEI-stripped, one integer pts "second" per message
+    position), and each frame's position is read back from its ``pts_seconds``.
 
-    Safe only because GOP-encoded video with B-frames is rejected at ingest (see
-    ``mcap_convert.ingest_mcap_episodes``): every frame TorchCodec decodes therefore comes
-    out in the same order messages went in, modulo the same parameter-set-only-message
-    merge :func:`mux_and_decode_by_position` documents (recovered identically here, since
-    it's a property of the muxed container's own Annex-B parser, not of which library reads
-    it back).
-
-    Returns ``{position: frame}`` as channel-first (``C, H, W``) uint8 RGB arrays directly
-    -- TorchCodec's default decode layout already matches
-    :func:`lerobot.datasets.mcap_backend._frame_to_uint8_chw`'s output, so there's no
-    intermediate ``av.VideoFrame`` to convert, unlike the pyav path.
+    Returns ``{position: frame}`` as channel-first (``C, H, W``) uint8 RGB arrays: TorchCodec
+    only outputs RGB, so every frame it returns pays a color conversion. ``positions``
+    restricts the output to those message positions: TorchCodec still decodes from the
+    window's keyframe but converts only the requested frames. A requested position that
+    holds no picture of its own (a parameter-set-only message merged into the next one,
+    see :func:`mux_and_decode_by_position`) makes it fall back to returning every frame.
 
     ``thread_count`` is TorchCodec's ``num_ffmpeg_threads`` (0: FFmpeg picks; TorchCodec's
     own default of 1 decodes on a single core).
@@ -708,12 +696,19 @@ def mux_and_decode_by_position_torchcodec(
     require_package("torchcodec", extra="dataset")
     from torchcodec.decoders import VideoDecoder
 
-    buf = _mux_annexb_to_buffer(messages, codec)
-    decoder = VideoDecoder(buf.getvalue(), seek_mode="exact", num_ffmpeg_threads=thread_count)
-    n_frames = len(decoder)
-    if n_frames == 0:
+    data = _mux_annexb_to_buffer(messages, codec).getvalue()
+    # Exact mode: approximate mode assumes one frame per message, which fails on our muxed
+    # buffers whenever a message holds no picture. Its index scan only reads packets.
+    decoder = VideoDecoder(data, seek_mode="exact", num_ffmpeg_threads=thread_count)
+    if len(decoder) == 0:
         return {}
-    batch = decoder.get_frames_in_range(0, n_frames)
+    if positions is not None:
+        wanted = sorted(set(positions))
+        batch = decoder.get_frames_played_at(seconds=[float(p) for p in wanted])
+        got = [round(pts) for pts in batch.pts_seconds.tolist()]
+        if got == wanted:
+            return {p: frame.numpy() for p, frame in zip(got, batch.data, strict=True)}
+    batch = decoder.get_frames_in_range(0, len(decoder))
     frames_by_position: dict[int, np.ndarray] = {}
     for frame, pts_seconds in zip(batch.data, batch.pts_seconds.tolist(), strict=True):
         position = round(pts_seconds)
@@ -724,6 +719,8 @@ def mux_and_decode_by_position_torchcodec(
                 "for this stream, refusing to silently pick one."
             )
         frames_by_position[position] = frame.numpy()
+    if positions is not None:
+        return {p: f for p, f in frames_by_position.items() if p in set(positions)}
     return frames_by_position
 
 

@@ -132,7 +132,8 @@ class _GopFrameLRU:
     The pyav path caches frames as the decoder produced them (``av.VideoFrame``, YUV
     4:2:0 for typical streams: half the bytes of RGB) and converts to RGB only when a
     frame is actually served -- most frames of a window are cached but never served.
-    The torchcodec path caches the uint8 CHW arrays it returns.
+    The torchcodec path only returns RGB, so it decodes only the requested frames to
+    RGB and caches those.
     """
 
     def __init__(self, byte_budget: int):
@@ -966,15 +967,16 @@ class McapDatasetReader(BaseDatasetReader):
                 topic = self._topics[key]
                 codec_name = self._gop_codec[key]
                 messages = [(t, d) for t, d in by_topic.get(topic, []) if lo_ns <= t <= hi_ns]
-                # Cache EVERY frame the window decode produced, not just the ones
+                # Cache every frame the window decode produced (pyav), not just the ones
                 # this call needed: it was decoded either way, and a later sample
                 # landing elsewhere in the same window (very likely -- see
                 # _GopFrameLRU's docstring) gets it for free instead of re-decoding.
+                # torchcodec only returns the targets (see _decode_messages_muxed).
                 # Frames are consumed as they're decoded, and targets converted right
                 # away, so memory stays within the cache budget instead of also holding a
                 # whole window (and a target can't be evicted before it's served).
                 targets = set(keys_needed[key].values())
-                for ns, frame in self._decode_messages_muxed(messages, codec_name):
+                for ns, frame in self._decode_messages_muxed(messages, codec_name, targets):
                     self._gop_frame_cache.put((ep_idx, key, ns), frame)
                     if ns in targets:
                         decoded[key][ns] = _convert_frame_dtype(_frame_to_uint8_chw(frame), out_dtype)
@@ -1002,7 +1004,7 @@ class McapDatasetReader(BaseDatasetReader):
         return groups
 
     def _decode_messages_muxed(
-        self, messages: list[tuple[int, bytes]], codec_name: str
+        self, messages: list[tuple[int, bytes]], codec_name: str, targets: set[int] | None = None
     ) -> Generator[tuple[int, _CachedFrame]]:
         """Decode a time-ordered run of one camera's raw messages together through
         :func:`~lerobot.datasets.mcap_utils.mux_and_decode_by_position` -- the same
@@ -1016,16 +1018,23 @@ class McapDatasetReader(BaseDatasetReader):
         converted to RGB by ``_frame_to_uint8_chw`` only when served.
 
         Dispatches on ``self._video_backend``: ``iter_decode_by_position`` (pyav, streams
-        ``av.VideoFrame``s as decoded) or ``mux_and_decode_by_position_torchcodec``
-        (decodes the window as one batch of channel-first uint8 arrays).
+        every frame of the window as an ``av.VideoFrame``, still in the decoder's pixel
+        format) or ``mux_and_decode_by_position_torchcodec``. TorchCodec only outputs RGB,
+        so converting a whole window would cost more than the decode itself: with
+        ``targets`` (log times), it returns only those frames.
         """
         message_log_times = [t for t, _d in messages]
         raw_messages = [d for _t, d in messages]
-        frames: Iterable[tuple[int, _CachedFrame]] = (
-            mux_and_decode_by_position_torchcodec(raw_messages, codec_name).items()
-            if self._video_backend == "torchcodec"
-            else iter_decode_by_position(raw_messages, codec_name)
-        )
+        frames: Iterable[tuple[int, _CachedFrame]]
+        if self._video_backend == "torchcodec":
+            positions = (
+                None if targets is None else [i for i, t in enumerate(message_log_times) if t in targets]
+            )
+            frames = mux_and_decode_by_position_torchcodec(
+                raw_messages, codec_name, positions=positions
+            ).items()
+        else:
+            frames = iter_decode_by_position(raw_messages, codec_name)
         for position, frame in frames:
             yield message_log_times[position], frame
 
