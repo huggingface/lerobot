@@ -231,20 +231,75 @@ def load_sharded_optimizer(
         optimizer (torch.optim.Optimizer): The prepared optimizer to restore the state into.
         model (nn.Module): The prepared (sharded) model the optimizer state is keyed by.
         input_dir (Path): The directory containing the `optimizer_0/` shard subdirectory.
-    """
-    from accelerate.utils import load_fsdp_optimizer
-    from accelerate.utils.constants import OPTIMIZER_NAME
 
+    Raises:
+        KeyError: If a trainable parameter of `optimizer` is absent from the saved param groups.
+    """
+    import torch.distributed.checkpoint as dcp
+    from accelerate.utils.constants import OPTIMIZER_NAME
+    from torch.distributed.checkpoint.state_dict import (
+        StateDictOptions,
+        get_optimizer_state_dict,
+        set_optimizer_state_dict,
+    )
+
+    class _SavedStatePlanner(dcp.DefaultLoadPlanner):
+        """Request optimizer state only for FQNs actually stored in the DCP checkpoint."""
+
+        def set_up_planner(
+            self,
+            state_dict: dict,
+            metadata: dcp.Metadata | None = None,
+            is_coordinator: bool = False,
+        ) -> None:
+            assert metadata is not None
+            saved = {
+                path[2]
+                for path in metadata.planner_data.values()
+                if len(path) >= 3 and path[:2] == ("optimizer", "state")
+            }
+            optim = state_dict["optimizer"]
+            optim["state"] = {fqn: value for fqn, value in optim["state"].items() if fqn in saved}
+            super().set_up_planner(state_dict, metadata, is_coordinator)
+
+    plugin = _fsdp_plugin(accelerator)
+    optim_cfg = getattr(plugin, "optim_state_dict_config", None)
+    state_cfg = getattr(plugin, "state_dict_config", None)
+    cpu_offload = getattr(
+        optim_cfg,
+        "offload_to_cpu",
+        getattr(state_cfg, "offload_to_cpu", False),
+    )
     # Unwrapped optimizer: torch's `_init_optim_state` runs a dummy step here (the state is
     # always empty on a fresh resume), which must not reach the fp16 scaler — see
-    # `_inner_optimizer`.
-    load_fsdp_optimizer(
-        _fsdp_plugin(accelerator),
-        accelerator,
-        _inner_optimizer(optimizer),
+    # `_inner_optimizer`. That dummy step also creates state for every trainable parameter, while
+    # optimizers like AdamW allocate state lazily and omit parameters that never got a gradient.
+    optimizer = _inner_optimizer(optimizer)
+    state = get_optimizer_state_dict(model, optimizer, options=StateDictOptions(cpu_offload=cpu_offload))
+    # Capture trainable FQNs before `dcp.load` overwrites `param_groups` with the saved names.
+    trainable = {
+        fqn
+        for named, group in zip(state["param_groups"], optimizer.param_groups, strict=True)
+        for fqn, param in zip(named["params"], group["params"], strict=True)
+        if param.requires_grad
+    }
+    accelerator.wait_for_everyone()
+    dcp.load(
+        state_dict={"optimizer": state},
+        storage_reader=dcp.FileSystemReader(input_dir / f"{OPTIMIZER_NAME}_0"),
+        planner=_SavedStatePlanner(),
+    )  # nosec B614
+    saved_params = {fqn for group in state["param_groups"] for fqn in group["params"]}
+    if absent := trainable - saved_params:
+        optimizer.state.clear()
+        raise KeyError(f"The optimizer checkpoint has no entry for parameters: {sorted(absent)}")
+    set_optimizer_state_dict(
         model,
-        str(input_dir / f"{OPTIMIZER_NAME}_0"),
+        optimizer,
+        state,
+        options=StateDictOptions(cpu_offload=cpu_offload, strict=False),
     )
+    accelerator.wait_for_everyone()
 
 
 def save_sharded_ema(ema: EMA, output_dir: Path) -> None:
