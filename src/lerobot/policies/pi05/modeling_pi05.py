@@ -52,6 +52,7 @@ else:
 from lerobot.configs import PreTrainedConfig
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
 
+from ..common.checkpoint import building_on_meta
 from ..common.flow_matching import (
     FlowConvention,
     euler_integrate,
@@ -1089,7 +1090,8 @@ class PI05Policy(PreTrainedPolicy):
         if config.gradient_checkpointing:
             self.model.gradient_checkpointing_enable()
 
-        self.model.to(config.device)
+        if not building_on_meta():
+            self.model.to(config.device)
 
         self.reset()
 
