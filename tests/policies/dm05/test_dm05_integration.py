@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from draccus.utils import ParsingError
 from safetensors.torch import load_file
 
 pytest.importorskip("transformers")
@@ -231,6 +232,9 @@ def test_dm05_config_defaults_and_validation(monkeypatch, tmp_path):
             DM05Config(diffusion_steps=invalid_steps)
     with pytest.raises(ValueError, match="exactly 256 state bins"):
         DM05Config(n_bins=128)
+    # Placeholder cameras would never be filled: the preprocessor requires every configured camera.
+    with pytest.raises(ValueError, match="does not support empty_cameras"):
+        DM05Config(empty_cameras=1)
 
     relative_config = _dm05_config(use_relative_actions=True)
     relative_config.input_features[OBS_STATE] = PolicyFeature(type=FeatureType.STATE, shape=(4,))
@@ -249,6 +253,19 @@ def test_dm05_config_defaults_and_validation(monkeypatch, tmp_path):
     config.save_pretrained(tmp_path)
     saved_config = json.loads((tmp_path / "config.json").read_text())
     assert not {"norm_stats_sample_size", "norm_stats_sample_seed"} & saved_config.keys()
+
+    # A saved config loads when `empty_cameras` is 0 or absent; a nonzero value is rejected at load too.
+    assert saved_config["empty_cameras"] == 0
+    assert PreTrainedConfig.from_pretrained(tmp_path).empty_cameras == 0
+    del saved_config["empty_cameras"]
+    (tmp_path / "config.json").write_text(json.dumps(saved_config))
+    assert PreTrainedConfig.from_pretrained(tmp_path).empty_cameras == 0
+    saved_config["empty_cameras"] = 1
+    (tmp_path / "config.json").write_text(json.dumps(saved_config))
+    with pytest.raises(ParsingError) as error:  # draccus wraps the config's ValueError
+        PreTrainedConfig.from_pretrained(tmp_path)
+    assert isinstance(error.value.__cause__, ValueError)
+    assert "does not support empty_cameras" in str(error.value.__cause__)
 
 
 def test_dm05_tokenization_builds_opendm_style_user_content_without_random_branches():
