@@ -86,6 +86,7 @@ from lerobot.datasets import (
     get_video_duration_in_s,
     load_info,
     update_chunk_file_indices,
+    validate_tasks,
     write_episodes,
     write_info,
     write_stats,
@@ -186,6 +187,8 @@ def convert_tasks(root, new_root):
     task_indices = tasks.keys()
     task_strings = tasks.values()
     df_tasks = pd.DataFrame({"task_index": task_indices}, index=pd.Index(task_strings, name="task"))
+    # Fail before converting data or touching the Hub: the v3.0 dataset would not load with these tasks
+    validate_tasks(df_tasks, root / LEGACY_TASKS_PATH)
     write_tasks(df_tasks, new_root)
 
 

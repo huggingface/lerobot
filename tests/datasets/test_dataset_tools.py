@@ -758,6 +758,35 @@ def test_delete_episodes_preserves_tasks(sample_dataset, tmp_path):
     assert len(tasks_in_dataset) > 0
 
 
+def test_delete_episodes_keeps_source_task_order(tmp_path):
+    """Kept tasks are renumbered in their source order, regardless of PYTHONHASHSEED."""
+    features = {"action": {"dtype": "float32", "shape": (2,), "names": None}}
+    root = tmp_path / "source"
+    dataset = LeRobotDataset.create(repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, root=root, features=features)
+    tasks = [f"task_{letter}" for letter in "hgfedcba"]
+    for task in tasks:
+        for _ in range(2):
+            dataset.add_frame({"action": np.zeros(2, dtype=np.float32), "task": task})
+        dataset.save_episode()
+    dataset.finalize()
+    dataset = LeRobotDataset(DUMMY_REPO_ID, root=root)
+
+    output_dir = tmp_path / "filtered"
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version") as mock_get_safe_version,
+        patch("lerobot.datasets.dataset_metadata.snapshot_download") as mock_snapshot_download,
+    ):
+        mock_get_safe_version.return_value = "v3.0"
+        mock_snapshot_download.return_value = str(output_dir)
+
+        new_dataset = delete_episodes(dataset, episode_indices=[0], output_dir=output_dir)
+
+    kept_tasks = tasks[1:]
+    assert new_dataset.meta.tasks.index.tolist() == kept_tasks
+    assert new_dataset.meta.tasks["task_index"].tolist() == list(range(len(kept_tasks)))
+    assert [str(item["task"]) for item in new_dataset] == [task for task in kept_tasks for _ in range(2)]
+
+
 def test_split_three_ways(sample_dataset, tmp_path):
     """Test splitting dataset into three splits."""
     splits = {

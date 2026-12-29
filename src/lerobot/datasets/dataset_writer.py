@@ -281,7 +281,8 @@ class DatasetWriter:
         # size and task are special cases that won't be added to hf_dataset
         episode_length = episode_buffer.pop("size")
         tasks = episode_buffer.pop("task")
-        episode_tasks = list(set(tasks))
+        # Order of first appearance, so task indices don't depend on PYTHONHASHSEED
+        episode_tasks = list(dict.fromkeys(tasks))
         episode_index = episode_buffer["episode_index"]
 
         episode_buffer["index"] = np.arange(self._meta.total_frames, self._meta.total_frames + episode_length)

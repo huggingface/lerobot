@@ -23,10 +23,12 @@ import pytest
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
+import pandas as pd
+
 import lerobot.datasets.dataset_metadata as dataset_metadata_module
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.feature_utils import create_empty_dataset_info
-from lerobot.datasets.io_utils import write_info
+from lerobot.datasets.io_utils import load_tasks, write_info, write_tasks
 from lerobot.datasets.storage import dataset_location
 from lerobot.datasets.utils import INFO_PATH
 from tests.fixtures.constants import DEFAULT_FPS, DUMMY_ROBOT_TYPE
@@ -356,6 +358,25 @@ def test_get_task_index_returns_none_for_unknown(tmp_path):
 
     assert meta.get_task_index("Known task") == 0
     assert meta.get_task_index("Unknown task") is None
+
+
+@pytest.mark.parametrize(
+    ("columns", "task_strings", "match"),
+    [
+        ({"task_index": [0, 2, 3]}, ["a", "b", "c"], "row 1 has task_index 2"),
+        ({"task_index": [1, 0, 2]}, ["a", "b", "c"], "row 0 has task_index 1"),
+        ({"task_index": [0, 1]}, ["a", "a"], "more than once"),
+        ({"index": [0, 1]}, ["a", "b"], "no 'task_index' column"),
+    ],
+    ids=["gap", "unsorted", "duplicate_task", "missing_column"],
+)
+def test_load_tasks_rejects_inconsistent_table(tmp_path, columns, task_strings, match):
+    """load_tasks() refuses a table where the row position and task_index can point to different tasks."""
+    tasks = pd.DataFrame(columns, index=pd.Index(task_strings, name="task"))
+    write_tasks(tasks, tmp_path)
+
+    with pytest.raises(ValueError, match=match):
+        load_tasks(tmp_path)
 
 
 def test_save_episode_tasks_rejects_duplicates(tmp_path):

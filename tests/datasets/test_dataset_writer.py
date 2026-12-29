@@ -191,6 +191,30 @@ def test_save_multiple_episodes(tmp_path):
     assert dataset.meta.total_frames == total_frames
 
 
+def test_save_episode_numbers_tasks_in_order_of_appearance(tmp_path):
+    """New tasks of an episode get indices in the order they first appear, regardless of PYTHONHASHSEED."""
+    root = tmp_path / "ds"
+    dataset = LeRobotDataset.create(
+        repo_id=DUMMY_REPO_ID, fps=DEFAULT_FPS, features=SIMPLE_FEATURES, root=root
+    )
+    tasks = [f"task_{letter}" for letter in "hgfedcba"]
+    frame_tasks = tasks + tasks[::-1]
+    for task in frame_tasks:
+        dataset.add_frame(_make_frame(SIMPLE_FEATURES, task=task))
+    dataset.save_episode()
+    dataset.finalize()
+
+    assert dataset.meta.tasks.index.tolist() == tasks
+    assert dataset.meta.tasks["task_index"].tolist() == list(range(len(tasks)))
+
+    loaded = LeRobotDataset(DUMMY_REPO_ID, root=root)
+    assert loaded.meta.episodes[0]["tasks"] == tasks
+    assert [loaded[i]["task"] for i in range(len(frame_tasks))] == frame_tasks
+    assert [loaded[i]["task_index"].item() for i in range(len(frame_tasks))] == [
+        tasks.index(task) for task in frame_tasks
+    ]
+
+
 # ── clear / lifecycle ────────────────────────────────────────────────
 
 
