@@ -163,19 +163,21 @@ class SmolVLMWithExpertModel(nn.Module):
             for params in self.vlm.parameters():
                 params.requires_grad = False
         else:
-            # To avoid unused params issue with distributed training
-            last_layers = [self.num_vlm_layers - 1]
-            if (
-                self.num_vlm_layers != self.num_expert_layers
-                and self.num_vlm_layers % self.num_expert_layers == 0
-            ):
-                last_layers.append(self.num_vlm_layers - 2)
+            # To avoid unused params issue with distributed training, freeze the VLM parameters that
+            # never reach the loss. The expert reads the keys/values of every VLM layer it is paired with
+            # (see `get_model_layers`), so the last paired layer still needs its `input_layernorm`,
+            # `k_proj` and `v_proj`; only its own attention output and MLP feed nothing but the unused
+            # layers after it. Those later layers, the final norm and the LM head are frozen entirely.
+            expert_layers = self.get_model_layers([self.get_vlm_model().text_model, self.lm_expert])[1]
+            last_paired = max(i for i, layer in enumerate(expert_layers) if layer is not None)
             frozen_layers = [
                 "lm_head",
                 "text_model.norm.weight",
             ]
-            for layer in last_layers:
+            for layer in range(last_paired + 1, self.num_vlm_layers):
                 frozen_layers.append(f"text_model.layers.{layer}.")
+            for module in ("self_attn.q_proj", "self_attn.o_proj", "post_attention_layernorm", "mlp"):
+                frozen_layers.append(f"text_model.layers.{last_paired}.{module}.")
 
             unmatched_patterns = set(frozen_layers)
             for name, params in self.vlm.named_parameters():
