@@ -57,6 +57,18 @@ def test_small_rotations_preserve_angle_and_axis(angle):
     np.testing.assert_allclose((rotation * rotation).as_rotvec(), 2 * rotvec, rtol=1e-12, atol=1e-24)
 
 
+@pytest.mark.parametrize("pitch_sign", [-1, 1])
+def test_float32_euler_roundtrip_near_gimbal_lock(pitch_sign):
+    half_pi = np.pi / 2
+    angles = np.array([[0.3, pitch_sign * (half_pi - 1e-4), -0.7], [0.3, pitch_sign * half_pi, -0.7]])
+    matrices = Rotation.euler_xyz_to_matrix(angles).astype(np.float32)
+
+    recovered = Rotation.matrix_to_euler_xyz(matrices)
+
+    np.testing.assert_allclose(Rotation.euler_xyz_to_matrix(recovered), matrices, rtol=0, atol=1e-7)
+    assert recovered[1, 0] == 0.0  # At gimbal lock, yaw absorbs the roll.
+
+
 def test_batched_conversions_have_scipy_bits():
     """The batched static methods repeat scipy's operations, so the results are bitwise scipy's."""
     scipy_rotation = pytest.importorskip("scipy.spatial.transform").Rotation
