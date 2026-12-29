@@ -51,11 +51,21 @@ class OpenCVCameraConfig(CameraConfig):
         warmup_s: Time reading frames before returning from connect (in seconds)
         fourcc: FOURCC code for video format (e.g., "MJPG", "YUYV", "I420"). Defaults to None (auto-detect).
         backend: OpenCV backend identifier (https://docs.opencv.org/3.4/d4/d15/group__videoio__flags__base.html). Defaults to ANY.
+        auto_reconnect: If True, once `connect()` has succeeded, reopen the camera when it stops
+            delivering frames (e.g. after a USB disconnect) instead of stopping the background reader.
+            `is_connected` then stays True until `disconnect()`, including while the camera is being
+            reopened, and a reopened camera is only used once it delivers frames of the same size as
+            before. A camera lost during `connect()`'s warmup still makes `connect()` fail. Defaults to False.
 
     Note:
         - Only 3-channel color output (RGB/BGR) is currently supported.
         - FOURCC codes must be 4-character strings (e.g., "MJPG", "YUYV"). Some common FOUCC codes: https://learn.microsoft.com/en-us/windows/win32/medfound/video-fourccs#fourcc-constants
         - Setting FOURCC can help achieve higher frame rates on some cameras.
+        - With `auto_reconnect`, use a stable `index_or_path` such as `/dev/v4l/by-id/...` on Linux.
+          After a re-plug, an index or a `/dev/videoN` path may point to a different camera.
+        - `auto_reconnect` relies on the OpenCV backend seeing a re-plugged camera. With AVFoundation
+          on macOS, OpenCV may not see a re-plugged USB camera again within the same process; the
+          camera then keeps retrying without recovering.
     """
 
     index_or_path: int | Path
@@ -64,6 +74,7 @@ class OpenCVCameraConfig(CameraConfig):
     warmup_s: int = 1
     fourcc: str | None = None
     backend: Cv2Backends = Cv2Backends.ANY
+    auto_reconnect: bool = False
 
     def __post_init__(self) -> None:
         self.color_mode = ColorMode(self.color_mode)
