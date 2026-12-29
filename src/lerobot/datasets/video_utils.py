@@ -18,8 +18,11 @@ import glob
 import importlib.util
 import logging
 import os
+import platform
 import queue
+import re
 import shutil
+import sys
 import tempfile
 import threading
 import warnings
@@ -487,6 +490,75 @@ def decode_video_frames_torchcodec(
     return normalize_rgb_frames(closest_frames, return_uint8)
 
 
+_SVT_AV1_MACOS_SIGTRAP_FIXED_VERSION: tuple[int, int, int] = (4, 3, 0)
+_SVT_AV1_DYLIB_VERSION_RE = re.compile(r"^libSvtAv1Enc\.(\d+)(?:\.(\d+))?(?:\.(\d+))?\.dylib$")
+_macos_svt_av1_warning_emitted: bool = False
+_macos_svt_av1_warning_lock = Lock()
+
+
+def _get_bundled_svt_av1_version() -> tuple[int, int, int] | None:
+    """Return the ``(major, minor, patch)`` version of PyAV's bundled ``libSvtAv1Enc`` dylib, if found."""
+    av_file = getattr(av, "__file__", None)
+    if not av_file:
+        return None
+    dylibs_dir = Path(av_file).parent / ".dylibs"
+    if not dylibs_dir.is_dir():
+        return None
+
+    versions: list[tuple[int, int, int]] = []
+    for entry in dylibs_dir.iterdir():
+        match = _SVT_AV1_DYLIB_VERSION_RE.match(entry.name)
+        if match is not None:
+            major = int(match.group(1))
+            minor = int(match.group(2) or 0)
+            patch = int(match.group(3) or 0)
+            versions.append((major, minor, patch))
+
+    return max(versions) if versions else None
+
+
+def _is_affected_macos_svt_av1() -> tuple[bool, tuple[int, int, int] | None]:
+    """Return ``(True, version)`` on macOS Apple Silicon when PyAV bundles SVT-AV1 < 4.3.0."""
+    if sys.platform != "darwin" or platform.machine().lower() not in ("arm64", "aarch64"):
+        return False, None
+    version = _get_bundled_svt_av1_version()
+    if version is None or version >= _SVT_AV1_MACOS_SIGTRAP_FIXED_VERSION:
+        return False, version
+    return True, version
+
+
+def _warn_if_macos_svt_av1_sigtrap_risk(vcodec: str) -> bool:
+    """Log a one-time warning when encoding with affected bundled SVT-AV1 on macOS Apple Silicon.
+
+    Returns ``True`` if a warning was emitted on this call, ``False`` otherwise.
+    """
+    global _macos_svt_av1_warning_emitted
+
+    if vcodec != "libsvtav1":
+        return False
+
+    with _macos_svt_av1_warning_lock:
+        if _macos_svt_av1_warning_emitted:
+            return False
+        affected, version = _is_affected_macos_svt_av1()
+        if not affected or version is None:
+            return False
+        _macos_svt_av1_warning_emitted = True
+
+    version_str = ".".join(str(part) for part in version)
+    fixed_str = ".".join(str(part) for part in _SVT_AV1_MACOS_SIGTRAP_FIXED_VERSION)
+    logger.warning(
+        "Encoding with 'libsvtav1' on macOS Apple Silicon using PyAV's bundled SVT-AV1 %s (< %s) "
+        "can sporadically terminate the process with SIGTRAP (exit code 133) when an encoder closes "
+        "(upstream AOMediaCodec/SVT-AV1#2961, tracked in huggingface/lerobot#5308). "
+        "To avoid data loss during recording, consider using another encoder such as "
+        "'h264_videotoolbox', 'auto', or 'h264' (e.g. --dataset.rgb_encoder.vcodec=h264_videotoolbox).",
+        version_str,
+        fixed_str,
+    )
+    return True
+
+
 def encode_video_frames(
     imgs_dir: Path | str,
     video_path: Path | str,
@@ -545,6 +617,8 @@ def encode_video_frames(
         raise FileNotFoundError(f"No images with suffix {suffix} found in {imgs_dir}.")
     with Image.open(input_list[0]) as dummy_image:
         width, height = dummy_image.size
+
+    _warn_if_macos_svt_av1_sigtrap_risk(vcodec)
 
     video_options = video_encoder.get_codec_options(encoder_threads, as_strings=True)
 
@@ -635,6 +709,8 @@ def reencode_video(
     video_options = video_encoder.get_codec_options(encoder_threads, as_strings=True)
     vcodec = video_encoder.vcodec
     pix_fmt = video_encoder.pix_fmt
+
+    _warn_if_macos_svt_av1_sigtrap_risk(vcodec)
 
     with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_named_file:
         tmp_output_video_path = tmp_named_file.name
@@ -871,6 +947,7 @@ class _CameraEncoderThread(threading.Thread):
 
                 # Open container on first frame (to get width/height)
                 if container is None or output_stream is None:
+                    _warn_if_macos_svt_av1_sigtrap_risk(self.video_encoder.vcodec)
                     height, width = frame_data.shape[:2]
                     Path(self.video_path).parent.mkdir(parents=True, exist_ok=True)
                     container = av.open(str(self.video_path), "w", options={"movflags": "faststart"})
@@ -982,6 +1059,8 @@ class StreamingVideoEncoder:
         self.fps = fps
         self._rgb_encoder = rgb_encoder or rgb_encoder_defaults()
         self._depth_encoder = depth_encoder or depth_encoder_defaults()
+        _warn_if_macos_svt_av1_sigtrap_risk(self._rgb_encoder.vcodec)
+        _warn_if_macos_svt_av1_sigtrap_risk(self._depth_encoder.vcodec)
         self._encoder_threads = encoder_threads
         self.queue_maxsize = queue_maxsize
         self.drop_on_full = drop_on_full
