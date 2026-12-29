@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -20,8 +21,46 @@ import torch
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
 from lerobot.rewards.classifier.configuration_classifier import RewardClassifierConfig
 from lerobot.rewards.classifier.modeling_classifier import ClassifierOutput
-from lerobot.utils.constants import OBS_IMAGE, REWARD
+from lerobot.utils.constants import OBS_IMAGE, OBS_IMAGES, REWARD
 from tests.utils import skip_if_package_missing
+
+
+@skip_if_package_missing("transformers")
+def test_reward_classifier_tutorial_trains_on_camera_batch(monkeypatch, capsys):
+    from transformers import AutoModel
+
+    from examples.tutorial.rl import reward_classifier_example as tutorial
+    from lerobot.rewards.classifier.modeling_classifier import Classifier
+
+    camera = f"{OBS_IMAGES}.top"
+    samples = [{camera: torch.ones(3, 32, 32), REWARD: torch.tensor(float(label))} for label in (0, 1)]
+
+    class TutorialDataset(list):
+        meta = SimpleNamespace(
+            camera_keys=[camera],
+            features={
+                camera: {"dtype": "video", "shape": (32, 32, 3), "names": ["height", "width", "channels"]}
+            },
+            stats={camera: {"mean": torch.zeros(3, 1, 1), "std": torch.ones(3, 1, 1)}},
+        )
+
+    class FakeEncoder(torch.nn.Module):
+        config = SimpleNamespace(hidden_sizes=[3])
+
+        def forward(self, images: torch.Tensor) -> SimpleNamespace:
+            return SimpleNamespace(last_hidden_state=torch.nn.functional.adaptive_avg_pool2d(images, (4, 4)))
+
+    def cpu_config(**kwargs) -> RewardClassifierConfig:
+        return RewardClassifierConfig(**(kwargs | {"device": "cpu"}))
+
+    monkeypatch.setattr(tutorial, "RewardClassifierConfig", cpu_config)
+    monkeypatch.setattr(tutorial, "LeRobotDataset", lambda _: TutorialDataset(samples))
+    monkeypatch.setattr(AutoModel, "from_pretrained", lambda *args, **kwargs: FakeEncoder())
+    monkeypatch.setattr(Classifier, "push_to_hub", lambda *args, **kwargs: None)
+
+    tutorial.main()
+
+    assert "Training finished!" in capsys.readouterr().out
 
 
 @pytest.fixture
