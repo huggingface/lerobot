@@ -103,10 +103,10 @@ dataset = LeRobotDataset(repo_id, episodes=[0])
 sample = dataset[100]
 print(sample)
 # {
-#   'observation.state': tensor([...]),
-#   'action': tensor([...]),
+#   'observation.state': tensor([...]),  # shape (2,)
+#   'action': tensor([...]),             # shape (2,)
 #   'observation.image': tensor([C, H, W]),
-#   'timestamp': tensor(1.234),
+#   'timestamp': tensor(1.234),          # scalar
 #   ...
 # }
 
@@ -132,6 +132,8 @@ for batch in data_loader:
     images = batch["observation.image"].to(device)
     # model.forward(batch)
 ```
+
+Each numeric feature is returned with the shape declared in `dataset.meta.features`, so a feature of shape `(1,)` is a tensor of shape `(1,)`. The index columns `timestamp`, `frame_index`, `episode_index`, `index` and `task_index` are scalars. With `delta_timestamps`, a time dimension is added in front.
 
 ## Dataset scores
 
