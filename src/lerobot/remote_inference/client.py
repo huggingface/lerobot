@@ -454,8 +454,15 @@ class RemoteClient:
     def infer(self, request: ChunkRequest, *, cancelled: Callable[[], bool] = lambda: False) -> ActionChunk:
         """Exchange one action request and validate its identity, execution context and values."""
         body = self._observation_body(request.observation)
-        model_continuation = request.continuation.model_actions
-        canonical_continuation = request.continuation.canonical_actions
+        if request.mode is ExecutionMode.CHUNK:
+            # Plain chunk execution has no model-space continuation; ActionQueue stores
+            # canonical actions in original_queue when model_actions is None, which
+            # mismatches model_action_dim for padded/slot-mapped policies.
+            model_continuation = None
+            canonical_continuation = None
+        else:
+            model_continuation = request.continuation.model_actions
+            canonical_continuation = request.continuation.canonical_actions
         body.update(
             {
                 "delay": request.delay,
