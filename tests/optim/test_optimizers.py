@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import sys
+
 import pytest
 import torch
 
@@ -18,7 +20,9 @@ from lerobot.optim.optimizers import (
     AdamConfig,
     AdamWConfig,
     MultiAdamConfig,
+    OptimizerConfig,
     SGDConfig,
+    ZipSRAdamWConfig,
     load_optimizer_state,
     save_optimizer_state,
 )
@@ -260,3 +264,56 @@ def test_save_and_load_empty_multi_optimizer_state(base_params_dict, tmp_path):
         torch.testing.assert_close(
             optimizer.state_dict()["param_groups"], loaded_optimizers[name].state_dict()["param_groups"]
         )
+
+
+def test_zipsr_adamw_config_registered_and_missing_dep_error(model_params, monkeypatch):
+    assert OptimizerConfig.get_choice_class("zipsr_adamw") is ZipSRAdamWConfig
+    config = ZipSRAdamWConfig()
+    assert config.type == "zipsr_adamw"
+
+    monkeypatch.setitem(sys.modules, "zipsr_adamw", None)
+    monkeypatch.setitem(sys.modules, "zipsr_adamw.integrations.lerobot", None)
+    with pytest.raises(ImportError, match="pip install zipsr-adamw"):
+        config.build(model_params)
+
+
+def test_zipsr_adamw_build_and_safetensors_roundtrip(model_params, tmp_path):
+    pytest.importorskip("zipsr_adamw")
+
+    config = ZipSRAdamWConfig(lr=1e-4, mode="bf16_int8_kahan")
+    optimizer = config.build(model_params)
+    sum(param.sum() for param in model_params).backward()
+    optimizer.step()
+    optimizer.zero_grad()
+
+    save_optimizer_state(optimizer, tmp_path)
+    assert (tmp_path / OPTIMIZER_STATE).is_file()
+    assert (tmp_path / OPTIMIZER_PARAM_GROUPS).is_file()
+
+    loaded_optimizer = load_optimizer_state(config.build(model_params), tmp_path)
+    assert loaded_optimizer.defaults["lr"] == config.lr
+    assert len(loaded_optimizer.state) == len(optimizer.state)
+    for orig_p, loaded_p in zip(
+        optimizer.param_groups[0]["params"], loaded_optimizer.param_groups[0]["params"], strict=True
+    ):
+        assert set(optimizer.state[orig_p]).issubset(loaded_optimizer.state[loaded_p])
+        for key, value in optimizer.state[orig_p].items():
+            if isinstance(value, torch.Tensor):
+                torch.testing.assert_close(loaded_optimizer.state[loaded_p][key], value)
+
+
+def test_zipsr_adamw_named_params_grouping():
+    pytest.importorskip("zipsr_adamw")
+
+    model = torch.nn.Sequential(
+        torch.nn.Conv1d(4, 8, kernel_size=3),
+        torch.nn.GroupNorm(2, 8),
+        torch.nn.Flatten(),
+        torch.nn.Linear(8, 2),
+    )
+    optimizer = ZipSRAdamWConfig(lr=1e-4, conv_fp32_max_numel=1024).build(dict(model.named_parameters()))
+    out = model(torch.randn(2, 4, 3))
+    out.sum().backward()
+    optimizer.step()
+    optimizer.zero_grad()
+    assert len(optimizer.param_groups) >= 1

@@ -267,6 +267,80 @@ class PraxisAdamWConfig(OptimizerConfig):
         return AdamW(params, **kwargs)
 
 
+@OptimizerConfig.register_subclass("zipsr_adamw")
+@dataclass
+class ZipSRAdamWConfig(OptimizerConfig):
+    """Optional masterless BF16 + 4-bit-state AdamW optimizer backed by `zipsr-adamw`.
+
+    Uses `ZipSRLeRobotOptimizer(safetensors_compat=True)` so LeRobot's flat `safetensors`
+    optimizer checkpointing (`save_optimizer_state` / `load_optimizer_state`) round-trips
+    without non-tensor metadata errors. When `params` is passed as a `{name: Parameter}`
+    mapping, applies name-based parameter grouping (keeping norms, embeddings, and small
+    convolutions up to `conv_fp32_max_numel` in FP32).
+
+    Requires the optional external package (`pip install zipsr-adamw`).
+
+    Attributes:
+        lr: Peak learning rate.
+        betas: AdamW first and second moment coefficients.
+        eps: Numerical stability term added to the denominator.
+        weight_decay: Decoupled weight decay coefficient.
+        grad_clip_norm: Gradient norm clip applied by the training loop.
+        mode: ZipSR precision mode (e.g. ``"bf16_int8_kahan"`` or ``"bf16_sr_noeco"``).
+        use_cautious: Enable cautious sign-agreement update masking.
+        conv_fp32_max_numel: Maximum numel for keeping small Conv layers in FP32 when
+            named parameters are provided.
+        global_seed: Base Philox RNG seed for stochastic rounding.
+    """
+
+    lr: float = 1e-4
+    betas: tuple[float, float] = (0.9, 0.95)
+    eps: float = 1e-8
+    weight_decay: float = 1e-2
+    grad_clip_norm: float = 1.0
+    mode: str = "bf16_int8_kahan"
+    use_cautious: bool = True
+    conv_fp32_max_numel: int = 65536
+    global_seed: int = 0
+
+    def build(self, params: OptimizerParams) -> torch.optim.Optimizer:
+        try:
+            from zipsr_adamw.grouping import split_zipsr_named_params
+            from zipsr_adamw.integrations.lerobot import ZipSRLeRobotOptimizer
+        except ImportError as exc:
+            raise ImportError(
+                "Using optimizer.type='zipsr_adamw' requires the optional `zipsr-adamw` package. "
+                "Install it with `pip install zipsr-adamw` (plus `pip install 'zipsr-adamw[triton]'` "
+                "on CUDA; on ROCm keep the Triton bundled with PyTorch)."
+            ) from exc
+
+        opt_params: Any = params
+        if isinstance(params, dict) and all(isinstance(v, torch.Tensor) for v in params.values()):
+            q_groups, f_groups, _, _ = split_zipsr_named_params(
+                list(params.items()),
+                lr=self.lr,
+                weight_decay=self.weight_decay,
+                betas=self.betas,
+                eps=self.eps,
+                conv_fp32_max_numel=self.conv_fp32_max_numel,
+            )
+            opt_params = q_groups + f_groups
+
+        optimizer: torch.optim.Optimizer = ZipSRLeRobotOptimizer(
+            opt_params,
+            lr=self.lr,
+            betas=self.betas,
+            eps=self.eps,
+            weight_decay=self.weight_decay,
+            mode=self.mode,
+            use_cautious=self.use_cautious,
+            global_seed=self.global_seed,
+            safetensors_compat=True,
+            warn_untagged_params=False,
+        )
+        return optimizer
+
+
 @OptimizerConfig.register_subclass("multi_adam")
 @dataclass
 class MultiAdamConfig(OptimizerConfig):
