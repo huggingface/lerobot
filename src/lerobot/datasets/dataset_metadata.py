@@ -17,6 +17,7 @@ import contextlib
 import logging
 from collections.abc import Callable, Iterable
 from copy import deepcopy
+from itertools import batched
 from pathlib import Path
 from typing import Literal
 
@@ -42,6 +43,7 @@ from .io_utils import (
     get_file_size_in_mb,
     load_episodes,
     load_info,
+    load_nested_dataset,
     load_stats,
     load_tasks,
     write_info,
@@ -52,6 +54,7 @@ from .language import DEFAULT_TOOLS
 from .storage import DEFAULT_STORAGE_FORMAT, dataset_location
 from .utils import (
     DEFAULT_EPISODES_PATH,
+    EPISODES_DIR,
     MissingVersionTagError,
     check_version_compatibility,
     get_safe_version,
@@ -439,6 +442,50 @@ class LeRobotDatasetMetadata:
         """
 
         return [key for key, ft in self.features.items() if is_depth_map(ft)]
+
+    def get_stats_for_episodes(self, episodes: list[int]) -> dict[str, dict[str, np.ndarray]]:
+        """Aggregate recorded feature statistics for selected episodes, in their stored units.
+
+        Args:
+            episodes: Episode indices to include in the aggregate.
+
+        Returns:
+            Per-feature statistics with means and variances weighted by observation counts.
+        """
+        rows = load_nested_dataset(self.root / EPISODES_DIR, episodes=episodes)
+        fields = {}
+        for column in rows.column_names:
+            if column.startswith("stats/"):
+                feature, separator, stat = column.removeprefix("stats/").rpartition("/")
+                if separator and feature in self.features:
+                    fields[column] = (feature, stat)
+
+        # Some converted datasets store statistics only in meta/stats.json. A whole-dataset
+        # fallback would include the held-out episodes in the training transform.
+        required_stats = {"min", "max", "mean", "std", "count"}
+        features = {feature for feature, _ in fields.values()} | (self.features.keys() & (self.stats or {}))
+        expected = {f"stats/{feature}/{stat}" for feature in features for stat in required_stats}
+        if not fields or expected.difference(fields):
+            raise ValueError(
+                "use_train_split_stats requires per-episode statistics for the dataset features."
+            )
+        if not episodes or len(rows) != len(set(episodes)):
+            raise ValueError("Could not load statistics for all selected training episodes.")
+
+        totals = []
+        for batch in batched(rows.select_columns(["episode_index", *fields]), 128):
+            batch_stats = []
+            for row in batch:
+                record: dict[str, dict[str, np.ndarray]] = {}
+                for column, (feature, stat) in fields.items():
+                    if row[column] is None:
+                        if stat in required_stats:
+                            raise ValueError(f"Missing {column} for training episode {row['episode_index']}.")
+                        continue
+                    record.setdefault(feature, {})[stat] = np.atleast_1d(np.asarray(row[column]))
+                batch_stats.append(record)
+            totals.append(aggregate_stats(batch_stats))
+        return aggregate_stats(totals)
 
     def rescale_depth_stats(self, output_unit: str) -> None:
         """Rescale depth feature stats in place from their recorded unit to ``output_unit``.

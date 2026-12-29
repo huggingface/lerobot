@@ -88,6 +88,16 @@ A core v3 principle is **decoupling storage from the user API**: data is stored 
 
 ## Load a dataset for training
 
+When holding out episodes with `--dataset.eval_split`, pass `--dataset.use_train_split_stats=true` to
+normalize training and validation with statistics from the training episodes. This reads recorded
+per-episode summaries from the episode metadata. Means and variances are weighted by frame counts.
+Quantile bounds use the same aggregation as the dataset writer and are available when every
+selected training episode records them. Mean/std normalization also works on older episodes
+without quantiles. The default uses the published dataset statistics, including any custom
+normalization added after recording. A dataset that only publishes global statistics needs
+per-episode summaries to use this option. For policies that require relative actions, keep
+using statistics computed in the policy's action space.
+
 `LeRobotDataset` returns Python dictionaries of PyTorch tensors and integrates with `torch.utils.data.DataLoader`. This example uses the first episode of `lerobot/pusht`, which has `observation.state`, `action`, and `observation.image` features. Feature names depend on the dataset; check `dataset.meta.features` when adapting the example to another dataset.
 
 ```python
