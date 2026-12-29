@@ -57,6 +57,23 @@ Each `step()` advances every unfinished environment in the batch once. An enviro
 
 A reply carries the frames of every environment in the batch and must fit `max_payload_bytes` (32 MiB by default) at both ends, or the server refuses the batch when it opens. For large batches or high resolution cameras, raise it on the server (`max_payload_bytes` in the YAML's `zenoh` section, next to `listen_endpoints`) and on the client (`--env.server.max_payload_bytes`, or `--robot.env.server.max_payload_bytes`).
 
+### Compare with a control run
+
+To measure how a change to the simulator affects a policy, pass a second, unperturbed configuration under `--control_env`. This example compares an 80-step PushT episode limit with the usual 300 steps.
+
+```bash
+lerobot-eval \
+  --policy.path=lerobot/vqbet_pusht --policy.device=cpu \
+  --env.type=pusht --env.episode_length=80 \
+  --control_env.type=pusht --control_env.episode_length=300 \
+  --eval.n_episodes=8 --eval.batch_size=4 --eval.use_async_envs=false \
+  --seed=42 --output_dir=outputs/pusht-comparison
+```
+
+The control has its own environment defaults. Repeat any non-default settings that should stay fixed. LeRobot loads the policy once and runs both configurations on the same tasks and episode seeds. Only the first pass writes videos or recordings. Omitting `--control_env` keeps the usual single pass.
+
+In `eval_info.json`, compare `pc_success` with `pc_success_control` overall, by group or by task. Both use the same `n_episodes`. The control's success count and 95% Wilson interval are `n_success_control` and `pc_success_control_ci95`. Each interval describes one rate. To see which episodes changed, compare `success` with `success_control` in `per_task[].metrics.per_episode`.
+
 ## Run a sim robot
 
 The same environment as a batched env and as a sim robot:

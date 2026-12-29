@@ -43,8 +43,17 @@ class EvalPipelineConfig:
     rename_map: dict[str, str] = field(default_factory=dict)
     # Removed: consent belongs to the policy or env. Kept to explain the scoped flags when passed.
     trust_remote_code: bool = False
+    # Optional unperturbed environment for a second evaluation on the same tasks and seeds.
+    control_env: envs.EnvConfig | None = None
 
     def __post_init__(self) -> None:
+        if self.control_env is not None:
+            if self.seed is None:
+                raise ValueError("A control evaluation requires a non-null seed.")
+            if self.control_env.type != self.env.type:
+                raise ValueError(
+                    "The control environment must use the same environment type as the main run."
+                )
         if self.trust_remote_code:
             raise ValueError(
                 "lerobot-eval --trust_remote_code was removed: pass --env.trust_remote_code=true for an EnvHub "
