@@ -1714,6 +1714,129 @@ def test_convert_image_to_video_dataset_subset_episodes(tmp_path):
             shutil.rmtree(output_dir)
 
 
+_SUBSET_CAMERA = "observation.images.front"
+_SUBSET_FRAMES_PER_EPISODE = 4
+
+
+def _make_indexed_image_dataset(root: Path) -> LeRobotDataset:
+    """Two 4-frame image episodes where every frame is identifiable from its data.
+
+    ``observation.state`` holds ``(source_episode, frame)`` and the image is a
+    solid colour of brightness ``source_episode * 64 + frame * 8``, so a decoded
+    video frame can be checked against the data row it is served with.
+    """
+    dataset = LeRobotDataset.create(
+        "local/indexed_images",
+        root=root,
+        fps=10,
+        use_videos=False,
+        features={
+            "observation.state": {"dtype": "float32", "shape": (2,), "names": None},
+            _SUBSET_CAMERA: {
+                "dtype": "image",
+                "shape": (16, 16, 3),
+                "names": ["height", "width", "channels"],
+            },
+        },
+    )
+    for episode in range(2):
+        for frame in range(_SUBSET_FRAMES_PER_EPISODE):
+            dataset.add_frame(
+                {
+                    "observation.state": np.array([episode, frame], dtype=np.float32),
+                    _SUBSET_CAMERA: np.full((16, 16, 3), episode * 64 + frame * 8, dtype=np.uint8),
+                    "task": f"task-{episode}",
+                }
+            )
+        dataset.save_episode()
+    dataset.finalize()
+    return dataset
+
+
+def _convert_indexed_dataset(source, tmp_path, selection):
+    """Convert ``source`` with the given episode selection and reload the result."""
+    output_dir = tmp_path / ("converted-" + "-".join(map(str, selection)))
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version") as mock_get_safe_version,
+        patch("lerobot.datasets.dataset_metadata.snapshot_download") as mock_snapshot_download,
+    ):
+        mock_get_safe_version.return_value = "v3.0"
+        mock_snapshot_download.return_value = str(output_dir)
+        convert_image_to_video_dataset(
+            source,
+            output_dir=output_dir,
+            repo_id="local/converted",
+            episode_indices=selection,
+            num_workers=1,
+            rgb_encoder=RGBEncoderConfig(vcodec="h264", pix_fmt="yuv420p", g=2, crf=0),
+        )
+        # Reload from disk: the converted dataset must be self-contained.
+        return LeRobotDataset("local/converted", root=output_dir, video_backend="pyav")
+
+
+def _assert_converted_selection(converted, selection):
+    """Output episodes are renumbered in selection order and frames stay aligned."""
+    frames = _SUBSET_FRAMES_PER_EPISODE
+    assert converted.meta.total_episodes == len(selection)
+    assert len(converted) == frames * len(selection)
+
+    # Episodes are renumbered 0..N-1 in selection order, with contiguous row bounds.
+    episodes = converted.meta.episodes
+    for new_idx in range(len(selection)):
+        assert episodes[new_idx]["episode_index"] == new_idx
+        assert episodes[new_idx]["dataset_from_index"] == new_idx * frames
+        assert episodes[new_idx]["dataset_to_index"] == (new_idx + 1) * frames
+        assert episodes[new_idx]["length"] == frames
+
+    # Global row indices are sequential and rows are laid out in selection order.
+    assert converted.hf_dataset["index"] == list(range(len(converted)))
+    expected_row_episodes = [new_idx for new_idx in range(len(selection)) for _ in range(frames)]
+    assert converted.hf_dataset["episode_index"] == expected_row_episodes
+
+    # Every data row is still paired with its original video frame: the state
+    # marker records the source episode and frame, and the decoded brightness
+    # must match it.
+    for row in range(len(converted)):
+        item = converted[row]
+        source_episode, frame = map(int, item["observation.state"].tolist())
+        assert source_episode == selection[item["episode_index"].item()]
+        assert frame == item["frame_index"].item()
+        brightness = round(float(item[_SUBSET_CAMERA].mean()) * 255)
+        assert abs(brightness - (source_episode * 64 + frame * 8)) <= 3
+
+
+@require_h264
+def test_convert_image_to_video_dataset_subset_nonleading_episode(tmp_path):
+    """Converting only episode [1] must renumber it to episode 0 (issue #5598)."""
+    source = _make_indexed_image_dataset(tmp_path / "source")
+    converted = _convert_indexed_dataset(source, tmp_path, [1])
+    _assert_converted_selection(converted, [1])
+
+
+@require_h264
+def test_convert_image_to_video_dataset_subset_reordered_episodes(tmp_path):
+    """Converting [1, 0] must keep each data row paired with its video frame."""
+    source = _make_indexed_image_dataset(tmp_path / "source")
+    converted = _convert_indexed_dataset(source, tmp_path, [1, 0])
+    _assert_converted_selection(converted, [1, 0])
+
+
+@require_h264
+def test_convert_image_to_video_dataset_subset_first_episode(tmp_path):
+    """Control: converting only episode [0] keeps working."""
+    source = _make_indexed_image_dataset(tmp_path / "source")
+    converted = _convert_indexed_dataset(source, tmp_path, [0])
+    _assert_converted_selection(converted, [0])
+
+
+@require_h264
+def test_convert_image_to_video_dataset_all_episodes_in_order(tmp_path):
+    """Control: converting all episodes in order is unchanged."""
+    source = _make_indexed_image_dataset(tmp_path / "source")
+    converted = _convert_indexed_dataset(source, tmp_path, [0, 1])
+    _assert_converted_selection(converted, [0, 1])
+
+
 @require_libsvtav1
 @require_hevc
 def test_convert_image_to_video_dataset_depth(tmp_path, empty_lerobot_dataset_factory):
