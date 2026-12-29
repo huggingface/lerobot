@@ -123,6 +123,13 @@ def test_dataset_config_eval_split():
         DatasetConfig(repo_id="user/repo", streaming=True, eval_split=0.1)
 
 
+def test_dataset_config_eval_split_seed_requires_eval_split() -> None:
+    with pytest.raises(ValueError, match="eval_split_seed"):
+        DatasetConfig(repo_id="user/repo", eval_split_seed=0)
+
+    DatasetConfig(repo_id="user/repo", eval_split=0.1, eval_split_seed=0)
+
+
 @pytest.mark.parametrize("revision_key", ["revision", "REVISION"])
 def test_dataset_config_storage_options_rejects_revision(revision_key):
     with pytest.raises(ValueError, match="storage_options.*revision"):
