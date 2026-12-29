@@ -61,6 +61,12 @@ def _drive(timer, clock, work=0.0, ticks=1, new_cycle=True):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("fps", [0.0, -1.0, float("nan"), float("inf"), float("-inf")])
+def test_cycle_timer_rejects_invalid_fps(fps):
+    with pytest.raises(ValueError, match="fps"):
+        CycleTimer(fps)
+
+
 def test_cycle_timer_paces_ticks_to_base_fps(caplog, clock):
     timer = CycleTimer(10.0, 2)  # 50 ms slots, 100 ms cycle budget
     with caplog.at_level(logging.WARNING, logger=_TIMER_LOGGER):
