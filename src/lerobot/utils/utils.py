@@ -143,7 +143,7 @@ def say(text: str, blocking: bool = False) -> None:
             if sys.platform == "win32":
                 creationflags = subprocess.CREATE_NO_WINDOW
             subprocess.Popen(cmd, creationflags=creationflags)
-    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+    except (FileNotFoundError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as e:
         logging.warning("Text-to-speech command failed: %s | Error: %s", cmd, e)
 
 
