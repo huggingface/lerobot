@@ -35,25 +35,51 @@ from __future__ import annotations
 
 import base64
 import io
+import itertools
+import multiprocessing
 import shutil
-from dataclasses import dataclass
+import tempfile
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+import av
 import datasets
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from PIL import Image as PILImage
 
+from lerobot.configs import RGBEncoderConfig, rgb_encoder_defaults
 from lerobot.utils.import_utils import _mcap_available, require_package
 
+from .compute_stats import (
+    DEFAULT_QUANTILES,
+    auto_downsample_height_width,
+    compute_episode_stats,
+    get_feature_stats,
+    sample_indices,
+)
 from .dataset_metadata import LeRobotDatasetMetadata
-from .io_utils import load_image_as_numpy, write_episodes, write_info, write_stats, write_tasks
+from .feature_utils import get_hf_features_from_features
+from .io_utils import (
+    get_file_size_in_mb,
+    load_image_as_numpy,
+    write_episodes,
+    write_info,
+    write_stats,
+    write_tasks,
+)
 from .lerobot_dataset import LeRobotDataset
+from .mcap_backend import McapDatasetReader
 from .mcap_utils import (
     EPISODE_START_TIME_COLUMN,
     MCAP_CHUNK_INDEX_COLUMN,
     MCAP_FILE_INDEX_COLUMN,
+    McapRandomAccess,
     build_channel_time_index,
     build_gop_time_and_keyframe_index,
     channel_schema_json,
@@ -64,7 +90,8 @@ from .mcap_utils import (
     topic_for_key,
     write_topic_map,
 )
-from .utils import DEFAULT_CHUNK_SIZE, DatasetInfo
+from .utils import DEFAULT_CHUNK_SIZE, DatasetInfo, update_chunk_file_indices
+from .video_utils import concatenate_video_files, get_video_duration_in_s
 
 if TYPE_CHECKING or _mcap_available:
     from mcap.reader import make_reader
@@ -100,7 +127,6 @@ def _encode_png(frame_uint8_chw: np.ndarray) -> bytes:
 def _write_episode_mcap(
     path: Path,
     src: LeRobotDataset,
-    ep_idx: int,
     ep_start: int,
     ep_end: int,
     tabular_keys: list[str],
@@ -176,18 +202,25 @@ def convert_lerobot_dataset_to_mcap(
     stored_keys = tabular_keys + video_keys
     topics = [topic_for_key(key) for key in stored_keys]
 
+    access = McapRandomAccess()
     episode_records = []
     for ep_idx in range(meta.total_episodes):
         ep = meta.episodes[ep_idx]
         ep_start, ep_end = int(ep["dataset_from_index"]), int(ep["dataset_to_index"])
         chunk_index, file_index = ep_idx // chunk_size, ep_idx % chunk_size
         path = episode_mcap_path(dst_root, chunk_index, file_index)
-        _write_episode_mcap(path, clean_src, ep_idx, ep_start, ep_end, tabular_keys, video_keys)
+        _write_episode_mcap(path, clean_src, ep_start, ep_end, tabular_keys, video_keys)
 
-        # Re-scan what was actually written (single source of truth for the sync
-        # index -- see mcap_backend.py's module docstring) rather than trusting
-        # the writer loop's own bookkeeping.
-        time_index = build_channel_time_index(path, topics)
+        # Read back what was actually written (single source of truth for the sync
+        # index) rather than trusting the writer loop's own bookkeeping -- from the
+        # file's own MessageIndex records, which mcap's Writer always emits, so no chunk
+        # is decompressed.
+        time_index = {}
+        for topic in topics:
+            log_times = access.log_times(path, topic)
+            time_index[topic] = (
+                log_times if log_times is not None else build_channel_time_index(path, [topic])[topic]
+            )
         episode_start_ns = min(int(time_index[topic][0]) for topic in topics if len(time_index[topic]))
 
         record = {
@@ -203,6 +236,7 @@ def convert_lerobot_dataset_to_mcap(
         if "tasks" in meta.episodes.column_names:
             record["tasks"] = ep["tasks"]
         episode_records.append(record)
+    access.close()
 
     write_info(
         _mcap_info(meta),
@@ -221,6 +255,11 @@ def _mcap_info(meta: LeRobotDatasetMetadata):
     return replace(meta.info, storage_format="mcap", video_path=None)
 
 
+# GOP video codecs ingest_mcap_episodes accepts: the Annex-B formats mcap_utils can mux
+# into MPEG-TS and strip SEI from.
+SUPPORTED_VIDEO_CODECS = ("h264", "hevc")
+
+
 @dataclass
 class ChannelSpec:
     """Maps one raw mcap topic to one LeRobot feature key for :func:`ingest_mcap_episodes`.
@@ -231,10 +270,10 @@ class ChannelSpec:
     shape is inferred by decoding the first message).
 
     For ``kind="video"``, ``codec`` marks the channel as a continuous GOP-compressed
-    bitstream (e.g. ``foxglove.CompressedVideo``-style messages, each one a raw
-    H.264/HEVC/AV1 packet that depends on prior packets) rather than the default:
-    independently-decodable image bytes per message (PNG/JPEG). It names the codec for
-    ``av.CodecContext.create(codec, "r")`` (e.g. ``"h264"``).
+    bitstream (e.g. ``foxglove.CompressedVideo``-style messages, each one an Annex-B
+    H.264 or HEVC access unit that depends on prior ones) rather than the default:
+    independently-decodable image bytes per message (PNG/JPEG). One of
+    ``SUPPORTED_VIDEO_CODECS``. Streams containing B-frames are rejected at ingest.
 
     For ``kind="tabular"``, ``codec`` marks the channel as a foreign (vendor-native)
     message encoding -- e.g. ``"protobuf"`` -- decoded directly from the source bytes at
@@ -257,6 +296,12 @@ class ChannelSpec:
     field_paths: list[str] | None = None
 
     def __post_init__(self) -> None:
+        if self.kind == "video" and self.codec is not None and self.codec not in SUPPORTED_VIDEO_CODECS:
+            raise ValueError(
+                f"channel '{self.key}': unsupported video codec {self.codec!r}; expected one of "
+                f"{SUPPORTED_VIDEO_CODECS} (Annex-B access units, as muxed and SEI-stripped by "
+                "lerobot.datasets.mcap_utils)."
+            )
         if self.field_paths is not None and self.kind != "tabular":
             raise ValueError(f"channel '{self.key}': field_paths is only valid for kind='tabular'.")
         if self.kind == "tabular" and self.codec is not None and self.field_paths is None:
@@ -266,24 +311,31 @@ class ChannelSpec:
             )
 
 
-def _peek_first_message(mcap_path: Path, topic: str) -> bytes | None:
-    require_package("mcap", extra="mcap")
-    with open(mcap_path, "rb") as f:
-        reader = make_reader(f)
-        for _schema, _channel, message in reader.iter_messages(topics=[topic]):
-            return message.data
-    return None
-
-
 def _peek_first_schema(mcap_path: Path, topic: str):
     """The source channel's own mcap ``Schema`` record for ``topic`` (its native message
     encoding/descriptor), reused verbatim so a tabular codec channel never needs the
-    caller to redeclare it -- see ``ChannelSpec.codec`` (kind="tabular")."""
+    caller to redeclare it -- see ``ChannelSpec.codec`` (kind="tabular").
+
+    Read from the summary section's ``Channel``/``Schema`` records (no chunk is
+    decompressed), only reading the schema off the first message -- which needs a chunk
+    decompression -- for a file without a summary section. ``None`` if the channel has
+    no messages in this file, either way."""
     require_package("mcap", extra="mcap")
     with open(mcap_path, "rb") as f:
         reader = make_reader(f)
-        for schema, _channel, _message in reader.iter_messages(topics=[topic]):
-            return schema
+        summary = reader.get_summary()
+        if summary is None:
+            for schema, _channel, _message in reader.iter_messages(topics=[topic]):
+                return schema
+            return None
+        for channel_id, channel in summary.channels.items():
+            if channel.topic != topic:
+                continue
+            if summary.statistics is not None and not summary.statistics.channel_message_counts.get(
+                channel_id
+            ):
+                return None
+            return summary.schemas.get(channel.schema_id)
     return None
 
 
@@ -324,13 +376,31 @@ def ingest_mcap_episodes(
     if len(tasks) != len(mcap_paths):
         raise ValueError(f"tasks must have one entry per episode ({len(mcap_paths)}), got {len(tasks)}.")
 
-    topics = [c.topic for c in channels]
+    # One access layer for the whole ingest: each source file is opened and its summary
+    # parsed once, however many channels read from it (see McapRandomAccess).
+    access = McapRandomAccess()
+    try:
+        _ingest_mcap_episodes(mcap_paths, channels, dst_root, fps, robot_type, tasks, chunk_size, access)
+    finally:
+        access.close()
+
+
+def _ingest_mcap_episodes(
+    mcap_paths: list[Path],
+    channels: list[ChannelSpec],
+    dst_root: Path,
+    fps: int,
+    robot_type: str | None,
+    tasks: list[str],
+    chunk_size: int,
+    access: McapRandomAccess,
+) -> None:
     features: dict[str, dict] = {}
     for c in channels:
         if c.kind == "video":
             if c.codec is None:
                 first = next(
-                    (m for p in mcap_paths if (m := _peek_first_message(p, c.topic)) is not None), None
+                    (m for p in mcap_paths if (m := access.first_message(p, c.topic)) is not None), None
                 )
                 if first is None:
                     raise ValueError(f"No messages found on topic '{c.topic}' for channel '{c.key}'.")
@@ -340,11 +410,9 @@ def ingest_mcap_episodes(
                     "shape": tuple(shape),
                     "names": ["channels", "height", "width"],
                 }
-            # GOP (codec is not None) channels get their features entry filled in after
-            # the per-episode loop below: its first call to build_gop_time_and_keyframe_index
-            # already decodes the whole channel, including its frame shape, so a separate
-            # shape-peeking pass over the same messages would be redundant work -- and, for
-            # a B-frame stream, strictly less reliable (see that function's docstring).
+            # GOP (codec is not None) channels get their features entry filled in by the
+            # per-episode loop below: build_gop_time_and_keyframe_index already decodes
+            # the channel far enough to learn its frame shape.
         else:
             if c.dtype is None or c.shape is None:
                 raise ValueError(f"Tabular channel '{c.key}' needs an explicit dtype and shape.")
@@ -359,38 +427,62 @@ def ingest_mcap_episodes(
                 features[c.key]["schema_name"] = schema.name
                 features[c.key]["schema_encoding"] = schema.encoding
                 features[c.key]["schema_data"] = base64.b64encode(schema.data).decode("ascii")
+                assert c.field_paths is not None  # enforced by ChannelSpec for tabular codecs
                 features[c.key]["field_paths"] = list(c.field_paths)
 
     task_to_index: dict[str, int] = {}
-    # Whether any episode's GOP channel ever decoded a B-frame -- determines, per
-    # channel, which of the reader's two decode strategies applies (see
-    # McapDatasetReader._gop_has_bframes); OR'd across episodes since a channel's codec
-    # configuration is a property of the whole recording, not of one episode.
-    gop_has_bframes: dict[str, bool] = {}
+    tabular_channels = [c for c in channels if not (c.kind == "video" and c.codec is not None)]
+
+    # Tabular channels' log_time_ns is tried via the cheap, decompression-free path
+    # first (see McapRandomAccess.log_times): a plain seek+read against
+    # mcap's own per-chunk MessageIndex records, which every standard writer emits by
+    # default. When it succeeds for every episode of a channel, that channel's index is
+    # never persisted to meta/episodes at all -- McapDatasetReader rebuilds it the same
+    # way, lazily, on first access (see its module docstring). Message indexing is an
+    # all-or-nothing choice a writer makes for the whole file, so if it's missing
+    # anywhere for a channel, build_channel_time_index's full decompression is used for
+    # every episode of that channel instead, and the result IS persisted -- so that
+    # one-time fallback cost is never paid again on every future read.
+    maybe_time_index: dict[str, list[np.ndarray | None]] = {
+        c.topic: [access.log_times(p, c.topic) for p in mcap_paths] for c in tabular_channels
+    }
+    needs_persisted_log_time: dict[str, bool] = {
+        c.topic: any(arr is None for arr in maybe_time_index[c.topic]) for c in tabular_channels
+    }
+    fast_time_index: dict[str, list[np.ndarray]] = {
+        c.topic: (
+            [build_channel_time_index(p, [c.topic])[c.topic] for p in mcap_paths]
+            if needs_persisted_log_time[c.topic]
+            else [arr for arr in maybe_time_index[c.topic] if arr is not None]
+        )
+        for c in tabular_channels
+    }
+
     episode_records = []
     abs_idx = 0
     for ep_idx, (src_path, task) in enumerate(zip(mcap_paths, tasks, strict=True)):
-        time_index = build_channel_time_index(src_path, topics)
-        # GOP-encoded video channels get their log_time_ns index rebuilt from a decode
-        # pass instead: build_channel_time_index records every message regardless of
-        # whether it carries a picture, but a parameter-set-only packet (see
-        # build_gop_time_and_keyframe_index) has no frame to serve a grid match, so it
-        # must never appear in the index used for matching or episode-boundary intersection.
+        time_index: dict[str, np.ndarray] = {
+            c.topic: fast_time_index[c.topic][ep_idx] for c in tabular_channels
+        }
+        # GOP-encoded video channels get their log_time_ns index built from a decode
+        # pass instead: a plain time index (fast or not) records every message
+        # regardless of whether it carries a picture, but a parameter-set-only packet
+        # (see build_gop_time_and_keyframe_index) has no frame to serve a grid match, so
+        # it must never appear in the index used for matching or episode-boundary
+        # intersection.
         gop_kf_positions: dict[str, np.ndarray] = {}
         for c in channels:
             if c.kind == "video" and c.codec is not None:
                 time_index[c.topic], gop_kf_positions[c.key], ep_has_bframes, ep_shape = (
-                    build_gop_time_and_keyframe_index(src_path, c.topic, c.codec)
+                    build_gop_time_and_keyframe_index(src_path, c.topic, c.codec, access)
                 )
                 if ep_has_bframes:
                     raise ValueError(
                         f"Episode {ep_idx} ({src_path}): channel '{c.key}' (topic '{c.topic}') "
-                        "contains B-frames, which this ingest path rejects by policy -- a B-frame "
-                        "GOP can force decoding an entire episode's worth of video to serve a single "
-                        "frame (see McapDatasetReader._decode_gop_episode). Re-encode the source with "
-                        "a B-frame-free GOP structure (e.g. h264 with bf=0) before ingesting."
+                        "contains B-frames, which mcap ingest doesn't support: the reader decodes "
+                        "[preceding keyframe, target], and a B-frame can reference a later frame. "
+                        "Re-encode the source without B-frames (e.g. h264 with bf=0) before ingesting."
                     )
-                gop_has_bframes[c.key] = gop_has_bframes.get(c.key, False) or ep_has_bframes
                 if c.key not in features:
                     features[c.key] = {
                         "dtype": "video",
@@ -429,14 +521,14 @@ def ingest_mcap_episodes(
             "tasks": [task],
         }
         for c in channels:
-            record[log_time_column(c.key)] = time_index[c.topic].tolist()
             if c.kind == "video" and c.codec is not None:
+                record[log_time_column(c.key)] = time_index[c.topic].tolist()
                 record[keyframe_index_column(c.key)] = gop_kf_positions[c.key].tolist()
+            elif needs_persisted_log_time[c.topic]:
+                record[log_time_column(c.key)] = time_index[c.topic].tolist()
+            # else: lazy channel -- McapDatasetReader rebuilds this on first access.
         episode_records.append(record)
         abs_idx += n_frames
-
-    for key, has_bframes in gop_has_bframes.items():
-        features[key]["video_has_bframes"] = has_bframes
 
     info = DatasetInfo(
         codebase_version="v3.0",
@@ -465,6 +557,12 @@ def ingest_mcap_episodes(
     write_topic_map(dst_root, {c.key: c.topic for c in channels})
 
 
+# Default-format features keep only these fields: the rest (codec, schema, field paths,
+# video_codec) describe how the mcap source stores a feature, not the materialized one.
+_DEFAULT_FORMAT_FEATURE_FIELDS = ("dtype", "shape", "names")
+_MATERIALIZE_COMPUTED_KEYS = (*_COMPUTED_KEYS, "task_index")
+
+
 def materialize_mcap_dataset(
     src_root: Path,
     dst_root: Path,
@@ -472,29 +570,419 @@ def materialize_mcap_dataset(
     use_videos: bool = True,
     batch_size: int = 256,
     tolerance_s: float = 1e-4,
+    rgb_encoder: RGBEncoderConfig | None = None,
+    num_workers: int = 1,
 ) -> LeRobotDataset:
     """Materialize an mcap-format LeRobotDataset into the default parquet/mp4 format.
 
-    The reverse of :func:`convert_lerobot_dataset_to_mcap`: reads every frame through
-    ``McapDatasetReader`` (paying the nearest-match/tolerance resampling cost once,
-    here, batched per episode) and writes it back out via the standard
-    ``add_frame``/``save_episode`` path. Useful for comparing DataLoader throughput
-    against the native async-in-place format on identical resampled data, or for
-    handing an mcap dataset to tooling that only understands the default layout.
+    The reverse of :func:`convert_lerobot_dataset_to_mcap`: resamples every channel onto
+    the dataset's fixed-rate grid exactly as ``McapDatasetReader`` does (nearest message
+    within ``tolerance_s``), then writes the default layout directly -- parquet data
+    files, one mp4 per camera and file, episode metadata, stats and ``info.json`` --
+    without going through ``add_frame``/``save_episode``. Per episode:
+
+    - tabular channels: only the matched messages are fetched (by mcap message-index
+      offset) and decoded, then written as columns;
+    - GOP-encoded cameras: each is decoded once, from the keyframe preceding the
+      episode's first frame to its last, and every decoded frame goes straight to the
+      encoder (repeated where the grid needs it twice) without an RGB round trip;
+    - stats follow :func:`compute_episode_stats` (sampled, downsampled frames for video).
+
+    Cameras of an episode encode concurrently; ``num_workers > 1`` also converts
+    episodes in parallel worker processes. ``rgb_encoder`` defaults to
+    :func:`~lerobot.configs.video.rgb_encoder_defaults`, as for recorded datasets.
+
+    ``use_videos=False`` (images stored in parquet) goes through the regular
+    ``add_frame``/``save_episode`` writer instead, reading ``batch_size`` frames at a
+    time.
 
     ``tolerance_s`` must be generous enough to cover the source recording's real
     jitter/multi-rate gaps -- pass the same value you'd use to read ``src_root``
     directly, not the default reader's tight default.
     """
     require_package("mcap", extra="mcap")
+    src_root, dst_root = Path(src_root), Path(dst_root)
+    if not use_videos:
+        return _materialize_via_writer(src_root, dst_root, repo_id, False, batch_size, tolerance_s)
+
+    reader = _open_mcap_reader(src_root, repo_id, tolerance_s)
+    meta = reader.meta
+    encoder = rgb_encoder if rgb_encoder is not None else rgb_encoder_defaults()
+    features = {
+        key: {field: ft[field] for field in _DEFAULT_FORMAT_FEATURE_FIELDS if field in ft}
+        for key, ft in meta.features.items()
+        if key not in _MATERIALIZE_COMPUTED_KEYS
+    }
+    dst_meta = LeRobotDatasetMetadata.create(
+        repo_id=repo_id,
+        fps=meta.fps,
+        features=features,
+        robot_type=meta.robot_type,
+        root=dst_root,
+        use_videos=True,
+    )
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".materialize-", dir=dst_root))
+    try:
+        writer = _DefaultFormatWriter(dst_meta, encoder)
+        for episode in _materialized_episodes(
+            reader, src_root, repo_id, tolerance_s, tmp_dir, encoder, num_workers
+        ):
+            writer.add_episode(episode)
+        writer.finish()
+    finally:
+        reader.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return LeRobotDataset(repo_id, root=dst_root)
+
+
+def _open_mcap_reader(src_root: Path, repo_id: str, tolerance_s: float) -> McapDatasetReader:
+    src = LeRobotDataset(
+        repo_id, root=src_root, return_uint8=True, tolerance_s=tolerance_s, video_backend="pyav"
+    )
+    if src.meta.storage_format != "mcap":
+        raise ValueError(f"Expected an mcap-format dataset, got storage_format={src.meta.storage_format!r}.")
+    reader = src._ensure_reader()
+    assert isinstance(reader, McapDatasetReader)
+    return reader
+
+
+@dataclass
+class _MaterializedEpisode:
+    """One episode resampled onto the grid: tabular columns, per-frame task, and one
+    encoded mp4 (plus its stats) per camera, written to a temporary directory."""
+
+    ep_idx: int
+    length: int
+    columns: dict[str, np.ndarray]
+    tasks: list[str]
+    video_paths: dict[str, Path]
+    video_stats: dict[str, dict[str, np.ndarray]]
+
+
+def _materialized_episodes(
+    reader: McapDatasetReader,
+    src_root: Path,
+    repo_id: str,
+    tolerance_s: float,
+    tmp_dir: Path,
+    encoder: RGBEncoderConfig,
+    num_workers: int,
+) -> Iterator[_MaterializedEpisode]:
+    """Every episode, in order: in this process, or in ``num_workers`` spawned processes
+    (spawn, not fork: the parent may already run decoder/encoder threads)."""
+    episode_indices = range(reader.meta.total_episodes)
+    if num_workers <= 1:
+        for ep_idx in episode_indices:
+            yield _materialize_episode(reader, ep_idx, tmp_dir, encoder)
+        return
+    with ProcessPoolExecutor(
+        max_workers=num_workers,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_init_materialize_worker,
+        initargs=(src_root, repo_id, tolerance_s),
+    ) as pool:
+        yield from pool.map(
+            _materialize_episode_in_worker,
+            episode_indices,
+            itertools.repeat(tmp_dir),
+            itertools.repeat(encoder),
+        )
+
+
+_WORKER_READER: McapDatasetReader | None = None
+
+
+def _init_materialize_worker(src_root: Path, repo_id: str, tolerance_s: float) -> None:
+    global _WORKER_READER
+    _WORKER_READER = _open_mcap_reader(src_root, repo_id, tolerance_s)
+
+
+def _materialize_episode_in_worker(
+    ep_idx: int, tmp_dir: Path, encoder: RGBEncoderConfig
+) -> _MaterializedEpisode:
+    assert _WORKER_READER is not None, "_init_materialize_worker must run first"
+    return _materialize_episode(_WORKER_READER, ep_idx, tmp_dir, encoder)
+
+
+def _materialize_episode(
+    reader: McapDatasetReader, ep_idx: int, tmp_dir: Path, encoder: RGBEncoderConfig
+) -> _MaterializedEpisode:
+    start, end = reader._episode_bounds(ep_idx)
+    grid: np.ndarray = np.arange(start, end, dtype=np.int64)
+    matched = {key: reader._match_targets(ep_idx, key, grid) for key in reader._stored_keys}
+
+    # Tabular channels and per-message-image cameras: fetch exactly the matched messages.
+    fetch_keys = reader._tabular_keys + [k for k in reader._video_keys if k not in reader._gop_codec]
+    fetched = (
+        reader._fetch_episode_messages(ep_idx, {key: set(matched[key].values()) for key in fetch_keys})
+        if fetch_keys
+        else {}
+    )
+
+    video_paths = {key: tmp_dir / f"episode_{ep_idx:06d}_{key}.mp4" for key in reader._video_keys}
+    with ThreadPoolExecutor(max_workers=max(len(video_paths), 1)) as camera_pool:
+        futures = {
+            key: camera_pool.submit(
+                _encode_episode_camera,
+                reader,
+                ep_idx,
+                key,
+                [matched[key][int(g)] for g in grid],
+                fetched.get(key, {}),
+                out_path,
+                encoder,
+            )
+            for key, out_path in video_paths.items()
+        }
+        # Tabular decode runs while the cameras encode.
+        columns: dict[str, np.ndarray] = {}
+        for key in reader._tabular_keys:
+            decoded = {ns: reader._decode_message(key, data) for ns, data in fetched[key].items()}
+            columns[key] = np.stack([decoded[matched[key][int(g)]] for g in grid])
+        video_stats = {key: future.result() for key, future in futures.items()}
+
+    if "task_index" in columns:
+        task_indices: np.ndarray = columns.pop("task_index").astype(np.int64).reshape(len(grid))
+    else:
+        task_indices = np.full(len(grid), int(reader._task_index_per_episode[ep_idx]))
+    tasks = [reader._task_names[int(i)] for i in task_indices]
+    return _MaterializedEpisode(ep_idx, len(grid), columns, tasks, video_paths, video_stats)
+
+
+def _encode_episode_camera(
+    reader: McapDatasetReader,
+    ep_idx: int,
+    key: str,
+    slot_ns: list[int],
+    fetched: dict[int, bytes],
+    out_path: Path,
+    encoder: RGBEncoderConfig,
+) -> dict[str, np.ndarray]:
+    """Encode one camera's episode at one frame per grid slot (``slot_ns[i]`` is the
+    matched message for slot ``i``); returns its :func:`compute_episode_stats`-style
+    stats. A GOP-encoded camera is decoded once, in order, from the keyframe preceding
+    the first slot's frame."""
+    fps = reader.meta.fps
+    n = len(slot_ns)
+    sampled = set(sample_indices(n))
+    samples: list[np.ndarray] = []
+    container = av.open(str(out_path), "w", options={"movflags": "faststart"})
+    stream: av.video.stream.VideoStream | None = None
+    next_slot = 0
+
+    def emit_until(ns: int, frame: av.VideoFrame) -> None:
+        """Encode ``frame`` for every next slot matched to message ``ns``."""
+        nonlocal stream, next_slot
+        while next_slot < n and slot_ns[next_slot] == ns:
+            if stream is None:
+                stream = container.add_stream(
+                    encoder.vcodec, fps, options=encoder.get_codec_options(None, as_strings=True)
+                )
+                stream.pix_fmt = encoder.pix_fmt
+                stream.width, stream.height = frame.width, frame.height
+                stream.time_base = Fraction(1, fps)
+            if next_slot in sampled:
+                rgb = np.transpose(frame.to_ndarray(format="rgb24"), (2, 0, 1))
+                samples.append(auto_downsample_height_width(rgb))
+            out = frame if frame.format.name == encoder.pix_fmt else frame.reformat(format=encoder.pix_fmt)
+            out.pts, out.time_base = next_slot, Fraction(1, fps)
+            container.mux(stream.encode(out))
+            next_slot += 1
+
+    try:
+        if key in reader._gop_codec:
+            log_times = reader._log_time_ns[key][ep_idx]
+            kf_positions = reader._kf_positions[key][ep_idx]
+            first, last = (int(np.searchsorted(log_times, ns)) for ns in (slot_ns[0], slot_ns[-1]))
+            first_kf = int(kf_positions[max(int(np.searchsorted(kf_positions, first, side="right")) - 1, 0)])
+            path = episode_mcap_path(
+                reader.root, int(reader._mcap_chunk[ep_idx]), int(reader._mcap_file[ep_idx])
+            )
+            topic = reader._topics[key]
+            messages = reader._mcap.fetch_range(
+                path, [topic], int(log_times[first_kf]), int(log_times[last])
+            )[topic]
+            frames = reader._decode_messages_muxed(messages, reader._gop_codec[key])
+            try:
+                for ns, frame in frames:
+                    assert isinstance(frame, av.VideoFrame)  # pyav reader: frames as decoded
+                    emit_until(ns, frame)
+                    if next_slot == n:
+                        break
+            finally:
+                frames.close()
+        else:
+            for ns in dict.fromkeys(slot_ns):  # distinct matched messages, in slot order
+                chw = reader._decode_message(key, fetched[ns])
+                emit_until(
+                    ns, av.VideoFrame.from_ndarray(np.ascontiguousarray(chw.transpose(1, 2, 0)), "rgb24")
+                )
+        if next_slot != n:
+            raise RuntimeError(
+                f"Episode {ep_idx}, '{key}': only {next_slot}/{n} grid frames could be encoded."
+            )
+        assert stream is not None
+        container.mux(stream.encode())
+    finally:
+        container.close()
+
+    stats = get_feature_stats(
+        np.stack(samples), axis=(0, 2, 3), keepdims=True, quantile_list=DEFAULT_QUANTILES
+    )
+    stats["count"] = np.array([n])
+    return {k: v if k == "count" else np.squeeze(v / 255.0, axis=0) for k, v in stats.items()}
+
+
+@dataclass
+class _VideoFileGroup:
+    """Episodes of one camera waiting to be concatenated into the same mp4 file."""
+
+    chunk_idx: int = 0
+    file_idx: int = 0
+    paths: list[Path] = field(default_factory=list)
+    size_mb: float = 0.0
+    duration_s: float = 0.0
+
+
+class _DefaultFormatWriter:
+    """Writes materialized episodes in the default layout, with the same file rollover
+    rules as :class:`~lerobot.datasets.dataset_writer.DatasetWriter`: data parquet files
+    are appended per episode; each camera's episode mp4s are concatenated once per
+    output file instead of once per episode."""
+
+    def __init__(self, meta: LeRobotDatasetMetadata, encoder: RGBEncoderConfig):
+        self.meta = meta
+        self.encoder = encoder
+        self.hf_features = get_hf_features_from_features(meta.features)
+        self.total_frames = 0
+        self._pq_writer: pq.ParquetWriter | None = None
+        self._pq_path: Path | None = None
+        self._data_chunk_idx, self._data_file_idx, self._data_file_start = 0, 0, 0
+        self._videos = {key: _VideoFileGroup() for key in meta.video_keys}
+
+    def add_episode(self, episode: _MaterializedEpisode) -> None:
+        n, ep_idx = episode.length, episode.ep_idx
+        if ep_idx != self.meta.total_episodes:
+            raise RuntimeError(
+                f"Episodes must be added in order: got {ep_idx}, expected {self.meta.total_episodes}."
+            )
+        episode_tasks = list(dict.fromkeys(episode.tasks))
+        self.meta.save_episode_tasks(episode_tasks)
+
+        ep_data: dict[str, list[str] | np.ndarray] = dict(episode.columns)
+        ep_data["timestamp"] = np.arange(n) / self.meta.fps
+        ep_data["frame_index"] = np.arange(n)
+        ep_data["episode_index"] = np.full(n, ep_idx)
+        ep_data["index"] = np.arange(self.total_frames, self.total_frames + n)
+        ep_data["task_index"] = np.array([self.meta.get_task_index(task) for task in episode.tasks])
+        stats = compute_episode_stats(ep_data, self.meta.features)
+        stats.update(episode.video_stats)
+
+        ep_metadata = self._write_data(ep_data, n)
+        for key, path in episode.video_paths.items():
+            ep_metadata.update(self._add_video(key, path))
+        self.meta.save_episode(ep_idx, n, episode_tasks, stats, ep_metadata)
+        self.total_frames += n
+
+    def _write_data(self, ep_data: Mapping[str, list[str] | np.ndarray], n: int) -> dict:
+        table = datasets.Dataset.from_dict(
+            {k: ep_data[k] for k in self.hf_features}, features=self.hf_features
+        ).with_format("arrow")[:]
+        if self._pq_writer is not None and self._pq_path is not None:
+            size_mb = get_file_size_in_mb(self._pq_path)
+            frames_in_file = self.total_frames - self._data_file_start
+            per_frame_mb = size_mb / frames_in_file if frames_in_file else 0.0
+            if size_mb + per_frame_mb * n >= self.meta.data_files_size_in_mb:
+                self._pq_writer.close()
+                self._pq_writer = None
+                self._data_chunk_idx, self._data_file_idx = update_chunk_file_indices(
+                    self._data_chunk_idx, self._data_file_idx, self.meta.chunks_size
+                )
+                self._data_file_start = self.total_frames
+        if self._pq_writer is None:
+            self._pq_path = self.meta.root / self.meta.data_path.format(
+                chunk_index=self._data_chunk_idx, file_index=self._data_file_idx
+            )
+            self._pq_path.parent.mkdir(parents=True, exist_ok=True)
+            self._pq_writer = pq.ParquetWriter(
+                self._pq_path, schema=table.schema, compression="snappy", use_dictionary=True
+            )
+        # One row group per episode, as DatasetWriter writes it.
+        self._pq_writer.write_table(table, row_group_size=table.num_rows or None)
+        return {
+            "data/chunk_index": self._data_chunk_idx,
+            "data/file_index": self._data_file_idx,
+            "dataset_from_index": self.total_frames,
+            "dataset_to_index": self.total_frames + n,
+        }
+
+    def _add_video(self, key: str, path: Path) -> dict:
+        group = self._videos[key]
+        size_mb, duration_s = get_file_size_in_mb(path), get_video_duration_in_s(path)
+        if group.paths and group.size_mb + size_mb >= self.meta.video_files_size_in_mb:
+            self._flush_video(key)
+            group.chunk_idx, group.file_idx = update_chunk_file_indices(
+                group.chunk_idx, group.file_idx, self.meta.chunks_size
+            )
+            group.size_mb, group.duration_s = 0.0, 0.0
+        from_timestamp = group.duration_s
+        group.paths.append(path)
+        group.size_mb += size_mb
+        group.duration_s += duration_s
+        return {
+            f"videos/{key}/chunk_index": group.chunk_idx,
+            f"videos/{key}/file_index": group.file_idx,
+            f"videos/{key}/from_timestamp": from_timestamp,
+            f"videos/{key}/to_timestamp": group.duration_s,
+        }
+
+    def _flush_video(self, key: str) -> None:
+        group = self._videos[key]
+        if not group.paths:
+            return
+        assert self.meta.video_path is not None
+        out_path = self.meta.root / self.meta.video_path.format(
+            video_key=key, chunk_index=group.chunk_idx, file_index=group.file_idx
+        )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if len(group.paths) == 1:
+            shutil.move(str(group.paths[0]), str(out_path))
+        else:
+            concatenate_video_files(group.paths, out_path)
+        group.paths = []
+
+    def finish(self) -> None:
+        if self._pq_writer is not None:
+            self._pq_writer.close()
+            self._pq_writer = None
+        for key in self._videos:
+            self._flush_video(key)
+        if self.meta.total_episodes:
+            self.meta.update_video_info(video_encoder=self.encoder)
+            write_info(self.meta.info, self.meta.root)
+        self.meta.finalize()
+
+
+def _materialize_via_writer(
+    src_root: Path,
+    dst_root: Path,
+    repo_id: str,
+    use_videos: bool,
+    batch_size: int,
+    tolerance_s: float,
+) -> LeRobotDataset:
+    """``materialize_mcap_dataset`` through the regular ``add_frame``/``save_episode``
+    writer: used for ``use_videos=False`` (images stored in parquet)."""
     src = LeRobotDataset(repo_id, root=src_root, return_uint8=True, tolerance_s=tolerance_s)
     meta = src.meta
     if meta.storage_format != "mcap":
         raise ValueError(f"Expected an mcap-format dataset, got storage_format={meta.storage_format!r}.")
 
-    skip = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
-    features = {k: v for k, v in meta.features.items() if k not in skip}
-
+    features = {
+        key: {field: ft[field] for field in _DEFAULT_FORMAT_FEATURE_FIELDS if field in ft}
+        for key, ft in meta.features.items()
+        if key not in _MATERIALIZE_COMPUTED_KEYS
+    }
     dst = LeRobotDataset.create(
         repo_id=repo_id,
         fps=meta.fps,
@@ -503,12 +991,8 @@ def materialize_mcap_dataset(
         use_videos=use_videos,
         robot_type=meta.robot_type,
         # Feed decoded frames straight to the video encoder instead of round-tripping
-        # them through a PNG file per frame (add_frame's default path): materialize
-        # already pays the real decode cost once in __getitems__ above, so writing each
-        # frame back to disk just to have ffmpeg read it straight back is pure waste.
-        # encoder_drop_on_full=False because this is an offline conversion, not a live
-        # capture loop -- there's no deadline to protect by dropping a frame, and a
-        # dropped frame here would silently shorten the video relative to the source.
+        # them through a PNG file per frame. encoder_drop_on_full=False: this is an
+        # offline conversion, a dropped frame would silently shorten the video.
         streaming_encoding=use_videos,
         encoder_drop_on_full=False,
     )

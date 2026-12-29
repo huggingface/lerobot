@@ -225,7 +225,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 default (256 for ``"lance"``).
             features (list[str], optional): Restrict which feature keys are actually fetched and
                 decoded, for storage formats that support it (currently ``"mcap"`` only). ``None``
-                (the default) returns every feature, matching today's behavior. Administrative
+                (the default) returns every feature. Administrative
                 columns (``timestamp``, ``frame_index``, ``episode_index``, ``index``,
                 ``task``/``task_index``) are always returned regardless of this list. A key left
                 out is never fetched or decoded at all, not just dropped afterward -- e.g.
@@ -319,13 +319,12 @@ class LeRobotDataset(torch.utils.data.Dataset):
             }
             if video_decoder_cache_size is not None:
                 reader_kwargs["video_decoder_cache_size"] = video_decoder_cache_size
-            if video_backend is not None:
-                if self.meta.storage_format != "mcap":
-                    raise ValueError(
-                        f"video_backend is only configurable for storage_format='mcap', got "
-                        f"{self.meta.storage_format!r} (the lance backend always decodes RGB video "
-                        "through torchcodec)."
-                    )
+            if video_backend is not None and self.meta.storage_format != "mcap":
+                raise ValueError(
+                    f"video_backend is only configurable for storage_format='mcap', got "
+                    f"{self.meta.storage_format!r} (the lance backend always decodes RGB video "
+                    "through torchcodec)."
+                )
             if self.meta.storage_format == "mcap":
                 reader_kwargs["video_backend"] = self._video_backend
             if features is not None:

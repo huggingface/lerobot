@@ -24,15 +24,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 
 pytest.importorskip("mcap")
 
 import av
-from mcap.writer import Writer
+from mcap.reader import make_reader
+from mcap.writer import CompressionType, IndexType, Writer
 from PIL import Image as PILImage
 
+from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.mcap_backend import (
     _GOP_FRAME_CACHE_CEILING_BYTES,
@@ -40,9 +43,16 @@ from lerobot.datasets.mcap_backend import (
     McapDatasetReader,
     _default_gop_frame_cache_bytes,
 )
-from lerobot.datasets.mcap_convert import ChannelSpec, convert_lerobot_dataset_to_mcap, ingest_mcap_episodes
+from lerobot.datasets.mcap_convert import (
+    ChannelSpec,
+    _materialize_via_writer,
+    convert_lerobot_dataset_to_mcap,
+    ingest_mcap_episodes,
+    materialize_mcap_dataset,
+)
 from lerobot.datasets.mcap_utils import (
     EPISODE_START_TIME_COLUMN,
+    McapRandomAccess,
     _recover_frames_by_position,
     _strip_sei_nal_units,
     build_gop_time_and_keyframe_index,
@@ -243,15 +253,38 @@ def test_missing_required_column_raises(dataset_roots):
         LeRobotDataset(REPO_ID, root=mcap_root)
 
 
-def test_missing_sync_index_column_raises(dataset_roots):
-    """A dataset missing one feature's mcap/{key}/log_time_ns column (the mcap
-    equivalent of lance's VIDEO_INDEX_COLUMNS) must fail with a clear, named error."""
-    _, mcap_root = dataset_roots
+def test_missing_sync_index_column_raises(gop_ingest_root):
+    """A dataset missing a GOP video channel's mcap/{key}/log_time_ns column (the mcap
+    equivalent of lance's VIDEO_INDEX_COLUMNS) must fail with a clear, named error --
+    unlike a tabular channel's (see test_missing_tabular_log_time_column_is_rebuilt),
+    a GOP channel's keyframe index can't be cheaply rebuilt at read time, so ingest
+    always persists it and its absence is never recoverable. Note that a plain
+    (non-GOP) video channel, like the ones convert_lerobot_dataset_to_mcap writes, is
+    just as lazily-rebuildable as a tabular channel -- only an actual GOP codec channel
+    exercises this path, hence this fixture over video_dataset_roots."""
+    dst_root, _ = gop_ingest_root
+    episodes_path = next((dst_root / "meta" / "episodes").rglob("*.parquet"))
+    _drop_column(episodes_path, log_time_column(GOP_VIDEO_KEY))
+
+    with pytest.raises(ValueError, match="sync-index column"):
+        LeRobotDataset("gop/mcap", root=dst_root)
+
+
+def test_missing_tabular_log_time_column_is_rebuilt(dataset_roots):
+    """A tabular channel's mcap/{key}/log_time_ns column being absent from
+    meta/episodes is not an error -- see _LazyChannelLogTimeNs in mcap_backend.py: the
+    reader rebuilds it lazily, per episode, from the raw .mcap file's own MessageIndex
+    records (no chunk decompression needed), and the dataset must still read back
+    bit-identical values."""
+    src_root, mcap_root = dataset_roots
     episodes_path = next((mcap_root / "meta" / "episodes").rglob("*.parquet"))
     _drop_column(episodes_path, log_time_column("action"))
 
-    with pytest.raises(ValueError, match="sync-index column"):
-        LeRobotDataset(REPO_ID, root=mcap_root)
+    upstream = LeRobotDataset(REPO_ID, root=src_root)
+    mcap_ds = LeRobotDataset(REPO_ID, root=mcap_root)
+    assert log_time_column("action") not in mcap_ds.meta.episodes.column_names
+    for idx in [0, len(upstream) // 2, len(upstream) - 1]:
+        assert_items_equal(mcap_ds[idx], upstream[idx])
 
 
 def test_missing_episode_file_raises(dataset_roots):
@@ -587,6 +620,55 @@ def test_ingest_gop_video_metadata(gop_ingest_root):
         assert kf_positions == expected
 
 
+def test_default_frame_cache_budget_is_split_between_workers_and_capped_by_ram(gop_ingest_root, monkeypatch):
+    """The default budget must keep every DataLoader worker's cache together within a
+    fraction of physical RAM, resolved inside each worker; an explicit budget is kept."""
+    import lerobot.datasets.mcap_backend as mcap_backend
+
+    dst_root, _ = gop_ingest_root
+    reader = LeRobotDataset("gop/mcap", root=dst_root).reader
+    ram = 8 << 30
+    monkeypatch.setattr(mcap_backend, "_physical_memory_bytes", lambda: ram)
+    reader._gop_frame_cache_requested = 20 << 30  # a working set far larger than RAM allows
+
+    for workers in (1, 4):
+        monkeypatch.setattr(mcap_backend, "_dataloader_num_workers", lambda workers=workers: workers)
+        reader._ensure_open()
+        expected = int(ram * mcap_backend._GOP_FRAME_CACHE_RAM_FRACTION) // workers
+        assert reader._gop_frame_cache.byte_budget == expected
+
+    # Unpickled in a worker: the cache is re-resolved there, not inherited.
+    clone = pickle.loads(pickle.dumps(reader))
+    assert clone._gop_frame_cache.byte_budget == 0
+    clone._ensure_open()
+    assert clone._gop_frame_cache.byte_budget == expected
+
+    reader._gop_frame_cache_explicit = True
+    reader._gop_frame_cache_workers = None
+    reader._ensure_open()
+    assert reader._gop_frame_cache.byte_budget == 20 << 30
+
+
+def test_pyav_cache_keeps_decoder_frames_and_serves_identical_pixels(gop_ingest_root):
+    """The pyav path caches decoded ``av.VideoFrame``s and converts to RGB only when a frame is
+    served; fresh decodes and cache hits must both match the source frames exactly."""
+    dst_root, ground_truth = gop_ingest_root
+    ds = LeRobotDataset("gop/mcap", root=dst_root, return_uint8=True, video_backend="pyav")
+    start = int(ds.meta.episodes[0]["dataset_from_index"])
+    target = GOP_SIZE - 1  # decoding it decodes (and caches) the whole first GOP
+    for _ in range(2):  # fresh decode, then cache hit
+        np.testing.assert_array_equal(
+            ds[start + target][GOP_VIDEO_KEY].numpy(), np.transpose(ground_truth[0][target], (2, 0, 1))
+        )
+    cached = list(ds.reader._gop_frame_cache._items.values())
+    assert len(cached) == GOP_SIZE
+    assert all(isinstance(frame, av.VideoFrame) for frame, _nbytes in cached)
+    # Served from the cache without a decode: a frame decoded earlier in the same window.
+    np.testing.assert_array_equal(
+        ds[start + 1][GOP_VIDEO_KEY].numpy(), np.transpose(ground_truth[0][1], (2, 0, 1))
+    )
+
+
 def test_ingest_gop_video_random_access_correctness(gop_ingest_root):
     """Decoded frames at scattered/shuffled indices -- not just sequential ones -- must
     exactly match what a plain, from-scratch decode of the same packets produces."""
@@ -791,9 +873,23 @@ def test_ingest_tabular_codec_values(tabular_codec_ingest_root):
         start = int(ds.meta.episodes[ep_idx]["dataset_from_index"])
         for local_idx, expected in enumerate(values):
             item = ds[start + local_idx]
-            np.testing.assert_allclose(
-                item[TABULAR_CODEC_KEY].numpy(), np.array(expected, dtype=np.float32)
-            )
+            np.testing.assert_allclose(item[TABULAR_CODEC_KEY].numpy(), np.array(expected, dtype=np.float32))
+
+
+def test_tabular_codec_dataset_pickles_and_spawn_workers_read(tabular_codec_ingest_root):
+    """mcap_protobuf decoders are closures: the reader must drop and rebuild them across
+    pickling, or a DataLoader with workers fails under the "spawn" start method."""
+    dst_root, ground_truth = tabular_codec_ingest_root
+    ds = LeRobotDataset("tabular-codec/mcap", root=dst_root)
+    _ = ds[0]
+    restored = pickle.loads(pickle.dumps(ds))
+    np.testing.assert_array_equal(restored[1][TABULAR_CODEC_KEY].numpy(), ds[1][TABULAR_CODEC_KEY].numpy())
+
+    loader = torch.utils.data.DataLoader(ds, batch_size=4, num_workers=1, multiprocessing_context="spawn")
+    batch = next(iter(loader))
+    np.testing.assert_allclose(
+        batch[TABULAR_CODEC_KEY][0].numpy(), np.array(ground_truth[0][0], dtype=np.float32)
+    )
 
 
 def test_ingest_tabular_codec_repeated_field(tmp_path):
@@ -831,7 +927,9 @@ def test_ingest_tabular_codec_repeated_field(tmp_path):
     with open(path, "wb") as f:
         writer = Writer(f)
         writer.start()
-        schema_id = writer.register_schema(name="lerobot_test.ArmState", encoding="protobuf", data=schema_data)
+        schema_id = writer.register_schema(
+            name="lerobot_test.ArmState", encoding="protobuf", data=schema_data
+        )
         channel_id = writer.register_channel(topic=topic, message_encoding="protobuf", schema_id=schema_id)
         for i, position in enumerate(values):
             t_ns = round(i / fps * 1e9) + 1_000_000_000
@@ -844,8 +942,13 @@ def test_ingest_tabular_codec_repeated_field(tmp_path):
         mcap_paths=[path],
         channels=[
             ChannelSpec(
-                key=key, topic=topic, kind="tabular", dtype="float32", shape=(6,),
-                codec="protobuf", field_paths=["position"],
+                key=key,
+                topic=topic,
+                kind="tabular",
+                dtype="float32",
+                shape=(6,),
+                codec="protobuf",
+                field_paths=["position"],
             )
         ],
         dst_root=dst_root,
@@ -1036,23 +1139,12 @@ def test_ingest_gop_video_with_leading_parameter_set_only_messages(tmp_path):
         np.testing.assert_array_equal(actual, expected)
 
 
-# ── B-frame GOP streams: decoder-side reordering, not just independent packets ────────
+# ── B-frame GOP streams ──────────────────────────────────────────────────────────────
 #
-# Real streams (e.g. Labelbox/robotics-datasets' HEVC channels) use B-frames: decode
-# order (== message/log_time order, confirmed on real data) no longer matches
-# presentation order. Feeding packets one at a time to a bare CodecContext -- correct
-# for the no-B-frame fixtures above -- silently drops frames and misorders the rest
-# (confirmed empirically while designing this fix). McapDatasetReader instead mux-decodes
-# such channels through a real throwaway container (_decode_messages_muxed).
-#
-# Ingest-time policy update: B-frame GOPs are now rejected outright at
-# ingest_mcap_episodes (see test_ingest_rejects_bframe_video below) -- a B-frame GOP
-# can force decoding a whole episode to serve one frame, so a dataset is never allowed
-# to carry one. The mux-decode machinery below stays in use for every OTHER GOP
-# channel (B-frame-free ones still mux-decode, just over a narrower range -- see
-# _decode_messages_muxed's docstring), and the B-frame encoder fixture below is kept
-# because test_mux_and_decode_by_position_survives_dts_loss_at_flush_tail still needs
-# real B-frame bytes to exercise the pts/dts-recovery edge case it checks.
+# ingest_mcap_episodes rejects B-frame streams (test_ingest_rejects_bframe_video). The
+# B-frame encoder fixture is also used by
+# test_mux_and_decode_by_position_survives_dts_loss_at_flush_tail, which needs real
+# reordered frames to exercise the pts/dts-recovery edge case.
 
 BFRAME_FPS = 20
 BFRAME_GOP_SIZE = 12
@@ -1338,3 +1430,231 @@ def test_ingest_gop_video_with_oversized_sei_on_every_message(tmp_path):
         actual = ds[local_idx][GOP_VIDEO_KEY].numpy()
         expected = np.transpose(frames[local_idx], (2, 0, 1))
         np.testing.assert_array_equal(actual, expected)
+
+
+# --- McapRandomAccess: MessageIndex/offset-based fetch vs. iter_messages ---------------
+
+RA_TOPICS = ["/a", "/b", "/cam"]
+
+
+def _write_random_access_mcap(path: Path, compression, index_types, chunk_size: int = 2048) -> None:
+    """Three interleaved channels at different rates and payload sizes, small chunks (so
+    messages span many chunks), and one duplicated timestamp on "/a" (two distinct
+    payloads at the same log_time) to pin down tie handling."""
+    rng = np.random.default_rng(0)
+    with open(path, "wb") as f:
+        writer = Writer(f, chunk_size=chunk_size, compression=compression, index_types=index_types)
+        writer.start()
+        ids = {
+            topic: writer.register_channel(topic=topic, message_encoding="raw", schema_id=0)
+            for topic in RA_TOPICS
+        }
+        for i in range(200):
+            t = 1_000_000_000 + i * 10_000_000
+            writer.add_message(ids["/a"], log_time=t, data=b"a%d" % i, publish_time=t)
+            if i == 50:
+                writer.add_message(ids["/a"], log_time=t, data=b"a50-dup", publish_time=t)
+            if i % 3 == 0:
+                writer.add_message(ids["/b"], log_time=t + 1, data=b"b%d" % i, publish_time=t + 1)
+            if i % 2 == 0:
+                writer.add_message(ids["/cam"], log_time=t + 2, data=rng.bytes(300), publish_time=t + 2)
+        writer.finish()
+
+
+def _iter_messages_reference(path: Path, topics: list[str]) -> list[tuple[str, int, bytes]]:
+    with open(path, "rb") as f:
+        return [
+            (channel.topic, message.log_time, message.data)
+            for _s, channel, message in make_reader(f).iter_messages(topics=topics, log_time_order=True)
+        ]
+
+
+@pytest.mark.parametrize(
+    "compression",
+    [CompressionType.ZSTD, CompressionType.LZ4, CompressionType.NONE],
+    ids=["zstd", "lz4", "none"],
+)
+@pytest.mark.parametrize("index_types", [IndexType.ALL, IndexType.NONE], ids=["indexed", "unindexed"])
+def test_random_access_matches_iter_messages(tmp_path, compression, index_types):
+    """Every McapRandomAccess entry point must return exactly what iter_messages would --
+    via MessageIndex offsets when the file has them, via its iter_messages fallback when
+    it doesn't -- for every chunk compression the mcap spec defines."""
+    path = tmp_path / "ra.mcap"
+    _write_random_access_mcap(path, compression, index_types)
+    ref = _iter_messages_reference(path, RA_TOPICS)
+    ref_by_topic = {topic: [(t, d) for tp, t, d in ref if tp == topic] for topic in RA_TOPICS}
+    access = McapRandomAccess(chunk_cache_bytes=4096)  # small: exercise eviction too
+
+    for topic in RA_TOPICS:
+        times = access.log_times(path, topic)
+        if index_types == IndexType.NONE:
+            assert times is None
+        else:
+            np.testing.assert_array_equal(times, [t for t, _d in ref_by_topic[topic]])
+        assert access.first_message(path, topic) == ref_by_topic[topic][0][1]
+
+    # Range fetch, multi-topic, over windows that start/end mid-chunk and between messages.
+    for lo, hi in [(0, 2**62), (1_200_000_000, 1_500_000_001), (1_500_000_001, 1_500_000_001)]:
+        got = access.fetch_range(path, RA_TOPICS, lo, hi)
+        for topic in RA_TOPICS:
+            assert got[topic] == [(t, d) for t, d in ref_by_topic[topic] if lo <= t <= hi]
+
+    # Point fetch, scattered, including a timestamp with no message and the duplicated
+    # one (last in iter_messages order wins, like a dict filled from that scan).
+    rng = np.random.default_rng(1)
+    for _ in range(5):
+        wanted = {
+            topic: set(rng.choice([t for t, _d in ref_by_topic[topic]], size=7).tolist()) | {123}
+            for topic in RA_TOPICS
+        }
+        wanted["/a"].add(1_000_000_000 + 50 * 10_000_000)
+        got = access.fetch_at(path, wanted)
+        for topic in RA_TOPICS:
+            expected: dict[int, bytes] = {}
+            for t, d in ref_by_topic[topic]:
+                if t in wanted[topic]:
+                    expected[t] = d
+            assert got[topic] == expected
+    assert got["/a"][1_000_000_000 + 50 * 10_000_000] == b"a50-dup"
+
+
+def test_random_access_pickles_empty_and_reopens(tmp_path):
+    """A pickled McapRandomAccess (as shipped to each DataLoader worker) must carry its
+    limits but no open handles or cached data, and work normally afterward."""
+    path = tmp_path / "ra.mcap"
+    _write_random_access_mcap(path, CompressionType.ZSTD, IndexType.ALL)
+    access = McapRandomAccess(max_open_files=3, max_indexed_files=5, chunk_cache_bytes=12345)
+    expected = access.fetch_range(path, ["/a"], 0, 2**62)
+    clone = pickle.loads(pickle.dumps(access))
+    assert (clone.max_open_files, clone.max_indexed_files, clone.chunk_cache_bytes) == (3, 5, 12345)
+    assert not clone._handles and not clone._files and not clone._chunks
+    assert clone.fetch_range(path, ["/a"], 0, 2**62) == expected
+    access.close()
+    assert access.fetch_range(path, ["/a"], 0, 2**62) == expected  # reopens lazily after close()
+
+
+def test_random_access_rejects_index_pointing_at_wrong_message(tmp_path):
+    """If a MessageIndex entry and the Message record it points at disagree on log_time
+    (a corrupt or hand-edited file), the fetch must raise rather than silently serve
+    another message's bytes."""
+    path = tmp_path / "ra.mcap"
+    _write_random_access_mcap(path, CompressionType.ZSTD, IndexType.ALL)
+    access = McapRandomAccess()
+    table = access._locked_table(path, "/a")
+    table.offset[[0, 1]] = table.offset[[1, 0]]  # swap two messages' offsets in place
+    with pytest.raises(ValueError, match="disagrees with its Message record"):
+        access.fetch_range(path, ["/a"], int(table.log_time[0]), int(table.log_time[0]))
+
+
+def test_ingest_and_read_unindexed_source(tmp_path):
+    """A raw recording written without message indexes must still ingest and read back
+    correctly: ingest persists the tabular log_time_ns column (no cheap way to rebuild
+    it), and every read goes through McapRandomAccess's iter_messages fallback."""
+    raw = tmp_path / "raw" / "ep0.mcap"
+    raw.parent.mkdir()
+    values = np.arange(60, dtype=np.float32)
+    with open(raw, "wb") as f:
+        writer = Writer(f, chunk_size=256, index_types=IndexType.NONE)
+        writer.start()
+        cid = writer.register_channel(topic="/x", message_encoding="raw", schema_id=0)
+        for i, v in enumerate(values):
+            t = 1_000_000_000 + round(i / 30 * 1e9)
+            writer.add_message(
+                cid, log_time=t, data=np.array([v], dtype=np.float32).tobytes(), publish_time=t
+            )
+        writer.finish()
+
+    dst = tmp_path / "ds"
+    ingest_mcap_episodes(
+        mcap_paths=[raw],
+        channels=[
+            ChannelSpec(key="observation.state", topic="/x", kind="tabular", dtype="float32", shape=(1,))
+        ],
+        dst_root=dst,
+        fps=30,
+        tasks="t",
+    )
+    ds = LeRobotDataset("unindexed/mcap", root=dst)
+    assert log_time_column("observation.state") in ds.meta.episodes.column_names
+    for idx in [0, 17, len(ds) - 1]:
+        assert ds[idx]["observation.state"].item() == values[idx]
+
+
+# --- materialize_mcap_dataset: direct parquet/mp4 writer ---
+
+
+def _materialized_tables(root: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(data rows, episode metadata rows without stats) of a default-format dataset."""
+    data = pd.concat(
+        [pd.read_parquet(p) for p in sorted((root / "data").rglob("*.parquet"))], ignore_index=True
+    )
+    episodes = pd.concat(
+        [pd.read_parquet(p) for p in sorted((root / "meta" / "episodes").rglob("*.parquet"))],
+        ignore_index=True,
+    )
+    return data, episodes[[c for c in episodes.columns if not c.startswith("stats/")]]
+
+
+@pytest.mark.parametrize(
+    "fixture_name", ["video_dataset_roots", "gop_ingest_root", "tabular_codec_ingest_root"]
+)
+def test_materialize_matches_writer_path(fixture_name, request, tmp_path):
+    """The direct writer must produce the same dataset as going through add_frame /
+    save_episode: identical data, episode metadata, tabular stats and video info, and
+    videos that decode to the same frames up to lossy-encoding noise."""
+    mcap_root = request.getfixturevalue(fixture_name)
+    mcap_root = mcap_root[1] if fixture_name == "video_dataset_roots" else mcap_root[0]
+    tolerance_s = 1e-4 if fixture_name != "tabular_codec_ingest_root" else 0.05
+    direct = materialize_mcap_dataset(mcap_root, tmp_path / "direct", tolerance_s=tolerance_s)
+    reference = _materialize_via_writer(
+        mcap_root, tmp_path / "writer", "materialized/mcap", True, 256, tolerance_s
+    )
+
+    direct_data, direct_eps = _materialized_tables(direct.root)
+    ref_data, ref_eps = _materialized_tables(reference.root)
+    pd.testing.assert_frame_equal(direct_data, ref_data)
+    pd.testing.assert_frame_equal(direct_eps, ref_eps, check_exact=False, rtol=1e-6)
+
+    assert direct.meta.info.features == reference.meta.info.features
+    for key, stats in reference.meta.stats.items():
+        assert direct.meta.stats[key].keys() == stats.keys(), key
+        if key not in reference.meta.video_keys:  # video stats are frame-sampled estimates
+            for name, value in stats.items():
+                np.testing.assert_allclose(
+                    direct.meta.stats[key][name], value, rtol=1e-6, err_msg=f"{key}/{name}"
+                )
+
+    # Both paths encode lossily: the direct one must be at least as close to the source frames.
+    source = LeRobotDataset("materialized/mcap", root=mcap_root, tolerance_s=tolerance_s)
+    for key in reference.meta.video_keys:
+        direct_err, ref_err = [], []
+        for idx in range(len(reference)):
+            expected = source[idx][key]
+            assert direct[idx][key].shape == expected.shape
+            direct_err.append((direct[idx][key] - expected).abs().mean().item())
+            ref_err.append((reference[idx][key] - expected).abs().mean().item())
+        assert np.mean(direct_err) <= np.mean(ref_err) * 1.05 + 1e-3, (
+            key,
+            np.mean(direct_err),
+            np.mean(ref_err),
+        )
+
+
+def test_materialize_workers_and_file_rollover_give_same_frames(gop_ingest_root, tmp_path, monkeypatch):
+    """Converting episodes in worker processes, and splitting data/video files at a tiny
+    size limit (one file per episode), must not change any item."""
+    mcap_root, _ = gop_ingest_root
+    baseline = materialize_mcap_dataset(mcap_root, tmp_path / "baseline")
+
+    original_create = LeRobotDatasetMetadata.create
+
+    def create_with_tiny_files(*args, **kwargs):
+        return original_create(*args, **kwargs, data_files_size_in_mb=1e-6, video_files_size_in_mb=1e-6)
+
+    monkeypatch.setattr(LeRobotDatasetMetadata, "create", create_with_tiny_files)
+    split = materialize_mcap_dataset(mcap_root, tmp_path / "split", num_workers=2)
+
+    assert len(list((split.root / "videos").rglob("*.mp4"))) == len(GOP_EPISODE_FRAMES)
+    assert len(list((split.root / "data").rglob("*.parquet"))) == len(GOP_EPISODE_FRAMES)
+    for idx in range(len(baseline)):
+        assert_items_equal(split[idx], baseline[idx])
