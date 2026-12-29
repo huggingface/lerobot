@@ -88,7 +88,7 @@ def map_stats(
         if key not in stats:
             continue
         values = {
-            name: torch.as_tensor(np.atleast_1d(np.asarray(value, dtype=np.float64)))
+            name: torch.as_tensor(value, dtype=torch.float64)
             for name, value in stats[key].items()
             if name != "count"
         }
@@ -262,7 +262,7 @@ class ConcatVectorsTransformStep(DatasetTransformStep):
         part_stats = [stats.pop(key) for key in self.keys if key in stats]
         if not missing:
             merged = {
-                name: np.concatenate([np.atleast_1d(part[name]) for part in part_stats], axis=-1)
+                name: np.concatenate([part[name] for part in part_stats], axis=-1)
                 for name in part_stats[0]
                 if name != "count" and all(name in part for part in part_stats)
             }
