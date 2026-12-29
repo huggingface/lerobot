@@ -265,6 +265,24 @@ def test_episode_limit_is_found_through_wrappers(monkeypatch):
         env.close()
 
 
+@pytest.mark.parametrize("horizons", [(2, 5), (5, 2)])
+def test_each_environment_exposes_its_own_episode_limit(monkeypatch, horizons):
+    def env_fns(task, n_envs, **kwargs):
+        return {task: {0: [lambda h=h: gym.wrappers.TimeLimit(_Reach(), h) for h in horizons]}}
+
+    _register_integration(monkeypatch, "mixed_horizons", env_fns)
+    env = LocalVectorEnv(SimSettings(type="mixed_horizons", task="reach"), num_envs=2)
+    try:
+        assert env.call("_max_episode_steps") == horizons
+        assert env.descriptor.max_episode_steps == max(horizons)
+        env.reset(seed=[0, 1])
+        for step in range(max(horizons)):
+            _, _, _, truncated, _ = env.step(np.zeros((2, 2), np.float32))
+            assert truncated.tolist() == [step + 1 >= limit for limit in horizons]
+    finally:
+        env.close()
+
+
 class _CrashingEnv(ToyEnv):
     def reset(self, seed=None):
         os._exit(3)

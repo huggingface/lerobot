@@ -384,3 +384,79 @@ def test_eval_policy_recording_across_batches(tmp_path: Path, n_envs, n_episodes
         assert dataset.meta.total_frames == expected * 3
     if n_envs > 1:
         assert len(list(recording_dir.iterdir())) == len(expected_per_env)
+
+
+class _MixedHorizonEnv(DummyCountingEnv):
+    """Never reports done; later transitions poison an already completed episode's metrics."""
+
+    def __init__(self, horizon, cap, terminal_success=False):
+        super().__init__(max_steps=horizon)
+        self.limit = min(horizon, cap) if cap is not None else horizon
+        self.terminal_success = terminal_success
+
+    def step(self, action):
+        observation, _, _, _, _ = super().step(action)
+        past_limit = self.step_count > self.limit
+        reward = 1000.0 if past_limit else float(self.step_count)
+        success = past_limit or (self.terminal_success and self.step_count == self.limit)
+        return observation, reward, False, False, {"is_success": success}
+
+
+@pytest.mark.parametrize("horizons", [(2, 5), (5, 2)])
+@pytest.mark.parametrize("cap", [None, 3])
+def test_rollout_mixed_horizons_end_recordings_independently(tmp_path, horizons, cap):
+    env = gym.vector.SyncVectorEnv([lambda h=h: _MixedHorizonEnv(h, cap) for h in horizons])
+    pipeline = PolicyProcessorPipeline([])
+    try:
+        result = rollout(
+            env,
+            make_dummy_policy(),
+            env_preprocessor=pipeline,
+            env_postprocessor=pipeline,
+            preprocessor=pipeline,
+            postprocessor=_action_postprocessor(),
+            seeds=[0, 1],
+            max_episode_steps=cap,
+            recording_dir=tmp_path / "recordings",
+            env_features=_make_dummy_env_features(),
+        )
+    finally:
+        env.close()
+
+    limits = [min(h, cap) if cap is not None else h for h in horizons]
+    assert result[ACTION].shape[1] == max(limits)
+    for index, limit in enumerate(limits):
+        assert result["done"][index].tolist() == [i + 1 >= limit for i in range(max(limits))]
+        root = tmp_path / "recordings" / f"env_{index}"
+        assert load_info(root).total_episodes == 1
+        dataset = LeRobotDataset(repo_id=f"eval_recording_env_{index}", root=root)
+        assert len(dataset) == limit
+        assert [bool(dataset[i]["next.done"].item()) for i in range(limit)] == [False] * (limit - 1) + [True]
+
+
+@pytest.mark.parametrize("horizons", [(2, 5), (5, 2)])
+@pytest.mark.parametrize("cap", [None, 3])
+@pytest.mark.parametrize("terminal_success", [False, True])
+def test_eval_policy_mixed_horizons_exclude_post_done_metrics(horizons, cap, terminal_success):
+    env = gym.vector.SyncVectorEnv([lambda h=h: _MixedHorizonEnv(h, cap, terminal_success) for h in horizons])
+    pipeline = PolicyProcessorPipeline([])
+    try:
+        info = eval_policy(
+            env,
+            make_dummy_policy(),
+            env_preprocessor=pipeline,
+            env_postprocessor=pipeline,
+            preprocessor=pipeline,
+            postprocessor=_action_postprocessor(),
+            n_episodes=2,
+            max_episode_steps=cap,
+        )
+    finally:
+        env.close()
+
+    limits = [min(h, cap) if cap is not None else h for h in horizons]
+    for episode, limit in zip(info["per_episode"], limits, strict=True):
+        assert episode["sum_reward"] == limit * (limit + 1) / 2
+        assert episode["max_reward"] == limit
+        assert bool(episode["success"]) == terminal_success
+    assert info["aggregated"]["pc_success"] == (100.0 if terminal_success else 0.0)
