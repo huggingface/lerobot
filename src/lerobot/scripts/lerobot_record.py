@@ -107,6 +107,7 @@ from lerobot.datasets import (
     create_initial_features,
     safe_stop_image_writer,
 )
+from lerobot.datasets.robot_settings import settings_text
 from lerobot.processor import (
     KeyboardToBaseActionProcessorStep,
     RobotAction,
@@ -474,6 +475,13 @@ def record(
             teleop.connect()
         robot.connect()
 
+        writer = dataset.writer
+        if cfg.resume and writer is not None and not writer.accepts_robot_settings:
+            logging.warning(
+                "Not recording robot settings: this dataset has no "
+                "robot_settings column. Start a new dataset to record them."
+            )
+
         reserved_keys = {
             key
             for step in teleop_action_processor.get_steps(KeyboardToBaseActionProcessorStep)
@@ -491,6 +499,9 @@ def record(
             while recorded_episodes < cfg.dataset.num_episodes and not events["stop_recording"]:
                 episode_index = dataset.num_episodes
                 start_episode(robot)
+                episode_settings = (
+                    settings_text(robot) if writer is not None and writer.accepts_robot_settings else None
+                )
                 log_say(f"Recording episode {episode_index}", cfg.play_sounds)
                 record_loop(
                     robot=robot,
@@ -540,7 +551,7 @@ def record(
                     timer.restart()
                     continue
 
-                dataset.save_episode()
+                dataset.save_episode(robot_settings=episode_settings)
                 recorded_episodes += 1
                 # Close the window on the episode just saved.  The digest is emitted on
                 # the next episode's first tick, so the reset phase, `save_episode` and

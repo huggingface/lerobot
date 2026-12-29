@@ -86,6 +86,35 @@ A core v3 principle is **decoupling storage from the user API**: data is stored 
 - **`videos/`**: **MP4** shards per camera; each file typically contains **many episodes**.
 - **`scores/`** (optional): named Parquet files of per-frame scores, such as reward-model predictions, stored without modifying `data/`. See [Dataset scores](#dataset-scores).
 
+### Robot settings
+
+Two episodes from the same arm can have different joint zeros or servo gains. At the start of each recording attempt, `lerobot-record` asks supported robots for their settings. It saves one JSON string per accepted episode in the optional `robot_settings` column of `meta/episodes/`. Changes during an episode are outside this snapshot.
+
+Training skips this column. To inspect a downloaded dataset, pass its local root to `read_robot_settings`. The helper returns the JSON strings in episode order, or `None` if the column is absent.
+
+```python
+import json
+from pathlib import Path
+
+from lerobot.datasets import read_robot_settings
+
+rows = read_robot_settings(Path("path/to/downloaded/dataset"))
+if rows is not None:
+    for episode_index, row in enumerate(rows):
+        settings = json.loads(row)
+        if "error" in settings:
+            print(episode_index, "Unknown settings", settings["error"])
+            continue
+        for name, motor in settings["motors"].items():
+            offset = motor.get("calibration", {}).get("homing_offset")
+            gain = motor.get("registers", {}).get("p_coefficient")
+            print(episode_index, settings["robot_id"], name, motor.get("norm_mode"), offset, gain)
+```
+
+The SO-100 and SO-101 followers report a position convention for each motor. The five arm joints use `degrees` or `range_m100_100` (−100 to 100). The gripper uses `range_0_100` (0 to 100) in both modes. These conventions describe the follower. A custom action processor can change the coordinates stored in `action`.
+
+If a register read fails, the snapshot omits that register. Treat missing values as unknown, even if the robot ID matches a previous episode. Resuming a dataset without the column keeps its original format. Start a new dataset to record settings.
+
 ## Load a dataset for training
 
 `LeRobotDataset` returns Python dictionaries of PyTorch tensors and integrates with `torch.utils.data.DataLoader`. This example uses the first episode of `lerobot/pusht`, which has `observation.state`, `action`, and `observation.image` features. Feature names depend on the dataset; check `dataset.meta.features` when adapting the example to another dataset.

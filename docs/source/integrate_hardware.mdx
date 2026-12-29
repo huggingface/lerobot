@@ -349,6 +349,18 @@ Remote rollout checks this driver capability automatically; no additional hold-m
 
 These declarations reflect the driver command contract, not physical validation of every embodiment or controller configuration. The generic `Robot` default remains false. Capability checks do not establish checkpoint compatibility, controller tuning, load support or hardware health.
 
+## Record the robot's settings
+
+To record [robot settings](./lerobot-dataset-v3#robot-settings), implement `read_settings()` on your `Robot` subclass. The recorder calls it once before the episode control loop. The default implementation returns `None` and leaves the dataset format unchanged.
+
+Return a JSON-compatible dictionary with the following fields.
+
+- `robot_type` identifies the implementation. The SO-100 and SO-101 followers both use `so_follower`.
+- `robot_id` is the configured ID that names the calibration file.
+- `motors` maps each motor name to its `model`, position convention (`norm_mode`), `calibration` and available `registers`. Use raw register values for settings such as acceleration and servo gains.
+
+Omit live measurements, goal commands and the torque switch. A failed read must never reuse a previous episode's values.
+
 ## Adding a Teleoperator
 
 For implementing teleoperation devices, we also provide a [`Teleoperator`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/teleoperators/teleoperator.py) base class. This class is very similar to the `Robot` base class and also doesn't assume anything on form factor.

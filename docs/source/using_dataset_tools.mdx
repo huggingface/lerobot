@@ -147,6 +147,8 @@ lerobot-edit-dataset \
 
 There are no constraints on the split names, they can be determined by the user. Resulting datasets are saved under the repo id with the split name appended, e.g. `lerobot/pusht_train`, `lerobot/pusht_task1`, `lerobot/pusht_task2`.
 
+Delete and split copy the per-episode `robot_settings` column.
+
 #### Merge Datasets
 
 Combine multiple datasets into a single dataset.
@@ -158,6 +160,10 @@ lerobot-edit-dataset \
     --operation.type merge \
     --operation.repo_ids "['lerobot/pusht_train', 'lerobot/pusht_val']"
 ```
+
+Merge preserves each episode's [robot settings](./lerobot-dataset-v3#robot-settings) when every source dataset has the column. If only some sources have it, merge drops the column and logs a warning.
+
+Feature edits and image-to-video conversion copy the column from their single source. In-place edits (modify tasks, recompute stats, re-encode videos) leave it as it stands.
 
 #### Remove Features
 

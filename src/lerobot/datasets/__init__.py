@@ -75,6 +75,9 @@ from .multi_dataset import MultiLeRobotDataset
 from .pipeline_features import aggregate_pipeline_dataset_features, create_initial_features
 from .pyav_utils import check_video_encoder_parameters_pyav, detect_available_encoders_pyav
 from .recipe import TrainingRecipe, render_message_turns, resolve_recipe_override
+
+# The recorder imports its internal settings_text helper from .robot_settings.
+from .robot_settings import read_robot_settings
 from .sampler import EpisodeAwareSampler, compute_sampler_state
 from .scores import (
     ScoreWriter,
@@ -194,6 +197,7 @@ __all__ = [
     "modify_tasks",
     "published_sidecar_url",
     "push_scores_to_hub",
+    "read_robot_settings",
     "recompute_stats",
     "reencode_dataset",
     "reencode_video",
