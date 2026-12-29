@@ -212,6 +212,7 @@ class UnitreeG1(Robot):
         self._controller_thread: threading.Thread | None = None
         self._controller_action_lock = threading.Lock()
         self.controller_input = default_remote_input()
+        self._remote_input_times = dict.fromkeys(REMOTE_KEYS, time.monotonic())
         self.controller_output: RobotAction = {}
         self._ease_in_from: dict[str, float] | None = None
         self._ease_in_start: float | None = None
@@ -355,6 +356,13 @@ class UnitreeG1(Robot):
                 # Read controller input snapshot
                 with self._controller_action_lock:
                     controller_input = dict(self.controller_input)
+                    remote_times = dict(self._remote_input_times)
+                # The sticks are velocities: once the caller stops sending one (saving an episode,
+                # shutting down, hung), center it instead of walking on with its last value.
+                oldest = time.monotonic() - self.config.input_timeout_s
+                for key, released in default_remote_input().items():
+                    if remote_times[key] < oldest:
+                        controller_input[key] = released
 
                 # Run controller step and publish it as one turn of control, so a reset sweep
                 # cannot interleave its own targets with this tick's.
@@ -624,6 +632,8 @@ class UnitreeG1(Robot):
             for key, value in action.items():
                 if isinstance(key, str) and value is not None:
                     self.controller_input[key] = value
+                    if key in REMOTE_KEYS:
+                        self._remote_input_times[key] = time.monotonic()
 
     @property
     def is_calibrated(self) -> bool:
