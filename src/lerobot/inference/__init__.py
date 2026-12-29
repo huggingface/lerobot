@@ -48,6 +48,7 @@ from .policy_runner import PolicyRunner
 from .prediction import ChunkPrediction, chunk_inference_context, predict_chunk
 from .rtc import RTCInferenceEngine, supports_rtc_inference, validate_local_chunk_policy
 from .sync import SyncInferenceEngine
+from .unified_cache import TextRequest, UnifiedCachePolicy, UnifiedCacheStats
 
 __all__ = [
     "DEFAULT_MAX_TEXT_INPUT_CHARS",
@@ -77,6 +78,13 @@ __all__ = [
     "RemoteInferenceConfig",
     "SyncInferenceConfig",
     "SyncInferenceEngine",
+    # Unified KV cache: the wrapper, a text request and what the schedule reports. Driving the
+    # schedule yourself needs `UnifiedCacheWorker`, and supporting a policy needs
+    # `UnifiedCacheAdapter`, `check_adapter`, `make_unified_cache_adapter` and
+    # `register_unified_cache_adapter`; import those from `lerobot.inference.unified_cache`.
+    "TextRequest",
+    "UnifiedCachePolicy",
+    "UnifiedCacheStats",
     "chunk_inference_context",
     "chunk_settings",
     "commit_action",
