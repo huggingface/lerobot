@@ -35,6 +35,7 @@ import re
 import shutil
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -43,6 +44,7 @@ import huggingface_hub
 
 from lerobot.streaming import LocationKind, StorageLocation, hf_dataset_uri
 from lerobot.utils.constants import HF_LEROBOT_HOME
+from lerobot.utils.errors import is_hub_rate_limit, translate_hub_rate_limit
 from lerobot.utils.import_utils import _lancedb_available, require_package
 
 if TYPE_CHECKING or _lancedb_available:
@@ -310,11 +312,19 @@ def _connect(
     return lancedb.connect(db_uri, **({"storage_options": options} if options else {}))
 
 
+def _translate_lance_hub_rate_limit(repo_id: str | None, db_uri: str) -> AbstractContextManager[None]:
+    """Use the repository or bucket named by the root when no repo ID is provided."""
+    return translate_hub_rate_limit(repo_id or StorageLocation.parse(db_uri).repo_id, db_uri)
+
+
 def _open_meta_table(db):
     """Open ``meta.lance``, raising ``FileNotFoundError`` when missing."""
     try:
         return db.open_table(META_TABLE)
     except Exception as error:
+        # A rate-limited or otherwise transient Hub read is not a missing meta table.
+        if is_hub_rate_limit(error):
+            raise
         raise FileNotFoundError(
             f"Dataset has no '{META_TABLE}' table. Re-convert it with a converter that "
             "ingests meta/, or create the table in place from an existing meta/ copy."
@@ -434,24 +444,27 @@ def resolve_lance_root(
     """Resolve a Lance dataset to its connect URI and the local root holding ``meta/``"""
     db_uri = resolve_lance_uri(repo_id, root)
     if root is not None and is_remote_uri(root):
-        if StorageLocation.parse(db_uri).kind in (LocationKind.HF_DATASET, LocationKind.HF_OTHER):
-            local_root = _remote_cache_root(db_uri, storage_options, revision)
+        with _translate_lance_hub_rate_limit(repo_id, db_uri):
+            if StorageLocation.parse(db_uri).kind in (LocationKind.HF_DATASET, LocationKind.HF_OTHER):
+                local_root = _remote_cache_root(db_uri, storage_options, revision)
+                if force_cache_sync:
+                    shutil.rmtree(local_root / "meta", ignore_errors=True)
+                if not (local_root / "meta").exists():
+                    _materialize_meta(_connect(db_uri, storage_options, revision, token), local_root)
+                return db_uri, local_root
+
+            # Mutable remote object stores (s3://, gs://, hf://buckets/..., file://):
+            # probe meta.lance's version once and reuse the open handle if materialization is needed.
+            db = _connect(db_uri, storage_options, revision, token)
+            table = _open_meta_table(db)
+            local_root = _remote_cache_root(
+                db_uri, storage_options, revision, meta_version=int(table.version)
+            )
             if force_cache_sync:
                 shutil.rmtree(local_root / "meta", ignore_errors=True)
             if not (local_root / "meta").exists():
-                _materialize_meta(_connect(db_uri, storage_options, revision, token), local_root)
+                _materialize_meta(db, local_root, table=table)
             return db_uri, local_root
-
-        # Mutable remote object stores (s3://, gs://, hf://buckets/..., file://):
-        # probe meta.lance's version once and reuse the open handle if materialization is needed.
-        db = _connect(db_uri, storage_options, revision, token)
-        table = _open_meta_table(db)
-        local_root = _remote_cache_root(db_uri, storage_options, revision, meta_version=int(table.version))
-        if force_cache_sync:
-            shutil.rmtree(local_root / "meta", ignore_errors=True)
-        if not (local_root / "meta").exists():
-            _materialize_meta(db, local_root, table=table)
-        return db_uri, local_root
     if root is not None:
         return db_uri, Path(root)
     if repo_id is not None:
