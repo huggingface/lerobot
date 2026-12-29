@@ -360,3 +360,193 @@ def test_commands_queued_behind_a_failed_reset_do_not_reenter_policy(worker, mon
         assert_error(future.result(2), ErrorCode.EXECUTION)
     assert resets == [True]
     assert worker.session_id == session
+
+
+@pytest.mark.parametrize("operation", ["reset", "invalidate"])
+def test_stale_inference_after_queued_invalidation_neither_blocks_nor_faults_next_generation(
+    worker, cleanup_clock, monkeypatch, operation
+):
+    session = admit_session(worker)
+    entered, release = Event(), Event()
+    original_reset = worker.runner.reset
+
+    def blocked_reset(*, full):
+        entered.set()
+        assert release.wait(2)
+        original_reset(full=full)
+
+    monkeypatch.setattr(worker.runner, "reset", blocked_reset)
+    control = worker.submit(control_request(worker, session, 1, operation))
+    next_generation = []
+    submitted = Event()
+    stale_sequence: list[int] = []
+
+    def submit_next(_):
+        # Reuse the rejected stale observation's sequence to prove it was never consumed.
+        next_obs = action_request(worker, session, generation=1)
+        next_obs.body["sequence"] = stale_sequence[0]
+        next_generation.append(worker.submit(next_obs))
+        submitted.set()
+
+    try:
+        assert entered.wait(2)
+        stale_action = action_request(worker, session, generation=0)
+        stale_sequence.append(stale_action.body["sequence"])
+        stale_action_result = worker.submit(stale_action)
+        assert stale_action_result.done()
+        assert_error(stale_action_result.result(2), ErrorCode.STALE)
+        assert not worker.descriptor["session"]["inference_pending"]
+
+        language_body = {
+            **action_request(worker, session, generation=0).body,
+            "kind": "vqa",
+            "text": "What is visible?",
+            "intent_generation": 1,
+        }
+        stale_language = Envelope(
+            MessageType.LANGUAGE_REQUEST, worker.instance_id, session, 0, uuid4().hex, language_body
+        )
+        stale_language_result = worker.submit(stale_language)
+        assert stale_language_result.done()
+        assert_error(stale_language_result.result(2), ErrorCode.STALE)
+        assert not worker.descriptor["session"]["inference_pending"]
+
+        # Even if the reset/invalidation outlasts action_deadline_s, the session stays healthy
+        # and the very next generation-1 observation submitted on ACK is not rejected as BUSY.
+        cleanup_clock[0] += worker.action_deadline_s + 1.0
+        control.add_done_callback(submit_next)
+    finally:
+        release.set()
+
+    ack = control.result(2)
+    assert ack.message_type is MessageType.ACK
+    assert ack.body["applied_generation"] == 1
+    assert submitted.wait(2)
+    assert next_generation[0].result(2).message_type is MessageType.ACTION
+    assert worker.descriptor["session_status"] == "active"
+
+
+@pytest.mark.parametrize("operation", ["reset", "invalidate"])
+def test_queued_observation_superseded_before_execution_returns_stale_without_faulting(
+    worker, cleanup_clock, monkeypatch, operation
+):
+    session = admit_session(worker)
+    entered, release = Event(), Event()
+    original_execute = worker._execute
+    predict_calls = []
+    original_predict = worker.runner.predict
+
+    def blocked_status(message):
+        if message.message_type is MessageType.CONTROL and message.body.get("operation") == "status":
+            entered.set()
+            assert release.wait(2)
+        return original_execute(message)
+
+    def counted_predict(*args, **kwargs):
+        predict_calls.append(1)
+        return original_predict(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "_execute", blocked_status)
+    monkeypatch.setattr(worker.runner, "predict", counted_predict)
+    status = worker.submit(control_request(worker, session, 0, "status"))
+    try:
+        assert entered.wait(2)
+        # Observation enters the queue before invalidation arrives, then waits past action_deadline_s.
+        queued_obs = worker.submit(action_request(worker, session, generation=0))
+        invalidation = worker.submit(control_request(worker, session, 1, operation))
+        cleanup_clock[0] += worker.action_deadline_s + 1.0
+    finally:
+        release.set()
+
+    assert status.result(2).message_type is MessageType.ACK
+    assert_error(queued_obs.result(2), ErrorCode.STALE)
+    assert predict_calls == []
+    ack = invalidation.result(2)
+    assert ack.message_type is MessageType.ACK
+    assert ack.body["applied_generation"] == 1
+    assert worker.descriptor["session_status"] == "active"
+    assert (
+        worker.submit(action_request(worker, session, generation=1)).result(2).message_type
+        is MessageType.ACTION
+    )
+
+
+def test_live_queued_observation_past_queue_deadline_faults_with_queue_timeout(
+    worker, cleanup_clock, monkeypatch
+):
+    session = admit_session(worker)
+    entered, release = Event(), Event()
+    original_execute = worker._execute
+    predict_calls = []
+    original_predict = worker.runner.predict
+
+    def blocked_status(message):
+        if message.message_type is MessageType.CONTROL and message.body.get("operation") == "status":
+            entered.set()
+            assert release.wait(2)
+        return original_execute(message)
+
+    def counted_predict(*args, **kwargs):
+        predict_calls.append(1)
+        return original_predict(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "_execute", blocked_status)
+    monkeypatch.setattr(worker.runner, "predict", counted_predict)
+    status = worker.submit(control_request(worker, session, 0, "status"))
+    try:
+        assert entered.wait(2)
+        queued_obs = worker.submit(action_request(worker, session, generation=0))
+        cleanup_clock[0] += worker.action_deadline_s + 1.0
+    finally:
+        release.set()
+
+    assert status.result(2).message_type is MessageType.ACK
+    timed_out = queued_obs.result(2)
+    assert_error(timed_out, ErrorCode.TIMEOUT)
+    assert "queue deadline" in timed_out.body["message"]
+    assert predict_calls == []
+    assert worker.descriptor["session_status"] == "faulted"
+    assert_error(worker.submit(action_request(worker, session, generation=0)).result(2), ErrorCode.STALE)
+
+
+def test_future_generation_status_control_does_not_invalidate_current_generation(worker, monkeypatch):
+    session = admit_session(worker)
+    entered, release = Event(), Event()
+    original_execute = worker._execute
+
+    def blocked_status(message):
+        if (
+            message.message_type is MessageType.CONTROL
+            and message.body.get("operation") == "status"
+            and message.generation == 0
+        ):
+            entered.set()
+            assert release.wait(2)
+        return original_execute(message)
+
+    monkeypatch.setattr(worker, "_execute", blocked_status)
+    status_0 = worker.submit(control_request(worker, session, 0, "status"))
+    try:
+        assert entered.wait(2)
+        future_status = worker.submit(control_request(worker, session, 99, "status"))
+        obs = worker.submit(action_request(worker, session, generation=0))
+    finally:
+        release.set()
+
+    assert status_0.result(2).message_type is MessageType.ACK
+    assert_error(future_status.result(2), ErrorCode.STALE)
+    assert obs.result(2).message_type is MessageType.ACTION
+
+
+def test_open_exception_after_reset_faults_session(worker, monkeypatch):
+    def fail_summary(now):
+        raise RuntimeError("summary reset failed")
+
+    monkeypatch.setattr(worker, "_reset_summary", fail_summary)
+    response = worker.submit(open_request(worker)).result(2)
+    assert_error(response, ErrorCode.EXECUTION)
+    assert worker.session_id is not None
+    assert worker.descriptor["session_status"] == "faulted"
+    assert_error(
+        worker.submit(action_request(worker, worker.session_id, generation=0)).result(2), ErrorCode.STALE
+    )
