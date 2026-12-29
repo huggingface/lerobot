@@ -162,15 +162,20 @@ class RenderTrainingMessagesStep(ProcessorStep):
         keep_indices: list[int] = []
 
         for i in range(batch_size):
-            rendered = _render_sample(
-                recipe=self.recipe,
-                persistent=persistent_batch[i] if i < len(persistent_batch) else [],
-                events=events_batch[i] if i < len(events_batch) else [],
-                t=_batch_value(timestamp, i),
-                sample_idx=int(_batch_value(complementary_data.get("index", 0), i)),
-                default_task=_batch_value(complementary_data.get("task"), i),
-                dataset_ctx=self.dataset_ctx,
-            )
+            persistent = persistent_batch[i] if i < len(persistent_batch) else []
+            events = events_batch[i] if i < len(events_batch) else []
+            rendered = None
+            # As for a single sample, rows without any annotation skip the recipe and use the task fallback.
+            if persistent or events:
+                rendered = _render_sample(
+                    recipe=self.recipe,
+                    persistent=persistent,
+                    events=events,
+                    t=_batch_value(timestamp, i),
+                    sample_idx=int(_batch_value(complementary_data.get("index", 0), i)),
+                    default_task=_batch_value(complementary_data.get("task"), i),
+                    dataset_ctx=self.dataset_ctx,
+                )
             if rendered is None:
                 rendered = _fallback_low_level_render(_batch_value(complementary_data.get("task"), i))
                 if rendered is None:
