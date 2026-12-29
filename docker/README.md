@@ -22,7 +22,7 @@ The fastest way to start training is to pull the GPU image and run `lerobot-trai
 docker run -it --rm --gpus all --shm-size 16gb cr.hf.co/lerobot/lerobot-images:latest-gpu
 
 # inside the container:
-lerobot-train --policy.type=act --dataset.repo_id=lerobot/aloha_sim_transfer_cube_human
+lerobot-train --policy.type=act --dataset.repo_id=lerobot/aloha_sim_transfer_cube_human --policy.push_to_hub=false
 ```
 
 ## Dockerfiles
