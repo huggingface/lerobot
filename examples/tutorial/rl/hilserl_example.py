@@ -11,7 +11,7 @@ from lerobot.policies import GaussianActorConfig
 from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActorPolicy
 from lerobot.rewards.classifier.modeling_classifier import Classifier
 from lerobot.rl.algorithms.sac import SACAlgorithm, SACAlgorithmConfig
-from lerobot.rl.buffer import ReplayBuffer
+from lerobot.rl.buffer import ReplayBuffer, concatenate_batch_transitions
 from lerobot.rl.gym_manipulator import make_robot_env
 from lerobot.robots.so_follower import SO100FollowerConfig
 from lerobot.teleoperators import TeleopEvents
@@ -77,12 +77,7 @@ def run_learner(
             offline_batch = offline_buffer.sample(batch_size // 2)
 
             # Combine batches - this is the key HIL-SERL mechanism!
-            batch = {}
-            for key in online_batch:
-                if key in offline_batch:
-                    batch[key] = torch.cat([online_batch[key], offline_batch[key]], dim=0)
-                else:
-                    batch[key] = online_batch[key]
+            batch = concatenate_batch_transitions(online_batch, offline_batch)
 
             def batch_iter(b=batch):
                 while True:
@@ -95,7 +90,7 @@ def run_learner(
                 log_dict = stats.to_log_dict()
                 print(
                     f"[LEARNER] Training step {training_step}, "
-                    f"critic_loss: {log_dict.get('critic', 'N/A'):.4f}, "
+                    f"critic_loss: {log_dict['loss_critic']:.4f}, "
                     f"Buffers: Online={len(online_buffer)}, Offline={len(offline_buffer)}"
                 )
 
