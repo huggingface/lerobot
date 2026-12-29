@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+import subprocess
 from pathlib import Path
 
 import gymnasium as gym
@@ -23,7 +24,7 @@ from torch import nn
 
 pytest.importorskip("datasets")
 
-from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature
 from lerobot.datasets.io_utils import load_info
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.envs import make_env
@@ -33,11 +34,13 @@ from lerobot.policies.flux3 import make_flux3_pre_post_processors
 from lerobot.processor import (
     PolicyProcessorPipeline,
     ProcessorStep,
+    UnnormalizerProcessorStep,
     policy_action_to_transition,
     transition_to_policy_action,
 )
 from lerobot.processor.factory import make_policy_processor_pipelines
-from lerobot.scripts.lerobot_eval import eval_policy, eval_policy_all, rollout
+from lerobot.scripts import lerobot_eval
+from lerobot.scripts.lerobot_eval import eval_policy, eval_policy_all, get_eval_provenance, rollout
 from lerobot.utils.constants import ACTION, OBS_STATE
 from tests.fixtures.dummy_checkpoint_policy import (
     make_dummy_policy,
@@ -384,3 +387,73 @@ def test_eval_policy_recording_across_batches(tmp_path: Path, n_envs, n_episodes
         assert dataset.meta.total_frames == expected * 3
     if n_envs > 1:
         assert len(list(recording_dir.iterdir())) == len(expected_per_env)
+
+
+def _unnormalizer(mode: NormalizationMode, stats: dict) -> PolicyProcessorPipeline:
+    step = UnnormalizerProcessorStep(
+        features={ACTION: PolicyFeature(FeatureType.ACTION, (2,))},
+        norm_map={FeatureType.ACTION: mode},
+        stats=stats,
+    )
+    return PolicyProcessorPipeline([step])
+
+
+@pytest.mark.parametrize(
+    ("mode", "stats", "expected"),
+    [
+        (
+            NormalizationMode.MEAN_STD,
+            {ACTION: {"mean": [1.0, 2.0], "std": [3.0, 4.0], "min": [0.0, 0.0]}},
+            {"stats": {"mean": [1.0, 2.0], "std": [3.0, 4.0]}},
+        ),
+        (
+            NormalizationMode.MIN_MAX,
+            {ACTION: {"min": [-1.0, -2.0], "max": [1.0, 2.0]}},
+            {"stats": {"min": [-1.0, -2.0], "max": [1.0, 2.0]}},
+        ),
+        (NormalizationMode.IDENTITY, {}, {"reason": "identity mode"}),
+        (NormalizationMode.MEAN_STD, {ACTION: {"mean": [1.0, 2.0]}}, {"reason": "missing action stats: std"}),
+    ],
+)
+def test_provenance_records_the_action_unnormalization(mode, stats, expected):
+    entries = lerobot_eval._action_unnormalization(_unnormalizer(mode, stats))
+
+    assert entries == [{"step_index": 0, "mode": mode.value, **expected}]
+
+
+def test_provenance_of_a_local_checkpoint(tmp_path):
+    from lerobot.configs.eval import EvalPipelineConfig
+    from lerobot.envs.configs import PushtEnvConfig
+    from lerobot.policies.act.configuration_act import ACTConfig
+
+    policy = ACTConfig(device="cpu", n_action_steps=7, chunk_size=10)
+    policy.pretrained_path = tmp_path
+    cfg = EvalPipelineConfig(env=PushtEnvConfig(), policy=policy, seed=42, output_dir=tmp_path)
+    stats = {ACTION: {"mean": [0.0, 0.0], "std": [1.0, 1.0]}}
+
+    provenance = get_eval_provenance(cfg, _unnormalizer(NormalizationMode.MEAN_STD, stats))
+
+    assert provenance["seed"] == 42
+    assert provenance["policy"]["type"] == "act"
+    assert provenance["policy"]["policy_revision"] is None
+    assert provenance["config"]["policy"]["n_action_steps"] == 7
+    assert provenance["system"]["gpu_model"] is None
+    json.dumps(provenance)
+
+
+def test_provenance_resolves_the_hub_commit(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cached = tmp_path / "snapshots" / "abc123" / "config.json"
+    monkeypatch.setattr(lerobot_eval, "try_to_load_from_cache", lambda *args, **kwargs: str(cached))
+
+    assert lerobot_eval._resolved_hub_revision(Path("user/model"), None) == "abc123"
+
+
+def test_provenance_ignores_the_callers_git_repository(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    package = tmp_path / "site-packages" / "lerobot"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    monkeypatch.setattr(lerobot_eval.lerobot, "__file__", str(package / "__init__.py"))
+
+    assert lerobot_eval._lerobot_git_commit() is None

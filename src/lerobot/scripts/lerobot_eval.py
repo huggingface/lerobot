@@ -52,27 +52,33 @@ You can learn about the CLI options for this script in the `EvalPipelineConfig` 
 import concurrent.futures as cf
 import json
 import logging
+import subprocess
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from copy import deepcopy
 from dataclasses import asdict
 from functools import partial
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from pprint import pformat
 from typing import TYPE_CHECKING, Any, TypedDict
 
+import draccus
 import einops
 import gymnasium as gym
 import numpy as np
 import torch
+from huggingface_hub import try_to_load_from_cache
+from huggingface_hub.errors import HFValidationError
 from termcolor import colored
 from torch import Tensor, nn
 from tqdm import trange
 
-from lerobot.configs import FeatureType, PolicyFeature, parser
+import lerobot
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, parser
 from lerobot.configs.eval import EvalPipelineConfig
 from lerobot.datasets import LeRobotDataset
 from lerobot.envs import (
@@ -89,6 +95,7 @@ from lerobot.lerobot_types import PolicyAction
 from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
 from lerobot.processor import (
     PolicyProcessorPipeline,
+    UnnormalizerProcessorStep,
     bind_relative_anchor,
     policy_output_to_transition,
     transition_to_policy_action,
@@ -108,6 +115,111 @@ else:
 
 
 logger = logging.getLogger(__name__)
+
+
+_SIM_PACKAGES = (
+    "mujoco",
+    "gymnasium",
+    "gym-aloha",
+    "gym-pusht",
+    "gym-hil",
+    "hf-libero",
+    "robosuite",
+    "metaworld",
+)
+
+_STATS_BY_MODE = {
+    NormalizationMode.MEAN_STD: ("mean", "std"),
+    NormalizationMode.MIN_MAX: ("min", "max"),
+    NormalizationMode.QUANTILES: ("q01", "q99"),
+    NormalizationMode.QUANTILE10: ("q10", "q90"),
+}
+
+
+def _lerobot_git_commit() -> str | None:
+    """Commit of the LeRobot source checkout, or None for an installed package."""
+    package_dir = Path(lerobot.__file__).parent
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", *args], cwd=package_dir, stderr=subprocess.DEVNULL, text=True
+        ).strip()
+
+    try:
+        # Guards against reporting the commit of a repository that merely contains the installed package.
+        git("ls-files", "--error-unmatch", "__init__.py")
+        return git("rev-parse", "HEAD")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _resolved_hub_revision(path: Path, revision: str | None) -> str | None:
+    """Commit hash of a Hub checkpoint as found in the local cache, or None for a local directory."""
+    if path.is_dir():
+        return None
+    try:
+        cached = try_to_load_from_cache(path.as_posix(), "config.json", revision=revision)
+    except HFValidationError:
+        return None
+    return Path(cached).parent.name if isinstance(cached, str) else None
+
+
+def _action_unnormalization(postprocessor: PolicyProcessorPipeline) -> list[dict[str, Any]]:
+    """Describes what each built-in unnormalizer step does to the action, including runtime overrides."""
+    entries = []
+    for index, step in enumerate(postprocessor.steps):
+        if not isinstance(step, UnnormalizerProcessorStep):
+            continue
+        mode = step.norm_map.get(FeatureType.ACTION, NormalizationMode.IDENTITY)
+        entry: dict[str, Any] = {"step_index": index, "mode": mode.value}
+        state = step.state_dict()
+        names = _STATS_BY_MODE.get(mode, ())
+        missing = [name for name in names if f"{ACTION}.{name}" not in state]
+        if mode == NormalizationMode.IDENTITY:
+            entry["reason"] = "identity mode"
+        elif not names:
+            entry["reason"] = "unsupported mode"
+        elif missing:
+            entry["reason"] = f"missing action stats: {', '.join(missing)}"
+        else:
+            entry["stats"] = {name: state[f"{ACTION}.{name}"].tolist() for name in names}
+        entries.append(entry)
+    return entries
+
+
+def get_eval_provenance(cfg: EvalPipelineConfig, postprocessor: PolicyProcessorPipeline) -> dict[str, Any]:
+    """Collects what is needed to tell why two evaluations of the same policy differ."""
+    sim_version = {}
+    for package in _SIM_PACKAGES:
+        with suppress(PackageNotFoundError):
+            sim_version[package] = version(package)
+
+    policy_path = cfg.policy.pretrained_path
+    device = torch.device(cfg.policy.device)
+
+    return {
+        "tool": {
+            "name": "lerobot-eval",
+            "version": lerobot.__version__,
+            "git_commit": _lerobot_git_commit(),
+        },
+        "policy": {
+            "path": str(policy_path) if policy_path else None,
+            "type": cfg.policy.type,
+            "policy_revision": _resolved_hub_revision(Path(policy_path), cfg.policy.pretrained_revision)
+            if policy_path
+            else None,
+            "action_unnormalization": _action_unnormalization(postprocessor),
+        },
+        "sim_version": sim_version,
+        "seed": cfg.seed,
+        "system": {
+            "torch_version": torch.__version__,
+            "device": str(device),
+            "gpu_model": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+        },
+        "config": draccus.encode(cfg),
+    }
 
 
 def _env_features_to_dataset_features(env_features: dict[str, PolicyFeature]) -> dict[str, dict[str, Any]]:
@@ -928,6 +1040,7 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         pretrained_revision=cfg.policy.pretrained_revision,
         preprocessor_overrides=preprocessor_overrides,
     )
+    provenance = get_eval_provenance(cfg, postprocessor)
 
     recording_dir = Path(cfg.output_dir) / "recordings" if cfg.eval.recording else None
     max_episodes_rendered = 0 if cfg.eval.recording else 10
@@ -981,6 +1094,8 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
     }
     if descriptions:
         (Path(cfg.output_dir) / "task_descriptions.json").write_text(json.dumps(descriptions, indent=2))
+
+    info["provenance"] = provenance
 
     # Save info
     with open(Path(cfg.output_dir) / "eval_info.json", "w") as f:
