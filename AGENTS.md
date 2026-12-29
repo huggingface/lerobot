@@ -1,6 +1,6 @@
 This file provides guidance to AI agents when working with code in this repository.
 
-> **User-facing help → [`AGENT_GUIDE.md`](./AGENT_GUIDE.md)** (SO-101 setup, recording, picking a policy, training duration, eval — with copy-pasteable commands).
+> **Helping someone use LeRobot (not changing its code)?** Answer from the docs in [`docs/source/`](./docs/source/): [`index.mdx`](./docs/source/index.mdx) says where to start for each goal, and [`_toctree.yml`](./docs/source/_toctree.yml) lists every page by topic.
 
 ## Project Overview
 
@@ -47,6 +47,15 @@ pre-commit run --all-files                           # Lint + format (ruff, typo
 - **`docker/`** — Dockerfiles for user (`Dockerfile.user`) and CI (`Dockerfile.internal`).
 - **`benchmarks/`** — Performance benchmarking scripts.
 - **Root files**: `pyproject.toml` (single source of truth for deps, build, tool config), `Makefile` (E2E test targets), `uv.lock`, `CONTRIBUTING.md` & `README.md` (general information).
+
+## Skills
+
+Task workflows live in [`.ai/skills/`](./.ai/skills/). Read the matching one before starting:
+
+- [`.ai/skills/model-integration/SKILL.md`](./.ai/skills/model-integration/SKILL.md): add a new policy, port a model from a paper or a repository, convert released weights.
+- [`.ai/skills/simulation-integration/SKILL.md`](./.ai/skills/simulation-integration/SKILL.md): add a simulation environment or a benchmark, or publish one on the Hub (EnvHub).
+- [`.ai/skills/real2sim/SKILL.md`](./.ai/skills/real2sim/SKILL.md): build a simulated twin of a real robot setup from a dataset recorded on it.
+- [`.ai/skills/policy-training/SKILL.md`](./.ai/skills/policy-training/SKILL.md): train or fine-tune a policy on a dataset, on your GPU or on Hugging Face Jobs, and check that it works.
 
 ## Notes
 

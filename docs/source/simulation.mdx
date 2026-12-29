@@ -1,5 +1,7 @@
 # Simulation
 
+Use a [simulation](./glossary#simulator) to [evaluate](./glossary#evaluate) a policy on a benchmark with `lerobot-eval`, or as a simulated robot that `lerobot-teleoperate`, `lerobot-record`, `lerobot-replay` and `lerobot-rollout` control like a real one (`--robot.type=sim`). New to simulation? Start with [Simulation: when and why](./simulation_overview). To use or share a simulation from the Hub, see [EnvHub](./envhub); to add a benchmark to LeRobot, see [Add a simulation benchmark](./adding_benchmarks).
+
 A simulator in LeRobot is a [Gymnasium](https://gymnasium.farama.org) environment that follows LeRobot's conventions (dictionary observations with camera images and robot state, continuous actions, success in `info["is_success"]`; see [The environment](./envhub#the-environment)), written once and used everywhere LeRobot runs a robot:
 
 - to **evaluate** a policy, as a **batched env** (`--env.*`): many environments of one task, stepped together. `lerobot-eval` and evaluation during training use it.

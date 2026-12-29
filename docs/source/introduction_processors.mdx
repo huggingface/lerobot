@@ -1,5 +1,7 @@
 # Introduction to Processors
 
+Processors are the steps between your data and your policy, and between the policy and the robot: normalizing and batching observations, tokenizing text, moving tensors to the GPU, and turning the policy's outputs back into motor commands. Every policy saves its processors with its checkpoint, so you need this page only to understand, debug or write one: see also [Debug a processor pipeline](./debug_processor_pipeline) and [Write your own processor](./implement_your_own_processor).
+
 In robotics, there's a fundamental mismatch between the data that robots and humans produce and what machine learning models expect.
 Robots output raw sensor data like camera images and joint positions that need normalization, batching, and device placement before models can process them.
 Language instructions from humans must be tokenized into numerical representations, and different robots use different coordinate systems that need standardization.

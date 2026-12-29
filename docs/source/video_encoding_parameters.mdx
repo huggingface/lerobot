@@ -1,5 +1,7 @@
 # Video encoding parameters
 
+Change these settings when you need smaller dataset files, faster video decoding during training, or images closer to what the cameras saw: set them with `--dataset.rgb_encoder.<field>` on `lerobot-record` or `lerobot-rollout`.
+
 When video storage is enabled, LeRobot stores each camera stream as an **MP4** file instead of saving one image file per timestep. Video encoding compresses across time, which usually cuts dataset size and I/O compared to a pile of PNG, while keeping MP4 — a format every player and loader understands.
 
 Encoding frames into an MP4 is a full FFmpeg pipeline: choice of encoder, pixel format, GOP/keyframes, quality vs. speed, and optional extra encoder flags. Most of these knobs are user-tunable through `rgb_encoder`, a nested `RGBEncoderConfig` (`lerobot.configs.video.RGBEncoderConfig`) passed through PyAV.

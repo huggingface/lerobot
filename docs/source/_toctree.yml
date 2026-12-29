@@ -11,6 +11,8 @@
     title: Troubleshooting & FAQ
   - local: glossary
     title: Glossary
+  - local: projects
+    title: What people built with LeRobot
   title: Get started
 - sections:
   - local: il_robots

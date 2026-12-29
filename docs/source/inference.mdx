@@ -1,6 +1,6 @@
 # Policy Deployment (lerobot-rollout)
 
-`lerobot-rollout` is the single CLI for deploying trained policies on real robots. It supports multiple execution strategies and inference backends, from quick evaluation to continuous recording and human-in-the-loop data collection.
+`lerobot-rollout` runs a trained policy on a robot, real or simulated. This page lists every way to run it: **strategies** decide what happens around the policy (just run it, record every episode to measure a success rate with `episodic`, or let you correct it as it runs with `dagger`), and **backends** decide how actions are computed (on this computer, with smoother motion using `rtc`, or on another computer using `remote`). For a first run, follow [6. Run it on your robot](./run_policy).
 
 ## Quick Start
 
