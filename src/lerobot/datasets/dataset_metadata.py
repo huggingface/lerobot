@@ -836,6 +836,7 @@ class LeRobotDatasetMetadata:
         video_files_size_in_mb: int | None = None,
         *,
         subfolder: str | None = None,
+        tools: list[dict] | None = None,
     ) -> "LeRobotDatasetMetadata":
         """Create metadata for a new LeRobot dataset from scratch.
 
@@ -863,6 +864,10 @@ class LeRobotDatasetMetadata:
                 default.
             subfolder: Path of the dataset inside its Hub repository, for
                 repositories that hold several datasets.
+            tools: Optional tool catalog (OpenAI-style function schemas) to declare in
+                ``info.json``. Dataset-editing operations pass the source dataset's
+                declared catalog here so it survives the copy. ``None`` leaves the
+                catalog undeclared (see :attr:`tools` for the fallback).
 
         Returns:
             A new :class:`LeRobotDatasetMetadata` instance.
@@ -894,6 +899,8 @@ class LeRobotDatasetMetadata:
             data_files_size_in_mb,
             video_files_size_in_mb,
         )
+        if tools:
+            obj.info.tools = [dict(t) for t in tools]
         if len(obj.video_keys) > 0 and not use_videos:
             raise ValueError(
                 f"Features contain video keys {obj.video_keys}, but 'use_videos' is set to False. "
