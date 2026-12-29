@@ -147,6 +147,9 @@ class ReplayBuffer:
             key: torch.empty((self.capacity, *shape), device=self.storage_device)
             for key, shape in state_shapes.items()
         }
+        # The storage is float32: remember which states were added as uint8, i.e. hold images in [0, 255]
+        # (demos from `make_dataset`) rather than [0, 1] (actor transitions)
+        self._is_uint8 = {key: torch.zeros(self.capacity, dtype=torch.bool) for key in state_shapes}
         self.actions = torch.empty((self.capacity, *action_shape), device=self.storage_device)
         self.rewards = torch.empty((self.capacity,), device=self.storage_device)
 
@@ -208,6 +211,7 @@ class ReplayBuffer:
             # Store the transition in pre-allocated tensors
             for key in self.states:
                 self.states[key][self.position].copy_(state[key].squeeze(dim=0))
+                self._is_uint8[key][self.position] = state[key].dtype == torch.uint8
 
                 if not self.optimize_memory:
                     # Only store next_states if not optimizing memory
@@ -568,9 +572,13 @@ class ReplayBuffer:
 
             frame_dict = {}
 
-            # Fill the data for state keys
+            # Fill the data for state keys. Images added as uint8 are written back as uint8: the image
+            # writer rejects floats outside [0, 1]
             for key in self.states:
-                frame_dict[key] = self.states[key][actual_idx].cpu()
+                val = self.states[key][actual_idx].cpu()
+                if self._is_uint8[key][actual_idx] and features[key]["dtype"] == "image":
+                    val = val.to(torch.uint8)
+                frame_dict[key] = val
 
             # Fill action, reward, done
             frame_dict[ACTION] = self.actions[actual_idx].cpu()
