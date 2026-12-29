@@ -6,7 +6,9 @@ from queue import Empty, Full
 import torch
 
 from lerobot.datasets import LeRobotDataset
+from lerobot.envs import preprocess_observation
 from lerobot.envs.configs import HILSerlProcessorConfig, HILSerlRobotEnvConfig
+from lerobot.lerobot_types import RobotObservation
 from lerobot.policies import GaussianActorConfig
 from lerobot.policies.gaussian_actor.modeling_gaussian_actor import GaussianActorPolicy
 from lerobot.rewards.classifier.modeling_classifier import Classifier
@@ -218,14 +220,9 @@ def run_actor(
         print("[ACTOR] Actor process finished")
 
 
-def make_policy_obs(obs, device: torch.device = "cpu"):
-    return {
-        "observation.state": torch.from_numpy(obs["agent_pos"]).float().unsqueeze(0).to(device),
-        **{
-            f"observation.image.{k}": torch.from_numpy(obs["pixels"][k]).float().unsqueeze(0).to(device)
-            for k in obs["pixels"]
-        },
-    }
+def make_policy_obs(obs: RobotObservation, device: torch.device | str = "cpu") -> dict[str, torch.Tensor]:
+    batch = preprocess_observation({"agent_pos": obs["agent_pos"], "pixels": obs["pixels"]})
+    return {key: tensor.to(device) for key, tensor in batch.items()}
 
 
 def main():
