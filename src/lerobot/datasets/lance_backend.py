@@ -1105,3 +1105,4 @@ class LanceDatasetReader(BaseDatasetReader):
 
 # The class lerobot.datasets.storage instantiates for storage_format "lance".
 DATASET_READER = LanceDatasetReader
+SUPPORTS_VIDEO_BACKEND = True

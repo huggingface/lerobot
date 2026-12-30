@@ -221,6 +221,34 @@ class ToyDatasetReader(DatasetReader):
         super().__init__(video_backend="pyav", **kwargs)
 
 
+def test_reader_video_backend_is_opt_in(tmp_path, lerobot_dataset_factory, monkeypatch):
+    root = tmp_path / "src"
+    lerobot_dataset_factory(
+        root=root, total_episodes=1, total_frames=10, use_videos=False, camera_features={}
+    )
+    info_path = root / "meta" / "info.json"
+    info = json.loads(info_path.read_text())
+    info["storage_format"] = "toyfmt"
+    info_path.write_text(json.dumps(info))
+
+    # Capture exactly the keywords passed to a registered reader.
+    module = types.ModuleType("toyfmt_reader")
+    module.DATASET_READER = types.SimpleNamespace
+    monkeypatch.setitem(sys.modules, "toyfmt_reader", module)
+    monkeypatch.setitem(_DATASET_READER_MODULES, "toyfmt", module.__name__)
+    monkeypatch.setattr("lerobot.datasets.lerobot_dataset.get_safe_default_video_backend", lambda: "pyav")
+
+    legacy = LeRobotDataset(DUMMY_REPO_ID, root=root, video_backend="torchcodec")
+    assert not hasattr(legacy.reader, "video_backend")
+
+    module.SUPPORTS_VIDEO_BACKEND = True
+    assert (
+        LeRobotDataset(DUMMY_REPO_ID, root=root, video_backend="torchcodec").reader.video_backend
+        == "torchcodec"
+    )
+    assert LeRobotDataset(DUMMY_REPO_ID, root=root).reader.video_backend == "pyav"
+
+
 def test_register_dataset_reader(tmp_path, lerobot_dataset_factory, monkeypatch):
     root = tmp_path / "src"
     lerobot_dataset_factory(

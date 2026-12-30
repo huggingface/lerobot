@@ -512,6 +512,12 @@ A backend is a module exposing two names:
   it. Like the reader, this hook receives
   `storage_options` only when nonempty, so give it a default of `None`.
 
+If your reader supports selecting an RGB video decoder, set `SUPPORTS_VIDEO_BACKEND = True`
+next to `DATASET_READER` in the backend module. The reader then receives `video_backend`
+as a keyword argument, with the caller's choice or the same default as `LeRobotDataset`
+(TorchCodec when available, otherwise PyAV). Readers that omit the flag keep their existing
+constructor arguments.
+
 #### Package your backend
 
 Publish an installable `lerobot_dataset_*` package, following LeRobot's other plugin
