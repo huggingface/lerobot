@@ -31,7 +31,7 @@ import contextlib
 import importlib
 import json
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from itertools import batched
@@ -188,7 +188,6 @@ class LanceDatasetReader(BaseDatasetReader):
             URI with the same layout. ``None`` streams the tables from the Hub
             repo ``meta.repo_id`` over ``hf://``.
         episodes: Episode indices to select. ``None`` means all.
-        image_transforms: Optional torchvision v2 transform for camera frames.
         delta_timestamps: Feature key -> relative timestamp offsets (seconds), as
             in :class:`LeRobotDataset`.
         tolerance_s: Timestamp synchronization tolerance in seconds.
@@ -208,7 +207,7 @@ class LanceDatasetReader(BaseDatasetReader):
         meta: LeRobotDatasetMetadata,
         root: str | Path | None = None,
         episodes: list[int] | None = None,
-        image_transforms: Callable | None = None,
+        *,
         delta_timestamps: dict[str, list[float]] | None = None,
         tolerance_s: float = 1e-4,
         revision: str | None = None,
@@ -248,7 +247,6 @@ class LanceDatasetReader(BaseDatasetReader):
             key: DepthEncoderConfig.from_video_info(self.meta.features[key].get("info"))
             for key in self.meta.depth_keys
         }
-        self.set_image_transforms(image_transforms)
         self.return_uint8 = return_uint8
 
         episodes = resolve_episode_indices(episodes, meta.total_episodes)
@@ -446,12 +444,6 @@ class LanceDatasetReader(BaseDatasetReader):
             decoded = self._decode_videos(plans, columns, row_pos, prepared_future.result())
             for item, frames in zip(items, decoded, strict=True):
                 item.update(frames)
-        if self._image_transforms is not None:
-            for item in items:
-                for cam_key in self.meta.camera_keys:
-                    if cam_key in self.meta.depth_keys:
-                        continue
-                    item[cam_key] = self._image_transforms(item[cam_key])
         return items
 
     def _plan_file_windows(self, plans: list[_SamplePlan]) -> dict[tuple, list[tuple[int, int]]]:

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from .dataset_transforms import (
+    AugmentImagesTransformStep,
     ConcatVectorsTransformStep,
     DatasetTransformPipeline,
     DatasetTransformStep,
@@ -64,6 +65,7 @@ from .transforms import (
 # An example of transforms effects can be found in: https://github.com/huggingface/lerobot/pull/4210
 
 __all__ = [
+    "AugmentImagesTransformStep",
     "BatchedCoarseDropout",
     "BatchedColorJitter",
     "BatchedGammaCorrection",

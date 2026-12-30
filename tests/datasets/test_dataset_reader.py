@@ -62,7 +62,6 @@ def test_try_load_returns_true_when_data_exists(tmp_path, lerobot_dataset_factor
         tolerance_s=1e-4,
         video_backend=get_safe_default_video_backend(),
         delta_timestamps=None,
-        image_transforms=None,
     )
     assert reader.try_load() is True
     assert reader.hf_dataset is not None
@@ -85,7 +84,6 @@ def test_try_load_returns_false_when_no_data(tmp_path):
         tolerance_s=1e-4,
         video_backend=get_safe_default_video_backend(),
         delta_timestamps=None,
-        image_transforms=None,
     )
     assert reader.try_load() is False
     assert reader.hf_dataset is None
@@ -165,12 +163,12 @@ def test_get_item_values_are_correct(tmp_path, lerobot_dataset_factory):
 # ── Transforms ───────────────────────────────────────────────────────
 
 
-def test_image_transforms_are_applied(tmp_path, lerobot_dataset_factory):
-    """When image_transforms is provided, get_item() applies it to camera keys."""
-    transform_called = {"count": 0}
+def test_image_transforms_are_applied_once(tmp_path, lerobot_dataset_factory):
+    """Each sample calls image_transforms once per camera, with all frames of a time window."""
+    ndims = []
 
     def sentinel_transform(img):
-        transform_called["count"] += 1
+        ndims.append(img.ndim)
         return img
 
     dataset = lerobot_dataset_factory(
@@ -179,13 +177,15 @@ def test_image_transforms_are_applied(tmp_path, lerobot_dataset_factory):
         total_frames=5,
         use_videos=False,
         image_transforms=sentinel_transform,
+        delta_timestamps={"laptop": [-1 / DEFAULT_FPS, 0.0]},
     )
-    item = dataset[0]  # noqa: F841
+    expected = [4 if key == "laptop" else 3 for key in dataset.meta.camera_keys]
 
-    # Should have been called once per camera key per frame
-    num_cameras = len(dataset.meta.camera_keys)
-    if num_cameras > 0:
-        assert transform_called["count"] >= 1
+    dataset[0]
+    assert ndims == expected
+    ndims.clear()
+    dataset.__getitems__([1, 1])
+    assert ndims == expected * 2
 
 
 # ── File paths ───────────────────────────────────────────────────────
@@ -223,9 +223,7 @@ class ToyDatasetReader(DatasetReader):
 
 def test_register_dataset_reader(tmp_path, lerobot_dataset_factory, monkeypatch):
     root = tmp_path / "src"
-    lerobot_dataset_factory(
-        root=root, total_episodes=2, total_frames=60, use_videos=False, camera_features={}
-    )
+    lerobot_dataset_factory(root=root, total_episodes=2, total_frames=60, use_videos=False)
     plain_item = LeRobotDataset(DUMMY_REPO_ID, root=root)[0]
 
     module = types.ModuleType("toyfmt_reader")
@@ -238,11 +236,13 @@ def test_register_dataset_reader(tmp_path, lerobot_dataset_factory, monkeypatch)
         info["storage_format"] = "toyfmt"
         info_path.write_text(json.dumps(info))
 
-        ds = LeRobotDataset(DUMMY_REPO_ID, root=root)
+        ds = LeRobotDataset(DUMMY_REPO_ID, root=root, image_transforms=torch.neg)
         assert isinstance(ds.reader, ToyDatasetReader)
         item = ds[0]
         for key, expected in plain_item.items():
             if isinstance(expected, torch.Tensor):
+                if key in ds.meta.camera_keys:
+                    expected = -expected
                 torch.testing.assert_close(item[key], expected, rtol=0, atol=0)
 
         with pytest.raises(ValueError, match="already registered"):

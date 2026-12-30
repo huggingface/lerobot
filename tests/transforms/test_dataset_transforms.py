@@ -81,3 +81,28 @@ def test_transform_schema_describes_the_transformed_samples() -> None:
         assert expected["count"] == [steps]
         for name, value in _measure_stats(out[key]).items():
             np.testing.assert_allclose(expected[name], value, atol=1e-6, err_msg=f"{name} of {key}")
+
+
+def test_image_transforms_are_the_first_step_and_do_not_change_a_shared_pipeline() -> None:
+    shared = DatasetTransformPipeline([RenameFeaturesTransformStep({"rgb": "top"})])
+    item = {"rgb": torch.full((3, 2, 2), 100.0), "depth": torch.full((1, 2, 2), 100.0)}
+
+    half = shared.with_image_transforms(lambda image: image * 0.5, ["rgb"])
+    out = half(item)
+    assert (out["top"] == 50).all() and (out["depth"] == 100).all()
+    # Setting the image transforms again replaces them, and None removes them.
+    assert (half.with_image_transforms(lambda image: image * 2, ["rgb"])(item)["top"] == 200).all()
+    for pipeline in (shared, half.with_image_transforms(None, ["rgb"])):
+        assert (pipeline(item)["top"] == 100).all()
+
+
+def test_image_transforms_alone_preserve_single_dimensional_actions() -> None:
+    pipeline = DatasetTransformPipeline().with_image_transforms(torch.neg, ["rgb"])
+    item = {"rgb": torch.ones(3, 2, 2), ACTION: torch.ones(1)}
+    out = pipeline(item)
+    assert (out["rgb"] == -1).all()
+    assert out[ACTION].shape == (1,)
+
+    item[ACTION] = torch.ones(4, 1)
+    item[f"{PAD_TIME}.{ACTION}"] = torch.zeros(4, dtype=torch.bool)
+    assert pipeline(item)[ACTION].shape == (4, 1)

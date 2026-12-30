@@ -24,7 +24,7 @@ import tempfile
 import threading
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -102,20 +102,6 @@ def convert_image_depth_units(
 def normalize_rgb_frames(frames: torch.Tensor, return_uint8: bool) -> torch.Tensor:
     """Keep uint8 RGB frames, or convert them to float32 in ``[0, 1]``."""
     return frames if return_uint8 else frames.to(torch.float32) / 255.0
-
-
-def apply_rgb_transforms(
-    item: dict[str, Any],
-    transforms: Callable[[torch.Tensor], torch.Tensor] | None,
-    camera_keys: list[str],
-    depth_keys: list[str],
-) -> None:
-    """Apply image augmentations in place to RGB cameras, never to physical depth maps."""
-    if transforms is None:
-        return
-    for key in camera_keys:
-        if key not in depth_keys:
-            item[key] = transforms(item[key])
 
 
 def decode_video_frames(

@@ -12,7 +12,6 @@ import torch
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 from lerobot.datasets.video_utils import (  # noqa: E402
-    apply_rgb_transforms,
     convert_image_depth_units,
     normalize_rgb_frames,
 )
@@ -26,15 +25,6 @@ def test_normalize_rgb_frames():
     normalized = normalize_rgb_frames(frames, return_uint8=False)
     assert normalized.dtype == torch.float32
     assert normalized.tolist() == [[0.0, 1.0]]
-
-
-def test_apply_rgb_transforms_skips_depth_and_missing_transforms():
-    item = {"rgb": torch.ones(1), "depth": torch.ones(1)}
-    apply_rgb_transforms(item, None, ["rgb", "depth"], ["depth"])
-    assert item["rgb"].item() == 1
-    apply_rgb_transforms(item, lambda image: image * 2, ["rgb", "depth"], ["depth"])
-    assert item["rgb"].item() == 2
-    assert item["depth"].item() == 1
 
 
 def test_convert_image_depth_units():
