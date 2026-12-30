@@ -438,6 +438,21 @@ class TestObservationFeatures:
         features = factory(controller=LocomotionOnlyController()).observation_features
         assert set(features) == {f"{joint.name}.q" for joint in G1_29_JointIndex}
 
+    def test_camera_loss_rejects_task_commands_but_keeps_balance_running(self, make_robot: MakeRobot) -> None:
+        factory, mocks = make_robot
+        robot = start(
+            factory(controller=LocomotionOnlyController(), cameras={"head": make_camera_config()}), mocks
+        )
+        robot.send_action({"remote.ly": 0.4})
+        with robot.robot.control_lock:
+            robot.robot.cameras["head"].is_connected = False
+            with pytest.raises(RuntimeError, match="camera"):
+                robot.send_action({"remote.ly": 0.5, "kLeftElbow.q": 0.7})
+            assert not robot._command
+            assert robot.robot.read_state() is not None
+            robot.robot.cameras["head"].is_connected = True
+        assert robot.send_action({"remote.ly": 0.1}) == {"remote.ly": 0.1}
+
     def test_cameras_are_added_alongside_state(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory(controller=TokenController(), cameras={"ego_view": make_camera_config()})

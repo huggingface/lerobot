@@ -408,6 +408,8 @@ class ControlledRobot(Robot):
 
     def _command_in_force(self) -> tuple[dict[str, float], float]:
         """The command values not yet timed out, and when the first of them will. Call with `control_lock` held."""
+        if self._command and not self._cameras_ready():
+            self._clear_command()
         now = self._clock()
         if expired := [key for key, expiry in self._command_expiry.items() if now >= expiry]:
             for key in expired:
@@ -705,6 +707,10 @@ class ControlledRobot(Robot):
         self._command.update(command)
         self._command_expiry.update(dict.fromkeys(command, expiry))
 
+    def _cameras_ready(self) -> bool:
+        # Keep low-level balance running on the IMU during a camera outage.
+        return all(camera.is_connected for camera in getattr(self.robot, "cameras", {}).values())
+
     def _check_action_window(self, generation: int, expiry: float, *, direct: bool = False) -> None:
         """Check authority before preparation and publication. Requires `control_lock`."""
         self._require_session()
@@ -712,6 +718,9 @@ class ControlledRobot(Robot):
             raise RuntimeError(
                 "Robot was reset or reconnected, or its driver became unavailable. Send a new action."
             )
+        if not self._cameras_ready():
+            self._clear_command()
+            raise RuntimeError("A configured camera is disconnected. Retry with a fresh observation.")
         if direct:
             self._require_feedback()
         if self._clock() >= expiry:
