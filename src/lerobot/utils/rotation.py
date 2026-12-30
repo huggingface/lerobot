@@ -320,7 +320,11 @@ class Rotation:
         norm = np.sqrt(x * x + y * y + z * z + w * w)
         invalid = ~(np.isfinite(norm) & (norm > 0.0))
         if np.any(invalid):
-            raise ValueError(f"Quaternions must be non-zero finite vectors; got {q[invalid]}")
+            bad = q[invalid, :4]
+            raise ValueError(
+                f"Quaternions must have non-zero finite norms. Found {len(bad)} invalid, "
+                f"including {bad[:3].tolist()}"
+            )
         return q / norm[..., None]
 
     @staticmethod
@@ -357,7 +361,8 @@ class Rotation:
         ``Rotation.from_quat(q).as_matrix()``, so the result has the same bits.
 
         Raises:
-            ValueError: If any quaternion is zero or not finite.
+            ValueError: If any computed quaternion norm is zero or not finite. For very small
+                quaternions, the sum of squares can underflow to zero in float64.
         """
         return Rotation._quat_xyzw_matrix(Rotation._unit_quat_xyzw(q))
 
@@ -370,7 +375,7 @@ class Rotation:
         canonical.
 
         Raises:
-            ValueError: If any matrix gives a quaternion that is zero or not finite.
+            ValueError: If any matrix gives a quaternion whose computed norm is zero or not finite.
         """
         m = np.asarray(m, dtype=np.float64)
         flat = m.reshape(-1, 3, 3)
