@@ -39,7 +39,7 @@ The base install is lightweight. Add the extras you need, for example `pip insta
 > [!IMPORTANT]
 > For detailed installation guide, please see the [Installation Documentation](https://huggingface.co/docs/lerobot/installation).
 
-New to robot learning? Read [How robot learning works](https://huggingface.co/docs/lerobot/main/en/how_it_works), then follow the step-by-step tutorial [Teach your robot a task](https://huggingface.co/docs/lerobot/main/en/il_robots). No robot yet? [Train and evaluate a policy in simulation](https://huggingface.co/docs/lerobot/main/en/train_in_sim).
+New to robot learning? Read [How robot learning works](https://huggingface.co/docs/lerobot/main/en/how_it_works), then follow the step-by-step tutorial [Teach your robot a task](https://huggingface.co/docs/lerobot/main/en/il_robots). No robot yet? [Try a trained policy in simulation](https://huggingface.co/docs/lerobot/main/en/quickstart), then [train your own](https://huggingface.co/docs/lerobot/main/en/train_in_sim).
 
 ## Robots & Control
 

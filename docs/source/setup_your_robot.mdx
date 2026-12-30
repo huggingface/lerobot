@@ -120,15 +120,16 @@ The values to use in the **Other robots** tabs, for every robot LeRobot supports
 | [reBot B601](./rebot_b601) | `rebot_b601_follower` | `rebot_102_leader` | `rebot`          | From Seeed Studio: get and assemble it with the Seeed wiki linked in its guide. For the RobStride (RS) version, add `--robot.motor_family=rs` and use a CAN port (`can0`).                                                            |
 | [OpenArm](./openarm)       | `openarm_follower`    | `openarm_leader`   | `damiao`         | Linux only. Uses CAN ports (`can0`, `can1`): set them up with `lerobot-setup-can` first.                                                                                                                                              |
 | [YAM](./yam)               | `yam_follower`        | none in LeRobot    | `yam`            | Linux only, CAN port. No leader arm is included: see the YAM guide for control options.                                                                                                                                               |
+| [Metal](./metal)           | `metal_follower`      | `metal_leader`     | `metal`          | Linux only. Uses CAN ports (`can0`, `can1`): set them up with the commands in its guide. There is no calibration: skip Step 4.                                                                                                        |
 
 Some robots work differently from this tutorial, and their guides show the commands to use at each step:
 
-| Robot                                          | How it differs                                                                                                                                                           |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [LeKiwi](./lekiwi)                             | A mobile robot with a Raspberry Pi on board: you run a small program on the Pi and control it over the network.                                                          |
-| [EarthRover Mini Plus](./earthrover_mini_plus) | Driven with the keyboard through the Frodobots SDK. No calibration.                                                                                                      |
-| [Unitree G1](./unitree_g1)                     | A humanoid controlled over the network, with a gamepad or an exoskeleton. No robot calibration.                                                                          |
-| Two-arm setups                                 | Two-arm versions (`bi_so_follower`, `bi_openarm_follower`, `bi_rebot_b601_follower`, `bi_yam_follower`) take a port for each arm. See the guide of the single-arm robot. |
+| Robot                                          | How it differs                                                                                                                                                                                |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [LeKiwi](./lekiwi)                             | A mobile robot with a Raspberry Pi on board: you run a small program on the Pi and control it over the network.                                                                               |
+| [EarthRover Mini Plus](./earthrover_mini_plus) | Driven with the keyboard through the Frodobots SDK. No calibration.                                                                                                                           |
+| [Unitree G1](./unitree_g1)                     | A humanoid controlled over the network, with a gamepad or an exoskeleton. No robot calibration.                                                                                               |
+| Two-arm setups                                 | Two-arm versions (`bi_so_follower`, `bi_openarm_follower`, `bi_rebot_b601_follower`, `bi_yam_follower`, `bi_metal_follower`) take a port for each arm. See the guide of the single-arm robot. |
 
 Your robot isn't listed? Check the [community robots](./third_party_robots), or [add your own robot](./integrate_hardware).
 
