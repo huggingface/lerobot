@@ -25,9 +25,9 @@ import pytest
 import torch
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
+from lerobot.inference import make_inference_pipeline
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.policies.lingbot_vla_v2.configuration_lingbot_vla_v2 import LingbotVLAV2Config, SlotMapping
-from lerobot.processor import make_inference_pipeline
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_TOKENS, OBS_STATE
 from tests.utils import skip_if_package_missing
 
@@ -192,7 +192,7 @@ def test_align_query_tokens(tiny_backbone, monkeypatch):
             return {name: torch.randn(2, 8, 16) for name in names}
 
     monkeypatch.setattr(modeling, "DistillationTeachers", Teachers)
-    assert list(cfg.training_sampler.deltas.observation[FeatureType.VISUAL]) == [0, CHUNK - 1]
+    assert list(cfg.training_sampler.offsets.observation[FeatureType.VISUAL]) == [0, CHUNK - 1]
     batch = _raw_batch(7)
     batch[CAMERA] = torch.stack([batch[CAMERA], batch[CAMERA].flip(-1)], dim=1)  # current, future
     policy.train()

@@ -23,8 +23,8 @@ import torch
 from torch.optim.lr_scheduler import LambdaLR
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -485,11 +485,11 @@ class MolmoAct2Config(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        return FrameSampler(Deltas(action=range(self.chunk_size)))
+        return FrameSampler(FrameOffsets(action=range(self.chunk_size)))
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()
 
     def get_optimizer_preset(self) -> OptimizerConfig:
         return MolmoAct2AdamWConfig(

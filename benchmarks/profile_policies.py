@@ -33,17 +33,14 @@ from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError
 from torch.utils.data import default_collate
 
-from lerobot.configs import parser
-from lerobot.configs.parallelism import world_size_from_env
-from lerobot.configs.sampling import FrameSampler
+from lerobot.configs import FeatureType, FrameOffsets, FrameSampler, parser, world_size_from_env
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.configs.types import Deltas, FeatureType
-from lerobot.datasets import make_dataset
-from lerobot.datasets.compute_stats import RunningQuantileStats
-from lerobot.distributed.factory import make_accelerator
-from lerobot.optim.factory import make_optimizer_and_scheduler
+from lerobot.datasets import RunningQuantileStats, make_dataset
+from lerobot.distributed import make_accelerator
+from lerobot.optim import make_optimizer_and_scheduler
 from lerobot.policies import make_policy, make_pre_post_processors
-from lerobot.processor.rename_processor import rename_batch_keys, rename_stats
+from lerobot.processor import rename_batch_keys, rename_stats
+from lerobot.rl import SACAlgorithm, SACAlgorithmConfig
 from lerobot.scripts.lerobot_train import update_policy
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
 from lerobot.utils.random_utils import set_seed
@@ -143,11 +140,11 @@ def profile_sample_indices(policy_cfg: Any, batch_size: int) -> list[int]:
 
 
 def current_observation(batch: dict[str, Any], policy_cfg: Any) -> dict[str, Any]:
-    """Keep the frames inference reads (``inference_deltas``) from raw training windows."""
+    """Keep the frames inference reads (``inference_frame_offsets``) from raw training windows."""
     observation = {k: v for k, v in batch.items() if k != "action" and not k.startswith("action_")}
     sampler = policy_cfg.training_sampler
-    training = sampler.deltas if isinstance(sampler, FrameSampler) else Deltas()
-    inference = policy_cfg.inference_deltas
+    training = sampler.offsets if isinstance(sampler, FrameSampler) else FrameOffsets()
+    inference = policy_cfg.inference_frame_offsets
     for key, value in list(observation.items()):
         if not key.startswith("observation.") or key.endswith("_is_pad"):
             continue
@@ -157,10 +154,14 @@ def current_observation(batch: dict[str, Any], policy_cfg: Any) -> dict[str, Any
             feature_type = FeatureType.VISUAL if key.startswith("observation.image") else FeatureType.STATE
         offsets = training.of(key, feature_type)
         feature_rank = len(feature.shape) if feature else (3 if key.startswith("observation.image") else 1)
-        # The video reader already squeezes a singleton time window; tabular columns retain it.
         if offsets is None or value.ndim != feature_rank + 2:
             continue
         window = inference.of(key, feature_type)
+        if window is None and 0 not in offsets:
+            # Training can use a previous command that inference does not read.
+            del observation[key]
+            observation.pop(f"{key}_is_pad", None)
+            continue
         rows = offsets.index(0) if window is None else [offsets.index(offset) for offset in window]
         observation[key] = value[:, rows]
         if f"{key}_is_pad" in observation:
@@ -228,9 +229,6 @@ def make_training_step(
 ) -> Callable:
     """Use the ordinary training update, or SAC for the Gaussian actor."""
     if cfg.policy.type == "gaussian_actor":
-        from lerobot.rl.algorithms.sac.configuration_sac import SACAlgorithmConfig
-        from lerobot.rl.algorithms.sac.sac_algorithm import SACAlgorithm
-
         algorithm = SACAlgorithm(policy, SACAlgorithmConfig.from_policy_config(cfg.policy))
         algorithm.make_optimizers_and_scheduler()
         next_indices = [min(i + 1, len(dataset) - 1) for i in range(cfg.batch_size)]

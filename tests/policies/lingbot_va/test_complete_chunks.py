@@ -89,8 +89,10 @@ def test_declares_complete_chunks_with_the_upstream_keyframe_pattern():
     assert spec.prediction_steps == spec.execution_steps == 24
     # The observation after executed actions 1, 3, 5, ... of a chunk, the last one current.
     for key in CAMS:
-        assert list(policy.config.inference_deltas.of(key, FeatureType.VISUAL)) == list(range(-22, 1, 2))
-    assert policy.config.inference_deltas.of(OBS_STATE, FeatureType.STATE) is None
+        assert list(policy.config.inference_frame_offsets.of(key, FeatureType.VISUAL)) == list(
+            range(-22, 1, 2)
+        )
+    assert policy.config.inference_frame_offsets.of(OBS_STATE, FeatureType.STATE) is None
 
 
 def test_executed_chunks_feed_back_the_upstream_keyframes():
@@ -102,6 +104,7 @@ def test_executed_chunks_feed_back_the_upstream_keyframes():
     played = []
     for t in range(16 + 24 + 1):  # a short first chunk, a full one, then the next call
         played.append(executor.step(frame(t), float(t)))
+        executor.record_dispatch()
         if t == 0:
             assert executor.queued_actions == 15  # the conditioning frame's actions are dropped
         if t == 16:

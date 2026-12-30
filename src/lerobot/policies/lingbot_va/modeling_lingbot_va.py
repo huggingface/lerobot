@@ -410,7 +410,7 @@ class LingBotVAPolicy(PreTrainedPolicy):
         """Run one autoregressive chunk and return actions ``[B, T, n_used]`` (normalized).
 
         The cameras hold the frame after every ``frame_stride``-th action of the last chunk,
-        ``[B, K, C, H, W]``, the last one current (the config's ``inference_deltas``). The first
+        ``[B, K, C, H, W]``, the last one current (the config's ``inference_frame_offsets``). The first
         call after a reset conditions on the current frame and returns
         ``chunk_size - action_per_frame`` actions; every later call feeds the KV cache the
         keyframes of the previous chunk, in the upstream client's pattern, so that exactly
@@ -428,7 +428,9 @@ class LingBotVAPolicy(PreTrainedPolicy):
         """
         keys = self.config.obs_cam_keys
         if not all(batch[key].ndim == 5 for key in keys):
-            raise ValueError("LingBot-VA reads its camera windows [B, K, C, H, W] (see inference_deltas).")
+            raise ValueError(
+                "LingBot-VA reads its camera windows [B, K, C, H, W] (see inference_frame_offsets)."
+            )
         fed = 1 if self._first_chunk else self._chunk_steps // self.config.frame_stride
         keyframes = [{key: batch[key][:, index] for key in keys} for index in range(-fed, 0)]
         batch = {**batch, **keyframes[-1]}  # the current frame

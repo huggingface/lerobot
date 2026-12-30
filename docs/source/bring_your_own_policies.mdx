@@ -23,13 +23,12 @@ Inherit from [`PreTrainedConfig`](https://github.com/huggingface/lerobot/blob/ma
 
 ```python
 # configuration_my_policy.py
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+
 import torch
-from lerobot.configs import PreTrainedConfig
-from lerobot.configs.sampling import FrameSampler, TrainingSampler
-from lerobot.configs.types import Deltas
+
+from lerobot.configs import FrameOffsets, FrameSampler, PreTrainedConfig, TrainingSampler
 from lerobot.optim import AdamWConfig
-from lerobot.optim import CosineDecayWithWarmupSchedulerConfig
 
 @PreTrainedConfig.register_subclass("my_policy")
 @dataclass
@@ -77,40 +76,42 @@ class MyPolicyConfig(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        """What one training sample holds: here, windows around every frame of every episode.
-
-        `Deltas` lists the frames as offsets from the current one. `observation` maps a feature
-        type to its offsets: `VISUAL` (every camera), `STATE`, `ENV` and `ACTION`
-        (`observation.action`, the commands executed at those frames). A declared feature arrives
-        as `[B, T, ...]` with `{key}_is_pad`; an undeclared one as the current frame. An observation
-        key (`"observation.images.top"`) declares that feature alone, overriding its type. `action`
-        lists the targets, e.g. `range(-20, 11, 10)` for VISUAL gives 2 past frames at stride 10,
-        the current one and 1 future frame.
-        """
-        return FrameSampler(Deltas(action=range(self.chunk_size)))
+        """Read one action chunk starting at each anchor frame."""
+        return FrameSampler(FrameOffsets(action=range(self.chunk_size)))
 
     @property
-    def inference_deltas(self) -> Deltas:
+    def inference_frame_offsets(self) -> FrameOffsets:
         """The frames the policy reads at inference: its inputs only, never `action`."""
-        return Deltas()
+        return FrameOffsets()
 ```
 
-`training_sampler` and `inference_deltas` replace `observation_delta_indices`, `action_delta_indices` and `reward_delta_indices` (and the per-modality `image_observation_delta_indices` / `state_observation_delta_indices`). For example `observation_delta_indices = [-1, 0]` with `action_delta_indices = list(range(16))` becomes:
+`training_sampler` and `inference_frame_offsets` replace `observation_delta_indices`, `action_delta_indices` and `reward_delta_indices` (and the per-modality `image_observation_delta_indices` / `state_observation_delta_indices`). For example `observation_delta_indices = [-1, 0]` with `action_delta_indices = list(range(16))` becomes:
 
 ```python
+from lerobot.configs import FeatureType, FrameOffsets, FrameSampler
+
 FrameSampler(
-    Deltas(
+    FrameOffsets(
         observation={FeatureType.VISUAL: [-1, 0], FeatureType.STATE: [-1, 0], FeatureType.ENV: [-1, 0]},
         action=range(16),
     )
 )
 ```
 
+Offsets count frames relative to the sample anchor. At frame 10, `(-10, -5, 0)` reads
+frames 0, 5 and 10. For images, set `observation={FeatureType.VISUAL: (-10, -5, 0)}`.
+Omit a feature to read just its current value. Use `(0,)` to retain a time axis of length one.
+Past commands use `FeatureType.ACTION` inside `observation`. The top-level `action` selects
+training targets. A reward model only needs `training_sampler`.
+
+Pass `training_sampler=cfg.training_sampler` to `LeRobotDataset` or `StreamingLeRobotDataset`.
+The PyTorch `DataLoader(sampler=...)` controls the order of samples.
+
 The samplers live in `lerobot.configs.sampling`:
 
-- `FrameSampler(deltas, drop_first=0, drop_last=0)` gives one sample per frame. `drop_first` and `drop_last` keep the first and last frames of each episode from anchoring a sample, e.g. so that every action window ends inside its episode.
-- `EpisodeSampler(observation={FeatureType.VISUAL: 4}, action=1, starts=(0,))` gives one sample per start: every `stride`-th frame from the start to the end of the episode, for a policy trained over whole episodes. A start before frame 0 shifts the sample, and its positions before the episode repeat the first frame and are flagged in `{key}_is_pad`. Samples of different lengths are padded to the longest of the batch, flagged the same way.
-- To build samples another way, subclass `TrainingSampler` and implement `count(episodes, episode_index)` (how many samples an episode gives per epoch) and `sample(episodes, key)` (the anchor frame and the `Deltas` around it). `episodes` is the dataset's episode metadata, `meta.episodes`: row `i` describes episode `i` (`length`, `tasks`, ...). `key` is a `SampleKey(episode_index, sample_index, epoch)`. Both read metadata only. The training loop shuffles, shards and resumes the samples of any sampler, on every dataset reader.
+- `FrameSampler(offsets, drop_n_first_frames=0, drop_n_last_frames=0)` gives one sample per frame. `drop_n_first_frames` and `drop_n_last_frames` keep the first and last frames of each episode from anchoring a sample, e.g. so that every action window ends inside its episode.
+- `EpisodeSampler(observation_strides={FeatureType.VISUAL: 4}, action_stride=1, starts=(0,))` gives one sample per start: every `stride`-th frame from the start to the end of the episode, for a policy trained over whole episodes. A start before frame 0 shifts the sample, and its positions before the episode repeat the first frame and are flagged in `{key}_is_pad`. Samples of different lengths are padded to the longest of the batch, flagged the same way.
+- To build samples another way, subclass `TrainingSampler` and implement `count(episodes, episode_index)` (how many samples an episode gives per epoch) and `sample(episodes, key)` (the anchor frame and the `FrameOffsets` around it). `episodes` is the dataset's episode metadata, `meta.episodes`: row `i` describes episode `i` (`length`, `tasks`, ...). `key` is a `SampleKey(episode_index, sample_index, epoch)`. Both read metadata only. The training loop shuffles, shards and resumes the samples of any sampler, on every dataset reader.
 
 The string you pass to `@register_subclass` must match `MyPolicy.name` (next section) and is what users supply as `--policy.type` on the CLI. Default to `AdamW` from `lerobot.optim` for `get_optimizer_preset` unless you genuinely need otherwise. `PreTrainedConfig` already declares `dtype: torch.dtype | None`; to give your policy a default precision, redeclare it with a `torch.dtype` value (e.g. `dtype: torch.dtype | None = torch.bfloat16`).
 
@@ -167,7 +168,7 @@ The methods called by the train and inference loops:
 
 | Method                                                            | Used by                | What it does                                                                                                                                                                                                                                                                                 |
 | ----------------------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `predict_action_chunk(batch) -> PolicyOutput`                     | every inference runner | Return the keys the policy adds to a batch in the training layout: the next actions `(B, chunk_size, action_dim)` under `"action"`. The only inference entry point (see [Inference](#inference)).                                                                                            |
+| `predict_action_chunk(batch) -> PolicyOutput`                     | every inference runner | Return the keys the policy adds to a batch in the training layout: the next actions `(B, chunk_size, action_dim)` under `"action"`. The required inference entry point (see [Inference](#inference)).                                                                                        |
 | `forward(batch, reduction="mean") -> tuple[Tensor, dict \| None]` | `lerobot-train`        | Return `(loss, output_dict)`. Accept `reduction="none"` if you want to support per-sample weighting.                                                                                                                                                                                         |
 | `get_optim_params() -> dict`                                      | the optimizer          | Return `self.parameters()` for simple policies; return a named parameter dict for multi-optimizer policies (see `get_optim_params` in [`modeling_act.py`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/policies/act/modeling_act.py) for a per-group learning-rate example). |
 | `reset() -> None` _(optional)_                                    | every inference runner | Clear state the policy keeps between `predict_action_chunk` calls, at the start of each episode. The default does nothing.                                                                                                                                                                   |
@@ -188,24 +189,43 @@ With this one declaration, `--parallelism.dp_shard=N` works out of the box for y
 
 ### Inference
 
-`predict_action_chunk` is the only inference entry point. Every runner (`lerobot-eval`, synchronous and asynchronous rollouts, remote inference) records the observations of each control tick, builds a batch in the training layout, runs the preprocessor, calls `predict_action_chunk` when the previous chunk has executed, runs the postprocessor on the whole chunk and plays the actions back. Your policy keeps no action queue. In your own scripts, [`lerobot.inference.SyncInferenceEngine`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/inference/sync.py), the engine behind synchronous rollouts and `lerobot-eval`, does the same:
+Every policy implements `predict_action_chunk`. The runner records observations at each tick
+and preprocesses one batch per chunk. By default, it calls `predict_action_chunk`, postprocesses
+the whole chunk and plays back one action at a time. The runner owns the action queue.
+
+An action-only policy like [NAT VLA](./nat_vla) can also implement
+`iter_action_blocks(batch, steps)` for synchronous inference. Use it only when each block can
+be postprocessed independently. Yield consecutive `[B, T, A]` tensors in model coordinates
+from the same input batch, covering exactly `steps` actions in total. The engine closes the
+generator on completion or interruption. Use `finally` to release resources. Remote inference
+and real-time chunking still call `predict_action_chunk`.
+
+In your own scripts, [`lerobot.inference.SyncInferenceEngine`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/inference/sync.py), the engine behind synchronous rollouts and `lerobot-eval`, does the same:
 
 ```python
 from lerobot.inference import SyncInferenceEngine
 
 engine = SyncInferenceEngine(policy, preprocessor, postprocessor, fps=fps)
 engine.reset()  # at the start of each episode
-action = engine.step(observation, timestamp)  # every control tick, (B, action_dim)
+action = engine.step(observation, timestamp)  # (B, action_dim)
+env.step(action.cpu().numpy())
+engine.record_dispatch()  # only after the step succeeds
 ```
 
 `observation` is the batch the preprocessor receives, and `timestamp` its capture time, increasing within an episode, in seconds at `fps`. In a simulator, pass the step index and leave `fps` unset.
 
-Observation history is declared only through the config's `inference_deltas` (see [Configuration class](#configuration-class)). Runners deliver each declared feature as `[B, T, ...]` with a `{key}_is_pad` mask, in the layout the dataset loader uses in training, sampling each offset by capture time, one frame per control interval; `observation.action` holds the commands executed at its offsets. An undeclared feature is the current frame, without a time axis.
+Keep the environment order and batch size fixed until reset. Changing an instruction
+discards queued actions for the entire batch. After a denied send, call
+`engine.acknowledge_hold()` once the robot is holding. The rollout dispatch helper handles
+both confirmations. Command history tracks the requested target after a successful send.
+A robot can limit the target before moving. Use measured state to check where it moved.
+
+Observation history is declared only through the config's `inference_frame_offsets` (see [Configuration class](#configuration-class)). Runners deliver each declared feature as `[B, T, ...]` with a `{key}_is_pad` mask, in the layout the dataset loader uses in training, sampling each offset by capture time, one frame per control interval; `observation.action` holds the commands executed at its offsets. An undeclared feature is the current frame, without a time axis.
 
 `chunk_inference_spec()` returns a `ChunkPolicySpec` (`lerobot.policies`). The default predicts `chunk_size` actions and executes `n_action_steps` of them (all when the config has no `n_action_steps`). Override it only to:
 
 - return another chunk length (`prediction_steps`, `execution_steps`),
-- execute every chunk completely before the next call (`complete_execution`), for a policy whose state follows the executed actions, such as a video memory. Such a policy may return shorter chunks, and the frames observed while a chunk executed are an `inference_deltas` window ending at the current frame.
+- execute every chunk completely before the next call (`complete_execution`), for a policy whose state follows the executed actions, such as a video memory. Such a policy may return shorter chunks, and the frames observed while a chunk executed are an `inference_frame_offsets` window ending at the current frame.
 
 ```python
 from dataclasses import replace

@@ -82,7 +82,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         video_decoder_cache_size: int | None = None,
         storage_options: dict[str, str] | None = None,
         subfolder: str | None = None,
-        sampler: TrainingSampler | None = None,
+        training_sampler: TrainingSampler | None = None,
         rename_map: dict[str, str] | None = None,
     ):
         """
@@ -239,7 +239,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 repositories that hold several datasets. ``root`` is then the local copy of the repository
                 and the dataset lives in ``root/subfolder``. Only this folder of the repository is
                 downloaded. Supported for the default storage format only. Defaults to None.
-            sampler (TrainingSampler | None, optional): A policy's training sampler (see
+            training_sampler (TrainingSampler | None, optional): A policy's training sampler (see
                 :mod:`lerobot.configs.sampling`), instead of ``delta_timestamps``: what each item holds and
                 how many items each episode gives. Defaults to None (one item per frame).
             rename_map (dict[str, str] | None, optional): Dataset keys renamed to the sampler's policy keys.
@@ -275,7 +275,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             )
         self._requested_root = Path(root) if root else None
         self.delta_timestamps = delta_timestamps
-        self.sampler = sampler
+        self.training_sampler = training_sampler
         self.rename_map = rename_map
         self.tolerance_s = tolerance_s
         self._video_backend = video_backend if video_backend else get_safe_default_video_backend()
@@ -340,7 +340,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 "root": self._storage_root or root,
                 "episodes": episodes,
                 "delta_timestamps": delta_timestamps,
-                "sampler": sampler,
+                "sampler": training_sampler,
                 "rename_map": rename_map,
                 "image_transforms": image_transforms,
                 "tolerance_s": tolerance_s,
@@ -377,7 +377,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
             image_transforms=image_transforms,
             return_uint8=return_uint8,
             depth_output_unit=depth_output_unit,
-            sampler=sampler,
+            sampler=training_sampler,
             rename_map=rename_map,
         )
         self.reader = reader
@@ -466,7 +466,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
                 image_transforms=self.image_transforms,
                 return_uint8=self._return_uint8,
                 depth_output_unit=self._depth_output_unit,
-                sampler=self.sampler,
+                sampler=self.training_sampler,
                 rename_map=self.rename_map,
             )
         return self.reader
@@ -942,7 +942,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
         obj.delta_timestamps = None
-        obj.sampler = None
+        obj.training_sampler = None
         obj.rename_map = None
         obj.episodes = None
         obj._video_backend = video_backend if video_backend is not None else get_safe_default_video_backend()
@@ -1062,7 +1062,7 @@ class LeRobotDataset(torch.utils.data.Dataset):
         obj.tolerance_s = tolerance_s
         obj.image_transforms = None
         obj.delta_timestamps = None
-        obj.sampler = None
+        obj.training_sampler = None
         obj.rename_map = None
         obj.episodes = None
         obj._video_backend = video_backend if video_backend else get_safe_default_video_backend()

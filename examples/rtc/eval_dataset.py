@@ -246,7 +246,7 @@ class RTCEvaluator:
 
         # Load the dataset as training reads it: through the policy's training sampler
         logging.info(f"Loading dataset: {cfg.dataset.repo_id}")
-        self.dataset = LeRobotDataset(cfg.dataset.repo_id, sampler=cfg.policy.training_sampler)
+        self.dataset = LeRobotDataset(cfg.dataset.repo_id, training_sampler=cfg.policy.training_sampler)
         logging.info(f"Dataset loaded: {len(self.dataset)} samples, {self.dataset.num_episodes} episodes")
 
         # Create preprocessor/postprocessor

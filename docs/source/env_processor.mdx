@@ -21,6 +21,8 @@ The processing order during evaluation is:
 observation = env_preprocessor(observation)   # environment-specific
 action = engine.step(observation, step)       # SyncInferenceEngine: policy preprocessor, predict_action_chunk, postprocessor
 action = env_postprocessor(action)            # environment-specific
+env.step(action)
+engine.record_dispatch()
 ```
 
 ## Writing one

@@ -25,8 +25,8 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LambdaLR
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PreTrainedConfig,
@@ -276,8 +276,8 @@ class LaWAMConfig(PreTrainedConfig):
                 for frame_idx in range(self.num_video_frames)
             ]
         observation = {FeatureType.VISUAL: images, FeatureType.STATE: [0], FeatureType.ENV: [0]}
-        return FrameSampler(Deltas(observation=observation, action=range(self.action_horizon)))
+        return FrameSampler(FrameOffsets(observation=observation, action=range(self.action_horizon)))
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()

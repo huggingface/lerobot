@@ -17,8 +17,8 @@
 from dataclasses import dataclass, field
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PreTrainedConfig,
@@ -208,9 +208,9 @@ class TDMPCConfig(PreTrainedConfig):
             kind: range(self.horizon + 1) for kind in (FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV)
         }
         return FrameSampler(
-            Deltas(observation=observation, action=range(self.horizon), reward=range(self.horizon))
+            FrameOffsets(observation=observation, action=range(self.horizon), reward=range(self.horizon))
         )
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()

@@ -90,7 +90,7 @@ from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_proces
 from lerobot.processor import (
     PolicyProcessorPipeline,
 )
-from lerobot.utils.constants import ACTION, DONE, OBS_IMAGE, OBS_IMAGES, OBS_STR, REWARD
+from lerobot.utils.constants import ACTION, DONE, OBS_IMAGE, OBS_IMAGES, OBS_STR, PREDICTED_CANVAS, REWARD
 from lerobot.utils.device_utils import get_safe_torch_device
 from lerobot.utils.eval_stats import success_summary
 from lerobot.utils.import_utils import _peft_available, register_third_party_plugins, require_package
@@ -255,6 +255,7 @@ def rollout(
 
     all_observations = []
     all_actions = []
+    predicted_frames: list[torch.Tensor] = []
     all_rewards = []
     all_successes = []
     all_dones = []
@@ -321,6 +322,10 @@ def rollout(
 
             # Apply the next action.
             observation, reward, terminated, truncated, info = env.step(action_numpy)
+            engine.record_dispatch()
+            if engine.prediction and PREDICTED_CANVAS in engine.prediction:
+                # The preview follows the first environment and only the actions actually played.
+                predicted_frames.append(engine.prediction[PREDICTED_CANVAS][0].clone())
             if render_callback is not None:
                 render_callback(env)
 
@@ -422,6 +427,8 @@ def rollout(
         "success": torch.stack(all_successes, dim=1),
         "done": torch.stack(all_dones, dim=1),
     }
+    if predicted_frames:
+        ret[PREDICTED_CANVAS] = torch.stack(predicted_frames).permute(0, 2, 3, 1)
     metric_names = sorted({key for metrics in all_metrics for key in metrics})
     if metric_names:
         missing = np.zeros(env.num_envs, dtype=np.float32)
@@ -502,6 +509,7 @@ def eval_policy(
     all_successes = []
     all_seeds: list[int | None] = []
     episode_metrics: list[dict[str, float]] = []
+    predicted_video_paths: list[str] = []
     threads = []  # for video saving threads
     n_episodes_rendered = 0  # for saving the correct number of videos
 
@@ -559,6 +567,12 @@ def eval_policy(
         n_steps = rollout_data["done"].shape[1]
         # Note: this relies on a property of argmax: that it returns the first occurrence as a tiebreaker.
         done_indices = torch.argmax(rollout_data["done"].to(int), dim=1)
+        if videos_dir is not None and PREDICTED_CANVAS in rollout_data:
+            videos_dir.mkdir(parents=True, exist_ok=True)
+            path = videos_dir / f"pred_episode_{batch_ix}.mp4"
+            frames = rollout_data[PREDICTED_CANVAS][: int(done_indices[0]) + 1]
+            write_video(str(path), frames.numpy(), env.unwrapped.metadata["render_fps"])
+            predicted_video_paths.append(str(path))
 
         # Make a mask with shape (batch, n_steps) to mask out rollout data after the first done
         # (batch-element-wise). Note the `done_indices + 1` to make sure to keep the data from the done step.
@@ -676,6 +690,8 @@ def eval_policy(
 
     if max_episodes_rendered > 0:
         info["video_paths"] = video_paths
+    if predicted_video_paths:
+        info["predicted_video_paths"] = predicted_video_paths
 
     policy.train(was_training)
 
@@ -867,11 +883,12 @@ class TaskMetrics(TypedDict):
     max_rewards: list[float]
     successes: list[bool]
     video_paths: list[str]
+    predicted_video_paths: list[str]
     # One entry per episode: seed, success, rewards, and info["metrics"] if the benchmark reports any.
     per_episode: list[dict[str, Any]]
 
 
-ACC_KEYS = ("sum_rewards", "max_rewards", "successes", "video_paths")
+ACC_KEYS = ("sum_rewards", "max_rewards", "successes", "video_paths", "predicted_video_paths")
 
 
 def eval_one(
@@ -922,6 +939,7 @@ def eval_one(
         max_rewards=[ep["max_reward"] for ep in per_episode],
         successes=[ep["success"] for ep in per_episode],
         video_paths=task_result.get("video_paths", []),
+        predicted_video_paths=task_result.get("predicted_video_paths", []),
         per_episode=per_episode,
     )
     return metrics
@@ -986,6 +1004,7 @@ def run_one(
 
     if max_episodes_rendered > 0:
         metrics.setdefault("video_paths", [])
+        metrics.setdefault("predicted_video_paths", [])
     return task_group, task_id, metrics
 
 
@@ -1054,10 +1073,10 @@ def eval_policy_all(
         _append("sum_rewards", metrics.get("sum_rewards"))
         _append("max_rewards", metrics.get("max_rewards"))
         _append("successes", metrics.get("successes"))
-        paths = metrics.get("video_paths", [])
-        if paths:
-            group_acc[group]["video_paths"].extend(paths)
-            overall["video_paths"].extend(paths)
+        for key in ("video_paths", "predicted_video_paths"):
+            paths = metrics.get(key, [])
+            group_acc[group][key].extend(paths)
+            overall[key].extend(paths)
 
     # Choose runner (sequential vs threaded)
     task_runner = partial(
@@ -1132,6 +1151,7 @@ def eval_policy_all(
             "n_success": group_success["n_success"],
             "pc_success_ci95": group_success["pc_success_ci95"],
             "video_paths": list(acc["video_paths"]),
+            "predicted_video_paths": list(acc["predicted_video_paths"]),
         }
 
     # overall aggregates
@@ -1146,6 +1166,7 @@ def eval_policy_all(
         "eval_s": time.time() - start_t,
         "eval_ep_s": (time.time() - start_t) / max(1, len(overall["sum_rewards"])),
         "video_paths": list(overall["video_paths"]),
+        "predicted_video_paths": list(overall["predicted_video_paths"]),
     }
 
     return {

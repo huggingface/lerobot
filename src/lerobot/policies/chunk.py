@@ -31,7 +31,7 @@ class ChunkPolicySpec:
     """How a policy's ``predict_action_chunk`` is driven; the default derives it from the config.
 
     ``predict_action_chunk`` receives batches in the training layout. What it receives is not
-    declared here but by the config's ``inference_deltas``: every declared observation arrives
+    declared here but by the config's ``inference_frame_offsets``: every declared observation arrives
     as ``[B, T, ...]`` with ``{feature}_is_pad``, past executed commands as
     ``observation.action``.
 

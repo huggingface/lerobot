@@ -103,7 +103,6 @@ from .policy_robot_bridge import (
     PolicyActionToRobotActionProcessorStep,
     RobotActionToPolicyActionProcessorStep,
 )
-from .policy_step import PolicyProcessorStep, make_inference_pipeline
 from .relative_action_processor import (
     AbsoluteActionsProcessorStep,
     RelativeActionsProcessorStep,
@@ -159,9 +158,7 @@ __all__ = [
     "make_default_robot_observation_processor",
     "make_policy_processor_pipelines",
     "AbsoluteActionsProcessorStep",
-    "PolicyProcessorStep",
     "RelativeActionsProcessorStep",
-    "make_inference_pipeline",
     "shift_actions",
     "MapDeltaActionToRobotActionStep",
     "MapTensorToDeltaActionDictStep",

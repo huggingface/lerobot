@@ -16,8 +16,9 @@
 
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from functools import partial
+from queue import SimpleQueue
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -177,6 +178,21 @@ class NATVLAPolicy(PreTrainedPolicy):
         actions = tokenizer.decode(stream.decoder.tokens, self.action_dim)[:, : self.config.chunk_size]
         return PolicyOutput(action=actions)
 
+    def iter_action_blocks(self, batch: BatchType, steps: int) -> Generator[Tensor]:
+        """Yield the executable prefix one decoded latent at a time."""
+        stream = self.stream_action_chunk(batch, steps)
+        try:
+            while steps > 0:
+                block = stream.blocks.get()
+                if block is None:
+                    raise stream.error or RuntimeError(
+                        "Generation ended before the requested actions arrived."
+                    )
+                yield block[:, :steps]
+                steps -= block.shape[1]
+        finally:
+            stream.thread.join()
+
     def stream_action_chunk(
         self, batch: dict[str, Tensor], steps: int, executing_actions: Tensor | None = None
     ) -> "ActionStreamHook":
@@ -219,16 +235,13 @@ class NATVLAPolicy(PreTrainedPolicy):
 
 
 class ActionStreamHook(BaseStreamer):
-    """Generation hook: generate() hands it the prompt, then each new token. It feeds the tokens to the
-    tokenizer's streaming decoder and keeps the decoded actions for action(step), which waits until that step
-    is decoded."""
+    """Decode each completed latent into a block of actions. A sentinel wakes the caller on failure."""
 
     def __init__(self, decoder: StreamingDecoder, first_action_token: int) -> None:
         self.decoder, self.first_action_token = decoder, first_action_token
-        self.first_step, self.prompt_seen = decoder.decoded_steps, False
-        self.actions: list[Tensor] = []
+        self.prompt_seen = False
+        self.blocks: SimpleQueue[Tensor | None] = SimpleQueue()
         self.error: BaseException | None = None
-        self.finished, self.arrived = False, threading.Condition()
 
     def start(self, generate: Callable[..., Any], device: torch.device) -> None:
         def generated() -> None:
@@ -236,9 +249,8 @@ class ActionStreamHook(BaseStreamer):
                 generate(streamer=self)
             except BaseException as error:
                 self.error = error
-            with self.arrived:
-                self.finished = True
-                self.arrived.notify_all()
+            finally:
+                self.blocks.put(None)
 
         self.device, self.thread = device, threading.Thread(target=generated)
         self.thread.start()
@@ -250,21 +262,10 @@ class ActionStreamHook(BaseStreamer):
 
         actions = self.decoder.push(value.to(self.device) - self.first_action_token)
         if actions is not None:
-            with self.arrived:
-                self.actions.extend(actions.unbind(1))
-                self.arrived.notify_all()
+            self.blocks.put(actions)
 
     def end(self) -> None:
         pass
-
-    def action(self, step: int) -> Tensor:
-        """The action of the chunk's step `step`, once decoded."""
-        with self.arrived:
-            self.arrived.wait_for(lambda: self.finished or step < self.first_step + len(self.actions))
-
-        if step >= self.first_step + len(self.actions):
-            raise self.error or RuntimeError(f"generation ended before step {step}")
-        return self.actions[step - self.first_step]
 
 
 def lstm_weights_copy_hook(

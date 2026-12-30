@@ -34,7 +34,7 @@ from lerobot.policies.factory import (  # noqa: E402
     make_policy_config,
     make_pre_post_processors,
 )
-from lerobot.utils.constants import ACTION, OBS_STATE  # noqa: E402
+from lerobot.utils.constants import ACTION, OBS_STATE, PREDICTED_CANVAS, STEPS_SUFFIX  # noqa: E402
 from lerobot.utils.random_utils import set_seed  # noqa: E402
 from tests.utils import DEVICE  # noqa: E402
 
@@ -112,7 +112,7 @@ def make_mot_backbone(policy_type: str) -> Qwen3VLMoTConfig | Nemotron3DenseVLMo
     )
 
 
-def make_policy_and_processors(case: dict):
+def make_config(case: dict):
     action_dim = len(case["action_names"])
     config = make_policy_config(
         case["policy_type"],
@@ -142,6 +142,12 @@ def make_policy_and_processors(case: dict):
         config.input_features[OBS_STATE] = PolicyFeature(type=FeatureType.STATE, shape=(action_dim,))
     config.output_features = {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(action_dim,))}
 
+    return config
+
+
+def make_policy_and_processors(case: dict):
+    config = make_config(case)
+    action_dim = len(case["action_names"])
     policy = get_policy_class(case["policy_type"])(config).to(DEVICE)
     dataset_stats = {ACTION: {"q01": -torch.ones(action_dim), "q99": torch.ones(action_dim)}}
     preprocessor, postprocessor = make_pre_post_processors(config, dataset_stats=dataset_stats)
@@ -207,7 +213,10 @@ def test_cosmos3_inference(case):
     action_dim = len(case["action_names"])
 
     torch.manual_seed(1)
-    chunk = policy.predict_action_chunk(preprocessor(observation))[ACTION]
+    batch = preprocessor(observation)
+    output = policy.predict_action_chunk(batch)
+    assert PREDICTED_CANVAS not in output
+    chunk = output[ACTION]
     assert chunk.shape == (BATCH_SIZE, CHUNK_SIZE, action_dim)
 
     actions = postprocessor({ACTION: chunk})[ACTION]
@@ -239,3 +248,35 @@ def test_cosmos3_save_and_load(case, tmp_path):
     torch.manual_seed(1)
     loaded_action = loaded_postprocessor(loaded_policy.predict_action_chunk(loaded_preprocessor(observation)))
     torch.testing.assert_close(loaded_action, action, rtol=0, atol=0)
+
+
+def test_cosmos3_predicted_video_without_tokenizer():
+    """Exercise Nano generation and VAE decoding using local weights and prepared inputs."""
+    case = CASES[0].values[0]
+    config = make_config(case)
+    config.dtype = torch.float32
+    config.n_action_steps = 3
+    config.guidance_scale = 1.0
+    policy = get_policy_class(case["policy_type"])(config).to(DEVICE)
+    batch = {
+        "input_ids": torch.tensor([[1, 2, 3], [2, 3, 4]], device=DEVICE),
+        "pixel_values_videos_gen": torch.randn(2, 3, 1, 32, 64, device=DEVICE),
+        "video_grid_thw_gen": torch.tensor([[2, 2, 4], [2, 2, 4]], device=DEVICE),
+        "second_per_grid_ts_gen": torch.tensor([4 / 15, 4 / 15], device=DEVICE),
+        "attention_mask": torch.ones(2, 3, dtype=torch.long, device=DEVICE),
+        "mm_token_type_ids": torch.zeros(2, 3, dtype=torch.long, device=DEVICE),
+    }
+    torch.manual_seed(1)
+    output = policy.predict_action_chunk(batch)
+    assert PREDICTED_CANVAS not in output
+    chunk = output[ACTION]
+
+    policy.config.save_predicted_video = True
+    torch.manual_seed(1)
+    predicted = policy.predict_action_chunk(batch)
+    torch.testing.assert_close(predicted[ACTION], chunk)
+    frames = predicted[PREDICTED_CANVAS]
+    shape = policy.config.prediction_features[PREDICTED_CANVAS].shape
+    assert frames.shape == (BATCH_SIZE, CHUNK_SIZE, *shape)
+    assert frames.dtype == torch.uint8
+    assert predicted[PREDICTED_CANVAS + STEPS_SUFFIX] == list(range(CHUNK_SIZE))

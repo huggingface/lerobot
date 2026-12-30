@@ -22,8 +22,8 @@ from typing import Any
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -526,8 +526,8 @@ class FastWAMConfig(PreTrainedConfig):
         # The current frame, then future video targets every ``action_video_freq_ratio`` actions.
         video = range(0, self.num_video_frames, self.action_video_freq_ratio)
         observation = dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), video)
-        return FrameSampler(Deltas(observation=observation, action=range(self.action_horizon)))
+        return FrameSampler(FrameOffsets(observation=observation, action=range(self.action_horizon)))
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()

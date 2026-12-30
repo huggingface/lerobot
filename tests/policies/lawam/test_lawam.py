@@ -610,7 +610,7 @@ def test_action_horizon_is_independent_of_control_frequency() -> None:
     cfg.chunk_size = 50
     cfg.action_horizon = 8
 
-    assert list(cfg.training_sampler.deltas.action) == list(range(8))
+    assert list(cfg.training_sampler.offsets.action) == list(range(8))
     policy_cfg = _build_native_policy_config(cfg)
     assert policy_cfg.action_horizon == 50
     assert policy_cfg.effective_action_horizon == 8
@@ -664,7 +664,7 @@ def test_dataset_sampling_uses_the_configured_action_horizon() -> None:
     cfg = make_config()
     cfg.chunk_size = 50
     cfg.action_horizon = 10
-    windows = resolve_windows(cfg.training_sampler.deltas, {ACTION: {}, "observation.images.front": {}})
+    windows = resolve_windows(cfg.training_sampler.offsets, {ACTION: {}, "observation.images.front": {}})
 
     assert windows[ACTION] == tuple(range(10))
     assert windows["observation.images.front"] == (0, 9)

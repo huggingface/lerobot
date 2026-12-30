@@ -415,7 +415,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
 
         Predicts ``chunk_size`` actions and executes ``n_action_steps`` of them (all when the
         config has no ``n_action_steps``). Observation windows are never declared here: they
-        follow the config's ``inference_deltas`` (see :class:`~lerobot.policies.ChunkPolicySpec`).
+        follow the config's ``inference_frame_offsets`` (see :class:`~lerobot.policies.ChunkPolicySpec`).
         Override to return another chunk length or to execute every chunk completely.
         """
         config = self.config
@@ -470,10 +470,10 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
 
     @abc.abstractmethod
     def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
-        """Predict the next actions: the one inference entry point, batch in and batch out.
+        """Predict the next actions: the required inference entry point, batch in and batch out.
 
         ``batch`` is the preprocessor's output, in the training layout: every observation
-        the config's ``inference_deltas`` declare arrives as ``[B, T, ...]`` with
+        the config's ``inference_frame_offsets`` declare arrives as ``[B, T, ...]`` with
         ``{key}_is_pad`` (past executed commands as ``observation.action``), the others as the
         current frame. Runners also put the sampling inputs there: ``noise`` (the starting
         sample, shaped as the policy would draw it) and, for Real-Time Chunking, the previous
@@ -482,10 +482,10 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
 
         Returns a `PolicyOutput`: only the keys the policy adds to ``batch``, never a modified
         copy of it, so ``{**batch, **output}`` is the batch after the policy (what
-        `lerobot.processor.PolicyProcessorStep` hands to the postprocessor):
+        `lerobot.inference.PolicyProcessorStep` hands to the postprocessor):
 
         - ``"action"``: the chunk ``[B, H, A]`` in model coordinates. The postprocessor turns
-          it into the command to execute (see `lerobot.processor.PolicyProcessorStep`).
+          it into the command to execute (see `lerobot.inference.PolicyProcessorStep`).
         - ``"prediction.*"`` (optional): what the policy predicts besides it, one value per
           environment, under the keys :attr:`~lerobot.configs.PreTrainedConfig.prediction_features`
           declares: frames as ``prediction.images.<camera>`` (``[B, C, H, W]``, at the policy's

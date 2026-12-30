@@ -19,8 +19,8 @@ from dataclasses import dataclass, field
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -57,7 +57,7 @@ class PI05Config(PreTrainedConfig):
     # such as `lerobot/robomme` needs `memory_stride=10` for the same one second.
     use_visual_memory: bool = False
     use_proprioceptive_memory: bool = False
-    memory_frames: int = 6
+    memory_frames: int = 6  # Includes the current frame.
     memory_stride: int = 30
     memory_temporal_attention_every: int = 4
 
@@ -209,11 +209,11 @@ class PI05Config(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        return FrameSampler(Deltas(observation=self._memory_windows(), action=range(self.chunk_size)))
+        return FrameSampler(FrameOffsets(observation=self._memory_windows(), action=range(self.chunk_size)))
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas(observation=self._memory_windows())
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets(observation=self._memory_windows())
 
     def _memory_windows(self) -> dict[FeatureType, range]:
         """MEM conditions on ``memory_frames`` frames ``memory_stride`` apart, the current one last."""

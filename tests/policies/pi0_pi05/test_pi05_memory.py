@@ -37,9 +37,9 @@ def test_pi05_memory_delta_indices_are_modality_specific():
         memory_frames=6,
         memory_stride=10,
     )
-    assert FeatureType.VISUAL not in baseline.training_sampler.deltas.observation
-    assert FeatureType.STATE not in baseline.training_sampler.deltas.observation
-    assert list(memory.training_sampler.deltas.observation[FeatureType.VISUAL]) == [
+    assert FeatureType.VISUAL not in baseline.training_sampler.offsets.observation
+    assert FeatureType.STATE not in baseline.training_sampler.offsets.observation
+    assert list(memory.training_sampler.offsets.observation[FeatureType.VISUAL]) == [
         -50,
         -40,
         -30,
@@ -47,7 +47,14 @@ def test_pi05_memory_delta_indices_are_modality_specific():
         -10,
         0,
     ]
-    assert list(memory.training_sampler.deltas.observation[FeatureType.STATE]) == [-50, -40, -30, -20, -10, 0]
+    assert list(memory.training_sampler.offsets.observation[FeatureType.STATE]) == [
+        -50,
+        -40,
+        -30,
+        -20,
+        -10,
+        0,
+    ]
 
 
 @pytest.mark.dataset
@@ -71,7 +78,7 @@ def test_delta_timestamps_respect_raw_robomme_rename_map():
         "state": "observation.state",
         "actions": "action",
     }
-    windows = resolve_windows(config.training_sampler.deltas, metadata.features, rename_map)
+    windows = resolve_windows(config.training_sampler.offsets, metadata.features, rename_map)
     assert windows["image"] == (-10, -5, 0)
     assert windows["wrist_image"] == (-10, -5, 0)
     assert windows["state"] == (-10, -5, 0)
@@ -93,7 +100,7 @@ def test_visual_memory_requires_a_matching_image_key():
     from lerobot.datasets.sample_windows import resolve_windows
 
     config = PI05Config(use_visual_memory=True, memory_frames=3, memory_stride=5)
-    deltas = config.training_sampler.deltas
+    deltas = config.training_sampler.offsets
 
     # Singular `observation.image` is a valid LeRobot convention and must get history.
     assert resolve_windows(deltas, {"observation.image": {}, "action": {}})["observation.image"] == (

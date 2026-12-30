@@ -15,8 +15,8 @@
 from dataclasses import dataclass, field
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -162,8 +162,8 @@ class SmolVLAConfig(PreTrainedConfig):
     def training_sampler(self) -> TrainingSampler:
         # Trained on one-frame observation windows ([B, 1, ...]); served the current frame.
         current = {kind: [0] for kind in (FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV)}
-        return FrameSampler(Deltas(observation=current, action=range(self.chunk_size)))
+        return FrameSampler(FrameOffsets(observation=current, action=range(self.chunk_size)))
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()

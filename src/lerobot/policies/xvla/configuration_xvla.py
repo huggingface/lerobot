@@ -24,8 +24,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -264,8 +264,8 @@ class XVLAConfig(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        return FrameSampler(Deltas(action=range(self.chunk_size)))
+        return FrameSampler(FrameOffsets(action=range(self.chunk_size)))
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()

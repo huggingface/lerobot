@@ -26,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
-from .types import Deltas, FeatureType
+from .types import FeatureType, FrameOffsets
 
 if TYPE_CHECKING:
     import datasets
@@ -42,7 +42,7 @@ class SampleKey(NamedTuple):
 
 @dataclass(frozen=True)
 class Sample:
-    """The frames a sample reads: ``deltas`` around frame ``anchor`` of its episode.
+    """The frames a sample reads: ``offsets`` around frame ``anchor`` of its episode.
 
     ``anchor`` is episode-local and can lie outside the episode. As for any window, the positions
     outside the episode repeat its first or last frame and are flagged in ``{key}_is_pad``; an
@@ -50,7 +50,7 @@ class Sample:
     """
 
     anchor: int
-    deltas: Deltas
+    offsets: FrameOffsets
 
 
 class TrainingSampler(abc.ABC):
@@ -75,27 +75,34 @@ class TrainingSampler(abc.ABC):
 
 @dataclass(frozen=True)
 class FrameSampler(TrainingSampler):
-    """One sample per frame: ``deltas`` around every frame of the episode.
+    """One sample per eligible anchor frame. Each sample can contain several frames.
 
     Attributes:
-        deltas: The windows around each frame.
-        drop_first: Frames at the start of each episode that never anchor a sample.
-        drop_last: Frames at the end of each episode that never anchor a sample.
+        offsets: The windows around each frame.
+        drop_n_first_frames: Frames at the start of each episode that never anchor a sample.
+        drop_n_last_frames: Frames at the end of each episode that never anchor a sample.
     """
 
-    deltas: Deltas = field(default_factory=Deltas)
-    drop_first: int = 0
-    drop_last: int = 0
+    offsets: FrameOffsets = field(default_factory=FrameOffsets)
+    drop_n_first_frames: int = 0
+    drop_n_last_frames: int = 0
 
     def __post_init__(self) -> None:
-        if self.drop_first < 0 or self.drop_last < 0:
-            raise ValueError(f"Dropped frames must be >= 0, got {self.drop_first} and {self.drop_last}.")
+        if any(
+            not isinstance(n, int) or isinstance(n, bool)
+            for n in (self.drop_n_first_frames, self.drop_n_last_frames)
+        ):
+            raise TypeError("Dropped frame counts must be integers.")
+        if self.drop_n_first_frames < 0 or self.drop_n_last_frames < 0:
+            raise ValueError(
+                f"Dropped frames must be >= 0, got {self.drop_n_first_frames} and {self.drop_n_last_frames}."
+            )
 
     def count(self, episodes: "datasets.Dataset", episode_index: int) -> int:
-        return max(0, episodes[episode_index]["length"] - self.drop_first - self.drop_last)
+        return max(0, episodes[episode_index]["length"] - self.drop_n_first_frames - self.drop_n_last_frames)
 
     def sample(self, episodes: "datasets.Dataset", key: SampleKey) -> Sample:
-        return Sample(self.drop_first + key.sample_index, self.deltas)
+        return Sample(self.drop_n_first_frames + key.sample_index, self.offsets)
 
 
 @dataclass(frozen=True)
@@ -106,22 +113,22 @@ class EpisodeSampler(TrainingSampler):
     of the batch and flags the padding in ``{key}_is_pad``.
 
     Attributes:
-        observation: Stride per observation feature type or key, as in
-            :class:`~lerobot.configs.types.Deltas`; undeclared observations are read at the start.
-        action: Stride of ``action``, or ``None`` to read it at the start only.
-        reward: Stride of the reward, or ``None`` to read it at the start only.
+        observation_strides: Stride per observation feature type or key, as in
+            :class:`~lerobot.configs.types.FrameOffsets`; undeclared observations are read at the start.
+        action_stride: Stride of ``action``, or ``None`` to read it at the start only.
+        reward_stride: Stride of the reward, or ``None`` to read it at the start only.
         starts: Episode frames samples start from, one sample each. A start before frame 0 (e.g.
             ``range(-31, 1)``) shifts every position of the sample: the positions before the episode
             repeat its first frame and are flagged as padding.
     """
 
-    observation: Mapping[FeatureType, int] | Mapping[str, int] = field(default_factory=dict)
-    action: int | None = None
-    reward: int | None = None
+    observation_strides: Mapping[FeatureType, int] | Mapping[str, int] = field(default_factory=dict)
+    action_stride: int | None = None
+    reward_stride: int | None = None
     starts: Sequence[int] = (0,)
 
     def __post_init__(self) -> None:
-        strides = [*self.observation.values(), self.action, self.reward]
+        strides = [*self.observation_strides.values(), self.action_stride, self.reward_stride]
         if any(s is not None and (type(s) is not int or s <= 0) for s in strides):
             raise ValueError(f"Strides must be positive integers, got {strides}.")
         object.__setattr__(self, "starts", tuple(self.starts))
@@ -135,10 +142,10 @@ class EpisodeSampler(TrainingSampler):
         length = episodes[key.episode_index]["length"]
         start = self._starts(length)[key.sample_index]
         span = length - start
-        observation = {kind: range(0, span, stride) for kind, stride in self.observation.items()}
-        action = range(0, span, self.action) if self.action is not None else None
-        reward = range(0, span, self.reward) if self.reward is not None else None
-        return Sample(start, Deltas(observation=observation, action=action, reward=reward))
+        observation = {kind: range(0, span, stride) for kind, stride in self.observation_strides.items()}
+        action = range(0, span, self.action_stride) if self.action_stride is not None else None
+        reward = range(0, span, self.reward_stride) if self.reward_stride is not None else None
+        return Sample(start, FrameOffsets(observation=observation, action=action, reward=reward))
 
     def _starts(self, length: int) -> tuple[int, ...]:
         """The starts that leave at least one frame of an episode of ``length`` frames."""

@@ -668,7 +668,7 @@ def test_factory(env_name, repo_id, policy_name):
 
     # Every window of the sampler is in the item.
     sampler = cfg.policy.training_sampler
-    if sampler.deltas.action is not None:  # type: ignore[attr-defined]
+    if sampler.offsets.action is not None:  # type: ignore[attr-defined]
         assert ACTION in windows
 
 

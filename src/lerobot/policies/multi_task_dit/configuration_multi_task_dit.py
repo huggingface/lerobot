@@ -18,8 +18,8 @@ import logging
 from dataclasses import dataclass, field
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PreTrainedConfig,
@@ -263,16 +263,16 @@ class MultiTaskDiTConfig(PreTrainedConfig):
         window = range(1 - self.n_obs_steps, 1)
         observation = dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), window)
         return FrameSampler(
-            Deltas(
+            FrameOffsets(
                 observation=observation,
                 action=range(1 - self.n_obs_steps, 1 - self.n_obs_steps + self.horizon),
             ),
-            drop_last=self.drop_n_last_frames or 0,
+            drop_n_last_frames=self.drop_n_last_frames or 0,
         )
 
     @property
-    def inference_deltas(self) -> Deltas:
+    def inference_frame_offsets(self) -> FrameOffsets:
         window = range(1 - self.n_obs_steps, 1)
-        return Deltas(
+        return FrameOffsets(
             observation=dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), window)
         )

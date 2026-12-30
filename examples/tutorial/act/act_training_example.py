@@ -35,7 +35,7 @@ def main():
     policy.to(device)
 
     # The policy declares what a training sample holds: ACT predicts `chunk_size` future actions.
-    dataset = LeRobotDataset(dataset_id, sampler=cfg.training_sampler)
+    dataset = LeRobotDataset(dataset_id, training_sampler=cfg.training_sampler)
 
     # Create the optimizer and dataloader for offline training
     optimizer = cfg.get_optimizer_preset().build(policy.parameters())

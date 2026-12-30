@@ -216,16 +216,18 @@ engine = SyncInferenceEngine(policy, preprocessor, postprocessor, fps=policy.con
 engine.reset()
 # On every control tick, with the observation's capture time in seconds:
 absolute_command = engine.step(observation, timestamp)
+# After the caller sends the command successfully
+engine.record_dispatch()
 ```
 
 The engine records every tick and serves the image/state window and, when the checkpoint conditions on
-past commands or predicts command deltas, the preceding commands as `observation.command_history`. The
+past commands or predicts command deltas, the preceding commands as `observation.action`. The
 postprocessor undoes normalization and integrates deltas over the whole chunk from the last command.
 Commands before the first one of an episode are taken as the measured state. Direct policy outputs are
 normalized and must be postprocessed. RTC is not supported.
 
 For the default single-timestep policy, current images and measured state are sufficient. For offline
-prediction with an explicit delta anchor, supply `observation.command_history` with one preceding command;
+prediction with an explicit delta anchor, supply `observation.action` with one preceding command;
 this anchors output integration without adding a command to the model's conditioning. Checkpoints explicitly
 configured for multiple observation timesteps require `policy.config.n_obs_steps` images/states and command
 history. Pass inputs through the preprocessor, call `predict_action_chunk`, then postprocess.

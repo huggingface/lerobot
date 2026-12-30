@@ -38,11 +38,11 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.configs.types import Deltas
-from lerobot.policies.utils import prepare_observation_for_inference
+from lerobot.configs import FrameOffsets, PreTrainedConfig
+from lerobot.policies import prepare_observation_for_inference
 from lerobot.utils.constants import OBS_ACTION
 
 
@@ -51,7 +51,7 @@ def policy_history(
 ) -> dict[str, tuple[int, ...]]:
     """The offsets before the current frame of every input a policy's chunk calls read.
 
-    Windows come from the config's ``inference_deltas`` (see :meth:`Deltas.windows`): an
+    Windows come from the config's ``inference_frame_offsets`` (see :meth:`FrameOffsets.windows`): an
     observation window ends at the current frame, which arrives with the observation, and
     past commands (``observation.action``) lie before it. A declared window with no past
     frame keeps its key: the policy still gets the feature with a time axis.
@@ -62,14 +62,18 @@ def policy_history(
             to key the history the way a recorder sees it.
 
     Raises:
-        ValueError: If the inference deltas declare targets, or windows a runner cannot serve.
+        ValueError: If the inference frame offsets declare targets, or windows a runner cannot serve.
     """
-    deltas = getattr(config, "inference_deltas", None) or Deltas()
-    if deltas.action is not None or deltas.reward is not None:
-        raise ValueError("Inference deltas declare inputs only: use observation ACTION for past commands.")
+    frame_offsets = getattr(config, "inference_frame_offsets", None) or FrameOffsets()
+    if frame_offsets.action is not None or frame_offsets.reward is not None:
+        raise ValueError(
+            "Inference frame offsets declare inputs only: use observation ACTION for past commands."
+        )
     features = getattr(config, "input_features", None) or {}
     history: dict[str, tuple[int, ...]] = {}
-    for key, offsets in deltas.windows({key: feature.type for key, feature in features.items()}).items():
+    for key, offsets in frame_offsets.windows(
+        {key: feature.type for key, feature in features.items()}
+    ).items():
         if list(offsets) != sorted(set(offsets)):
             raise ValueError(
                 f"The inference window of {key} must be distinct ascending offsets, got {offsets}."
@@ -107,6 +111,15 @@ class _Tick:
     action: Any = None
 
 
+def _snapshot(value: Any) -> Any:
+    """Keep the captured value even when the producer reuses its buffer."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone()
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    return value
+
+
 class ExecutionRecord:
     """Per-tick observations and dispatched actions since the last reset.
 
@@ -138,6 +151,7 @@ class ExecutionRecord:
         self._keep_seconds = (lookback + 2) * interval
         self._pad_action = action_padding_value
         self._ticks: deque[_Tick] = deque()
+        self._held_command: Any = None
         self._start: float | None = None
         self._first: dict[str, Any] = {}
 
@@ -149,6 +163,7 @@ class ExecutionRecord:
     def clear(self) -> None:
         """Start a new episode: earlier ticks become padding."""
         self._ticks.clear()
+        self._held_command = None
         self._start = None
         self._first = {}
 
@@ -160,19 +175,22 @@ class ExecutionRecord:
             if time == self._ticks[-1].time:
                 return  # the same capture published again
             raise ValueError("Execution record ticks must have increasing capture times.")
-        kept = {name: values[name] for name in self._features if name in values}
+        kept = {name: _snapshot(values[name]) for name in self._features if name in values}
         if missing := self._features - kept.keys():
             raise ValueError(f"Observation lacks recorded history features: {sorted(missing)}.")
         if self._start is None:
             self._start, self._first = time, kept
         self._ticks.append(_Tick(time, kept))
         while len(self._ticks) > 1 and self._ticks[1].time < self._ticks[-1].time - self._keep_seconds:
-            self._ticks.popleft()
+            # A command stays in force even after its observation leaves the window.
+            evicted = self._ticks.popleft()
+            if evicted.action is not None:
+                self._held_command = evicted.action
 
     def dispatched(self, action: Any) -> None:
         """Attach the action the latest tick dispatched."""
-        if self.active and self._ticks and self._ticks[-1].action is None:
-            self._ticks[-1].action = action
+        if OBS_ACTION in self.history and self._ticks and self._ticks[-1].action is None:
+            self._ticks[-1].action = _snapshot(action)
 
     def sample(self, time: float) -> dict[str, tuple[Any, ...]]:
         """Sample the declared history for a request whose observation was captured at ``time``.
@@ -217,7 +235,8 @@ class ExecutionRecord:
     def _command(self, tick: int) -> Any:
         """The command in effect at ``tick``: the last one dispatched at or before it."""
         return next(
-            (self._ticks[i].action for i in range(tick, -1, -1) if self._ticks[i].action is not None), None
+            (self._ticks[i].action for i in range(tick, -1, -1) if self._ticks[i].action is not None),
+            self._held_command,
         )
 
     def _padding(self, key: str) -> Any:

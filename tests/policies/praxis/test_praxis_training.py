@@ -121,7 +121,7 @@ def test_window_recipe_constants() -> None:
     cfg = policy.config
     assert cfg.window_frames == 93 and cfg.drop_n_last_frames == 93
     sampler = cfg.training_sampler
-    deltas = sampler.deltas
+    deltas = sampler.offsets
     assert deltas.observation[FeatureType.VISUAL] == tuple(range(93)) and deltas.action == tuple(range(93))
     assert window_fits(102, 93, 15.0) and not window_fits(93, 93, 15.0)
     # The recipe's last window of a 200-frame episode starts at frame 106 (ends one frame before the

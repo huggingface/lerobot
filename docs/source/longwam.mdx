@@ -90,6 +90,8 @@ engine.reset()
 # observation contains both current camera images, observation.state, and task.
 # Call on every control tick, with the step index as time.
 action = engine.step(observation, step)
+env.step(action.cpu().numpy())
+engine.record_dispatch()
 ```
 
 The engine records every tick and passes each camera's strided past window,

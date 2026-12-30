@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass, field
 
-from lerobot.configs import Deltas, FrameSampler, NormalizationMode, PreTrainedConfig, TrainingSampler
+from lerobot.configs import FrameOffsets, FrameSampler, NormalizationMode, PreTrainedConfig, TrainingSampler
 from lerobot.optim import MultiAdamConfig
 from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
 
@@ -221,8 +221,8 @@ class GaussianActorConfig(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        return FrameSampler(Deltas())  # SAC trains on single transitions
+        return FrameSampler(FrameOffsets())  # SAC trains on single transitions
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()

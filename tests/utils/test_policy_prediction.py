@@ -21,11 +21,11 @@ import pytest
 import torch
 
 from lerobot.configs import FeatureType, PolicyFeature
-from lerobot.inference import rename_prediction
+from lerobot.inference import PolicyProcessorStep, rename_prediction
 from lerobot.inference.execution import prediction_at
 from lerobot.inference.prediction import validate_prediction
 from lerobot.lerobot_types import TransitionKey
-from lerobot.processor import PolicyProcessorStep, batch_to_transition, create_transition, transition_to_batch
+from lerobot.processor import batch_to_transition, create_transition, transition_to_batch
 from lerobot.utils.constants import ACTION, PREDICTED_ACTION, PREDICTION
 
 # What a policy predicted for two environments.
@@ -132,3 +132,22 @@ def test_log_visualization_data_shows_the_step_prediction(monkeypatch):
 
     assert logged[0]["prediction"] == prediction
     assert logged[1]["prediction"] is None
+
+
+def test_original_action_key_is_reserved():
+    step = PolicyProcessorStep(_policy({ACTION: torch.ones(1, 2, 3), PREDICTED_ACTION: torch.zeros(1, 2, 3)}))
+    with pytest.raises(ValueError, match="reserved"):
+        step.predict({})
+
+
+@pytest.mark.parametrize("steps", [[0, 0, 1], [], 1, None])
+def test_prediction_steps_must_identify_distinct_frames(steps):
+    with pytest.raises(ValueError, match="ascending chunk indices"):
+        validate_prediction({**PREDICTION_B2, "prediction.images.top_steps": steps}, DECLARED, 2, 8)
+
+
+def test_timing_needs_a_visual_prediction():
+    with pytest.raises(ValueError, match="Only visual"):
+        validate_prediction({"prediction.subtask": ["move"], "prediction.subtask_steps": [0]}, DECLARED, 1, 8)
+    with pytest.raises(ValueError, match="no prediction"):
+        validate_prediction({"prediction.images.top_steps": [0]}, DECLARED, 1, 8)

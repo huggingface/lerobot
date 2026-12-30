@@ -28,8 +28,8 @@ from dataclasses import dataclass, field
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -194,14 +194,14 @@ class LingBotVAConfig(PreTrainedConfig):
         # Future frames are video targets (see ``frame_stride``).
         video = range(0, self.frame_chunk_size * 4 * self.frame_stride, self.frame_stride)
         observation = dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), video)
-        return FrameSampler(Deltas(observation=observation, action=range(self.chunk_size)))
+        return FrameSampler(FrameOffsets(observation=observation, action=range(self.chunk_size)))
 
     @property
-    def inference_deltas(self) -> Deltas:
+    def inference_frame_offsets(self) -> FrameOffsets:
         # The frames observed while the previous chunk executed, the last one current
         # (see ``LingBotVAPolicy.predict_action_chunk``).
         window = range(self.frame_stride - self.chunk_size, 1, self.frame_stride)
-        return Deltas(observation=dict.fromkeys(self.obs_cam_keys, window))
+        return FrameOffsets(observation=dict.fromkeys(self.obs_cam_keys, window))
 
     @property
     def prediction_features(self) -> dict[str, PolicyFeature]:

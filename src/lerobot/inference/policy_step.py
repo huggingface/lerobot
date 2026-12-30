@@ -15,19 +15,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 
 from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import EnvTransition, PolicyPrediction
+from lerobot.policies import PreTrainedPolicy
+from lerobot.processor import DataProcessorPipeline, ProcessorStep, batch_to_transition, transition_to_batch
 from lerobot.utils.constants import ACTION, PREDICTED_ACTION, PREDICTION, PREDICTION_PREFIX
-
-from .converters import batch_to_transition, transition_to_batch
-from .pipeline import DataProcessorPipeline, ProcessorStep
-
-if TYPE_CHECKING:  # a runtime import would be circular: policies import this package
-    from lerobot.policies.pretrained import PreTrainedPolicy
 
 
 class PolicyProcessorStep(ProcessorStep):
@@ -56,10 +52,11 @@ class PolicyProcessorStep(ProcessorStep):
         name = type(self.policy).__name__
         if not isinstance(action, torch.Tensor):
             raise TypeError(f"{name}.predict_action_chunk must return an action tensor.")
+        if PREDICTED_ACTION in output:
+            raise ValueError(f"{PREDICTED_ACTION!r} is reserved for the original action chunk.")
         if unknown := [key for key in output if not key.startswith(PREDICTION_PREFIX)]:
             raise ValueError(f"{name}.predict_action_chunk returned keys outside prediction.*: {unknown}.")
-        prediction: PolicyPrediction = {PREDICTED_ACTION: action, **output}
-        return {**batch, ACTION: action.clone(), PREDICTION: prediction}
+        return with_actions(batch, action, output)
 
     def reset(self) -> None:
         """Start a new episode."""
@@ -70,6 +67,14 @@ class PolicyProcessorStep(ProcessorStep):
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
         """The policy adds the action; observation features pass through."""
         return features
+
+
+def with_actions(
+    batch: dict[str, Any], action: torch.Tensor, predictions: PolicyPrediction | None = None
+) -> dict[str, Any]:
+    """Keep the original model actions separate from the copy for postprocessing."""
+    prediction: PolicyPrediction = {PREDICTED_ACTION: action, **(predictions or {})}
+    return {**batch, ACTION: action.clone(), PREDICTION: prediction}
 
 
 def make_inference_pipeline(

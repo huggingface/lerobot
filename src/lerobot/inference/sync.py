@@ -26,10 +26,11 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from contextlib import nullcontext
 from copy import copy
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
 
 import torch
 from torch import Tensor
@@ -41,11 +42,11 @@ from lerobot.processor import (
     RenameObservationsProcessorStep,
     create_transition,
 )
-from lerobot.utils.constants import ACTION, OBS_PREFIX, OBS_STR
+from lerobot.utils.constants import ACTION, OBS_ACTION, OBS_PREFIX, OBS_STR, TASK
 from lerobot.utils.feature_utils import build_dataset_frame
 
 from .base import InferenceEngine, InferenceRobot, PolicyQuery
-from .contracts import ActionChunk, ActionProvenance, ExecutionMode, ObservationSnapshot
+from .contracts import ActionChunk, ActionProvenance, ChunkPolicySpec, ExecutionMode, ObservationSnapshot
 from .execution import ChunkRuntime
 from .history import ExecutionRecord, apply_history, history_tensor, policy_history, recorded_names
 from .prediction import chunk_inference_context, predict_chunk, rename_prediction
@@ -53,13 +54,29 @@ from .prediction import chunk_inference_context, predict_chunk, rename_predictio
 logger = logging.getLogger(__name__)
 
 
+@runtime_checkable
+class _StreamingPolicy(Protocol):
+    """Optional for action-only policies whose postprocessor can process independent blocks."""
+
+    def iter_action_blocks(self, batch: dict[str, Any], steps: int) -> Generator[Tensor]:
+        """Yield exactly ``steps`` actions in ordered [B, T, A] blocks. Release resources on close."""
+        ...
+
+
+@dataclass
+class _ActionStream:
+    blocks: Generator[Tensor]
+    prepared: dict[str, Any]
+    remaining: int
+
+
 class SyncInferenceEngine(InferenceEngine):
     """Record every tick, predict a chunk inline when the previous one has executed, play it back.
 
     ``step`` takes batched observations (``[B, ...]``, any number of environments) and
     returns ``[B, A]``; ``get_action`` serves one robot from its observation frame. Each
-    chunk runs ``preprocessor -> predict_action_chunk -> postprocessor`` once, on the
-    policy's declared observation windows.
+    chunk uses one preprocessed observation window. A streaming policy can deliver
+    the actions in blocks, each validated and postprocessed before playback.
     """
 
     def __init__(
@@ -81,7 +98,7 @@ class SyncInferenceEngine(InferenceEngine):
         Args:
             policy: The policy; its ``chunk_inference_spec`` and config say what to sample.
             preprocessor: Its saved preprocessor; runs once per chunk.
-            postprocessor: Its saved postprocessor; runs on whole chunks.
+            postprocessor: Its saved postprocessor; runs on whole chunks or streamed blocks.
             fps: Ticks per unit of the times passed to ``step``: the control rate for times in
                 seconds. ``None`` counts times in ticks (e.g. simulation steps).
             observation_keys: Keys of the observations passed to ``step``, before any rename;
@@ -102,6 +119,7 @@ class SyncInferenceEngine(InferenceEngine):
         self._robot_type = robot_type
         self._robot = robot_wrapper
         self._spec = policy.chunk_inference_spec()
+        self._stream: _ActionStream | None = None
         if observation_keys is None:
             observation_keys = [key for key in self._dataset_features if key.startswith(OBS_STR)] or list(
                 policy.config.input_features or {}
@@ -118,7 +136,9 @@ class SyncInferenceEngine(InferenceEngine):
         action_feature = (getattr(policy.config, "output_features", None) or {}).get(ACTION)
         self._action_dim = action_feature.shape[0] if action_feature is not None else None
         self._model_action_dim: int | None = None
-        self._batch_size = 1
+        self._batch_size: int | None = None
+        self._pending_dispatch: Tensor | None = None
+        self._instructions: tuple[str, ...] | None = None
         interval = 1 / fps if fps else 1.0
         self._record = ExecutionRecord(
             policy_history(policy.config, names),
@@ -144,7 +164,7 @@ class SyncInferenceEngine(InferenceEngine):
         logger.info("SyncInferenceEngine initialized (device=%s)", self._device)
 
     def _padding_action(self) -> Tensor:
-        if self._action_dim is None:
+        if self._action_dim is None or self._batch_size is None:
             raise ValueError("Command history padding needs the policy's action feature.")
         return torch.zeros(self._batch_size, self._action_dim)
 
@@ -153,16 +173,26 @@ class SyncInferenceEngine(InferenceEngine):
         logger.info("SyncInferenceEngine started (inline mode — no background thread)")
 
     def stop(self) -> None:
-        """No background resources to stop."""
+        """Release any generation still in progress."""
+        self.drop_queued_actions()
         logger.info("SyncInferenceEngine stopped")
+
+    def _close_stream(self) -> None:
+        if self._stream is not None:
+            stream, self._stream = self._stream, None
+            stream.blocks.close()
 
     def reset(self) -> None:
         """Start a new episode: reset the policy, its processors, the record and the chunk."""
         logger.info("Resetting sync inference state (policy + processors)")
+        self._close_stream()
         self._policy.reset()
         self._preprocessor.reset()
         self._postprocessor.reset()
         self._record.clear()
+        self._pending_dispatch = None
+        self._instructions = None
+        self._batch_size = None
         self._runtime.invalidate()
         self.prediction = None
         # The policy was just reset, so a pending task change has nothing stale to flush.
@@ -170,7 +200,7 @@ class SyncInferenceEngine(InferenceEngine):
 
     @property
     def queued_actions(self) -> int:
-        """Actions of the current chunk not yet played back."""
+        """Actions ready for playback, excluding blocks still being generated."""
         return self._runtime.queue.qsize()
 
     def drop_queued_actions(self) -> None:
@@ -179,15 +209,33 @@ class SyncInferenceEngine(InferenceEngine):
         A policy fed back its complete chunks cannot continue after an interrupted
         one, so for it this starts a new episode.
         """
-        if self._spec.complete_execution and self.queued_actions:
+        if self._spec.complete_execution and (
+            self.queued_actions or self._pending_dispatch is not None or self._stream is not None
+        ):
             self.reset()
+            return
+        self._close_stream()
+        self._pending_dispatch = None
         self._runtime.invalidate()
+
+    def acknowledge_hold(self) -> None:
+        """Plan from a fresh observation when motion resumes."""
+        self.drop_queued_actions()
+
+    def record_dispatch(self) -> None:
+        """Confirm the last proposed command after a successful send or environment step."""
+        super().record_dispatch()
+        if self._pending_dispatch is not None:
+            self._record.dispatched(self._pending_dispatch)
+            self._pending_dispatch = None
 
     def step(
         self, observation: dict[str, Any], time: float, recorded: Mapping[str, Any] | None = None
     ) -> Tensor:
         """Record this tick and return its postprocessed action ``[B, A]``.
 
+        Call :meth:`record_dispatch` after the environment accepts the command.
+        Keep the batch size and environment order fixed until :meth:`reset`.
         When this tick starts a new chunk, :attr:`prediction` holds what the policy predicted
         besides it (``None`` otherwise).
 
@@ -198,20 +246,54 @@ class SyncInferenceEngine(InferenceEngine):
                 defaults to the observation's tensors.
         """
         tensors = {key: value for key, value in observation.items() if isinstance(value, Tensor)}
-        self._batch_size = next(iter(tensors.values())).shape[0] if tensors else 1
+        sizes = {
+            value.shape[0] for key, value in tensors.items() if key.startswith(OBS_PREFIX) and value.ndim
+        }
+        if len(sizes) > 1:
+            raise ValueError(f"Observation batch sizes disagree: {sorted(sizes)}.")
+        batch_size = next(iter(sizes), 1)
+        if self._batch_size is not None and batch_size != self._batch_size:
+            raise ValueError(
+                "Batch size changed within an episode. Reset the engine before changing environments."
+            )
+        if self._pending_dispatch is not None:
+            # A failed send or step left a gap in the sequence this policy depends on.
+            self.drop_queued_actions()
+        tasks = observation.get(TASK)
+        instructions = (tasks,) if isinstance(tasks, str) else tuple(tasks) if tasks is not None else ()
+        if self._instructions is not None and self._instructions != instructions:
+            # The queue holds one chunk for the whole batch.
+            self.drop_queued_actions()
+        self._instructions = instructions
+        self._batch_size = batch_size
         self._now = time
         self._record.observe(time, tensors if recorded is None else recorded)
         if self._runtime.should_request():
-            self._predict(observation, time)
+            try:
+                with chunk_inference_context(ExecutionMode.CHUNK):
+                    self._predict(observation, time)
+            except Exception:
+                self.drop_queued_actions()
+                raise
         queued = self._runtime.pop()
         if queued is None:
             raise RuntimeError("The policy returned no action to execute.")
         action, provenance = queued
-        self._record.dispatched(action)
+        if OBS_ACTION in self._record.history or self._spec.complete_execution:
+            self._pending_dispatch = action
         self.prediction = self._runtime.take_prediction()
         return action
 
     def _predict(self, observation: dict[str, Any], time: float) -> None:
+        if self._stream is not None:
+            # Later blocks belong to the same observation and request as the first.
+            source = self._runtime.current
+            if source is None:
+                raise RuntimeError("Missing origin of a streamed action block.")
+            actions, _ = self._actions(self._stream.prepared)
+            self._runtime.queue.merge(actions, actions, 0, task=source.task, provenance=source)
+            return
+
         # One snapshot labels the chunk: an instruction changed during inference is the next chunk's.
         task, task_version = self.task, self.task_version
         request = self._runtime.begin(ObservationSnapshot({}, time, task, task_version))
@@ -221,31 +303,47 @@ class SyncInferenceEngine(InferenceEngine):
         batch = apply_history(
             dict(observation), history, lambda name, value: history_tensor(name, value, self._device)
         )
-        with chunk_inference_context(ExecutionMode.CHUNK):
-            prediction = predict_chunk(
-                self._policy,
-                self._postprocessor,
-                self._preprocessor(batch),
-                spec=self._spec,
-                mode=ExecutionMode.CHUNK,
-                canonical_action_dim=self._action_dim or 0,
-                model_action_dim=self._model_action_dim,
-                device=self._device,
-            )
-        self._model_action_dim = prediction.model_actions.shape[2]
-        # The runtime queues time first: [T, B, A].
-        actions = prediction.canonical_actions.transpose(0, 1).to("cpu")
+        prepared = self._preprocessor(batch)
+        if isinstance(self._policy, _StreamingPolicy) and not self._policy.config.prediction_features:
+            steps = self._spec.execution_steps
+            self._stream = _ActionStream(self._policy.iter_action_blocks(prepared, steps), prepared, steps)
+        actions, prediction = self._actions(prepared)
         chunk = ActionChunk(
             model_actions=None,
             canonical_actions=actions,
             provenance=ActionProvenance(time, task, task_version),
             execution_steps=len(actions),
-            prediction=rename_prediction(prediction.prediction, self._recorded_names)
-            if prediction.prediction
-            else None,
+            prediction=rename_prediction(prediction, self._recorded_names) if prediction else None,
         )
         if not self._runtime.accept(request, chunk, task_version=task_version):
             raise RuntimeError(self._runtime.failure or "The synchronous runtime rejected a chunk.")
+
+    def _actions(self, prepared: dict[str, Any]) -> tuple[Tensor, PolicyPrediction | None]:
+        spec, block = self._spec, None
+        if self._stream is not None:
+            stream = self._stream
+            block = next(stream.blocks, None)
+            if not isinstance(block, Tensor) or block.ndim != 3 or not 0 < block.shape[1] <= stream.remaining:
+                raise ValueError(f"Expected an action block with 1 to {stream.remaining} steps.")
+            stream.remaining -= block.shape[1]
+            spec = ChunkPolicySpec(block.shape[1], block.shape[1])
+            if not stream.remaining:
+                self._close_stream()
+        prediction = predict_chunk(
+            self._policy,
+            self._postprocessor,
+            prepared,
+            spec=spec,
+            action_block=block,
+            batch_size=self._batch_size,
+            mode=ExecutionMode.CHUNK,
+            canonical_action_dim=self._action_dim or 0,
+            model_action_dim=self._model_action_dim,
+            device=self._device,
+        )
+        self._model_action_dim = prediction.model_actions.shape[2]
+        # The runtime queues time first: [T, B, A].
+        return prediction.canonical_actions.transpose(0, 1).to("cpu"), prediction.prediction
 
     @staticmethod
     def observation_keys(observation: Mapping[str, Any]) -> list[str]:

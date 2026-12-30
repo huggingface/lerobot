@@ -44,7 +44,7 @@ from lerobot.utils.import_utils import get_safe_default_video_backend
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .feature_utils import get_hf_features_from_features
 from .io_utils import hf_transform_to_torch
-from .sample_windows import SampleWindows, column_of, episode_bounds
+from .sample_windows import SampleWindows, episode_bounds
 from .storage import is_bucket_root
 from .streaming_sidecar import (
     ensure_dataset_mp4_sidecar,
@@ -244,7 +244,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         sidecar_lock_timeout_s: float = 30 * 60,
         sampling_strategy: StreamingSamplingStrategy | str = StreamingSamplingStrategy.REMAINING,
         subfolder: str | None = None,
-        sampler: TrainingSampler | None = None,
+        training_sampler: TrainingSampler | None = None,
         rename_map: dict[str, str] | None = None,
     ) -> None:
         """Initialize an episode-scoped streaming reader.
@@ -329,7 +329,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 or buckets that hold several datasets. ``root`` is then the local copy of the
                 repository or local metadata cache and the dataset lives in ``root/subfolder``. A
                 ``data_root`` override points at the dataset itself.
-            sampler (`TrainingSampler | None`, *optional*):
+            training_sampler (`TrainingSampler | None`, *optional*):
                 A policy's training sampler, instead of ``delta_timestamps``: what each sample holds and
                 how many samples each episode gives (see :mod:`lerobot.configs.sampling`).
             rename_map (`dict[str, str] | None`, *optional*):
@@ -436,7 +436,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         self.samples = SampleWindows(
             self.meta,
             self._selected_episodes,
-            sampler=sampler,
+            sampler=training_sampler,
             rename_map=rename_map,
             delta_timestamps=delta_timestamps,
             tolerance_s=tolerance_s,
@@ -921,7 +921,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         item.update(padding)
         for name, rows in windows.items():
             if name not in self.meta.video_keys:
-                item[name] = episode_data.get_column(column_of(name), rows)
+                item[name] = episode_data.get_column(self.samples.column_of(name), rows)
 
         if self.meta.video_keys:
             if video_cache is None:
@@ -950,7 +950,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                     frames = normalize_rgb_frames(
                         video_cache.get_frames(episode_index, video_key, query_timestamps), self._return_uint8
                     )
-                item[video_key] = frames.squeeze(0)
+                item[video_key] = self.samples.video_frames(video_key, frames.squeeze(0), item)
 
         # In a DataLoader worker this runs on the decode thread, in parallel with decoding.
         if apply_transforms:

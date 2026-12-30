@@ -32,7 +32,7 @@ from .io_utils import (
     hf_transform_to_torch,
     load_nested_dataset,
 )
-from .sample_windows import SampleWindows, column_of
+from .sample_windows import SampleWindows
 from .utils import resolve_episode_indices, shift_timestamps, task_name
 from .video_utils import (
     apply_rgb_transforms,
@@ -402,7 +402,7 @@ class DatasetReader(BaseDatasetReader):
             }
             rel_per_item.append(rel)
             for key, q in rel.items():
-                per_column_rows.setdefault(column_of(key), set()).update(q)
+                per_column_rows.setdefault(self.samples.column_of(key), set()).update(q)
 
         if not per_column_rows:
             return [{} for _ in query_indices_per_item]
@@ -415,7 +415,7 @@ class DatasetReader(BaseDatasetReader):
             gathered[column_name] = (column, {rel: j for j, rel in enumerate(rel_sorted)})
 
         def window(key: str, q: list[int]) -> torch.Tensor:
-            values, position = gathered[column_of(key)]
+            values, position = gathered[self.samples.column_of(key)]
             return torch.stack([values[position[r]] for r in q])
 
         return [{key: window(key, q) for key, q in rel.items()} for rel in rel_per_item]
@@ -496,7 +496,8 @@ class DatasetReader(BaseDatasetReader):
             current_ts = [float(items[i]["timestamp"]) for i in range(n)]
             query_timestamps = self._get_query_timestamps(current_ts, query_indices_per_item)
             for item, query_ts, ep_idx in zip(items, query_timestamps, ep_idxs, strict=True):
-                item.update(self._query_videos(query_ts, ep_idx))
+                for key, frames in self._query_videos(query_ts, ep_idx).items():
+                    item[key] = self.samples.video_frames(key, frames, item)
 
         for item in items:
             apply_rgb_transforms(item, self._image_transforms, self._meta.camera_keys, self._meta.depth_keys)

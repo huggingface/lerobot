@@ -22,8 +22,8 @@ from typing import Any
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -439,19 +439,19 @@ class PraxisConfig(PreTrainedConfig):
         """The training window: `window_frames` consecutive frames from the sampled one."""
         window = range(self.window_frames)
         return FrameSampler(
-            Deltas(
+            FrameOffsets(
                 observation=dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), window),
                 action=window,
             ),
-            drop_last=self.drop_n_last_frames,
+            drop_n_last_frames=self.drop_n_last_frames,
         )
 
     @property
-    def inference_deltas(self) -> Deltas:
+    def inference_frame_offsets(self) -> FrameOffsets:
         """The cameras and the state after every command of the longest executed chunk, the last
         one current: the next chunk is conditioned on the executed one."""
         window = range(1 - self.n_action_steps, 1)
-        return Deltas(observation={FeatureType.VISUAL: window, FeatureType.STATE: window})
+        return FrameOffsets(observation={FeatureType.VISUAL: window, FeatureType.STATE: window})
 
     @property
     def action_key(self) -> str:

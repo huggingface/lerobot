@@ -31,7 +31,7 @@ from lerobot.configs.default import DatasetConfig, PeftConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.inference import SyncInferenceEngine
+from lerobot.inference import SyncInferenceEngine, make_inference_pipeline
 from lerobot.optim.ema import ConstantEMAConfig
 from lerobot.policies import factory
 from lerobot.policies.factory import make_pre_post_processors
@@ -39,7 +39,6 @@ from lerobot.policies.flux3 import Flux3Config, Flux3Policy, make_flux3_pre_post
 from lerobot.policies.flux3.f3 import packing
 from lerobot.policies.flux3.f3.video_vae import VideoVAE
 from lerobot.policies.flux3.processor_flux3 import PAST_ACTIONS, ObservationHistoryNormalizerProcessorStep
-from lerobot.processor import make_inference_pipeline
 from lerobot.processor.device_processor import DeviceProcessorStep
 from lerobot.scripts.lerobot_train import make_dataloaders, train
 from lerobot.utils.constants import ACTION, ACTION_ANCHOR, OBS_ACTION, OBS_STATE
@@ -111,10 +110,10 @@ def test_history_config_and_indices(rich):
     cfg = rich_task_config() if rich else task_config()
     history = 8 if rich else 1
     assert cfg.window_frames == 32 + history
-    assert list(cfg.training_sampler.deltas.observation[FeatureType.VISUAL]) == list(range(1 - history, 33))
-    assert list(cfg.training_sampler.deltas.observation[FeatureType.STATE]) == list(range(1 - history, 1))
-    assert list(cfg.training_sampler.deltas.observation[FeatureType.ACTION]) == list(range(-history, 0))
-    assert list(cfg.training_sampler.deltas.action) == list(range(32))
+    assert list(cfg.training_sampler.offsets.observation[FeatureType.VISUAL]) == list(range(1 - history, 33))
+    assert list(cfg.training_sampler.offsets.observation[FeatureType.STATE]) == list(range(1 - history, 1))
+    assert list(cfg.training_sampler.offsets.observation[FeatureType.ACTION]) == list(range(-history, 0))
+    assert list(cfg.training_sampler.offsets.action) == list(range(32))
     policy = Flux3Policy(cfg)
     assert policy.dit.in_channels["action_cond"] == (12 if rich else 6)
     pre, _ = make_flux3_pre_post_processors(cfg)
@@ -201,6 +200,7 @@ def test_executed_commands_anchor_every_chunk(monkeypatch, rich):
     for i in range(cfg.n_action_steps + 1):
         # Measured state stays behind: deltas integrate from the last dispatched command.
         result = executor.step(dict(batch), float(i))
+        executor.record_dispatch()
         assert torch.allclose(result[:, :-1], torch.full((1, 5), float(i + 1)))
         assert torch.allclose(result[:, -1], torch.tensor([0.7]))
     assert len(seen) == 2
@@ -580,6 +580,7 @@ def test_custom_processors_preserve_robot_commands_history_and_reload(tmp_path, 
     executor = SyncInferenceEngine(new_policy, pre, post)
     for tick in range(2 * cfg.n_action_steps + 2):  # three chunk predictions
         actual = executor.step(dict(raw), float(tick))
+        executor.record_dispatch()
         assert torch.equal(actual[:, :-1], torch.full((1, 5), float(tick + 1)))
         assert torch.allclose(actual[:, -1], torch.tensor([0.7]))
     assert len(new_seen) == 3

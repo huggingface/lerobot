@@ -23,8 +23,8 @@ from pathlib import Path
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -539,8 +539,8 @@ class GrootConfig(PreTrainedConfig):
         )
         horizon = min(self.chunk_size, model_action_horizon)
         # Episode tails that cannot supply a complete N1.7 action chunk anchor no sample.
-        return FrameSampler(Deltas(action=range(horizon)), drop_last=horizon - 1)
+        return FrameSampler(FrameOffsets(action=range(horizon)), drop_n_last_frames=horizon - 1)
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()
