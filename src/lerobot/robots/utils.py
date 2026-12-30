@@ -87,6 +87,14 @@ def make_robot_from_config(config: RobotConfig) -> Robot:
         from .bi_metal_follower import BiMetalFollower
 
         return BiMetalFollower(config)
+    elif config.type == "bi_maker_follower":
+        from .bi_maker_follower import BiMakerFollower
+
+        return BiMakerFollower(config)
+    elif config.type == "maker_follower":
+        from .maker_follower import MakerFollower
+
+        return MakerFollower(config)
     elif config.type == "rebot_b601_follower":
         from .rebot_b601_follower import RebotB601Follower
 
