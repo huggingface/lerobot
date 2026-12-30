@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import platform
+import re
 import select
 import subprocess
 import sys
@@ -125,11 +126,14 @@ def say(text: str, blocking: bool = False) -> None:
             cmd.append("--wait")
 
     elif system == "Windows":
+        # The text goes inside a single-quoted PowerShell string, where a quote is escaped by doubling it.
+        # PowerShell also treats the typographic single quotes (U+2018 to U+201B) as delimiters.
+        escaped_text = re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", text)
         cmd = [
             "PowerShell",
             "-Command",
             "Add-Type -AssemblyName System.Speech; "
-            f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{text}')",
+            f"(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{escaped_text}')",
         ]
 
     else:
