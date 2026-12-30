@@ -141,7 +141,11 @@ def episode_ended(robot: Robot) -> bool:
 def ensure_safe_goal_position(
     goal_present_pos: dict[str, tuple[float, float]], max_relative_target: float | dict[str, float]
 ) -> dict[str, float]:
-    """Caps relative action target magnitude for safety."""
+    """Caps relative action target magnitude for safety.
+
+    Raises:
+        ValueError: If a goal, present position, or relative target limit is not finite.
+    """
 
     if isinstance(max_relative_target, float):
         diff_cap = dict.fromkeys(goal_present_pos, max_relative_target)
@@ -155,8 +159,15 @@ def ensure_safe_goal_position(
     warnings_dict = {}
     safe_goal_positions = {}
     for key, (goal_pos, present_pos) in goal_present_pos.items():
-        diff = goal_pos - present_pos
         max_diff = diff_cap[key]
+        for name, value in (
+            ("goal_pos", goal_pos),
+            ("present_pos", present_pos),
+            ("max_relative_target", max_diff),
+        ):
+            if not math.isfinite(value):
+                raise ValueError(f"{name} for joint '{key}' must be finite, got {value}.")
+        diff = goal_pos - present_pos
         safe_diff = min(diff, max_diff)
         safe_diff = max(safe_diff, -max_diff)
         safe_goal_pos = present_pos + safe_diff
