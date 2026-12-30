@@ -200,6 +200,7 @@ def test_executed_commands_anchor_every_chunk(monkeypatch, rich):
     for i in range(cfg.n_action_steps + 1):
         # Measured state stays behind: deltas integrate from the last dispatched command.
         result = executor.step(dict(batch), float(i))
+        executor.record_dispatch()
         assert torch.allclose(result[:, :-1], torch.full((1, 5), float(i + 1)))
         assert torch.allclose(result[:, -1], torch.tensor([0.7]))
     assert len(seen) == 2
@@ -579,6 +580,7 @@ def test_custom_processors_preserve_robot_commands_history_and_reload(tmp_path, 
     executor = SyncInferenceEngine(new_policy, pre, post)
     for tick in range(2 * cfg.n_action_steps + 2):  # three chunk predictions
         actual = executor.step(dict(raw), float(tick))
+        executor.record_dispatch()
         assert torch.equal(actual[:, :-1], torch.full((1, 5), float(tick + 1)))
         assert torch.allclose(actual[:, -1], torch.tensor([0.7]))
     assert len(new_seen) == 3

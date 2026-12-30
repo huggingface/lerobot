@@ -104,6 +104,7 @@ def test_executed_chunks_feed_back_the_upstream_keyframes():
     played = []
     for t in range(16 + 24 + 1):  # a short first chunk, a full one, then the next call
         played.append(executor.step(frame(t), float(t)))
+        executor.record_dispatch()
         if t == 0:
             assert executor.queued_actions == 15  # the conditioning frame's actions are dropped
         if t == 16:

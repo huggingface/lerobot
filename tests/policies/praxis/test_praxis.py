@@ -315,6 +315,7 @@ def test_inference_matches_the_praxis_session_bitwise(antialias: bool) -> None:
         obs = fake_observation(step, image_shape=image_shape)
         observations.append(obs)
         actions.append(engine.step(obs, float(step))[0])
+        engine.record_dispatch()
     # Chunk 0 (cold start, 21 rows) and chunk 1 (depth 1, 24 rows) through the praxis session.
     res0 = reference.step(_reference_obs(observations[:1]))
     res1 = reference.step(_reference_obs(observations[:22]))
@@ -655,7 +656,11 @@ def test_predict_action_chunk_takes_the_executed_frames_as_a_stack() -> None:
     pre, post = make_pre_post_processors(policy.config, None)
     engine = SyncInferenceEngine(policy, pre, post)
     engine.reset()
-    played = torch.stack([engine.step(fake_observation(s), float(s)) for s in range(45)], 1)
+    actions = []
+    for step in range(45):
+        actions.append(engine.step(fake_observation(step), float(step)))
+        engine.record_dispatch()
+    played = torch.stack(actions, dim=1)
     assert policy.sessions()[0].state.stream.depth == 1  # the context carried over
     chunked = make_tiny_policy(seed=7)
     chunked.reset()
