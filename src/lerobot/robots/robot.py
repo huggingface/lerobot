@@ -16,6 +16,7 @@ import abc
 import builtins
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import draccus
 
@@ -24,6 +25,9 @@ from lerobot.motors import MotorCalibration, MotorsBusBase
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, ROBOTS
 
 from .config import RobotConfig
+
+if TYPE_CHECKING:
+    from lerobot.controllers import ControlledRobot
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +49,8 @@ class Robot(abc.ABC):
     # Set these in ALL subclasses
     config_class: builtins.type[RobotConfig]
     name: str
+    # Reserved under the driver control lock for the lifetime of a controller session.
+    _controller_owner: "ControlledRobot | None" = None
     # Opt-in for a robot-specific hold(), used instead of position hold.
     supports_command_hold: bool = False
     # Opt-in for retaining the last applied position targets (including gripper).

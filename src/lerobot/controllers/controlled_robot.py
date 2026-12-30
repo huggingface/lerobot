@@ -30,7 +30,7 @@ from lerobot.robots import Robot, RobotConfig
 from lerobot.utils.errors import DeviceNotConnectedError
 
 from ._joint_map import JointMap
-from .controller import Controller, LowLevelState, mark_controlled
+from .controller import Controller, LowLevelState
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +186,6 @@ class ControlledRobot(Robot):
         self.robot = robot
         self.controller = controller
         self.config = robot.config
-        mark_controlled(robot)
         commands = dict(controller.action_features)
         # The controller owns its targets, so a joint it drives is never open to direct commands.
         direct = (
@@ -225,6 +224,8 @@ class ControlledRobot(Robot):
         self._sending = threading.Lock()
         # A deadline exists only while a step is using the sample, never during homing.
         self._inference_deadline: float | None = None
+        self._lifecycle = threading.Lock()
+        self._connecting_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._watchdog: threading.Thread | None = None
@@ -335,26 +336,34 @@ class ControlledRobot(Robot):
             RuntimeError: If the driver is unavailable, the controller has failed or the previous
                 session's thread is still inside a step.
         """
+        if not self._lifecycle.acquire(blocking=False):
+            raise RuntimeError("Controller is already connecting or disconnecting")
+        try:
+            self._connect(calibrate)
+        finally:
+            self._lifecycle.release()
+
+    def _connect(self, calibrate: bool) -> None:
         with self.robot.control_lock:
             if self._session_open:
                 self._require_session()
                 return
-        if self._thread is not None:
-            if self._thread.is_alive():
+            if self.robot._controller_owner is not None:
+                raise RuntimeError("A controller already owns this driver")
+            if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError(
                     f"The controller thread of the previous session of {self} is still inside a step. "
                     "Nothing it computes is published, but a new session cannot start before it returns."
                 )
             self._thread = None
-        # A stop during driver startup must cancel this session before homing.
-        with self.robot.control_lock:
             self._stop = threading.Event()
+            self.robot._controller_owner = self
         try:
             self._start_session(calibrate)
         except BaseException as connect_error:
             connect_error.add_note(f"while connecting {self}")
             try:
-                self.disconnect()
+                self._disconnect()
             except BaseException as disconnect_error:
                 disconnect_error.add_note(f"while rolling back the connection of {self}")
                 raise BaseExceptionGroup(
@@ -367,7 +376,11 @@ class ControlledRobot(Robot):
         home = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
         if kp is not None and kd is not None:
             self.robot.set_gains(kp, kd)
-        self.robot.connect(calibrate)
+        self._connecting_thread = threading.current_thread()
+        try:
+            self.robot.connect(calibrate)
+        finally:
+            self._connecting_thread = None
         with self.robot.control_lock:
             if self._stop.is_set():
                 raise RuntimeError("Controller stopped during connection")
@@ -786,7 +799,13 @@ class ControlledRobot(Robot):
             TimeoutError: When the thread is still inside a step after the robot is disconnected. The
                 thread is kept, and `connect()` refuses to start a new session until it returns.
         """
+        with self._lifecycle:
+            self._disconnect()
+
+    def _disconnect(self) -> None:
         with self.robot.control_lock:
+            if self.robot._controller_owner is not self:
+                return
             self._session_open = False
             self._generation += 1
             self._controller_error = None
@@ -794,6 +813,8 @@ class ControlledRobot(Robot):
             self._stop.set()
         try:
             self.robot.disconnect()
+            with self.robot.control_lock:
+                self.robot._controller_owner = None
         finally:
             watchdog = self._watchdog
             if watchdog is not None and watchdog.is_alive():

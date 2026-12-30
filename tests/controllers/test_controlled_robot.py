@@ -30,7 +30,14 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from lerobot.controllers import ControlledRobot, Controller, LowLevelControl, LowLevelState, PreparedStep
+from lerobot.controllers import (
+    ControlledRobot,
+    Controller,
+    LowLevelControl,
+    LowLevelState,
+    PreparedStep,
+    require_controlled,
+)
 from lerobot.lerobot_types import RobotAction
 from lerobot.utils.errors import DeviceNotConnectedError
 from tests.mocks.mock_low_level_robot import (
@@ -1392,6 +1399,63 @@ class TestStepAcceptance:
 
 
 class TestLifecycle:
+    def test_only_the_wrapper_opening_the_driver_can_authorize_it(self, driver: FakeDriver) -> None:
+        driver.config.controller = "joystick"
+        invalid = JoystickController()
+        invalid.action_features = {"elbow.q": float}
+        with pytest.raises(ValueError, match="share keys"):
+            ControlledRobot(driver, invalid)
+        with pytest.raises(RuntimeError, match="make_robot_from_config"):
+            require_controlled(driver)
+
+        robot = ControlledRobot(driver, JoystickController())
+        with pytest.raises(RuntimeError, match="make_robot_from_config"):
+            require_controlled(driver)
+        connect = driver.connect
+
+        def guarded(calibrate: bool) -> None:
+            require_controlled(driver)
+            connect(calibrate)
+
+        with (
+            patch.object(driver, "connect", guarded),
+            robot,
+            pytest.raises(RuntimeError, match="make_robot_from_config"),
+        ):
+            require_controlled(driver)
+        with pytest.raises(RuntimeError, match="make_robot_from_config"):
+            require_controlled(driver)
+
+    def test_one_session_per_driver(self, driver: FakeDriver) -> None:
+        robot = ControlledRobot(driver, JoystickController())
+        other = ControlledRobot(driver, JoystickController())
+        entered, release = threading.Event(), threading.Event()
+        connect = driver.connect
+
+        def delayed(calibrate: bool) -> None:
+            entered.set()
+            assert release.wait(WAIT_S)
+            connect(calibrate)
+
+        with patch.object(driver, "connect", delayed), ThreadPoolExecutor(max_workers=1) as pool:
+            startup = pool.submit(robot.connect)
+            try:
+                assert entered.wait(WAIT_S)
+                for wrapper in (robot, other):
+                    with pytest.raises(RuntimeError, match="already"):
+                        wrapper.connect()
+            finally:
+                release.set()
+            startup.result(WAIT_S)
+        try:
+            other.disconnect()
+            assert robot.is_connected
+            assert driver.connects == 1
+        finally:
+            robot.disconnect()
+        with other:
+            assert driver.connects == 2
+
     def test_is_connected_spans_the_session(self, driver: FakeDriver) -> None:
         robot = ControlledRobot(driver, JoystickController())
         assert not robot.is_connected

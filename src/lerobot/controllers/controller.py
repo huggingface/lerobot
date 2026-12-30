@@ -15,7 +15,7 @@
 """The interface of the controllers a ``ControlledRobot`` runs."""
 
 import abc
-import weakref
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, final
@@ -26,15 +26,6 @@ from lerobot.lerobot_types import RobotAction
 
 if TYPE_CHECKING:
     from lerobot.robots import Robot
-
-# The robots a ControlledRobot drives. Kept here rather than next to ControlledRobot so that a robot
-# can check it without importing the wrapper, which itself imports lerobot.robots.
-_CONTROLLED: "weakref.WeakSet[Robot]" = weakref.WeakSet()
-
-
-def mark_controlled(robot: "Robot") -> None:
-    """Record that a ``ControlledRobot`` drives ``robot``."""
-    _CONTROLLED.add(robot)
 
 
 def require_controlled(robot: "Robot") -> None:
@@ -51,10 +42,13 @@ def require_controlled(robot: "Robot") -> None:
     """
     config = getattr(robot, "config", None)
     controller = getattr(config, "controller", None)
-    if controller is not None and robot not in _CONTROLLED:
+    owner = robot._controller_owner
+    if controller is not None and (
+        owner is None or owner._connecting_thread is not threading.current_thread()
+    ):
         name = controller if isinstance(controller, str) else controller.type
         raise RuntimeError(
-            f"{robot} is configured with the {name!r} controller, but was built without it: "
+            f"{robot} is configured with the {name!r} controller, but is being connected directly: "
             f"{type(robot).__name__}(config) builds the driver alone. Build the robot with "
             "make_robot_from_config(config), or set config.controller to None to command its "
             "joints directly."
