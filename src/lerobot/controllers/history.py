@@ -49,14 +49,6 @@ class FrameHistory:
         """The frames `push(frame)` would leave, oldest first, without changing the history."""
         return [*islice(self._frames, 1, None), _as_numpy(frame)]
 
-    def stacked(self) -> np.ndarray:
-        """All frames concatenated, oldest first."""
-        return np.concatenate(self._frames)
-
-    @property
-    def newest(self) -> np.ndarray:
-        return self._frames[-1]
-
     def __len__(self) -> int:
         return len(self._frames)
 
