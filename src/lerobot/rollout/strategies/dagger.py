@@ -759,7 +759,12 @@ class DAggerStrategy(RolloutStrategy):
             engine.pause()
             self.hold_control_state(ctx.hardware)
 
-            if self.config.smooth_handover and teleop_supports_feedback(teleop) and prev_action is not None:
+            if (
+                self.config.smooth_handover
+                and robot.supports_position_interpolation
+                and teleop_supports_feedback(teleop)
+                and prev_action is not None
+            ):
                 # TODO(Maxime): prev_action is in robot action key space (output of robot_action_processor).
                 # send_feedback expects teleop feedback key space. For homogeneous setups (e.g. SO-101
                 # leader + SO-101 follower) the keys are identical so this works. If the processor pipeline
@@ -774,7 +779,11 @@ class DAggerStrategy(RolloutStrategy):
             ctx.processors.teleop_action_processor.reset()
             # A joystick-only policy can run on a robot that also accepts arm targets.
             action_keys = prev_action or ctx.data.ordered_action_keys
-            if self.config.smooth_handover and not teleop_supports_feedback(teleop):
+            if (
+                self.config.smooth_handover
+                and robot.supports_position_interpolation
+                and not teleop_supports_feedback(teleop)
+            ):
                 if any(key.endswith((".pos", ".q")) for key in action_keys):
                     logger.info("Smooth handover: sliding follower to teleop position")
                     obs = robot.get_observation()

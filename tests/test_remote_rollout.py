@@ -129,6 +129,20 @@ def test_permission_revoked_during_pull_cannot_dispatch_returned_action():
     assert robot.sent == [{"joint.pos": 7.0}]
 
 
+def test_teardown_closes_unavailable_driver_without_hold_or_return():
+    engine = GateEngine()
+    engine.failed = True
+    ctx, robot = make_dispatch_context(engine)
+    robot.is_connected = False
+    closed = []
+    robot.disconnect = lambda: closed.append(True)
+    strategy = BaseStrategy(BaseStrategyConfig())
+    strategy._engine = engine
+    strategy._teardown_hardware(ctx.hardware)
+    assert not robot.sent
+    assert closed == [True]
+
+
 @pytest.mark.parametrize("return_home", [True, False])
 def test_terminal_fault_teardown_honors_configured_return(return_home, monkeypatch):
     engine = GateEngine()

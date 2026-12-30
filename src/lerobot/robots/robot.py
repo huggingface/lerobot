@@ -51,6 +51,8 @@ class Robot(abc.ABC):
     # Before the first command, a finite measured pose establishes the targets.
     # Mixed velocity/torque robots require their own stop implementation.
     supports_position_hold: bool = False
+    # A repeatable command (e.g. a latent token) need not be a pose.
+    supports_position_interpolation: bool = True
     # Record driver-clamped commands returned by send_action(), rather than requested actions.
     # Opt in only when the dataset and returned commands use all action_features keys in the same units.
     # These are sent commands, not measured motion.

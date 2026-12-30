@@ -174,7 +174,7 @@ class EpisodicStrategy(RolloutStrategy):
                             # Disabled entirely with --strategy.smooth_handover=false (useful for
                             # clutch-style teleops that re-reference at the current robot pose on
                             # engage).
-                            if self.config.smooth_handover:
+                            if self.config.smooth_handover and robot.supports_position_interpolation:
                                 obs = robot.get_observation()
                                 current_pos = {k: v for k, v in obs.items() if k.endswith(".pos")}
                                 if (

@@ -393,7 +393,13 @@ def _connect_rollout_hardware(wrapper: ThreadSafeRobot, teleop: Teleoperator | N
         robot.connect()
         logger.info("Robot connected: %s", robot.name)
         initial_obs = wrapper.get_observation()
-        initial_position = {key: value for key, value in initial_obs.items() if key.endswith(".pos")}
+        initial_position = {}
+        if wrapper.supports_position_interpolation:
+            initial_position = {
+                key: value
+                for key, value in initial_obs.items()
+                if key.endswith(".pos") and key in wrapper.action_features
+            }
         logger.info("Captured initial robot position (%d keys)", len(initial_position))
         if teleop is not None:
             logger.info("Connecting teleoperator (%s)...", teleop.name)

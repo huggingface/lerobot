@@ -294,7 +294,12 @@ class RolloutStrategy(abc.ABC):
         try:
             if self._engine is not None:
                 logger.info("Stopping inference engine...")
-                if self._engine.failed and wrapper.supports_hold and wrapper.hardware_failure is None:
+                if (
+                    self._engine.failed
+                    and wrapper.supports_hold
+                    and wrapper.hardware_failure is None
+                    and wrapper.is_connected
+                ):
                     try:
                         wrapper.hold()
                     except Exception:
@@ -303,30 +308,34 @@ class RolloutStrategy(abc.ABC):
         finally:
             robot = wrapper.inner
             try:
-                if robot.is_connected:
-                    try:
-                        if wrapper.hardware_failure is not None:
-                            logger.warning(
-                                "Skipping return-to-initial-position: robot I/O failed: %s",
-                                wrapper.hardware_failure,
-                            )
-                        elif not return_to_initial_position:
-                            logger.info("Skipping return-to-initial-position: disabled by config")
-                        elif not hw.initial_position:
-                            logger.info("Skipping return-to-initial-position: no initial position captured")
-                        else:
-                            logger.info("Returning robot to initial position before shutdown...")
-                            self.return_to_initial_position(hw)
-                    finally:
-                        torque_setting = getattr(
-                            getattr(robot, "config", None), "disable_torque_on_disconnect", "unspecified"
+                try:
+                    if not robot.is_connected:
+                        logger.warning(
+                            "Skipping return to initial position because the driver is unavailable"
                         )
-                        logger.info(
-                            "Disconnecting robot: disable_torque_on_disconnect=%s; "
-                            "a prior hold command does not guarantee pose retention after disconnect",
-                            torque_setting,
+                    elif wrapper.hardware_failure is not None:
+                        logger.warning(
+                            "Skipping return-to-initial-position: robot I/O failed: %s",
+                            wrapper.hardware_failure,
                         )
-                        robot.disconnect()
+                    elif not return_to_initial_position:
+                        logger.info("Skipping return-to-initial-position: disabled by config")
+                    elif not hw.initial_position:
+                        logger.info("Skipping return-to-initial-position: no initial position captured")
+                    else:
+                        logger.info("Returning robot to initial position before shutdown...")
+                        self.return_to_initial_position(hw)
+                finally:
+                    # Rollout owns the session even if the driver temporarily loses readiness.
+                    torque_setting = getattr(
+                        getattr(robot, "config", None), "disable_torque_on_disconnect", "unspecified"
+                    )
+                    logger.info(
+                        "Disconnecting robot: disable_torque_on_disconnect=%s; "
+                        "a prior hold command does not guarantee pose retention after disconnect",
+                        torque_setting,
+                    )
+                    robot.disconnect()
             finally:
                 teleop = hw.teleop
                 if teleop is not None and teleop.is_connected:
@@ -348,7 +357,7 @@ class RolloutStrategy(abc.ABC):
             )
             return False
         target = hw.initial_position
-        if target is None:
+        if not target:
             logger.warning("Could not return to initial position: none was captured at connect time")
             return False
         try:

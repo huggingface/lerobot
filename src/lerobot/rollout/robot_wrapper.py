@@ -131,6 +131,10 @@ class ThreadSafeRobot:
         return self._robot.supports_command_hold
 
     @property
+    def supports_position_interpolation(self) -> bool:
+        return self._robot.supports_position_interpolation
+
+    @property
     def supports_position_hold(self) -> bool:
         """Whether this robot declares position-target retention support."""
         return self._robot.supports_position_hold

@@ -253,6 +253,13 @@ class ControlledRobot(Robot):
         return self.controller.supports_position_hold
 
     @property
+    def supports_position_interpolation(self) -> bool:  # type: ignore[override]
+        """Only direct joints may participate in a position ramp."""
+        return self.robot.supports_position_interpolation and not any(
+            key.endswith((".pos", ".q")) for key in self._command_keys
+        )
+
+    @property
     def supports_command_hold(self) -> bool:  # type: ignore[override]
         """False, whatever the driver supports: its own `hold()` would command joints the controller drives."""
         return False
