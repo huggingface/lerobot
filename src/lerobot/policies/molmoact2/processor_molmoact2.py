@@ -26,6 +26,7 @@ import logging
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -474,6 +475,41 @@ def decode_discrete_action_chunk(
     if not all(token_bins):
         raise RuntimeError("Model generated no decodable action tokens between <action_start>/<action_end>.")
     return decode_fast_actions(action_tokenizer, token_bins, action_dim, time_horizon=action_horizon)
+
+
+class MolmoAct2ActionDecoder:
+    """Constrain generation and decode the completed span with the same FAST vocabulary."""
+
+    def __init__(self, config: MolmoAct2Config) -> None:
+        self.tokenizer_name = config.action_tokenizer_name
+        self.action_horizon = config.chunk_size
+        self.action_dim = config.output_features[ACTION].shape[0]
+        self.max_new_tokens = self.action_horizon * 16  # Upstream generation budget.
+
+    @cached_property
+    def tokenizer(self) -> UniversalActionProcessor:
+        """Load FAST only on the first discrete prediction. Continuous inference needs no tokenizer."""
+        return UniversalActionProcessor.from_pretrained(self.tokenizer_name)
+
+    def select_token(self, logits: Tensor, generated_ids: list[list[int]]) -> list[int]:
+        """Choose the best token in each row that still fits the training horizon."""
+        return select_constrained_discrete_action_token(
+            logits,
+            generated_ids,
+            action_tokenizer=self.tokenizer,
+            target_coefficients=self.action_horizon * self.action_dim,
+        )
+
+    def decode(self, generated_ids: list[list[int]], *, device: torch.device) -> Tensor:
+        """Decode a finished batch into normalized float actions on the requested device."""
+        if not generated_ids or not all(ids and ids[-1] == EOS_TOKEN_ID for ids in generated_ids):
+            raise RuntimeError(
+                f"Discrete action generation did not emit EOS within {self.max_new_tokens} tokens."
+            )
+        actions = decode_discrete_action_chunk(
+            generated_ids, self.tokenizer, self.action_horizon, self.action_dim
+        )
+        return torch.as_tensor(actions, dtype=torch.float32, device=device)
 
 
 # Normalization

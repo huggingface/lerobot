@@ -36,6 +36,7 @@ from lerobot.policies.molmoact2.processor_molmoact2 import (  # noqa: E402
     _NUM_ACTION_TOKENS,
     _PROCESSOR_CONFIG,
     EOS_TOKEN_ID,
+    MolmoAct2ActionDecoder,
     MolmoAct2ClipActionsProcessorStep,
     MolmoAct2PackInputsProcessorStep,
     UniversalActionProcessor,
@@ -434,6 +435,26 @@ def test_constrained_fast_decoding_raises_when_the_span_overshoots():
         select_constrained_discrete_action_token(
             logits, generated, action_tokenizer=fast, target_coefficients=5
         )
+
+
+def test_action_decoder_replays_a_batch_without_policy_weights(make_config, fast_dir, sizes):
+    config = make_config(action_tokenizer_name=str(fast_dir))
+    decoder = MolmoAct2ActionDecoder(config)
+    actions = np.zeros((2, sizes.chunk_size, sizes.action_dim), dtype=np.float32)
+    # A constant 0.25 maps to a DC coefficient of 5 in this four-step test vocabulary.
+    actions[1] = 0.25
+    sequences = decoder.tokenizer(actions)
+    generated = [
+        [_ACTION_START_TOKEN_ID, *(_ACTION_TOKEN_START_ID + token for token in row), _ACTION_END_TOKEN_ID]
+        for row in sequences
+    ]
+    logits = torch.empty(2, 0)
+    assert decoder.select_token(logits, generated) == [EOS_TOKEN_ID, EOS_TOKEN_ID]
+    with pytest.raises(RuntimeError, match="did not emit EOS"):
+        decoder.decode(generated, device=torch.device("cpu"))
+
+    decoded = decoder.decode([row + [EOS_TOKEN_ID] for row in generated], device=torch.device("cpu"))
+    torch.testing.assert_close(decoded, torch.from_numpy(actions), rtol=0, atol=1e-6)
 
 
 def test_decode_discrete_action_chunk_rejects_a_row_without_action_tokens():

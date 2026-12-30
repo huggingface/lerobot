@@ -52,12 +52,7 @@ from ..pretrained import PreTrainedPolicy, RTCActionSelectKwargs, T
 from ..rtc.modeling_rtc import RTCProcessor
 from ..utils import log_model_loading_keys
 from .configuration_molmoact2 import MolmoAct2Config
-from .processor_molmoact2 import (
-    EOS_TOKEN_ID,
-    UniversalActionProcessor,
-    decode_discrete_action_chunk,
-    select_constrained_discrete_action_token,
-)
+from .processor_molmoact2 import EOS_TOKEN_ID, MolmoAct2ActionDecoder
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import Molmo2Config, Molmo2ForConditionalGeneration
@@ -917,8 +912,7 @@ class MolmoAct2Policy(PreTrainedPolicy):
                 "--policy.path=lerobot/MolmoAct2-LeRobot."
             )
         self.init_rtc_processor()
-        # Loaded on the first discrete prediction.
-        self._fast_tokenizer: UniversalActionProcessor | None = None
+        self.action_decoder = MolmoAct2ActionDecoder(config)
         self.model = MolmoAct2Model(config, rtc_processor=self.rtc_processor)
         if config.gradient_checkpointing:
             self.model.gradient_checkpointing_enable()
@@ -1078,7 +1072,11 @@ class MolmoAct2Policy(PreTrainedPolicy):
         self.eval()
         with self._autocast():
             if self.config.inference_action_mode == "discrete":
-                actions = self._generate_discrete_actions(batch)
+                decoder = self.action_decoder
+                generated = self.model.generate_tokens(
+                    batch, decoder.max_new_tokens, decoder.select_token, EOS_TOKEN_ID
+                )
+                actions = decoder.decode(generated, device=batch["input_ids"].device)
             else:
                 actions = self.model.sample_actions(batch, noise=noise, **kwargs)
         return actions[:, :, : self._action_dim()].float()
@@ -1093,26 +1091,6 @@ class MolmoAct2Policy(PreTrainedPolicy):
             actions = self.predict_action_chunk(batch, noise=noise)[:, : self.config.n_action_steps]
             self._action_queue.extend(actions.transpose(0, 1))
         return self._action_queue.popleft()
-
-    def _generate_discrete_actions(self, batch: dict[str, Tensor]) -> Tensor:
-        """Generate FAST action tokens, constrained to one well-formed chunk, and decode them."""
-        if self._fast_tokenizer is None:
-            self._fast_tokenizer = UniversalActionProcessor.from_pretrained(self.config.action_tokenizer_name)
-        action_tokenizer = self._fast_tokenizer
-        action_horizon, action_dim = self.config.chunk_size, self._action_dim()
-        select_token = partial(
-            select_constrained_discrete_action_token,
-            action_tokenizer=action_tokenizer,
-            target_coefficients=action_horizon * action_dim,
-        )
-        # Upstream's action token budget; constrained decoding closes the chunk well before it.
-        generated = self.model.generate_tokens(batch, action_horizon * 16, select_token, EOS_TOKEN_ID)
-        if not all(ids and ids[-1] == EOS_TOKEN_ID for ids in generated):
-            raise RuntimeError(
-                f"Discrete action generation did not emit EOS within {action_horizon * 16} tokens."
-            )
-        actions = decode_discrete_action_chunk(generated, action_tokenizer, action_horizon, action_dim)
-        return torch.as_tensor(actions, dtype=torch.float32, device=batch["input_ids"].device)
 
     def _get_default_peft_targets(self) -> dict[str, Any]:
         """LoRA on every linear layer of the VLM, with the action expert fully trained (upstream settings).
