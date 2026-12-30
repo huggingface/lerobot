@@ -726,6 +726,19 @@ def test_resume_allows_matching_dagger_column_with_dataset_metadata():
     _validate_resumed_dataset(dataset, 30, current)
 
 
+def test_return_to_initial_position_keeps_the_mobile_base_still() -> None:
+    robot = MagicMock()
+    base = {"x.vel": 0.3, "y.vel": -0.5, "theta.vel": 1.0}
+    robot.action_features = {"arm_elbow.pos": float, **dict.fromkeys(base, float)}
+    robot.get_observation.side_effect = [{"arm_elbow.pos": angle, **base} for angle in (0.25, 0.75)]
+    hardware = _connect_rollout_hardware(ThreadSafeRobot(robot), None)
+
+    assert BaseStrategy.return_to_initial_position(hardware, duration_s=0.02, fps=100)
+    assert [call.args[0] for call in robot.send_action.call_args_list] == [
+        {"arm_elbow.pos": angle, **dict.fromkeys(base, 0.0)} for angle in (0.5, 0.25)
+    ]
+
+
 def test_repeatable_tokens_are_never_used_for_return_motion(tmp_path):
     driver = FakeDriver(FakeDriverConfig(id="fake", calibration_dir=tmp_path))
     robot = ControlledRobot(driver, TokenController())
@@ -1524,6 +1537,71 @@ def test_dagger_cancels_before_first_correction(
     assert not any(call.args[0]["intervention"].item() for call in dataset.add_frame.call_args_list)
     if not record_autonomous:
         dataset.save_episode.assert_not_called()
+
+
+@pytest.mark.parametrize("rerecord", [False, True])
+def test_episodic_stops_after_failed_return(rerecord: bool) -> None:
+    strategy = EpisodicStrategy(EpisodicStrategyConfig())
+    strategy._events = {"stop_recording": False, "exit_early": False, "rerecord_episode": False}
+
+    def end_episode(tick: int) -> None:
+        if tick == 1:
+            strategy._events["exit_early"] = True
+            strategy._events["rerecord_episode"] = rerecord
+
+    ctx, dataset = _make_loop_ctx(200, 1, 4, end_episode)
+    ctx.runtime.cfg.dataset = SimpleNamespace(
+        single_task="task", episode_time_s=10.0, reset_time_s=0.0, num_episodes=1 if rerecord else 2
+    )
+    ctx.hardware.teleop = None
+    ctx.hardware.initial_position = {"m.pos": 0.0}
+    driver = ctx.hardware.robot_wrapper
+    driver.action_features = {"m.pos": float}
+    driver.send_action.side_effect = [{"m.pos": 1.0}, TimeoutError("reset failed")]
+    ctx.hardware.robot_wrapper = ThreadSafeRobot(driver)
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+
+    with pytest.raises(RuntimeError, match="failed return"):
+        strategy.run(ctx)
+
+    assert driver.send_action.call_count == 2
+    ctx.policy.inference.get_action.assert_called_once()
+    if rerecord:
+        dataset.clear_episode_buffer.assert_called_once()
+        dataset.save_episode.assert_not_called()
+    else:
+        dataset.save_episode.assert_called_once()
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_episodic_rerecord_returns_once_if_pose_available(
+    monkeypatch: pytest.MonkeyPatch, automatic: bool
+) -> None:
+    strategy = EpisodicStrategy(EpisodicStrategyConfig())
+    strategy._events = {"stop_recording": False, "exit_early": False, "rerecord_episode": False}
+
+    def rerecord(tick: int) -> None:
+        if tick == 1:
+            strategy._events["exit_early"] = True
+            strategy._events["rerecord_episode"] = True
+
+    ctx, dataset = _make_loop_ctx(200, 1, 2, rerecord)
+    ctx.runtime.cfg.dataset = SimpleNamespace(
+        single_task="task", episode_time_s=10.0, reset_time_s=0.0, num_episodes=1
+    )
+    ctx.hardware.teleop = None
+    ctx.hardware.initial_position = {"m.pos": 0.0} if automatic else {}
+    move = MagicMock(return_value=True)
+    monkeypatch.setattr(strategy, "return_to_initial_position", move)
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+
+    strategy.run(ctx)
+
+    assert move.call_count == int(automatic)
+    dataset.clear_episode_buffer.assert_called_once()
+    assert _recorded_actions(dataset) == [1.0, 2.0]
 
 
 def test_episodic_shutdown_skips_handover() -> None:

@@ -69,7 +69,8 @@ class EpisodicStrategy(RolloutStrategy):
     to the robot).  A reset phase of ``dataset.reset_time_s``
     follows every episode (except the last) so the operator can manually
     reset the environment.  During the reset phase, an optional teleoperator
-    drives the robot; if none is present the robot returns to its initial joint positions captured at startup.
+    drives the robot. Without a teleoperator, the robot can return to its initial
+    position when one was captured at startup. A failed return ends the run.
 
     The policy state (hidden state, RTC queue, interpolator) is reset at
     the start of each recording episode.
@@ -195,9 +196,14 @@ class EpisodicStrategy(RolloutStrategy):
                                         robot, obs, target, duration_s=1, cancelled=stopping
                                     )
 
-                        elif self.config.reset_to_initial_position:
-                            # No teleop: return the robot to its startup position.
-                            self.return_to_initial_position(hw=ctx.hardware, duration_s=1)
+                        elif (
+                            self.config.reset_to_initial_position
+                            and ctx.hardware.initial_position
+                            and not self.return_to_initial_position(hw=ctx.hardware, duration_s=1)
+                        ):
+                            raise RuntimeError(
+                                "Cannot start another episode after a failed return to the initial position"
+                            )
 
                         self._reset_loop(
                             ctx=ctx,
@@ -218,23 +224,21 @@ class EpisodicStrategy(RolloutStrategy):
                         dataset.clear_episode_buffer()
                         timer.log_episode_summary("discarded episode")
 
-                        # returns to its initial joint positions captured at startup
-                        if not stopping() and not teleop and self.config.reset_to_initial_position:
-                            self.return_to_initial_position(hw=ctx.hardware, duration_s=1)
-
                         continue
 
                     dataset.save_episode()
                     recorded_episodes += 1
                     timer.log_episode_summary(f"episode {dataset.num_episodes}")
             finally:
-                # Save any frames buffered in the current episode so an unexpected
-                # exception or KeyboardInterrupt does not silently drop recorded data.
-                # suppress: save_episode raises if the buffer is empty (nothing to lose).
-                logger.info("Episodic control loop ended — saving any in-progress episode")
+                logger.info("Episodic control loop ended")
                 timer.log_run_summary()
-                with contextlib.suppress(Exception):
-                    dataset.save_episode()
+                # A failed reset must not save an episode the operator chose to discard.
+                if events["rerecord_episode"]:
+                    dataset.clear_episode_buffer()
+                else:
+                    # Preserve buffered frames on interruption. An empty buffer raises.
+                    with contextlib.suppress(Exception):
+                        dataset.save_episode()
 
     def _policy_loop(
         self,

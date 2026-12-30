@@ -18,7 +18,7 @@ from __future__ import annotations
 # Utilities
 ########################################################################################
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from copy import copy
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
@@ -259,6 +259,11 @@ def teleop_smooth_move_to(
         time.sleep(1 / fps)
 
 
+def neutral_base_action(keys: Iterable[str]) -> dict[str, float]:
+    """Keep the base and joystick at rest while interpolating joint positions."""
+    return dict.fromkeys((key for key in keys if key.endswith(".vel") or key.startswith("remote.")), 0.0)
+
+
 def follower_smooth_move_to(
     robot: Any,
     current: RobotObservation,
@@ -278,7 +283,7 @@ def follower_smooth_move_to(
         return
     if missing := set(positions) - current.keys():
         raise ValueError(f"Smooth handover requires starting positions for {sorted(missing)}")
-    neutral = dict.fromkeys((key for key in target if key.endswith(".vel") or key.startswith("remote.")), 0.0)
+    neutral = neutral_base_action(target)
     steps = max(int(duration_s * fps), 1)
     for step in range(steps + 1):
         if cancelled is not None and cancelled():

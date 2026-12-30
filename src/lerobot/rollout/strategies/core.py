@@ -23,6 +23,7 @@ import math
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
+from lerobot.common.control_utils import neutral_base_action
 from lerobot.configs import DatasetRecordConfig
 from lerobot.datasets import DEFAULT_VIDEO_FILE_SIZE_IN_MB, LeRobotDataset
 from lerobot.inference import InferenceEngine, commit_action, next_interpolated_action
@@ -365,10 +366,11 @@ class RolloutStrategy(abc.ABC):
             current_pos = {k: float(current_obs[k]) for k in target}
             if not all(math.isfinite(current_pos[k]) and math.isfinite(target[k]) for k in target):
                 raise ValueError("Return movement requires finite current and initial positions")
+            neutral = neutral_base_action(robot.action_features)
             steps = max(int(duration_s * fps), 1)
             for step in range(1, steps + 1):
                 t = step / steps
-                interp = {}
+                interp = neutral.copy()
                 for k in current_pos:
                     interp[k] = current_pos[k] * (1 - t) + target[k] * t
                 robot.send_action(interp)
