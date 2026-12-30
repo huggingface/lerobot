@@ -1794,3 +1794,46 @@ def test_torchcodec_decodes_only_requested_positions(leading_parameter_sets):
     assert sorted(some) == wanted
     for p in wanted:
         np.testing.assert_array_equal(some[p], every[p])
+
+
+@pytest.mark.parametrize(
+    ("num_workers", "episodes_in_batch", "expected_threads"),
+    [
+        (1, 1, 0),  # whole machine, one decode: FFmpeg picks
+        (1, 2, 16),  # two episodes decoded at once share the machine
+        (8, 1, 4),  # each worker gets its share of the cores
+        (8, 2, 2),
+        (64, 2, 1),  # never below one thread
+    ],
+)
+def test_decode_threads_split_between_workers_and_parallel_episodes(
+    gop_ingest_root, monkeypatch, num_workers, episodes_in_batch, expected_threads
+):
+    import lerobot.datasets.mcap_backend as mcap_backend
+
+    monkeypatch.setattr(mcap_backend, "_usable_cpu_count", lambda: 32)
+    monkeypatch.setattr(mcap_backend, "_dataloader_num_workers", lambda: num_workers)
+    seen: list[int] = []
+    real_decode = mcap_backend.iter_decode_by_position
+
+    def spy(messages, codec, thread_count=0):
+        seen.append(thread_count)
+        return real_decode(messages, codec, thread_count)
+
+    monkeypatch.setattr(mcap_backend, "iter_decode_by_position", spy)
+    dst_root, _ = gop_ingest_root
+    ds = LeRobotDataset("gop/mcap", root=dst_root, return_uint8=True, video_backend="pyav")
+    starts = [int(ds.meta.episodes[ep]["dataset_from_index"]) for ep in range(episodes_in_batch)]
+    ds.__getitems__([start + GOP_SIZE - 1 for start in starts])
+    assert seen and set(seen) == {expected_threads}
+
+
+def test_usable_cpu_count_honors_container_cpu_quota(tmp_path, monkeypatch):
+    import lerobot.datasets.mcap_backend as mcap_backend
+
+    cpu_max = tmp_path / "cpu.max"
+    monkeypatch.setattr(mcap_backend, "_CGROUP_CPU_MAX_FILE", cpu_max)
+    cpu_max.write_text("max 100000\n")
+    host = mcap_backend._usable_cpu_count()
+    cpu_max.write_text("200000 100000\n")  # 2 CPUs
+    assert mcap_backend._usable_cpu_count() == min(host, 2)
