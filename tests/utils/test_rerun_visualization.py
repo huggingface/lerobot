@@ -14,143 +14,170 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
-import sys
-from types import SimpleNamespace
+"""Tests for `lerobot.utils.rerun_visualization`, run against the installed `rerun-sdk`.
+
+Each test logs into a real recording saved to an `.rrd` file, and checks what Rerun stored in it.
+The `viz` extra allows `rerun-sdk` releases that are not out yet, so these tests are what catch a release
+that breaks `log_rerun_data`: the daily latest-deps job runs them against each new one.
+"""
+
+import warnings
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 
 pytest.importorskip("rerun", reason="rerun-sdk is required (install lerobot[viz])")
 
+import rerun as rr
+import torch
+from rerun.chunk import RrdReader
+
+import lerobot.utils.rerun_visualization as rv
 from lerobot.lerobot_types import TransitionKey
 from lerobot.utils.constants import OBS_STATE
 
 pytestmark = pytest.mark.viz
 
 
+@dataclass(frozen=True)
+class Row:
+    """One row logged to an entity."""
+
+    archetype: str  # e.g. "Scalars", "Image", "DepthImage"
+    static: bool
+    # Each component's batch of instances, by field name: `{"scalars": [1.5]}` for `rr.Scalars(1.5)`.
+    components: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class View:
+    """One view of a blueprint that was sent."""
+
+    kind: str  # Rerun's view class: "2D", "TimeSeries" or "TextDocument"
+    name: str
+    origin: str
+    contents: list[str]
+
+
+class Recording:
+    """The recording a test logs into, read back from its `.rrd` file."""
+
+    def __init__(self, path: Path, stream: rr.RecordingStream):
+        self._path = path
+        self._stream = stream
+
+    def _reader(self) -> RrdReader:
+        self._stream.flush()
+        return RrdReader(self._path)
+
+    def rows(self) -> dict[str, list[Row]]:
+        """The rows of each entity (named as logged, without a leading `/`), in the order they were logged."""
+        logged = []
+        with warnings.catch_warnings():
+            # The file is still being written, so it has no footer yet, which the reader warns about.
+            warnings.simplefilter("ignore")
+            for chunk in self._reader().stream():
+                entity = chunk.entity_path.removeprefix("/")
+                if entity.startswith("__"):  # Recording properties, not logged by LeRobot.
+                    continue
+                batch = chunk.to_record_batch()
+                columns = [name for name in batch.schema.names if ":" in name]  # "Scalars:scalars"
+                archetype = columns[0].split(":")[0]
+                # Row ids increase with each log call, so they put rows from different chunks in order.
+                for i, row_id in enumerate(batch.column("rerun.controls.RowId").to_pylist()):
+                    components = {name.split(":")[1]: batch.column(name)[i].as_py() for name in columns}
+                    logged.append((row_id, entity, Row(archetype, chunk.is_static, components)))
+
+        rows: dict[str, list[Row]] = {}
+        for _, entity, row in sorted(logged, key=lambda logged_row: logged_row[0]):
+            rows.setdefault(entity, []).append(row)
+        return rows
+
+    def blueprints(self) -> list[list[View]]:
+        """The views of each blueprint that was sent, in the order they were sent."""
+        sent = []
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            reader = self._reader()
+            # Each `send_blueprint` writes a blueprint store of its own.
+            for store in reader.blueprints():
+                values = {}
+                row_ids = []
+                for chunk in reader.stream(store=store):
+                    batch = chunk.to_record_batch()
+                    row_ids += batch.column("rerun.controls.RowId").to_pylist()
+                    for name in batch.schema.names:
+                        if ":" in name:
+                            values[chunk.entity_path.strip("/"), name] = batch.column(name)[-1].as_py()
+
+                # LeRobot's blueprint is a single grid, which lists its views in order.
+                view_ids = next(
+                    ids for (_, name), ids in values.items() if name == "ContainerBlueprint:contents"
+                )
+                views = [
+                    View(
+                        kind=values[view_id, "ViewBlueprint:class_identifier"][0],
+                        name=values[view_id, "ViewBlueprint:display_name"][0],
+                        origin=values[view_id, "ViewBlueprint:space_origin"][0],
+                        contents=values.get((f"{view_id}/ViewContents", "ViewContents:query"), []),
+                    )
+                    for view_id in view_ids
+                ]
+                sent.append((min(row_ids), views))
+
+        # The reader does not list the stores in the order they were sent, but their row ids are.
+        return [views for _, views in sorted(sent, key=lambda store: store[0])]
+
+
 @pytest.fixture
-def mock_rerun(monkeypatch):
-    """
-    Provide a mock `rerun` module (and `rerun.blueprint` submodule) so tests don't
-    depend on the real library. Also reload the module-under-test so it binds to
-    this mock `rr`.
-    """
-    calls = []
-    blueprints = []
+def recording(tmp_path: Path) -> Iterator[Recording]:
+    """A recording that `log_rerun_data` logs into, with Rerun's strict mode on."""
+    # Forget the blueprint and image sizes of earlier tests, as `init_rerun` does for a new session.
+    rv.log_rerun_data.blueprint = None  # type: ignore[attr-defined]
+    rv.log_rerun_data.blueprint_paths = None  # type: ignore[attr-defined]
+    rv._IMAGE_SIZES.clear()
 
-    class DummyScalar:
-        def __init__(self, value):
-            # Scalars may be built from a single float or from a 1D array batch.
-            self.value = value
-
-    class DummyImage:
-        def __init__(self, arr):
-            self.arr = arr
-
-        def compress(self, *a, **k):
-            return self
-
-    class DummyDepthImage:
-        def __init__(self, arr, meter=None, colormap=None):
-            self.arr = arr
-            self.meter = meter
-            self.colormap = colormap
-
-    class DummyArchetype:
-        """Stands in for TextDocument / Boxes2D / Clear: records its args."""
-
-        def __init__(self, kind):
-            self.kind = kind
-
-        def __call__(self, *args, **kwargs):
-            return SimpleNamespace(kind=self.kind, args=args, kwargs=kwargs)
-
-    def dummy_log(key, obj=None, **kwargs):
-        # Accept either positional `obj` or keyword `entity` and record remaining kwargs.
-        if obj is None and "entity" in kwargs:
-            obj = kwargs.pop("entity")
-        calls.append((key, obj, kwargs))
-
-    def dummy_send_blueprint(blueprint, *a, **k):
-        blueprints.append(blueprint)
-
-    # Mock the `rerun.blueprint` submodule used to build the layout.
-    dummy_rrb = SimpleNamespace(
-        Spatial2DView=lambda origin=None, name=None: SimpleNamespace(
-            kind="Spatial2DView", origin=origin, name=name
-        ),
-        TimeSeriesView=lambda name=None, contents=None: SimpleNamespace(
-            kind="TimeSeriesView", name=name, contents=contents
-        ),
-        TextDocumentView=lambda origin=None, name=None: SimpleNamespace(
-            kind="TextDocumentView", origin=origin, name=name
-        ),
-        Grid=lambda *views: SimpleNamespace(kind="Grid", views=list(views)),
-        Blueprint=lambda root: SimpleNamespace(kind="Blueprint", root=root),
-    )
-
-    dummy_rr = SimpleNamespace(
-        __name__="rerun",
-        __package__="rerun",
-        __spec__=SimpleNamespace(name="rerun", submodule_search_locations=None),
-        Scalars=DummyScalar,
-        Image=DummyImage,
-        DepthImage=DummyDepthImage,
-        components=SimpleNamespace(Colormap=SimpleNamespace(Viridis="viridis")),
-        TextDocument=DummyArchetype("TextDocument"),
-        Boxes2D=DummyArchetype("Boxes2D"),
-        Clear=DummyArchetype("Clear"),
-        Box2DFormat=SimpleNamespace(XYXY="xyxy"),
-        log=dummy_log,
-        send_blueprint=dummy_send_blueprint,
-        init=lambda *a, **k: None,
-        spawn=lambda *a, **k: None,
-        blueprint=dummy_rrb,
-    )
-
-    # Inject fake modules into sys.modules (both `rerun` and `rerun.blueprint`).
-    monkeypatch.setitem(sys.modules, "rerun", dummy_rr)
-    monkeypatch.setitem(sys.modules, "rerun.blueprint", dummy_rrb)
-
-    # Now import and reload the module under test, to bind to our rerun mock
-    import lerobot.utils.rerun_visualization as rv
-
-    importlib.reload(rv)
-
-    # Expose the reloaded module, the call recorder and the captured blueprints
-    yield rv, calls, blueprints
+    path = tmp_path / "recording.rrd"
+    stream = rr.RecordingStream("lerobot_test")
+    stream.save(path)
+    strict = rr.strict_mode()
+    rr.set_strict_mode(True)  # Raise on SDK errors, which Rerun otherwise only logs.
+    try:
+        with stream:
+            yield Recording(path, stream)
+    finally:
+        rr.set_strict_mode(strict)
+        stream.disconnect()
 
 
-def _keys(calls):
-    """Helper to extract just the keys logged to rr.log"""
-    return [k for (k, _obj, _kw) in calls]
+def _only(rows: dict[str, list[Row]], entity: str) -> Row:
+    """The single row logged to `entity`."""
+    (row,) = rows[entity]
+    return row
 
 
-def _obj_for(calls, key):
-    """Find the first object logged under a given key."""
-    for k, obj, _kw in calls:
-        if k == key:
-            return obj
-    raise KeyError(f"Key {key} not found in calls: {calls}")
+def _image_size(row: Row) -> tuple[int, int]:
+    """(height, width) of an `Image` or `DepthImage` row."""
+    image_format = row.components["format"][0]
+    return image_format["height"], image_format["width"]
 
 
-def _kwargs_for(calls, key):
-    for k, _obj, kw in calls:
-        if k == key:
-            return kw
-    raise KeyError(f"Key {key} not found in calls: {calls}")
+def _boxes_xyxy(row: Row) -> np.ndarray:
+    """The boxes of a `Boxes2D` row, as (x_min, y_min, x_max, y_max)."""
+    centers = np.asarray(row.components["centers"])
+    half_sizes = np.asarray(row.components["half_sizes"])
+    return np.hstack([centers - half_sizes, centers + half_sizes])
 
 
-def _views_by_kind(blueprint, kind):
-    """Return the views of a given kind from the (single) blueprint's grid."""
-    return [v for v in blueprint.root.views if v.kind == kind]
+def _views(views: list[View], kind: str) -> list[View]:
+    return [view for view in views if view.kind == kind]
 
 
-def test_log_rerun_data_envtransition_scalars_and_image(mock_rerun):
-    rv, calls, blueprints = mock_rerun
-
-    # Build EnvTransition dict
+def test_log_rerun_data_envtransition_scalars_and_image(recording):
     obs = {
         f"{OBS_STATE}.temperature": np.float32(25.0),
         # CHW image should be converted to HWC for rr.Image
@@ -171,60 +198,46 @@ def test_log_rerun_data_envtransition_scalars_and_image(mock_rerun):
     action_data = transition.get(TransitionKey.ACTION, {})
     rv.log_rerun_data(observation=obs_data, action=action_data)
 
-    # We expect:
-    # - observation.state.temperature -> Scalars
-    # - observation.camera -> Image (HWC) with static=True
-    # - action.throttle -> Scalars
-    # - action.vector -> single Scalars batch (no per-element suffix)
-    expected_keys = {
-        f"{OBS_STATE}.temperature",
-        "observation.camera",
-        "action.throttle",
-        "action.vector",
-    }
-    assert set(_keys(calls)) == expected_keys
+    rows = recording.rows()
+    assert set(rows) == {f"{OBS_STATE}.temperature", "observation.camera", "action.throttle", "action.vector"}
 
-    # Check scalar types and values
-    temp_obj = _obj_for(calls, f"{OBS_STATE}.temperature")
-    assert type(temp_obj).__name__ == "DummyScalar"
-    assert float(temp_obj.value) == pytest.approx(25.0)
+    temp = _only(rows, f"{OBS_STATE}.temperature")
+    assert temp.archetype == "Scalars"
+    assert not temp.static
+    assert temp.components["scalars"] == pytest.approx([25.0])
 
-    throttle_obj = _obj_for(calls, "action.throttle")
-    assert type(throttle_obj).__name__ == "DummyScalar"
-    assert float(throttle_obj.value) == pytest.approx(0.7)
+    throttle = _only(rows, "action.throttle")
+    assert throttle.archetype == "Scalars"
+    assert throttle.components["scalars"] == pytest.approx([0.7])
 
     # 1D vector logged as a single batched Scalars under one entity path
-    vec = _obj_for(calls, "action.vector")
-    assert type(vec).__name__ == "DummyScalar"
-    np.testing.assert_allclose(np.asarray(vec.value), [1.0, 2.0])
+    vector = _only(rows, "action.vector")
+    assert vector.archetype == "Scalars"
+    assert vector.components["scalars"] == pytest.approx([1.0, 2.0])
 
-    # Check image handling: CHW -> HWC
-    img_obj = _obj_for(calls, "observation.camera")
-    assert type(img_obj).__name__ == "DummyImage"
-    assert img_obj.arr.shape == (10, 20, 3)  # transposed
-    assert _kwargs_for(calls, "observation.camera").get("static", False) is True  # static=True for images
+    # Images are static and CHW is transposed to HWC
+    camera = _only(rows, "observation.camera")
+    assert camera.archetype == "Image"
+    assert camera.static
+    assert _image_size(camera) == (10, 20)
 
     # A blueprint should have been built and sent exactly once, and cached on the function.
+    blueprints = recording.blueprints()
     assert len(blueprints) == 1
-    assert rv.log_rerun_data.blueprint is blueprints[0]
+    assert rv.log_rerun_data.blueprint is not None
 
-    bp = blueprints[0]
+    views = blueprints[0]
     # One spatial view per image path
-    spatial_views = _views_by_kind(bp, "Spatial2DView")
-    assert {v.origin for v in spatial_views} == {"observation.camera"}
-
+    assert {v.origin for v in _views(views, "2D")} == {"observation.camera"}
     # One time-series view each for observation and action scalars
-    ts_views = {v.name: v for v in _views_by_kind(bp, "TimeSeriesView")}
-    assert set(ts_views) == {"observation", "action"}
-    assert ts_views["observation"].contents == [f"{OBS_STATE}.temperature"]
-    assert ts_views["action"].contents == ["action.throttle", "action.vector"]
+    assert {v.name: v.contents for v in _views(views, "TimeSeries")} == {
+        "observation": [f"{OBS_STATE}.temperature"],
+        "action": ["action.throttle", "action.vector"],
+    }
 
 
-def test_log_rerun_data_plain_list_ordering_and_prefixes(mock_rerun):
-    rv, calls, blueprints = mock_rerun
-
-    # First dict without prefixes treated as observation
-    # Second dict without prefixes treated as action
+def test_log_rerun_data_plain_list_ordering_and_prefixes(recording):
+    # Keys without a prefix get "observation." or "action." depending on the dict they are in.
     obs_plain = {
         "temp": 1.5,
         # Already HWC image => should stay as-is
@@ -236,97 +249,95 @@ def test_log_rerun_data_plain_list_ordering_and_prefixes(mock_rerun):
         "vec": np.array([9, 8, 7], dtype=np.float32),
     }
 
-    # Extract observation and action data from list like the old function logic did
-    # First dict was treated as observation, second as action
     rv.log_rerun_data(observation=obs_plain, action=act_plain)
 
     # Expected keys with auto-prefixes. The 1D vector is a single batched Scalars.
-    expected = {
-        "observation.temp",
-        "observation.img",
-        "action.throttle",
-        "action.vec",
-    }
-    logged = set(_keys(calls))
-    assert logged == expected
+    rows = recording.rows()
+    assert set(rows) == {"observation.temp", "observation.img", "action.throttle", "action.vec"}
 
-    # Scalars
-    t = _obj_for(calls, "observation.temp")
-    assert type(t).__name__ == "DummyScalar"
-    assert float(t.value) == pytest.approx(1.5)
-
-    throttle = _obj_for(calls, "action.throttle")
-    assert type(throttle).__name__ == "DummyScalar"
-    assert float(throttle.value) == pytest.approx(0.3)
+    assert _only(rows, "observation.temp").components["scalars"] == pytest.approx([1.5])
+    assert _only(rows, "action.throttle").components["scalars"] == pytest.approx([0.3])
+    assert _only(rows, "action.vec").components["scalars"] == pytest.approx([9, 8, 7])
 
     # Image stays HWC
-    img = _obj_for(calls, "observation.img")
-    assert type(img).__name__ == "DummyImage"
-    assert img.arr.shape == (5, 6, 3)
-    assert _kwargs_for(calls, "observation.img").get("static", False) is True
-
-    # Vector logged as a single batched Scalars under one entity path
-    vec = _obj_for(calls, "action.vec")
-    assert type(vec).__name__ == "DummyScalar"
-    np.testing.assert_allclose(np.asarray(vec.value), [9, 8, 7])
+    img = _only(rows, "observation.img")
+    assert img.archetype == "Image"
+    assert img.static
+    assert _image_size(img) == (5, 6)
 
     # Blueprint sent once with the expected view layout
+    blueprints = recording.blueprints()
     assert len(blueprints) == 1
-    bp = blueprints[0]
-    spatial_views = _views_by_kind(bp, "Spatial2DView")
-    assert {v.origin for v in spatial_views} == {"observation.img"}
-    ts_views = {v.name: v for v in _views_by_kind(bp, "TimeSeriesView")}
-    assert ts_views["observation"].contents == ["observation.temp"]
-    assert ts_views["action"].contents == ["action.throttle", "action.vec"]
+    views = blueprints[0]
+    assert {v.origin for v in _views(views, "2D")} == {"observation.img"}
+    assert {v.name: v.contents for v in _views(views, "TimeSeries")} == {
+        "observation": ["observation.temp"],
+        "action": ["action.throttle", "action.vec"],
+    }
 
 
-def test_log_rerun_data_kwargs_only(mock_rerun):
-    rv, calls, blueprints = mock_rerun
-
+def test_log_rerun_data_kwargs_only(recording):
     rv.log_rerun_data(
         observation={"observation.temp": 10.0, "observation.gray": np.zeros((8, 8, 1), dtype=np.uint8)},
         action={"action.a": 1.0},
     )
 
-    keys = set(_keys(calls))
-    assert "observation.temp" in keys
-    assert "observation.gray" in keys
-    assert "action.a" in keys
+    rows = recording.rows()
+    assert set(rows) == {"observation.temp", "observation.gray", "action.a"}
 
-    temp = _obj_for(calls, "observation.temp")
-    assert type(temp).__name__ == "DummyScalar"
-    assert float(temp.value) == pytest.approx(10.0)
+    assert _only(rows, "observation.temp").components["scalars"] == pytest.approx([10.0])
+    assert _only(rows, "action.a").components["scalars"] == pytest.approx([1.0])
 
-    img = _obj_for(calls, "observation.gray")
-    assert type(img).__name__ == "DummyDepthImage"  # single-channel -> DepthImage
-    assert img.arr.shape == (8, 8, 1)  # remains HWC
-    assert _kwargs_for(calls, "observation.gray").get("static", False) is True
-
-    a = _obj_for(calls, "action.a")
-    assert type(a).__name__ == "DummyScalar"
-    assert float(a.value) == pytest.approx(1.0)
+    gray = _only(rows, "observation.gray")
+    assert gray.archetype == "DepthImage"  # single-channel -> DepthImage
+    assert gray.static
+    assert _image_size(gray) == (8, 8)
 
     # Blueprint sent once, with a spatial view for the image and time-series views for scalars
+    blueprints = recording.blueprints()
     assert len(blueprints) == 1
-    bp = blueprints[0]
-    assert {v.origin for v in _views_by_kind(bp, "Spatial2DView")} == {"observation.gray"}
-    ts_views = {v.name: v for v in _views_by_kind(bp, "TimeSeriesView")}
-    assert ts_views["observation"].contents == ["observation.temp"]
-    assert ts_views["action"].contents == ["action.a"]
+    views = blueprints[0]
+    assert {v.origin for v in _views(views, "2D")} == {"observation.gray"}
+    assert {v.name: v.contents for v in _views(views, "TimeSeries")} == {
+        "observation": ["observation.temp"],
+        "action": ["action.a"],
+    }
 
 
-def test_log_rerun_data_blueprint_sent_only_once(mock_rerun):
+def test_log_rerun_data_depth_unit_follows_the_frame_type(recording):
+    rv.log_rerun_data(
+        observation={
+            "millimeters": np.zeros((4, 4, 1), dtype=np.uint16),
+            "meters": np.zeros((4, 4, 1), dtype=np.float32),
+        }
+    )
+
+    rows = recording.rows()
+    assert _only(rows, "observation.millimeters").components["meter"] == pytest.approx([1000.0])
+    assert _only(rows, "observation.meters").components["meter"] == pytest.approx([1.0])
+
+
+def test_log_rerun_data_compressed_images_are_encoded(recording):
+    image = np.zeros((8, 8, 3), dtype=np.uint8)
+    rv.log_rerun_data(observation={"front": image}, compress_images=True)
+
+    front = _only(recording.rows(), "observation.front")
+    assert front.archetype == "EncodedImage"
+    assert front.static
+    assert front.components["media_type"] == ["image/jpeg"]
+
+
+def test_log_rerun_data_blueprint_sent_only_once(recording):
     """The blueprint is built from the first call and not resent on subsequent calls."""
-    rv, calls, blueprints = mock_rerun
-
     rv.log_rerun_data(observation={"temp": 1.0}, action={"a": 2.0})
-    assert len(blueprints) == 1
+    assert len(recording.blueprints()) == 1
     first_blueprint = rv.log_rerun_data.blueprint
 
     rv.log_rerun_data(observation={"temp": 3.0}, action={"a": 4.0})
     # Still only one blueprint, and the cached one is unchanged.
-    assert len(blueprints) == 1
+    assert len(recording.blueprints()) == 1
     assert rv.log_rerun_data.blueprint is first_blueprint
+    assert [row.components["scalars"] for row in recording.rows()["observation.temp"]] == [[1.0], [3.0]]
 
 
 # ---------------------------------------------------------------------------
@@ -334,10 +345,7 @@ def test_log_rerun_data_blueprint_sent_only_once(mock_rerun):
 # ---------------------------------------------------------------------------
 
 
-def test_log_rerun_prediction_named_after_what_it_predicts(mock_rerun):
-    rv, calls, blueprints = mock_rerun
-    import torch
-
+def test_log_rerun_prediction_named_after_what_it_predicts(recording):
     # A predicted camera frame (BCHW tensor) and a predicted subtask, for one env.
     rv.log_rerun_data(
         observation={"temp": 1.0},
@@ -347,20 +355,22 @@ def test_log_rerun_prediction_named_after_what_it_predicts(mock_rerun):
         },
     )
 
-    assert _obj_for(calls, "prediction.subtask").args == ("grasp the cube",)
-    assert _obj_for(calls, "prediction.images.top").arr.shape == (4, 6, 3)  # CHW -> HWC
-    assert _kwargs_for(calls, "prediction.images.top")["static"] is True
+    rows = recording.rows()
+    subtask = _only(rows, "prediction.subtask")
+    assert subtask.archetype == "TextDocument"
+    assert subtask.components["text"] == ["grasp the cube"]
+    top = _only(rows, "prediction.images.top")
+    assert top.archetype == "Image"
+    assert top.static
+    assert _image_size(top) == (4, 6)  # CHW -> HWC
 
-    bp = blueprints[-1]
-    assert {v.origin for v in _views_by_kind(bp, "Spatial2DView")} == {"prediction.images.top"}
-    assert {v.origin for v in _views_by_kind(bp, "TextDocumentView")} == {"prediction.subtask"}
-    assert {v.name for v in _views_by_kind(bp, "TimeSeriesView")} == {"observation"}
+    (views,) = recording.blueprints()
+    assert {v.origin for v in _views(views, "2D")} == {"prediction.images.top"}
+    assert {v.origin for v in _views(views, "TextDocument")} == {"prediction.subtask"}
+    assert {v.name for v in _views(views, "TimeSeries")} == {"observation"}
 
 
-def test_log_rerun_shows_the_first_env_of_a_batched_prediction(mock_rerun):
-    rv, calls, _ = mock_rerun
-    import torch
-
+def test_log_rerun_shows_the_first_env_of_a_batched_prediction(recording):
     frames = torch.stack([torch.zeros(3, 4, 6), torch.ones(3, 4, 6)]).to(torch.uint8)
     rv.log_rerun_data(
         observation={"top": np.zeros((100, 200, 3), dtype=np.uint8)},
@@ -379,14 +389,14 @@ def test_log_rerun_shows_the_first_env_of_a_batched_prediction(mock_rerun):
         },
     )
 
-    assert _obj_for(calls, "prediction.images.top").arr.max() == 0  # env 0's frame
-    np.testing.assert_allclose(_obj_for(calls, "prediction.state").value, [1.0])  # env 0's state
-    assert _obj_for(calls, "prediction.subtask").args == ("reach",)
-    assert _obj_for(calls, "observation.top/prediction").kwargs["labels"] == ["env0"]
+    rows = recording.rows()
+    assert np.max(_only(rows, "prediction.images.top").components["buffer"][0]) == 0  # env 0's frame
+    assert _only(rows, "prediction.state").components["scalars"] == pytest.approx([1.0])  # env 0's state
+    assert _only(rows, "prediction.subtask").components["text"] == ["reach"]
+    assert _only(rows, "observation.top/prediction").components["labels"] == ["env0"]
 
 
-def test_log_rerun_predicted_boxes_draw_over_their_camera(mock_rerun):
-    rv, calls, _ = mock_rerun
+def test_log_rerun_predicted_boxes_draw_over_their_camera(recording):
     # Robot camera "top" (logged as observation.top), referenced by its feature key; spatial
     # answers follow the annotation VQA schema.
     rv.log_rerun_data(
@@ -398,32 +408,79 @@ def test_log_rerun_predicted_boxes_draw_over_their_camera(mock_rerun):
         },
     )
 
-    boxes = _obj_for(calls, "observation.top/prediction")
-    assert boxes.kind == "Boxes2D"
-    np.testing.assert_allclose(boxes.kwargs["array"], [[20.0, 20.0, 100.0, 100.0]])  # fractions -> pixels
-    assert boxes.kwargs["labels"] == ["cube"]
+    boxes = _only(recording.rows(), "observation.top/prediction")
+    assert boxes.archetype == "Boxes2D"
+    assert boxes.static
+    np.testing.assert_allclose(_boxes_xyxy(boxes), [[20.0, 20.0, 100.0, 100.0]])  # fractions -> pixels
+    assert boxes.components["labels"] == ["cube"]
 
     # No detections clears the boxes.
     rv.log_rerun_data(prediction={"boxes": {"observation.images.top": [{"detections": []}]}})
-    assert calls[-1][0] == "observation.top/prediction" and calls[-1][1].kind == "Clear"
+    cleared = recording.rows()["observation.top/prediction"][-1]
+    assert cleared.archetype == "Clear"
+    assert cleared.components["is_recursive"] == [False]
 
 
-def test_log_rerun_predicted_boxes_without_camera_are_skipped(mock_rerun):
-    rv, calls, _ = mock_rerun
+def test_log_rerun_predicted_boxes_without_camera_are_skipped(recording):
     answer = {"detections": [{"label": "cube", "bbox": [0.0, 0.0, 1.0, 1.0]}]}
     rv.log_rerun_data(prediction={"boxes": {"observation.images.wrist": [answer]}})
-    assert calls == []
+    assert recording.rows() == {}
+    assert recording.blueprints() == []
 
 
-def test_log_rerun_blueprint_grows_with_a_late_prediction(mock_rerun):
-    rv, _, blueprints = mock_rerun
+def test_log_rerun_blueprint_grows_with_a_late_prediction(recording):
     rv.log_rerun_data(observation={"temp": 1.0})
     rv.log_rerun_data(observation={"temp": 2.0})
-    assert len(blueprints) == 1
+    assert len(recording.blueprints()) == 1
 
     # The first chunk's prediction arrives later: the layout is re-sent with a panel for it, once.
     rv.log_rerun_data(observation={"temp": 3.0}, prediction={"language": {"subtask": ["reach"]}})
     rv.log_rerun_data(observation={"temp": 4.0}, prediction={"language": {"subtask": ["grasp"]}})
+    blueprints = recording.blueprints()
     assert len(blueprints) == 2
-    assert {v.origin for v in _views_by_kind(blueprints[-1], "TextDocumentView")} == {"prediction.subtask"}
-    assert _views_by_kind(blueprints[-1], "TimeSeriesView")[0].contents == ["observation.temp"]
+    assert {v.origin for v in _views(blueprints[-1], "TextDocument")} == {"prediction.subtask"}
+    assert _views(blueprints[-1], "TimeSeries")[0].contents == ["observation.temp"]
+
+
+def test_log_rerun_data_control_loop(recording):
+    """A few steps of a control loop, with every kind of data `lerobot-record` and `lerobot-eval` log."""
+    rng = np.random.default_rng(0)
+    for step in range(3):
+        rv.log_rerun_data(
+            observation={
+                "temperature": 20.0 + step,
+                "state": rng.random(6, dtype=np.float32),
+                "front": rng.integers(0, 255, (48, 64, 3), dtype=np.uint8),
+                "wrist": rng.integers(0, 255, (3, 48, 64), dtype=np.uint8),
+                "depth": rng.integers(0, 2000, (48, 64, 1), dtype=np.uint16),
+            },
+            action={"gripper": 0.5, "joints": rng.random(6, dtype=np.float32)},
+            compress_images=step % 2 == 1,
+            prediction={
+                "observation": {OBS_STATE: torch.rand(1, 6)},
+                "language": {"subtask": ["pick up the cube"]},
+                # No detections on the last step, which logs a `Clear`.
+                "boxes": {
+                    "observation.images.front": [
+                        {"detections": [{"bbox": [0.1, 0.1, 0.5, 0.5], "label": "cube"}] if step < 2 else []}
+                    ]
+                },
+            },
+        )
+
+    rows = recording.rows()
+    assert {entity: len(entity_rows) for entity, entity_rows in rows.items()} == {
+        "observation.temperature": 3,
+        "observation.state": 3,
+        "observation.front": 3,
+        "observation.wrist": 3,
+        "observation.depth": 3,
+        "observation.front/prediction": 3,
+        "action.gripper": 3,
+        "action.joints": 3,
+        "prediction.state": 3,
+        "prediction.subtask": 3,
+    }
+    assert [row.archetype for row in rows["observation.front"]] == ["Image", "EncodedImage", "Image"]
+    assert [row.archetype for row in rows["observation.front/prediction"]] == ["Boxes2D", "Boxes2D", "Clear"]
+    assert len(recording.blueprints()) == 1

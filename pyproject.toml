@@ -137,7 +137,7 @@ hardware = [
     "lerobot[deepdiff-dep]",
 ]
 viz = [
-    "rerun-sdk>=0.38.1,<0.46.0",
+    "rerun-sdk>=0.38.1,<0.48.0",
     "foxglove-sdk>=0.25.1,<0.33.0",
 ]
 # ── User-facing composite extras (map to CLI scripts) ─────
