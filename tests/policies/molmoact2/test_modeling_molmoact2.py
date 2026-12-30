@@ -41,6 +41,7 @@ from lerobot.policies.molmoact2.processor_molmoact2 import (  # noqa: E402
     UniversalActionProcessor,
 )
 from lerobot.policies.rtc.configuration_rtc import RTCConfig  # noqa: E402
+from lerobot.processor import decode_fast_actions  # noqa: E402
 from lerobot.utils.constants import ACTION  # noqa: E402
 
 
@@ -529,7 +530,7 @@ def test_discrete_inference_decodes_the_constrained_fast_span(sizes, make_policy
         assert tokens[0] == _ACTION_START_TOKEN_ID and tokens[-2:] == [_ACTION_END_TOKEN_ID, EOS_TOKEN_ID]
         bins = [token - _ACTION_TOKEN_START_ID for token in tokens[1:-2]]
         assert len(fast.bpe_tokenizer.decode(bins)) == sizes.chunk_size * sizes.action_dim
-        expected = fast.decode([bins], time_horizon=sizes.chunk_size, action_dim=sizes.action_dim)[0]
+        expected = decode_fast_actions(fast, [bins], sizes.action_dim, time_horizon=sizes.chunk_size)[0]
         torch.testing.assert_close(actions[row], torch.as_tensor(expected, dtype=torch.float32))
 
 

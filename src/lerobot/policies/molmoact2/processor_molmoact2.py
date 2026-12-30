@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,6 +44,8 @@ from lerobot.processor import (
     ProcessorStep,
     ProcessorStepRegistry,
     UnnormalizerProcessorStep,
+    decode_fast_actions,
+    encode_fast_actions,
     load_pretrained_policy_processors,
     make_default_policy_processor_steps,
     make_policy_processor_pipelines,
@@ -88,9 +89,9 @@ else:
     arange_for_pooling = batch_pixels_to_patches = build_resized_image = cached_file = None
 
 if TYPE_CHECKING or _scipy_available:
-    from scipy.fft import dct, idct
+    from scipy.fft import dct
 else:
-    dct = idct = None
+    dct = None
 
 logger = logging.getLogger(__name__)
 
@@ -374,28 +375,9 @@ class UniversalActionProcessor:
             tokens.append(self.bpe_tokenizer("".join(map(chr, characters)))["input_ids"])
         return tokens
 
-    def decode(self, tokens: Sequence[Sequence[int]], time_horizon: int, action_dim: int) -> np.ndarray:
-        """Decode token ids into action chunks `(len(tokens), time_horizon, action_dim)`.
 
-        A sequence that does not decode to `time_horizon * action_dim` coefficients becomes zeros, with a warning.
-        """
-        actions = []
-        for sequence in tokens:
-            try:
-                text = self.bpe_tokenizer.decode(list(sequence))
-                coefficients = np.array([ord(character) for character in text]) + self.min_token
-                coefficients = coefficients.reshape(time_horizon, action_dim)
-            except Exception as error:  # noqa: BLE001
-                # Generated sequences can be malformed, including ids outside the FAST vocabulary.
-                logger.warning("Could not decode FAST tokens %s: %s", list(sequence), error)
-                coefficients = np.zeros((time_horizon, action_dim))
-            actions.append(idct(coefficients / self.scale, axis=0, norm="ortho"))
-        return np.stack(actions)
-
-
-def _build_discrete_action_string_from_action(action: np.ndarray, fast: UniversalActionProcessor) -> str:
-    """Encode a normalized action chunk `(T, D)` as `<action_start><action_k>...<action_end>` text."""
-    (token_ids,) = fast(action)
+def _format_action_tokens(token_ids: list[int]) -> str:
+    """Wrap one FAST sequence in MolmoAct2's action markers."""
     return _ACTION_START_TOKEN + "".join(f"<action_{token_id}>" for token_id in token_ids) + _ACTION_END_TOKEN
 
 
@@ -481,7 +463,7 @@ def decode_discrete_action_chunk(
     token_bins = [_extract_discrete_token_bins(ids) for ids in generated_ids]
     if not all(token_bins):
         raise RuntimeError("Model generated no decodable action tokens between <action_start>/<action_end>.")
-    return action_tokenizer.decode(token_bins, action_horizon, action_dim)
+    return decode_fast_actions(action_tokenizer, token_bins, action_dim, time_horizon=action_horizon)
 
 
 # Normalization
@@ -830,12 +812,10 @@ class MolmoAct2PackInputsProcessorStep(ProcessorStep):
             action_dim = action.shape[-1]
             if self._fast is not None:
                 eos = self._processor.tokenizer.eos_token
-                action_texts = [
-                    _build_discrete_action_string_from_action(chunk, self._fast)
-                    for chunk in action.cpu().numpy()
-                ]
+                token_rows = encode_fast_actions(self._fast, action)
                 texts = [
-                    f"{text}{action_text}{eos}" for text, action_text in zip(texts, action_texts, strict=True)
+                    f"{text}{_format_action_tokens(ids)}{eos}"
+                    for text, ids in zip(texts, token_rows, strict=True)
                 ]
             transition[TransitionKey.ACTION] = F.pad(action, (0, self.max_action_dim - action_dim))
 
