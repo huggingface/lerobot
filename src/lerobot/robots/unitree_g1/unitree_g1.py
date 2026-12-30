@@ -152,6 +152,7 @@ class UnitreeG1(Robot):
         self._env_wrapper: dict[str, dict[int, gym.vector.VectorEnv]] | None = None
         self._lowstate: G1LowState | None = None
         self._lowstate_lock = threading.Lock()
+        self._sim_lock = threading.Lock()
         # Guards the shared lowcmd message: a controller tick, send_action(), reset() and the
         # shutdown path all publish through it, and a torn update still carries a valid CRC.
         self._lowcmd_lock = threading.Lock()
@@ -180,11 +181,17 @@ class UnitreeG1(Robot):
         while not self._shutdown_event.is_set():
             start_time = time.time()
 
-            # The legacy DDS env steps separately. EnvHub advances inside Read().
-            if self.sim_env is not None and self._sim_channel is None:
-                self.sim_env.step()
-
-            msg = self.lowstate_subscriber.Read()
+            # MuJoCo must not see a half-reset pose. Never hold the simulation
+            # lock while waiting for a DDS packet.
+            if self.sim_env is None:
+                msg = self.lowstate_subscriber.Read()
+            elif self._sim_channel is not None:
+                with self._sim_lock:
+                    msg = self._sim_channel.Read()
+            else:
+                with self._sim_lock:
+                    self.sim_env.step()
+                msg = self.lowstate_subscriber.Read(timeout=0.1)
             if msg is not None:
                 # Stamped on arrival: once the robot stops sending, the last state keeps aging and
                 # a ControlledRobot's feedback timeout stops the controller.
@@ -473,6 +480,13 @@ class UnitreeG1(Robot):
         if self._sim_channel is not None:
             self._sim_channel.close()
             self._sim_channel = None
+        elif self._env_wrapper is not None and "hub_env" in self._env_wrapper:
+            for channel in (self.lowstate_subscriber, self.lowcmd_publisher):
+                if channel is not None:
+                    try:
+                        channel.Close()
+                    except Exception:
+                        logger.exception("Failed to close a G1 simulation channel")
         if self.sim_env is not None:
             try:
                 self.sim_env.close()
@@ -619,10 +633,11 @@ class UnitreeG1(Robot):
         with self._control_lock:
             self._command_generation += 1
             if self.config.is_simulation and self.sim_env is not None:
-                if self._sim_channel is not None:
-                    self._sim_channel.reset()
-                else:
-                    self.sim_env.reset()
+                with self._sim_lock:
+                    if self._sim_channel is not None:
+                        self._sim_channel.reset()
+                    else:
+                        self.sim_env.reset()
                 self.publish_lowcmd(
                     {f"{motor.name}.q": float(default_positions[motor.value]) for motor in self.joint_index}
                 )

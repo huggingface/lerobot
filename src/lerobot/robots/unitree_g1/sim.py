@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -42,7 +41,6 @@ class G1SimChannel:
     def __init__(self, env: Any, camera_port: int | None):
         require_package("pyzmq", extra="unitree_g1", import_name="zmq")
         self.env = env
-        self._lock = threading.Lock()
         self._images: zmq.Socket | None = None
         self._last_frame: np.ndarray | None = None
         self.reset()
@@ -56,9 +54,8 @@ class G1SimChannel:
 
     def reset(self) -> None:
         """Reset between physics steps and discard any command from the previous episode."""
-        with self._lock:
-            self._action: np.ndarray = np.zeros(NUM_MOTORS * 5, dtype=np.float32)
-            self.env.reset()
+        self._action: np.ndarray = np.zeros(NUM_MOTORS * 5, dtype=np.float32)
+        self.env.reset()
 
     def Write(self, msg: Any) -> None:  # noqa: N802
         """Copy the SDK packet because the driver reuses it on the next write."""
@@ -68,8 +65,7 @@ class G1SimChannel:
 
     def Read(self) -> LowStateMsg:  # noqa: N802
         """Advance one physics tick, then decode body motors and IMU in DDS order."""
-        with self._lock:
-            observation, _, _, _, _ = self.env.step(self._action)
+        observation, _, _, _, _ = self.env.step(self._action)
         pixels = observation.get("pixels")
         if self._images is not None and pixels:
             frame = next(iter(pixels.values()))

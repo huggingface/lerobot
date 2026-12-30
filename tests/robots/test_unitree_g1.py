@@ -1997,6 +1997,40 @@ class TestEmbodimentDriver:
                 robot.disconnect()
         env.close.assert_called_once()
         assert not robot.subscribe_thread.is_alive()
+        robot.lowstate_subscriber.Close.assert_called_once_with()
+        robot.lowcmd_publisher.Close.assert_called_once_with()
+
+    def test_reset_waits_for_a_legacy_physics_step(self, make_robot: MakeRobot) -> None:
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(), mocks)
+        entered, release, resetting = threading.Event(), threading.Event(), threading.Event()
+
+        def step() -> None:
+            entered.set()
+            assert release.wait(2)
+            robot._shutdown_event.set()
+
+        def reset() -> None:
+            with robot.control_lock:
+                resetting.set()
+                robot.reset()
+
+        robot.sim_env = SimpleNamespace(step=step, reset=MagicMock(), close=MagicMock())
+        robot.lowstate_subscriber = mocks["subscriber_mock"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tick = pool.submit(robot._subscribe_lowstate)
+            try:
+                assert entered.wait(2)
+                home = pool.submit(reset)
+                assert resetting.wait(2)
+                with pytest.raises(TimeoutError):
+                    home.result(timeout=0.05)
+                robot.sim_env.reset.assert_not_called()
+            finally:
+                release.set()
+            tick.result(timeout=2)
+            home.result(timeout=2)
+        robot.sim_env.reset.assert_called_once_with()
 
     def test_g1_23_hardware_connect_uses_existing_backend(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
