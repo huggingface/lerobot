@@ -75,9 +75,11 @@ def test_mixture_returns_the_samples_of_its_datasets(tmp_path):
         {"type": "rename_features", "rename_map": {"top": CAMERA, "qpos": OBS_STATE}},
         {"type": "select_vector_dims", "keys": [OBS_STATE], "indices": [2, 1, 0]},
     ]
+    # With only two datasets, offsets that are not cumulative would still be right.
     entries = [
         _write_dataset(tmp_path / "a", FEATURES, fps=10),
         {**_write_dataset(tmp_path / "b", other_features, fps=20), "episodes": [1], "transforms": transforms},
+        _write_dataset(tmp_path / "c", FEATURES, fps=5),
     ]
     dataset = _make_mixture(tmp_path, entries)
 
@@ -90,15 +92,17 @@ def test_mixture_returns_the_samples_of_its_datasets(tmp_path):
         delta_timestamps={ACTION: [0, 1 / 20]},
         return_uint8=True,
     )
+    single_c = LeRobotDataset(**entries[2], delta_timestamps={ACTION: [0, 1 / 5]}, return_uint8=True)
     expected = [{**sample, "dataset_index": torch.tensor(0)} for sample in single_a]
     for sample in single_b:
         sample[CAMERA], sample[OBS_STATE] = sample.pop("top"), sample.pop("qpos")[[2, 1, 0]]
         expected.append({**sample, "dataset_index": torch.tensor(1)})
+    expected += [{**sample, "dataset_index": torch.tensor(2)} for sample in single_c]
 
-    assert len(dataset) == dataset.num_frames == len(expected) == 12
-    assert dataset.num_episodes == 3
-    assert dataset.meta.total_frames == 16
-    assert dataset.meta.fps == {0: 10, 1: 20}
+    assert len(dataset) == dataset.num_frames == len(expected) == 20
+    assert dataset.num_episodes == 5
+    assert dataset.meta.total_frames == 24
+    assert dataset.meta.fps == {0: 10, 1: 20, 2: 5}
     for idx, sample in enumerate(expected):
         for actual in (dataset[idx], dataset[idx - len(expected)]):
             assert actual.keys() == sample.keys()
