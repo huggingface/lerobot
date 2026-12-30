@@ -156,10 +156,14 @@ def current_observation(batch: dict[str, Any], policy_cfg: Any) -> dict[str, Any
             feature_type = FeatureType.VISUAL if key.startswith("observation.image") else FeatureType.STATE
         offsets = training.of(key, feature_type)
         feature_rank = len(feature.shape) if feature else (3 if key.startswith("observation.image") else 1)
-        # The video reader already squeezes a singleton time window; tabular columns retain it.
         if offsets is None or value.ndim != feature_rank + 2:
             continue
         window = inference.of(key, feature_type)
+        if window is None and 0 not in offsets:
+            # Training can use a previous command that inference does not read.
+            del observation[key]
+            observation.pop(f"pad.time.{key}", None)
+            continue
         rows = offsets.index(0) if window is None else [offsets.index(offset) for offset in window]
         observation[key] = value[:, rows]
         if f"pad.time.{key}" in observation:

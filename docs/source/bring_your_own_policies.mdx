@@ -195,10 +195,18 @@ from lerobot.inference import SyncInferenceEngine
 
 engine = SyncInferenceEngine(policy, preprocessor, postprocessor, fps=fps)
 engine.reset()  # at the start of each episode
-action = engine.step(observation, timestamp)  # every control tick, (B, action_dim)
+action = engine.step(observation, timestamp)  # (B, action_dim)
+env.step(action.cpu().numpy())
+engine.record_dispatch()  # only after the step succeeds
 ```
 
 `observation` is the batch the preprocessor receives, and `timestamp` its capture time, increasing within an episode, in seconds at `fps`. In a simulator, pass the step index and leave `fps` unset.
+
+Keep the environment order and batch size fixed until reset. Changing an instruction
+discards queued actions for the entire batch. After a denied send, call
+`engine.acknowledge_hold()` once the robot is holding. The rollout dispatch helper handles
+both confirmations. Command history tracks the requested target after a successful send.
+A robot can limit the target before moving. Use measured state to check where it moved.
 
 Observation history is declared only through the config's `inference_frame_offsets` (see [Configuration class](#configuration-class)). Runners deliver each declared feature as `[B, T, ...]` with a `pad.time.{key}` mask, in the layout the dataset loader uses in training, sampling each offset by capture time, one frame per control interval; `observation.action` holds the commands executed at its offsets. An undeclared feature is the current frame, without a time axis.
 

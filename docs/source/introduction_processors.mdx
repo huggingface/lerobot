@@ -224,6 +224,7 @@ while not done:
     # Add your robot action to policy action processor
 
     robot.send_action(policy_action)
+    engine.record_dispatch()
 ```
 
 ## Feature Contracts: Shape and Type Transformation
