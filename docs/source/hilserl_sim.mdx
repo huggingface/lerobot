@@ -117,8 +117,10 @@ To collect a dataset, set the mode to `record` whilst defining the repo_id and n
 }
 ```
 
+To keep `Svt[info]` messages from scrolling the controls out of view, the command below defaults to warnings and errors (`SVT_LOG=2`) for this recording only. Bash keeps any nonempty value you already set. To see encoder details, replace the assignment with `SVT_LOG=3`.
+
 ```bash
-python -m lerobot.rl.gym_manipulator --config_path path/to/gym_hil_env.json
+SVT_LOG="${SVT_LOG:-2}" python -m lerobot.rl.gym_manipulator --config_path path/to/gym_hil_env.json
 ```
 
 ### Training a Policy
