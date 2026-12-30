@@ -23,13 +23,12 @@ Inherit from [`PreTrainedConfig`](https://github.com/huggingface/lerobot/blob/ma
 
 ```python
 # configuration_my_policy.py
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+
 import torch
-from lerobot.configs import PreTrainedConfig
-from lerobot.configs.sampling import FrameSampler, TrainingSampler
-from lerobot.configs.types import FrameOffsets
+
+from lerobot.configs import FrameOffsets, FrameSampler, PreTrainedConfig, TrainingSampler
 from lerobot.optim import AdamWConfig
-from lerobot.optim import CosineDecayWithWarmupSchedulerConfig
 
 @PreTrainedConfig.register_subclass("my_policy")
 @dataclass
@@ -89,6 +88,8 @@ class MyPolicyConfig(PreTrainedConfig):
 `training_sampler` and `inference_frame_offsets` replace `observation_delta_indices`, `action_delta_indices` and `reward_delta_indices` (and the per-modality `image_observation_delta_indices` / `state_observation_delta_indices`). For example `observation_delta_indices = [-1, 0]` with `action_delta_indices = list(range(16))` becomes:
 
 ```python
+from lerobot.configs import FeatureType, FrameOffsets, FrameSampler
+
 FrameSampler(
     FrameOffsets(
         observation={FeatureType.VISUAL: [-1, 0], FeatureType.STATE: [-1, 0], FeatureType.ENV: [-1, 0]},
