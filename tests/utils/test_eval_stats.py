@@ -40,6 +40,12 @@ def test_wilson_interval_matches_reference_values(n_success, n_trials, expected)
     assert high == pytest.approx(expected[1], abs=1e-4)
 
 
+@pytest.mark.parametrize("n_trials", [5, 10, 13, 17, 50])
+def test_wilson_interval_includes_observed_rate_at_boundaries(n_trials: int) -> None:
+    assert wilson_interval(0, n_trials)[0] == 0.0
+    assert wilson_interval(n_trials, n_trials)[1] == 1.0
+
+
 def test_wilson_interval_is_nan_for_zero_trials():
     low, high = wilson_interval(0, 0)
     assert math.isnan(low) and math.isnan(high)

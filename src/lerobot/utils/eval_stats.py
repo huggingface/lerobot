@@ -81,7 +81,10 @@ def wilson_interval(n_success: int, n_trials: int, confidence: float = 0.95) -> 
     denominator = 1.0 + z2 / n_trials
     centre = (p + z2 / (2.0 * n_trials)) / denominator
     half_width = z * math.sqrt(p * (1.0 - p) / n_trials + z2 / (4.0 * n_trials * n_trials)) / denominator
-    return (max(0.0, centre - half_width), min(1.0, centre + half_width))
+    # Roundoff can otherwise put the interval just inside the observed rate at 0 or 1.
+    low = 0.0 if n_success == 0 else max(0.0, centre - half_width)
+    high = 1.0 if n_success == n_trials else min(1.0, centre + half_width)
+    return low, high
 
 
 def success_summary(successes: Sequence[bool | int | float]) -> dict:
