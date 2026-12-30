@@ -11,12 +11,9 @@ from typing import Any
 
 import torch
 
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
-from lerobot.optim.optimizers import AdamWConfig
-from lerobot.optim.schedulers import ConstantWithWarmupSchedulerConfig, LRSchedulerConfig
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
+from lerobot.optim import AdamWConfig, ConstantWithWarmupSchedulerConfig, LRSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_STATE
-from lerobot.utils.feature_utils import get_dimension_names
 
 
 def _bbox_binding(camera: str) -> str:
@@ -257,6 +254,14 @@ def derive_g05_slots(names: Sequence[str], width: int) -> tuple[int, ...]:
     return tuple(slots)
 
 
+def _feature_names(feature: Any) -> list[str] | None:
+    """Flat per-dimension names of a dataset feature, or None when it has none."""
+    names = feature.get("names") if isinstance(feature, dict) else None
+    if isinstance(names, dict):
+        names = [name for group in names.values() for name in group]
+    return list(names) if names else None
+
+
 @PreTrainedConfig.register_subclass("g05")
 @dataclass
 class G05Config(PreTrainedConfig):
@@ -349,7 +354,7 @@ class G05Config(PreTrainedConfig):
             # The file is read once and stored inline, and the path is dropped, so a saved
             # checkpoint keeps the recipe it was trained with even if the file changes later.
             # Import only here: the datasets package requires optional extras.
-            from lerobot.datasets.recipe import resolve_recipe_override
+            from lerobot.datasets import resolve_recipe_override
 
             resolved = resolve_recipe_override(self.recipe, self.recipe_path)
             self.recipe = asdict(resolved) if resolved is not None else None
@@ -496,7 +501,7 @@ class G05Config(PreTrainedConfig):
         """Derive the slots of a robot without a named embodiment from the dataset's joint names."""
         if self.slot_mapping is not None:
             return
-        state_names, action_names = (get_dimension_names(features.get(key)) for key in (OBS_STATE, ACTION))
+        state_names, action_names = (_feature_names(features.get(key)) for key in (OBS_STATE, ACTION))
         if state_names is None or action_names is None:
             missing = [
                 key for key, names in ((OBS_STATE, state_names), (ACTION, action_names)) if names is None

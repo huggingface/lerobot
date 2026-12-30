@@ -56,6 +56,7 @@ from lerobot.utils.constants import (
     POLICY_POSTPROCESSOR_DEFAULT_NAME,
     POLICY_PREPROCESSOR_DEFAULT_NAME,
 )
+from lerobot.utils.feature_utils import flatten_feature_names
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _scipy_available, _transformers_available, require_package
 
@@ -909,7 +910,7 @@ def _feature_names(
     # lerobot-train passes no `dataset_meta` to the processors; `make_policy` attaches it to the config.
     meta = dataset_meta if dataset_meta is not None else getattr(config, "_runtime_dataset_meta", None)
     names = meta.names if meta is not None else {}
-    return {key: names.get(key) for key in (OBS_STATE, ACTION)}
+    return {key: flatten_feature_names(names.get(key)) for key in (OBS_STATE, ACTION)}
 
 
 def make_molmoact2_pre_post_processors(

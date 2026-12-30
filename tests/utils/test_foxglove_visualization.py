@@ -16,12 +16,13 @@
 
 """Tests for the Foxglove backend's pure helpers.
 
-These cover topic naming and series labelling. They import
+These cover topic naming, series labelling and feature-name parsing. They import
 ``foxglove_visualization`` directly and need NO ``foxglove`` extra: the SDK is imported lazily inside
 the functions that talk to the server, so the helpers below run in the base test tier.
 """
 
 import numpy as np
+import pytest
 
 from lerobot.utils import foxglove_visualization as fv
 from lerobot.utils.constants import ACTION, OBS_STATE
@@ -72,6 +73,25 @@ def test_frame_to_scalars_matches_live_labeling_and_handles_scalar():
     assert fv._frame_to_scalars({ACTION: np.array(5.0)}, ACTION) == {"action": 5.0}
     # A missing feature yields an empty mapping.
     assert fv._frame_to_scalars({}, OBS_STATE) == {}
+
+
+def test_feature_dim_names_formats():
+    # Flat list of names.
+    assert fv._feature_dim_names({"shape": [2], "names": ["x", "y"]}) == ["x", "y"]
+    # Category mapping (dict of lists).
+    assert fv._feature_dim_names({"shape": [2], "names": {"motors": ["m0", "m1"]}}) == ["m0", "m1"]
+    # name -> index mapping (returned sorted by index).
+    assert fv._feature_dim_names({"shape": [2], "names": {"delta_x": 0, "delta_y": 1}}) == [
+        "delta_x",
+        "delta_y",
+    ]
+    # Bool values must NOT be treated as an index map (bool is a subclass of int).
+    assert fv._feature_dim_names({"shape": [2], "names": {"a": True, "b": False}}) is None
+    # Mismatched length -> None (won't silently mislabel).
+    assert fv._feature_dim_names({"shape": [3], "names": ["x", "y"]}) is None
+    # Missing / absent names -> None.
+    assert fv._feature_dim_names(None) is None
+    assert fv._feature_dim_names({"shape": [2]}) is None
 
 
 def test_is_scalar():
@@ -152,3 +172,60 @@ def test_prediction_logs_the_first_env_on_prediction_topics(monkeypatch):
     assert logged["/prediction/subtask"] == {"text": "reach"}
     assert logged["/observation/images/top/prediction"] == ({"detections": []}, (100, 200))
     assert "/observation/images/wrist/prediction" not in logged
+
+
+@pytest.mark.viz
+def test_dataset_playback_logs_each_score_on_its_own_topic(monkeypatch):
+    pytest.importorskip("foxglove")
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    import foxglove
+    import torch
+
+    class FakeServer:
+        def broadcast_time(self, time_ns):
+            pass
+
+        def broadcast_playback_state(self, state):
+            pass
+
+        def stop(self):
+            pass
+
+    class Dataset:
+        repo_id = "test/dataset"
+        fps = 10
+        meta = SimpleNamespace(camera_keys=[], depth_keys=[], stats={}, features={})
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, index):
+            return {"frame_index": torch.tensor(index)}
+
+    def interrupt(seconds):
+        raise KeyboardInterrupt
+
+    logged = []
+    monkeypatch.setattr(foxglove, "start_server", lambda **kwargs: FakeServer())
+    monkeypatch.setattr(threading.Thread, "start", lambda self: None)
+    monkeypatch.setattr(threading.Thread, "join", lambda self, timeout=None: None)
+    monkeypatch.setattr(time, "sleep", interrupt)
+    monkeypatch.setattr(
+        fv, "_log_foxglove_scalars", lambda topic, values, **k: logged.append((topic, values))
+    )
+
+    fv.serve_foxglove_dataset_playback(
+        Dataset(),
+        0,
+        scores={
+            "robometer-4b": {
+                "robometer.progress": np.asarray([0.25, 0.5]),
+                "robometer.success_probability": np.asarray([np.nan, 1.0]),
+            }
+        },
+    )
+
+    assert ("/scores/robometer-4b", {"robometer.progress": 0.25}) in logged

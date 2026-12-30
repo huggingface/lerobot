@@ -551,14 +551,17 @@ def test_recorded_sim_episodes_can_train_and_reload_a_policy(where, request, tmp
     teleop = MagicMock(spec=Teleoperator)
     teleop.get_action.return_value = {"command_0": 2.0, "command_1": 0.0}
     monkeypatch.setattr(lerobot_record, "make_robot_from_config", lambda _: robot)
-    monkeypatch.setattr(lerobot_record, "make_teleoperator_from_config", lambda _: teleop)
+    monkeypatch.setattr(lerobot_record, "make_teleoperator_from_config", lambda _, **kwargs: teleop)
     monkeypatch.setattr(lerobot_record, "init_logging", lambda: None)
     monkeypatch.setattr(lerobot_record, "log_say", lambda *args, **kwargs: None)
     monkeypatch.setattr(lerobot_record, "time", clock)
     monkeypatch.setattr(
         lerobot_record,
         "init_keyboard_listener",
-        lambda: (None, {"exit_early": False, "stop_recording": False, "rerecord_episode": False}),
+        lambda *, reserved_keys=(): (
+            None,
+            {"exit_early": False, "stop_recording": False, "rerecord_episode": False},
+        ),
     )
     cfg = lerobot_record.RecordConfig(
         robot=robot.config,
@@ -628,7 +631,7 @@ def test_recorded_sim_episodes_can_train_and_reload_a_policy(where, request, tmp
     )
     batch = {name: torch.stack([sample[name] for sample in samples]) for name in policy.config.input_features}
     batch["action"] = torch.stack([sample["action"] for sample in samples]).unsqueeze(1)
-    batch["action_is_pad"] = torch.zeros((len(samples), 1), dtype=torch.bool)
+    batch["pad.time.action"] = torch.zeros((len(samples), 1), dtype=torch.bool)
     optimizer = torch.optim.Adam(policy.parameters(), lr=1e-4)
     loss, _ = policy(batch)
     assert torch.isfinite(loss)

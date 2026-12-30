@@ -21,7 +21,7 @@ in the codebase – including modules that are part of the *minimal* install –
 without triggering the ``lerobot.datasets`` package guard.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import numpy as np
@@ -43,6 +43,19 @@ def _validate_feature_names(features: dict[str, dict]) -> None:
     invalid_features = {name: ft for name, ft in features.items() if "/" in name}
     if invalid_features:
         raise ValueError(f"Feature names should not contain '/'. Found '/' in '{invalid_features}'.")
+
+
+def flatten_feature_names(names: Iterable[str] | dict[str, Any] | None) -> list[str] | None:
+    """Return a vector feature's dimension names in vector order, or ``None`` when it declares none.
+
+    Grouped metadata (``{"arm": ["shoulder", "elbow"], "hand": ["gripper"]}``) stores dimension names in
+    the values, not the group keys. Legacy name-to-index mappings keep their key order.
+    """
+    if names is None:
+        return None
+    if isinstance(names, dict) and all(isinstance(group, (list, tuple)) for group in names.values()):
+        return [name for group in names.values() for name in group]
+    return list(names)
 
 
 def hw_to_dataset_features(
@@ -106,42 +119,6 @@ def hw_to_dataset_features(
 
     _validate_feature_names(features)
     return features
-
-
-def get_dimension_names(feature: Mapping[str, Any] | None) -> list[str] | None:
-    """Return the per-dimension names of a 1D feature, in dimension order.
-
-    ``names`` can be a list (``["x", "y"]``), groups (``{"arm": ["x", "y"]}``) or a name to index
-    mapping listed in index order (``{"x": 0, "y": 1}``).
-
-    Args:
-        feature (Mapping | None): A LeRobot feature dictionary.
-
-    Returns:
-        list[str] | None: The names, or ``None`` if the feature is not 1D, has no usable names, or
-        has names that do not match its shape.
-    """
-    if not feature:
-        return None
-    shape = feature.get("shape")
-    if shape is not None and len(shape) != 1:
-        return None
-    names = feature.get("names")
-    if isinstance(names, Mapping):
-        values = list(names.values())
-        if all(isinstance(value, (list, tuple)) for value in values):
-            names = [name for group in values for name in group]
-        elif all(type(value) is int for value in values) and values == list(range(len(values))):
-            # Name to index mapping. `build_dataset_frame` records values in key order, so the
-            # indices must follow it; `type() is int` rejects bools.
-            names = list(names)
-        else:
-            return None
-    if not isinstance(names, (list, tuple)) or not names or not all(isinstance(name, str) for name in names):
-        return None
-    if shape is not None and len(names) != shape[0]:
-        return None
-    return list(names)
 
 
 def build_dataset_frame(

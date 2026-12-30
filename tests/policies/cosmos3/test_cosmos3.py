@@ -160,11 +160,11 @@ def make_batch(case: dict, training: bool) -> dict:
     batch["task"] = TASKS
     if training:
         batch[ACTION] = torch.randn(BATCH_SIZE, CHUNK_SIZE, action_dim)
-        batch[f"{ACTION}_is_pad"] = torch.zeros(BATCH_SIZE, CHUNK_SIZE, dtype=torch.bool)
-        batch[f"{ACTION}_is_pad"][1, -1] = True
+        batch[f"pad.time.{ACTION}"] = torch.zeros(BATCH_SIZE, CHUNK_SIZE, dtype=torch.bool)
+        batch[f"pad.time.{ACTION}"][1, -1] = True
         for key in case["camera_keys"]:
-            batch[f"{key}_is_pad"] = torch.zeros(BATCH_SIZE, CHUNK_SIZE + 1, dtype=torch.bool)
-            batch[f"{key}_is_pad"][1, -2:] = True
+            batch[f"pad.time.{key}"] = torch.zeros(BATCH_SIZE, CHUNK_SIZE + 1, dtype=torch.bool)
+            batch[f"pad.time.{key}"][1, -2:] = True
     return batch
 
 

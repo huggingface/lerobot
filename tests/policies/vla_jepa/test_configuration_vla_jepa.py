@@ -16,8 +16,13 @@
 
 from __future__ import annotations
 
-import pytest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import pytest
+import torch
+
+import lerobot.policies.factory as policy_factory
 from conftest import ACTION_DIM, ACTION_HORIZON, IMAGE_SIZE, NUM_VIDEO_FRAMES, STATE_DIM, make_config
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.vla_jepa.configuration_vla_jepa import VLAJEPAConfig
@@ -33,6 +38,11 @@ def test_delta_indices() -> None:
 def test_n_action_steps_exceeds_chunk_size_raises() -> None:
     with pytest.raises(ValueError, match="n_action_steps"):
         VLAJEPAConfig(chunk_size=4, n_action_steps=8)
+
+
+def test_zero_inference_timesteps_raises() -> None:
+    with pytest.raises(ValueError, match="num_inference_timesteps"):
+        VLAJEPAConfig(num_inference_timesteps=0)
 
 
 def test_too_few_video_frames_raises() -> None:
@@ -82,13 +92,6 @@ def test_validate_features_sets_action_dim_from_feature() -> None:
     assert config.state_dim == 10
 
 
-def test_dataset_metadata_flattens_grouped_action_names() -> None:
-    config = make_config(action_dim=6, state_dim=10)
-    names = [f"joint_{i}" for i in range(6)]
-    config.set_dataset_feature_metadata({ACTION: {"shape": (6,), "names": {"motors": names}}})
-    assert config.action_feature_names == names
-
-
 def test_dataset_metadata_survives_validate_features() -> None:
     """Cross-embodiment fine-tuning: the dataset dims must win over the checkpoint's."""
     config = make_config(action_dim=6, state_dim=10)
@@ -106,3 +109,19 @@ def test_dataset_metadata_survives_validate_features() -> None:
     assert config.state_dim == 14
     assert config.action_dim == 14
     assert config.input_features[OBS_STATE].shape == (14,)
+
+
+def test_make_policy_flattens_grouped_action_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dataset feature hook must not overwrite the names set by `make_policy` with the group keys."""
+    config = make_config(action_dim=3, state_dim=3)
+    feature = {"dtype": "float32", "shape": (3,), "names": {"motors": ["shoulder", "gripper", "wrist"]}}
+    monkeypatch.setattr(
+        policy_factory, "get_policy_class", lambda _: MagicMock(return_value=torch.nn.Linear(1, 1))
+    )
+
+    policy_factory.make_policy(
+        config, ds_meta=SimpleNamespace(features={OBS_STATE: feature, ACTION: feature}, stats={})
+    )
+
+    assert config.action_feature_names == ["shoulder", "gripper", "wrist"]
+    assert config.resolved_gripper_dim == 1

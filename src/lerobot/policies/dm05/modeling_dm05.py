@@ -32,13 +32,15 @@ from torch import Tensor
 
 from lerobot.configs import PreTrainedConfig
 from lerobot.utils.constants import ACTION
-from lerobot.utils.feature_utils import get_dimension_names
 from lerobot.utils.import_utils import require_package
 
 from ..common.vla_utils import pad_vector
 from ..pretrained import ActionSelectKwargs, PreTrainedPolicy, T
 from .configuration_dm05 import DM05Config
-from .core.adapter import import_dm05_core
+from .core.adapter import (
+    flatten_feature_names,
+    import_dm05_core,
+)
 from .core.utils import build_action_prefix_mask, validate_action_prefill_pair
 from .processor_dm05 import MODEL_INPUT_PREFIX
 
@@ -203,7 +205,9 @@ class DM05Policy(PreTrainedPolicy):
         config.validate_features()
         is_lerobot_checkpoint = _has_dm05_core_config_payload(config)
         if dataset_meta is not None and hasattr(dataset_meta, "features"):
-            config.action_feature_names = get_dimension_names(dataset_meta.features.get(ACTION))
+            config.action_feature_names = flatten_feature_names(
+                dataset_meta.features.get(ACTION, {}).get("names")
+            )
 
         raw_source = config.pretrained_name_or_path
         if not is_lerobot_checkpoint and not raw_source:
@@ -451,7 +455,7 @@ class DM05Policy(PreTrainedPolicy):
                 (0, 0, 0, self.config.chunk_size - source_steps),
             )
 
-        source_pad = batch.get("action_is_pad")
+        source_pad = batch.get("pad.time.action")
         if source_pad is None:
             source_pad = torch.zeros(batch_size, source_steps, device=device, dtype=torch.bool)
         else:
@@ -460,7 +464,7 @@ class DM05Policy(PreTrainedPolicy):
                 source_pad = source_pad.unsqueeze(0) if batch_size == 1 else source_pad.unsqueeze(-1)
             if source_pad.ndim != 2 or source_pad.shape[0] != batch_size:
                 raise ValueError(
-                    f"DM05 expects action_is_pad [B,T] with B={batch_size}, got {tuple(source_pad.shape)}."
+                    f"DM05 expects pad.time.action [B,T] with B={batch_size}, got {tuple(source_pad.shape)}."
                 )
         action_is_pad = torch.ones(
             batch_size,

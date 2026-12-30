@@ -149,18 +149,33 @@ jobs:
         run: |
           VERSION="${{ needs.build-and-publish.outputs.version }}"
           if [[ "$VERSION" == *-* ]]; then
-            BASE_VERSION="${VERSION%%-*}"
-            echo "Installing pre-release version $BASE_VERSION from TestPyPI..."
-            uv pip install \
-              --torch-backend cpu \
-              --index-url https://test.pypi.org/simple/ \
-              --extra-index-url https://pypi.org/simple \
-              --index-strategy unsafe-best-match \
-               "lerobot[all]==$BASE_VERSION"
+            VERSION="${VERSION%%-*}"
+            echo "Installing pre-release version $VERSION from TestPyPI..."
+            INDEX_ARGS=(
+              --index-url https://test.pypi.org/simple/
+              --extra-index-url https://pypi.org/simple
+              --index-strategy unsafe-best-match
+            )
           else
             echo "Installing release version $VERSION from PyPI..."
-            uv pip install --torch-backend cpu "lerobot[all]==$VERSION"
+            INDEX_ARGS=()
           fi
+
+          # A just-published version takes a moment to appear on the index. Poll until uv sees it;
+          # --refresh-package makes uv re-check instead of reusing its cached index page (max-age=600).
+          for attempt in $(seq 1 10); do
+            if uv pip install --dry-run --no-deps --refresh-package lerobot "${INDEX_ARGS[@]}" "lerobot==$VERSION" > /dev/null 2>&1; then
+              break
+            fi
+            if [[ $attempt -eq 10 ]]; then
+              echo "lerobot==$VERSION still not on the index after 3 minutes." >&2
+              exit 1
+            fi
+            echo "lerobot==$VERSION not on the index yet (attempt $attempt/10), retrying in 20s..."
+            sleep 20
+          done
+
+          uv pip install --torch-backend cpu "${INDEX_ARGS[@]}" "lerobot[all]==$VERSION"
       - name: Check lerobot version
         run: uv run python -c "import lerobot; print(lerobot.__version__)"
 

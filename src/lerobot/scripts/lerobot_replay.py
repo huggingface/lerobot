@@ -54,32 +54,32 @@ from lerobot.processor import (
 from lerobot.robots import (  # noqa: F401
     Robot,
     RobotConfig,
+    asimov,
+    bi_metal_follower,
     bi_openarm_follower,
     bi_rebot_b601_follower,
     bi_so_follower,
     bi_yam_follower,
+    check_control_rate,
     earthrover_mini_plus,
+    episode_ended,
     hope_jr,
     koch_follower,
     lekiwi,
     make_robot_from_config,
+    metal_follower,
     omx_follower,
     openarm_follower,
-    reachy2,
     rebot_b601_follower,
     sim_robot,
     so_follower,
     unitree_g1,
     yam_follower,
 )
-from lerobot.robots.utils import check_control_rate, episode_ended
 from lerobot.utils.constants import ACTION
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.import_utils import register_third_party_plugins
-from lerobot.utils.utils import (
-    init_logging,
-    log_say,
-)
+from lerobot.utils.utils import init_logging, log_say
 
 
 @dataclass
@@ -113,13 +113,6 @@ def replay(cfg: ReplayConfig):
     dataset = LeRobotDataset(cfg.dataset.repo_id, root=cfg.dataset.root, episodes=[cfg.dataset.episode])
 
     actions = dataset.select_columns(ACTION)
-    action_names = dataset.meta.names[ACTION]
-    if action_names is None:
-        action_feature = dataset.features[ACTION]
-        raise ValueError(
-            f"Expected one name per action value, got names={action_feature.get('names')!r} "
-            f"for shape {action_feature.get('shape')}"
-        )
     check_control_rate(robot, dataset.fps)
 
     robot.connect()
@@ -137,7 +130,7 @@ def replay(cfg: ReplayConfig):
             with timer.section("read_frame"):
                 action_array = actions[idx][ACTION]
                 action = {}
-                for i, name in enumerate(action_names):
+                for i, name in enumerate(dataset.features[ACTION]["names"]):
                     action[name] = action_array[i]
 
             with timer.section("observe"):

@@ -58,6 +58,24 @@ At minimum, each training sample needs:
 - `task` (string): task description
 - `reward_model.image_key` images and `reward_model.state_key` states from the dataset
 
+### Programmatic inference
+
+Pass the SARM processor's output to `predict_progress()`, with the model and the processor in evaluation mode. The processor steps default to training mode, which applies rewind and language perturbation augmentations:
+
+```python
+import torch
+
+reward_model.eval()
+for step in preprocessor.steps:
+    if hasattr(step, "eval"):
+        step.eval()
+
+processed_batch = preprocessor(batch)
+with torch.inference_mode():
+    prediction = reward_model.predict_progress(processed_batch, head_mode="sparse")
+    progress = prediction.progress
+```
+
 ---
 
 ## Annotation Modes
@@ -341,68 +359,33 @@ Add `accelerate launch --multi_gpu --num_processes=4` to use multiple GPUs for t
 
 ## Step 4: Visualize Predictions
 
-Use `compute_rabc_weights.py` with `--visualize-only` to visualize model predictions (and, if available, annotation-derived targets) without writing a parquet file.
-
-<hfoptions id="viz_mode">
-<hfoption id="single_stage">
+Score a few episodes with [`lerobot-score`](./reward_scoring), under their own score name so they stay apart from the full scores of Step 5a, then draw the progress over the episode videos:
 
 ```bash
-python -m lerobot.rewards.sarm.compute_rabc_weights \
-  --dataset-repo-id your-username/your-dataset \
-  --reward-model-path your-username/sarm-model \
-  --visualize-only \
-  --num-visualizations 5 \
-  --head-mode sparse \
-  --output-dir ./sarm_viz
+uv run lerobot-score \
+  --repo_id=your-username/your-dataset \
+  --reward_model.path=your-username/sarm-model \
+  --reward_model.device=cuda \
+  --reward_model.head_mode=sparse \
+  --episodes='[0,1,2,3,4]' \
+  --score_name=sarm-preview
+
+uv run examples/dataset/create_score_videos.py \
+  --repo-id your-username/your-dataset \
+  --root ~/.cache/huggingface/lerobot/your-username/your-dataset \
+  --episodes 0 1 2 3 4 \
+  --scores sarm-preview \
+  --webp
 ```
 
-</hfoption>
-<hfoption id="dense_only">
-
-```bash
-python -m lerobot.rewards.sarm.compute_rabc_weights \
-  --dataset-repo-id your-username/your-dataset \
-  --reward-model-path your-username/sarm-model \
-  --visualize-only \
-  --num-visualizations 5 \
-  --head-mode dense \
-  --output-dir ./sarm_viz
-```
-
-</hfoption>
-<hfoption id="dual">
-
-```bash
-python -m lerobot.rewards.sarm.compute_rabc_weights \
-  --dataset-repo-id your-username/your-dataset \
-  --reward-model-path your-username/sarm-model \
-  --visualize-only \
-  --num-visualizations 5 \
-  --head-mode both \
-  --output-dir ./sarm_viz
-```
-
-</hfoption>
-</hfoptions>
-
-The visualization shows:
-
-- **Progress plot**: Predicted progress (and optional annotation-derived “GT” when available and `--stride 1`)
-- **Stage probabilities**: Stacked area plot of predicted stage probabilities
-- **Sample frames**: Key frames from the episode with progress/stage labels
-
-### Visualization Arguments
-
-| Argument               | Description                                               |
-| ---------------------- | --------------------------------------------------------- |
-| `--visualize-only`     | Only visualize predictions (no RABC computation)          |
-| `--num-visualizations` | Number of episodes to visualize (default: 5)              |
-| `--head-mode`          | SARM head to use: `sparse`, `dense`, or `both`            |
-| `--stride`             | Compute every N frames, interpolate the rest (default: 1) |
+Use `--reward_model.head_mode=dense` for the dense head, or `both` to draw both heads of a dual-head model on one plot. For a head with several subtasks, the video also shows SARM's predicted subtask under the task, with a strip under the plot coloring the predicted subtasks over the episode. When the episode has subtask annotations from Step 1, it adds the annotated subtask with its own strip, a dashed line where each annotated subtask starts, and the ground-truth progress SARM is trained toward, computed from the annotations and the subtask time shares saved with the checkpoint. `lerobot-score` writes to `$HF_LEROBOT_HOME/<repo_id>` (by default `~/.cache/huggingface/lerobot/<repo_id>`), which is the folder `--root` points to here. The script writes one MP4, and with `--webp` an animated WebP, per episode to `./score_videos`. See [Reward Scoring](./reward_scoring#visualize-scores) for its other options.
 
 ---
 
 ## Step 5 (Optional): Train Policy with RA-BC
+
+> [!WARNING]
+> The `compute_rabc_weights.py` scripts of RoboMeter, SARM and TOPReward are removed and their `<model>_progress.parquet` files are no longer read. Score datasets with `lerobot-score`, and convert existing progress files with `examples/dataset/convert_rabc_progress_to_scores.py` (see [Convert Old RA-BC Progress Files](./reward_scoring#convert-old-ra-bc-progress-files)).
 
 Reward-Aligned Behavior Cloning (RA-BC) uses the trained SARM model to weight training samples based on predicted progress improvement. This requires two steps:
 
@@ -426,53 +409,51 @@ The weighting follows **Equations 8-9** from the paper:
 
 ### Step 5a: Compute SARM Progress Values
 
-First, run the SARM model on all frames in your dataset to compute progress values:
+Use [`lerobot-score`](./reward_scoring) to compute progress for each frame:
 
 ```bash
-python -m lerobot.rewards.sarm.compute_rabc_weights \
-  --dataset-repo-id your-username/your-dataset \
-  --reward-model-path your-username/sarm-model \
-  --head-mode sparse \
-  --num-visualizations 5 \
-  --push-to-hub
+uv run lerobot-score \
+  --repo_id=your-username/your-dataset \
+  --root=/path/to/local/dataset \
+  --reward_model.path=your-username/sarm-model \
+  --reward_model.device=cuda \
+  --reward_model.head_mode=sparse \
+  --push_to_hub=true
 ```
 
-This script:
+SARM predicts progress from a window around each frame. The scorer saves the center prediction to `scores/sarm.parquet` in the dataset directory.
 
-- Processes all frames and computes progress values
-- Saves progress values to a parquet file next to the dataset on disk (defaults to `<dataset_root>/sarm_progress.parquet`)
-- Generates visualizations of the first N episodes (default: 5)
+**Scoring options** (SARM config fields):
 
-**Arguments:**
+| Argument                   | Description                                     | Default  |
+| -------------------------- | ----------------------------------------------- | -------- |
+| `--reward_model.head_mode` | SARM head to use: `sparse`, `dense`, or `both`  | `sparse` |
+| `--reward_model.stride`    | Compute every N frames and interpolate the rest | `1`      |
+| `--batch_size`             | Number of frames scored together                | `32`     |
 
-| Argument               | Description                                                    | Default    |
-| ---------------------- | -------------------------------------------------------------- | ---------- |
-| `--reward-model-path`  | Path to trained SARM model                                     | (required) |
-| `--head-mode`          | SARM head to use: `sparse`, `dense`, or `both`                 | `sparse`   |
-| `--device`             | Device for inference                                           | `cuda`     |
-| `--visualize-only`     | Only visualize predictions (no RA-BC computation)              | `false`    |
-| `--num-visualizations` | Number of episodes to visualize (default: 5, set to 0 to skip) | `5`        |
+The score contains the signals selected by `--reward_model.head_mode`:
 
-**Output format** (`sarm_progress.parquet`):
+| Signal                 | Description                                                                                                 |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `sarm.sparse_progress` | Sparse head progress value [0, 1]                                                                           |
+| `sarm.dense_progress`  | Dense head progress value [0, 1] (dual-head models)                                                         |
+| `sarm.sparse_stage`    | Sparse head's most likely subtask, as an index into its descriptor's `labels` (heads with several subtasks) |
+| `sarm.dense_stage`     | Dense head's most likely subtask, as an index into its descriptor's `labels` (heads with several subtasks)  |
 
-| Column            | Description                                    |
-| ----------------- | ---------------------------------------------- |
-| `index`           | Global frame index in dataset                  |
-| `episode_index`   | Episode number                                 |
-| `frame_index`     | Local frame index within episode               |
-| `progress_sparse` | Sparse head progress value [0, 1]              |
-| `progress_dense`  | Dense head progress value [0, 1] (if computed) |
+SARM normalizes the state with the statistics saved with the checkpoint (`policy_preprocessor.json`), not with the scored dataset's statistics, so appending episodes does not change the values of existing ones. Failed predictions are marked as NaN. With `--reward_model.stride` above 1, interpolation fills gaps when valid predictions are available.
 
 ### Step 5b: Train Policy with RA-BC
 
-Once you have the progress file, train your policy with RA-BC weighting. The progress file is auto-detected from the dataset path (`sarm_progress.parquet`) if not explicitly provided. Currently PI0, PI0.5, SmolVLA and FastWAM are supported with RA-BC:
+Train your policy with RA-BC using the same dataset directory as in Step 5a. PI0, PI0.5, SmolVLA and FastWAM support RA-BC:
 
 ```bash
 lerobot-train \
   --dataset.repo_id=your-username/your-dataset \
+  --dataset.root=/path/to/local/dataset \
   --policy.type=pi0 \
   --sample_weighting.type=rabc \
-  --sample_weighting.head_mode=sparse \
+  --sample_weighting.score_name=sarm \
+  --sample_weighting.signal_name=sarm.sparse_progress \
   --sample_weighting.kappa=0.01 \
   --output_dir=outputs/train/policy_rabc \
   --batch_size=32 \
@@ -481,20 +462,20 @@ lerobot-train \
 
 The training script automatically:
 
-- Loads the precomputed progress values from the parquet file
+- Loads precomputed progress from the selected score file
 - Uses the policy's `chunk_size` to compute progress deltas (Δ)
 - Computes sample weights based on progress improvement
 - Applies weighted loss during training
 
 **RA-BC Arguments:**
 
-| Argument                           | Description                                            | Default                 |
-| ---------------------------------- | ------------------------------------------------------ | ----------------------- |
-| `--sample_weighting.type`          | Weighting strategy type (`rabc` or `uniform`)          | `rabc`                  |
-| `--sample_weighting.progress_path` | Path to progress parquet file                          | `sarm_progress.parquet` |
-| `--sample_weighting.head_mode`     | Which SARM head's progress to use: `sparse` or `dense` | `sparse`                |
-| `--sample_weighting.kappa`         | Threshold κ for high-quality samples                   | `0.01`                  |
-| `--sample_weighting.epsilon`       | Small constant for numerical stability                 | `1e-6`                  |
+| Argument                         | Description                                     | Default |
+| -------------------------------- | ----------------------------------------------- | ------- |
+| `--sample_weighting.type`        | Weighting strategy type (`rabc` or `uniform`)   | `rabc`  |
+| `--sample_weighting.score_name`  | Score name, such as `sarm`                      | —       |
+| `--sample_weighting.signal_name` | Progress signal, such as `sarm.sparse_progress` | —       |
+| `--sample_weighting.kappa`       | Threshold κ for high-quality samples            | `0.01`  |
+| `--sample_weighting.epsilon`     | Small constant for numerical stability          | `1e-6`  |
 
 ### Tuning RA-BC Kappa
 
@@ -507,6 +488,8 @@ The `kappa` parameter is the threshold that determines which samples get full we
 | `delta > kappa`     | 1.0 (hard threshold)    |
 | `0 ≤ delta ≤ kappa` | Soft weight from Eq. 8  |
 | `delta < 0`         | 0.0 (negative progress) |
+
+The weights are then divided by their mean over the dataset, so they average 1. This mean is logged as `sample_weighting/dataset_mean_weight`. The training loss is the mean of `weight × loss` over the batch.
 
 **Diagnosing kappa issues:**
 
@@ -550,8 +533,11 @@ accelerate launch \
   --num_processes=4 \
   src/lerobot/scripts/lerobot_train.py \
   --dataset.repo_id=your-username/your-dataset \
+  --dataset.root=/path/to/local/dataset \
   --policy.type=pi0 \
   --sample_weighting.type=rabc \
+  --sample_weighting.score_name=sarm \
+  --sample_weighting.signal_name=sarm.sparse_progress \
   --sample_weighting.kappa=0.01 \
   --output_dir=outputs/train/policy_rabc \
   --batch_size=32 \

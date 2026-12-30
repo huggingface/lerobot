@@ -46,7 +46,6 @@ from lerobot.policies.groot.processor_groot import (
     GrootN17PackInputsStep,
     GrootN17VLMEncodeStep,
     _make_relative_action_training_stats,
-    _resolve_action_feature_names_from_dataset_meta,
     _transform_n1_7_image_for_vlm_albumentations,
     _transform_n1_7_image_for_vlm_torch,
     make_groot_pre_post_processors,
@@ -1215,7 +1214,7 @@ def test_groot_n1_7_pack_inputs_masks_padded_action_horizons():
         TransitionKey.ACTION: action.clone(),
         TransitionKey.COMPLEMENTARY_DATA: {
             "task": ["Move", "Place"],
-            "action_is_pad": action_is_pad,
+            "pad.time.action": action_is_pad,
         },
     }
 
@@ -2668,17 +2667,17 @@ def test_groot_n1_7_relative_action_stats_skip_padded_tail_chunks():
         {
             OBS_STATE: torch.tensor([10.0, 100.0]),
             ACTION: torch.tensor([[11.0, 101.0], [12.0, 102.0], [13.0, 103.0]]),
-            f"{ACTION}_is_pad": torch.tensor([False, False, False]),
+            f"pad.time.{ACTION}": torch.tensor([False, False, False]),
         },
         {
             OBS_STATE: torch.tensor([20.0, 200.0]),
             ACTION: torch.tensor([[18.0, 198.0], [16.0, 196.0], [14.0, 194.0]]),
-            f"{ACTION}_is_pad": torch.tensor([False, False, False]),
+            f"pad.time.{ACTION}": torch.tensor([False, False, False]),
         },
         {
             OBS_STATE: torch.tensor([0.0, 0.0]),
             ACTION: torch.tensor([[999.0, 999.0], [888.0, 888.0], [777.0, 777.0]]),
-            f"{ACTION}_is_pad": torch.tensor([False, False, True]),
+            f"pad.time.{ACTION}": torch.tensor([False, False, True]),
         },
     ]
 
@@ -3151,14 +3150,3 @@ def test_gr00t_n1_7_model_forward_with_mocked_backbone():
     inference_inputs = {key: value for key, value in inputs.items() if key != "action"}
     action_output = model.get_action(inference_inputs)
     assert action_output["action_pred"].shape == (2, config.action_horizon, config.max_action_dim)
-
-
-@pytest.mark.parametrize(
-    "names",
-    [["x", "y", "gripper"], {"motors": ["x", "y", "gripper"]}],
-    ids=["flat", "grouped"],
-)
-def test_resolve_action_feature_names_flattens_grouped_names(names):
-    dataset_meta = SimpleNamespace(features={ACTION: {"shape": (3,), "names": names}})
-    assert _resolve_action_feature_names_from_dataset_meta(dataset_meta) == ["x", "y", "gripper"]
-    assert _resolve_action_feature_names_from_dataset_meta(None) is None
