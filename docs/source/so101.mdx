@@ -396,7 +396,15 @@ follower.disconnect()
 </hfoption>
 </hfoptions>
 
-The video below shows how to perform the calibration. First you need to move the robot to the position where all joints are in the middle of their ranges. Then after pressing enter you have to move each joint through its full range of motion.
+By default, `wrist_roll` uses the full encoder range. For a wrist with physical stops,
+add `--robot.calibrate_wrist_roll=true` or set `calibrate_wrist_roll=True` in the config.
+Choose a new calibration if prompted. For a pair with stops, use the same setting on
+the leader (`--teleop.calibrate_wrist_roll=true`) so both wrists share the same zero.
+
+Center the other joints before pressing Enter. With the option enabled, the wrist can
+start anywhere between its stops. Move it slowly from stop to stop. LeRobot sets zero
+at the midpoint, even if the encoder wraps. This requires turn count reset support in
+the servo and rustypot.
 
 ##### Calibration video
 

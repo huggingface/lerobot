@@ -874,7 +874,11 @@ class SerialMotorsBus(MotorsBusBase):
         return half_turn_homings
 
     def record_ranges_of_motion(
-        self, motors: NameOrID | Sequence[NameOrID] | None = None, display_values: bool = True
+        self,
+        motors: NameOrID | Sequence[NameOrID] | None = None,
+        display_values: bool = True,
+        *,
+        unwrap_motors: Sequence[str] = (),
     ) -> tuple[dict[str, Value], dict[str, Value]]:
         """Record the range each selected motor is moved through by hand, until ENTER.
 
@@ -886,23 +890,35 @@ class SerialMotorsBus(MotorsBusBase):
                 Motors to record, by name or id. `None` selects every motor.
             display_values (`bool`, *optional*, defaults to `True`):
                 Whether to print the live table.
+            unwrap_motors (`Sequence[str]`, *optional*, defaults to `()`):
+                Track these motors continuously across the encoder boundary. Move them slowly
+                enough that each step is less than half a turn. Their extrema may be outside
+                the raw encoder range.
 
         Returns:
             `tuple[dict[str, int | float], dict[str, int | float]]`: The lowest and the highest
-            raw position of each motor, by name.
+            position of each motor, by name.
 
         Raises:
             ValueError: If a motor did not move: its lowest and highest positions are equal.
         """
         motor_names = self._get_motors_list(motors)
 
-        start_positions = self.sync_read("Present_Position", motor_names, normalize=False, num_retry=5)
-        mins = start_positions.copy()
-        maxes = start_positions.copy()
+        if outside := [name for name in unwrap_motors if name not in motor_names]:
+            raise ValueError(f"Motors {outside} are not among the motors to record.")
+        resolutions = {name: self.resolution(self.motors[name].model) for name in unwrap_motors}
+        previous = self.sync_read("Present_Position", motor_names, normalize=False, num_retry=5)
+        for name, period in resolutions.items():
+            previous[name] = int(previous[name]) % period
+        mins, maxes = previous.copy(), previous.copy()
 
-        user_pressed_enter = False
-        while not user_pressed_enter:
+        while True:
             positions = self.sync_read("Present_Position", motor_names, normalize=False, num_retry=5)
+            for name, period in resolutions.items():
+                positions[name] = self._unwrap_position(
+                    name, int(previous[name]), int(positions[name]), period
+                )
+            previous = positions
             mins = {motor: min(positions[motor], min_) for motor, min_ in mins.items()}
             maxes = {motor: max(positions[motor], max_) for motor, max_ in maxes.items()}
 
@@ -913,14 +929,10 @@ class SerialMotorsBus(MotorsBusBase):
                     print(f"{motor:<15} | {mins[motor]:>6} | {positions[motor]:>6} | {maxes[motor]:>6}")
 
             if enter_pressed():
-                user_pressed_enter = True
-
-            if not user_pressed_enter:
-                if display_values:
-                    # Move cursor up to overwrite the previous output
-                    move_cursor_up(len(motor_names) + 3)
-                # Throttle reads even when the live table is disabled.
-                time.sleep(0.02)
+                break
+            if display_values:
+                move_cursor_up(len(motor_names) + 3)
+            time.sleep(0.02)
 
         same_min_max = [motor for motor in motor_names if mins[motor] == maxes[motor]]
         if same_min_max:
@@ -928,27 +940,48 @@ class SerialMotorsBus(MotorsBusBase):
 
         return mins, maxes
 
+    @staticmethod
+    def _unwrap_position(motor: str, previous: int, current: int, period: int) -> int:
+        """Follow the shortest step across the encoder boundary in either direction."""
+        half = period // 2
+        step = (current - previous + half) % period - half
+        if step == -half:
+            raise ValueError(f"Ambiguous half-turn step for {motor}. Repeat the sweep more slowly.")
+        return previous + step
+
+    def _center_travel(self, motor: str, low: int, high: int) -> tuple[int, int, int]:
+        """Place the encoder boundary outside the measured travel, preserving its width."""
+        period = self.resolution(self.motors[motor].model)
+        span = high - low
+        if span >= period - 1:
+            raise ValueError(f"{motor} spans a full turn. Check its stops or use full-turn calibration.")
+
+        sign = self._definition(motor).homing_offset_sign
+        assert sign is not None
+        midpoint = ((low + high) // 2) % period
+        offset = self._get_half_turn_homings({motor: midpoint}, {motor: sign})[motor]
+        minimum = (low + sign * offset) % period
+        return offset, minimum, minimum + span
+
     def record_calibration(
         self,
         mode: str,
         full_turn_motors: Sequence[str],
         inverted_motors: Sequence[str] = (),
         motors: Sequence[str] | None = None,
+        *,
+        centered_motors: Sequence[str] = (),
     ) -> dict[str, MotorCalibration]:
         """Calibrate motors moved by hand.
 
-        The selected motors are freed, put in an operating mode and given their direction: a
-        motor with a `Drive_Mode` register gets it written, inverted or not, while on the others,
-        as Feetech servos, an inversion is applied in software when normalising. The user then
-        holds the joints in the middle of their range of motion, which becomes a half turn of
-        each motor, and moves each joint through its whole range, recorded until ENTER. A
-        full-turn motor is not recorded: it spans the whole encoder of its model.
+        The bus disables torque, sets the operating mode and applies direction through
+        `Drive_Mode` where available. Feetech inversion is handled in software. The pose
+        held before the sweep defines the midpoint unless the motor is centered on its
+        measured travel. Full-turn motors skip the sweep.
 
-        The motors need the operating mode and a homing offset, which the Feetech SCS0009 has
-        neither. Their homing offsets and position limits are rewritten, the cached
-        `calibration` is cleared, and their torque is left off. The calibration returned is not
-        written to the position limits nor saved: [`~SerialMotorsBus.write_calibration`] writes
-        it, and the device saves it.
+        This resets the selected motors' limits and clears the cached calibration.
+        Use [`~SerialMotorsBus.write_calibration`] to apply the returned values.
+        Torque stays off. Motors need an operating mode and a homing offset.
 
         Args:
             mode (`str`):
@@ -959,20 +992,29 @@ class SerialMotorsBus(MotorsBusBase):
                 Motors turning the other way.
             motors (`Sequence[str]`, *optional*):
                 Motors to calibrate. `None` calibrates every motor.
+            centered_motors (`Sequence[str]`, *optional*, defaults to `()`):
+                Bounded joints whose zero is set halfway between the measured stops. These
+                joints can start anywhere in their travel and must be swept in both directions.
 
         Returns:
             `dict[str, MotorCalibration]`: The calibration of each motor, in the order of the bus.
 
         Raises:
-            ValueError: If a motor is not on the bus, or a full-turn or inverted motor is not one
-                of the motors to calibrate; no motor has been touched then.
+            ValueError: If the motor selection is invalid or the sweep is ambiguous.
         """
         motor_names = self._get_motors_list(motors)
         if unknown := [motor for motor in motor_names if motor not in self.motors]:
             raise ValueError(f"Motors {unknown} are not on the bus.")
-        if outside := [motor for motor in (*full_turn_motors, *inverted_motors) if motor not in motor_names]:
+        selected = (*full_turn_motors, *inverted_motors, *centered_motors)
+        if outside := [motor for motor in selected if motor not in motor_names]:
             raise ValueError(f"Motors {outside} are not among the motors to calibrate: {motor_names}.")
 
+        if set(centered_motors) & set(full_turn_motors):
+            raise ValueError("A motor cannot be both centered on its travel and full-turn.")
+        for motor in centered_motors:
+            definition = self._definition(motor)
+            if definition.homing_offset_sign is None or not self._has_register(motor, "Homing_Offset"):
+                raise ValueError(f"{motor} has no homing offset.")
         self.disable_torque(motor_names)
         self.set_operating_mode(mode, motor_names)
         drive_modes = {
@@ -983,15 +1025,28 @@ class SerialMotorsBus(MotorsBusBase):
             if self._has_register(motor, "Drive_Mode"):
                 self.write("Drive_Mode", motor, drive_mode)
 
-        input("Move the joints to the middle of their range of motion and press ENTER....")
-        homing_offsets = self.set_half_turn_homings(motor_names)
+        homed = [motor for motor in motor_names if motor not in centered_motors]
+        if centered_motors:
+            print(f"{list(centered_motors)} can start anywhere between their stops. Sweep them slowly.")
+        if homed:
+            joints = "the other joints" if centered_motors else "the joints"
+            input(f"Move {joints} to the middle of their range of motion and press ENTER....")
+        else:
+            input("Press ENTER to start the sweep....")
+        if centered_motors:
+            self.reset_calibration(centered_motors)
+        homing_offsets = self.set_half_turn_homings(homed) if homed else {}
 
         recorded = [motor for motor in motor_names if motor not in full_turn_motors]
         print(
             f"Move {recorded} sequentially through their entire ranges of motion.\n"
             "Recording positions. Press ENTER to stop..."
         )
-        range_mins, range_maxes = self.record_ranges_of_motion(recorded)
+        range_mins, range_maxes = self.record_ranges_of_motion(recorded, unwrap_motors=centered_motors)
+        for motor in centered_motors:
+            offset, low, high = self._center_travel(motor, int(range_mins[motor]), int(range_maxes[motor]))
+            homing_offsets[motor] = offset
+            range_mins[motor], range_maxes[motor] = low, high
         for motor in full_turn_motors:
             range_mins[motor] = 0
             range_maxes[motor] = self.resolution(self.motors[motor].model) - 1
@@ -1006,6 +1061,60 @@ class SerialMotorsBus(MotorsBusBase):
             )
             for motor in motor_names
         }
+
+    def calibrate(
+        self, mode: str, *, full_turn_motors: Sequence[str], centered_motors: Sequence[str] = ()
+    ) -> dict[str, MotorCalibration]:
+        """Record and apply a hand calibration, restoring the old limits on a failed centered sweep.
+
+        Args:
+            mode (`str`): Operating mode, e.g. `"position"`.
+            full_turn_motors (`Sequence[str]`): Motors assigned the whole encoder range.
+            centered_motors (`Sequence[str]`, *optional*, defaults to `()`):
+                Bounded joints to center on the measured travel. Requires a servo and rustypot
+                version that support resetting the turn count.
+
+        Returns:
+            `dict[str, MotorCalibration]`: The applied calibration, by motor name.
+        """
+        for motor in centered_motors:
+            if not getattr(self._definition(motor), "supports_turn_count_reset", False):
+                raise ValueError(
+                    f"{motor} requires turn count reset support. Check the servo and rustypot version."
+                )
+        previous = self.read_calibration() if centered_motors else None
+        try:
+            calibration = self.record_calibration(
+                mode, full_turn_motors=full_turn_motors, centered_motors=centered_motors
+            )
+            self.write_calibration(calibration)
+            if centered_motors:
+                self._reset_turn_counts(centered_motors)
+                self._verify_centered_calibration(centered_motors)
+        except (Exception, KeyboardInterrupt):
+            if previous is not None:
+                self.disable_torque()
+                self.write_calibration(previous)
+                self._reset_turn_counts(centered_motors)
+            raise
+        return calibration
+
+    def _verify_centered_calibration(self, motors: Sequence[str]) -> None:
+        if self.read_calibration() != self.calibration:
+            raise RuntimeError("Motor calibration read-back differs from the measured limits.")
+        for motor in motors:
+            position = self.read("Present_Position", motor, normalize=False)
+            limits = self.calibration[motor]
+            if not limits.range_min <= position <= limits.range_max:
+                raise RuntimeError(f"{motor} is outside its measured limits after centering.")
+
+    def _reset_turn_counts(self, motors: Sequence[str]) -> None:
+        # A wrapped STS encoder can retain a turn in its position controller after homing.
+        if any(self.sync_read("Torque_Enable", motors, normalize=False).values()):
+            raise RuntimeError("Cannot reset the turn count with torque enabled.")
+        failed = self._connected_bus.reset_turn_count([self.motors[motor].id for motor in motors])
+        if failed:
+            raise ConnectionError(f"Failed to reset motor turn counts: {failed}")
 
     def _normalize(self, ids_values: dict[int, int]) -> dict[int, float]:
         if not self.calibration:

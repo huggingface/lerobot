@@ -344,6 +344,67 @@ def test_record_ranges_of_motion(dummy_motors):
     assert maxes == {"dummy_1": 1337, "dummy_2": 3600, "dummy_3": 4002}
 
 
+@pytest.fixture
+def wrist_bus(monkeypatch: pytest.MonkeyPatch) -> SerialMotorsBus:
+    bus = make_bus({"wrist_roll": Motor(5, "sts3215", MotorNormMode.DEGREES)})
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    monkeypatch.setattr("lerobot.motors.motors_bus.time.sleep", lambda _: None)
+
+    def reset_turn_count(ids: list[int]) -> dict[int, str]:
+        assert ids == [5]
+        assert written(bus, "Torque_Enable", 5) == 0
+        # The mock stores raw positions. Apply the new offset as the servo would.
+        raw = written(bus, "Present_Position", 5)
+        offset = written(bus, "Homing_Offset", 5)
+        seed(bus, "Present_Position", 5, (raw - offset) % 4096)
+        return {}
+
+    monkeypatch.setattr(bus._bus, "reset_turn_count", MagicMock(side_effect=reset_turn_count), raising=False)
+    return bus
+
+
+def sweep_wrist(bus: SerialMotorsBus, samples: list[int]) -> dict[str, MotorCalibration]:
+    positions = iter(samples)
+    seed(bus, "Present_Position", 5, next(positions))
+
+    def advance() -> bool:
+        if (pos := next(positions, None)) is None:
+            return True
+        seed(bus, "Present_Position", 5, pos)
+        return False
+
+    with patch("lerobot.motors.motors_bus.enter_pressed", advance):
+        return bus.calibrate("position", full_turn_motors=[], centered_motors=["wrist_roll"])
+
+
+@pytest.mark.parametrize(
+    ("samples", "offset", "limits"),
+    [
+        # The same two stops, approached in opposite directions.
+        ([1500, 500, 0, 3068, 4000, 500, 1500, 2861], -1131, (103, 3992)),
+        ([2861, 1500, 500, 4000, 3068], -1131, (103, 3992)),
+        # A midpoint at 4095 would need an unrepresentable offset of 2048.
+        ([3995, 4095, 99], 2047, (1948, 2148)),
+    ],
+)
+def test_centered_calibration_tracks_both_stops(
+    wrist_bus: SerialMotorsBus, samples: list[int], offset: int, limits: tuple[int, int]
+) -> None:
+    calibration = sweep_wrist(wrist_bus, samples)
+    assert calibration["wrist_roll"] == MotorCalibration(5, 0, offset, *limits)
+    assert wrist_bus.is_calibrated
+    wrist_bus._bus.reset_turn_count.assert_called_once_with([5])
+
+
+def test_centered_calibration_restores_previous_limits_on_full_turn(wrist_bus: SerialMotorsBus) -> None:
+    previous = {"wrist_roll": MotorCalibration(5, 0, -1131, 103, 3992)}
+    wrist_bus.write_calibration(previous)
+    with pytest.raises(ValueError, match="full turn"):
+        sweep_wrist(wrist_bus, [0, 1000, 2000, 3000, 4000, 0])
+    assert wrist_bus.read_calibration() == wrist_bus.calibration == previous
+    wrist_bus._bus.reset_turn_count.assert_called_once_with([5])
+
+
 def test_scs_has_no_homing_offset():
     """Calibration on the SCS is ranges only: the register does not exist, the bus neither
     reads nor writes it, and refuses a half-turn homing before touching any register."""

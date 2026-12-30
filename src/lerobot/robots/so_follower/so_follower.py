@@ -141,8 +141,12 @@ class SOFollower(Robot):
 
         print(_HOMING_POSITION_DIAGRAM)
         print("Video walkthrough: https://huggingface.co/docs/lerobot/main/en/so101#calibration-video")
-        self.calibration = self.bus.record_calibration("position", full_turn_motors=["wrist_roll"])
-        self.bus.write_calibration(self.calibration)
+        measure_wrist = self.config.calibrate_wrist_roll
+        self.calibration = self.bus.calibrate(
+            "position",
+            full_turn_motors=[] if measure_wrist else ["wrist_roll"],
+            centered_motors=["wrist_roll"] if measure_wrist else [],
+        )
         self._save_calibration()
         print("Calibration saved to", self.calibration_fpath)
 
