@@ -28,8 +28,8 @@ from typing import Any
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PreTrainedConfig,
@@ -385,16 +385,16 @@ class Flux3Config(PreTrainedConfig):
             # Future frames of the window are video targets.
             images = range(self.window_frames)
             return FrameSampler(
-                Deltas(
+                FrameOffsets(
                     observation={FeatureType.VISUAL: images, FeatureType.STATE: [0], FeatureType.ENV: images},
                     action=range(self.chunk_size),
                 ),
-                drop_first=self.drop_n_first_frames,
-                drop_last=self.drop_n_last_frames,
+                drop_n_first_frames=self.drop_n_first_frames,
+                drop_n_last_frames=self.drop_n_last_frames,
             )
         images = range(1 - self.n_obs_steps, self.chunk_size + 1)  # past inputs, then future video targets
         return FrameSampler(
-            Deltas(
+            FrameOffsets(
                 observation={
                     FeatureType.VISUAL: images,
                     FeatureType.STATE: range(1 - self.n_obs_steps, 1),
@@ -403,15 +403,15 @@ class Flux3Config(PreTrainedConfig):
                 # The commands before the current frame are history inputs; the first anchors the deltas.
                 action=range(-self.n_obs_steps, self.chunk_size),
             ),
-            drop_first=self.drop_n_first_frames,
-            drop_last=self.drop_n_last_frames,
+            drop_n_first_frames=self.drop_n_first_frames,
+            drop_n_last_frames=self.drop_n_last_frames,
         )
 
     @property
-    def inference_deltas(self) -> Deltas:
+    def inference_frame_offsets(self) -> FrameOffsets:
         if self.conditioning != "history":
-            return Deltas()
+            return FrameOffsets()
         window = range(1 - self.n_obs_steps, 1)
-        return Deltas(
+        return FrameOffsets(
             observation={FeatureType.VISUAL: window, FeatureType.STATE: window, FeatureType.ENV: window}
         )

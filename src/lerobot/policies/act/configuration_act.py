@@ -15,7 +15,7 @@
 # limitations under the License.
 from dataclasses import dataclass, field
 
-from lerobot.configs import Deltas, FrameSampler, NormalizationMode, PreTrainedConfig, TrainingSampler
+from lerobot.configs import FrameOffsets, FrameSampler, NormalizationMode, PreTrainedConfig, TrainingSampler
 from lerobot.optim import AdamWConfig
 
 
@@ -167,8 +167,8 @@ class ACTConfig(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        return FrameSampler(Deltas(action=range(self.chunk_size)))
+        return FrameSampler(FrameOffsets(action=range(self.chunk_size)))
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()

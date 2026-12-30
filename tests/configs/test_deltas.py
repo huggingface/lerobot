@@ -13,12 +13,12 @@
 # limitations under the License.
 import pytest
 
-from lerobot.configs.types import Deltas, FeatureType
+from lerobot.configs.types import FeatureType, FrameOffsets
 from lerobot.utils.constants import ACTION, OBS_ACTION, OBS_ENV_STATE, OBS_STATE, REWARD
 
 
 def test_deltas_route_each_key_to_its_offsets():
-    deltas = Deltas(
+    deltas = FrameOffsets(
         observation={FeatureType.VISUAL: range(-2, 1), FeatureType.ACTION: (-2, -1)},
         action=range(3),
         reward=[0],
@@ -33,19 +33,23 @@ def test_deltas_route_each_key_to_its_offsets():
 
 
 def test_windows_resolve_the_declared_features_and_reject_a_missing_key():
-    deltas = Deltas(observation={FeatureType.STATE: (-1, 0), FeatureType.ACTION: (-2, -1)}, action=range(2))
+    deltas = FrameOffsets(
+        observation={FeatureType.STATE: (-1, 0), FeatureType.ACTION: (-2, -1)}, action=range(2)
+    )
     features = {OBS_STATE: FeatureType.STATE, "observation.images.top": FeatureType.VISUAL, ACTION: None}
     assert deltas.windows(features) == {OBS_STATE: (-1, 0), ACTION: (0, 1), OBS_ACTION: (-2, -1)}
     with pytest.raises(ValueError, match="which no feature maps to"):
-        Deltas(observation={"observation.images.wrist": (-1, 0)}).windows(features)
+        FrameOffsets(observation={"observation.images.wrist": (-1, 0)}).windows(features)
 
 
 def test_an_observation_key_overrides_its_type():
-    deltas = Deltas(observation={FeatureType.VISUAL: [0, 1], "observation.images.top": range(-50, 1, 25)})
+    deltas = FrameOffsets(
+        observation={FeatureType.VISUAL: [0, 1], "observation.images.top": range(-50, 1, 25)}
+    )
     assert deltas.of("observation.images.top", FeatureType.VISUAL) == (-50, -25, 0)
     assert deltas.of("observation.images.wrist", FeatureType.VISUAL) == (0, 1)
     # Only the named camera gets a window when no type is declared.
-    single = Deltas(observation={"observation.images.top": [-1, 0]})
+    single = FrameOffsets(observation={"observation.images.top": [-1, 0]})
     assert single.of("observation.images.top", FeatureType.VISUAL) == (-1, 0)
     assert single.of("observation.images.wrist", FeatureType.VISUAL) is None
 
@@ -62,7 +66,7 @@ def test_an_observation_key_overrides_its_type():
 )
 def test_deltas_reject_invalid_declarations(kwargs):
     with pytest.raises(ValueError):
-        Deltas(**kwargs)
+        FrameOffsets(**kwargs)
 
 
 def test_configs_declaring_removed_delta_indices_fail_at_definition():

@@ -21,8 +21,8 @@ Paper: https://arxiv.org/abs/2509.25358
 from dataclasses import dataclass, field
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -273,8 +273,8 @@ class SARMConfig(RewardModelConfig):
         """Every observation at :attr:`frame_offsets` around each frame."""
         frames = self.frame_offsets
         return FrameSampler(
-            Deltas(
+            FrameOffsets(
                 observation=dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), frames)
             ),
-            drop_last=self.drop_n_last_frames,
+            drop_n_last_frames=self.drop_n_last_frames,
         )

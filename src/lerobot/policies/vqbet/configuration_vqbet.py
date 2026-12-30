@@ -19,8 +19,8 @@
 from dataclasses import dataclass, field
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PreTrainedConfig,
@@ -186,15 +186,15 @@ class VQBeTConfig(PreTrainedConfig):
         window = range(1 - self.n_obs_steps, 1)
         observation = dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), window)
         return FrameSampler(
-            Deltas(
+            FrameOffsets(
                 observation=observation,
                 action=range(1 - self.n_obs_steps, self.n_action_pred_token + self.action_chunk_size - 1),
             )
         )
 
     @property
-    def inference_deltas(self) -> Deltas:
+    def inference_frame_offsets(self) -> FrameOffsets:
         window = range(1 - self.n_obs_steps, 1)
-        return Deltas(
+        return FrameOffsets(
             observation=dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), window)
         )

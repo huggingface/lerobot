@@ -25,7 +25,7 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 import torch
 
-from lerobot.configs import Deltas, FeatureType, SampleKey, TrainingSampler
+from lerobot.configs import FeatureType, FrameOffsets, SampleKey, TrainingSampler
 from lerobot.utils.constants import ACTION, OBS_ACTION, OBS_ENV_STATE, OBS_IMAGE, OBS_STR, PAD_TIME
 
 from .dataset_metadata import LeRobotDatasetMetadata
@@ -100,7 +100,7 @@ class SampleWindows:
             self._fixed = {key: tuple(offsets) for key, offsets in indices.items()}
         self._features = meta.features
         self._rename_map = rename_map
-        self._cached: tuple[Deltas, dict[str, tuple[int, ...]]] | None = None
+        self._cached: tuple[FrameOffsets, dict[str, tuple[int, ...]]] | None = None
 
         if sampler is None:  # one sample per frame
             self.counts = self.lengths[self.indices]
@@ -147,8 +147,8 @@ class SampleWindows:
         sample = self.sampler.sample(self._episodes, key)
         # Read the cache once: streaming decode threads share it.
         cached = self._cached
-        if cached is None or cached[0] is not sample.deltas:
-            cached = (sample.deltas, resolve_windows(sample.deltas, self._features, self._rename_map))
+        if cached is None or cached[0] is not sample.offsets:
+            cached = (sample.offsets, resolve_windows(sample.offsets, self._features, self._rename_map))
             self._cached = cached
         return sample.anchor, cached[1]
 
@@ -173,9 +173,9 @@ class SampleWindows:
 
 
 def resolve_windows(
-    deltas: Deltas, features: Mapping[str, Mapping], rename_map: Mapping[str, str] | None = None
+    deltas: FrameOffsets, features: Mapping[str, Mapping], rename_map: Mapping[str, str] | None = None
 ) -> dict[str, tuple[int, ...]]:
-    """The offsets of ``deltas`` by dataset key (see :class:`~lerobot.configs.types.Deltas`).
+    """The offsets of ``deltas`` by dataset key (see :class:`~lerobot.configs.types.FrameOffsets`).
 
     ``features`` are the dataset's, named by dataset key; ``rename_map`` renames them to the
     policy keys ``deltas`` uses. ``observation.action`` reads the ``action`` column.

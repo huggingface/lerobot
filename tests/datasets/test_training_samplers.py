@@ -20,7 +20,7 @@ import torch
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 from lerobot.configs.sampling import EpisodeSampler, FrameSampler
-from lerobot.configs.types import Deltas, FeatureType
+from lerobot.configs.types import FeatureType, FrameOffsets
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.datasets.sampler import EpisodeAwareSampler
 from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
@@ -41,7 +41,7 @@ SAMPLERS = {
     # A history of one camera, of the state and of the executed commands, the future actions as
     # targets, and no sample anchored on the first frame or the last two.
     "frames": FrameSampler(
-        Deltas(
+        FrameOffsets(
             observation={
                 FeatureType.STATE: (-1, 0),
                 FeatureType.ACTION: (-2, -1),
@@ -49,13 +49,13 @@ SAMPLERS = {
             },
             action=range(3),
         ),
-        drop_first=1,
-        drop_last=2,
+        drop_n_first_frames=1,
+        drop_n_last_frames=2,
     ),
     # Whole episodes from three starts, one before the episode, with a stride per feature.
     "episodes": EpisodeSampler(
-        observation={FeatureType.VISUAL: 4, FeatureType.STATE: 2, FeatureType.ACTION: 3},
-        action=1,
+        observation_strides={FeatureType.VISUAL: 4, FeatureType.STATE: 2, FeatureType.ACTION: 3},
+        action_stride=1,
         starts=(-3, 0, 5),
     ),
 }
@@ -179,8 +179,8 @@ def test_the_training_loader_pads_episodes_to_the_longest_of_the_batch(tmp_path,
 @pytest.mark.parametrize(
     "deltas, error",
     [
-        (Deltas(observation={"observation.images.top": (-1, 0)}), "which no feature maps to"),
-        (Deltas(observation={FeatureType.VISUAL: (-1, 0)}), "several frames per camera"),
+        (FrameOffsets(observation={"observation.images.top": (-1, 0)}), "which no feature maps to"),
+        (FrameOffsets(observation={FeatureType.VISUAL: (-1, 0)}), "several frames per camera"),
     ],
 )
 def test_a_window_the_dataset_cannot_supply_fails_at_construction(

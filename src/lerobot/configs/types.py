@@ -44,7 +44,7 @@ class NormalizationMode(str, Enum):
 
 
 @dataclass(frozen=True)
-class Deltas:
+class FrameOffsets:
     """Frames, relative to the current one, that a batch holds for each feature.
 
     A declared feature arrives as ``[B, T, ...]`` with ``pad.time.{key}`` (true where the
@@ -75,10 +75,10 @@ class Deltas:
         for key in self.observation:
             if isinstance(key, FeatureType):
                 if key not in allowed:
-                    raise ValueError(f"Observation deltas cannot declare {key}.")
+                    raise ValueError(f"Observation offsets cannot declare {key}.")
             elif not isinstance(key, str) or not key.startswith(OBS_PREFIX) or key == OBS_ACTION:
                 raise ValueError(
-                    f"Observation deltas take feature types or observation keys, got {key!r} "
+                    f"Observation offsets take feature types or observation keys, got {key!r} "
                     "(past commands are FeatureType.ACTION)."
                 )
         object.__setattr__(
@@ -112,7 +112,7 @@ class Deltas:
         named = [key for key in self.observation if not isinstance(key, FeatureType)]
         if missing := sorted(key for key in named if key not in features):
             raise ValueError(
-                f"The deltas declare frames of {missing}, which no feature maps to. Features: {sorted(features)}; "
+                f"The offsets declare frames of {missing}, which no feature maps to. Features: {sorted(features)}; "
                 "rename them with `--rename_map`."
             )
         windows = {
@@ -138,14 +138,14 @@ def reject_removed_delta_properties(cls: type) -> None:
         raise TypeError(
             f"{cls.__name__} defines {', '.join(removed)}, which were removed: declare what a training "
             "sample holds with the `training_sampler` property (lerobot.configs.sampling) and what "
-            "inference receives with `inference_deltas` (lerobot.configs.types.Deltas)."
+            "inference receives with `inference_frame_offsets` (lerobot.configs.types.FrameOffsets)."
         )
 
 
 def _offsets(name: object, offsets: Sequence[int]) -> tuple[int, ...]:
     values = tuple(offsets)
     if not values or any(type(v) is not int for v in values):
-        raise ValueError(f"Deltas of {name} must be a nonempty sequence of integers; got {values}.")
+        raise ValueError(f"FrameOffsets of {name} must be a nonempty sequence of integers; got {values}.")
     return values
 
 

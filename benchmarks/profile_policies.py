@@ -37,7 +37,7 @@ from lerobot.configs import parser
 from lerobot.configs.parallelism import world_size_from_env
 from lerobot.configs.sampling import FrameSampler
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.configs.types import Deltas, FeatureType
+from lerobot.configs.types import FeatureType, FrameOffsets
 from lerobot.datasets import make_dataset
 from lerobot.datasets.compute_stats import RunningQuantileStats
 from lerobot.distributed.factory import make_accelerator
@@ -148,7 +148,7 @@ def current_observation(batch: dict[str, Any], policy_cfg: Any) -> dict[str, Any
         k: v for k, v in batch.items() if k != "action" and not k.startswith(("action_", "pad.time."))
     }
     sampler = policy_cfg.training_sampler
-    deltas = sampler.deltas if isinstance(sampler, FrameSampler) else Deltas()
+    deltas = sampler.offsets if isinstance(sampler, FrameSampler) else FrameOffsets()
     for key, value in observation.items():
         if not key.startswith("observation."):
             continue

@@ -7,8 +7,8 @@ from typing import Any
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -108,12 +108,14 @@ class LongWAMConfig(PreTrainedConfig):
     def training_sampler(self) -> TrainingSampler:
         video = self.training_video_offsets
         observation = dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), video)
-        return FrameSampler(Deltas(observation=observation, action=range(self.action_horizon)))
+        return FrameSampler(FrameOffsets(observation=observation, action=range(self.action_horizon)))
 
     @property
-    def inference_deltas(self) -> Deltas:
+    def inference_frame_offsets(self) -> FrameOffsets:
         # The strided past video and the current frame; future frames are predicted.
-        return Deltas(observation={FeatureType.VISUAL: range(-self.past_obs_steps, 1, self.video_stride)})
+        return FrameOffsets(
+            observation={FeatureType.VISUAL: range(-self.past_obs_steps, 1, self.video_stride)}
+        )
 
     def validate_features(self) -> None:
         if set(self.image_features) != set(self.camera_keys):

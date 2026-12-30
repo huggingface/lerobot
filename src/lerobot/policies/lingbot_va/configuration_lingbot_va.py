@@ -28,8 +28,8 @@ from dataclasses import dataclass, field
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -182,9 +182,9 @@ class LingBotVAConfig(PreTrainedConfig):
         stride = max(1, self.action_per_frame // temporal_downsample)
         video = range(0, self.frame_chunk_size * temporal_downsample * stride, stride)
         observation = dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), video)
-        return FrameSampler(Deltas(observation=observation, action=range(self.chunk_size)))
+        return FrameSampler(FrameOffsets(observation=observation, action=range(self.chunk_size)))
 
     @property
-    def inference_deltas(self) -> Deltas:
+    def inference_frame_offsets(self) -> FrameOffsets:
         # Past frames come back as chunk feedback (see ``LingBotVAPolicy.chunk_inference_spec``).
-        return Deltas()
+        return FrameOffsets()

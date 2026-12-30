@@ -23,7 +23,7 @@ from lerobot.configs.eval import EvalPipelineConfig
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.sampling import FrameSampler
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.configs.types import Deltas
+from lerobot.configs.types import FrameOffsets
 
 
 @PreTrainedConfig.register_subclass("_dummy_backfill")
@@ -37,8 +37,8 @@ class _DummyBackfillConfig(PreTrainedConfig):
         return FrameSampler()
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()
 
     def get_optimizer_preset(self) -> dict:  # pragma: no cover
         return {}

@@ -22,7 +22,7 @@ from torch import Tensor, nn
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.sampling import FrameSampler
-from lerobot.configs.types import Deltas
+from lerobot.configs.types import FrameOffsets
 from lerobot.optim.optimizers import AdamConfig, OptimizerConfig
 from lerobot.policies.pretrained import PreTrainedPolicy
 
@@ -37,8 +37,8 @@ class DummyCheckpointConfig(PreTrainedConfig):
         return FrameSampler()
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()
 
     def get_optimizer_preset(self) -> OptimizerConfig:
         return AdamConfig(lr=1e-3)

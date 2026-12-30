@@ -34,7 +34,7 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 # Front-end and engine internals, imported from their defining modules.
 from lerobot.configs.sampling import FrameSampler  # noqa: E402
-from lerobot.configs.types import Deltas  # noqa: E402
+from lerobot.configs.types import FrameOffsets  # noqa: E402
 from lerobot.inference import (  # noqa: E402
     InferenceEngine,
     PlannerReply,
@@ -1361,7 +1361,7 @@ class _StubChunkPolicy:
             n_obs_steps=1,
             chunk_size=chunk_len,
             n_action_steps=chunk_len,
-            training_sampler=FrameSampler(Deltas(action=range(chunk_len))),
+            training_sampler=FrameSampler(FrameOffsets(action=range(chunk_len))),
         )
         self._release = Semaphore(0)
         self.in_inference = Event()

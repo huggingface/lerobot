@@ -459,7 +459,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
             raise ValueError("Chunk inference requires n_obs_steps=1; observation history is unsupported.")
         sampler = config.training_sampler
         if not isinstance(sampler, FrameSampler) or any(
-            offsets != (0,) for offsets in sampler.deltas.observation.values()
+            offsets != (0,) for offsets in sampler.offsets.observation.values()
         ):
             raise ValueError("Chunk inference cannot sample temporal history (training_sampler).")
         if getattr(config, "temporal_ensemble_coeff", None) is not None:

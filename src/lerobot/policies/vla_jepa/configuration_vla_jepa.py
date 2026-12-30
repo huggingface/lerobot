@@ -22,8 +22,8 @@ from typing import Any
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -271,8 +271,8 @@ class VLAJEPAConfig(PreTrainedConfig):
             stride = (self.chunk_size - 1) // (self.num_video_frames - 1)
             video = [i * stride for i in range(self.num_video_frames)]
         observation = dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), video)
-        return FrameSampler(Deltas(observation=observation, action=range(self.chunk_size)))
+        return FrameSampler(FrameOffsets(observation=observation, action=range(self.chunk_size)))
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()
