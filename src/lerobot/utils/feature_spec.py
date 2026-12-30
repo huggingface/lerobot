@@ -34,10 +34,12 @@ class FeatureSpec:
     def __post_init__(self) -> None:
         """Convert `shape` and `names` to tuples and reject invalid metadata."""
         object.__setattr__(self, "shape", tuple(self.shape))
-        object.__setattr__(self, "names", tuple(self.names))
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Feature names must be nonempty strings.")
         prefix = f"Feature {self.name!r}"
+        if not isinstance(self.names, (list, tuple)):
+            raise ValueError(f"{prefix}: component names must be a list or tuple.")
+        object.__setattr__(self, "names", tuple(self.names))
         if not isinstance(self.semantics, str) or not self.semantics.strip():
             raise ValueError(f"{prefix}: an explicit semantic convention is required.")
         if self.kind not in {"tensor", "rgb"}:
