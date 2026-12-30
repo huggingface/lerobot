@@ -137,6 +137,7 @@ stops the session. The name of a dataset recorded this way must start with
 <summary>If something goes wrong</summary>
 
 - **The robot barely moves, shakes, or ignores the object:** check that the robot ID, the camera names, the camera positions and the lighting match your recording. See [Troubleshooting](./troubleshooting#the-robot-barely-moves-shakes-or-ignores-the-object) and [step 7](./improve_policy).
+- **`Control loop is running slower` every few seconds:** this is normal with ACT, which pauses briefly each time it plans its next moves. What counts is the `effective cadence` printed at the end: it should be close to 30 Hz.
 - **`Dataset names for rollout must start with 'rollout_'`:** rename the dataset in `--dataset.repo_id` so it starts with `rollout_`.
 - **The computer connected to the robot has no GPU:** add `--device=cpu`. ACT is small enough to run on a CPU. Larger policies can run on another computer with a GPU: see [Run the policy on another computer](./remote_inference).
 

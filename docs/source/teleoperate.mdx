@@ -18,7 +18,7 @@
 
 ## Step 1: Teleoperate your robot
 
-Put the follower arm in a safe position, with nothing in its way, and run:
+Clear the space around the follower arm, and put both arms in the same position, wrist rotation included: as soon as the command starts, the follower jumps to where the leader is. Then run:
 
 <!-- prettier-ignore-start -->
 <hfoptions id="robot">
@@ -73,6 +73,8 @@ lerobot-find-cameras opencv
 ```
 
 It lists every camera with its index (`Id: 0`, `Id: 1`, …) and saves a test picture from each one in `outputs/captured_images`. Open the pictures to see which index is which camera.
+
+**On a Mac**, the first run may print `not authorized to capture video` and find no cameras. Allow your terminal app in **System Settings → Privacy & Security → Camera**, restart the terminal, and run the command again.
 
 > [!NOTE]
 > Camera indexes can change when you restart your computer or replug a camera. If a camera suddenly shows the wrong view or won't open, run `lerobot-find-cameras opencv` again.
@@ -155,6 +157,7 @@ lerobot-teleoperate \
 
 - **The follower moves in the wrong direction, or stops short of the leader:** calibrate both arms again ([step 1](./setup_your_robot#step-4-calibrate-both-arms)). See also [Troubleshooting](./troubleshooting#the-follower-doesnt-move-like-the-leader).
 - **`Failed to open OpenCVCamera(0)`:** the index changed, or another app uses the camera. See [Troubleshooting](./troubleshooting#failed-to-open-a-camera).
+- **`No such device or address`:** the arm's USB connection dropped, and its motors may still be on. See [Troubleshooting](./troubleshooting#the-arm-disconnects-while-its-running).
 - **The camera view is choppy, or `failed to set fps`:** use a resolution and frame rate that `lerobot-find-cameras opencv` lists for that camera, and plug the cameras into different USB ports.
 
 </details>

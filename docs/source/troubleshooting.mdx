@@ -70,6 +70,17 @@ The computer lost contact with one or more motors, which is almost always a hard
 - **Some motors are dark, or the chain stops halfway:** a cable is loose, or the controller board has no power. Reseat the 3-pin cables.
 - **LEDs blinking:** the motor is in an error state, usually because a joint was forced past its limit, or because of the **wrong power supply**. The SO-100 and SO-101 come in two versions, a 5 V / 7.4 V one and a 12 V one, and their power supplies are not interchangeable. Unplug the power, check which version your motors are, and plug the right supply back in.
 
+### The arm disconnects while it's running
+
+```text
+ConnectionError: Failed to sync read 'Present_Position' from motor IDs [1, 2, 3, 4, 5, 6] after 3 tries. No such device or address
+```
+
+> [!WARNING]
+> The motors can stay on after this error, so the arm stays stiff. Hold the arm, then unplug its power supply: it goes limp.
+
+The computer lost the USB connection to the arm. Either a cable is loose, or a USB hub can't power everything plugged into it, for example an arm and two cameras. Plug the arms straight into your computer, and check their ports again with `lerobot-find-port`.
+
 ## Calibration
 
 ### "Mismatch between calibration values … or no calibration file found"
@@ -89,6 +100,15 @@ If a joint moves in the wrong direction, jumps, or stops short of where the lead
 This error came up during calibration when a joint was far from the middle of its range at the first step. Calibrate again with every joint in the middle of its range, or upgrade to the latest LeRobot, which no longer has this limit.
 
 ## Cameras
+
+### No cameras are found on a Mac
+
+```text
+OpenCV: not authorized to capture video (status 0), requesting...
+No opencv cameras were detected.
+```
+
+macOS blocks the cameras until you allow them for the app that runs the command. Allow your terminal app in **System Settings → Privacy & Security → Camera**, then restart the terminal.
 
 ### Failed to open a camera
 
@@ -129,7 +149,9 @@ On Linux with Wayland or without a display, LeRobot also falls back to reading k
 Control loop is running slower (21.3 Hz) than the target FPS (30 Hz).
 ```
 
-LeRobot can't keep up with the frame rate you asked for. Usually the cameras deliver frames more slowly than expected, or the computer is busy saving video. Try fewer cameras, a lower camera resolution, or [encoding the video while recording](./streaming_video_encoding).
+A few of these warnings are normal, for example at the start of an episode, or each time a policy plans its next moves. Look at the `effective cadence` printed at the end: if it's close to your target, everything is fine.
+
+If it's much lower, LeRobot can't keep up with the frame rate you asked for. Usually the cameras deliver frames more slowly than expected, or the computer is busy saving video. Try fewer cameras, a lower camera resolution, or [encoding the video while recording](./streaming_video_encoding).
 
 ### I can't find my dataset: the name has a date added
 
