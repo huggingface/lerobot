@@ -1436,6 +1436,46 @@ def test_dagger_starts_handover_from_held_or_measured_positions(
     assert sent[-1] == 0.5
 
 
+@pytest.mark.parametrize("position_hold", [True, False], ids=["held", "measured"])
+def test_dagger_aligns_leader_before_the_first_policy_action(
+    monkeypatch: pytest.MonkeyPatch, position_hold: bool
+) -> None:
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=True, num_episodes=1))
+
+    def on_tick(tick: int) -> None:
+        if tick == 1:
+            strategy._events.request_transition("pause_resume")
+        elif tick == 2:
+            strategy._events.request_transition("correction")
+
+    ctx, dataset = _make_loop_ctx(200, 1, 5, on_tick)
+    driver = ctx.hardware.robot_wrapper
+    driver.action_features = {"m.pos": float}
+    driver.supports_command_hold = False
+    driver.supports_position_hold = position_hold
+    driver.send_action.side_effect = lambda action: {"m.pos": min(action["m.pos"], 0.75)}
+    ctx.hardware.robot_wrapper = ThreadSafeRobot(driver)
+    if position_hold:
+        ctx.hardware.robot_wrapper.configure_hold()
+    leader = ctx.hardware.teleop
+    leader.feedback_features = {"m.pos": float}
+    pose = {"m.pos": -1.0}
+    leader.get_action.side_effect = pose.copy
+    leader.send_feedback.side_effect = pose.update
+    ctx.policy.inference.get_action.side_effect = lambda _: None
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+    monkeypatch.setattr("lerobot.common.control_utils.time.sleep", lambda _: None)
+
+    strategy.run(ctx)
+
+    # The first hold clipped the target. Without a hold, use the measured joint position.
+    expected = 0.75 if position_hold else 2.0
+    assert _recorded_actions(dataset)[0] == expected
+    assert driver.send_action.call_args.args[0] == {"m.pos": expected}
+
+
 @pytest.mark.parametrize("stop", [False, True])
 def test_dagger_waits_for_leader_alignment_unless_stopped(
     monkeypatch: pytest.MonkeyPatch, stop: bool
@@ -2358,6 +2398,6 @@ def test_dagger_correction_holds_joints_where_the_policy_left_them():
 
     # The policy then moves the joint to 5.0 before the next correction.
     DAggerStrategy(DAggerStrategyConfig(smooth_handover=False))._apply_transition(
-        DAggerPhase.PAUSED, DAggerPhase.CORRECTING, None, ActionInterpolator(multiplier=1), base, ctx, None
+        DAggerPhase.PAUSED, DAggerPhase.CORRECTING, None, ActionInterpolator(multiplier=1), base, ctx
     )
     assert pipeline(({}, {"m.pos": 5.0})) == {"m.pos": 5.0}

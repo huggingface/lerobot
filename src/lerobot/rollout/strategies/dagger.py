@@ -47,6 +47,7 @@ from __future__ import annotations
 import contextlib
 import enum
 import logging
+import math
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock, Thread
@@ -62,7 +63,7 @@ from lerobot.common.control_utils import (
 from lerobot.common.robot_features import build_action_frame
 from lerobot.datasets import DEFAULT_VIDEO_FILE_SIZE_IN_MB, VideoEncodingManager
 from lerobot.inference import InferenceEngine
-from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.lerobot_types import RobotObservation
 from lerobot.processor import robot_action_to_transition, transition_to_robot_action
 from lerobot.teleoperators import Teleoperator
 from lerobot.utils.action_interpolator import ActionInterpolator
@@ -407,16 +408,7 @@ class DAggerStrategy(RolloutStrategy):
                     transition = events.consume_transition()
                     if transition is not None:
                         old_phase, new_phase = transition
-                        self._apply_transition(
-                            old_phase,
-                            new_phase,
-                            engine,
-                            interpolator,
-                            teleop,
-                            ctx,
-                            robot.last_sent_action,
-                            timer,
-                        )
+                        self._apply_transition(old_phase, new_phase, engine, interpolator, teleop, ctx, timer)
                         if events.stopping(ctx.runtime.shutdown_event):
                             break
                         if new_phase == DAggerPhase.CORRECTING:
@@ -564,16 +556,7 @@ class DAggerStrategy(RolloutStrategy):
                     transition = events.consume_transition()
                     if transition is not None:
                         old_phase, new_phase = transition
-                        self._apply_transition(
-                            old_phase,
-                            new_phase,
-                            engine,
-                            interpolator,
-                            teleop,
-                            ctx,
-                            robot.last_sent_action,
-                            timer,
-                        )
+                        self._apply_transition(old_phase, new_phase, engine, interpolator, teleop, ctx, timer)
                         if events.stopping(ctx.runtime.shutdown_event):
                             break
                         if new_phase == DAggerPhase.CORRECTING:
@@ -704,7 +687,6 @@ class DAggerStrategy(RolloutStrategy):
         interpolator: ActionInterpolator,
         teleop: Teleoperator,
         ctx: RolloutContext,
-        prev_action: RobotAction | None,
         timer: CycleTimer | None = None,
     ) -> None:
         """Execute side-effects for a validated phase transition, including smooth handovers.
@@ -714,8 +696,7 @@ class DAggerStrategy(RolloutStrategy):
         that re-reference at the current robot pose on engage).
 
         AUTONOMOUS -> PAUSED (actuated teleop):
-            Pause the engine, then drive the leader arm to the follower's last
-            commanded position so the operator takes over without a jerk.
+            Pause the engine, then align the leader with the held or measured follower position.
 
         PAUSED -> CORRECTING (non-actuated teleop, position targets):
             Slide the follower to the teleop's current pose so the robot meets
@@ -743,9 +724,17 @@ class DAggerStrategy(RolloutStrategy):
                 self.config.smooth_handover
                 and robot.supports_position_interpolation
                 and teleop_supports_feedback(teleop)
-                and prev_action is not None
             ):
-                # TODO(Maxime): prev_action is in robot action key space (output of robot_action_processor).
+                # The hold can be the first command when inference has not produced an action yet.
+                target = robot.last_sent_action
+                if target is None:
+                    obs = robot.get_observation()
+                    target = {
+                        key: float(obs[key]) for key in robot.action_features if key.endswith((".pos", ".q"))
+                    }
+                    if not target or not all(math.isfinite(value) for value in target.values()):
+                        raise ValueError("Cannot align the leader without finite follower joint positions")
+                # TODO(Maxime): target is in robot action key space (output of robot_action_processor).
                 # send_feedback expects teleop feedback key space. For homogeneous setups (e.g. SO-101
                 # leader + SO-101 follower) the keys are identical so this works. If the processor pipeline
                 # does non-trivial key renaming (e.g. a rename_map on action keys), the interpolation in
@@ -754,7 +743,7 @@ class DAggerStrategy(RolloutStrategy):
                 # Queue a takeover until the leader reaches the follower. Interrupting this
                 # ramp would send the partially aligned leader pose as the first correction.
                 teleop_smooth_move_to(
-                    teleop, prev_action, cancelled=lambda: self._events.stopping(ctx.runtime.shutdown_event)
+                    teleop, target, cancelled=lambda: self._events.stopping(ctx.runtime.shutdown_event)
                 )
 
         elif old_phase == DAggerPhase.PAUSED and new_phase == DAggerPhase.CORRECTING:
@@ -762,12 +751,13 @@ class DAggerStrategy(RolloutStrategy):
             # The policy may have moved the robot: drop targets held from the previous correction.
             ctx.processors.teleop_action_processor.reset()
             # A joystick-only policy can run on a robot that also accepts arm targets.
-            action_keys = prev_action or ctx.data.ordered_action_keys
             if (
                 self.config.smooth_handover
                 and robot.supports_position_interpolation
                 and not teleop_supports_feedback(teleop)
             ):
+                prev_action = robot.last_sent_action
+                action_keys = prev_action or ctx.data.ordered_action_keys
                 if any(key.endswith((".pos", ".q")) for key in action_keys):
                     logger.info("Smooth handover: sliding follower to teleop position")
                     obs = robot.get_observation()
