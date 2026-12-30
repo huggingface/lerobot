@@ -396,7 +396,7 @@ def _decode_constrained(logits: torch.Tensor, fast, num_coefficients: int) -> li
         next_tokens = select_constrained_discrete_action_token(
             logits, generated, action_tokenizer=fast, target_coefficients=num_coefficients
         )
-        for tokens, token in zip(generated, next_tokens.tolist(), strict=True):
+        for tokens, token in zip(generated, next_tokens, strict=True):
             if not tokens or tokens[-1] != EOS_TOKEN_ID:
                 tokens.append(token)
     return generated

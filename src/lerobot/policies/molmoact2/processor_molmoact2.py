@@ -400,7 +400,7 @@ def select_constrained_discrete_action_token(
     *,
     action_tokenizer: UniversalActionProcessor,
     target_coefficients: int,
-) -> Tensor:
+) -> list[int]:
     """Select each row's best token that preserves a fixed-size FAST action span.
 
     Port of upstream's `_select_constrained_discrete_action_token`, batched (upstream takes one row): force
@@ -418,9 +418,10 @@ def select_constrained_discrete_action_token(
             `chunk_size * action_dim`, the length of one decoded chunk.
 
     Returns:
-        `Tensor`: The next token of each row, `[B]`.
+        `list[int]`: One token ID per row.
     """
     next_tokens = []
+    ranked = None
     for row, ids in enumerate(generated_ids):
         if _ACTION_START_TOKEN_ID not in ids:
             next_tokens.append(_ACTION_START_TOKEN_ID)
@@ -439,8 +440,17 @@ def select_constrained_discrete_action_token(
         if decoded_length == target_coefficients:
             next_tokens.append(_ACTION_END_TOKEN_ID)
             continue
-        action_logits = logits[row, _ACTION_TOKEN_START_ID : _ACTION_TOKEN_START_ID + _NUM_ACTION_TOKENS]
-        for candidate_bin in action_logits.argsort(descending=True).tolist():
+        # Keep the full ranking on device unless the top token would overshoot the span.
+        if ranked is None:
+            action_logits = logits[:, _ACTION_TOKEN_START_ID : _ACTION_TOKEN_START_ID + _NUM_ACTION_TOKENS]
+            ranked = action_logits.argsort(dim=1, descending=True)
+            best = ranked[:, 0].tolist()
+        candidate = best[row]
+        length = len(action_tokenizer.bpe_tokenizer.decode([*token_bins, candidate]))
+        if decoded_length < length <= target_coefficients:
+            next_tokens.append(_ACTION_TOKEN_START_ID + candidate)
+            continue
+        for candidate_bin in ranked[row, 1:].tolist():
             candidate_length = len(action_tokenizer.bpe_tokenizer.decode([*token_bins, candidate_bin]))
             if decoded_length < candidate_length <= target_coefficients:
                 next_tokens.append(_ACTION_TOKEN_START_ID + candidate_bin)
@@ -450,7 +460,7 @@ def select_constrained_discrete_action_token(
                 "No action BPE token can advance constrained FAST generation without "
                 f"overshooting {target_coefficients} coefficients from {decoded_length}."
             )
-    return torch.tensor(next_tokens, device=logits.device)
+    return next_tokens
 
 
 def decode_discrete_action_chunk(

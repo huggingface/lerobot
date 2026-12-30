@@ -495,7 +495,9 @@ def test_generate_tokens_with_the_cache_matches_a_full_forward(sizes, policy):
         step_logits.append(logits)
         step = len(step_logits)
         # Greedy over the first ids; row 0 stops after 2 tokens and row 1 after 4.
-        return torch.where(torch.tensor([step >= 2, step >= 4]), EOS_TOKEN_ID, logits[:, :1000].argmax(-1))
+        return torch.where(
+            torch.tensor([step >= 2, step >= 4]), EOS_TOKEN_ID, logits[:, :1000].argmax(-1)
+        ).tolist()
 
     generated = model.generate_tokens(batch, 10, select_token, EOS_TOKEN_ID)
 

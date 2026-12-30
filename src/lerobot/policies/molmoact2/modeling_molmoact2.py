@@ -848,7 +848,7 @@ class MolmoAct2Model(nn.Module):
         self,
         batch: dict[str, Tensor],
         max_new_tokens: int,
-        select_token: Callable[[Tensor, list[list[int]]], Tensor],
+        select_token: Callable[[Tensor, list[list[int]]], list[int]],
         eos_token_id: int,
     ) -> list[list[int]]:
         """Generate tokens after the prompt with a KV cache until every row emits `eos_token_id`.
@@ -860,20 +860,21 @@ class MolmoAct2Model(nn.Module):
         attention_mask = batch["attention_mask"].bool()
         positions = batch["position_ids"][:, -1:]
         generated: list[list[int]] = [[] for _ in range(hidden.shape[0])]
-        finished = torch.zeros(hidden.shape[0], dtype=torch.bool, device=hidden.device)
         logits = self.vlm.lm_head(hidden[:, -1]).float()
         for _ in range(max_new_tokens):
-            next_token = select_token(logits, generated)
-            for row, token in enumerate(next_token.tolist()):
-                if not finished[row]:
-                    generated[row].append(token)
-            finished |= next_token == eos_token_id
-            if bool(finished.all()):
+            next_tokens = select_token(logits, generated)
+            for tokens, token in zip(generated, next_tokens, strict=True):
+                if not tokens or tokens[-1] != eos_token_id:
+                    tokens.append(token)
+            if all(tokens[-1] == eos_token_id for tokens in generated):
                 break
             positions = positions + 1
             attention_mask = torch.cat((attention_mask, torch.ones_like(attention_mask[:, :1])), dim=1)
-            # Finished rows keep decoding on a pad token; their outputs are ignored.
-            step_ids = next_token.masked_fill(finished, 0)[:, None]
+            # Finished rows keep decoding on a pad token. Their outputs are ignored.
+            step_ids = torch.tensor(
+                [0 if tokens[-1] == eos_token_id else tokens[-1] for tokens in generated],
+                device=hidden.device,
+            )[:, None]
             step_hidden = self.vlm.model.language_model.embed_tokens(step_ids)
             if torch.is_autocast_enabled(step_hidden.device.type):
                 step_hidden = step_hidden.to(torch.get_autocast_dtype(step_hidden.device.type))
