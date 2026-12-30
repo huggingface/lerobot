@@ -1939,10 +1939,45 @@ class TestControllerInput:
 
 
 class TestEmbodimentDriver:
+    def test_envhub_uses_motor_packets_without_starting_dds(self, make_robot: MakeRobot) -> None:
+        pytest.importorskip("zmq")
+        factory, mocks = make_robot
+        robot = factory(sim_publish_images=False, sim_onscreen=False, ease_in_s=0.0)
+        for motor in mocks["lowcmd_default"].motor_cmd:
+            motor.dq = motor.tau = 0.0
+        state = np.zeros(NUM_MOTORS * 3 + 10, dtype=np.float32)
+        state[:3] = [0.2, 0.1, 0.3]
+        state[-10] = 1.0
+        env = MagicMock()
+        env.step.return_value = ({"agent_pos": state}, 0.0, False, False, {})
+        wrapper = {"unitree_g1": {0: SimpleNamespace(envs=[env])}}
+        with patch("lerobot.envs.make_env", return_value=wrapper):
+            try:
+                robot.connect()
+                robot._ChannelFactoryInitialize.assert_not_called()
+                mocks["crc_mock"].Crc.assert_not_called()
+                assert robot.config.sim_env.gym_kwargs["cameras"] == []
+                feedback = robot.read_state()
+                assert feedback.q[0] == pytest.approx(0.2)
+                assert feedback.dq[0] == pytest.approx(0.1)
+                np.testing.assert_array_equal(feedback.quat, [1, 0, 0, 0])
+                robot.send_action({"kLeftElbow.q": 0.25})
+                index = G1_29_JointIndex.kLeftElbow.value
+                wait_until(lambda: env.step.call_args.args[0][index * 5] == 0.25, "elbow command")
+                packet = env.step.call_args.args[0].reshape(NUM_MOTORS, 5)
+                robot.reset()
+                np.testing.assert_allclose(packet[index], [0.25, 0.0, robot.kp[index], robot.kd[index], 0])
+                assert env.reset.call_count == 2
+            finally:
+                robot.disconnect()
+        assert not robot.is_connected
+        env.close.assert_called_once_with()
+
     def test_g1_29_simulation_connect_uses_existing_backend(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory()
         env = SimpleNamespace(step=MagicMock(), reset=MagicMock(), close=MagicMock())
+        env.simulator = SimpleNamespace(sim_env=SimpleNamespace(image_publish_process=None))
         wrapper = {"hub_env": [SimpleNamespace(envs=[env])]}
         with patch("lerobot.envs.make_env", return_value=wrapper) as make_env:
             try:

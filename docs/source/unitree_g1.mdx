@@ -473,7 +473,7 @@ writes them to the motors.
 
 `robot.connect()` starts a session:
 
-1. The controller's PD gains are handed to the G1, which then opens its DDS channels and waits for the first robot state.
+1. The G1 receives the controller's PD gains and waits for the first motor state. The current MuJoCo Space exchanges motor packets directly with LeRobot. The older simulator uses DDS.
 2. The G1 moves to the controller's home pose (the pose its policy was trained around).
 3. The controller is reset and the command is cleared. Nothing sent before `connect()`, in this session or an earlier one, is replayed.
 4. The controller starts with its neutral command. A separate watchdog monitors the age of the motor feedback used by each prediction.
@@ -525,7 +525,9 @@ motion. If the driver stays offline or stops providing motor states, the control
 once the last accepted feedback exceeds `feedback_timeout_s`. Disconnect and reconnect after a failure.
 
 The G1 driver reports a connection once it receives its first motor state. This flag does not track
-camera availability. LeRobot checks motor feedback before direct arm writes, homing and controller steps.
+camera availability. If a configured camera disconnects, the controller clears buffered commands and
+rejects new task commands. The balance controller can still use motor and IMU feedback.
+LeRobot checks motor feedback before each homing command, direct arm write and controller step.
 If inference stalls, the watchdog requests a stop when the sample used for that step expires, even if
 the driver has since received newer samples. The watchdog cannot interrupt a blocked transport write.
 
@@ -592,7 +594,8 @@ prediction leaves history unchanged. Calling `run_step()` directly accepts the p
 Use `ControlledRobot.stop()` to end control and reject pending commands. Disconnect and reconnect
 before sending another command.
 
-Drivers implementing `LowLevelControl` provide `prepare_direct_action(action)`. It returns a function
+Drivers implementing `LowLevelControl` accept `feedback_timeout_s` in `reset()` to check feedback
+throughout homing. They also provide `prepare_direct_action(action)`. It returns a function
 that writes the prepared targets. This lets the G1 compute arm gravity compensation outside the motor
 lock. The wrapper checks the session and deadlines again under the lock before calling that function.
 

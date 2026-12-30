@@ -123,6 +123,11 @@ class HubEnvConfig(EnvConfig):
     # Return the repo's own vector envs (e.g. GPU batches) unchanged, in this process.
     use_native_batch: bool = False
 
+    @property
+    def gym_kwargs(self) -> dict[str, Any]:
+        """Options passed to the environment repository's factory."""
+        return self.make_env_kwargs
+
     def sim_settings(self) -> dict[str, Any]:
         if self.use_native_batch:
             raise ValueError("use_native_batch is for batched evaluation, not SimRobot or the env server")
@@ -609,6 +614,14 @@ class UnitreeG1MujocoEnvConfig(HubEnvConfig):
     publish_images: bool = True
     camera_port: int = 5555
     onscreen: bool | None = None
+
+    @property
+    def gym_kwargs(self) -> dict[str, Any]:
+        return {
+            "end_effector": self.end_effector.value,
+            "onscreen": self.onscreen,
+            "cameras": None if self.publish_images else [],
+        }
 
     def __post_init__(self) -> None:
         if self.make_env_kwargs:

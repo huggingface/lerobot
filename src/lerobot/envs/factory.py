@@ -161,7 +161,7 @@ def _make_native_batch(
     # since their options are config fields.
     provider = None if type(cfg) is HubEnvConfig else cfg
     return envhub.make_envs(
-        cfg.hub_path, n_envs, use_async_envs, cfg.trust_remote_code, cfg=provider, **cfg.make_env_kwargs
+        cfg.hub_path, n_envs, use_async_envs, cfg.trust_remote_code, cfg=provider, **cfg.gym_kwargs
     )
 
 

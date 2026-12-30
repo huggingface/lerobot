@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+import lerobot.envs as envs
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.controllers import LowLevelState, require_controlled
 from lerobot.lerobot_types import RobotAction, RobotObservation
@@ -37,6 +38,7 @@ from .config_unitree_g1 import UnitreeG1Config
 from .g1_embodiments import get_g1_embodiment
 from .g1_kinematics import G1_29_ArmIK
 from .g1_utils import NUM_MOTORS, G1_29_JointIndex, get_gravity_orientation
+from .sim import G1SimChannel
 
 if TYPE_CHECKING or _unitree_sdk_available:
     from unitree_sdk2py.core.channel import (
@@ -146,6 +148,7 @@ class UnitreeG1(Robot):
 
         # Initialize state variables
         self.sim_env = None
+        self._sim_channel: G1SimChannel | None = None
         self._env_wrapper: dict[str, dict[int, gym.vector.VectorEnv]] | None = None
         self._lowstate: G1LowState | None = None
         self._lowstate_lock = threading.Lock()
@@ -161,6 +164,7 @@ class UnitreeG1(Robot):
         self.subscribe_thread: threading.Thread | None = None
         # The command channel, opened by connect().
         self.lowcmd_publisher: Any = None
+        self.lowstate_subscriber: Any = None
         self.msg: Any = None
 
         self.arm_ik = G1_29_ArmIK() if config.gravity_compensation else None
@@ -176,8 +180,8 @@ class UnitreeG1(Robot):
         while not self._shutdown_event.is_set():
             start_time = time.time()
 
-            # Step simulation if in simulation mode
-            if self.config.is_simulation and self.sim_env is not None:
+            # The legacy DDS env steps separately. EnvHub advances inside Read().
+            if self.sim_env is not None and self._sim_channel is None:
                 self.sim_env.step()
 
             msg = self.lowstate_subscriber.Read()
@@ -258,7 +262,8 @@ class UnitreeG1(Robot):
                             command.mode = 0
                             command.q = command.dq = command.kp = command.kd = command.tau = 0.0
 
-                self.msg.crc = self.crc.Crc(self.msg)
+                if self._sim_channel is None:
+                    self.msg.crc = self.crc.Crc(self.msg)
                 # Only False is a failure: the socket bridge returns None on success.
                 if self.lowcmd_publisher.Write(self.msg) is False:
                     raise ConnectionError("G1 command write failed")
@@ -357,22 +362,25 @@ class UnitreeG1(Robot):
                 self._lowstate = None
             self._shutdown_event.clear()
 
-        # Initialize DDS channel and simulation environment
         if self.config.is_simulation:
-            from lerobot.envs import make_env
-
-            self._ChannelFactoryInitialize(0, "lo")
-            self._env_wrapper = make_env(self.config.sim_env)
-            # Extract the actual gym env from the dict structure
-            self.sim_env = self._env_wrapper["hub_env"][0].envs[0]
+            self._env_wrapper = envs.make_env(self.config.sim_env)
+            if "unitree_g1" in self._env_wrapper:
+                self.sim_env = self._env_wrapper["unitree_g1"][0].envs[0]
+                port = self.config.sim_camera_port if self.config.sim_publish_images else None
+                self._sim_channel = G1SimChannel(self.sim_env, port)
+            else:
+                self.sim_env = self._env_wrapper["hub_env"][0].envs[0]
+                self._ChannelFactoryInitialize(0, "lo")
         else:
             self._ChannelFactoryInitialize(0, config=self.config)
 
-        # Initialize direct motor control interface
-        self.lowcmd_publisher = self._ChannelPublisher(kTopicLowCommand_Debug, hg_LowCmd)
-        self.lowcmd_publisher.Init()
-        self.lowstate_subscriber = self._ChannelSubscriber(kTopicLowState, hg_LowState)
-        self.lowstate_subscriber.Init()
+        if self._sim_channel is not None:
+            self.lowcmd_publisher = self.lowstate_subscriber = self._sim_channel
+        else:
+            self.lowcmd_publisher = self._ChannelPublisher(kTopicLowCommand_Debug, hg_LowCmd)
+            self.lowcmd_publisher.Init()
+            self.lowstate_subscriber = self._ChannelSubscriber(kTopicLowState, hg_LowState)
+            self.lowstate_subscriber.Init()
 
         # Start subscribe thread to read robot state
         self.subscribe_thread = threading.Thread(target=self._subscribe_lowstate)
@@ -386,7 +394,8 @@ class UnitreeG1(Robot):
         logger.info(f"Connected {len(self._cameras)} camera(s).")
 
         # Initialize lowcmd message
-        self.crc = CRC()
+        if self._sim_channel is None:
+            self.crc = CRC()
         self.msg = unitree_hg_msg_dds__LowCmd_()
         self.msg.mode_pr = 0
 
@@ -436,8 +445,15 @@ class UnitreeG1(Robot):
             not self.config.is_simulation and self.lowcmd_publisher is not None and self.msg is not None
         )
 
-        # Signal threads to stop and unblock any waits. A ControlledRobot has already ended its
-        # session, so zero torque is the robot's last command.
+        # A simulated camera can be waiting for its next image. Keep the physics
+        # thread publishing until the readers have exited.
+        if self._sim_channel is not None:
+            for camera in self._cameras.values():
+                if camera.is_connected:
+                    try:
+                        camera.disconnect()
+                    except Exception:
+                        logger.exception("Failed to close a G1 simulation camera")
         self._shutdown_event.set()
 
         # Put robot in passive mode
@@ -453,30 +469,23 @@ class UnitreeG1(Robot):
             if self.subscribe_thread.is_alive():
                 logger.warning("Subscribe thread did not stop cleanly")
 
-        # Close simulation environment
-        if self.config.is_simulation and self.sim_env is not None:
+        # The environment owns its viewer and publisher, including image-free runs.
+        if self._sim_channel is not None:
+            self._sim_channel.close()
+            self._sim_channel = None
+        if self.sim_env is not None:
             try:
-                # Force-kill the image publish subprocess first to avoid long waits
-                if hasattr(self.sim_env, "simulator") and hasattr(self.sim_env.simulator, "sim_env"):
-                    sim_env_inner = self.sim_env.simulator.sim_env
-                    if hasattr(sim_env_inner, "image_publish_process"):
-                        proc = sim_env_inner.image_publish_process
-                        if proc.process and proc.process.is_alive():
-                            logger.info("Force-terminating image publish subprocess...")
-                            proc.stop_event.set()
-                            proc.process.terminate()
-                            proc.process.join(timeout=1)
-                            if proc.process.is_alive():
-                                proc.process.kill()
                 self.sim_env.close()
-            except Exception as e:
-                logger.warning(f"Error closing sim_env: {e}")
+            except Exception:
+                logger.exception("Failed to close G1 simulation")
             self.sim_env = None
             self._env_wrapper = None
+        with self._lowstate_lock:
+            self._lowstate = None
 
-        # Disconnect cameras
         for cam in self._cameras.values():
-            cam.disconnect()
+            if cam.is_connected:
+                cam.disconnect()
 
     def get_observation(self) -> RobotObservation:
         with self._lowstate_lock:
@@ -610,7 +619,10 @@ class UnitreeG1(Robot):
         with self._control_lock:
             self._command_generation += 1
             if self.config.is_simulation and self.sim_env is not None:
-                self.sim_env.reset()
+                if self._sim_channel is not None:
+                    self._sim_channel.reset()
+                else:
+                    self.sim_env.reset()
                 self.publish_lowcmd(
                     {f"{motor.name}.q": float(default_positions[motor.value]) for motor in self.joint_index}
                 )
