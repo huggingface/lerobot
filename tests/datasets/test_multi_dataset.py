@@ -68,7 +68,9 @@ def _make_dataset(tmp_path: Path, entries: list[dict]) -> MultiLeRobotDataset:
     config_path = tmp_path / "datasets.json"
     config_path.write_text(json.dumps({"datasets": entries}))
     multi_dataset_cfg = draccus.parse(MultiDatasetConfig, config_path=config_path, args=[])
-    return _make_multi_dataset(multi_dataset_cfg, ACTConfig(chunk_size=2, n_action_steps=2))
+    model_cfg = ACTConfig(chunk_size=2, n_action_steps=2)
+    dataset, _ = _make_multi_dataset(multi_dataset_cfg, model_cfg, seed=0, num_workers=0)
+    return dataset
 
 
 def test_multi_dataset_returns_the_samples_of_its_datasets(tmp_path):

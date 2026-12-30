@@ -144,7 +144,7 @@ def _load_metadata(dataset_cfg: DatasetConfig) -> LeRobotDatasetMetadata:
     return ds_meta
 
 
-def _make_single_dataset(
+def _build_dataset(
     dataset_cfg: DatasetConfig,
     delta_timestamps: dict[str, list[float]] | None,
     *,
@@ -211,41 +211,14 @@ def _make_single_dataset(
     return dataset
 
 
-def _make_multi_dataset(
-    multi_dataset_cfg: MultiDatasetConfig, model_cfg: PreTrainedConfig | RewardModelConfig
-) -> MultiLeRobotDataset:
-    """Build every dataset of ``multi_dataset_cfg`` like a single one, and combine them."""
-    datasets = []
-    for dataset_cfg in multi_dataset_cfg.datasets:
-        ds_meta = _load_metadata(dataset_cfg)
-        delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, ds_meta)
-        episodes = resolve_episode_indices(
-            dataset_cfg.episodes, ds_meta.total_episodes, dataset_cfg.exclude_episodes
-        )
-        image_transforms_cfg = dataset_cfg.image_transforms
-        image_transforms = (
-            ImageTransforms(image_transforms_cfg)
-            if image_transforms_cfg.enable and image_transforms_cfg.backend == "dataloader"
-            else None
-        )
-        dataset = _make_single_dataset(
-            dataset_cfg, delta_timestamps, episodes=episodes, image_transforms=image_transforms
-        )
-        datasets.append(dataset)
-    return MultiLeRobotDataset(cast(list[LeRobotDataset], datasets))
-
-
-def make_train_eval_datasets(
-    cfg: "TrainPipelineConfig",
+def _make_single_dataset(
+    dataset_cfg: DatasetConfig,
+    model_cfg: PreTrainedConfig | RewardModelConfig,
+    *,
+    seed: int,
+    num_workers: int,
 ) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
-    """Build the training dataset and an optional eval dataset from TrainPipelineConfig.
-
-    Returns `(train_dataset, None)` when `cfg.dataset.eval_split == 0.0`, or splits episodes
-    per task from metadata and builds train and eval datasets separately when `eval_split > 0.0`.
-    """
-    seed = cfg.seed if cfg.seed is not None else DEFAULT_STREAMING_SEED
-    model_cfg = cfg.trainable_config
-    dataset_cfg = cfg.dataset
+    """Build the training dataset of `dataset_cfg`, and an eval dataset when `eval_split > 0.0`."""
     ds_meta = _load_metadata(dataset_cfg)
     delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, ds_meta)
     episodes = resolve_episode_indices(
@@ -261,13 +234,13 @@ def make_train_eval_datasets(
         else None
     )
 
-    train_dataset = _make_single_dataset(
+    train_dataset = _build_dataset(
         dataset_cfg,
         delta_timestamps,
         episodes=train_episodes,
         image_transforms=train_image_transforms,
         seed=seed,
-        num_workers=cfg.num_workers,
+        num_workers=num_workers,
     )
     if not eval_episodes:
         return train_dataset, None
@@ -276,10 +249,37 @@ def make_train_eval_datasets(
     logger.info(
         f"Train/eval split: {n_train} train, {len(eval_episodes)} eval (eval_split={dataset_cfg.eval_split})"
     )
-    eval_dataset = _make_single_dataset(
+    eval_dataset = _build_dataset(
         dataset_cfg,
         delta_timestamps,
         episodes=eval_episodes,
         image_transforms=None,
     )
     return train_dataset, cast(LeRobotDataset, eval_dataset)
+
+
+def _make_multi_dataset(
+    multi_dataset_cfg: MultiDatasetConfig,
+    model_cfg: PreTrainedConfig | RewardModelConfig,
+    *,
+    seed: int,
+    num_workers: int,
+) -> tuple[MultiLeRobotDataset, None]:
+    """Build every dataset of `multi_dataset_cfg` like a single one, and combine them."""
+    datasets = []
+    for dataset_cfg in multi_dataset_cfg.datasets:
+        dataset, _ = _make_single_dataset(dataset_cfg, model_cfg, seed=seed, num_workers=num_workers)
+        datasets.append(cast(LeRobotDataset, dataset))
+    return MultiLeRobotDataset(datasets), None
+
+
+def make_train_eval_datasets(
+    cfg: "TrainPipelineConfig",
+) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
+    """Build the training dataset and an optional eval dataset from TrainPipelineConfig.
+
+    Returns `(train_dataset, None)` when `cfg.dataset.eval_split == 0.0`, or splits episodes
+    per task from metadata and builds train and eval datasets separately when `eval_split > 0.0`.
+    """
+    seed = cfg.seed if cfg.seed is not None else DEFAULT_STREAMING_SEED
+    return _make_single_dataset(cfg.dataset, cfg.trainable_config, seed=seed, num_workers=cfg.num_workers)
