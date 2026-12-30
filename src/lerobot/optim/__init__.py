@@ -21,6 +21,7 @@ from .grad_scaler import (
 from .optimizers import (
     AdamConfig as AdamConfig,
     AdamWConfig as AdamWConfig,
+    MolmoAct2AdamWConfig as MolmoAct2AdamWConfig,
     MultiAdamConfig as MultiAdamConfig,
     OptimizerConfig as OptimizerConfig,
     OptimizerParams as OptimizerParams,
@@ -43,6 +44,7 @@ from .schedulers import (
     DiffuserSchedulerConfig as DiffuserSchedulerConfig,
     FrozenWarmupConstantSchedulerConfig,
     LRSchedulerConfig as LRSchedulerConfig,
+    MolmoAct2CosineWithWarmupSchedulerConfig as MolmoAct2CosineWithWarmupSchedulerConfig,
     VQBeTSchedulerConfig as VQBeTSchedulerConfig,
     WarmupStableDecaySchedulerConfig,
     load_scheduler_state,
@@ -53,6 +55,7 @@ __all__ = [
     # Optimizer configs
     "AdamConfig",
     "AdamWConfig",
+    "MolmoAct2AdamWConfig",
     "MultiAdamConfig",
     "OptimizerConfig",
     "OptimizerParams",
@@ -71,6 +74,7 @@ __all__ = [
     "DiffuserSchedulerConfig",
     "FrozenWarmupConstantSchedulerConfig",
     "LRSchedulerConfig",
+    "MolmoAct2CosineWithWarmupSchedulerConfig",
     "VQBeTSchedulerConfig",
     "WarmupStableDecaySchedulerConfig",
     # EMA
