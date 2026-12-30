@@ -1423,12 +1423,64 @@ def test_dagger_starts_handover_from_held_or_measured_positions(
     assert sent[-1] == 0.5
 
 
+@pytest.mark.parametrize("stop", [False, True])
+def test_dagger_waits_for_leader_alignment_unless_stopped(
+    monkeypatch: pytest.MonkeyPatch, stop: bool
+) -> None:
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=True, num_episodes=1))
+
+    def pause(tick: int) -> None:
+        if tick == 1:
+            strategy._events.request_transition("pause_resume")
+
+    ctx, dataset = _make_loop_ctx(200, 1, 4, pause)
+    robot = ctx.hardware.robot_wrapper
+    robot.supports_hold = False
+    robot.supports_position_interpolation = True
+    leader = ctx.hardware.teleop
+    leader.feedback_features = {"m.pos": float}
+    pose = {"m.pos": -1.0}
+    leader.get_action.side_effect = pose.copy
+
+    def align(target: dict[str, float]) -> None:
+        pose.update(target)
+        if leader.send_feedback.call_count == 2:
+            strategy._events.request_transition("correction")
+            if stop:
+                strategy._events.stop_recording.set()
+
+    def send(action: dict[str, float]) -> dict[str, float]:
+        robot.last_sent_action = action
+        return action
+
+    leader.send_feedback.side_effect = align
+    robot.send_action.side_effect = send
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+    monkeypatch.setattr("lerobot.common.control_utils.time.sleep", lambda _: None)
+    strategy.run(ctx)
+
+    if stop:
+        assert leader.send_feedback.call_count == 2
+        assert _recorded_actions(dataset) == [1.0]
+        leader.disable_torque.assert_not_called()
+    else:
+        assert _recorded_actions(dataset) == [1.0, 1.0]
+        assert [call.args[0]["m.pos"] for call in robot.send_action.call_args_list] == [1.0, 1.0]
+
+
 @pytest.mark.parametrize("record_autonomous", [True, False])
 @pytest.mark.parametrize("cancel", ["stop", "shutdown", "end_correction"])
-def test_dagger_cancels_handover_before_first_correction(
-    monkeypatch: pytest.MonkeyPatch, record_autonomous: bool, cancel: str
+@pytest.mark.parametrize("during", ["handover", "teleop_read"])
+def test_dagger_cancels_before_first_correction(
+    monkeypatch: pytest.MonkeyPatch, record_autonomous: bool, cancel: str, during: str
 ) -> None:
-    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=record_autonomous, num_episodes=1))
+    strategy = DAggerStrategy(
+        DAggerStrategyConfig(
+            record_autonomous=record_autonomous, num_episodes=1, smooth_handover=during == "handover"
+        )
+    )
 
     def on_tick(tick: int) -> None:
         if tick == 1:
@@ -1440,18 +1492,26 @@ def test_dagger_cancels_handover_before_first_correction(
     robot = ctx.hardware.robot_wrapper
     robot.supports_hold = False
     ctx.hardware.teleop.feedback_features = {}
-    ctx.hardware.teleop.get_action.return_value = {"m.pos": 0.5}
+
+    def cancel_motion() -> None:
+        if cancel == "stop":
+            strategy._events.stop_recording.set()
+        elif cancel == "shutdown":
+            ctx.runtime.shutdown_event.set()
+        else:
+            strategy._events.request_transition("correction")
+
+    def read() -> dict[str, float]:
+        if during == "teleop_read":
+            cancel_motion()
+        return {"m.pos": 0.5}
 
     def send(action: dict[str, float]) -> dict[str, float]:
-        if robot.send_action.call_count == 2:  # First handover target
-            if cancel == "stop":
-                strategy._events.stop_recording.set()
-            elif cancel == "shutdown":
-                ctx.runtime.shutdown_event.set()
-            else:
-                strategy._events.request_transition("correction")
+        if during == "handover" and robot.send_action.call_count == 2:
+            cancel_motion()
         return action
 
+    ctx.hardware.teleop.get_action.side_effect = read
     robot.send_action.side_effect = send
     strategy._engine = ctx.policy.inference
     strategy._interpolator = ActionInterpolator(multiplier=1)
@@ -1459,7 +1519,8 @@ def test_dagger_cancels_handover_before_first_correction(
     monkeypatch.setattr("lerobot.common.control_utils.time.sleep", lambda _: None)
     strategy.run(ctx)
 
-    assert robot.send_action.call_count == 2
+    assert ctx.hardware.teleop.get_action.called
+    assert robot.send_action.call_count == (2 if during == "handover" else 1)
     assert not any(call.args[0]["intervention"].item() for call in dataset.add_frame.call_args_list)
     if not record_autonomous:
         dataset.save_episode.assert_not_called()
@@ -1575,7 +1636,7 @@ def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
         elif n == 3:
             strategy._events.request_transition("correction")
 
-    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8, on_tick=on_tick)
+    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=9, on_tick=on_tick)
     ctx.hardware.teleop.get_action.return_value = {"m.pos": 42.0}
     strategy._engine = ctx.policy.inference
     strategy._interpolator = ActionInterpolator(multiplier=2)
@@ -1620,7 +1681,7 @@ def test_dagger_correction_uses_the_current_remote_reading(
         elif n == 3:
             strategy._events.request_transition("correction")
 
-    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=7, on_tick=on_tick)
+    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=8, on_tick=on_tick)
     _use_remote_teleop(ctx)
     strategy._engine = ctx.policy.inference
     strategy._interpolator = ActionInterpolator(multiplier=1)
@@ -1628,7 +1689,7 @@ def test_dagger_correction_uses_the_current_remote_reading(
 
     strategy.run(ctx)
 
-    # The handover reads observation 4, then the correction records observations 5 to 7.
+    # The handover reads observation 4, then the correction records observations 5 to 7. Observation 8 triggers shutdown.
     slide.assert_called_once()
     assert slide.call_args.args[2] == {"m.pos": 4.0}
     frames = [call.args[0] for call in dataset.add_frame.call_args_list]
