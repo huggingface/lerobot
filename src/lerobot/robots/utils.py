@@ -17,6 +17,7 @@ import math
 from pprint import pformat
 from typing import cast
 
+from lerobot import controllers
 from lerobot.utils.import_utils import make_device_from_device_class
 
 from .config import RobotConfig
@@ -27,15 +28,13 @@ logger = logging.getLogger(__name__)
 
 def make_robot_from_config(config: RobotConfig) -> Robot:
     """Build the robot `config` describes, run by the controller it selects (`--robot.controller.type=...`), if any."""
-    from lerobot.controllers import ControlledRobot, controller_config_from_legacy_name, make_controller
-
     if isinstance(config.controller, str):
         # Only reached by a config class that skips RobotConfig.__post_init__.
-        config.controller = controller_config_from_legacy_name(config.controller)
+        config.controller = controllers.controller_config_from_legacy_name(config.controller)
     robot = _make_robot(config)
     if config.controller is None:
         return robot
-    return ControlledRobot(robot, make_controller(config.controller))
+    return controllers.ControlledRobot(robot, controllers.make_controller(config.controller))
 
 
 def _make_robot(config: RobotConfig) -> Robot:
@@ -113,9 +112,18 @@ def _make_robot(config: RobotConfig) -> Robot:
 
 # A sim robot is imported where it is used, as in make_robot_from_config: it pulls the env configs.
 def check_control_rate(robot: Robot, fps: float, flag: str | None = None, multiplier: int = 1) -> None:
-    """Raise unless `fps * multiplier` commands per second match a sim robot's control rate."""
+    """Check that the robot supports the requested interpolation and simulator command rate."""
     from .sim_robot import SimRobot
 
+    if multiplier > 1:
+        # Rollout interpolates every channel, including joystick velocities or latent tokens.
+        has_commands = isinstance(robot, controllers.ControlledRobot) and bool(
+            robot.controller.action_features
+        )
+        if has_commands or not robot.supports_position_interpolation:
+            raise ValueError(
+                f"{robot.name} cannot interpolate policy actions. Use --interpolation_multiplier=1."
+            )
     if not isinstance(robot, SimRobot):
         return
     sent, rate = fps * multiplier, robot.descriptor.fps

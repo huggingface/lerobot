@@ -33,6 +33,7 @@ from lerobot.common.robot_features import (  # noqa: E402
 )
 from lerobot.controllers import ControlledRobot, Controller  # noqa: E402
 from lerobot.processor import make_default_processors  # noqa: E402
+from lerobot.robots import check_control_rate  # noqa: E402
 from lerobot.rollout.robot_wrapper import ThreadSafeRobot  # noqa: E402
 from lerobot.utils.constants import ACTION, OBS_STR  # noqa: E402
 from lerobot.utils.feature_utils import build_dataset_frame  # noqa: E402
@@ -95,6 +96,20 @@ def recording_features(robot: ControlledRobot) -> dict[str, dict]:
         robot.observation_features,
         action_layouts=controlled_action_layouts(robot),
     )
+
+
+@pytest.mark.parametrize("controller_type", [TokenController, JoystickController])
+def test_control_rate_rejects_interpolating_controller_commands(
+    tmp_path: Path, controller_type: type[Controller]
+) -> None:
+    driver = FakeDriver(FakeDriverConfig(id="fake", calibration_dir=tmp_path))
+    robot = ControlledRobot(driver, controller_type())
+
+    check_control_rate(robot, 30)
+    check_control_rate(driver, 30, multiplier=2)
+    with pytest.raises(ValueError, match="interpolation_multiplier=1"):
+        check_control_rate(robot, 30, multiplier=2)
+    assert not driver.is_connected
 
 
 class TestHold:
