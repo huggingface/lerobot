@@ -771,6 +771,39 @@ def test_merge_scores_closes_readers_on_write_failure(
     assert all(reader.closed for reader in opened)
 
 
+def test_merge_scores_reuses_validated_readers_if_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import lerobot.datasets.scores as scores
+
+    dataset = FakeDataset(tmp_path / "dataset", [2, 2])
+    add_scores(dataset, "a", dense(dataset), info=INFO, episodes=[0])
+    add_scores(dataset, "b", dense(dataset), info=INFO, episodes=[1])
+    add_scores(dataset, "replacement", dense(dataset), info=INFO, episodes=[1])
+
+    real_write = scores._write_episode_tables
+    replaced = False
+
+    def replace_then_write(path: Path, schema: pa.Schema, tables):
+        nonlocal replaced
+        try:
+            (path.parent / "replacement.parquet").replace(path.parent / "a.parquet")
+            replaced = True
+        except PermissionError:
+            # Windows prevents replacing an open input file while the validated reader holds it.
+            replaced = False
+        return real_write(path, schema, tables)
+
+    monkeypatch.setattr(scores, "_write_episode_tables", replace_then_write)
+    merge_scores(dataset, ["a", "b"], name="merged")
+
+    assert list(load_scores(dataset, "merged")["episode_index"]) == [0, 0, 1, 1]
+    if replaced:
+        assert list(load_scores(dataset, "a")["episode_index"]) == [1, 1]
+    else:
+        assert list(load_scores(dataset, "a")["episode_index"]) == [0, 0]
+
+
 @pytest.mark.parametrize("as_view", [True, False], ids=["dataset-view", "selected-episodes"])
 def test_scores_use_global_ids_for_noncontiguous_episodes(tmp_path, as_view):
     dataset = FakeDataset(tmp_path / "dataset", [2] * 10, episodes=[2, 5, 9] if as_view else None)
