@@ -360,6 +360,40 @@ lerobot-train \
     --policy.type=act
 ```
 
+## Load a mixture of datasets
+
+`MultiLeRobotDataset` reads several datasets as one. They all have to return the same features, so give each dataset the [dataset transforms](#dataset-transforms) that bring it into the shared format:
+
+```python
+from lerobot.datasets import LeRobotDataset, MultiLeRobotDataset
+from lerobot.transforms import DatasetTransformPipeline, RenameFeaturesTransformStep, ResizeImagesTransformStep
+
+first = LeRobotDataset("<my_username>/first", delta_timestamps={"action": [0, 1 / 30]})
+
+# This dataset is recorded at 10 fps, with other names and a smaller camera.
+transforms = DatasetTransformPipeline(
+    [
+        RenameFeaturesTransformStep(rename_map={"cam_high": "observation.images.top", "actions": "action"}),
+        ResizeImagesTransformStep(keys=["observation.images.top"], size=(480, 640)),
+    ]
+)
+second = LeRobotDataset("<my_username>/second", delta_timestamps={"actions": [0, 1 / 10]}, transforms=transforms)
+
+dataset = MultiLeRobotDataset([first, second])
+sample = dataset[len(first)]  # the first frame of the second dataset
+print(sample["dataset_index"])  # tensor(1)
+```
+
+A feature that only some of the datasets return, or that differs in its type or shape, raises an error when the mixture is built. `dataset.schema.features` describes the shared features. Everything else stays separate for each dataset and is looked up by `dataset_index`, for example `dataset.meta.fps[1]`, `dataset.meta.metas[1]` and `dataset.schema.schemas[1].stats`. Statistics are never merged.
+
+These differences are not checked:
+
+- **Time windows.** Use the same number of steps in every dataset. The windows use the stored names, so a renamed feature needs its own entry, like `actions` above. The same number of steps covers a longer time in a dataset with a lower fps.
+- **Units and value ranges.** Pass the same `return_uint8` and `depth_output_unit` to every dataset.
+- **The task.** If one dataset uses `select_features`, include `task` in its `keys`. Otherwise its samples have no `task`.
+
+`lerobot-train` does not support mixtures yet.
+
 ## Image transforms
 
 Image transforms are data augmentations applied to camera frames during training to improve model robustness and generalization. LeRobot supports various transforms including brightness, contrast, saturation, hue, and sharpness adjustments.
