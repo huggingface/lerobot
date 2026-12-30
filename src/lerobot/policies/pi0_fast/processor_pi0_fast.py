@@ -27,6 +27,7 @@ from huggingface_hub import snapshot_download
 from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import TransitionKey
 from lerobot.processor import (
+    ACTION_TOKENIZER_DIR,
     AbsoluteActionsProcessorStep,
     ActionTokenizerProcessorStep,
     ComplementaryDataProcessorStep,
@@ -36,11 +37,12 @@ from lerobot.processor import (
     ProcessorStepRegistry,
     RelativeActionsProcessorStep,
     TokenizerProcessorStep,
+    decode_fast_actions,
     load_pretrained_policy_processors,
     make_default_policy_processor_steps,
     make_policy_processor_pipelines,
+    paligemma_ids_to_fast_ids,
 )
-from lerobot.processor.tokenizer_processor import ACTION_TOKENIZER_DIR
 from lerobot.utils.constants import OBS_STATE
 from lerobot.utils.hub import split_hub_reference
 
@@ -168,6 +170,48 @@ def make_pi0_fast_pre_post_processors(
     ]
 
     return make_policy_processor_pipelines(input_steps=input_steps, output_steps=output_steps)
+
+
+def decode_pi0_fast_actions(
+    tokens: torch.Tensor,
+    text_tokenizer: Any,
+    action_tokenizer: Any,
+    *,
+    action_horizon: int,
+    action_dim: int,
+    fast_skip_tokens: int,
+    validate_prefix: bool,
+) -> torch.Tensor:
+    """Decode generated PaliGemma IDs into a full action chunk on the input device."""
+    single = tokens.ndim == 1
+    rows = tokens.unsqueeze(0) if single else tokens
+    prefix = text_tokenizer.encode("Action: ", add_special_tokens=False)
+    end = text_tokenizer.convert_tokens_to_ids("|")
+    vocab_size = text_tokenizer.vocab_size
+
+    # FAST runs on the CPU. Transfer the batch once and keep the IDs there until after the inverse DCT.
+    sequences = []
+    for row in rows.tolist():
+        if validate_prefix and text_tokenizer.convert_ids_to_tokens(row[:2]) != ["Action", ":"]:
+            raise ValueError("Expected generated action tokens to start with 'Action:'.")
+        if end in row:
+            row = row[: row.index(end)]
+        # A model can repeat the prefix inside a sequence.
+        ids = []
+        i = 0
+        while i < len(row):
+            if prefix and row[i : i + len(prefix)] == prefix:
+                i += len(prefix)
+            else:
+                ids.append(paligemma_ids_to_fast_ids(row[i], vocab_size, fast_skip_tokens))
+                i += 1
+        sequences.append(ids)
+
+    decoded = decode_fast_actions(
+        action_tokenizer, sequences, action_dim, time_horizon=action_horizon, relaxed=True
+    )
+    actions = torch.as_tensor(decoded, dtype=torch.float32, device=tokens.device)
+    return actions[0] if single else actions
 
 
 def find_saved_action_tokenizer(

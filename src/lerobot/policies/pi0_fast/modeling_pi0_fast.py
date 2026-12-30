@@ -44,7 +44,6 @@ else:
     PaliGemmaForConditionalGenerationWithPiGemma = None
 
 from lerobot.configs import PreTrainedConfig
-from lerobot.processor import decode_fast_actions, paligemma_ids_to_fast_ids
 from lerobot.utils.constants import (
     ACTION,
     ACTION_TOKEN_MASK,
@@ -57,7 +56,7 @@ from ..common.vla_utils import pad_vector, prepare_attention_masks_4d, resize_wi
 from ..pretrained import PreTrainedPolicy, T
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_pi0_fast import PI0FastConfig
-from .processor_pi0_fast import find_saved_action_tokenizer
+from .processor_pi0_fast import decode_pi0_fast_actions, find_saved_action_tokenizer
 
 
 class ActionSelectKwargs(TypedDict, total=False):
@@ -1090,79 +1089,15 @@ class PI0FastPolicy(PreTrainedPolicy):
                 "Action tokenizer not initialized. Make sure fast_only=True in config and tokenizers loaded successfully."
             )
 
-        # Handle single sample (add batch dimension)
-        single_sample = tokens.dim() == 1
-        if single_sample:
-            tokens = tokens.unsqueeze(0)
-
-        # Convert token IDs to token strings
-        decoded_tokens = [self._paligemma_tokenizer.convert_ids_to_tokens(seq.tolist()) for seq in tokens]
-        # Get the token sequence for "Action: " to remove it
-        action_prefix_ids = self._paligemma_tokenizer.encode("Action: ", add_special_tokens=False)
-        action_prefix_tokens = self._paligemma_tokenizer.convert_ids_to_tokens(action_prefix_ids)
-        action_prefix_len = len(action_prefix_tokens)
-
-        # Clean tokens by removing everything after the first "|" (end-of-action marker)
-        # and removing all occurrences of "Action: " token sequence
-        # assert that beginning contain "Action: "
-        if self.config.validate_action_token_prefix:
-            for token_seq in decoded_tokens:
-                assert len(token_seq) >= 2 and token_seq[0] == "Action" and token_seq[1] == ":", (
-                    f"Token sequence does not start with ['Action', ':']: {token_seq}"
-                )
-
-        cleaned_tokens = []
-        for token_seq in decoded_tokens:
-            # Remove everything after "|"
-            if "|" in token_seq:
-                token_seq = token_seq[: token_seq.index("|")]
-
-            # Remove all occurrences of "Action: " token sequence
-            i = 0
-            while i <= len(token_seq) - action_prefix_len:
-                if token_seq[i : i + action_prefix_len] == action_prefix_tokens:
-                    # Found a match, remove it
-                    token_seq = token_seq[:i] + token_seq[i + action_prefix_len :]
-                else:
-                    i += 1
-
-            cleaned_tokens.append(token_seq)
-
-        # Convert token strings back to IDs
-        raw_action_tokens = [
-            torch.tensor(
-                self._paligemma_tokenizer.convert_tokens_to_ids(token_seq),
-                dtype=torch.long,
-                device=tokens.device,
-            )
-            for token_seq in cleaned_tokens
-        ]
-
-        # Convert PaliGemma tokens to action tokens
-        action_tokens = [
-            paligemma_ids_to_fast_ids(
-                raw_action_token, self._paligemma_tokenizer.vocab_size, self.config.fast_skip_tokens
-            )
-            for raw_action_token in raw_action_tokens
-        ]
-
-        # Decode action tokens to continuous actions
-        actions = decode_fast_actions(
+        return decode_pi0_fast_actions(
+            tokens,
+            self._paligemma_tokenizer,
             self.action_tokenizer,
-            [token_ids.tolist() for token_ids in action_tokens],
-            action_dim,
-            time_horizon=action_horizon,
-            relaxed=True,
+            action_horizon=action_horizon,
+            action_dim=action_dim,
+            fast_skip_tokens=self.config.fast_skip_tokens,
+            validate_prefix=self.config.validate_action_token_prefix,
         )
-
-        # Convert to tensor and return
-        actions_tensor = torch.tensor(actions, dtype=torch.float32, device=tokens.device)
-
-        # Remove batch dimension if input was single sample
-        if single_sample:
-            actions_tensor = actions_tensor.squeeze(0)
-
-        return actions_tensor
 
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor]) -> Tensor:

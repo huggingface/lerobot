@@ -118,6 +118,7 @@ from .relative_action_processor import (
 from .rename_processor import RenameObservationsProcessorStep, rename_batch_keys, rename_keys, rename_stats
 from .render_messages_processor import RenderRuntimeMessagesStep, RenderTrainingMessagesStep
 from .tokenizer_processor import (
+    ACTION_TOKENIZER_DIR,
     ActionTokenizerProcessorStep,
     TokenizerProcessorStep,
     decode_fast_actions,
@@ -208,6 +209,7 @@ __all__ = [
     "AddBatchDimensionProcessorStep",
     "RobotProcessorPipeline",
     "TokenizerProcessorStep",
+    "ACTION_TOKENIZER_DIR",
     "ActionTokenizerProcessorStep",
     "decode_fast_actions",
     "encode_fast_actions",

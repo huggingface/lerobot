@@ -71,7 +71,7 @@ def policy_and_actions(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
         vocab_size=vocab_size,
         encode=lambda text, **kwargs: [1, 2],
         convert_ids_to_tokens=lambda ids: [vocabulary[token] for token in ids],
-        convert_tokens_to_ids=lambda tokens: [inverse_vocabulary[token] for token in tokens],
+        convert_tokens_to_ids=inverse_vocabulary.__getitem__,
     )
     policy.action_tokenizer = SimpleNamespace(
         min_token=min_token,

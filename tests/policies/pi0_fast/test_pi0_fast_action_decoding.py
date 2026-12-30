@@ -59,7 +59,7 @@ def test_paligemma_mapping_round_trips_every_fast_id(fast_skip_tokens: int) -> N
 def test_detokenize_actions_decodes_full_chunks_in_relaxed_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     horizon, action_dim, fast_id = 10, 3, 7
     decode = Mock(return_value=np.ones((1, horizon, action_dim)))
-    monkeypatch.setattr(modeling_pi0_fast, "decode_fast_actions", decode)
+    monkeypatch.setattr(processor_pi0_fast, "decode_fast_actions", decode)
     code_id = PALIGEMMA_VOCAB_SIZE - 1 - 128 - fast_id
     vocabulary = {1: "Action", 2: ":", 3: "|", code_id: "code"}
     policy = SimpleNamespace(
@@ -69,12 +69,12 @@ def test_detokenize_actions_decodes_full_chunks_in_relaxed_mode(monkeypatch: pyt
             vocab_size=PALIGEMMA_VOCAB_SIZE,
             encode=lambda text, **kwargs: [1, 2],
             convert_ids_to_tokens=lambda ids: [vocabulary[token] for token in ids],
-            convert_tokens_to_ids=lambda tokens: [code_id for _ in tokens],
+            convert_tokens_to_ids={"|": 3}.__getitem__,
         ),
     )
 
     # Wrapper tokens and everything after the "|" end marker are stripped before decoding.
-    generated = torch.tensor([[1, 2, code_id, 3, code_id]])
+    generated = torch.tensor([[1, 2, 1, 2, code_id, 3, code_id]])
     actions = PI0FastPolicy.detokenize_actions(policy, generated, horizon, action_dim)
 
     decode.assert_called_once_with(
