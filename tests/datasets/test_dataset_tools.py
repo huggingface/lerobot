@@ -986,6 +986,27 @@ def test_add_features_preserves_existing_stats(sample_dataset, tmp_path):
         assert "std" in new_dataset.meta.stats[feature]
 
 
+def test_remove_feature_from_read_only_source(sample_dataset, tmp_path):
+    """Test that a feature can be removed when the source files are read-only, as in the Hub cache."""
+    for path in (sample_dataset.root / "meta").rglob("*.parquet"):
+        path.chmod(0o444)
+
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version") as mock_get_safe_version,
+        patch("lerobot.datasets.dataset_metadata.snapshot_download") as mock_snapshot_download,
+    ):
+        mock_get_safe_version.return_value = "v3.0"
+        mock_snapshot_download.side_effect = lambda repo_id, **kwargs: str(kwargs.get("local_dir", tmp_path))
+
+        new_dataset = remove_feature(
+            sample_dataset,
+            feature_names="observation.images.top",
+            output_dir=tmp_path / "without_camera",
+        )
+
+    assert "observation.images.top" not in new_dataset.meta.features
+
+
 def test_remove_feature_updates_stats(sample_dataset, tmp_path):
     """Test that removing a feature removes it from stats."""
     feature_info = {"dtype": "float32", "shape": (1,), "names": None}

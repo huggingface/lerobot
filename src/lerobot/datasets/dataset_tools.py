@@ -1295,7 +1295,9 @@ def _copy_episodes_metadata_and_stats(
     episodes_dir = src_dataset.root / "meta/episodes"
     dst_episodes_dir = dst_meta.root / "meta/episodes"
     if episodes_dir.exists():
-        shutil.copytree(episodes_dir, dst_episodes_dir, dirs_exist_ok=True)
+        # Files in the Hub cache can be read-only: copy their content but not their permissions, since
+        # the copies may be rewritten below
+        shutil.copytree(episodes_dir, dst_episodes_dir, dirs_exist_ok=True, copy_function=shutil.copyfile)
         stale_features = _drop_stale_episode_feature_columns(dst_episodes_dir, set(dst_meta.features.keys()))
         if stale_features:
             logger.warning(
