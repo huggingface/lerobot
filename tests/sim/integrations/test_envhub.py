@@ -17,10 +17,12 @@
 import builtins
 import contextlib
 import logging
+import runpy
 import threading
 import warnings
 from collections.abc import Iterator
 from dataclasses import replace
+from pathlib import Path
 
 import gymnasium as gym
 import numpy as np
@@ -170,6 +172,19 @@ def test_envhub_runs_a_local_directory(tmp_path, monkeypatch):
     # A local directory needs the same consent as a Hub repository.
     with pytest.raises(RuntimeError, match="Refusing to run the EnvHub environment"):
         LocalVectorEnv(_envhub(hub_path=str(tmp_path), trust_remote_code=False))
+
+
+@pytest.mark.parametrize("use_async_envs", [False, True], ids=["sync", "async"])
+def test_local_state_only_pendulum_example(monkeypatch, use_async_envs):
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    pytest.importorskip("pygame")
+
+    def no_download(**kwargs):
+        raise AssertionError("The local Pendulum example must not download an EnvHub repository")
+
+    monkeypatch.setattr(envhub, "snapshot_download", no_download)
+    example = Path(__file__).resolve().parents[3] / "examples/envhub/state_only_pendulum/env.py"
+    runpy.run_path(str(example))["verify"](use_async_envs=use_async_envs)
 
 
 def test_envhub_module_runs_once_per_server_process(hub_repo, monkeypatch):
