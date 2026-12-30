@@ -117,7 +117,7 @@ The policy keeps its own history: a ring buffer of the last 25 observations per 
 batch (the executed chunk plus the current frame) feeds the next call as context, so
 `n_obs_steps` stays 1. Every runner executes each chunk completely and hands the next call the
 last `n_action_steps` frames as a stack, `(B, T, 3, H, W)` cameras with `(B, T, 7)` states, oldest
-first (`PraxisConfig.inference_deltas`); the policy keeps the frames observed after the commands of
+first (`PraxisConfig.inference_frame_offsets`); the policy keeps the frames observed after the commands of
 the previous chunk, so the next chunk is the one of a call-per-tick rollout. The first call of a
 context window returns 21 commands, every later call 24, cut to `n_action_steps`. A chunk cut short
 (a new instruction mid-rollout, for example) resets the policy, since the model conditions on the

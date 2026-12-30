@@ -36,7 +36,7 @@ def main():
 
     # The policy declares what a training sample holds: the last `n_obs_steps` observations as
     # inputs and the `horizon` actions around them as targets.
-    dataset = LeRobotDataset(dataset_id, sampler=cfg.training_sampler)
+    dataset = LeRobotDataset(dataset_id, training_sampler=cfg.training_sampler)
 
     # Create the optimizer and dataloader for offline training
     optimizer = cfg.get_optimizer_preset().build(policy.parameters())

@@ -37,7 +37,7 @@ from lerobot.configs import parser
 from lerobot.configs.parallelism import world_size_from_env
 from lerobot.configs.sampling import FrameSampler
 from lerobot.configs.train import TrainPipelineConfig
-from lerobot.configs.types import Deltas, FeatureType
+from lerobot.configs.types import FeatureType, FrameOffsets
 from lerobot.datasets import make_dataset
 from lerobot.datasets.compute_stats import RunningQuantileStats
 from lerobot.distributed.factory import make_accelerator
@@ -143,11 +143,11 @@ def profile_sample_indices(policy_cfg: Any, batch_size: int) -> list[int]:
 
 
 def current_observation(batch: dict[str, Any], policy_cfg: Any) -> dict[str, Any]:
-    """Keep the frames inference reads (``inference_deltas``) from raw training windows."""
+    """Keep the frames inference reads (``inference_frame_offsets``) from raw training windows."""
     observation = {k: v for k, v in batch.items() if k != "action" and not k.startswith("action_")}
     sampler = policy_cfg.training_sampler
-    training = sampler.deltas if isinstance(sampler, FrameSampler) else Deltas()
-    inference = policy_cfg.inference_deltas
+    training = sampler.offsets if isinstance(sampler, FrameSampler) else FrameOffsets()
+    inference = policy_cfg.inference_frame_offsets
     for key, value in list(observation.items()):
         if not key.startswith("observation.") or key.endswith("_is_pad"):
             continue
@@ -157,10 +157,14 @@ def current_observation(batch: dict[str, Any], policy_cfg: Any) -> dict[str, Any
             feature_type = FeatureType.VISUAL if key.startswith("observation.image") else FeatureType.STATE
         offsets = training.of(key, feature_type)
         feature_rank = len(feature.shape) if feature else (3 if key.startswith("observation.image") else 1)
-        # The video reader already squeezes a singleton time window; tabular columns retain it.
         if offsets is None or value.ndim != feature_rank + 2:
             continue
         window = inference.of(key, feature_type)
+        if window is None and 0 not in offsets:
+            # Training can use a previous command that inference does not read.
+            del observation[key]
+            observation.pop(f"{key}_is_pad", None)
+            continue
         rows = offsets.index(0) if window is None else [offsets.index(offset) for offset in window]
         observation[key] = value[:, rows]
         if f"{key}_is_pad" in observation:

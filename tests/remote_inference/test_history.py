@@ -26,7 +26,7 @@ import torch
 pytest.importorskip("zenoh")
 pytest.importorskip("msgpack")
 
-from lerobot.configs.types import Deltas, FeatureType
+from lerobot.configs.types import FeatureType, FrameOffsets
 from lerobot.inference import (
     ChunkPolicySpec,
     FeatureSpec,
@@ -54,8 +54,8 @@ class StateWindowConfig(ACTConfig):
     """Conditioned on the two states and the two commands before the current frame."""
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas(observation={FeatureType.STATE: (-2, -1, 0), FeatureType.ACTION: (-2, -1)})
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets(observation={FeatureType.STATE: (-2, -1, 0), FeatureType.ACTION: (-2, -1)})
 
 
 class WindowPolicy(ConformingPolicy):
@@ -78,8 +78,8 @@ class KeyframeConfig(ACTConfig):
     """Reads every other observation of the last 8 ticks, the current one last."""
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas(observation={FeatureType.ENV: range(-6, 1, 2)})
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets(observation={FeatureType.ENV: range(-6, 1, 2)})
 
 
 class CompletePolicy(ConformingPolicy):

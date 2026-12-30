@@ -37,7 +37,7 @@ def task_vae(monkeypatch, fake_text_encoder):
 
 def test_history_declaration_matches_the_training_windows():
     cfg = rich_task_config()
-    training = cfg.training_sampler.deltas.observation
+    training = cfg.training_sampler.offsets.observation
     # The training windows up to the current frame, which comes with the observation.
     assert policy_history(cfg) == {
         CAMERA: training[FeatureType.VISUAL][: cfg.n_obs_steps - 1],

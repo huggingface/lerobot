@@ -21,8 +21,8 @@ Paper: https://arxiv.org/abs/2509.25358
 from dataclasses import dataclass, field
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -139,6 +139,8 @@ class SARMConfig(RewardModelConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.n_obs_steps % 2:
+            raise ValueError("SARM needs an even n_obs_steps for equal past and future windows.")
         if self.annotation_mode not in ["single_stage", "dense_only", "dual"]:
             raise ValueError(
                 f"annotation_mode must be 'single_stage', 'dense_only', or 'dual', got {self.annotation_mode}"
@@ -273,8 +275,8 @@ class SARMConfig(RewardModelConfig):
         """Every observation at :attr:`frame_offsets` around each frame."""
         frames = self.frame_offsets
         return FrameSampler(
-            Deltas(
+            FrameOffsets(
                 observation=dict.fromkeys((FeatureType.VISUAL, FeatureType.STATE, FeatureType.ENV), frames)
             ),
-            drop_last=self.drop_n_last_frames,
+            drop_n_last_frames=self.drop_n_last_frames,
         )

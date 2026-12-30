@@ -32,7 +32,7 @@ from lerobot.utils.device_utils import auto_select_torch_device, is_amp_availabl
 from lerobot.utils.hub import HubMixin
 
 from .sampling import TrainingSampler
-from .types import Deltas, FeatureType, PolicyFeature, reject_removed_delta_properties
+from .types import FeatureType, FrameOffsets, PolicyFeature, reject_removed_delta_properties
 
 if TYPE_CHECKING:
     from lerobot.optim import LRSchedulerConfig, OptimizerConfig
@@ -115,7 +115,7 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        reject_removed_delta_properties(cls)
+        reject_removed_delta_properties(cls, policy=True)
 
     @property
     @abc.abstractmethod
@@ -123,14 +123,14 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
         """What each training sample holds (the policy's inputs and its targets) and how many
         samples each episode gives.
 
-        Usually ``FrameSampler(Deltas(...))``: windows around every frame (see
+        Usually ``FrameSampler(FrameOffsets(...))``: windows around every frame (see
         :mod:`lerobot.configs.sampling`). Training datasets load exactly these.
         """
         raise NotImplementedError
 
     @property
     @abc.abstractmethod
-    def inference_deltas(self) -> Deltas:
+    def inference_frame_offsets(self) -> FrameOffsets:
         """The frames every inference runner gives ``predict_action_chunk``: its inputs only.
 
         Usually a subset of the training windows: a model trained on future frames or

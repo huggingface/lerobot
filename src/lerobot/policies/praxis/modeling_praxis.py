@@ -806,7 +806,7 @@ class PraxisPolicy(PreTrainedPolicy):
         """Every chunk executes completely; it holds at most ``n_action_steps`` commands.
 
         The next call reads the cameras and the state observed after each executed command
-        (the config's ``inference_deltas``), so it is conditioned on them as in a call-per-tick
+        (the config's ``inference_frame_offsets``), so it is conditioned on them as in a call-per-tick
         rollout (see :meth:`predict_action_chunk`).
         """
         return ChunkPolicySpec(
@@ -1033,7 +1033,7 @@ class PraxisPolicy(PreTrainedPolicy):
         first latent is the window's uncompressed anchor frame, which gives one command instead of
         four), the later calls of the window 24, the full chunk; at most ``n_action_steps`` of
         them are returned, and executed. The cameras and the state hold the last frames,
-        ``(B, T, ...)``, oldest first and the current one last (the config's ``inference_deltas``):
+        ``(B, T, ...)``, oldest first and the current one last (the config's ``inference_frame_offsets``):
         the frames after the commands of the previous chunk are context, and the first call of an
         episode reads the current frame only.
 

@@ -24,8 +24,8 @@ from .policies import PreTrainedConfig
 from .rewards import RewardModelConfig
 from .sampling import EpisodeSampler, FrameSampler, Sample, SampleKey, TrainingSampler
 from .types import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     NormalizationMode,
     PipelineFeatureType,
     PolicyFeature,
@@ -62,7 +62,7 @@ from .video import (
 
 __all__ = [
     # Types
-    "Deltas",
+    "FrameOffsets",
     "FeatureType",
     "NormalizationMode",
     "PipelineFeatureType",

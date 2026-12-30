@@ -39,7 +39,7 @@ def resolve_delta_timestamps(*args, **kwargs):
     """Removed: datasets read a policy's training sampler directly."""
     raise TypeError(
         "resolve_delta_timestamps was removed: pass the policy's sampler to the dataset instead, "
-        "LeRobotDataset(repo_id, sampler=policy_cfg.training_sampler, rename_map=rename_map)."
+        "LeRobotDataset(repo_id, training_sampler=policy_cfg.training_sampler, rename_map=rename_map)."
     )
 
 
@@ -99,7 +99,7 @@ def make_dataset(cfg: "TrainPipelineConfig") -> LeRobotDataset | StreamingLeRobo
                 cfg.dataset.repo_id,
                 root=root,
                 episodes=episodes,
-                sampler=sampler,
+                training_sampler=sampler,
                 rename_map=cfg.rename_map,
                 image_transforms=image_transforms,
                 revision=cfg.dataset.revision,
@@ -117,7 +117,7 @@ def make_dataset(cfg: "TrainPipelineConfig") -> LeRobotDataset | StreamingLeRobo
                 cfg.dataset.repo_id,
                 root=root,
                 episodes=episodes,
-                sampler=sampler,
+                training_sampler=sampler,
                 rename_map=cfg.rename_map,
                 image_transforms=image_transforms,
                 revision=cfg.dataset.revision,
@@ -219,7 +219,7 @@ def make_train_eval_datasets(
         cfg.dataset.repo_id,
         root=cfg.dataset.root,
         episodes=train_episodes,
-        sampler=sampler,
+        training_sampler=sampler,
         rename_map=cfg.rename_map,
         image_transforms=train_image_transforms,
         depth_output_unit=cfg.dataset.depth_output_unit,
@@ -237,7 +237,7 @@ def make_train_eval_datasets(
         cfg.dataset.repo_id,
         root=cfg.dataset.root,
         episodes=eval_episodes,
-        sampler=sampler,
+        training_sampler=sampler,
         rename_map=cfg.rename_map,
         image_transforms=None,
         depth_output_unit=cfg.dataset.depth_output_unit,

@@ -11,14 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import pickle
+
 import pytest
 
-from lerobot.configs.types import Deltas, FeatureType
+from lerobot.configs.sampling import FrameSampler
+from lerobot.configs.types import FeatureType, FrameOffsets
 from lerobot.utils.constants import ACTION, OBS_ACTION, OBS_ENV_STATE, OBS_STATE, REWARD
 
 
 def test_deltas_route_each_key_to_its_offsets():
-    deltas = Deltas(
+    deltas = FrameOffsets(
         observation={FeatureType.VISUAL: range(-2, 1), FeatureType.ACTION: (-2, -1)},
         action=range(3),
         reward=[0],
@@ -33,19 +36,23 @@ def test_deltas_route_each_key_to_its_offsets():
 
 
 def test_windows_resolve_the_declared_features_and_reject_a_missing_key():
-    deltas = Deltas(observation={FeatureType.STATE: (-1, 0), FeatureType.ACTION: (-2, -1)}, action=range(2))
+    deltas = FrameOffsets(
+        observation={FeatureType.STATE: (-1, 0), FeatureType.ACTION: (-2, -1)}, action=range(2)
+    )
     features = {OBS_STATE: FeatureType.STATE, "observation.images.top": FeatureType.VISUAL, ACTION: None}
     assert deltas.windows(features) == {OBS_STATE: (-1, 0), ACTION: (0, 1), OBS_ACTION: (-2, -1)}
     with pytest.raises(ValueError, match="which no feature maps to"):
-        Deltas(observation={"observation.images.wrist": (-1, 0)}).windows(features)
+        FrameOffsets(observation={"observation.images.wrist": (-1, 0)}).windows(features)
 
 
 def test_an_observation_key_overrides_its_type():
-    deltas = Deltas(observation={FeatureType.VISUAL: [0, 1], "observation.images.top": range(-50, 1, 25)})
+    deltas = FrameOffsets(
+        observation={FeatureType.VISUAL: [0, 1], "observation.images.top": range(-50, 1, 25)}
+    )
     assert deltas.of("observation.images.top", FeatureType.VISUAL) == (-50, -25, 0)
     assert deltas.of("observation.images.wrist", FeatureType.VISUAL) == (0, 1)
     # Only the named camera gets a window when no type is declared.
-    single = Deltas(observation={"observation.images.top": [-1, 0]})
+    single = FrameOffsets(observation={"observation.images.top": [-1, 0]})
     assert single.of("observation.images.top", FeatureType.VISUAL) == (-1, 0)
     assert single.of("observation.images.wrist", FeatureType.VISUAL) is None
 
@@ -62,7 +69,7 @@ def test_an_observation_key_overrides_its_type():
 )
 def test_deltas_reject_invalid_declarations(kwargs):
     with pytest.raises(ValueError):
-        Deltas(**kwargs)
+        FrameOffsets(**kwargs)
 
 
 def test_configs_declaring_removed_delta_indices_fail_at_definition():
@@ -74,3 +81,38 @@ def test_configs_declaring_removed_delta_indices_fail_at_definition():
             @property
             def action_delta_indices(self) -> list[int]:
                 return [0]
+
+
+@pytest.mark.parametrize("count", [True, 1.5])
+def test_dropped_frames_require_integer_counts(count):
+    with pytest.raises(TypeError, match="integers"):
+        FrameSampler(drop_n_last_frames=count)
+
+
+def test_offsets_are_read_only_across_loader_workers():
+    offsets = FrameOffsets(observation={FeatureType.VISUAL: [-2, 0]})
+    restored = pickle.loads(pickle.dumps(offsets))  # nosec B301
+    assert restored == offsets
+    with pytest.raises(TypeError):
+        restored.observation[FeatureType.VISUAL] = (0,)
+
+
+def test_reward_migration_only_requires_training_sampler():
+    from lerobot.configs.rewards import RewardModelConfig
+
+    with pytest.raises(TypeError, match="training_sampler") as exc:
+
+        class LegacyReward(RewardModelConfig):
+            reward_delta_indices = (0,)
+
+    assert "inference_frame_offsets" not in str(exc.value)
+
+
+def test_sarm_requires_symmetric_windows_and_preserves_rewind_positions():
+    from lerobot.rewards.sarm.configuration_sarm import SARMConfig
+
+    with pytest.raises(ValueError, match="even n_obs_steps"):
+        SARMConfig(n_obs_steps=7)
+    config = SARMConfig(n_obs_steps=8)
+    assert len(config.frame_offsets) == config.num_frames
+    assert config.frame_offsets.count(-config.frame_gap) == 2

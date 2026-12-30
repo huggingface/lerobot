@@ -65,7 +65,7 @@ def main():
     #   - the previous action, the next one to execute and 14 future ones (offsets -1 to 14), all used
     #     to supervise the policy.
     # The dataset reads exactly these frames.
-    dataset = LeRobotDataset("lerobot/pusht", sampler=cfg.training_sampler)
+    dataset = LeRobotDataset("lerobot/pusht", training_sampler=cfg.training_sampler)
 
     # Then we create our optimizer and dataloader for offline training.
     optimizer = torch.optim.Adam(policy.parameters(), lr=1e-4)

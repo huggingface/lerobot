@@ -22,7 +22,7 @@ import pytest
 import torch
 
 from lerobot.configs.sampling import FrameSampler
-from lerobot.configs.types import Deltas, FeatureType
+from lerobot.configs.types import FeatureType, FrameOffsets
 from lerobot.inference import SyncInferenceEngine, commit_action, next_interpolated_action, policy_history
 from lerobot.lerobot_types import PolicyOutput
 from lerobot.policies import ExecutionMode
@@ -41,16 +41,16 @@ class WindowConfig(ACTConfig):
     def training_sampler(self) -> FrameSampler:
         window = (-4, -2, 0, 2)
         return FrameSampler(
-            Deltas(
+            FrameOffsets(
                 observation={FeatureType.STATE: window, FeatureType.ENV: window},
                 action=range(self.chunk_size),
             )
         )
 
     @property
-    def inference_deltas(self) -> Deltas:
+    def inference_frame_offsets(self) -> FrameOffsets:
         window = (-4, -2, 0)
-        return Deltas(observation={FeatureType.STATE: window, FeatureType.ENV: window})
+        return FrameOffsets(observation={FeatureType.STATE: window, FeatureType.ENV: window})
 
 
 def window_config(**kwargs) -> WindowConfig:
@@ -81,15 +81,15 @@ class RecordingPolicy(ConformingPolicy):
 @dataclass
 class WithCommands(WindowConfig):
     @property
-    def inference_deltas(self) -> Deltas:
-        observation = {**super().inference_deltas.observation, FeatureType.ACTION: (-2, -1)}
-        return Deltas(observation=observation)
+    def inference_frame_offsets(self) -> FrameOffsets:
+        observation = {**super().inference_frame_offsets.observation, FeatureType.ACTION: (-2, -1)}
+        return FrameOffsets(observation=observation)
 
 
-def test_inputs_are_the_offsets_of_the_inference_deltas():
+def test_inputs_are_the_offsets_of_the_inference_frame_offsets():
     config = WithCommands(**vars(tiny_config()))
-    assert config.inference_deltas.of(OBS_STATE, FeatureType.STATE) == (-4, -2, 0)
-    assert tiny_config().inference_deltas.of(OBS_STATE, FeatureType.STATE) is None  # the current frame
+    assert config.inference_frame_offsets.of(OBS_STATE, FeatureType.STATE) == (-4, -2, 0)
+    assert tiny_config().inference_frame_offsets.of(OBS_STATE, FeatureType.STATE) is None  # the current frame
     # The current frame comes with the observation: the history holds the offsets before it.
     assert policy_history(config) == {OBS_STATE: (-4, -2), OBS_ENV_STATE: (-4, -2), OBS_ACTION: (-2, -1)}
 
@@ -98,8 +98,8 @@ def test_a_window_reaching_the_past_must_include_the_current_frame():
     @dataclass
     class Broken(ACTConfig):
         @property
-        def inference_deltas(self) -> Deltas:
-            return Deltas(observation={FeatureType.STATE: (-2, -1)})
+        def inference_frame_offsets(self) -> FrameOffsets:
+            return FrameOffsets(observation={FeatureType.STATE: (-2, -1)})
 
     with pytest.raises(ValueError, match="current frame"):
         policy_history(Broken(**vars(tiny_config())))
@@ -109,8 +109,8 @@ def test_a_window_for_a_feature_the_policy_does_not_read_fails():
     @dataclass
     class Misnamed(ACTConfig):
         @property
-        def inference_deltas(self) -> Deltas:
-            return Deltas(observation={"observation.images.wrist": (-2, 0)})
+        def inference_frame_offsets(self) -> FrameOffsets:
+            return FrameOffsets(observation={"observation.images.wrist": (-2, 0)})
 
     with pytest.raises(ValueError, match="wrist"):
         policy_history(Misnamed(**vars(tiny_config())))
@@ -136,7 +136,7 @@ def test_chunk_batches_are_the_training_samples(tmp_path, empty_lerobot_dataset_
     dataset.save_episode()
     dataset.finalize()
     config = window_config()
-    loaded = LeRobotDataset(dataset.repo_id, root=dataset.root, sampler=config.training_sampler)
+    loaded = LeRobotDataset(dataset.repo_id, root=dataset.root, training_sampler=config.training_sampler)
 
     policy = RecordingPolicy(config)
     executor = SyncInferenceEngine(policy, Pipeline(), Pipeline())

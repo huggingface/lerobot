@@ -42,7 +42,7 @@ import numpy as np
 import torch
 
 from lerobot.configs.policies import PreTrainedConfig
-from lerobot.configs.types import Deltas
+from lerobot.configs.types import FrameOffsets
 from lerobot.policies import prepare_observation_for_inference
 from lerobot.utils.constants import OBS_ACTION
 
@@ -52,7 +52,7 @@ def policy_history(
 ) -> dict[str, tuple[int, ...]]:
     """The offsets before the current frame of every input a policy's chunk calls read.
 
-    Windows come from the config's ``inference_deltas`` (see :meth:`Deltas.windows`): an
+    Windows come from the config's ``inference_frame_offsets`` (see :meth:`FrameOffsets.windows`): an
     observation window ends at the current frame, which arrives with the observation, and
     past commands (``observation.action``) lie before it. A declared window with no past
     frame keeps its key: the policy still gets the feature with a time axis.
@@ -63,14 +63,18 @@ def policy_history(
             to key the history the way a recorder sees it.
 
     Raises:
-        ValueError: If the inference deltas declare targets, or windows a runner cannot serve.
+        ValueError: If the inference frame offsets declare targets, or windows a runner cannot serve.
     """
-    deltas = getattr(config, "inference_deltas", None) or Deltas()
-    if deltas.action is not None or deltas.reward is not None:
-        raise ValueError("Inference deltas declare inputs only: use observation ACTION for past commands.")
+    frame_offsets = getattr(config, "inference_frame_offsets", None) or FrameOffsets()
+    if frame_offsets.action is not None or frame_offsets.reward is not None:
+        raise ValueError(
+            "Inference frame offsets declare inputs only: use observation ACTION for past commands."
+        )
     features = getattr(config, "input_features", None) or {}
     history: dict[str, tuple[int, ...]] = {}
-    for key, offsets in deltas.windows({key: feature.type for key, feature in features.items()}).items():
+    for key, offsets in frame_offsets.windows(
+        {key: feature.type for key, feature in features.items()}
+    ).items():
         if list(offsets) != sorted(set(offsets)):
             raise ValueError(
                 f"The inference window of {key} must be distinct ascending offsets, got {offsets}."

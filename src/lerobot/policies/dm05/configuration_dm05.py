@@ -22,8 +22,8 @@ from typing import Any
 import torch
 
 from lerobot.configs import (
-    Deltas,
     FeatureType,
+    FrameOffsets,
     FrameSampler,
     NormalizationMode,
     PolicyFeature,
@@ -272,8 +272,10 @@ class DM05Config(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        return FrameSampler(Deltas(action=range(self.chunk_size)), drop_last=self.drop_n_last_frames)
+        return FrameSampler(
+            FrameOffsets(action=range(self.chunk_size)), drop_n_last_frames=self.drop_n_last_frames
+        )
 
     @property
-    def inference_deltas(self) -> Deltas:
-        return Deltas()
+    def inference_frame_offsets(self) -> FrameOffsets:
+        return FrameOffsets()
