@@ -44,7 +44,6 @@ from safetensors.torch import load_file as load_safetensors_file
 from torch import Tensor
 from torch.distributions import Beta
 
-from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.processor import decode_fast_actions
 from lerobot.utils.constants import ACTION
 from lerobot.utils.import_utils import (
@@ -55,6 +54,7 @@ from lerobot.utils.import_utils import (
 )
 
 from ..chunk import ChunkPolicySpec
+from ..pretrained import PreTrainedPolicy
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_molmoact2 import MolmoAct2Config
 from .utils_molmoact2 import (

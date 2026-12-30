@@ -391,10 +391,10 @@ class TDMPCPolicy(PreTrainedPolicy):
                 temporal_loss_coeffs
                 * F.mse_loss(z_preds[1:], z_targets, reduction="none").mean(dim=-1)
                 # `z_preds` depends on the current observation and the actions.
-                * ~batch[f"{OBS_STR}.state_is_pad"][0]
-                * ~batch["action_is_pad"]
+                * ~batch[f"pad.time.{OBS_STR}.state"][0]
+                * ~batch["pad.time.action"]
                 # `z_targets` depends on the next observation.
-                * ~batch[f"{OBS_STR}.state_is_pad"][1:]
+                * ~batch[f"pad.time.{OBS_STR}.state"][1:]
             )
             .sum(0)
             .mean()
@@ -405,10 +405,10 @@ class TDMPCPolicy(PreTrainedPolicy):
             (
                 temporal_loss_coeffs
                 * F.mse_loss(reward_preds, reward, reduction="none")
-                * ~batch["next.reward_is_pad"]
+                * ~batch["pad.time.next.reward"]
                 # `reward_preds` depends on the current observation and the actions.
-                * ~batch[f"{OBS_STR}.state_is_pad"][0]
-                * ~batch["action_is_pad"]
+                * ~batch[f"pad.time.{OBS_STR}.state"][0]
+                * ~batch["pad.time.action"]
             )
             .sum(0)
             .mean()
@@ -423,11 +423,11 @@ class TDMPCPolicy(PreTrainedPolicy):
                     reduction="none",
                 ).sum(0)  # sum over ensemble
                 # `q_preds_ensemble` depends on the first observation and the actions.
-                * ~batch[f"{OBS_STR}.state_is_pad"][0]
-                * ~batch["action_is_pad"]
+                * ~batch[f"pad.time.{OBS_STR}.state"][0]
+                * ~batch["pad.time.action"]
                 # q_targets depends on the reward and the next observations.
-                * ~batch["next.reward_is_pad"]
-                * ~batch[f"{OBS_STR}.state_is_pad"][1:]
+                * ~batch["pad.time.next.reward"]
+                * ~batch[f"pad.time.{OBS_STR}.state"][1:]
             )
             .sum(0)
             .mean()
@@ -445,8 +445,8 @@ class TDMPCPolicy(PreTrainedPolicy):
                 temporal_loss_coeffs
                 * raw_v_value_loss
                 # `v_targets` depends on the first observation and the actions, as does `v_preds`.
-                * ~batch[f"{OBS_STR}.state_is_pad"][0]
-                * ~batch["action_is_pad"]
+                * ~batch[f"pad.time.{OBS_STR}.state"][0]
+                * ~batch["pad.time.action"]
             )
             .sum(0)
             .mean()
@@ -481,8 +481,8 @@ class TDMPCPolicy(PreTrainedPolicy):
             * mse
             * temporal_loss_coeffs
             # `action_preds` depends on the first observation and the actions.
-            * ~batch[f"{OBS_STR}.state_is_pad"][0]
-            * ~batch["action_is_pad"]
+            * ~batch[f"pad.time.{OBS_STR}.state"][0]
+            * ~batch["pad.time.action"]
         ).mean()
 
         loss = (

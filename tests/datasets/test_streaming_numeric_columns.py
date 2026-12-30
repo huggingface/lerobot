@@ -56,7 +56,7 @@ def test_prepared_numeric_rows_are_independent(
     again = stream._make_episode_item(data, 0, 0, video_cache=None)
     assert torch.equal(again["action"][0] if window else again["action"], expected)
     if window:
-        assert again["action_is_pad"].tolist() == [True, False, False]
+        assert again["pad.time.action"].tolist() == [True, False, False]
 
 
 @pytest.mark.parametrize("dtype", ["bool", "int8", "uint16", "int64", "float16", "float32", "float64"])

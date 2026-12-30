@@ -21,7 +21,7 @@ in the codebase – including modules that are part of the *minimal* install –
 without triggering the ``lerobot.datasets`` package guard.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import numpy as np
@@ -43,6 +43,19 @@ def _validate_feature_names(features: dict[str, dict]) -> None:
     invalid_features = {name: ft for name, ft in features.items() if "/" in name}
     if invalid_features:
         raise ValueError(f"Feature names should not contain '/'. Found '/' in '{invalid_features}'.")
+
+
+def flatten_feature_names(names: Iterable[str] | dict[str, Any] | None) -> list[str] | None:
+    """Return a vector feature's dimension names in vector order, or ``None`` when it declares none.
+
+    Grouped metadata (``{"arm": ["shoulder", "elbow"], "hand": ["gripper"]}``) stores dimension names in
+    the values, not the group keys. Legacy name-to-index mappings keep their key order.
+    """
+    if names is None:
+        return None
+    if isinstance(names, dict) and all(isinstance(group, (list, tuple)) for group in names.values()):
+        return [name for group in names.values() for name in group]
+    return list(names)
 
 
 def hw_to_dataset_features(

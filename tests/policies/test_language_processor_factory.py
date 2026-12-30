@@ -20,7 +20,7 @@ from lerobot.transforms import ImageTransformsConfig
 
 
 def test_language_rollout_loads_checkpoint_processors_even_when_dataset_stats_are_present(monkeypatch):
-    saved = (SimpleNamespace(steps=[]), SimpleNamespace(steps=[]))
+    saved = (PolicyProcessorPipeline(steps=[]), PolicyProcessorPipeline(steps=[]))
     load = MagicMock(side_effect=saved)
     rebuild = MagicMock()
     # Patch the concrete class so monkeypatch can restore the classmethod at teardown.
@@ -302,7 +302,7 @@ def test_fresh_training_preserves_relative_action_links_and_batch_renaming(
 def test_policy_consent_reaches_both_loaded_processors(monkeypatch, consent, override):
     config = _act_config()
     config.trust_remote_code = consent
-    load = MagicMock(side_effect=[SimpleNamespace(steps=[]), SimpleNamespace(steps=[])])
+    load = MagicMock(side_effect=[DataProcessorPipeline(steps=[]), DataProcessorPipeline(steps=[])])
     monkeypatch.setattr(DataProcessorPipeline, "from_pretrained", load)
     kwargs = {} if override is None else {"trust_remote_code": override}
     factory.make_pre_post_processors(config, pretrained_path="user/checkpoint", **kwargs)

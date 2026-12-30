@@ -1214,7 +1214,7 @@ def test_groot_n1_7_pack_inputs_masks_padded_action_horizons():
         TransitionKey.ACTION: action.clone(),
         TransitionKey.COMPLEMENTARY_DATA: {
             "task": ["Move", "Place"],
-            "action_is_pad": action_is_pad,
+            "pad.time.action": action_is_pad,
         },
     }
 
@@ -2667,17 +2667,17 @@ def test_groot_n1_7_relative_action_stats_skip_padded_tail_chunks():
         {
             OBS_STATE: torch.tensor([10.0, 100.0]),
             ACTION: torch.tensor([[11.0, 101.0], [12.0, 102.0], [13.0, 103.0]]),
-            f"{ACTION}_is_pad": torch.tensor([False, False, False]),
+            f"pad.time.{ACTION}": torch.tensor([False, False, False]),
         },
         {
             OBS_STATE: torch.tensor([20.0, 200.0]),
             ACTION: torch.tensor([[18.0, 198.0], [16.0, 196.0], [14.0, 194.0]]),
-            f"{ACTION}_is_pad": torch.tensor([False, False, False]),
+            f"pad.time.{ACTION}": torch.tensor([False, False, False]),
         },
         {
             OBS_STATE: torch.tensor([0.0, 0.0]),
             ACTION: torch.tensor([[999.0, 999.0], [888.0, 888.0], [777.0, 777.0]]),
-            f"{ACTION}_is_pad": torch.tensor([False, False, True]),
+            f"pad.time.{ACTION}": torch.tensor([False, False, True]),
         },
     ]
 

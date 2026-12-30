@@ -256,6 +256,17 @@ def test_frame_index_survives_batch_transition_round_trip(frame_index: int | tor
     assert transition_to_batch(transition)["frame_index"] is frame_index
 
 
+def test_dataset_index_survives_batch_transition_round_trip() -> None:
+    batch = {OBS_STATE: torch.zeros(3, 7), "dataset_index": torch.tensor([0, 2, 1])}
+
+    transition = batch_to_transition(batch)
+
+    complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA)
+    assert isinstance(complementary_data, dict)
+    assert torch.equal(complementary_data["dataset_index"], batch["dataset_index"])
+    assert torch.equal(transition_to_batch(transition)["dataset_index"], batch["dataset_index"])
+
+
 def testtransition_to_batch_with_index_fields():
     """Test that transition_to_batch handles index and task_index fields correctly."""
 
