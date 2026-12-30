@@ -286,7 +286,7 @@ def test_inplace_erasing_matches_out_of_place_and_preserves_input(
 
 @pytest.mark.parametrize("replace", [False, True])
 def test_inplace_erasing_keeps_hook_outputs_separate(replace: bool) -> None:
-    erase = v2.RandomErasing(p=0.0, inplace=True)
+    erase = v2.RandomErasing(p=1.0, scale=(0.25, 0.25), ratio=(1.0, 1.0), inplace=True)
     retained = []
 
     def hook(module: torch.nn.Module, args: tuple, output: Tensor) -> Tensor | None:
@@ -296,9 +296,21 @@ def test_inplace_erasing_keeps_hook_outputs_separate(replace: bool) -> None:
     erase.register_forward_hook(hook)
     frames = torch.ones(2, 1, 3, 8, 8)
     result = PerSampleTransform(erase).transform(frames, {"seed": None})
-    assert torch.all(result == (2.0 if replace else 1.0))
+    assert torch.all(frames == 1.0)
+    assert (retained[0] == 0).any()
+    expected = torch.stack(retained) + int(replace)
     retained[0].zero_()
-    assert torch.all(result[0] == (2.0 if replace else 1.0))
+    assert torch.equal(result, expected)
+
+
+def test_inplace_erasing_preserves_gradients() -> None:
+    frames = torch.ones(2, 1, 3, 8, 8, requires_grad=True)
+    erase = PerSampleTransform(v2.RandomErasing(p=1.0, scale=(0.25, 0.25), ratio=(1.0, 1.0), inplace=True))
+    result = erase.transform(frames, {"seed": None})
+    result.sum().backward()
+    assert torch.all(frames == 1.0)
+    assert (result == 0).any()
+    torch.testing.assert_close(frames.grad, result.detach())
 
 
 def test_random_subset_apply_respects_weights():

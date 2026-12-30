@@ -1390,34 +1390,36 @@ class PerSampleTransform(BatchedTransform):
         # the caller's input, so it is handed that input's dtype rather than the [0, 1] working copy.
         uint8_input = params.get("uint8_input", False)
         seeds = [None] * frames.shape[0] if params["seed"] is None else params["seed"].tolist()
-        # In-place erasing can use one private batch as both scratch space and output.
-        # Hooks may retain or replace individual samples, so keep stacking in that case.
+        # Use one private batch for both scratch space and output. Autograd restricts
+        # in-place writes to unbound views, and hooks can retain or replace samples.
         erase = self.per_sample
-        if (
-            isinstance(erase, nn.Module)
+        inplace_erase = isinstance(erase, v2.RandomErasing) and erase.inplace and not uint8_input
+        # If a PyTorch version lacks any hook registry, keep the per-sample copies.
+        reuse_batch = (
+            inplace_erase
             and type(erase) is v2.RandomErasing
-            and erase.inplace
-            and not uint8_input
             and type(frames) is Tensor
             and not frames.requires_grad
-            and not erase._forward_hooks
-            and not erase._forward_pre_hooks
-            and not nn.modules.module._global_forward_hooks
-            and not nn.modules.module._global_forward_pre_hooks
-        ):
-            batch = frames.clone(memory_format=torch.contiguous_format)
-            for sample, seed in zip(batch.unbind(0), seeds, strict=True):
-                with nullcontext() if seed is None else _seeded_default_generators(seed, batch.device):
-                    erase(sample)
-            return batch
+            and not getattr(erase, "_forward_hooks", True)
+            and not getattr(erase, "_forward_pre_hooks", True)
+            and not getattr(nn.modules.module, "_global_forward_hooks", True)
+            and not getattr(nn.modules.module, "_global_forward_pre_hooks", True)
+        )
+        if reuse_batch:
+            frames = frames.clone(memory_format=torch.contiguous_format)
 
+        samples = frames.unbind(0)
         outputs = []
-        for sample, seed in zip(frames.unbind(0), seeds, strict=True):
+        for sample, seed in zip(samples, seeds, strict=True):
             if uint8_input:
                 sample = (sample * 255.0).round_().clamp_(0, 255).to(torch.uint8)
+            elif inplace_erase and not reuse_batch:
+                sample = sample.clone()
             with nullcontext() if seed is None else _seeded_default_generators(seed, frames.device):
                 out = self.per_sample(sample)
             outputs.append(out.to(frames.dtype) / 255.0 if uint8_input else out)
+        if reuse_batch and all(out is sample for out, sample in zip(outputs, samples, strict=True)):
+            return frames
         return torch.stack(outputs)
 
 
