@@ -148,7 +148,11 @@ def run_actor(
             while step < MAX_STEPS_PER_EPISODE and not shutdown_event.is_set():
                 try:
                     new_weights = parameters_queue.get_nowait()
-                    policy_actor.load_state_dict(new_weights)
+                    # SACAlgorithm.get_weights() returns {"policy": actor_state_dict, ...},
+                    # plus "discrete_critic" when the policy uses discrete actions.
+                    policy_actor.actor.load_state_dict(new_weights["policy"])
+                    if "discrete_critic" in new_weights and policy_actor.discrete_critic is not None:
+                        policy_actor.discrete_critic.load_state_dict(new_weights["discrete_critic"])
                     print("[ACTOR] Updated policy parameters from learner")
                 except Empty:  # No new updated parameters available from learner, waiting
                     pass
@@ -156,6 +160,7 @@ def run_actor(
                 # Get action from policy (returns full action: continuous + discrete)
                 policy_obs = make_policy_obs(obs, device=device)
                 action_tensor = policy_actor.select_action(policy_obs)
+                # RobotEnv.step indexes a 1-D action vector.
                 action = action_tensor.squeeze(0).cpu().numpy()
 
                 # Step environment
@@ -180,7 +185,7 @@ def run_actor(
                 # Store transition with intervention metadata
                 transition = {
                     "state": policy_obs,
-                    "action": action,
+                    "action": action_tensor.cpu(),  # ReplayBuffer.add expects (1, action_dim)
                     "reward": float(reward) if hasattr(reward, "item") else reward,
                     "next_state": policy_next_obs,
                     "done": done,
