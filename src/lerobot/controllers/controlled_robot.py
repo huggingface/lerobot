@@ -345,6 +345,9 @@ class ControlledRobot(Robot):
             self._lifecycle.release()
 
     def _connect(self, calibrate: bool) -> None:
+        # The lifecycle lock serializes sessions. Let stop() cancel even the wait for the driver.
+        if not self._session_open:
+            self._stop = threading.Event()
         with self.robot.control_lock:
             if self._session_open:
                 self._require_session()
@@ -356,8 +359,9 @@ class ControlledRobot(Robot):
                     f"The controller thread of the previous session of {self} is still inside a step. "
                     "Nothing it computes is published, but a new session cannot start before it returns."
                 )
+            if self._stop.is_set():
+                raise RuntimeError("Controller stopped during connection")
             self._thread = None
-            self._stop = threading.Event()
             self.robot._controller_owner = self
         try:
             self._start_session(calibrate)
@@ -424,7 +428,8 @@ class ControlledRobot(Robot):
 
     def _command_in_force(self) -> tuple[dict[str, float], float]:
         """The command values not yet timed out, and when the first of them will. Call with `control_lock` held."""
-        if self._command:
+        # A direct action can be in preparation even while the balance command is neutral.
+        if self._command or self._sending.locked():
             self._cameras_ready()
         now = self._clock()
         if expired := [key for key, expiry in self._command_expiry.items() if now >= expiry]:

@@ -1425,7 +1425,54 @@ def test_stale_camera_discards_pending_motion_but_keeps_balance(
         assert robot.send_action({"remote.lx": 0.4}) == {"remote.lx": 0.4}
 
 
+def test_camera_gap_cancels_direct_action_during_preparation(clocked: Any) -> None:
+    robot = clocked(JoystickController())
+    driver = robot.robot
+    camera = SimpleNamespace(is_connected=True, has_fresh_frame=True)
+    prepare = driver.prepare_direct_action
+
+    def slow_prepare(action: RobotAction) -> Callable[[], RobotAction]:
+        camera.has_fresh_frame = False
+        # The first tick may already be in flight. The second must observe the outage.
+        assert driver.wait_for("targets", 2) == NEUTRAL_LEGS
+        camera.has_fresh_frame = True
+        return prepare(action)
+
+    with (
+        patch.object(driver, "cameras", {"view": camera}, create=True),
+        patch.object(driver, "prepare_direct_action", slow_prepare),
+        pytest.raises(RuntimeError, match="Send a new action"),
+    ):
+        robot.send_action({"elbow.q": 0.3})
+
+    assert "direct" not in driver.kinds()
+
+
 class TestLifecycle:
+    def test_stop_cancels_connection_waiting_for_driver(self, driver: FakeDriver) -> None:
+        robot = ControlledRobot(driver, JoystickController())
+        waiting = threading.Event()
+        lock = driver.control_lock
+
+        def control_lock(_: FakeDriver) -> threading.RLock:
+            waiting.set()
+            return lock
+
+        try:
+            with (
+                patch.object(FakeDriver, "control_lock", property(control_lock)),
+                ThreadPoolExecutor(1) as pool,
+            ):
+                with lock:
+                    startup = pool.submit(robot.connect)
+                    assert waiting.wait(WAIT_S)
+                    robot.stop()
+                with pytest.raises(RuntimeError, match="stopped"):
+                    startup.result(timeout=WAIT_S)
+            assert driver.connects == 0
+        finally:
+            robot.disconnect()
+
     def test_only_the_wrapper_opening_the_driver_can_authorize_it(self, driver: FakeDriver) -> None:
         driver.config.controller = "joystick"
         invalid = JoystickController()
