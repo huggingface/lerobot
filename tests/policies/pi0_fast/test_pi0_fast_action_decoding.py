@@ -28,11 +28,15 @@ pytest.importorskip("scipy")
 
 from huggingface_hub.errors import LocalEntryNotFoundError  # noqa: E402
 
-from lerobot.policies.pi0_fast import modeling_pi0_fast, processor_pi0_fast  # noqa: E402
+from lerobot.policies.pi0_fast import processor_pi0_fast  # noqa: E402
 from lerobot.policies.pi0_fast.configuration_pi0_fast import PI0FastConfig  # noqa: E402
 from lerobot.policies.pi0_fast.modeling_pi0_fast import PI0FastPolicy  # noqa: E402
-from lerobot.processor import fast_ids_to_paligemma_ids, paligemma_ids_to_fast_ids  # noqa: E402
-from lerobot.processor.tokenizer_processor import ACTION_TOKENIZER_DIR  # noqa: E402
+from lerobot.processor import (  # noqa: E402  # noqa: E402
+    ACTION_TOKENIZER_DIR,
+    fast_ids_to_paligemma_ids,
+    paligemma_ids_to_fast_ids,
+    tokenizer_processor,
+)
 
 # PaliGemma's vocabulary, including location and segmentation tokens.
 PALIGEMMA_VOCAB_SIZE = 257152
@@ -62,10 +66,11 @@ def test_detokenize_actions_decodes_full_chunks_in_relaxed_mode(monkeypatch: pyt
     monkeypatch.setattr(processor_pi0_fast, "decode_fast_actions", decode)
     code_id = PALIGEMMA_VOCAB_SIZE - 1 - 128 - fast_id
     vocabulary = {1: "Action", 2: ":", 3: "|", code_id: "code"}
-    policy = SimpleNamespace(
-        config=SimpleNamespace(validate_action_token_prefix=True, fast_skip_tokens=128),
+    tokenizer = SimpleNamespace(
+        fast_skip_tokens=128,
         action_tokenizer=object(),
-        _paligemma_tokenizer=SimpleNamespace(
+        paligemma_tokenizer=SimpleNamespace(
+            bos_token_id=0,
             vocab_size=PALIGEMMA_VOCAB_SIZE,
             encode=lambda text, **kwargs: [1, 2],
             convert_ids_to_tokens=lambda ids: [vocabulary[token] for token in ids],
@@ -75,12 +80,15 @@ def test_detokenize_actions_decodes_full_chunks_in_relaxed_mode(monkeypatch: pyt
 
     # Wrapper tokens and everything after the "|" end marker are stripped before decoding.
     generated = torch.tensor([[1, 2, 1, 2, code_id, 3, code_id]])
-    actions = PI0FastPolicy.detokenize_actions(policy, generated, horizon, action_dim)
+    decoder = processor_pi0_fast.PI0FastActionDecoder(tokenizer, validate_prefix=True)
+    actions = decoder.decode(generated, horizon, action_dim)
 
     decode.assert_called_once_with(
-        policy.action_tokenizer, [[fast_id]], action_dim, time_horizon=horizon, relaxed=True
+        tokenizer.action_tokenizer, [[fast_id]], action_dim, time_horizon=horizon, relaxed=True
     )
     torch.testing.assert_close(actions, torch.ones(1, horizon, action_dim))
+    with pytest.raises(ValueError, match="Action:"):
+        decoder.decode(generated[:, 4:], horizon, action_dim)
 
 
 def _write_checkpoint(root: Path, action_tokenizer_name: str, *, with_tokenizer: bool) -> Path:
@@ -148,7 +156,9 @@ def test_policy_decodes_with_the_tokenizer_of_its_pretrained_path(
         loaded.append(name)
         raise RuntimeError("stop after choosing the tokenizer")
 
-    monkeypatch.setattr(modeling_pi0_fast, "AutoProcessor", SimpleNamespace(from_pretrained=from_pretrained))
+    monkeypatch.setattr(
+        tokenizer_processor, "AutoProcessor", SimpleNamespace(from_pretrained=from_pretrained)
+    )
     # Set by every load path: from_pretrained, sharded-checkpoint resume and PEFT adapters.
     config = PI0FastConfig(action_tokenizer_name=configured_name, pretrained_path=checkpoint)
 
@@ -193,7 +203,9 @@ def test_from_pretrained_with_a_config_decodes_with_the_saved_tokenizer(
         loaded.append(name)
         raise RuntimeError("stop after choosing the tokenizer")
 
-    monkeypatch.setattr(modeling_pi0_fast, "AutoProcessor", SimpleNamespace(from_pretrained=from_pretrained))
+    monkeypatch.setattr(
+        tokenizer_processor, "AutoProcessor", SimpleNamespace(from_pretrained=from_pretrained)
+    )
     # A config built in code has no pretrained_path; from_pretrained fills it in from the checkpoint.
     config = PI0FastConfig(action_tokenizer_name=SAVED_NAME)
 

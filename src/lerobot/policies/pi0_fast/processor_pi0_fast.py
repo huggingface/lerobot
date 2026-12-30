@@ -153,13 +153,7 @@ def make_pi0_fast_pre_post_processors(
             padding_side="right",
             padding="max_length",
         ),
-        ActionTokenizerProcessorStep(
-            action_tokenizer_name=config.action_tokenizer_name,
-            trust_remote_code=config.trust_remote_code,
-            max_action_tokens=config.max_action_tokens,
-            fast_skip_tokens=config.fast_skip_tokens,
-            paligemma_tokenizer_name=config.text_tokenizer_name,
-        ),
+        _make_action_tokenizer(config, config.action_tokenizer_name),
         steps.to_device,
     ]
 
@@ -172,46 +166,80 @@ def make_pi0_fast_pre_post_processors(
     return make_policy_processor_pipelines(input_steps=input_steps, output_steps=output_steps)
 
 
-def decode_pi0_fast_actions(
-    tokens: torch.Tensor,
-    text_tokenizer: Any,
-    action_tokenizer: Any,
-    *,
-    action_horizon: int,
-    action_dim: int,
-    fast_skip_tokens: int,
-    validate_prefix: bool,
-) -> torch.Tensor:
-    """Decode generated PaliGemma IDs into a full action chunk on the input device."""
-    single = tokens.ndim == 1
-    rows = tokens.unsqueeze(0) if single else tokens
-    prefix = text_tokenizer.encode("Action: ", add_special_tokens=False)
-    end = text_tokenizer.convert_tokens_to_ids("|")
-    vocab_size = text_tokenizer.vocab_size
-
-    # FAST runs on the CPU. Transfer the batch once and keep the IDs there until after the inverse DCT.
-    sequences = []
-    for row in rows.tolist():
-        if validate_prefix and text_tokenizer.convert_ids_to_tokens(row[:2]) != ["Action", ":"]:
-            raise ValueError("Expected generated action tokens to start with 'Action:'.")
-        if end in row:
-            row = row[: row.index(end)]
-        # A model can repeat the prefix inside a sequence.
-        ids = []
-        i = 0
-        while i < len(row):
-            if prefix and row[i : i + len(prefix)] == prefix:
-                i += len(prefix)
-            else:
-                ids.append(paligemma_ids_to_fast_ids(row[i], vocab_size, fast_skip_tokens))
-                i += 1
-        sequences.append(ids)
-
-    decoded = decode_fast_actions(
-        action_tokenizer, sequences, action_dim, time_horizon=action_horizon, relaxed=True
+def _make_action_tokenizer(config: PI0FastConfig, name: str) -> ActionTokenizerProcessorStep:
+    return ActionTokenizerProcessorStep(
+        action_tokenizer_name=name,
+        trust_remote_code=config.trust_remote_code,
+        max_action_tokens=config.max_action_tokens,
+        fast_skip_tokens=config.fast_skip_tokens,
+        paligemma_tokenizer_name=config.text_tokenizer_name,
     )
-    actions = torch.as_tensor(decoded, dtype=torch.float32, device=tokens.device)
-    return actions[0] if single else actions
+
+
+class PI0FastActionDecoder:
+    """Convert generated PaliGemma IDs to normalized action chunks without policy weights."""
+
+    def __init__(self, tokenizer: ActionTokenizerProcessorStep, *, validate_prefix: bool) -> None:
+        self.text_tokenizer = tokenizer.paligemma_tokenizer
+        self.action_tokenizer = tokenizer.action_tokenizer
+        self.fast_skip_tokens = tokenizer.fast_skip_tokens
+        self.validate_prefix = validate_prefix
+        self.bos_token_id = self.text_tokenizer.bos_token_id
+        self.end_token_id = self.text_tokenizer.convert_tokens_to_ids("|")
+        self.prefix = self.text_tokenizer.encode("Action: ", add_special_tokens=False)
+
+    @classmethod
+    def from_config(cls, config: PI0FastConfig) -> "PI0FastActionDecoder":
+        """Use the tokenizer saved with the checkpoint unless the user selected another one."""
+        name = config.action_tokenizer_name
+        if config.pretrained_path is not None:
+            name = (
+                find_saved_action_tokenizer(config.pretrained_path, name, revision=config.pretrained_revision)
+                or name
+            )
+        try:
+            tokenizer = _make_action_tokenizer(config, name)
+        except (OSError, ValueError, RuntimeError) as error:
+            hint = (
+                ""
+                if config.trust_remote_code
+                else (" If the tokenizer needs custom code, review it before setting trust_remote_code=True.")
+            )
+            raise RuntimeError(f"Failed to load required tokenizers for π0-FAST.{hint}") from error
+        return cls(tokenizer, validate_prefix=config.validate_action_token_prefix)
+
+    def decode(self, tokens: torch.Tensor, action_horizon: int, action_dim: int) -> torch.Tensor:
+        """Decode one sequence or a batch on the input device using the full training horizon."""
+        single = tokens.ndim == 1
+        rows = tokens.unsqueeze(0) if single else tokens
+
+        # FAST runs on the CPU. Transfer the batch once and keep the IDs there until after the inverse DCT.
+        sequences = []
+        for row in rows.tolist():
+            if self.validate_prefix and self.text_tokenizer.convert_ids_to_tokens(row[:2]) != ["Action", ":"]:
+                raise ValueError("Expected generated action tokens to start with 'Action:'.")
+            if self.end_token_id in row:
+                row = row[: row.index(self.end_token_id)]
+            # A model can repeat the prefix inside a sequence.
+            ids = []
+            i = 0
+            while i < len(row):
+                if self.prefix and row[i : i + len(self.prefix)] == self.prefix:
+                    i += len(self.prefix)
+                else:
+                    ids.append(
+                        paligemma_ids_to_fast_ids(
+                            row[i], self.text_tokenizer.vocab_size, self.fast_skip_tokens
+                        )
+                    )
+                    i += 1
+            sequences.append(ids)
+
+        decoded = decode_fast_actions(
+            self.action_tokenizer, sequences, action_dim, time_horizon=action_horizon, relaxed=True
+        )
+        actions = torch.as_tensor(decoded, dtype=torch.float32, device=tokens.device)
+        return actions[0] if single else actions
 
 
 def find_saved_action_tokenizer(

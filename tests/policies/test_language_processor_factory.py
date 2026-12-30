@@ -388,11 +388,12 @@ def test_pi0_fast_pins_model_and_processor_tokenizers(monkeypatch, tmp_path, rev
 
     action_loader = MagicMock()
     text_loader = MagicMock()
-    monkeypatch.setattr(modeling, "AutoProcessor", SimpleNamespace(from_pretrained=action_loader))
-    monkeypatch.setattr(modeling, "AutoTokenizer", SimpleNamespace(from_pretrained=text_loader))
-    monkeypatch.setattr(tokenizer_processor, "AutoProcessor", modeling.AutoProcessor)
-    monkeypatch.setattr(tokenizer_processor, "AutoTokenizer", modeling.AutoTokenizer)
-    monkeypatch.setattr(modeling, "PI0FastPytorch", MagicMock(side_effect=RuntimeError("stop before core")))
+    text_loader.return_value.bos_token_id = 17
+    text_loader.return_value.convert_tokens_to_ids.return_value = 31
+    monkeypatch.setattr(tokenizer_processor, "AutoProcessor", SimpleNamespace(from_pretrained=action_loader))
+    monkeypatch.setattr(tokenizer_processor, "AutoTokenizer", SimpleNamespace(from_pretrained=text_loader))
+    core = MagicMock(side_effect=RuntimeError("stop before core"))
+    monkeypatch.setattr(modeling, "PI0FastPytorch", core)
     config = factory.make_policy_config(
         "pi0_fast",
         device="cpu",
@@ -404,6 +405,8 @@ def test_pi0_fast_pins_model_and_processor_tokenizers(monkeypatch, tmp_path, rev
     config = type(config).from_pretrained(tmp_path, trust_remote_code=True)
     with pytest.raises(RuntimeError, match="stop before core"):
         modeling.PI0FastPolicy(config)
+    assert core.call_args.kwargs["bos_token_id"] == 17
+    assert core.call_args.kwargs["end_token_id"] == 31
     factory.make_pre_post_processors(config)
     assert action_loader.call_count == 2
     assert text_loader.call_count == 3
