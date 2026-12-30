@@ -34,6 +34,7 @@ from lerobot.policies import (
     has_peft_adapter_config,
     make_pre_post_processors,
 )
+from lerobot.policies.runtime import prepare_policy_runtime
 from lerobot.processor import RenderRuntimeMessagesStep
 from lerobot.utils.import_utils import _peft_available, require_package
 
@@ -139,6 +140,8 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
         policy_cfg = replace(policy_cfg, **overrides)
     policy_cfg.pretrained_path = path
     policy_cfg.device = cfg.model.device
+    policy_cfg.runtime = cfg.model.runtime
+    policy_cfg.runtime_kwargs = dict(cfg.model.runtime_kwargs)
     if cfg.model.tf32 is not None:
         torch.backends.cuda.matmul.allow_tf32 = cfg.model.tf32
         torch.backends.cudnn.allow_tf32 = cfg.model.tf32
@@ -159,6 +162,7 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
     else:
         policy = policy_class.from_pretrained(path, config=policy_cfg)
     policy.to(cfg.model.device).eval()
+    policy = cast(PreTrainedPolicy, prepare_policy_runtime(policy, policy_cfg, mode="inference"))
     preprocessor, postprocessor = make_pre_post_processors(
         policy_cfg=policy_cfg,
         pretrained_path=path,

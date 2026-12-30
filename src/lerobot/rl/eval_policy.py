@@ -61,6 +61,11 @@ def main(cfg: TrainRLServerPipelineConfig):
     dataset = LeRobotDataset(repo_id=dataset_cfg.repo_id)
     dataset_meta = dataset.meta
 
+    if getattr(cfg.policy, "runtime", None):
+        raise ValueError(
+            "This script replaces the built policy with one loaded again from the checkpoint; "
+            "--policy.runtime is not supported here."
+        )
     policy = make_policy(
         cfg=cfg.policy,
         # env_cfg=cfg.env,

@@ -55,6 +55,7 @@ from lerobot.policies import (
     make_pre_post_processors,
     validate_trained_rtc_horizon,
 )
+from lerobot.policies.runtime import prepare_policy_runtime
 from lerobot.processor import (
     PolicyProcessorPipeline,
     RenderRuntimeMessagesStep,
@@ -546,6 +547,14 @@ def build_rollout_context(
     policy = policy.to(cfg.device)
     policy.eval()
     logger.info("Policy loaded: type=%s, device=%s", policy_config.type, cfg.device)
+
+    if getattr(policy_config, "runtime", None):
+        if cfg.use_torch_compile:
+            raise ValueError(
+                f"--use_torch_compile and --policy.runtime={policy_config.runtime!r} both replace how the "
+                "policy computes its chunks; choose one."
+            )
+        policy = prepare_policy_runtime(policy, policy_config, mode="inference")
 
     torch_compile_active = cfg.use_torch_compile
     if cfg.use_torch_compile and policy.type not in ("pi0", "pi05"):

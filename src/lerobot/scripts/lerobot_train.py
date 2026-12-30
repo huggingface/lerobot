@@ -620,6 +620,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             rename_map=cfg.rename_map,
             defer_weight_load=defer_weight_load,
             pretrained_path=resume_pretrained_dir,
+            runtime_mode="training",
         )
 
     peft_model = None

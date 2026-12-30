@@ -27,8 +27,13 @@ from .constants import CHECKPOINTS_DIR
 T = TypeVar("T", bound="HubMixin")
 
 
+# Choices only the caller makes, never a checkpoint: the policy runtime and its options.
+CALLER_ONLY_KEYS = ("runtime", "runtime_kwargs")
+
+
 def sanitize_checkpoint_consent(config: Any, *, remove: bool = False) -> bool:
-    """Clear serialized code consent recursively; callers apply their overrides afterwards."""
+    """Clear serialized code consent and caller-only choices recursively; callers apply their overrides
+    afterwards."""
     modified = False
     values: Iterable[Any]
     if isinstance(config, dict):
@@ -38,6 +43,10 @@ def sanitize_checkpoint_consent(config: Any, *, remove: bool = False) -> bool:
             else:
                 config["trust_remote_code"] = False
             modified = True
+        for key in CALLER_ONLY_KEYS:
+            if key in config:
+                config.pop(key)
+                modified = True
         values = config.values()
     elif isinstance(config, list):
         values = config

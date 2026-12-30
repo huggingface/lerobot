@@ -321,6 +321,7 @@ def add_actor_information_and_train(
     policy = make_policy(
         cfg=cfg.policy,
         env_cfg=cfg.env,
+        runtime_mode="training",
     )
 
     assert isinstance(policy, nn.Module)

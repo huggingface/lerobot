@@ -49,6 +49,7 @@ from lerobot.utils.feature_utils import dataset_to_policy_features, flatten_feat
 from lerobot.utils.import_utils import _peft_available, require_package
 
 from .pretrained import PreTrainedPolicy
+from .runtime import RuntimeMode, prepare_policy_runtime
 from .utils import validate_visual_features_consistency
 
 if TYPE_CHECKING or _peft_available:
@@ -267,6 +268,7 @@ def make_policy(
     rename_map: dict[str, str] | None = None,
     defer_weight_load: bool = False,
     pretrained_path: str | Path | None = None,
+    runtime_mode: RuntimeMode = "inference",
 ) -> PreTrainedPolicy:
     """
     Instantiate a policy model.
@@ -294,9 +296,12 @@ def make_policy(
         pretrained_path (str | Path | None): Load the weights (or PEFT adapter) from here instead
             of `cfg.pretrained_path`, which keeps naming the model the policy was fine-tuned from
             once the policy is built. Used when resuming from a checkpoint.
+        runtime_mode (str): What the policy is built for, "inference" or "training", passed to the
+            runtime `cfg.runtime` selects (see `lerobot.policies.runtime`). Without one it is unused.
 
     Returns:
-        PreTrainedPolicy: An instantiated and device-placed policy model.
+        PreTrainedPolicy: An instantiated and device-placed policy model, as the selected runtime
+            prepared it when `cfg.runtime` is set.
 
     Raises:
         ValueError: If both or neither of `ds_meta` and `env_cfg` are provided.
@@ -465,6 +470,14 @@ def make_policy(
     if not rename_map:
         validate_visual_features_consistency(cfg, features)
         # TODO: (jadechoghari) - add a check_state(cfg, features) and check_action(cfg, features)
+
+    if getattr(cfg, "runtime", None):
+        if defer_weight_load:
+            raise ValueError(
+                f"--policy.runtime={cfg.runtime!r} prepares a policy whose weights are loaded; "
+                "it cannot be combined with a deferred (distributed checkpoint) weight load."
+            )
+        policy = prepare_policy_runtime(policy, cfg, mode=runtime_mode)
 
     return policy
 

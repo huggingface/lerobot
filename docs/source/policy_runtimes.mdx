@@ -1,0 +1,251 @@
+# Policy runtimes
+
+A policy runtime is an installed inference engine that computes a policy's action chunks in place of its PyTorch forward pass. You select one with a flag, and the rest of LeRobot works as before:
+
+```bash
+lerobot-eval --policy.path=lerobot/pi05-libero --policy.runtime=flashrt --env.type=libero --env.task=libero_object
+```
+
+| Stays the same                                                         | Computed by the runtime |
+| ---------------------------------------------------------------------- | ----------------------- |
+| checkpoint, config, pre- and postprocessors                            | `predict_action_chunk`  |
+| `select_action` and its action queue, `reset`                          |                         |
+| `lerobot-eval`, `lerobot-rollout`, `lerobot-policy-server`, your robot |                         |
+
+Runtimes are separate packages. LeRobot finds the ones installed in your environment and does not depend on any of them.
+
+## Available runtimes
+
+| Runtime                                                 | Policies                                                               | Hardware                                                                       | Install                             |
+| ------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------- |
+| [`flashrt`](https://github.com/flashrt-project/FlashRT) | π0.5, GR00T N1.7, π0, π0-FAST, X-VLA, VLA-JEPA, LaWAM, MolmoAct2, DM05 | NVIDIA RTX 50 and 40 series, L40S, L4, H100, H200, A100, A800, Jetson AGX Thor | `pip install "flash-rt[hub,build]"` |
+
+Supported devices vary by policy. See the [policy and hardware matrix](https://github.com/flashrt-project/FlashRT/blob/main/docs/lerobot_runtime.md#policies-and-hardware) for the supported combinations.
+
+To see what is installed in your environment:
+
+```bash
+python -c "from lerobot.policies.runtime import available_runtimes; print(sorted(available_runtimes()))"
+```
+
+Have you written one? [Add it to this table](#writing-a-runtime).
+
+## Quick start
+
+This runs one [LIBERO](./libero) episode with [π0.5](./pi05) on FlashRT.
+
+1. From the root of your LeRobot checkout, in the environment you use for LeRobot, install FlashRT and the extras this example needs:
+
+   ```bash
+   pip install -e ".[pi,libero]" "flash-rt[hub,build]"
+   ```
+
+   On a Jetson AGX Thor, use `"flash-rt[hub,build,thor-fa4]"`. It adds FlashAttention-4.
+
+2. π0.5 uses the [PaliGemma tokenizer](https://huggingface.co/google/paligemma-3b-pt-224). Accept its license on the Hub and log in:
+
+   ```bash
+   hf auth login
+   ```
+
+3. Run the episode (on a headless machine, `export MUJOCO_GL=egl` first):
+
+   ```bash
+   lerobot-eval \
+     --policy.path=lerobot/pi05-libero \
+     --policy.runtime=flashrt \
+     --env.type=libero --env.task=libero_object --env.task_ids='[0]' \
+     --eval.n_episodes=1 --eval.batch_size=1
+   ```
+
+The log shows `Preparing the pi05 policy with runtime 'flashrt' for inference`. Leave out `--policy.runtime` to run the same episode with LeRobot's own implementation.
+
+## Using a runtime
+
+### Evaluation
+
+`--policy.runtime` selects the runtime and `--policy.runtime_kwargs` passes its options as JSON:
+
+```bash
+lerobot-eval \
+  --policy.path=lerobot/pi05-libero \
+  --policy.runtime=flashrt \
+  --policy.runtime_kwargs='{"precision": "fused"}' \
+  --env.type=libero --env.task=libero_object
+```
+
+In a YAML config both are fields of `policy`:
+
+```yaml
+policy:
+  path: lerobot/pi05-libero
+  runtime: flashrt
+  runtime_kwargs:
+    precision: fused
+```
+
+### On a robot
+
+Add the same flags to a [`lerobot-rollout`](./inference) command that works. [Real-time chunking](./rtc) (`--inference.type=rtc`) runs through the runtime too, for the policies that support it.
+
+```bash
+lerobot-rollout \
+  --strategy.type=base \
+  --policy.path=${HF_USER}/my_policy \
+  --policy.runtime=flashrt \
+  --robot.type=so100_follower \
+  --robot.port=/dev/ttyACM0 \
+  --robot.cameras="{ front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}}" \
+  --task="Put lego brick into the box"
+```
+
+A runtime takes the place of `--use_torch_compile`, so use one or the other.
+
+### With a policy server
+
+For [remote inference](./remote_inference), install the runtime on the server and select it there. The robot client needs no change.
+
+```bash
+lerobot-policy-server --config_path=server.yaml \
+  --model.runtime=flashrt \
+  --model.runtime_kwargs='{"precision": "fused"}'
+```
+
+### In Python
+
+```python
+from lerobot.policies.pi05.modeling_pi05 import PI05Policy
+from lerobot.policies.runtime import load_runtime
+
+policy = PI05Policy.from_pretrained("lerobot/pi05-libero").to("cuda").eval()
+policy = load_runtime("flashrt").prepare(policy, mode="inference", precision="fused")
+
+action = policy.select_action(batch)  # as before
+```
+
+`make_policy` does this for you when the policy config has a `runtime`.
+
+### Where the setting lives
+
+The runtime is a choice you make when you deploy. It is not saved with a checkpoint, and a `runtime` in a downloaded `config.json` is ignored, so the engine is always the one you name on the command line or in your code.
+
+Runtimes are for inference: `lerobot-eval`, `lerobot-rollout` and `lerobot-policy-server`. `lerobot-train` passes `mode="training"`, for runtimes that support it. The RL actor, `rl/eval_policy.py` and training jobs on HF Jobs do not take one.
+
+## FlashRT
+
+[FlashRT](https://github.com/flashrt-project/FlashRT) runs policies on GPU kernels written for each model and device. The [FlashRT guide for LeRobot](https://github.com/flashrt-project/FlashRT/blob/main/docs/lerobot_runtime.md) covers every option; this section is the overview.
+
+### Supported policies and speed
+
+One call of `predict_action_chunk` at batch 1: LeRobot in eager mode → FlashRT. Cameras is the number of images in the call and Actions the length of the predicted chunk (`chunk_size`); both change the latency.
+
+| Policy                   | Device          | Cameras | Actions | LeRobot → FlashRT | Precision   |
+| ------------------------ | --------------- | ------: | ------: | ----------------- | ----------- |
+| [GR00T N1.7](./groot)    | RTX 5090        |       2 |      16 | 59.8 → **3.5 ms** | `fused`     |
+|                          | Jetson AGX Thor |       2 |      16 | 155 → **25 ms**   | `nvfp4`     |
+|                          | L4              |       2 |      16 | 152 → **42 ms**   | `fp8`       |
+| [π0.5](./pi05)           | RTX 5090        |       2 |      10 | 96 → **4.4 ms**   | `fused`     |
+|                          | RTX 5090        |       2 |      50 | 99.9 → **5.8 ms** | `fused`     |
+|                          | RTX 5090        |       3 |      10 | 99 → **10.1 ms**  | `nvfp4`     |
+|                          | RTX 5090        |       3 |      50 | 101 → **13.4 ms** | `nvfp4`     |
+|                          | Jetson AGX Thor |       2 |      10 | 276 → **25 ms**   | `nvfp4`     |
+|                          | Jetson AGX Thor |       2 |      50 | 249 → **22 ms**   | `nvfp4`     |
+|                          | Jetson AGX Thor |       3 |      10 | 248 → **30 ms**   | `nvfp4`     |
+|                          | Jetson AGX Thor |       3 |      50 | 252 → **31 ms**   | `nvfp4`     |
+|                          | L4              |       2 |      50 | 275 → **75 ms**   | `fp8`       |
+|                          | H200            |       2 |      50 | 166 → **16.4 ms** | `bf16`      |
+|                          | A800            |       2 |      50 | 239 → **37 ms**   | `bf16`      |
+| [π0](./pi0)              | RTX 5090        |       2 |      50 | 127 → **24.4 ms** | `fp8`       |
+| [π0-FAST](./pi0fast)     | RTX 5090        |       2 |      10 | 238 → **119 ms**  | `bf16`      |
+| [X-VLA](./xvla)          | RTX 5090        |       2 |      30 | 121 → **13.9 ms** | `nvfp4`     |
+| [DM05](./dm05)           | RTX 5090        |       2 |      10 | 350 → **40.1 ms** | `fp8`       |
+| [VLA-JEPA](./vla_jepa)   | RTX 5090        |       2 |       7 | 36 → **8.0 ms**   | `fp8`       |
+| [LaWAM](./lawam)         | RTX 5090        |       2 |       8 | 80 → **11.2 ms**  | `w8a16`     |
+| [MolmoAct2](./molmoact2) | RTX 5090        |       2 |      10 | 122 → **27.1 ms** | `nvfp4_fp8` |
+
+With `torch.compile` on the RTX 5090 and two cameras, LeRobot takes 47.3 ms for GR00T N1.7, 36.3 ms for π0.5 (50 actions) and 43 ms for π0.
+
+In closed loop, `lerobot/pi05-libero` (two cameras, chunks of 50 actions) succeeds in 96.4 % of 1,200 LIBERO episodes with LeRobot, 96.5 % with FlashRT in `fp8` and 96.1 % in `fused`.
+
+### Precision
+
+Each policy has a default precision for each device. `--policy.runtime_kwargs='{"precision": "..."}'` chooses another:
+
+| Precision            | Use it for                                                                              |
+| -------------------- | --------------------------------------------------------------------------------------- |
+| `fused`              | the lowest latency: π0.5 and GR00T N1.7 with two cameras, on RTX 50 series and RTX 4090 |
+| `nvfp4`, `nvfp4_fp8` | speed on RTX 50 series and Jetson AGX Thor                                              |
+| `fp8`, `w8a16`       | a fast default, very close to LeRobot's actions                                         |
+| `bf16`, `fp16`       | the actions closest to LeRobot's                                                        |
+
+### Fine-tuned checkpoints
+
+A checkpoint from `lerobot-train` runs as it is, with its own cameras, chunk size and number of denoising steps. A LoRA adapter that is not merged is merged in memory when the policy starts; the files stay as they are.
+
+### First run
+
+FlashRT first looks for kernels already on your machine, including those from earlier local builds. If there are none, it downloads prebuilt ones from the Hub for π0.5 and GR00T N1.7 on the RTX 50 series. For the other policies and devices, and for `fused`, it builds them on your machine once, in about 6 to 15 minutes, and keeps them. The build needs g++ and a CUDA toolkit of the same major version as PyTorch's, cuBLAS included. VLA-JEPA, LaWAM, MolmoAct2 and GR00T N1.7 in `fused` on the RTX 50 series need a PyTorch built with CUDA 13.
+
+The quantized precisions of π0.5, GR00T N1.7, π0, MolmoAct2 and DM05 calibrate on the first observation. To reuse a calibration, name a file: `--policy.runtime_kwargs='{"calibration": "my_policy.json"}'`.
+
+### Updates
+
+New policies, devices and faster kernels arrive with FlashRT releases: `pip install -U "flash-rt[hub,build]"`. Your LeRobot commands stay the same. AMD GPUs, more prebuilt kernels and more LeRobot policies are next.
+
+## Writing a runtime
+
+A runtime is a class with a `prepare` method, registered in the metadata of your package under the `lerobot.runtimes` entry point group:
+
+```toml
+[project.entry-points."lerobot.runtimes"]
+myruntime = "my_package.lerobot:MyRuntime"
+```
+
+`prepare` receives the policy and returns the one to use. This complete runtime computes the chunks itself and leaves everything else to the policy:
+
+```python
+import types
+
+
+class MyRuntime:
+    name = "myruntime"
+
+    def prepare(self, policy, *, mode, sample_batch=None, **kwargs):
+        if mode != "inference":
+            raise NotImplementedError(f"{self.name} runs policies for inference, not {mode}")
+        engine = build_my_engine(policy.config, policy.state_dict(), **kwargs)
+
+        def predict_action_chunk(self, batch, **kwargs):
+            return engine(batch)  # normalized actions, (batch, chunk, action_dim)
+
+        policy.predict_action_chunk = types.MethodType(predict_action_chunk, policy)
+        return policy
+```
+
+| Argument       | What it is                                                                                 |
+| -------------- | ------------------------------------------------------------------------------------------ |
+| `policy`       | the policy, with its weights loaded, on its device                                         |
+| `mode`         | `"inference"` or `"training"`                                                              |
+| `sample_batch` | a batch as the policy's preprocessor returns it, when the caller has one; otherwise `None` |
+| `**kwargs`     | the user's `--policy.runtime_kwargs`                                                       |
+
+LeRobot calls `prepare` once, in `make_policy`, `lerobot-rollout` and `lerobot-policy-server`. What makes a runtime pleasant to use:
+
+- **Return the policy's interface.** The same object with methods replaced, as above, or a wrapper that is a `torch.nn.Module` with `select_action`, `predict_action_chunk`, `reset` and `config`.
+- **Raise when you cannot compute something.** Name the policy type, option or device in the message. The user then knows what to change, and the policy never runs on another engine than the one selected.
+- **Calibrate on real observations.** `lerobot-policy-server` warms up on blank images first; keep a calibration from the first real batch instead.
+- **Compare with the policy.** With the same batch and the same `noise`, your chunk should match the one from `policy.predict_action_chunk`.
+
+`lerobot.policies.runtime` has the `PolicyRuntime` protocol, `available_runtimes` and `load_runtime`. To list your runtime under [Available runtimes](#available-runtimes), open a pull request that adds a row.
+
+## Troubleshooting
+
+| Message or symptom                          | What to do                                                                                                     |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `Unknown policy runtime`                    | Install the runtime's package into the environment that runs LeRobot. The message lists the runtimes it found. |
+| `--use_torch_compile and --policy.runtime…` | Drop one of the two flags.                                                                                     |
+| The first run takes minutes                 | FlashRT is building its kernels, once. The log names the build log.                                            |
+| `building needs …`                          | Install what the message names. `CUDA_HOME` points FlashRT to a CUDA toolkit outside `/usr/local`.             |
+| 401 or 403 for a tokenizer                  | Accept the license on its model page and run `hf auth login`.                                                  |
+
+For anything else about FlashRT, see its [guide](https://github.com/flashrt-project/FlashRT/blob/main/docs/lerobot_runtime.md#troubleshooting) or open an [issue](https://github.com/flashrt-project/FlashRT/issues).

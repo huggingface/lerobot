@@ -43,6 +43,8 @@ from lerobot.utils.utils import has_method
 F = TypeVar("F", bound=Callable[..., object])
 
 PATH_KEY = "path"
+# Mappings whose keys are the user's, not config fields: passed whole, as JSON.
+FREE_FORM_KEYS = ("runtime_kwargs",)
 PLUGIN_DISCOVERY_SUFFIX = "discover_packages_path"
 
 # Storage for path args extracted from YAML/JSON config files, so that
@@ -83,9 +85,9 @@ def _flatten_to_cli_args(d: dict, prefix: str = "") -> list[str]:
         full_key = f"{prefix}.{key}" if prefix else key
         if isinstance(value, bool):
             value = str(value).lower()
-        if isinstance(value, dict):
+        if isinstance(value, dict) and key not in FREE_FORM_KEYS:
             args.extend(_flatten_to_cli_args(value, full_key))
-        elif isinstance(value, list):
+        elif isinstance(value, (dict, list)):
             args.append(f"--{full_key}={json.dumps(value)}")
         elif value is not None:
             args.append(f"--{full_key}={value}")

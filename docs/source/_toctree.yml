@@ -35,6 +35,8 @@
     title: Compute Hardware Guide
   - local: torch_accelerators
     title: PyTorch accelerators
+  - local: policy_runtimes
+    title: Policy runtimes
   title: "Compute & Hardware"
 - sections:
   - local: lerobot-dataset-v3
