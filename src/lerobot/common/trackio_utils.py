@@ -33,7 +33,7 @@ from huggingface_hub.errors import RepositoryNotFoundError
 from huggingface_hub.utils import httpx
 from termcolor import colored
 
-from lerobot.configs import TrackioConfig
+from lerobot.configs import MultiDatasetConfig, TrackioConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.policies import safetensors_shard_names
 from lerobot.utils.constants import PRETRAINED_MODEL_DIR
@@ -53,6 +53,7 @@ def cfg_to_group(cfg: TrainPipelineConfig) -> str:
     trainable_kind = "reward_model" if cfg.is_reward_model_training else "policy"
     parts = [f"{trainable_kind}:{cfg.trainable_config.type}", f"seed:{cfg.seed}"]
     if cfg.dataset is not None:
+        assert not isinstance(cfg.dataset, MultiDatasetConfig)  # validate() rejects multiple datasets
         parts.append(f"dataset:{cfg.dataset.repo_id}")
     if cfg.env is not None:
         parts.append(f"env:{cfg.env.type}")

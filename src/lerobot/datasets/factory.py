@@ -228,19 +228,26 @@ def _make_multi_dataset(
     multi_dataset_cfg: MultiDatasetConfig,
     model_cfg: PreTrainedConfig | RewardModelConfig,
     *,
-    seed: int,
+    seed: int | None,
     num_workers: int,
 ) -> tuple[MultiLeRobotDataset, None]:
     """Build every dataset of `multi_dataset_cfg` like a single one, and combine them."""
     datasets = []
     for dataset_cfg in multi_dataset_cfg.datasets:
         dataset, _ = _make_single_dataset(dataset_cfg, model_cfg, seed=seed, num_workers=num_workers)
-        datasets.append(cast(LeRobotDataset, dataset))
+        datasets.append(cast(LeRobotDataset, dataset))  # `MultiDatasetConfig` rejects streaming
     return MultiLeRobotDataset(datasets), None
 
 
 def make_train_eval_datasets(
     cfg: "TrainPipelineConfig",
-) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
-    """Build the training dataset of `cfg.dataset`, and the eval dataset when `eval_split > 0.0`."""
+) -> tuple[LeRobotDataset | StreamingLeRobotDataset | MultiLeRobotDataset, LeRobotDataset | None]:
+    """Build the training dataset of `cfg.dataset`, and the eval dataset when `eval_split > 0.0`.
+
+    Several datasets are read as one `MultiLeRobotDataset`, which has no eval dataset.
+    """
+    if isinstance(cfg.dataset, MultiDatasetConfig):
+        return _make_multi_dataset(
+            cfg.dataset, cfg.trainable_config, seed=cfg.seed, num_workers=cfg.num_workers
+        )
     return _make_single_dataset(cfg.dataset, cfg.trainable_config, seed=cfg.seed, num_workers=cfg.num_workers)

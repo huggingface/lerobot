@@ -17,7 +17,6 @@ from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
-import draccus
 import numpy as np
 import pytest
 import torch
@@ -25,15 +24,16 @@ from torch.utils.data import DataLoader
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
-from lerobot.configs import FeatureType, MultiDatasetConfig, PolicyFeature
+from lerobot.configs import FeatureType, PolicyFeature
+from lerobot.configs.train import TrainPipelineConfig
 from lerobot.datasets import (
     LeRobotDataset,
     LeRobotDatasetSchema,
     MultiLeRobotDataset,
     MultiLeRobotDatasetSchema,
     language_feature_info,
+    make_train_eval_datasets,
 )
-from lerobot.datasets.factory import _make_multi_dataset
 from lerobot.policies import ACTConfig
 from lerobot.transforms import DatasetTransformPipeline
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
@@ -64,15 +64,6 @@ def _write_dataset(root: Path, features: dict[str, dict], fps: int) -> dict[str,
     return {"repo_id": dataset.repo_id, "root": str(root)}
 
 
-def _make_dataset(tmp_path: Path, entries: list[dict]) -> MultiLeRobotDataset:
-    config_path = tmp_path / "datasets.json"
-    config_path.write_text(json.dumps({"datasets": entries}))
-    multi_dataset_cfg = draccus.parse(MultiDatasetConfig, config_path=config_path, args=[])
-    model_cfg = ACTConfig(chunk_size=2, n_action_steps=2)
-    dataset, _ = _make_multi_dataset(multi_dataset_cfg, model_cfg, seed=0, num_workers=0)
-    return dataset
-
-
 def test_multi_dataset_returns_the_samples_of_its_datasets(tmp_path):
     """The datasets differ in names, dimensions, axis order of the camera, fps and selected episodes."""
     other_features = {
@@ -90,9 +81,19 @@ def test_multi_dataset_returns_the_samples_of_its_datasets(tmp_path):
         {**_write_dataset(tmp_path / "b", other_features, fps=20), "episodes": [1], "transforms": transforms},
         _write_dataset(tmp_path / "c", FEATURES, fps=5),
     ]
-    dataset = _make_dataset(tmp_path, entries)
-
+    config_path = tmp_path / "train_config.json"
+    config_path.write_text(json.dumps({"dataset": {"datasets": entries}}))
+    cfg = TrainPipelineConfig.from_pretrained(config_path)
     # ACT predicts two steps, which are 1 / fps apart in each dataset.
+    cfg.policy = ACTConfig(chunk_size=2, n_action_steps=2)
+
+    dataset, eval_dataset = make_train_eval_datasets(cfg)
+
+    assert isinstance(dataset, MultiLeRobotDataset)
+    assert eval_dataset is None
+    with pytest.raises(NotImplementedError, match="multiple datasets"):
+        cfg.validate()  # lerobot-train stops here
+
     single_a = LeRobotDataset(**entries[0], delta_timestamps={ACTION: [0, 1 / 10]}, return_uint8=True)
     single_b = LeRobotDataset(
         entries[1]["repo_id"],
