@@ -28,7 +28,9 @@ pytest.importorskip("transformers")
 from transformers import AutoProcessor  # noqa: E402
 
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature  # noqa: E402
+from lerobot.inference import SyncInferenceEngine, make_inference_pipeline  # noqa: E402
 from lerobot.inference.rtc import supports_rtc_inference, validate_local_chunk_policy  # noqa: E402
+from lerobot.policies import prepare_observation_for_inference  # noqa: E402
 from lerobot.policies.factory import make_pre_post_processors  # noqa: E402
 from lerobot.policies.nat_vla import NATVLAConfig, NATVLAPolicy  # noqa: E402
 from lerobot.policies.nat_vla.modeling_nat_vla import ActionStreamHook  # noqa: E402
@@ -261,57 +263,58 @@ def test_predicted_chunks(policy, preprocessor):
     assert policy.predict_action_chunk(preprocessor(observations()))[ACTION].shape == (2, 32, 7)
 
 
+@pytest.mark.parametrize("steps", [10, 32])
+def test_sync_engine_delivers_first_latent_while_generating(policy, processors, monkeypatch, steps):
+    """Block token five until the caller has executed the first eight actions."""
+    batch = observations(size=1)
+    image = batch["observation.images.front"][0].permute(1, 2, 0)
+    frame = {
+        "observation.images.front": (image * 255).byte().numpy(),
+        "observation.state": batch["observation.state"][0].numpy(),
+    }
+    task = batch["task"][0]
+    whole_chunk = make_inference_pipeline(processors[0], policy, processors[1])
+    expected = whole_chunk(prepare_observation_for_inference(frame.copy(), torch.device("cpu"), task))[ACTION]
+    monkeypatch.setattr(policy.config, "n_action_steps", steps)
+    engine = SyncInferenceEngine(policy, *processors, task=task, fps=30)
+    paused, resume = threading.Event(), threading.Event()
+    put = ActionStreamHook.put
+
+    def pause_after_first_latent(stream, value):
+        put(stream, value)
+        if stream.decoder.tokens is not None and stream.decoder.tokens.shape[1] == 4:
+            paused.set()
+            assert resume.wait(timeout=10), "the engine waited for the whole chunk"
+
+    monkeypatch.setattr(ActionStreamHook, "put", pause_after_first_latent)
+    try:
+        for step in range(steps):
+            action = engine.get_action(frame)
+            torch.testing.assert_close(action, expected[0, step])
+            engine.record_dispatch()
+            if step == 7:
+                assert paused.wait(timeout=5)
+                resume.set()
+        assert engine.queued_actions == 0
+    finally:
+        resume.set()
+        engine.stop()
+
+
 def test_predicting_keeps_the_training_mode(policy, preprocessor):
     policy.train()
     policy.predict_action_chunk(preprocessor(observations()))
     assert policy.training and policy.vlm.training
 
 
-class StepCountingDecoder:
-    """Stands in for the tokenizer's streaming decoder: 4 tokens decode steps 0-7, 7 tokens steps 8-15."""
-
-    decoded_steps = 0
-
-    def __init__(self):
-        self.tokens = 0
-
-    def push(self, token):
-        self.tokens += 1
-        if self.tokens in (4, 7):
-            first_step = 0 if self.tokens == 4 else 8
-            return torch.arange(first_step, first_step + 8.0).reshape(1, 8, 1).expand(1, 8, 2)
-        return None
-
-
-def test_a_latents_actions_arrive_before_the_rest_of_the_chunk_is_generated():
-    rest_of_chunk = threading.Event()
-
-    def generate(streamer):
-        streamer.put(torch.zeros(1, 5, dtype=torch.long))
-        for token in range(7):
-            if token == 4:
-                rest_of_chunk.wait(timeout=60)
-            streamer.put(torch.tensor([token]))
-        streamer.end()
-
-    stream = ActionStreamHook(StepCountingDecoder(), first_action_token=0)
-    stream.start(generate, torch.device("cpu"))
-    first_latent = torch.stack([stream.action(step) for step in range(8)], 1)
-    assert not rest_of_chunk.is_set() and torch.equal(first_latent[0, :, 0], torch.arange(8.0))
-    rest_of_chunk.set()
-    second_latent = torch.stack([stream.action(step) for step in range(8, 16)], 1)
-    assert torch.equal(second_latent[0, :, 1], torch.arange(8.0, 16.0))
-    stream.thread.join()
-
-
-def test_a_failed_generation_raises_in_the_caller():
-    def generate(streamer):
+def test_a_failed_generation_raises_in_the_caller(policy, processors, monkeypatch):
+    def fail(**kwargs):
         raise RuntimeError("out of memory")
 
-    stream = ActionStreamHook(StepCountingDecoder(), first_action_token=0)
-    stream.start(generate, torch.device("cpu"))
+    monkeypatch.setattr(policy.vlm, "generate", fail)
+    engine = SyncInferenceEngine(policy, *processors)
     with pytest.raises(RuntimeError, match="out of memory"):
-        stream.action(0)
+        engine.step(observations(), 0.0)
 
 
 def generation_prompts(policy):

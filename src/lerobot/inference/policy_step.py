@@ -56,8 +56,7 @@ class PolicyProcessorStep(ProcessorStep):
             raise ValueError(f"{PREDICTED_ACTION!r} is reserved for the original action chunk.")
         if unknown := [key for key in output if not key.startswith(PREDICTION_PREFIX)]:
             raise ValueError(f"{name}.predict_action_chunk returned keys outside prediction.*: {unknown}.")
-        prediction: PolicyPrediction = {PREDICTED_ACTION: action, **output}
-        return {**batch, ACTION: action.clone(), PREDICTION: prediction}
+        return with_actions(batch, action, output)
 
     def reset(self) -> None:
         """Start a new episode."""
@@ -68,6 +67,14 @@ class PolicyProcessorStep(ProcessorStep):
     ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
         """The policy adds the action; observation features pass through."""
         return features
+
+
+def with_actions(
+    batch: dict[str, Any], action: torch.Tensor, predictions: PolicyPrediction | None = None
+) -> dict[str, Any]:
+    """Keep the original model actions separate from the copy for postprocessing."""
+    prediction: PolicyPrediction = {PREDICTED_ACTION: action, **(predictions or {})}
+    return {**batch, ACTION: action.clone(), PREDICTION: prediction}
 
 
 def make_inference_pipeline(

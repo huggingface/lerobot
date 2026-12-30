@@ -46,7 +46,7 @@ from lerobot.utils.constants import (
 )
 
 from .contracts import ChunkPolicySpec, ExecutionMode
-from .policy_step import PolicyProcessorStep
+from .policy_step import PolicyProcessorStep, with_actions
 
 
 @contextmanager
@@ -116,6 +116,7 @@ def predict_chunk(
     model_action_dim: int | None,
     device: str | torch.device,
     batch_size: int | None = None,
+    action_block: torch.Tensor | None = None,
     rtc_horizon: int = 0,
     inference_delay: int = 0,
     model_continuation: torch.Tensor | None = None,
@@ -132,11 +133,15 @@ def predict_chunk(
     postprocessing may crop padding; relative RTC requires matching widths and re-anchors
     the continuation on the batch's ``action_anchor``. A complete-execution policy may
     return fewer than ``prediction_steps`` actions. Plain chunks may be batched (batched
-    environments); RTC continues a single robot's chunk. This function owns no scheduling.
+    environments); RTC continues a single robot's chunk. A synchronous caller can
+    supply an already decoded ``action_block`` to run the same checks and postprocessing
+    without starting another prediction.
     """
     batch = dict(prepared)
     with chunk_inference_context(mode):
         if mode is not ExecutionMode.CHUNK:
+            if action_block is not None:
+                raise ValueError("RTC requires a whole prediction.")
             prefix = _prepare_continuation(
                 model_continuation,
                 canonical_continuation,
@@ -156,7 +161,11 @@ def predict_chunk(
                     raise ValueError("Trained RTC delay exceeds checkpoint or available continuation limits.")
             batch[RTC_INFERENCE_DELAY] = inference_delay
             batch[RTC_PREV_CHUNK_LEFT_OVER] = prefix
-        output = PolicyProcessorStep(policy).predict(batch)
+        output = (
+            PolicyProcessorStep(policy).predict(batch)
+            if action_block is None
+            else with_actions(batch, action_block)
+        )
         predicted_at = time.perf_counter()
         prediction: PolicyPrediction = dict(output[PREDICTION])
         predicted = prediction.pop(PREDICTED_ACTION)

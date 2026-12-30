@@ -470,7 +470,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
 
     @abc.abstractmethod
     def predict_action_chunk(self, batch: BatchType) -> PolicyOutput:
-        """Predict the next actions: the one inference entry point, batch in and batch out.
+        """Predict the next actions: the required inference entry point, batch in and batch out.
 
         ``batch`` is the preprocessor's output, in the training layout: every observation
         the config's ``inference_frame_offsets`` declare arrives as ``[B, T, ...]`` with

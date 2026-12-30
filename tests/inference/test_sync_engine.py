@@ -178,6 +178,50 @@ def test_chunks_play_back_their_execution_steps_and_predictions_ride_on_their_fi
     assert subtasks == ["chunk 1", None, None, "chunk 2", None, None, "chunk 3"]
 
 
+def test_streamed_blocks_share_the_initial_batch_and_are_discarded_on_task_change():
+    closed = []
+
+    class Streaming(RecordingPolicy):
+        name = "streaming"
+
+        def iter_action_blocks(self, batch, steps):
+            try:
+                actions = batch[OBS_STATE][:, None].expand(-1, steps, -1)
+                yield actions[:, :1]
+                yield actions[:, 1:]
+            finally:
+                closed.append(batch["task"])
+
+    policy = Streaming(tiny_config())
+    engine = SyncInferenceEngine(policy, Pipeline(), Pipeline())
+    state = torch.arange(6.0).reshape(2, 3)
+    for t, task, expected in [(0, "a", 0), (1, "a", 0), (2, "b", 2), (3, "c", 3)]:
+        batch = {OBS_STATE: state + t, "task": [task, task]}
+        torch.testing.assert_close(engine.step(batch, float(t)), state + expected)
+        engine.record_dispatch()
+    engine.stop()
+    assert closed == [["a", "a"], ["b", "b"], ["c", "c"]]
+
+
+@pytest.mark.parametrize("length", [0, 3])
+def test_invalid_stream_cannot_supply_a_later_action(length):
+    class Broken(RecordingPolicy):
+        name = "broken_stream"
+
+        def iter_action_blocks(self, batch, steps):
+            yield batch[OBS_STATE][:, None]
+            if length:
+                yield torch.zeros(1, length, 3)
+
+    engine = SyncInferenceEngine(Broken(tiny_config()), Pipeline(), Pipeline())
+    engine.step({OBS_STATE: torch.zeros(1, 3)}, 0.0)
+    with pytest.raises(ValueError, match="action block"):
+        engine.step({OBS_STATE: torch.zeros(1, 3)}, 1.0)
+    new = torch.ones(1, 3)
+    torch.testing.assert_close(engine.step({OBS_STATE: new}, 2.0), new)
+    engine.stop()
+
+
 def test_a_chunk_of_the_wrong_length_is_rejected():
     policy = RecordingPolicy(tiny_config(), {"prediction_steps": 9})
     policy.predict_action_chunk = lambda batch: {ACTION: torch.zeros(1, 8, 3)}

@@ -168,7 +168,7 @@ The methods called by the train and inference loops:
 
 | Method                                                            | Used by                | What it does                                                                                                                                                                                                                                                                                 |
 | ----------------------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `predict_action_chunk(batch) -> PolicyOutput`                     | every inference runner | Return the keys the policy adds to a batch in the training layout: the next actions `(B, chunk_size, action_dim)` under `"action"`. The only inference entry point (see [Inference](#inference)).                                                                                            |
+| `predict_action_chunk(batch) -> PolicyOutput`                     | every inference runner | Return the keys the policy adds to a batch in the training layout: the next actions `(B, chunk_size, action_dim)` under `"action"`. The required inference entry point (see [Inference](#inference)).                                                                                        |
 | `forward(batch, reduction="mean") -> tuple[Tensor, dict \| None]` | `lerobot-train`        | Return `(loss, output_dict)`. Accept `reduction="none"` if you want to support per-sample weighting.                                                                                                                                                                                         |
 | `get_optim_params() -> dict`                                      | the optimizer          | Return `self.parameters()` for simple policies; return a named parameter dict for multi-optimizer policies (see `get_optim_params` in [`modeling_act.py`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/policies/act/modeling_act.py) for a per-group learning-rate example). |
 | `reset() -> None` _(optional)_                                    | every inference runner | Clear state the policy keeps between `predict_action_chunk` calls, at the start of each episode. The default does nothing.                                                                                                                                                                   |
@@ -189,7 +189,18 @@ With this one declaration, `--parallelism.dp_shard=N` works out of the box for y
 
 ### Inference
 
-`predict_action_chunk` is the only inference entry point. Every runner (`lerobot-eval`, synchronous and asynchronous rollouts, remote inference) records the observations of each control tick, builds a batch in the training layout, runs the preprocessor, calls `predict_action_chunk` when the previous chunk has executed, runs the postprocessor on the whole chunk and plays the actions back. Your policy keeps no action queue. In your own scripts, [`lerobot.inference.SyncInferenceEngine`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/inference/sync.py), the engine behind synchronous rollouts and `lerobot-eval`, does the same:
+Every policy implements `predict_action_chunk`. The runner records observations at each tick
+and preprocesses one batch per chunk. By default, it calls `predict_action_chunk`, postprocesses
+the whole chunk and plays back one action at a time. The runner owns the action queue.
+
+An action-only policy like [NAT VLA](./nat_vla) can also implement
+`iter_action_blocks(batch, steps)` for synchronous inference. Use it only when each block can
+be postprocessed independently. Yield consecutive `[B, T, A]` tensors in model coordinates
+from the same input batch, covering exactly `steps` actions in total. The engine closes the
+generator on completion or interruption. Use `finally` to release resources. Remote inference
+and real-time chunking still call `predict_action_chunk`.
+
+In your own scripts, [`lerobot.inference.SyncInferenceEngine`](https://github.com/huggingface/lerobot/blob/main/src/lerobot/inference/sync.py), the engine behind synchronous rollouts and `lerobot-eval`, does the same:
 
 ```python
 from lerobot.inference import SyncInferenceEngine
