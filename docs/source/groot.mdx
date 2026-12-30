@@ -208,7 +208,7 @@ export MODEL_ID=your_trained_model_on_huggingface
 WRIST_CAM='wrist: {type: opencv, index_or_path: 2, width: 640, height: 480, fps: 30, fourcc: "MJPG"}'
 FRONT_CAM='front: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30, fourcc: "MJPG"}'
 export ROBOT_CAMERAS="{ $WRIST_CAM, $FRONT_CAM }"
-export ROBOT_ID=follower_robot
+export ROBOT_ID=my_follower
 export ROBOT_PORT=/dev/ttyACM0
 
 # Set --inference.rtc.enabled=False if RTC causes inference instability

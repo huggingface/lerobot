@@ -142,7 +142,7 @@ from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
 config = SO101FollowerConfig(
     port="/dev/tty.usbmodem585A0076841",
-    id="my_awesome_follower_arm",
+    id="my_follower",
 )
 follower = SO101Follower(config)
 follower.setup_motors()
@@ -218,7 +218,7 @@ from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
 
 config = SO101LeaderConfig(
     port="/dev/tty.usbmodem585A0076841",
-    id="my_awesome_leader_arm",
+    id="my_leader",
 )
 leader = SO101Leader(config)
 leader.setup_motors()
@@ -371,7 +371,7 @@ Run the following command or API example to calibrate the follower arm:
 lerobot-calibrate \
     --robot.type=so101_follower \
     --robot.port=/dev/tty.usbmodem58760431551 \
-    --robot.id=my_awesome_follower_arm
+    --robot.id=my_follower
 ```
 
 </hfoption>
@@ -383,7 +383,7 @@ from lerobot.robots.so_follower import SO101FollowerConfig, SO101Follower
 
 config = SO101FollowerConfig(
     port="/dev/tty.usbmodem585A0076891",
-    id="my_awesome_follower_arm",
+    id="my_follower",
 )
 
 follower = SO101Follower(config)
@@ -421,7 +421,7 @@ Do the same steps to calibrate the leader arm, run the following command or API 
 lerobot-calibrate \
     --teleop.type=so101_leader \
     --teleop.port=/dev/tty.usbmodem58760431551 \
-    --teleop.id=my_awesome_leader_arm
+    --teleop.id=my_leader
 ```
 
 </hfoption>
@@ -433,7 +433,7 @@ from lerobot.teleoperators.so_leader import SO101LeaderConfig, SO101Leader
 
 config = SO101LeaderConfig(
     port="/dev/tty.usbmodem58760431551",
-    id="my_awesome_leader_arm",
+    id="my_leader",
 )
 
 leader = SO101Leader(config)

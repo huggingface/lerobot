@@ -122,7 +122,7 @@ Connect the SO101 Leader controller, run the calibration command below.
 lerobot-calibrate \
     --teleop.type=so101_leader \
     --teleop.port=/dev/ttyACM0 \
-    --teleop.id=leader
+    --teleop.id=my_leader
 ```
 
 And then launch the teleop script.
@@ -232,7 +232,7 @@ def main():
     teleoperate(TeleoperateConfig(
         teleop=so_leader.SO101LeaderConfig(
             port="/dev/ttyACM0",
-            id='leader',
+            id='my_leader',
             use_degrees=False,
         ),
         env_name="so101_pick_orange",

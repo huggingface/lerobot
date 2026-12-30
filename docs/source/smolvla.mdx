@@ -119,7 +119,7 @@ lerobot-rollout \
   --strategy.type=base \
   --robot.type=so101_follower \
   --robot.port=/dev/ttyACM0 \
-  --robot.id=my_blue_follower_arm \
+  --robot.id=my_follower \
   --robot.cameras="{ top: {type: opencv, index_or_path: 0, width: 640, height: 480, fps: 30}, wrist: {type: opencv, index_or_path: 1, width: 640, height: 480, fps: 30}}" \
   --rename_map='{"observation.images.top": "observation.images.camera1", "observation.images.wrist": "observation.images.camera2"}' \
   --task="Grasp a lego block and put it in the bin." \

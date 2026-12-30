@@ -238,7 +238,7 @@ separate download step :
 
 ```bash
 python -m examples.isaac_teleop_to_so101.teleoperate --robot.type=so101_follower --robot.port=/dev/ttyACM0 \
-    --robot.id=so101_follower_arm --teleop.type=xr_controller
+    --robot.id=my_follower --teleop.type=xr_controller
 ```
 
 The CLI is `lerobot-teleoperate`-style (draccus): `--robot.*` configures the SO-101 follower and
@@ -276,8 +276,8 @@ binary to have the script spawn it after CloudXR is up:
 
 ```bash
 python -m examples.isaac_teleop_to_so101.teleoperate --robot.type=so101_follower --robot.port=/dev/ttyACM0 \
-    --robot.id=so101_follower_arm --teleop.type=so101_leader \
-    --teleop.port=/dev/ttyACM1 --teleop.id=so101_leader_arm \
+    --robot.id=my_follower --teleop.type=so101_leader \
+    --teleop.port=/dev/ttyACM1 --teleop.id=my_leader \
     --launch_plugin=/code/Teleop/install/plugins/so101_leader/so101_leader_plugin
 ```
 
