@@ -117,7 +117,15 @@ from .relative_action_processor import (
 )
 from .rename_processor import RenameObservationsProcessorStep, rename_batch_keys, rename_keys, rename_stats
 from .render_messages_processor import RenderRuntimeMessagesStep, RenderTrainingMessagesStep
-from .tokenizer_processor import ActionTokenizerProcessorStep, TokenizerProcessorStep
+from .tokenizer_processor import (
+    ACTION_TOKENIZER_DIR,
+    ActionTokenizerProcessorStep,
+    TokenizerProcessorStep,
+    decode_fast_actions,
+    encode_fast_actions,
+    fast_ids_to_paligemma_ids,
+    paligemma_ids_to_fast_ids,
+)
 
 __all__ = [
     "BaseInputMappingStep",
@@ -201,7 +209,12 @@ __all__ = [
     "AddBatchDimensionProcessorStep",
     "RobotProcessorPipeline",
     "TokenizerProcessorStep",
+    "ACTION_TOKENIZER_DIR",
     "ActionTokenizerProcessorStep",
+    "decode_fast_actions",
+    "encode_fast_actions",
+    "fast_ids_to_paligemma_ids",
+    "paligemma_ids_to_fast_ids",
     "Torch2NumpyActionProcessorStep",
     "RobotActionToPolicyActionProcessorStep",
     "PolicyActionToRobotActionProcessorStep",
