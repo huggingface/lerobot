@@ -52,6 +52,8 @@ class PolicyProcessorStep(ProcessorStep):
         name = type(self.policy).__name__
         if not isinstance(action, torch.Tensor):
             raise TypeError(f"{name}.predict_action_chunk must return an action tensor.")
+        if PREDICTED_ACTION in output:
+            raise ValueError(f"{PREDICTED_ACTION!r} is reserved for the original action chunk.")
         if unknown := [key for key in output if not key.startswith(PREDICTION_PREFIX)]:
             raise ValueError(f"{name}.predict_action_chunk returned keys outside prediction.*: {unknown}.")
         prediction: PolicyPrediction = {PREDICTED_ACTION: action, **output}

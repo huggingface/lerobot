@@ -213,12 +213,28 @@ def validate_prediction(
     """
     checked: PolicyPrediction = {}
     for key, value in prediction.items():
-        if key.endswith(STEPS_SUFFIX) and key.removesuffix(STEPS_SUFFIX) in prediction:
+        if key.endswith(STEPS_SUFFIX):
+            if key.removesuffix(STEPS_SUFFIX) not in prediction or key.endswith(STEPS_SUFFIX * 2):
+                raise ValueError(f"Frame indices {key!r} have no prediction.")
             continue
         feature = declared.get(key)
         if feature is None:
             raise ValueError(f"The policy predicted {key!r}, which its config's prediction_features omit.")
         steps = prediction.get(key + STEPS_SUFFIX)
+        if key + STEPS_SUFFIX in prediction:
+            if feature.type is not FeatureType.VISUAL:
+                raise ValueError(f"Only visual predictions can declare frame indices, got {key!r}.")
+            if (
+                not isinstance(steps, list)
+                or any(type(step) is not int for step in steps)
+                or not steps
+                or steps != sorted(set(steps))
+                or not all(0 <= step < chunk_length for step in steps)
+            ):
+                raise ValueError(
+                    f"{key + STEPS_SUFFIX!r} must list ascending chunk indices below {chunk_length}."
+                )
+            checked[key + STEPS_SUFFIX] = steps
         if feature.type is FeatureType.VISUAL:
             shape = (
                 (batch_size, *feature.shape) if steps is None else (batch_size, len(steps), *feature.shape)
@@ -229,17 +245,6 @@ def validate_prediction(
             value = value.detach().cpu()
         elif not isinstance(value, list) or len(value) != batch_size:
             raise ValueError(f"Prediction {key!r} must hold one value per environment ({batch_size}).")
-        if steps is not None:
-            if (
-                not isinstance(steps, list)
-                or any(type(step) is not int for step in steps)
-                or steps != sorted(steps)
-                or not all(0 <= step < chunk_length for step in steps)
-            ):
-                raise ValueError(
-                    f"{key + STEPS_SUFFIX!r} must list ascending chunk indices below {chunk_length}."
-                )
-            checked[key + STEPS_SUFFIX] = steps
         checked[key] = value
     return checked
 
