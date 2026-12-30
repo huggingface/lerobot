@@ -36,14 +36,14 @@ pytestmark = pytest.mark.dataset
 
 
 @pytest.mark.parametrize(
-    ("repo_type", "root", "subfolder", "expected_repo_type", "expected_root", "expected_subfolder"),
+    ("repo_type", "root", "subfolder", "metadata_repo_type", "metadata_root"),
     [
-        ("dataset", None, None, "dataset", None, None),
-        ("bucket", None, None, "bucket", None, None),
-        ("bucket", None, "datasets/dataset-a", "bucket", None, "datasets/dataset-a"),
-        ("dataset", "hf://buckets/owner/dataset", None, "bucket", None, None),
-        ("dataset", "hf://buckets/owner/dataset", "datasets/dataset-a", "bucket", None, "datasets/dataset-a"),
-        ("bucket", "/tmp/cache", "datasets/dataset-a", "bucket", "/tmp/cache", "datasets/dataset-a"),
+        ("dataset", None, None, "dataset", None),
+        ("bucket", None, None, "bucket", None),
+        ("bucket", None, "datasets/dataset-a", "bucket", None),
+        ("dataset", "hf://buckets/owner/dataset", None, "bucket", None),
+        ("dataset", "hf://buckets/owner/dataset", "datasets/dataset-a", "bucket", None),
+        ("bucket", "/tmp/cache", "datasets/dataset-a", "bucket", "/tmp/cache"),
     ],
 )
 def test_factory_wires_production_streaming_settings(
@@ -51,9 +51,8 @@ def test_factory_wires_production_streaming_settings(
     repo_type: str,
     root: str | None,
     subfolder: str | None,
-    expected_repo_type: str,
-    expected_root: str | None,
-    expected_subfolder: str | None,
+    metadata_repo_type: str,
+    metadata_root: str | None,
 ) -> None:
     captured = {}
 
@@ -102,14 +101,15 @@ def test_factory_wires_production_streaming_settings(
     assert isinstance(dataset, DummyStreamingDataset)
     assert eval_dataset is None
     assert captured["args"] == ("owner/dataset",)
-    assert captured["kwargs"]["repo_type"] == expected_repo_type
-    assert captured["kwargs"]["root"] == expected_root
-    assert captured["kwargs"]["subfolder"] == expected_subfolder
+    # StreamingLeRobotDataset resolves the URI of a bucket itself.
+    assert captured["kwargs"]["repo_type"] == repo_type
+    assert captured["kwargs"]["root"] == root
+    assert captured["kwargs"]["subfolder"] == subfolder
     assert "data_root" not in captured["kwargs"]
     assert captured["metadata_repo_id"] == "owner/dataset"
-    assert captured["metadata_kwargs"]["repo_type"] == expected_repo_type
-    assert captured["metadata_kwargs"]["root"] == expected_root
-    assert captured["metadata_kwargs"]["subfolder"] == expected_subfolder
+    assert captured["metadata_kwargs"]["repo_type"] == metadata_repo_type
+    assert captured["metadata_kwargs"]["root"] == metadata_root
+    assert captured["metadata_kwargs"]["subfolder"] == subfolder
     assert captured["kwargs"]["episode_pool_size"] == 7
     assert captured["kwargs"]["sampling_strategy"] == "round_robin"
     assert captured["kwargs"]["prefetch_episodes"] == 3
