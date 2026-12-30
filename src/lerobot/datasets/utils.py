@@ -20,7 +20,7 @@ import json
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -189,6 +189,27 @@ LEGACY_EPISODES_STATS_PATH = "meta/episodes_stats.jsonl"
 LEGACY_TASKS_PATH = "meta/tasks.jsonl"
 
 
+def validate_dataset_path_template(template: str | None, field_name: str) -> None:
+    """Validate a dataset-relative path template such as data_path or video_path.
+
+    Templates are joined with the dataset root by metadata, reader and editing
+    code, so absolute paths, drive-qualified paths and parent-directory segments
+    are rejected. Both POSIX and Windows separators are checked on every platform
+    because meta/info.json can be authored on a different OS than the reader.
+    """
+    if template is None:
+        return
+    if not isinstance(template, str) or not template:
+        raise ValueError(f"{field_name} must be a non-empty relative path template, got {template!r}")
+    if "\x00" in template:
+        raise ValueError(f"{field_name} must not contain null bytes, got {template!r}")
+    normalized = template.replace("\\", "/")
+    if PurePosixPath(normalized).is_absolute() or PureWindowsPath(template).anchor:
+        raise ValueError(f"{field_name} must be a relative path inside the dataset root, got {template!r}")
+    if ".." in PurePosixPath(normalized).parts:
+        raise ValueError(f"{field_name} must not contain '..' path segments, got {template!r}")
+
+
 @dataclass
 class DatasetInfo:
     """Typed representation of the ``meta/info.json`` file for a LeRobot dataset.
@@ -235,6 +256,9 @@ class DatasetInfo:
         for ft in self.features.values():
             if isinstance(ft.get("shape"), list):
                 ft["shape"] = tuple(ft["shape"])
+
+        validate_dataset_path_template(self.data_path, "data_path")
+        validate_dataset_path_template(self.video_path, "video_path")
 
         if self.fps <= 0:
             raise ValueError(f"fps must be positive, got {self.fps}")

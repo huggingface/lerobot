@@ -58,12 +58,24 @@ from .utils import (
     has_legacy_hub_download_metadata,
     is_valid_version,
     update_chunk_file_indices,
+    validate_dataset_path_template,
 )
 from .video_utils import get_video_info
 
 logger = logging.getLogger(__name__)
 
 CODEBASE_VERSION = "v3.0"
+
+
+def _relative_dataset_file_path(relative_path: str, root: Path, field_name: str) -> Path:
+    """Validate a formatted dataset path and return it relative to root."""
+    validate_dataset_path_template(relative_path, field_name)
+    relative = Path(relative_path)
+    resolved_root = root.resolve()
+    resolved_path = (root / relative).resolve()
+    if not resolved_path.is_relative_to(resolved_root):
+        raise ValueError(f"{field_name} resolves outside the dataset root: {relative_path!r}")
+    return relative
 
 
 class LeRobotDatasetMetadata:
@@ -358,7 +370,7 @@ class LeRobotDatasetMetadata:
         chunk_idx = ep["data/chunk_index"]
         file_idx = ep["data/file_index"]
         fpath = self.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
-        return Path(fpath)
+        return _relative_dataset_file_path(fpath, self.root, "data_path")
 
     def get_video_file_path(self, ep_index: int, vid_key: str) -> Path:
         """Return the relative video file path for the given episode and video key.
@@ -388,7 +400,7 @@ class LeRobotDatasetMetadata:
         if video_path_template is None:
             raise ValueError(f"Dataset '{self.repo_id}' has no video_path template: it stores no videos.")
         fpath = video_path_template.format(video_key=vid_key, chunk_index=chunk_idx, file_index=file_idx)
-        return Path(fpath)
+        return _relative_dataset_file_path(fpath, self.root, "video_path")
 
     @property
     def storage_format(self) -> str:
@@ -398,11 +410,13 @@ class LeRobotDatasetMetadata:
     @property
     def data_path(self) -> str:
         """Formattable string for the parquet files."""
+        validate_dataset_path_template(self.info.data_path, "data_path")
         return self.info.data_path
 
     @property
     def video_path(self) -> str | None:
         """Formattable string for the video files."""
+        validate_dataset_path_template(self.info.video_path, "video_path")
         return self.info.video_path
 
     @property
