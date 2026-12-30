@@ -92,6 +92,13 @@ def test_list_length_mismatch_raises(tmp_json_file):
         deserialize_json_into_object(json_path, obj)
 
 
+def test_write_video_rejects_empty_frames(tmp_path):
+    video_path = tmp_path / "empty.mp4"
+    with pytest.raises(ValueError, match="at least one frame"):
+        write_video(video_path, [], 30)
+    assert not video_path.exists()
+
+
 @pytest.mark.parametrize("fps", [20, 20.0, 2.5])
 def test_write_video_keeps_the_frame_rate(tmp_path, fps):
     av = pytest.importorskip("av")

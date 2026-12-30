@@ -61,6 +61,9 @@ def write_video(video_path: str | Path, stacked_frames: list, fps: float) -> Non
     """
     from .import_utils import require_package
 
+    if len(stacked_frames) == 0:
+        raise ValueError("write_video requires at least one frame")
+
     require_package("av", extra="av-dep")
     import av
 
