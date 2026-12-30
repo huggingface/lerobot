@@ -315,6 +315,10 @@ def test_read_latest_too_old():
     with OpenCVCamera(config) as camera:
         # prime to ensure frames are available
         _ = camera.read()
+        assert camera.has_fresh_frame
+        with camera.frame_lock:
+            camera.latest_timestamp = 0.0
+            assert not camera.has_fresh_frame
 
         with pytest.raises(TimeoutError):
             _ = camera.read_latest(max_age_ms=0)  # immediately too old

@@ -91,6 +91,8 @@ class OpenCVCamera(Camera):
         ```
     """
 
+    max_frame_age_ms = 500
+
     def __init__(self, config: OpenCVCameraConfig):
         """
         Initializes the OpenCVCamera instance.
@@ -584,7 +586,7 @@ class OpenCVCamera(Camera):
         return frame
 
     @check_if_not_connected
-    def read_latest(self, max_age_ms: int = 500) -> NDArray[Any]:
+    def read_latest(self, max_age_ms: int = max_frame_age_ms) -> NDArray[Any]:
         """Return the most recent frame captured immediately (Peeking).
 
         This method is non-blocking and returns whatever is currently in the

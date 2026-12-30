@@ -80,6 +80,8 @@ class ZMQCamera(Camera):
         ```
     """
 
+    max_frame_age_ms = 1000
+
     def __init__(self, config: ZMQCameraConfig):
         require_package("pyzmq", extra="pyzmq-dep", import_name="zmq")
         super().__init__(config)
@@ -338,7 +340,7 @@ class ZMQCamera(Camera):
         return frame
 
     @check_if_not_connected
-    def read_latest(self, max_age_ms: int = 1000) -> NDArray[Any]:
+    def read_latest(self, max_age_ms: int = max_frame_age_ms) -> NDArray[Any]:
         """Return the most recent frame captured immediately (Peeking).
 
         This method is non-blocking and returns whatever is currently in the

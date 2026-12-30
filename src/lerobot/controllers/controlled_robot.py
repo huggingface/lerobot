@@ -424,8 +424,8 @@ class ControlledRobot(Robot):
 
     def _command_in_force(self) -> tuple[dict[str, float], float]:
         """The command values not yet timed out, and when the first of them will. Call with `control_lock` held."""
-        if self._command and not self._cameras_ready():
-            self._clear_command()
+        if self._command:
+            self._cameras_ready()
         now = self._clock()
         if expired := [key for key, expiry in self._command_expiry.items() if now >= expiry]:
             for key in expired:
@@ -574,8 +574,8 @@ class ControlledRobot(Robot):
                 # A disconnected driver cannot refresh the feedback deadline.
                 self._check_feedback(self._last_feedback_at)
                 return False
-            generation = self._generation
             command, expires_at = self._command_in_force()
+            generation = self._generation
         with self._stepping:
             if self._resetting or generation != self._generation:
                 # Reset started or finished while this step was waiting.
@@ -602,7 +602,7 @@ class ControlledRobot(Robot):
                 return False
             # Stale feedback fails the session even when the command has also expired.
             self._check_feedback(state.received_at)
-            if self._clock() >= expires_at:
+            if self._clock() >= expires_at or (command and not self._cameras_ready()):
                 return False
             self.robot.write_joint_targets(targets, kp=kp, kd=kd)
             self._controller_state = observation
@@ -728,8 +728,13 @@ class ControlledRobot(Robot):
         self._command_expiry.update(dict.fromkeys(command, expiry))
 
     def _cameras_ready(self) -> bool:
-        # Keep low-level balance running on the IMU during a camera outage.
-        return all(camera.is_connected for camera in getattr(self.robot, "cameras", {}).values())
+        """Revoke task commands on loss of required vision. IMU balance can continue."""
+        for camera in getattr(self.robot, "cameras", {}).values():
+            if not camera.is_connected or not getattr(camera, "has_fresh_frame", True):
+                self._clear_command()
+                self._generation += 1
+                return False
+        return True
 
     def _check_action_window(self, generation: int, expiry: float, *, direct: bool = False) -> None:
         """Check authority before preparation and publication. Requires `control_lock`."""
@@ -739,8 +744,7 @@ class ControlledRobot(Robot):
                 "Robot was reset or reconnected, or its driver became unavailable. Send a new action."
             )
         if not self._cameras_ready():
-            self._clear_command()
-            raise RuntimeError("A configured camera is disconnected. Retry with a fresh observation.")
+            raise RuntimeError("A configured camera has no fresh frame. Retry with a fresh observation.")
         if direct:
             self._require_feedback()
         if self._clock() >= expiry:

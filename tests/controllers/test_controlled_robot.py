@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -1396,6 +1397,32 @@ class TestStepAcceptance:
         wait_for_controller_threads_to_exit()
 
         assert len(controller.accepted) == before
+
+
+@pytest.mark.parametrize("send_during_outage", [True, False])
+def test_stale_camera_discards_pending_motion_but_keeps_balance(
+    connected: Any, driver: FakeDriver, send_during_outage: bool
+) -> None:
+    controller = JoystickController()
+    robot = connected(controller)
+    camera = SimpleNamespace(is_connected=True, has_fresh_frame=True)
+    with patch.object(driver, "cameras", {"view": camera}, create=True):
+        robot.send_action({"remote.lx": 0.7})
+        controller.wait_steps()
+        controller.pause()
+        start = len(driver.packets)
+        try:
+            camera.has_fresh_frame = False
+            if send_during_outage:
+                with pytest.raises(RuntimeError, match="camera"):
+                    robot.send_action({"remote.lx": 0.6, "elbow.q": 0.1})
+                camera.has_fresh_frame = True
+        finally:
+            controller.gate.set()
+        driver.wait_for("targets", 2)
+        assert all(packet == NEUTRAL_LEGS for packet in driver.packets[start:])
+        camera.has_fresh_frame = True
+        assert robot.send_action({"remote.lx": 0.4}) == {"remote.lx": 0.4}
 
 
 class TestLifecycle:
