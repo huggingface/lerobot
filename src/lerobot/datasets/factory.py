@@ -215,28 +215,23 @@ def _make_multi_dataset(
     mixture_cfg: MultiDatasetConfig, model_cfg: PreTrainedConfig | RewardModelConfig
 ) -> MultiLeRobotDataset:
     """Build every dataset of ``mixture_cfg`` like a single one, and combine them."""
-    metas = [_load_metadata(dataset_cfg) for dataset_cfg in mixture_cfg.datasets]
-    delta_timestamps = [
-        resolve_delta_timestamps(model_cfg, dataset_cfg, meta)
-        for meta, dataset_cfg in zip(metas, mixture_cfg.datasets, strict=True)
-    ]
     datasets = []
-    for dataset_cfg, meta, timestamps in zip(mixture_cfg.datasets, metas, delta_timestamps, strict=True):
-        image_transforms_cfg = dataset_cfg.image_transforms
-        datasets.append(
-            _make_single_dataset(
-                dataset_cfg,
-                timestamps,
-                episodes=resolve_episode_indices(
-                    dataset_cfg.episodes, meta.total_episodes, dataset_cfg.exclude_episodes
-                ),
-                image_transforms=(
-                    ImageTransforms(image_transforms_cfg)
-                    if image_transforms_cfg.enable and image_transforms_cfg.backend == "dataloader"
-                    else None
-                ),
-            )
+    for dataset_cfg in mixture_cfg.datasets:
+        ds_meta = _load_metadata(dataset_cfg)
+        delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, ds_meta)
+        episodes = resolve_episode_indices(
+            dataset_cfg.episodes, ds_meta.total_episodes, dataset_cfg.exclude_episodes
         )
+        image_transforms_cfg = dataset_cfg.image_transforms
+        image_transforms = (
+            ImageTransforms(image_transforms_cfg)
+            if image_transforms_cfg.enable and image_transforms_cfg.backend == "dataloader"
+            else None
+        )
+        dataset = _make_single_dataset(
+            dataset_cfg, delta_timestamps, episodes=episodes, image_transforms=image_transforms
+        )
+        datasets.append(dataset)
     return MultiLeRobotDataset(cast(list[LeRobotDataset], datasets))
 
 
