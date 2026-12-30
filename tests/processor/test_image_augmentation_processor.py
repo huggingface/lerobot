@@ -210,6 +210,116 @@ def test_only_training_batches_are_augmented():
 
 
 @pytest.mark.dataset
+def test_training_entry_point_resumes_the_augmentation_sequence(
+    tmp_path, monkeypatch, restore_torch_backend_flags
+):
+    """Exercise the real train/save/resume path with local data and CPU augmentation."""
+    pytest.importorskip("datasets")
+    pytest.importorskip("accelerate")
+    import sys
+
+    from safetensors.torch import load_file
+
+    import lerobot.scripts.lerobot_train as trainer
+    from lerobot.configs.default import DatasetConfig
+    from lerobot.configs.train import TrainPipelineConfig
+    from tests.fixtures.dummy_checkpoint_policy import make_dummy_policy
+
+    class ImageDataset(torch.utils.data.Dataset):
+        meta = SimpleNamespace(
+            stats={},
+            camera_keys=[CAM_A],
+            depth_keys=[],
+            has_language_columns=False,
+            episodes={"dataset_from_index": [0], "dataset_to_index": [8]},
+        )
+        image_transforms = None
+        episodes = None
+        absolute_to_relative_idx = None
+        num_frames, num_episodes = 8, 1
+
+        def __len__(self):
+            return self.num_frames
+
+        def __getitem__(self, index):
+            return {CAM_A: torch.full((3, 8, 8), 0.5), OBS_STATE: torch.full((4,), index / 8)}
+
+    def make_policy(*, pretrained_path=None, **kwargs):
+        policy = make_dummy_policy()
+        policy.config.normalization_mapping = {}
+        if pretrained_path is not None:
+            policy.load_state_dict(load_file(pretrained_path / "model.safetensors"))
+        return policy
+
+    monkeypatch.setattr(trainer, "make_train_eval_datasets", lambda cfg: (ImageDataset(), None))
+    monkeypatch.setattr(trainer, "make_policy", make_policy)
+    monkeypatch.setattr(
+        trainer,
+        "make_pre_post_processors",
+        lambda **kwargs: (_pipeline(), _pipeline()),
+    )
+    # The normal config rejects the GPU backend on CPU. Inject the same step on CPU so this
+    # regression can run in the dataset CI tier without requiring accelerator hardware.
+    monkeypatch.setattr(
+        trainer,
+        "_make_image_augmentation",
+        lambda cfg, dataset, device, rank: ImageAugmentationProcessorStep(
+            config=ImageTransformsConfig(
+                enable=True,
+                max_num_transforms=1,
+                tfs={
+                    "brightness": ImageTransformConfig(type="ColorJitter", kwargs={"brightness": (0.5, 1.5)})
+                },
+            ),
+            device=str(device),
+            seed=cfg.seed + rank,
+        ),
+    )
+    batches = []
+    preprocess = trainer._preprocess_dataset_batch
+
+    def record_batch(batch, *args):
+        batches.append(batch[CAM_A].clone())
+        return preprocess(batch, *args)
+
+    monkeypatch.setattr(trainer, "_preprocess_dataset_batch", record_batch)
+
+    def run(name, steps, checkpoint=None):
+        policy_cfg = make_dummy_policy().config
+        policy_cfg.push_to_hub = False
+        policy_cfg.normalization_mapping = {}
+        cfg = TrainPipelineConfig(
+            dataset=DatasetConfig(repo_id="lerobot/dummy"),
+            policy=policy_cfg,
+            output_dir=tmp_path / name,
+            steps=steps,
+            batch_size=2,
+            num_workers=0,
+            save_freq=2,
+            log_freq=0,
+            env_eval_freq=0,
+            seed=123,
+            resume=checkpoint is not None,
+            optimizer=policy_cfg.get_optimizer_preset(),
+        )
+        cfg.trackio.enable = False
+        cli_args = ["lerobot-train"]
+        if checkpoint is not None:
+            cli_args.append(f"--config_path={checkpoint / 'pretrained_model'}")
+        monkeypatch.setattr(sys, "argv", cli_args)
+        batches.clear()
+        trainer.train(cfg)
+        return list(batches)
+
+    uninterrupted = run("uninterrupted", 4)
+    first_half = run("interrupted", 2)
+    resumed = run("resumed", 4, tmp_path / "interrupted/checkpoints/000002")
+    assert len(uninterrupted) == 4 and len(first_half) == len(resumed) == 2
+    for actual, expected in zip(first_half + resumed, uninterrupted, strict=True):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.dataset
 def test_trainer_path_keeps_unprefixed_camera_keys_and_custom_columns(cpu_generator):
     """The step is applied to the batch dict directly, so nothing `batch_to_transition` would drop is lost.
 

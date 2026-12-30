@@ -152,6 +152,40 @@ class TestResume:
         for key, tensor in original["state"][0].items():
             assert torch.equal(restored["state"][0][key], tensor), key
 
+    def test_augmentation_rng_round_trip_keeps_rank_states_separate(self, tmp_path, monkeypatch):
+        cfg = make_cfg()
+        policy = make_dummy_policy()
+        expected = {}
+        for rank in (0, 1):
+            monkeypatch.setattr("lerobot.common.train_utils.is_main_process", lambda rank=rank: rank == 0)
+            generator = torch.Generator().manual_seed(100 + rank)
+            torch.rand(7, generator=generator)
+            accelerator = passthrough_accelerator()
+            accelerator.process_index = rank
+            save_checkpoint(
+                tmp_path,
+                step=2,
+                cfg=cfg,
+                policy=policy,
+                optimizer=torch.optim.Adam(policy.parameters()),
+                accelerator=accelerator,
+                augmentation_generator=generator,
+            )
+            expected[rank] = torch.rand(16, generator=generator)
+
+        cfg.checkpoint_path = tmp_path
+        for rank in (0, 1):
+            restored = torch.Generator().manual_seed(999)
+            assert resume_before_prepare(cfg, augmentation_generator=restored, process_index=rank) == 2
+            torch.testing.assert_close(torch.rand(16, generator=restored), expected[rank], atol=0, rtol=0)
+
+    def test_resume_without_augmentation_rng_keeps_the_generator_unchanged(self, tmp_path):
+        cfg, _, _ = self._checkpointed_run(tmp_path)
+        generator = torch.Generator().manual_seed(100)
+        initial_state = generator.get_state().clone()
+        assert resume_before_prepare(cfg, augmentation_generator=generator) == 42
+        assert torch.equal(generator.get_state(), initial_state)
+
     def test_fp16_scaler_survives_the_round_trip(self, tmp_path):
         """The non-sharded fp16 contract: a resume keeps the calibrated loss scale.
 
