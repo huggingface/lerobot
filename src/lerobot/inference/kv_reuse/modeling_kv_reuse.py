@@ -82,6 +82,15 @@ class KVReuseStats:
             Those checks that came out reusable. Padded cameras are left out of both counts deliberately: one
             is a constant image and matches forever, so counting it would overstate the vision-skip rate by a
             camera's worth.
+        checked_per_camera (`dict[str, int]`, *optional*):
+            ``cameras_checked`` split by camera name, same exclusions.
+        reused_per_camera (`dict[str, int]`, *optional*):
+            ``cameras_reused`` split by camera name. The totals say how much vision work was skipped; this
+            says *which* camera earned it. A camera that is reused on every call while the others are not
+            is either a static view or a sensor that has stopped delivering frames, and the name is what a
+            camera-health monitor needs to tell the operator. Deciding between the two is not this
+            wrapper's job: reuse is neutral to a frozen camera, since the reused tokens are exactly what a
+            recompute of the same bytes would give.
         max_patch_delta (`dict[str, float]`, *optional*):
             Worst patch delta observed per camera, in uint8 levels. Compare against the ``tau`` in force: a
             value far below it means ``tau`` has room, a value hugging it means the gate is deciding on noise.
@@ -97,6 +106,8 @@ class KVReuseStats:
     forced_refreshes: int = 0
     cameras_checked: int = 0
     cameras_reused: int = 0
+    checked_per_camera: dict[str, int] = field(default_factory=dict)
+    reused_per_camera: dict[str, int] = field(default_factory=dict)
     max_patch_delta: dict[str, float] = field(default_factory=dict)
     rel_rms: list[float] = field(default_factory=list)
     max_abs: list[float] = field(default_factory=list)
@@ -112,6 +123,19 @@ class KVReuseStats:
             return 0.0
         return self.cameras_reused / self.cameras_checked
 
+    @property
+    def reuse_rate_per_camera(self) -> dict[str, float]:
+        """Fraction of each camera's checks that came out reusable.
+
+        Returns:
+            `dict[str, float]`: Camera name to a value in ``[0, 1]``, for every camera checked so far.
+        """
+        return {
+            camera: self.reused_per_camera.get(camera, 0) / checked
+            for camera, checked in self.checked_per_camera.items()
+            if checked
+        }
+
     def summary(self) -> dict[str, Any]:
         """Return a flat, JSON-serialisable summary.
 
@@ -126,6 +150,9 @@ class KVReuseStats:
             "reuse_rate": self.reuse_rate,
             "cameras_reused": self.cameras_reused,
             "cameras_checked": self.cameras_checked,
+            "reused_per_camera": dict(self.reused_per_camera),
+            "checked_per_camera": dict(self.checked_per_camera),
+            "reuse_rate_per_camera": self.reuse_rate_per_camera,
             "max_patch_delta": dict(self.max_patch_delta),
             "verifications": len(self.rel_rms),
             "rel_rms_max": max(self.rel_rms) if self.rel_rms else None,
@@ -522,6 +549,10 @@ class KVReusePolicy:
             if camera not in padded:
                 self.stats.cameras_checked += 1
                 self.stats.cameras_reused += int(unchanged)
+                self.stats.checked_per_camera[camera] = self.stats.checked_per_camera.get(camera, 0) + 1
+                self.stats.reused_per_camera[camera] = self.stats.reused_per_camera.get(camera, 0) + int(
+                    unchanged
+                )
 
         return reusable
 

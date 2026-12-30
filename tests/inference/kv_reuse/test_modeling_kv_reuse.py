@@ -327,6 +327,31 @@ def test_a_padded_camera_is_not_counted_as_a_reuse_win(make_wrapped, batch_facto
     assert wrapped.stats.cameras_checked == 4  # the padded camera is not among them
     assert wrapped.stats.cameras_reused == 0
     assert wrapped.stats.reuse_rate == 0.0
+    assert "observation.images.empty" not in wrapped.stats.checked_per_camera
+
+
+def test_reuse_is_counted_per_camera_so_a_camera_that_never_changes_is_named(make_wrapped, batch_factory):
+    # A camera whose bytes never change while the others do is either a static view or a stuck
+    # sensor. The totals cannot say which camera it is; the per-camera counts name it, which is
+    # what a camera-health monitor downstream needs.
+    wrapped = make_wrapped(KVReuseConfig(reuse_mode="exact", refresh_every=0))
+
+    for step in range(4):
+        batch = batch_factory(shift=0.0)
+        batch[WRIST] = batch[WRIST] + float(step)  # the wrist camera moves; the top camera is frozen
+        wrapped.predict_action_chunk(batch)
+
+    assert wrapped.stats.checked_per_camera == {TOP: 4, WRIST: 4}
+    assert wrapped.stats.reused_per_camera == {TOP: 3, WRIST: 0}
+    assert wrapped.stats.cameras_checked == 8  # the totals are the sums over cameras
+    assert wrapped.stats.cameras_reused == 3
+    assert wrapped.stats.reuse_rate_per_camera == {TOP: 0.75, WRIST: 0.0}
+
+    summary = wrapped.stats.summary()
+    assert summary["reused_per_camera"] == {TOP: 3, WRIST: 0}
+    assert summary["checked_per_camera"] == {TOP: 4, WRIST: 4}
+    assert summary["reuse_rate_per_camera"] == {TOP: 0.75, WRIST: 0.0}
+    json.dumps(summary)  # still flat and serialisable
 
 
 def test_the_reuse_rate_is_zero_before_anything_has_been_checked():
