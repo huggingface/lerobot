@@ -82,6 +82,10 @@ class PI05Config(PreTrainedConfig):
         DEFAULT_IMAGE_SIZE,
         DEFAULT_IMAGE_SIZE,
     )  # see openpi `preprocessing_pytorch.py`
+    # openpi resizes with PIL, which antialiases on downscale; `resize_with_pad_torch` does
+    # not unless this is set. Defaults to False to match released LeRobot checkpoints, which
+    # were fine-tuned without antialiasing. Set True to match openpi-pretrained checkpoints.
+    antialias_resize: bool = False
 
     # Add empty images. Used to add empty cameras when no image features are present.
     empty_cameras: int = 0
