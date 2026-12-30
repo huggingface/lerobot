@@ -138,6 +138,35 @@ def test_delete_single_episode(sample_dataset, tmp_path):
     assert len(new_dataset) == 40
 
 
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda ds, out: delete_episodes(ds, episode_indices=[2], output_dir=out),
+        lambda ds, out: remove_feature(ds, "observation.state", output_dir=out),
+    ],
+    ids=["delete_episodes", "remove_feature"],
+)
+def test_edit_keeps_file_size_settings(sample_dataset, tmp_path, edit):
+    """Edited datasets keep the chunk and file size settings of their source."""
+    output_dir = tmp_path / "edited"
+    sample_dataset.meta.update_chunk_settings(
+        chunks_size=7, data_files_size_in_mb=3, video_files_size_in_mb=5
+    )
+
+    with (
+        patch("lerobot.datasets.dataset_metadata.get_safe_version") as mock_get_safe_version,
+        patch("lerobot.datasets.dataset_metadata.snapshot_download") as mock_snapshot_download,
+    ):
+        mock_get_safe_version.return_value = "v3.0"
+        mock_snapshot_download.return_value = str(output_dir)
+
+        new_dataset = edit(sample_dataset, output_dir)
+
+    assert new_dataset.meta.chunks_size == 7
+    assert new_dataset.meta.data_files_size_in_mb == 3
+    assert new_dataset.meta.video_files_size_in_mb == 5
+
+
 def test_delete_multiple_episodes(sample_dataset, tmp_path):
     """Test deleting multiple episodes."""
     output_dir = tmp_path / "filtered"
