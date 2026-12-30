@@ -1,0 +1,142 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+import shutil
+from collections import Counter
+from pathlib import Path
+
+import draccus
+import numpy as np
+import pytest
+import torch
+from torch.utils.data import DataLoader
+
+pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
+
+from lerobot.configs import FeatureType, MultiDatasetConfig, PolicyFeature
+from lerobot.datasets import LeRobotDataset, MultiLeRobotDataset, language_feature_info, load_info, write_info
+from lerobot.datasets.factory import _make_multi_dataset
+from lerobot.policies import ACTConfig
+from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
+from lerobot.utils.feature_utils import dataset_to_policy_features
+
+pytestmark = pytest.mark.dataset
+
+CAMERA = f"{OBS_IMAGES}.top"
+FEATURES = {
+    CAMERA: {"dtype": "image", "shape": (16, 24, 3), "names": ["height", "width", "channels"]},
+    OBS_STATE: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+    ACTION: {"dtype": "float32", "shape": (3,), "names": ["x", "y", "z"]},
+}
+
+
+def _write_dataset(root: Path, features: dict[str, dict], fps: int) -> dict[str, str]:
+    """Write two episodes of four frames, and return their entry in a mixture."""
+    rng = np.random.default_rng(0)
+    dataset = LeRobotDataset.create(
+        f"test/{root.name}", fps=fps, features=features, root=root, use_videos=False
+    )
+    for _ in range(2):
+        for _ in range(4):
+            frame = {key: rng.random(feature["shape"], dtype=np.float32) for key, feature in features.items()}
+            dataset.add_frame({**frame, "task": root.name})
+        dataset.save_episode()
+    dataset.finalize()
+    return {"repo_id": dataset.repo_id, "root": str(root)}
+
+
+def _make_mixture(tmp_path: Path, entries: list[dict]) -> MultiLeRobotDataset:
+    config_path = tmp_path / "mixture.json"
+    config_path.write_text(json.dumps({"datasets": entries}))
+    mixture_cfg = draccus.parse(MultiDatasetConfig, config_path=config_path, args=[])
+    return _make_multi_dataset(mixture_cfg, ACTConfig(chunk_size=2, n_action_steps=2))
+
+
+def test_mixture_returns_the_samples_of_its_datasets(tmp_path):
+    """The datasets differ in names, dimensions, axis order of the camera, fps and selected episodes."""
+    other_features = {
+        "top": {"dtype": "image", "shape": (3, 16, 24), "names": ["channels", "height", "width"]},
+        "qpos": {"dtype": "float32", "shape": (4,), "names": ["a", "b", "c", "d"]},
+        ACTION: FEATURES[ACTION],
+    }
+    transforms = [
+        {"type": "rename_features", "rename_map": {"top": CAMERA, "qpos": OBS_STATE}},
+        {"type": "select_vector_dims", "keys": [OBS_STATE], "indices": [2, 1, 0]},
+    ]
+    entries = [
+        _write_dataset(tmp_path / "a", FEATURES, fps=10),
+        {**_write_dataset(tmp_path / "b", other_features, fps=20), "episodes": [1], "transforms": transforms},
+    ]
+    dataset = _make_mixture(tmp_path, entries)
+
+    # ACT predicts two steps, which are 1 / fps apart in each dataset.
+    single_a = LeRobotDataset(**entries[0], delta_timestamps={ACTION: [0, 1 / 10]}, return_uint8=True)
+    single_b = LeRobotDataset(
+        entries[1]["repo_id"],
+        root=entries[1]["root"],
+        episodes=[1],
+        delta_timestamps={ACTION: [0, 1 / 20]},
+        return_uint8=True,
+    )
+    expected = [{**sample, "dataset_index": torch.tensor(0)} for sample in single_a]
+    for sample in single_b:
+        sample[CAMERA], sample[OBS_STATE] = sample.pop("top"), sample.pop("qpos")[[2, 1, 0]]
+        expected.append({**sample, "dataset_index": torch.tensor(1)})
+
+    assert len(dataset) == dataset.num_frames == len(expected) == 12
+    assert dataset.num_episodes == 3
+    assert dataset.meta.total_frames == 16
+    assert dataset.meta.fps == {0: 10, 1: 20}
+    for idx, sample in enumerate(expected):
+        for actual in (dataset[idx], dataset[idx - len(expected)]):
+            assert actual.keys() == sample.keys()
+            assert all(np.array_equal(actual[key], value) for key, value in sample.items())
+
+    # The names of the state differ, those of the action are the same.
+    assert dataset.schema.features[OBS_STATE] == {"dtype": "float32", "shape": (3,), "names": None}
+    assert dataset.schema.features[ACTION] == FEATURES[ACTION]
+    policy_features = dataset_to_policy_features(dataset.schema.features)
+    assert policy_features[CAMERA] == PolicyFeature(type=FeatureType.VISUAL, shape=(3, 16, 24))
+
+    seen = Counter()
+    loader = DataLoader(dataset, batch_size=4, shuffle=True, num_workers=2, multiprocessing_context="spawn")
+    for batch in loader:
+        assert batch[ACTION].shape == (4, 2, 3)
+        seen.update(zip(batch["dataset_index"].tolist(), batch["index"].tolist(), strict=True))
+    assert seen == Counter((int(sample["dataset_index"]), int(sample["index"])) for sample in expected)
+
+
+@pytest.mark.parametrize(
+    ("key", "feature"),
+    [
+        (OBS_STATE, None),
+        (OBS_STATE, {**FEATURES[OBS_STATE], "shape": (2,), "names": ["x", "y"]}),
+        (CAMERA, {**FEATURES[CAMERA], "dtype": "video"}),
+        ("language_events", language_feature_info()["language_events"]),
+    ],
+    ids=["missing", "shape", "image_and_video", "language"],
+)
+def test_mixture_rejects_different_features_before_reading_data(tmp_path, key, feature):
+    entries = [_write_dataset(tmp_path / name, FEATURES, fps=10) for name in ("a", "b")]
+    info = load_info(tmp_path / "b")
+    info.features.pop(key, None)
+    if feature is not None:
+        info.features[key] = feature
+    write_info(info, tmp_path / "b")
+    for name in ("a", "b"):
+        shutil.rmtree(tmp_path / name / "data")
+
+    with pytest.raises(ValueError, match=f"datasets 0 and 1 .*{key}"):
+        _make_mixture(tmp_path, entries)
