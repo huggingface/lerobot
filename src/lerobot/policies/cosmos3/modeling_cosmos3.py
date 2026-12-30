@@ -32,7 +32,7 @@ import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 
 from lerobot.lerobot_types import BatchType, PolicyOutput
-from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_STATE, PREDICTED_CANVAS, STEPS_SUFFIX
 from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.import_utils import _diffusers_available, _transformers_available, require_package
 
@@ -267,7 +267,7 @@ class Cosmos3Policy(PreTrainedPolicy):
         config.
         """
         self.eval()
-        actions, _ = self.model.generate(
+        actions, latents = self.model.generate(
             input_ids=batch["input_ids"],
             pixel_values_videos_gen=batch["pixel_values_videos_gen"],
             video_grid_thw_gen=batch["video_grid_thw_gen"],
@@ -283,7 +283,14 @@ class Cosmos3Policy(PreTrainedPolicy):
             negative_attention_mask=batch.get("negative_attention_mask"),
             negative_mm_token_type_ids=batch.get("negative_mm_token_type_ids"),
         )
-        return PolicyOutput(action=actions[:, :, : self.config.original_action_dim])
+        output = PolicyOutput(action=actions[:, :, : self.config.original_action_dim])
+        if self.config.save_predicted_video:
+            # Frame zero conditions generation. Frame one is the result of action zero.
+            video = self.model.network.decode_video(latents)[:, :, 1:].float()
+            frames = ((video.clamp(-1, 1) + 1) * 127.5).round().to(torch.uint8)
+            output[PREDICTED_CANVAS] = frames.transpose(1, 2)
+            output[PREDICTED_CANVAS + STEPS_SUFFIX] = list(range(self.config.chunk_size))
+        return output
 
     def chunk_inference_spec(self) -> ChunkPolicySpec:
         """

@@ -33,7 +33,7 @@ from lerobot.policies.flux3 import make_flux3_pre_post_processors
 from lerobot.processor import PolicyProcessorPipeline, ProcessorStep
 from lerobot.processor.factory import make_policy_processor_pipelines
 from lerobot.scripts.lerobot_eval import eval_policy_all, rollout
-from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_STATE, PREDICTED_CANVAS, STEPS_SUFFIX
 from tests.fixtures.toy_env import ToyEnvConfig
 from tests.policies.flux3.helpers import task_config
 
@@ -299,3 +299,34 @@ def test_rollout_saves_recordings_at_the_step_cap(tmp_path):
         dataset = LeRobotDataset(repo_id=f"eval_recording_env_{index}", root=root)
         assert [bool(dataset[i]["next.done"].item()) for i in range(len(dataset))] == expected
         assert bool(dataset[len(dataset) - 1]["next.success"].item()) == (index == 0)
+
+
+def test_rollout_keeps_only_the_frames_of_executed_actions():
+    class VideoPolicy(_RecordingPolicy):
+        def predict_action_chunk(self, observation):
+            base = 10 * len(self.inputs)
+            action = super().predict_action_chunk(observation)[ACTION]
+            frames = torch.arange(base, base + 3, dtype=torch.uint8).view(1, 3, 1, 1, 1)
+            return {
+                ACTION: action.expand(-1, 3, -1),
+                PREDICTED_CANVAS: frames.expand(-1, -1, 3, 8, 8),
+                PREDICTED_CANVAS + STEPS_SUFFIX: [0, 1, 2],
+            }
+
+    policy = VideoPolicy()
+    policy.spec = ChunkPolicySpec(prediction_steps=3, execution_steps=1)
+    policy.config.prediction_features = {PREDICTED_CANVAS: PolicyFeature(FeatureType.VISUAL, (3, 8, 8))}
+    env = gym.vector.SyncVectorEnv([_TwoStepEnv])
+    try:
+        result = rollout(
+            env,
+            policy,
+            PolicyProcessorPipeline(steps=[]),
+            PolicyProcessorPipeline(steps=[]),
+            *make_policy_processor_pipelines([], []),
+            seeds=[0],
+        )
+    finally:
+        env.close()
+    assert result[PREDICTED_CANVAS].shape == (2, 8, 8, 3)
+    assert result[PREDICTED_CANVAS][:, 0, 0, 0].tolist() == [0, 10]

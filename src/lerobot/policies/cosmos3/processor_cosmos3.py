@@ -70,7 +70,7 @@ from lerobot.utils.constants import (
 from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
 
-from .configuration_cosmos3 import RESOLUTION_TIER_LIMITS, Cosmos3Config
+from .configuration_cosmos3 import VIDEO_CANVAS_SIZES, Cosmos3Config, canvas_layout
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import AutoTokenizer
@@ -82,25 +82,6 @@ else:
 # frames read from the action names `[<prefix>_]<type>_<index>`.
 ROTATION_WIDTHS = {"rot6d": 6, "rot9d": 9, "axisangle": 3, "euler_xyz": 3, "quat_xyzw": 4, "quat_wxyz": 4}
 CHANNEL_TYPES = ("pos", *ROTATION_WIDTHS, "gripper", "joint")
-# Video canvases of every resolution tier by aspect ratio, (width, height) (native `VIDEO_RES_SIZE_INFO`).
-VIDEO_CANVAS_SIZES: dict[str, dict[str, tuple[int, int]]] = {
-    "256": {"1,1": (256, 256), "4,3": (320, 256), "3,4": (256, 320), "16,9": (320, 192), "9,16": (192, 320)},
-    "480": {
-        "1,1": (640, 640),
-        "4,3": (736, 544),
-        "3,4": (544, 736),
-        "16,9": (832, 480),
-        "9,16": (480, 832),
-        "2,3": (512, 768),
-    },
-    "720": {
-        "1,1": (960, 960),
-        "4,3": (1104, 832),
-        "3,4": (832, 1104),
-        "16,9": (1280, 720),
-        "9,16": (720, 1280),
-    },
-}
 # Multi view template of the prompt framing (native `DEFAULT_VIEWPOINT_TEMPLATES["concat_view"]`).
 CONCAT_VIEW_TEMPLATE = "This video contains concatenated views from multiple camera perspectives."
 # Token that starts the generation stream, appended to the prompt after the end of turn token.
@@ -370,9 +351,7 @@ class Cosmos3VideoCanvasProcessorStep(ComplementaryDataProcessorStep):
     def fit_canvas(self, frames: Tensor) -> tuple[Tensor, tuple[int, int]]:
         """Fit uint8 frames `[B,T,3,H,W]` into the canvas of their resolution tier, returns it and the content size."""
         height, width = frames.shape[-2:]
-        canvas_h, canvas_w = self.canvas_size(height, width)
-        scale = min(canvas_w / width, canvas_h / height, 1.0)
-        content_h, content_w = int(scale * height + 0.5), int(scale * width + 0.5)
+        (canvas_h, canvas_w), (content_h, content_w) = canvas_layout(height, width)
         batch_size, num_frames = frames.shape[:2]
         canvas = frames.flatten(0, 1)
         if (content_h, content_w) != (height, width):
@@ -386,18 +365,6 @@ class Cosmos3VideoCanvasProcessorStep(ComplementaryDataProcessorStep):
             mode = "replicate" if pad_right >= content_w or pad_bottom >= content_h else "reflect"
             canvas = F.pad(canvas.float(), (0, pad_right, 0, pad_bottom), mode=mode).to(torch.uint8)
         return canvas.unflatten(0, (batch_size, num_frames)), (content_h, content_w)
-
-    def canvas_size(self, height: int, width: int) -> tuple[int, int]:
-        """Height and width of the canvas of the resolution tier of a `height` x `width` frame."""
-        shorter_side = min(height, width)
-        tiers = [tier for tier, limit in RESOLUTION_TIER_LIMITS if shorter_side <= limit]
-        if not tiers:
-            raise ValueError(
-                f"Unsupported {height}x{width} canvas, the shorter side exceeds {RESOLUTION_TIER_LIMITS[-1][1]}."
-            )
-        # The first aspect ratio wins a tie.
-        sizes = VIDEO_CANVAS_SIZES[tiers[0]].values()
-        return min(sizes, key=lambda size: abs(height / width - size[1] / size[0]))[::-1]
 
     def get_config(self) -> dict[str, Any]:
         return {

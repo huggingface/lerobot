@@ -52,6 +52,7 @@ PREDICTION = "prediction"
 PREDICTION_PREFIX = PREDICTION + "."
 PREDICTED_ACTION = PREDICTION_PREFIX + ACTION  # the chunk as the policy returned it, model coordinates
 PREDICTION_IMAGES = PREDICTION_PREFIX + "images"
+PREDICTED_CANVAS = PREDICTION_IMAGES + ".canvas"
 PREDICTION_BOXES = PREDICTION_PREFIX + "boxes"
 # Companion of a value predicted at several actions of a chunk: the chunk index of each.
 STEPS_SUFFIX = "_steps"
