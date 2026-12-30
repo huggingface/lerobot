@@ -506,6 +506,11 @@ with zero gains and zero torque. A successful local write does not confirm deliv
 
 Recording stores the action as it was requested, in the units of the robot's action features: the 64 token values for SONIC, the joystick values and arm targets for GR00T and Holosoma. With SONIC, the observation is the 64-value token the decoder last ran, recorded as `observation.state`, and the camera frames. The G1's joint and IMU readings are not part of it.
 
+Each recorded frame needs a finite value for every action in the dataset schema. A live joystick update
+may change a single axis, but it cannot be saved as a complete command if other required values are missing.
+Use `--interpolation_multiplier=1` for controller inputs. Rollout cannot interpolate joystick commands
+or latent tokens as joint positions.
+
 ### Faults and Timeouts
 
 `ControlledRobot` handles failures in both the controller thread and calls from the application.
@@ -525,11 +530,13 @@ motion. If the driver stays offline or stops providing motor states, the control
 once the last accepted feedback exceeds `feedback_timeout_s`. Disconnect and reconnect after a failure.
 
 The G1 driver reports a connection once it receives its first motor state. This flag does not track
-camera availability. If a configured camera disconnects, the controller clears buffered commands and
-rejects new task commands. The balance controller can still use motor and IMU feedback.
+camera availability. If a configured camera disconnects or its latest frame expires, the controller
+discards pending motion and rejects new task commands. Balance can continue with motor and IMU feedback.
+Wait for a fresh frame, read the scene again and send a new command.
+
 LeRobot checks motor feedback before each homing command, direct arm write and controller step.
-If inference stalls, the watchdog requests a stop when the sample used for that step expires, even if
-the driver has since received newer samples. The watchdog cannot interrupt a blocked transport write.
+If the control loop stalls while reading feedback or computing targets, the watchdog requests a stop
+when the last sample used by the loop expires. It cannot interrupt a blocked transport write.
 
 Commands and feedback age separately. Arm targets sent next to a locomotion controller do not refresh
 the command deadline, so moving the arms never keeps a walking command alive. Both deadlines are checked
@@ -594,8 +601,12 @@ prediction leaves history unchanged. Calling `run_step()` directly accepts the p
 Use `ControlledRobot.stop()` to end control and reject pending commands. Disconnect and reconnect
 before sending another command.
 
-Drivers implementing `LowLevelControl` accept `feedback_timeout_s` in `reset()` to check feedback
-throughout homing. They also provide `prepare_direct_action(action)`. It returns a function
+Drivers implementing `LowLevelControl` accept the optional keyword arguments `feedback_timeout_s`
+and `stop_event` in `reset()`. During homing, check the feedback age and cancellation event before
+each write. Use `stop_event.wait(delay)` when an event is supplied so a stop can interrupt the wait.
+After a simulator reset, wait for the first new motor sample before resuming control.
+
+Drivers also provide `prepare_direct_action(action)`. It returns a function
 that writes the prepared targets. This lets the G1 compute arm gravity compensation outside the motor
 lock. The wrapper checks the session and deadlines again under the lock before calling that function.
 

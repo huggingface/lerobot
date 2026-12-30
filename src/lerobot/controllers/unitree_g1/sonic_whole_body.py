@@ -61,7 +61,7 @@ TOKEN_DIM = 64  # decoder latent size
 HISTORY_LEN = 10  # proprioception frames the decoder conditions on
 
 # Latent-token feature-key prefixes: action carries the token, obs echoes it back under the
-# same keys (like an arm's ``<joint>.pos``), so rollout can hold and home to an observed token.
+# same keys so rollout can repeat the last token to hold. A token is not a joint pose.
 TOKEN_ACTION_PREFIX = "motion_token"  # nosec B105 - feature-key prefix, not a secret
 TOKEN_STATE_PREFIX = TOKEN_ACTION_PREFIX
 
