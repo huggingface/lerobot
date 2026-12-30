@@ -26,6 +26,7 @@ from lerobot.controllers import (
     GrootLocomotionConfig,
     HolosomaLocomotionConfig,
     SonicWholeBodyConfig,
+    hub,
     make_controller,
 )
 from lerobot.utils import import_utils
@@ -84,11 +85,15 @@ assert lerobot.controllers.ControlledRobot.__name__ == "ControlledRobot"
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("package", ["onnxruntime", "onnx"])
-def test_loading_a_checkpoint_names_the_missing_extra(monkeypatch: pytest.MonkeyPatch, package: str) -> None:
-    from lerobot.controllers import hub
-
-    monkeypatch.setitem(import_utils._require_package_cache, package, False)
+@pytest.mark.parametrize(
+    ("runtime", "metadata", "package"),
+    [(False, False, "onnxruntime"), (False, True, "onnxruntime"), (True, False, "onnx")],
+)
+def test_loading_a_checkpoint_names_the_missing_extra(
+    monkeypatch: pytest.MonkeyPatch, runtime: bool, metadata: bool, package: str
+) -> None:
+    monkeypatch.setitem(import_utils._require_package_cache, "onnxruntime", runtime)
+    monkeypatch.setitem(import_utils._require_package_cache, "onnx", metadata)
     download = MagicMock()
     monkeypatch.setattr(hub, "hf_hub_download", download)
 
