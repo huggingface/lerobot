@@ -187,6 +187,10 @@ def flatten_n1_7_modality_stats(
 
 
 def rot6d_to_matrix(rot6d: np.ndarray) -> np.ndarray:
+    return _rot6d_to_matrix_batch(rot6d.reshape(6))
+
+
+def _rot6d_to_matrix_batch(rot6d: np.ndarray) -> np.ndarray:
     rows: np.ndarray = rot6d.reshape(*rot6d.shape[:-1], 2, 3).astype(np.float64)
     row1, row2 = rows[..., 0, :], rows[..., 1, :]
     row1 = row1 / np.linalg.norm(row1, axis=-1, keepdims=True)
@@ -197,7 +201,7 @@ def rot6d_to_matrix(rot6d: np.ndarray) -> np.ndarray:
 
 def xyz_rot6d_to_homogeneous(xyz_rot6d: np.ndarray) -> np.ndarray:
     transform = np.zeros((*xyz_rot6d.shape[:-1], 4, 4), dtype=np.float64)
-    transform[..., :3, :3] = rot6d_to_matrix(xyz_rot6d[..., 3:])
+    transform[..., :3, :3] = _rot6d_to_matrix_batch(xyz_rot6d[..., 3:])
     transform[..., :3, 3] = xyz_rot6d[..., :3]
     transform[..., 3, 3] = 1
     return transform

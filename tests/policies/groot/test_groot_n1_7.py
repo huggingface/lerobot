@@ -50,7 +50,7 @@ from lerobot.policies.groot.processor_groot import (
     _transform_n1_7_image_for_vlm_torch,
     make_groot_pre_post_processors,
 )
-from lerobot.policies.groot.utils import relative_eef_to_absolute
+from lerobot.policies.groot.utils import relative_eef_to_absolute, rot6d_to_matrix
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
     PolicyProcessorPipeline,
@@ -1395,6 +1395,12 @@ def test_groot_n1_7_action_decode_applies_named_libero_transform_from_modality_k
         ]
     )
     torch.testing.assert_close(output[TransitionKey.ACTION], expected)
+
+
+@pytest.mark.parametrize("shape", [(6,), (1, 6), (2, 3)])
+def test_rot6d_to_matrix_returns_a_single_rotation(shape):
+    rows = np.eye(3)[:2].reshape(shape)
+    np.testing.assert_array_equal(rot6d_to_matrix(rows), np.eye(3), strict=True)
 
 
 def test_relative_eef_decode_composes_each_chunk_with_its_own_reference():
