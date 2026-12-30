@@ -633,3 +633,152 @@ def test_tools_setter_clears_key_when_set_to_none(tmp_path):
     with open(root / INFO_PATH) as f:
         info_on_disk = json.load(f)
     assert "tools" not in info_on_disk
+
+
+# ── Path template validation ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("field", "template"),
+    [
+        ("data_path", "../outside/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"),
+        ("data_path", "/tmp/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"),
+        ("data_path", "C:/outside/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"),
+        ("data_path", "..\\outside\\chunk-{chunk_index:03d}\\file-{file_index:03d}.parquet"),
+        ("data_path", "\\\\server\\share\\chunk-{chunk_index:03d}\\file-{file_index:03d}.parquet"),
+        ("video_path", "../outside/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"),
+        ("video_path", "/tmp/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"),
+        ("video_path", "C:/outside/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"),
+        ("video_path", "..\\outside\\chunk-{chunk_index:03d}\\file-{file_index:03d}.mp4"),
+    ],
+)
+def test_metadata_rejects_path_templates_outside_root(tmp_path, field, template):
+    """Loading info.json rejects absolute, drive-qualified, UNC and parent paths."""
+    root = tmp_path / "paths"
+    LeRobotDatasetMetadata.create(
+        repo_id="test/paths",
+        fps=DEFAULT_FPS,
+        features=VIDEO_FEATURES,
+        robot_type=DUMMY_ROBOT_TYPE,
+        root=root,
+        use_videos=True,
+    )
+    info_path = root / INFO_PATH
+    with open(info_path, encoding="utf-8") as f:
+        raw = json.load(f)
+    raw[field] = template
+    with open(info_path, "w", encoding="utf-8") as f:
+        json.dump(raw, f)
+
+    with pytest.raises(ValueError, match=field):
+        LeRobotDatasetMetadata(repo_id="test/paths", root=root)
+
+
+def test_file_paths_remain_relative_to_dataset_root(tmp_path):
+    """Valid templates still return relative paths for each episode's files."""
+    root = tmp_path / "relative"
+    meta = LeRobotDatasetMetadata.create(
+        repo_id="test/relative",
+        fps=DEFAULT_FPS,
+        features=VIDEO_FEATURES,
+        robot_type=DUMMY_ROBOT_TYPE,
+        root=root,
+        use_videos=True,
+    )
+    meta.episodes = [
+        {
+            "data/chunk_index": 1,
+            "data/file_index": 2,
+            "videos/observation.images.laptop/chunk_index": 3,
+            "videos/observation.images.laptop/file_index": 4,
+        }
+    ]
+
+    data_path = meta.get_data_file_path(0)
+    video_path = meta.get_video_file_path(0, "observation.images.laptop")
+    assert data_path == Path("data/chunk-001/file-002.parquet")
+    assert video_path == Path("videos/observation.images.laptop/chunk-003/file-004.mp4")
+    assert not data_path.is_absolute()
+    assert not video_path.is_absolute()
+
+
+def test_file_path_getters_reject_info_modified_after_load(tmp_path):
+    """Getters cannot be bypassed by mutating the in-memory info templates."""
+    root = tmp_path / "mutated"
+    meta = LeRobotDatasetMetadata.create(
+        repo_id="test/mutated",
+        fps=DEFAULT_FPS,
+        features=VIDEO_FEATURES,
+        robot_type=DUMMY_ROBOT_TYPE,
+        root=root,
+        use_videos=True,
+    )
+    meta.episodes = [
+        {
+            "data/chunk_index": 0,
+            "data/file_index": 0,
+            "videos/observation.images.laptop/chunk_index": 0,
+            "videos/observation.images.laptop/file_index": 0,
+        }
+    ]
+
+    meta.info.data_path = "../outside/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
+    with pytest.raises(ValueError, match="data_path"):
+        meta.get_data_file_path(0)
+
+    meta.info.video_path = "../outside/{video_key}-{chunk_index:03d}-{file_index:03d}.mp4"
+    with pytest.raises(ValueError, match="video_path"):
+        meta.get_video_file_path(0, "observation.images.laptop")
+
+
+def test_video_key_cannot_format_a_path_outside_root(tmp_path):
+    """A malicious video feature key cannot escape the root through formatting."""
+    root = tmp_path / "video_key"
+    meta = LeRobotDatasetMetadata.create(
+        repo_id="test/video_key",
+        fps=DEFAULT_FPS,
+        features=VIDEO_FEATURES,
+        robot_type=DUMMY_ROBOT_TYPE,
+        root=root,
+        use_videos=True,
+    )
+    vid_key = "../../outside"
+    meta.episodes = [
+        {
+            f"videos/{vid_key}/chunk_index": 0,
+            f"videos/{vid_key}/file_index": 0,
+        }
+    ]
+
+    with pytest.raises(ValueError, match="video_path"):
+        meta.get_video_file_path(0, vid_key)
+
+
+def test_file_path_rejects_symlink_escape(tmp_path):
+    """A path that stays lexically relative but resolves through a symlink outside is rejected."""
+    root = tmp_path / "symlinked"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    meta = LeRobotDatasetMetadata.create(
+        repo_id="test/symlinked",
+        fps=DEFAULT_FPS,
+        features=SIMPLE_FEATURES,
+        robot_type=DUMMY_ROBOT_TYPE,
+        root=root,
+        use_videos=False,
+    )
+    link = root / "data"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        import sys
+
+        if sys.platform != "win32":
+            pytest.skip(f"cannot create directory symlink: {exc}")
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(link))
+    meta.episodes = [{"data/chunk_index": 0, "data/file_index": 0}]
+
+    with pytest.raises(ValueError, match="data_path"):
+        meta.get_data_file_path(0)
