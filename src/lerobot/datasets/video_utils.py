@@ -144,25 +144,32 @@ def decode_video_frames(
     backend: str | None = None,
     return_uint8: bool = False,
     is_depth: bool = False,
+    *,
+    cache_decoder: bool = True,
 ) -> torch.Tensor:
-    """
-    Decodes video frames using the specified backend.
+    """Decode video frames at the requested timestamps using TorchCodec on CPU or PyAV.
 
     Args:
-        video_path (Path): Path to the video file.
-        timestamps (list[float]): List of timestamps to extract frames.
-        tolerance_s (float): Allowed deviation in seconds for frame retrieval.
-        backend (str, optional): Backend to use for decoding. Defaults to "torchcodec" when available
-            in the platform; otherwise, defaults to "pyav". The legacy value "video_reader" is
-            accepted for one release as an alias for "pyav" and will be removed in a future version.
-        return_uint8 (bool): For RGB videos, if True return raw uint8 frames without float32 normalization.
-            This reduces memory for DataLoader IPC; normalization can be done on GPU afterward.
-        is_depth (bool): Set to True if the video is a depth map (1 channel, uint12).
+        video_path (`Path | str`):
+            Path to the video file.
+        timestamps (`list[float]`):
+            Timestamps to extract, in seconds.
+        tolerance_s (`float`):
+            Maximum allowed difference between requested and decoded timestamps, in seconds.
+        backend (`str`, *optional*):
+            Defaults to `"torchcodec"` when available and `"pyav"` otherwise. The deprecated
+            `"video_reader"` alias for `"pyav"` is accepted for one release.
+        return_uint8 (`bool`, *optional*, defaults to `False`):
+            Keep RGB frames as `uint8` to reduce DataLoader IPC and normalize on the GPU later.
+        is_depth (`bool`, *optional*, defaults to `False`):
+            Decode single-channel, 12-bit depth maps with PyAV.
+        cache_decoder (`bool`, *optional*, defaults to `True`):
+            Reuse TorchCodec decoders across calls. Set to `False` for one-off reads to close this
+            call's file handle before returning, for example before deleting a temporary file on
+            Windows. This leaves existing cached handles untouched and has no effect on PyAV.
 
     Returns:
-        torch.Tensor: Decoded frames (RGB: float32 in [0,1] by default, or uint8 if return_uint8=True, Depth: uint12).
-
-    Currently supports torchcodec on cpu and pyav.
+        `torch.Tensor`: RGB frames as `float32` in [0, 1] or `uint8`, or 12-bit depth frames.
     """
     if backend != "pyav" and is_depth:
         logger.debug("Decoding depth maps is only supported with the 'pyav' backend, falling back to pyav.")
@@ -173,7 +180,15 @@ def decode_video_frames(
 
     backend = resolve_video_backend(backend)
     if backend == "torchcodec":
-        return decode_video_frames_torchcodec(video_path, timestamps, tolerance_s, return_uint8=return_uint8)
+        # A one-off read must not evict or close another reader's decoder for the same path.
+        decoder_cache = None if cache_decoder else VideoDecoderCache(max_size=1)
+        try:
+            return decode_video_frames_torchcodec(
+                video_path, timestamps, tolerance_s, decoder_cache=decoder_cache, return_uint8=return_uint8
+            )
+        finally:
+            if decoder_cache is not None:
+                decoder_cache.clear()
     return decode_video_frames_pyav(
         video_path, timestamps, tolerance_s, return_uint8=return_uint8, is_depth=is_depth
     )
