@@ -44,7 +44,7 @@ New to robot learning? Read [How robot learning works](https://huggingface.co/do
 ## Robots & Control
 
 <div align="center">
-  <img src="./media/readme/robots_control_video.webp" width="640px" alt="Reachy 2 Demo">
+  <img src="./media/readme/robots_control_video.webp" width="640px" alt="A person teaches an SO-101 arm to put a pen in a holder with a leader arm, then a trained policy does the task on its own">
 </div>
 
 LeRobot provides a unified `Robot` class interface that decouples control logic from hardware specifics. It supports a wide range of robots and teleoperation devices.
