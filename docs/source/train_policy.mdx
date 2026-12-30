@@ -109,6 +109,8 @@ Checkpoints are saved in `outputs/train/my_first_policy/checkpoints/`, in one fo
 
 > [!NOTE]
 > Like datasets, policies are uploaded **publicly** by default. Add `--policy.private=true` to upload a private policy, or `--policy.push_to_hub=false` to keep it only on your computer.
+>
+> Policies trained on Hugging Face Jobs are always uploaded as **private**. To share one, make it public in the settings of its page on the Hub.
 
 <details>
 <summary>If something goes wrong</summary>
@@ -116,6 +118,7 @@ Checkpoints are saved in `outputs/train/my_first_policy/checkpoints/`, in one fo
 - **`CUDA out of memory`:** lower the batch size with `--batch_size=4`. See [Troubleshooting](./troubleshooting#cuda-out-of-memory).
 - **Training is very slow:** check that it uses the GPU. Run `lerobot-info` and look at `Is PyTorch built with CUDA support?`, and see [Training is slow, or PyTorch doesn't use the GPU](./troubleshooting#training-is-slow-or-pytorch-doesnt-use-the-gpu).
 - **`'repo_id' argument missing`:** add `--policy.repo_id=${HF_USER}/my_first_policy`, or `--policy.push_to_hub=false` if you don't want to upload the policy.
+- **`FileExistsError: Output directory ... already exists`:** you already trained with this name. Use a new one in `--output_dir`, `--job_name` and `--policy.repo_id`, for example `my_first_policy_v2`.
 - **Training stopped before the end:** resume it, see "Go further" below.
 
 </details>

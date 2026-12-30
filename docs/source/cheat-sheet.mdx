@@ -15,7 +15,7 @@ Log in to the Hugging Face Hub, and save your user name in `HF_USER` for the com
 
 ```bash
 hf auth login
-HF_USER=$(NO_COLOR=1 hf auth whoami | awk -F': *' 'NR==1 {print $2}')
+HF_USER=$(hf auth whoami --quiet)
 ```
 
 Details: [Install LeRobot](./installation).
@@ -100,7 +100,7 @@ lerobot-record \
 > [!WARNING]
 > `lerobot-record` adds the date and time to the dataset's name: `${HF_USER}/my_first_dataset` is saved as `${HF_USER}/my_first_dataset_YYYYMMDD_HHMMSS`. Find the full name with `ls ~/.cache/huggingface/lerobot/${HF_USER}`, or add `--dataset.no_stamp=true` to keep the exact name.
 
-**Add more episodes** to the same dataset: run the command again with the full name in `--dataset.repo_id`, `--resume=true`, and `--dataset.num_episodes` set to the number of episodes to add.
+**Add more episodes** to the same dataset: run the command again with `--resume=true`, the full name in `--dataset.repo_id`, the dataset's folder in `--dataset.root` (`$HOME/.cache/huggingface/lerobot/${HF_USER}/my_first_dataset_YYYYMMDD_HHMMSS`), and the number of episodes to add in `--dataset.num_episodes`.
 
 Details: [3. Record a dataset](./record_dataset).
 

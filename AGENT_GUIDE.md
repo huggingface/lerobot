@@ -120,7 +120,7 @@ lerobot-teleoperate \
 **4.6 Record a dataset** — keys: **→** next, **←** redo, **ESC** finish & upload.
 
 ```bash
-HF_USER=$(NO_COLOR=1 hf auth whoami | awk -F': *' 'NR==1 {print $2}')
+HF_USER=$(hf auth whoami --quiet)
 
 lerobot-record \
   --robot.type=so101_follower --robot.port=<FOLLOWER_PORT> --robot.id=my_follower \

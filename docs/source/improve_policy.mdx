@@ -24,10 +24,10 @@ Open your rollout dataset, `rollout_my_first_policy_YYYYMMDD_HHMMSS`, in the [vi
 
 Each round goes back through the tutorial:
 
-1. **Record more episodes** into the dataset you train on (`my_first_dataset_clean` if you made one): run the recording command of [step 3](./record_dataset) again with `--resume=true`, that dataset's name in `--dataset.repo_id`, and the number of episodes to add in `--dataset.num_episodes`.
+1. **Record more episodes** into the dataset you train on (`my_first_dataset_clean` if you made one): see "Add more episodes" under "Go further" in [step 3](./record_dataset).
 2. **Check the new episodes** ([step 4](./check_dataset)).
-3. **Train again** on the bigger dataset ([step 5](./train_policy)). More episodes need more steps: one epoch is about 110 steps per episode of 30 seconds.
-4. **Measure the success rate again** ([step 6](./run_policy)), and compare it with the previous round.
+3. **Train again** on the bigger dataset ([step 5](./train_policy)), with a new name: replace `my_first_policy` with `my_first_policy_v2` everywhere in the command. LeRobot stops if the output folder already exists, and a new name also keeps your previous policy to compare with. More episodes need more steps: one epoch is about 110 steps per episode of 30 seconds.
+4. **Measure the success rate** of `my_first_policy_v2` ([step 6](./run_policy)), and compare it with the previous round.
 
 Change one thing per round, so you know what helped.
 
@@ -35,7 +35,7 @@ Change one thing per round, so you know what helped.
 
 Once your policy mostly works but still fails in a few situations, you can teach it those situations directly. You run the policy, and when it's about to fail, you pause it and take over with the leader arm. Your corrections are recorded, and you train again on your original episodes plus the corrections. This is called [human-in-the-loop](./glossary#human-in-the-loop) data collection, or [DAgger](./glossary#dagger).
 
-It needs a leader arm with motors, such as the SO-100 or SO-101 leader arm, so that it can follow the robot while the policy runs. See [Correct a running policy](./hil_data_collection).
+It needs a leader arm that can move by itself, such as the SO-101 leader arm, so that it can move to the robot's position before you take over. The SO-100 leader arm can't do this. See [Correct a running policy](./hil_data_collection).
 
 ## Try a bigger policy
 

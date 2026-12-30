@@ -146,7 +146,14 @@ stops the session. The name of a dataset recorded this way must start with
 <summary>Go further</summary>
 
 - **Watch what the robot sees** while the policy runs: add `--display_data=true`.
-- **Use a specific checkpoint** uploaded to the Hub: add `--policy.pretrained_revision` with its step, for example `--policy.pretrained_revision=010000`, when you trained with `--save_checkpoint_to_hub=true`.
+- **Run an earlier checkpoint**, for example the one saved at step 10,000: on the computer you trained on, use `--policy.path=outputs/train/my_first_policy/checkpoints/010000/pretrained_model`. If you trained with `--save_checkpoint_to_hub=true`, you can download it on any computer:
+
+  ```bash
+  hf download ${HF_USER}/my_first_policy --include "checkpoints/010000/pretrained_model/*" --local-dir my_first_policy
+  ```
+
+  Then use `--policy.path=my_first_policy/checkpoints/010000/pretrained_model`.
+
 - **More ways to run a policy:** record continuously, save only interesting moments, or take over when the policy makes a mistake. See [All ways to run a policy](./inference).
 - **Smoother motion for large policies:** see [Smoother motion for slow policies (RTC)](./rtc).
 

@@ -19,7 +19,7 @@ LeRobot uploads your dataset to the [Hugging Face Hub](./glossary#hugging-face-h
 
 ```bash
 hf auth login
-HF_USER=$(NO_COLOR=1 hf auth whoami | awk -F': *' 'NR==1 {print $2}')
+HF_USER=$(hf auth whoami --quiet)
 echo $HF_USER
 ```
 
@@ -154,7 +154,18 @@ The following steps write it as `my_first_dataset_YYYYMMDD_HHMMSS`: replace that
 <details>
 <summary>Go further</summary>
 
-**Add more episodes to a dataset.** Run the same command again with `--resume=true`, the dataset's full name in `--dataset.repo_id` (with its date and time), and `--dataset.num_episodes` set to the number of episodes **to add**, not the total.
+**Add more episodes to a dataset.** Run the same command again, but replace the `--dataset.repo_id` and `--dataset.num_episodes` lines with these:
+
+```bash
+    --resume=true \
+    --dataset.repo_id=${HF_USER}/my_first_dataset_YYYYMMDD_HHMMSS \
+    --dataset.root=$HOME/.cache/huggingface/lerobot/${HF_USER}/my_first_dataset_YYYYMMDD_HHMMSS \
+    --dataset.num_episodes=10 \
+```
+
+- `--dataset.repo_id`: the dataset's full name, with its date and time.
+- `--dataset.root`: the dataset's folder on your computer. Write `$HOME`, because `~` doesn't work here.
+- `--dataset.num_episodes`: how many episodes **to add**, not the total.
 
 **Add tags** to help others find your dataset on the Hub, for example `--dataset.tags='["so101","tutorial"]'`. Datasets recorded with LeRobot are always tagged `LeRobot`.
 
