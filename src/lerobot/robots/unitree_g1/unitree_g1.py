@@ -619,8 +619,9 @@ class UnitreeG1(Robot):
         default_positions: np.ndarray | list[float] | None = None,
         *,
         feedback_timeout_s: float | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
-        """Move to the home pose, aborting a sweep if the controller's feedback deadline expires."""
+        """Move home until complete, cancelled by the controller, or motor feedback expires."""
         if control_dt is None:
             control_dt = self.config.control_dt
         # A ControlledRobot passes its controller's home pose: that is what its policy was trained
@@ -638,6 +639,8 @@ class UnitreeG1(Robot):
                         self._sim_channel.reset()
                     else:
                         self.sim_env.reset()
+                if stop_event is not None and stop_event.is_set():
+                    raise RuntimeError("Controller stopped during homing")
                 self.publish_lowcmd(
                     {f"{motor.name}.q": float(default_positions[motor.value]) for motor in self.joint_index}
                 )
@@ -645,13 +648,12 @@ class UnitreeG1(Robot):
                 total_time = 3.0
                 num_steps = int(total_time / control_dt)
 
-                # get current state
-                obs = self.get_observation()
-
-                # record current positions
-                init_dof_pos: np.ndarray = np.zeros(NUM_MOTORS, dtype=np.float32)
-                for motor in self.joint_index:
-                    init_dof_pos[motor.value] = obs[f"{motor.name}.q"]
+                # Homing requires only motor positions. Camera reads can block a stop.
+                with self._lowstate_lock:
+                    state = self._lowstate
+                if state is None:
+                    raise RuntimeError("Cannot home without motor feedback")
+                init_dof_pos = np.array([m.q for m in state.motor_state], dtype=np.float32)
 
                 # Interpolate to default position
                 for step in range(num_steps):
@@ -669,12 +671,17 @@ class UnitreeG1(Robot):
                             state = self._lowstate
                         if state is None or time.monotonic() >= state.received_at + feedback_timeout_s:
                             raise TimeoutError("Lost fresh motor feedback while homing the G1")
+                    if stop_event is not None and stop_event.is_set():
+                        raise RuntimeError("Controller stopped during homing")
                     self.publish_lowcmd(action_dict)
 
                     # Maintain constant control rate
                     elapsed = time.monotonic() - start_time
                     sleep_time = max(0, control_dt - elapsed)
-                    time.sleep(sleep_time)
+                    if stop_event is None:
+                        time.sleep(sleep_time)
+                    elif stop_event.wait(sleep_time):
+                        raise RuntimeError("Controller stopped during homing")
 
             self._arm_ease_in()
 

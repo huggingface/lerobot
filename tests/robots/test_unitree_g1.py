@@ -1532,6 +1532,28 @@ def sim_ready(robot: Any) -> Any:
 
 
 class TestReset:
+    @pytest.mark.parametrize("startup", [True, False])
+    def test_stop_interrupts_homing_writes(self, make_robot: MakeRobot, startup: bool) -> None:
+        factory, mocks = make_robot
+        controller = LocomotionOnlyController()
+        controller.default_angles = np.zeros(NUM_MOTORS, np.float32)
+        robot = hardware_mode(factory(controller=controller))
+        if not startup:
+            start(robot, mocks)
+        packets = record_packets(mocks)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                homing = pool.submit(robot.connect if startup else robot.reset)
+                wait_until(lambda: len(packets) >= 3, "homing commands")
+                before = len(packets)
+                robot.stop()
+                with pytest.raises(RuntimeError, match="stopped"):
+                    homing.result(timeout=2)
+            assert is_passive(packets[-1])
+            assert sum(not is_passive(packet) for packet in packets[before:]) <= 1
+        finally:
+            robot.disconnect()
+
     def test_feedback_expires_during_homing(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(controller=LocomotionOnlyController()), mocks)
@@ -1542,12 +1564,14 @@ class TestReset:
         robot._clock = lambda: now
         packets = record_packets(mocks)
 
-        def advance(dt: float) -> None:
+        def advance(dt: float) -> bool:
             nonlocal now
             now += dt
+            return False
 
-        clock = SimpleNamespace(monotonic=robot._clock, sleep=advance)
+        clock = SimpleNamespace(monotonic=robot._clock)
         with (
+            patch.object(robot._stop, "wait", advance),
             patch("lerobot.robots.unitree_g1.unitree_g1.time", clock),
             pytest.raises(TimeoutError, match="motor feedback"),
         ):
@@ -1619,8 +1643,8 @@ class TestReset:
         # Advance only the arm's ease-in clock. The subscriber must timestamp real feedback normally.
         with patch("lerobot.robots.unitree_g1.unitree_g1.time", wraps=time) as clock:
             times = iter((100.0, 101.0, 102.0, 103.0))
-            clock.monotonic.side_effect = (
-                lambda: next(times) if threading.current_thread() is sender else time.monotonic()
+            clock.monotonic.side_effect = lambda: (
+                next(times) if threading.current_thread() is sender else time.monotonic()
             )
             sent = [robot.send_action(target)[f"{shoulder.name}.q"] for _ in range(4)]
 

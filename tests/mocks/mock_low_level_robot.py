@@ -177,6 +177,7 @@ class FakeDriver(Robot):
         default_positions: np.ndarray | None = None,
         *,
         feedback_timeout_s: float | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self._publish("home", None if default_positions is None else default_positions.copy())
 

@@ -101,8 +101,9 @@ class LowLevelControl(Protocol):
         default_positions: np.ndarray | None = None,
         *,
         feedback_timeout_s: float | None = None,
+        stop_event: threading.Event | None = None,
     ) -> None:
-        """Home under `control_lock`, checking motor feedback before each interpolated write."""
+        """Check cancellation and feedback before each homing write under `control_lock`."""
         ...
 
 
@@ -388,7 +389,9 @@ class ControlledRobot(Robot):
             if home is not None:
                 self._require_feedback()
                 self.robot.reset(
-                    default_positions=home, feedback_timeout_s=self.controller.feedback_timeout_s
+                    default_positions=home,
+                    feedback_timeout_s=self.controller.feedback_timeout_s,
+                    stop_event=self._stop,
                 )
             self._reset_controller()
             self._controller_error = None
@@ -464,6 +467,8 @@ class ControlledRobot(Robot):
         self._raise_if_failed()
         if not self._session_open:
             raise DeviceNotConnectedError(f"{self} is not connected")
+        if self._stop.is_set():
+            raise RuntimeError("Controller stopped by caller")
         self._require_driver()
 
     def _require_feedback(self) -> None:
@@ -478,9 +483,11 @@ class ControlledRobot(Robot):
 
     def stop(self) -> None:
         """Stop the driver and revoke pending writes until disconnect and reconnect."""
+        # Homing owns the writer lock. Wake it before waiting to publish the stop.
+        stop = self._stop
+        stop.set()
         with self.robot.control_lock:
-            if not self._session_open:
-                self._stop.set()
+            if stop is not self._stop or not self._session_open:
                 return
             if self._controller_error is None:
                 self._latch_failure(RuntimeError("Controller stopped by caller"))
@@ -591,7 +598,7 @@ class ControlledRobot(Robot):
                 self._inference_deadline = None
         with self.robot.control_lock:
             # The session or the driver's connection may have changed during inference.
-            if generation != self._generation or not self._driver_ready():
+            if generation != self._generation or self._stop.is_set() or not self._driver_ready():
                 return False
             # Stale feedback fails the session even when the command has also expired.
             self._check_feedback(state.received_at)
@@ -778,6 +785,7 @@ class ControlledRobot(Robot):
                         control_dt=control_dt,
                         default_positions=default_positions,
                         feedback_timeout_s=self.controller.feedback_timeout_s,
+                        stop_event=self._stop,
                     )
                     self._reset_controller()
             finally:
@@ -799,6 +807,7 @@ class ControlledRobot(Robot):
             TimeoutError: When the thread is still inside a step after the robot is disconnected. The
                 thread is kept, and `connect()` refuses to start a new session until it returns.
         """
+        self._stop.set()
         with self._lifecycle:
             self._disconnect()
 
