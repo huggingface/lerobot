@@ -16,6 +16,7 @@ import logging
 
 import draccus
 import pytest
+from draccus.utils import ParsingError
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TRAIN_CONFIG_NAME, TrainPipelineConfig
@@ -76,6 +77,31 @@ def test_streaming_sampling_strategy_cli_and_round_trip() -> None:
 def test_dataset_config_rejects_invalid_streaming_resource_limits(field, value, message):
     with pytest.raises(ValueError, match=message):
         DatasetConfig(repo_id="user/repo", **{field: value})
+
+
+@pytest.mark.parametrize("field", ["streaming_byte_budget_gb", "streaming_sidecar_lock_timeout_s"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_dataset_config_rejects_nonfinite_streaming_resource_limits(field, value):
+    with pytest.raises(ValueError, match=field):
+        DatasetConfig(repo_id="user/repo", streaming=True, **{field: value})
+
+
+@pytest.mark.parametrize("field", ["streaming_byte_budget_gb", "streaming_sidecar_lock_timeout_s"])
+def test_dataset_config_accepts_positive_finite_streaming_resource_limits(field):
+    config = DatasetConfig(repo_id="user/repo", streaming=True, **{field: 0.5})
+    assert getattr(config, field) == 0.5
+
+
+@pytest.mark.parametrize("field", ["streaming_byte_budget_gb", "streaming_sidecar_lock_timeout_s"])
+@pytest.mark.parametrize("value", ["nan", "inf"])
+def test_dataset_config_cli_rejects_nonfinite_streaming_resource_limits(field, value):
+    with pytest.raises(ParsingError) as exc_info:
+        draccus.parse(
+            DatasetConfig,
+            args=["--repo_id=user/repo", "--streaming=true", f"--{field}={value}"],
+        )
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert field in str(exc_info.value.__cause__)
 
 
 def test_dataset_config_ignores_negative_excluded_episodes(caplog):
