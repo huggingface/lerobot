@@ -92,11 +92,11 @@ def test_same_attributes_defined(tmp_path, lerobot_dataset_factory):
     root_init = tmp_path / "init"
     dataset_init = lerobot_dataset_factory(root=root_init, total_episodes=1, total_frames=1)
 
-    # Facade-level attributes should match between __init__ and create()
+    # Facade-level attributes should match between __init__ and create(), which has no schema
     init_attr = set(vars(dataset_init).keys())
     create_attr = set(vars(dataset_create).keys())
 
-    assert init_attr == create_attr
+    assert init_attr == create_attr | {"schema"}
 
 
 def test_dataset_initialization(tmp_path, lerobot_dataset_factory):

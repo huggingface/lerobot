@@ -15,7 +15,7 @@
 # limitations under the License.
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from lerobot.configs import is_depth_map
 from lerobot.utils.constants import LANGUAGE_COLUMNS
@@ -33,15 +33,8 @@ class LeRobotDatasetSchema:
     construction, and is never saved.
     """
 
-    def __init__(
-        self,
-        meta: LeRobotDatasetMetadata,
-        transforms: DatasetTransformPipeline | None = None,
-    ):
-        self.features: dict[str, dict[str, Any]] = meta.features
-        self.stats: dict[str, dict[str, Any]] = meta.stats or {}
-        if transforms is not None:
-            self.features, self.stats = transforms.transform_schema(self.features, self.stats)
+    def __init__(self, meta: LeRobotDatasetMetadata, transforms: DatasetTransformPipeline):
+        self.features, self.stats = transforms.transform_schema(meta.features, meta.stats or {})
 
     @property
     def camera_keys(self) -> list[str]:

@@ -18,7 +18,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Literal
 
-from lerobot.transforms import DatasetTransform, ImageTransformsConfig, UseImagenetStatsTransform
+from lerobot.transforms import DatasetTransformStep, ImageTransformsConfig, UseImagenetStatsTransformStep
 from lerobot.utils.hub import validate_dataset_subfolder
 from lerobot.utils.import_utils import get_safe_default_video_backend
 
@@ -53,7 +53,7 @@ class DatasetConfig:
     image_transforms: ImageTransformsConfig = field(default_factory=ImageTransformsConfig)
     # Deterministic per-sample transforms applied in order on CPU workers after decoding. A new list
     # replaces the default, which normalizes the RGB cameras with the ImageNet statistics.
-    transforms: list[DatasetTransform] = field(default_factory=lambda: [UseImagenetStatsTransform()])
+    transforms: list[DatasetTransformStep] = field(default_factory=lambda: [UseImagenetStatsTransformStep()])
     revision: str | None = None
     video_backend: str = field(default_factory=get_safe_default_video_backend)
     # When True, RGB video frames are returned as uint8 tensors (0-255) instead of float32 (0.0-1.0).

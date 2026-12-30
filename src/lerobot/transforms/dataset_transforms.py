@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
-class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
+class DatasetTransformStep(draccus.ChoiceRegistry, abc.ABC):
     """A step that brings the samples of a dataset into the format of the robot or environment of the policy.
 
     Datasets name, order and measure the same quantities differently. Dataset transforms remove these
@@ -48,10 +48,10 @@ class DatasetTransform(draccus.ChoiceRegistry, abc.ABC):
     the deployment also needs, such as normalization or cropping, is a processor step, which is saved with the
     policy.
 
-    A subclass is a dataclass, registered with ``DatasetTransform.register_subclass``, whose fields are its
+    A subclass is a dataclass, registered with ``DatasetTransformStep.register_subclass``, whose fields are its
     configuration. ``__call__`` transforms a sample, and ``transform_schema`` the features and statistics from
     which policies and processors are built before any sample is read. Both return new dicts and leave their
-    input unchanged. A step has no state and, except for ``AugmentImagesTransform``, no randomness. It is
+    input unchanged. A step has no state and, except for ``AugmentImagesTransformStep``, no randomness. It is
     pickled for the DataLoader workers.
 
     The values of a sample are tensors with these shapes:
@@ -89,7 +89,7 @@ def map_stats(
         if key not in stats:
             continue
         values = {
-            name: torch.as_tensor(np.atleast_1d(np.asarray(value, dtype=np.float64)))
+            name: torch.as_tensor(value, dtype=torch.float64)
             for name, value in stats[key].items()
             if name != "count"
         }
@@ -114,9 +114,9 @@ def _dim_names(feature: dict[str, Any]) -> list[str | None] | None:
     return names if isinstance(names, list) and len(names) == feature["shape"][-1] else None
 
 
-@DatasetTransform.register_subclass("rename_features")
+@DatasetTransformStep.register_subclass("rename_features")
 @dataclass
-class RenameFeaturesTransform(DatasetTransform):
+class RenameFeaturesTransformStep(DatasetTransformStep):
     """Rename features according to ``rename_map``."""
 
     rename_map: dict[str, str]
@@ -142,9 +142,9 @@ class RenameFeaturesTransform(DatasetTransform):
         return self._rename(features), self._rename(stats)
 
 
-@DatasetTransform.register_subclass("select_features")
+@DatasetTransformStep.register_subclass("select_features")
 @dataclass
-class SelectFeaturesTransform(DatasetTransform):
+class SelectFeaturesTransformStep(DatasetTransformStep):
     """Keep the listed features and drop all others.
 
     Only the default features (``timestamp``, ``frame_index``, ``episode_index``, ``index`` and ``task_index``)
@@ -170,9 +170,9 @@ class SelectFeaturesTransform(DatasetTransform):
         return self._select(features), self._select(stats)
 
 
-@DatasetTransform.register_subclass("remove_features")
+@DatasetTransformStep.register_subclass("remove_features")
 @dataclass
-class RemoveFeaturesTransform(DatasetTransform):
+class RemoveFeaturesTransformStep(DatasetTransformStep):
     """Remove the listed features and keep all others."""
 
     keys: list[str]
@@ -191,9 +191,9 @@ class RemoveFeaturesTransform(DatasetTransform):
         return self._remove(features), self._remove(stats)
 
 
-@DatasetTransform.register_subclass("select_vector_dims")
+@DatasetTransformStep.register_subclass("select_vector_dims")
 @dataclass
-class SelectVectorDimsTransform(DatasetTransform):
+class SelectVectorDimsTransformStep(DatasetTransformStep):
     """Keep the dimensions ``indices`` of vector features, in the given order.
 
     All ``keys`` get the same ``indices``. Use one step for each group of features with other ``indices``.
@@ -222,9 +222,9 @@ class SelectVectorDimsTransform(DatasetTransform):
         return features, map_stats(stats, self.keys, self._select)
 
 
-@DatasetTransform.register_subclass("concat_vectors")
+@DatasetTransformStep.register_subclass("concat_vectors")
 @dataclass
-class ConcatVectorsTransform(DatasetTransform):
+class ConcatVectorsTransformStep(DatasetTransformStep):
     """Concatenate vector features along their last dimension into ``output_key``.
 
     The output only has statistics when all inputs have them.
@@ -263,7 +263,7 @@ class ConcatVectorsTransform(DatasetTransform):
         part_stats = [stats.pop(key) for key in self.keys if key in stats]
         if not missing:
             merged = {
-                name: np.concatenate([np.atleast_1d(part[name]) for part in part_stats], axis=-1)
+                name: np.concatenate([part[name] for part in part_stats], axis=-1)
                 for name in part_stats[0]
                 if name != "count" and all(name in part for part in part_stats)
             }
@@ -277,9 +277,9 @@ class ConcatVectorsTransform(DatasetTransform):
         return features, stats
 
 
-@DatasetTransform.register_subclass("rescale_vectors")
+@DatasetTransformStep.register_subclass("rescale_vectors")
 @dataclass
-class RescaleVectorsTransform(DatasetTransform):
+class RescaleVectorsTransformStep(DatasetTransformStep):
     """Map values to ``value * scale + offset``, for all dimensions or for ``indices``.
 
     It converts between units and conventions, for example degrees to radians, or a gripper where 1 means open
@@ -310,9 +310,9 @@ class RescaleVectorsTransform(DatasetTransform):
         return features, map_stats(stats, self.keys, self._rescale)
 
 
-@DatasetTransform.register_subclass("resize_images")
+@DatasetTransformStep.register_subclass("resize_images")
 @dataclass
-class ResizeImagesTransform(DatasetTransform):
+class ResizeImagesTransformStep(DatasetTransformStep):
     """Resize cameras to ``size`` = (height, width).
 
     The policy or its processor has to resize the images at deployment.
@@ -338,9 +338,9 @@ class ResizeImagesTransform(DatasetTransform):
         return features, stats
 
 
-@DatasetTransform.register_subclass("use_imagenet_stats")
+@DatasetTransformStep.register_subclass("use_imagenet_stats")
 @dataclass
-class UseImagenetStatsTransform(DatasetTransform):
+class UseImagenetStatsTransformStep(DatasetTransformStep):
     """Normalize every RGB camera with the ImageNet mean and std. The samples are unchanged."""
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
@@ -359,7 +359,7 @@ class UseImagenetStatsTransform(DatasetTransform):
 
 
 @dataclass
-class AugmentImagesTransform(DatasetTransform):
+class AugmentImagesTransformStep(DatasetTransformStep):
     """Call ``image_transforms`` once on each RGB camera in ``keys``. The frames of a time window share the call.
 
     This is the only step that may be random. It is not registered, because the steps of a configuration also
@@ -385,14 +385,14 @@ def _has_ndim(item: dict[str, Any], key: str, ndim: int) -> bool:
     return item[key].ndim == ndim + (f"{PAD_TIME}.{key}" in item)
 
 
+@dataclass
 class DatasetTransformPipeline:
     """An ordered sequence of transforms, applied as one.
 
     It holds no information about a dataset, so the same pipeline can serve several datasets.
     """
 
-    def __init__(self, steps: Sequence[DatasetTransform] = ()):
-        self.steps = list(steps)
+    steps: Sequence[DatasetTransformStep] = ()
 
     def with_image_transforms(
         self, image_transforms: Callable[[torch.Tensor], torch.Tensor] | None, keys: list[str]
@@ -401,9 +401,9 @@ class DatasetTransformPipeline:
 
         The pipeline itself is unchanged, because other datasets may use it.
         """
-        steps = [step for step in self.steps if not isinstance(step, AugmentImagesTransform)]
+        steps = [step for step in self.steps if not isinstance(step, AugmentImagesTransformStep)]
         if image_transforms is not None and keys:
-            steps.insert(0, AugmentImagesTransform(keys, image_transforms))
+            steps.insert(0, AugmentImagesTransformStep(keys, image_transforms))
         return DatasetTransformPipeline(steps)
 
     def __call__(self, item: dict[str, Any]) -> dict[str, Any]:
@@ -411,7 +411,7 @@ class DatasetTransformPipeline:
         if not self.steps:
             return item
         # Image augmentation alone must preserve the shapes of non-image features.
-        if len(self.steps) == 1 and isinstance(self.steps[0], AugmentImagesTransform):
+        if len(self.steps) == 1 and isinstance(self.steps[0], AugmentImagesTransformStep):
             return self.steps[0](item)
         # Datasets return features of shape (1,) without that dimension. The steps get it back, because they
         # could not tell a window of T scalars from a vector of length T.
