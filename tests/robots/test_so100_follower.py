@@ -145,6 +145,21 @@ def test_send_action(follower):
     follower.bus.sync_write.assert_called_once_with("Goal_Position", goal_pos)
 
 
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_send_action_with_max_relative_target_rejects_non_finite(follower, bad_value):
+    follower.config.max_relative_target = 5.0
+    follower.connect()
+
+    action = {f"{m}.pos": 1.0 for m in follower.bus.motors}
+    first_key = next(iter(action))
+    action[first_key] = bad_value
+
+    with pytest.raises(ValueError, match="non-finite"):
+        follower.send_action(action)
+
+    follower.bus.sync_write.assert_not_called()
+
+
 def test_configure_writes_position_pid_coefficients():
     bus_mock = _make_bus_mock()
     bus_mock.motors = ["shoulder_pan"]

@@ -155,8 +155,17 @@ def ensure_safe_goal_position(
     warnings_dict = {}
     safe_goal_positions = {}
     for key, (goal_pos, present_pos) in goal_present_pos.items():
-        diff = goal_pos - present_pos
+        if not math.isfinite(goal_pos):
+            raise ValueError(f"Invalid non-finite goal position {goal_pos!r} for '{key}'.")
+        if not math.isfinite(present_pos):
+            raise ValueError(f"Invalid non-finite present position {present_pos!r} for '{key}'.")
         max_diff = diff_cap[key]
+        if not math.isfinite(max_diff) or max_diff < 0:
+            raise ValueError(
+                f"Invalid max_relative_target {max_diff!r} for '{key}': must be a finite non-negative value."
+            )
+
+        diff = goal_pos - present_pos
         safe_diff = min(diff, max_diff)
         safe_diff = max(safe_diff, -max_diff)
         safe_goal_pos = present_pos + safe_diff

@@ -548,3 +548,51 @@ def test_setup_motors_asks_for_one_motor_at_a_time(motors, order, bus, monkeypat
         f"Connect the controller board to the '{motor}' motor only and press enter." for motor in order
     ]
     assert f"'{order[0]}' motor id set to {bus.motors[order[0]].id}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    "norm_mode",
+    [MotorNormMode.RANGE_M100_100, MotorNormMode.RANGE_0_100, MotorNormMode.DEGREES],
+)
+def test_unnormalize_rejects_non_finite_values(bad_value, norm_mode):
+    """Non-finite targets must raise ValueError instead of silently clamping to a hard stop."""
+    bus = MockMotorsBus(
+        "/dev/dummy-port",
+        {"dummy_1": Motor(1, "model_2", norm_mode)},
+        calibration={
+            "dummy_1": MotorCalibration(id=1, drive_mode=0, homing_offset=0, range_min=100, range_max=900)
+        },
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        bus._unnormalize({1: bad_value})
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_normalize_rejects_non_finite_values(bad_value):
+    bus = MockMotorsBus(
+        "/dev/dummy-port",
+        {"dummy_1": Motor(1, "model_2", MotorNormMode.RANGE_M100_100)},
+        calibration={
+            "dummy_1": MotorCalibration(id=1, drive_mode=0, homing_offset=0, range_min=100, range_max=900)
+        },
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        bus._normalize({1: bad_value})
+
+
+@pytest.mark.parametrize("range_min, range_max", [(500, 500), (900, 100)])
+def test_normalize_and_unnormalize_reject_non_increasing_calibration_range(range_min, range_max):
+    bus = MockMotorsBus(
+        "/dev/dummy-port",
+        {"dummy_1": Motor(1, "model_2", MotorNormMode.RANGE_M100_100)},
+        calibration={
+            "dummy_1": MotorCalibration(
+                id=1, drive_mode=0, homing_offset=0, range_min=range_min, range_max=range_max
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="Invalid calibration"):
+        bus._normalize({1: 500})
+    with pytest.raises(ValueError, match="Invalid calibration"):
+        bus._unnormalize({1: 0.0})

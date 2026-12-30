@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import abc
 import logging
+import math
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -1017,8 +1018,12 @@ class SerialMotorsBus(MotorsBusBase):
             min_ = self.calibration[motor].range_min
             max_ = self.calibration[motor].range_max
             drive_mode = self._inverts_in_software(motor) and self.calibration[motor].drive_mode
-            if max_ == min_:
-                raise ValueError(f"Invalid calibration for motor '{motor}': min and max are equal.")
+            if max_ <= min_:
+                raise ValueError(
+                    f"Invalid calibration for motor '{motor}': range_min ({min_}) must be less than range_max ({max_})."
+                )
+            if not math.isfinite(val):
+                raise ValueError(f"Invalid non-finite value {val!r} for motor '{motor}'.")
 
             bounded_val = min(max_, max(min_, val))
             if self.motors[motor].norm_mode is MotorNormMode.RANGE_M100_100:
@@ -1046,8 +1051,12 @@ class SerialMotorsBus(MotorsBusBase):
             min_ = self.calibration[motor].range_min
             max_ = self.calibration[motor].range_max
             drive_mode = self._inverts_in_software(motor) and self.calibration[motor].drive_mode
-            if max_ == min_:
-                raise ValueError(f"Invalid calibration for motor '{motor}': min and max are equal.")
+            if max_ <= min_:
+                raise ValueError(
+                    f"Invalid calibration for motor '{motor}': range_min ({min_}) must be less than range_max ({max_})."
+                )
+            if not math.isfinite(val):
+                raise ValueError(f"Invalid non-finite value {val!r} for motor '{motor}'.")
 
             if self.motors[motor].norm_mode is MotorNormMode.RANGE_M100_100:
                 val = -val if drive_mode else val
