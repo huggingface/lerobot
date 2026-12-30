@@ -57,6 +57,8 @@
     title: Streaming Video Encoding
   title: "Datasets"
 - sections:
+  - local: lightnav
+    title: LightNav-0 Navigation
   - local: act
     title: ACT
   - local: smolvla
