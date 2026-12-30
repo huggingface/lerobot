@@ -80,11 +80,12 @@ RUN apt-get update \
 USER user_lerobot
 # robosuite 1.4.1 is required: the fork uses `single_arm_env`, removed in 1.5. The rest are the fork's
 # runtime dependencies from its setup.py.
+# MuJoCo stays below 3.4, as in the LIBERO stage: from 3.4.0 some LIBERO start states settle differently (#4390).
 RUN uv pip install --no-cache \
         "robosuite==1.4.1" \
         "bddl==1.0.1" \
         "easydict==1.13" \
-        "mujoco==3.7.0" \
+        "mujoco==3.3.1" \
         "matplotlib==3.10.8" \
         "Wand==0.6.13" \
         "scikit-image==0.25.2" \
