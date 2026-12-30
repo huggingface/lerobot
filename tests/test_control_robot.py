@@ -407,6 +407,31 @@ def test_lekiwi_cli_registration_in_a_fresh_process(command, base_input):
     assert "--teleop.base.calibration_dir" in result.stdout
 
 
+@pytest.mark.parametrize("update", [{}, {"remote.ly": None}, {"remote.ly": float("inf")}])
+def test_record_loop_rejects_incomplete_or_nonfinite_actions(update: dict[str, float | None]) -> None:
+    robot = Mock(spec=Robot, record_sent_action=False)
+    robot.get_observation.return_value = {}
+    teleop = Mock(spec=Teleoperator)
+    teleop.get_action.return_value = {"remote.lx": 0.125, **update}
+    dataset = Mock(
+        fps=30,
+        features={"action": {"dtype": "float32", "shape": (2,), "names": ["remote.lx", "remote.ly"]}},
+    )
+
+    with pytest.raises(ValueError, match="remote.ly"):
+        record_loop(
+            robot,
+            {"exit_early": False},
+            30,
+            *make_default_processors(),
+            teleop=teleop,
+            dataset=dataset,
+            control_time_s=0.1,
+        )
+    robot.send_action.assert_not_called()
+    dataset.add_frame.assert_not_called()
+
+
 @pytest.mark.parametrize("record_sent_action,expected", [(False, 90.0), (True, 30.0)])
 def test_record_loop_can_record_clamped_robot_actions(record_sent_action: bool, expected: float) -> None:
     robot = Mock(spec=Robot, record_sent_action=record_sent_action)

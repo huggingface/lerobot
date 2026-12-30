@@ -19,11 +19,14 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from lerobot.configs import PipelineFeatureType
 from lerobot.controllers import ControlledRobot
 from lerobot.datasets import aggregate_pipeline_dataset_features, create_initial_features
+from lerobot.lerobot_types import RobotAction
 from lerobot.utils.constants import ACTION
-from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features
+from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts, hw_to_dataset_features
 
 if TYPE_CHECKING:
     from lerobot.processor import DataProcessorPipeline
@@ -96,6 +99,24 @@ def resolve_action_layout(
 
     differences = [_describe_name_mismatch(actual, set(layout)) for layout in layouts]
     raise ValueError(f"Unsupported action layout of width {len(names)}: " + " or ".join(differences))
+
+
+def build_action_frame(features: dict[str, dict], action: RobotAction) -> dict[str, np.ndarray]:
+    """Build a dense action frame for replay. Live controllers can accept partial updates."""
+    try:
+        frame = build_dataset_frame(features, action, prefix=ACTION)
+    except KeyError as error:
+        raise ValueError(f"Cannot record an action missing {error}") from error
+
+    # Check the stored float32 values: None becomes NaN and a finite input can overflow.
+    values = frame[ACTION]
+    if values.shape != tuple(features[ACTION]["shape"]):
+        raise ValueError(f"Expected one scalar per recorded action component, got shape {values.shape}")
+    finite = np.isfinite(values)
+    if not finite.all():
+        invalid = [features[ACTION]["names"][i] for i in np.flatnonzero(~finite)]
+        raise ValueError(f"Cannot record non-finite action components: {invalid}")
+    return frame
 
 
 def aggregate_recording_features(

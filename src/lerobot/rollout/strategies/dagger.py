@@ -59,6 +59,7 @@ from lerobot.common.control_utils import (
     teleop_smooth_move_to,
     teleop_supports_feedback,
 )
+from lerobot.common.robot_features import build_action_frame
 from lerobot.datasets import DEFAULT_VIDEO_FILE_SIZE_IN_MB, VideoEncodingManager
 from lerobot.inference import InferenceEngine
 from lerobot.lerobot_types import RobotAction, RobotObservation
@@ -668,6 +669,9 @@ class DAggerStrategy(RolloutStrategy):
             teleop_action = get_teleop_action(teleop, obs)
             processed = ctx.processors.teleop_action_processor((teleop_action, obs))
             target = ctx.processors.robot_action_processor((processed, obs))
+            if record:
+                features = ctx.data.dataset_features
+                action_frame = build_action_frame(features, processed)
         with timer.section("send"):
             # Reading the teleoperator or processing its action may have blocked.
             if self._events.handover_cancelled(ctx.runtime.shutdown_event):
@@ -677,12 +681,11 @@ class DAggerStrategy(RolloutStrategy):
             self._log_telemetry(obs_processed, robot_action_to_transition(processed), ctx.runtime)
         if record:
             with timer.section("record"):
-                features = ctx.data.dataset_features
                 cfg = ctx.runtime.cfg
                 self._require_dataset(ctx.data).add_frame(
                     {
                         **build_dataset_frame(features, obs_processed, prefix=OBS_STR),
-                        **build_dataset_frame(features, processed, prefix=ACTION),
+                        **action_frame,
                         "task": cfg.dataset.single_task if cfg.dataset else cfg.task,
                         "intervention": np.array([True], dtype=bool),
                     }

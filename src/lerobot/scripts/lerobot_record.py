@@ -99,7 +99,11 @@ from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
 from lerobot.cameras.zmq import ZMQCameraConfig  # noqa: F401
 from lerobot.common.control_utils import get_teleop_action, sanity_check_dataset_robot_compatibility
-from lerobot.common.robot_features import aggregate_recording_features, controlled_action_layouts
+from lerobot.common.robot_features import (
+    aggregate_recording_features,
+    build_action_frame,
+    controlled_action_layouts,
+)
 from lerobot.configs import DatasetRecordConfig, parser
 from lerobot.datasets import (
     LeRobotDataset,
@@ -157,7 +161,7 @@ from lerobot.teleoperators import (  # noqa: F401
     so_leader,
     unitree_g1,
 )
-from lerobot.utils.constants import ACTION, OBS_STR
+from lerobot.utils.constants import OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
 from lerobot.utils.feature_utils import build_dataset_frame
 from lerobot.utils.import_utils import register_third_party_plugins
@@ -317,20 +321,20 @@ def record_loop(
             timestamp = time.perf_counter() - start_episode_t
             continue
 
+        # Check requested actions before moving. Driver-clamped values are available only after send.
+        action_frame = None
+        if dataset is not None and not robot.record_sent_action:
+            action_frame = build_action_frame(dataset.features, action_values)
+
         with timer.section("send"):
-            # Send action to robot
-            # Action can eventually be clipped using `max_relative_target`,
-            # so action actually sent is saved in the dataset. action = postprocessor.process(action)
-            # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
             sent_action = robot.send_action(robot_action_to_send)
-            # Opted-in drivers record returned commands after clamping; others keep the teleop action.
             if robot.record_sent_action:
                 action_values = sent_action
 
-        # Write to dataset
         if dataset is not None:
             with timer.section("record"):
-                action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
+                if action_frame is None:
+                    action_frame = build_action_frame(dataset.features, action_values)
                 frame = {**observation_frame, **action_frame, "task": single_task}
                 dataset.add_frame(frame)
 

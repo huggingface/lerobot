@@ -1539,6 +1539,18 @@ def test_dagger_cancels_before_first_correction(
         dataset.save_episode.assert_not_called()
 
 
+def test_dagger_rejects_an_invalid_recorded_correction_before_dispatch() -> None:
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=False, num_episodes=1))
+    ctx, dataset = _make_loop_ctx(200, 1, 6)
+    ctx.hardware.teleop.get_action.return_value = {"m.pos": float("nan")}
+
+    with pytest.raises(ValueError, match="m.pos"):
+        strategy._send_correction(ctx, {"m.pos": 1.0}, CycleTimer(200), record=True)
+
+    ctx.hardware.robot_wrapper.send_action.assert_not_called()
+    dataset.add_frame.assert_not_called()
+
+
 @pytest.mark.parametrize("rerecord", [False, True])
 def test_episodic_stops_after_failed_return(rerecord: bool) -> None:
     strategy = EpisodicStrategy(EpisodicStrategyConfig())
