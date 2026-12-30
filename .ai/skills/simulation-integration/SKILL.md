@@ -31,6 +31,13 @@ Ask the user, then follow that guide: it is the contract, and this skill doesn't
 
 **5. Dependencies stay with the simulator.** They go in the Space's `requirements.txt` and `packages.txt`, or a benchmark's extra and Docker stage, never in LeRobot's core dependencies. Check that the licences of the scenes and robot models allow the intended use: a public EnvHub Space redistributes them, and an in-tree benchmark ships them with LeRobot.
 
+**6. As fast as its use needs.** Teleoperation only needs one environment in real time, while reinforcement learning, automatic data generation and large evaluations gain from many fast ones. Ask the user what the simulation is for before optimizing. When speed matters, measure it first, then look at:
+
+- **Batching:** with a CPU simulator such as MuJoCo, LeRobot runs one environment per worker process. To run many environments on one GPU, use a simulator that steps them all in one world, such as [MuJoCo Warp](https://mujoco.readthedocs.io/en/stable/mjwarp/index.html), Isaac Lab or ManiSkill, and follow [Batches](../../../docs/source/envhub.mdx#batches): the batched version comes in addition to `make_env`, which sim robots still use, and both return the same observations. [`lerobot/so101-tabletop-mjwarp`](https://huggingface.co/spaces/lerobot/so101-tabletop-mjwarp) is an example.
+- **Rendering** is usually the slowest part: render only the cameras the policy uses, at the resolution it expects, once per control step rather than every physics step.
+
+**7. A clear landing page.** Visitors of an EnvHub Space see its `index.html`, not its README. The guide's example page is a minimum: add images or a short video from the environment's cameras, the task, the command to run it, the reference result if there is one, and links to the README and the dataset. Add a one-line `short_description` to the README's metadata: it appears on the Space's card.
+
 ## Verify
 
 Follow the guide's test section, in order:
@@ -38,4 +45,4 @@ Follow the guide's test section, in order:
 1. Build it in-process and check the observation keys, shapes, task and `is_success` after a step.
 2. Drive it as a sim robot (`--robot.type=sim`), and look at the cameras with `--display_data=true`.
 3. Serve it with `lerobot-env-server --docker=true` and run the same checks against the endpoint.
-4. Evaluate a policy on it with `lerobot-eval` (at least 50 episodes), and report the command and the success rate.
+4. If there is a policy to evaluate, run it with `lerobot-eval` (at least 50 episodes), and report the command and the success rate.
