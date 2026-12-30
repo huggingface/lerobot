@@ -1899,7 +1899,8 @@ def test_remove_camera_then_split_dataset(sample_dataset, tmp_path):
 
 def _make_stats_dataset(root, frames, names):
     """Write one episode of (action, state) frames, with a depth entry that the reader would convert."""
-    features = {key: {"dtype": "float32", "shape": (2,), "names": names} for key in (ACTION, OBS_STATE)}
+    shape = np.shape(frames[0][0])
+    features = {key: {"dtype": "float32", "shape": shape, "names": names} for key in (ACTION, OBS_STATE)}
     dataset = LeRobotDataset.create(f"org/{root.name}", fps=10, root=root, features=features)
     for action, state in frames:
         dataset.add_frame({ACTION: np.float32(action), OBS_STATE: np.float32(state), "task": "task"})
@@ -1984,6 +1985,23 @@ def test_shared_relative_stats(tmp_path):
     assert (stats[ACTION]["min"], stats[ACTION]["max"], stats[ACTION]["count"]) == ([1, 1], [7, 3], [4])
     np.testing.assert_allclose(stats[OBS_STATE]["mean"], [14, 0])
     assert stats[OBS_STATE]["count"] == [4]
+
+
+def test_relative_stats_with_one_dimension(tmp_path):
+    frames = [((11,), (10,)), ((14,), (12,)), ((19,), (16,))]
+    a = _make_stats_dataset(tmp_path / "a", frames, ["joint"])
+    b = _make_stats_dataset(tmp_path / "b", [((5,), (0,)), ((9,), (1,))], ["joint"])
+
+    _recompute_shared_stats(
+        [a, b], [tmp_path / "a_new", tmp_path / "b_new"], relative_action=True, chunk_size=2
+    )
+    recompute_stats(LeRobotDataset("org/a", root=a), relative_action=True, chunk_size=2)
+
+    # Chunks: [11, 14] - 10 and [14, 19] - 12 in a, [5, 9] - 0 in b.
+    for root, values in ((a, [1, 4, 2, 7]), (tmp_path / "b_new", [1, 4, 2, 7, 5, 9])):
+        stats = _read_stats(root)[ACTION]
+        np.testing.assert_allclose((stats["mean"], stats["std"]), ([np.mean(values)], [np.std(values)]))
+        assert (stats["min"], stats["max"], stats["count"]) == ([min(values)], [max(values)], [len(values)])
 
 
 @pytest.mark.parametrize(

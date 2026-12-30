@@ -1872,6 +1872,10 @@ def _compute_stats(
     if relative_action and ACTION in features and OBS_STATE in features:
         if relative_exclude_joints is None:
             relative_exclude_joints = ["gripper"]
+        action_dim, state_dim = features[ACTION]["shape"][0], features[OBS_STATE]["shape"][0]
+        if state_dim < action_dim:
+            # A single state dimension would be broadcast to every action dimension.
+            raise ValueError(f"Relative actions need {action_dim} state dimensions, got {state_dim}")
         columns: dict[str, list[np.ndarray]] = {ACTION: [], OBS_STATE: [], "episode_index": []}
         num_episodes = 0
         for dataset in datasets:
@@ -1879,6 +1883,9 @@ def _compute_stats(
             # Keep episodes distinct, so that no action chunk spans two datasets.
             frames["episode_index"] = frames["episode_index"] + num_episodes
             num_episodes += dataset.meta.total_episodes
+            # Features of shape (1,) are stored as scalars.
+            for key in (ACTION, OBS_STATE):
+                frames[key] = frames[key].reshape(-1, *features[key]["shape"])
             for key, values in columns.items():
                 values.append(frames[key])
         relative_action_stats = compute_relative_action_stats(
