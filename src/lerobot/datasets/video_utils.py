@@ -700,6 +700,17 @@ def reencode_video(
         raise OSError(f"Video re-encoding did not work. File not found: {output_video_path}.")
 
 
+def _get_decode_head_start(video_path: Path | str) -> tuple[Fraction, str]:
+    """Return how long, in seconds, before its presentation the first frame of a video is decoded
+    (0 without B-frames), and the codec name of the video."""
+    with av.open(str(video_path)) as container:
+        codec = container.streams.video[0].codec_context.name
+        for packet in container.demux(video=0):
+            if packet.pts is not None and packet.dts is not None:
+                return (packet.pts - packet.dts) * packet.time_base, codec
+    return Fraction(0), codec
+
+
 def concatenate_video_files(
     input_video_paths: Sequence[Path | str],
     output_video_path: Path,
@@ -752,6 +763,18 @@ def concatenate_video_files(
                     f"Input video {input_path} is not compatible with the reference video {input_video_paths[0]}."
                 )
 
+    # With B-frames, a video starts decoding some frames before its first frame is shown.
+    head_starts = [_get_decode_head_start(input_path) for input_path in input_video_paths]
+    reference_head_start_s, reference_codec = head_starts[0]
+    for input_path, (head_start_s, _) in zip(input_video_paths, head_starts, strict=True):
+        # The output keeps the HEVC parameter sets of the first input only. A later input that reorders
+        # more frames than they allow would decode without an error, but in the wrong order.
+        if reference_codec == "hevc" and head_start_s > reference_head_start_s:
+            raise ValueError(
+                f"Input video {input_path} reorders more frames than {input_video_paths[0]}, so these HEVC "
+                "videos can't be concatenated without re-encoding. Encode them with the same settings first."
+            )
+
     # Create a temporary .ffconcat file to list the input video paths
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", suffix=".ffconcat", delete=False
@@ -787,6 +810,13 @@ def concatenate_video_files(
             # set the time base to the input stream time base (missing in the codec context)
             stream_map[input_stream.index].time_base = input_stream.time_base
 
+    # An input that needs a longer head start than the previous one starts decoding before the previous
+    # one ends, which the muxer rejects. Give the output the longest head start of all inputs, so that its
+    # duration stays right, then keep decode times increasing where inputs meet. Presentation times, which
+    # address the frames, are never changed.
+    max_head_start_s = max(head_start_s for head_start_s, _ in head_starts)
+    last_dts: dict[int, int] = {}
+
     # Demux + remux packets (no re-encode)
     for packet in input_container.demux():
         # Skip packets from un-mapped streams
@@ -796,6 +826,14 @@ def concatenate_video_files(
         # Skip demux flushing packets
         if packet.dts is None:
             continue
+
+        if packet.stream.type == "video":
+            previous_dts = last_dts.get(packet.stream.index)
+            if previous_dts is None:
+                packet.dts = min(packet.dts, packet.pts - round(max_head_start_s / packet.time_base))
+            elif packet.dts <= previous_dts:
+                packet.dts = previous_dts + 1
+            last_dts[packet.stream.index] = packet.dts
 
         output_stream = stream_map[packet.stream.index]
         packet.stream = output_stream
