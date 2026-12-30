@@ -1069,6 +1069,7 @@ def make_molmoact2_pre_post_processors_from_pretrained(
         )
     pack_overrides = preprocessor_overrides.setdefault("molmoact2_pack_inputs", {})
     pack_overrides["tokenizer_name"] = config.tokenizer_name
+    pack_overrides["action_tokenizer_name"] = config.action_tokenizer_name
     pack_overrides["action_mode"] = config.action_mode
     pack_overrides["random_camera_order"] = config.random_camera_order
     action_feature = config.output_features.get(ACTION)

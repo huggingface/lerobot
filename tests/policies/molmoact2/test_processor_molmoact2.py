@@ -543,6 +543,26 @@ def test_saved_processors_reload_without_the_norm_tag_or_the_processor_defaults(
     assert torch.equal(loaded_post(action), postprocessor(action))
 
 
+def test_reloaded_processor_uses_the_configured_action_tokenizer(
+    fast_dir, dataset_meta, sizes, make_config, tmp_path
+) -> None:
+    config = make_config(action_mode="both", action_tokenizer_name=str(fast_dir))
+    for pipeline in make_molmoact2_pre_post_processors(config, _dataset_stats(sizes), dataset_meta):
+        pipeline.save_pretrained(tmp_path)
+
+    # Fine-tune the same checkpoint with a different scale and the same vocabulary.
+    variant = tmp_path / "variant"
+    variant.mkdir()
+    (variant / "tokenizer.json").write_bytes((fast_dir / "tokenizer.json").read_bytes())
+    settings = json.loads((fast_dir / "processor_config.json").read_text())
+    (variant / "processor_config.json").write_text(json.dumps({**settings, "scale": 8}))
+    config.action_tokenizer_name = str(variant)
+    expected, _ = make_molmoact2_pre_post_processors(config, _dataset_stats(sizes), dataset_meta)
+    reloaded, _ = make_molmoact2_pre_post_processors_from_pretrained(config, tmp_path)
+
+    torch.testing.assert_close(reloaded(_raw_batch(sizes))["labels"], expected(_raw_batch(sizes))["labels"])
+
+
 def test_pretrained_processors_adjust_new_dataset_stats(dataset_meta, sizes, make_config, tmp_path):
     config = make_config(action_mode="continuous")
     for pipeline in make_molmoact2_pre_post_processors(config, _dataset_stats(sizes), dataset_meta):
