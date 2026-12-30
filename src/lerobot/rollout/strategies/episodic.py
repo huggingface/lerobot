@@ -196,14 +196,14 @@ class EpisodicStrategy(RolloutStrategy):
                                         robot, obs, target, duration_s=1, cancelled=stopping
                                     )
 
-                        elif (
-                            self.config.reset_to_initial_position
-                            and ctx.hardware.initial_position
-                            and not self.return_to_initial_position(hw=ctx.hardware, duration_s=1)
-                        ):
-                            raise RuntimeError(
-                                "Cannot start another episode after a failed return to the initial position"
+                        elif self.config.reset_to_initial_position and ctx.hardware.initial_position:
+                            returned = self.return_to_initial_position(
+                                ctx.hardware, duration_s=1, cancelled=stopping
                             )
+                            if not returned and not stopping():
+                                raise RuntimeError(
+                                    "Cannot start another episode after a failed return to the initial position"
+                                )
 
                         self._reset_loop(
                             ctx=ctx,
@@ -338,6 +338,8 @@ class EpisodicStrategy(RolloutStrategy):
                 act = get_teleop_action(teleop, obs)
                 act_teleop = processors.teleop_action_processor((act, obs))
                 robot_action = processors.robot_action_processor((act_teleop, obs))
+                if events["stop_recording"] or ctx.runtime.shutdown_event.is_set():
+                    break
                 robot.send_action(robot_action)
 
                 if display_data:

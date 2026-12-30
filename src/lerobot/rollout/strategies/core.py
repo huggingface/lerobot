@@ -344,12 +344,16 @@ class RolloutStrategy(abc.ABC):
                     teleop.disconnect()
 
     @staticmethod
-    def return_to_initial_position(hw: HardwareContext, duration_s: float = 3.0, fps: int = 50) -> bool:
+    def return_to_initial_position(
+        hw: HardwareContext,
+        duration_s: float = 3.0,
+        fps: int = 50,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
         """Smoothly interpolate the robot back to its initial position.
 
-        Returns ``True`` when the interpolation completed, ``False`` when it failed
-        partway — the robot is then at an arbitrary pose, so callers must not report
-        a completed reset on ``False``.
+        Return False on cancellation or failure. Only a completed move counts as a reset.
         """
         robot = hw.robot_wrapper
         if robot.hardware_failure is not None:
@@ -373,6 +377,8 @@ class RolloutStrategy(abc.ABC):
                 interp = neutral.copy()
                 for k in current_pos:
                     interp[k] = current_pos[k] * (1 - t) + target[k] * t
+                if cancelled is not None and cancelled():
+                    return False
                 robot.send_action(interp)
                 precise_sleep(1 / fps)
         except Exception as e:

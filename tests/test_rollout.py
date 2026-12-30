@@ -1616,6 +1616,34 @@ def test_episodic_rerecord_returns_once_if_pose_available(
     assert _recorded_actions(dataset) == [1.0, 2.0]
 
 
+@pytest.mark.parametrize("teleop", [False, True])
+def test_episodic_shutdown_during_reset_read_cancels_motion(teleop: bool) -> None:
+    strategy = EpisodicStrategy(EpisodicStrategyConfig(smooth_handover=False))
+    strategy._events = {"stop_recording": False, "exit_early": False, "rerecord_episode": False}
+
+    def end_episode(tick: int) -> None:
+        if tick == 1:
+            strategy._events["exit_early"] = True
+
+    # The second observation, during reset, sets the shutdown event.
+    ctx, dataset = _make_loop_ctx(200, 1, 2, end_episode)
+    ctx.runtime.cfg.dataset = SimpleNamespace(
+        single_task="task", episode_time_s=10.0, reset_time_s=1.0, num_episodes=2
+    )
+    ctx.hardware.initial_position = {"m.pos": 0.0}
+    ctx.hardware.robot_wrapper.hardware_failure = None
+    if teleop:
+        ctx.hardware.teleop.get_action.return_value = {"m.pos": 0.5}
+    else:
+        ctx.hardware.teleop = None
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy.run(ctx)
+
+    ctx.hardware.robot_wrapper.send_action.assert_called_once_with({"m.pos": 1.0})
+    assert _recorded_actions(dataset) == [1.0]
+
+
 def test_episodic_shutdown_skips_handover() -> None:
     ctx, _ = _make_loop_ctx(200, 1, 1)
     ctx.runtime.cfg.dataset = SimpleNamespace(
