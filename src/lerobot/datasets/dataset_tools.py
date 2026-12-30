@@ -153,6 +153,9 @@ def delete_episodes(
         robot_type=dataset.meta.robot_type,
         root=output_dir,
         use_videos=len(dataset.meta.video_keys) > 0,
+        chunks_size=dataset.meta.chunks_size,
+        data_files_size_in_mb=dataset.meta.data_files_size_in_mb,
+        video_files_size_in_mb=dataset.meta.video_files_size_in_mb,
     )
 
     episode_mapping = {old_idx: new_idx for new_idx, old_idx in enumerate(episodes_to_keep)}
@@ -408,6 +411,9 @@ def modify_features(
         robot_type=dataset.meta.robot_type,
         root=output_dir,
         use_videos=len(remaining_video_keys) > 0,
+        chunks_size=dataset.meta.chunks_size,
+        data_files_size_in_mb=dataset.meta.data_files_size_in_mb,
+        video_files_size_in_mb=dataset.meta.video_files_size_in_mb,
     )
 
     _copy_data_with_feature_changes(
