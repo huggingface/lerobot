@@ -13,9 +13,9 @@
 # limitations under the License.
 
 import json
-import shutil
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import draccus
 import numpy as np
@@ -26,9 +26,16 @@ from torch.utils.data import DataLoader
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 from lerobot.configs import FeatureType, MultiDatasetConfig, PolicyFeature
-from lerobot.datasets import LeRobotDataset, MultiLeRobotDataset, language_feature_info, load_info, write_info
+from lerobot.datasets import (
+    LeRobotDataset,
+    LeRobotDatasetSchema,
+    MultiLeRobotDataset,
+    MultiLeRobotDatasetSchema,
+    language_feature_info,
+)
 from lerobot.datasets.factory import _make_multi_dataset
 from lerobot.policies import ACTConfig
+from lerobot.transforms import DatasetTransformPipeline
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 from lerobot.utils.feature_utils import dataset_to_policy_features
 
@@ -132,15 +139,14 @@ def test_mixture_returns_the_samples_of_its_datasets(tmp_path):
     ],
     ids=["missing", "shape", "image_and_video", "language"],
 )
-def test_mixture_rejects_different_features_before_reading_data(tmp_path, key, feature):
-    entries = [_write_dataset(tmp_path / name, FEATURES, fps=10) for name in ("a", "b")]
-    info = load_info(tmp_path / "b")
-    info.features.pop(key, None)
-    if feature is not None:
-        info.features[key] = feature
-    write_info(info, tmp_path / "b")
-    for name in ("a", "b"):
-        shutil.rmtree(tmp_path / name / "data")
+def test_mixture_rejects_different_features(key, feature):
+    other = {**FEATURES, key: feature}
+    if feature is None:
+        del other[key]
+    schemas = [
+        LeRobotDatasetSchema(SimpleNamespace(features=features, stats=None), DatasetTransformPipeline())
+        for features in (FEATURES, other)
+    ]
 
     with pytest.raises(ValueError, match=f"datasets 0 and 1 .*{key}"):
-        _make_mixture(tmp_path, entries)
+        MultiLeRobotDatasetSchema(schemas)

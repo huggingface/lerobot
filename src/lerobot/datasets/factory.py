@@ -22,8 +22,7 @@ from lerobot.transforms import DatasetTransformPipeline, ImageTransforms
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
-from .multi_dataset import MultiLeRobotDataset, MultiLeRobotDatasetSchema
-from .schema import LeRobotDatasetSchema
+from .multi_dataset import MultiLeRobotDataset
 from .storage import DEFAULT_STORAGE_FORMAT, is_bucket_root, load_dataset_metadata
 from .streaming_dataset import DEFAULT_STREAMING_SEED, StreamingLeRobotDataset
 from .utils import resolve_episode_indices
@@ -217,13 +216,6 @@ def _make_multi_dataset(
 ) -> MultiLeRobotDataset:
     """Build every dataset of ``mixture_cfg`` like a single one, and combine them."""
     metas = [_load_metadata(dataset_cfg) for dataset_cfg in mixture_cfg.datasets]
-    # Building a dataset downloads it, so check the features and the time windows of all of them before.
-    MultiLeRobotDatasetSchema(
-        [
-            LeRobotDatasetSchema(meta, DatasetTransformPipeline(dataset_cfg.transforms))
-            for meta, dataset_cfg in zip(metas, mixture_cfg.datasets, strict=True)
-        ]
-    )
     delta_timestamps = [
         resolve_delta_timestamps(model_cfg, dataset_cfg, meta)
         for meta, dataset_cfg in zip(metas, mixture_cfg.datasets, strict=True)
