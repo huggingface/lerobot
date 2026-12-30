@@ -147,6 +147,7 @@ def test_inference_matches_the_praxis_bimanual_session_bitwise() -> None:
         obs = fake_bimanual_observation(step)
         observations.append(obs)
         actions.append(engine.step(obs, float(step))[0])
+        engine.record_dispatch()
     res0 = reference.step(_reference_obs(observations[:1]))
     res1 = reference.step(_reference_obs(observations[:22]))
     assert len(res0.commands) == 21 and len(res1.commands) == 24 and res1.depth == 1
