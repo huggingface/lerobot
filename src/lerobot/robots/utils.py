@@ -144,6 +144,10 @@ def ensure_safe_goal_position(
     """Caps relative action target magnitude for safety."""
 
     if isinstance(max_relative_target, float):
+        if not math.isfinite(max_relative_target) or max_relative_target < 0:
+            raise ValueError(
+                f"max_relative_target must be finite and non-negative, got {max_relative_target}."
+            )
         diff_cap = dict.fromkeys(goal_present_pos, max_relative_target)
     elif isinstance(max_relative_target, dict):
         if not set(goal_present_pos) == set(max_relative_target):
@@ -155,8 +159,16 @@ def ensure_safe_goal_position(
     warnings_dict = {}
     safe_goal_positions = {}
     for key, (goal_pos, present_pos) in goal_present_pos.items():
-        diff = goal_pos - present_pos
+        if not math.isfinite(goal_pos):
+            raise ValueError(f"Goal position for '{key}' must be finite, got {goal_pos}.")
+        if not math.isfinite(present_pos):
+            raise ValueError(f"Present position for '{key}' must be finite, got {present_pos}.")
         max_diff = diff_cap[key]
+        if not math.isfinite(max_diff) or max_diff < 0:
+            raise ValueError(
+                f"max_relative_target for '{key}' must be finite and non-negative, got {max_diff}."
+            )
+        diff = goal_pos - present_pos
         safe_diff = min(diff, max_diff)
         safe_diff = max(safe_diff, -max_diff)
         safe_goal_pos = present_pos + safe_diff
