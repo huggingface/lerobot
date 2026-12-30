@@ -159,6 +159,11 @@ class DAggerEvents:
             self._phase = new_phase
             return old_phase, new_phase
 
+    def handover_cancelled(self, shutdown: Event) -> bool:
+        """A new operator request supersedes the handover already in progress."""
+        with self._lock:
+            return self._pending_transition is not None or self.stop_recording.is_set() or shutdown.is_set()
+
     def permits_autonomous_motion(self) -> bool:
         """Do not resume a recording pause over a queued operator transition."""
         with self._lock:
@@ -416,6 +421,8 @@ class DAggerStrategy(RolloutStrategy):
                             # the two cadences never share a counter whose parity
                             # one could shift under the other.
                             correction_tick = 0
+                            if events.handover_cancelled(ctx.runtime.shutdown_event):
+                                continue
 
                     phase = events.phase
                     with timer.section("observe"):
@@ -600,9 +607,15 @@ class DAggerStrategy(RolloutStrategy):
                             # correction episode holds ``fps`` frames per second
                             # whatever the phase the autonomous run left behind.
                             correction_tick = 0
+                            if events.handover_cancelled(ctx.runtime.shutdown_event):
+                                continue
 
                         # Correction ended -> save episode (blocking if not streaming)
-                        if old_phase == DAggerPhase.CORRECTING and new_phase == DAggerPhase.PAUSED:
+                        if (
+                            old_phase == DAggerPhase.CORRECTING
+                            and new_phase == DAggerPhase.PAUSED
+                            and correction_tick
+                        ):
                             with (
                                 self._pause_for_recording(
                                     ctx, resume_allowed=events.permits_autonomous_motion
@@ -610,6 +623,7 @@ class DAggerStrategy(RolloutStrategy):
                                 self._episode_lock,
                             ):
                                 dataset.save_episode()
+                            correction_tick = 0
                             recorded += 1
                             self._needs_push.set()
                             logger.info("Correction %d/%d saved", recorded, num_episodes)
@@ -691,11 +705,12 @@ class DAggerStrategy(RolloutStrategy):
                 logger.info("DAgger corrections-only loop ended — pausing engine")
                 timer.log_run_summary()
                 engine.pause()
-                with contextlib.suppress(Exception):
-                    with self._episode_lock:
-                        dataset.save_episode()
-                    self._needs_push.set()
-                    logger.info("Final in-progress episode saved")
+                if correction_tick:
+                    with contextlib.suppress(Exception):
+                        with self._episode_lock:
+                            dataset.save_episode()
+                        self._needs_push.set()
+                        logger.info("Final in-progress episode saved")
 
     # ------------------------------------------------------------------
     # State-machine transition side-effects
@@ -735,6 +750,9 @@ class DAggerStrategy(RolloutStrategy):
         """
         robot = ctx.hardware.robot_wrapper
 
+        def cancelled() -> bool:
+            return self._events.handover_cancelled(ctx.runtime.shutdown_event)
+
         logger.info("Phase transition: %s -> %s", old_phase.value, new_phase.value)
         if old_phase == DAggerPhase.AUTONOMOUS and new_phase == DAggerPhase.PAUSED:
             logger.info("Pausing policy execution")
@@ -748,7 +766,7 @@ class DAggerStrategy(RolloutStrategy):
                 # does non-trivial key renaming (e.g. a rename_map on action keys), the interpolation in
                 # teleop_smooth_move_to silently no-ops and the arm doesn't move.
                 logger.info("Smooth handover: moving leader arm to follower position")
-                teleop_smooth_move_to(teleop, prev_action)
+                teleop_smooth_move_to(teleop, prev_action, cancelled=cancelled)
 
         elif old_phase == DAggerPhase.PAUSED and new_phase == DAggerPhase.CORRECTING:
             logger.info("Entering correction mode - human teleop control")
@@ -765,14 +783,14 @@ class DAggerStrategy(RolloutStrategy):
                     target = ctx.processors.robot_action_processor((processed, obs))
                     # Only a position hold can retain the sent target through the pause.
                     start = prev_action if robot.supports_position_hold and prev_action else obs
-                    follower_smooth_move_to(robot, start, target)
+                    follower_smooth_move_to(robot, start, target, cancelled=cancelled)
                 else:
                     logger.warning(
                         "Skipping smooth handover because the action has no joint position targets"
                     )
 
             # unlock the teleop for human control
-            if teleop_supports_feedback(teleop):
+            if not cancelled() and teleop_supports_feedback(teleop):
                 teleop.disable_torque()
 
         elif old_phase == DAggerPhase.CORRECTING and new_phase == DAggerPhase.PAUSED:

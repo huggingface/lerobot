@@ -18,6 +18,7 @@ from __future__ import annotations
 # Utilities
 ########################################################################################
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import copy
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
@@ -222,7 +223,12 @@ def get_teleop_action(teleop: Teleoperator, observation: RobotObservation) -> Ro
 
 
 def teleop_smooth_move_to(
-    teleop: ActuatedTeleoperator, target_pos: RobotAction, duration_s: float = 2.0, fps: int = 30
+    teleop: ActuatedTeleoperator,
+    target_pos: RobotAction,
+    duration_s: float = 2.0,
+    fps: int = 30,
+    *,
+    cancelled: Callable[[], bool] | None = None,
 ) -> None:
     """Smoothly move an actuated teleop to ``target_pos`` via linear interpolation.
 
@@ -236,11 +242,15 @@ def teleop_smooth_move_to(
     TODO(Maxime): This blocks up to ``duration_s`` seconds; during this time the
     follower robot does not receive new actions, which could be an issue on LeKiwi.
     """
+    if cancelled is not None and cancelled():
+        return
     teleop.enable_torque()
     current = teleop.get_action()
     steps = max(int(duration_s * fps), 1)
 
     for step in range(steps + 1):
+        if cancelled is not None and cancelled():
+            return
         t = step / steps
         interp = {
             k: current[k] * (1 - t) + target_pos[k] * t if k in target_pos else current[k] for k in current
@@ -250,7 +260,13 @@ def teleop_smooth_move_to(
 
 
 def follower_smooth_move_to(
-    robot: Any, current: RobotObservation, target: RobotAction, duration_s: float = 1.0, fps: int = 30
+    robot: Any,
+    current: RobotObservation,
+    target: RobotAction,
+    duration_s: float = 1.0,
+    fps: int = 30,
+    *,
+    cancelled: Callable[[], bool] | None = None,
 ) -> None:
     """Move the follower's commanded joints from their starting positions to the teleop pose.
 
@@ -265,6 +281,8 @@ def follower_smooth_move_to(
     neutral = dict.fromkeys((key for key in target if key.endswith(".vel") or key.startswith("remote.")), 0.0)
     steps = max(int(duration_s * fps), 1)
     for step in range(steps + 1):
+        if cancelled is not None and cancelled():
+            return
         t = step / steps
         interp = {key: current[key] * (1 - t) + target[key] * t for key in positions}
         robot.send_action({**neutral, **interp})

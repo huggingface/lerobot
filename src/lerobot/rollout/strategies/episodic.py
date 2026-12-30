@@ -113,6 +113,10 @@ class EpisodicStrategy(RolloutStrategy):
         events = self._events
         if events is None:
             raise RuntimeError(f"{type(self).__name__}: keyboard events not attached; call setup() first")
+
+        def stopping() -> bool:
+            return events["stop_recording"] or ctx.runtime.shutdown_event.is_set()
+
         cfg = ctx.runtime.cfg
         dataset_cfg = self._require_dataset_cfg(cfg)
         robot = ctx.hardware.robot_wrapper
@@ -139,10 +143,7 @@ class EpisodicStrategy(RolloutStrategy):
         with VideoEncodingManager(dataset):
             try:
                 recorded_episodes = 0
-                while recorded_episodes < num_episodes and not events["stop_recording"]:
-                    if ctx.runtime.shutdown_event.is_set():
-                        break
-
+                while recorded_episodes < num_episodes and not stopping():
                     self._start_episode(robot, timer)
 
                     log_say(f"Recording episode {dataset.num_episodes}", play_sounds)
@@ -157,7 +158,7 @@ class EpisodicStrategy(RolloutStrategy):
                     )
 
                     # Reset phase, skip after the last episode (but run when re-recording)
-                    if not events["stop_recording"] and (
+                    if not stopping() and (
                         recorded_episodes < num_episodes - 1 or events["rerecord_episode"]
                     ):
                         log_say("Reset the environment", play_sounds)
@@ -181,14 +182,18 @@ class EpisodicStrategy(RolloutStrategy):
                                     and self.config.smooth_leader_to_follower_handover
                                 ):
                                     logger.info("Smooth handover: moving leader arm to follower position")
-                                    teleop_smooth_move_to(teleop, current_pos, duration_s=2)
+                                    teleop_smooth_move_to(
+                                        teleop, current_pos, duration_s=2, cancelled=stopping
+                                    )
                                     teleop.disable_torque()
                                 elif any(key.endswith((".pos", ".q")) for key in robot.action_features):
                                     logger.info("Smooth handover: sliding follower to teleop position")
                                     teleop_action = get_teleop_action(teleop, obs)
                                     processed = ctx.processors.teleop_action_processor((teleop_action, obs))
                                     target = ctx.processors.robot_action_processor((processed, obs))
-                                    follower_smooth_move_to(robot, obs, target, duration_s=1)
+                                    follower_smooth_move_to(
+                                        robot, obs, target, duration_s=1, cancelled=stopping
+                                    )
 
                         elif self.config.reset_to_initial_position:
                             # No teleop: return the robot to its startup position.
@@ -214,7 +219,7 @@ class EpisodicStrategy(RolloutStrategy):
                         timer.log_episode_summary("discarded episode")
 
                         # returns to its initial joint positions captured at startup
-                        if not teleop and self.config.reset_to_initial_position:
+                        if not stopping() and not teleop and self.config.reset_to_initial_position:
                             self.return_to_initial_position(hw=ctx.hardware, duration_s=1)
 
                         continue
@@ -258,7 +263,7 @@ class EpisodicStrategy(RolloutStrategy):
                 events["exit_early"] = False
                 break
 
-            if ctx.runtime.shutdown_event.is_set():
+            if events["stop_recording"] or ctx.runtime.shutdown_event.is_set():
                 break
 
             with timer.section("observe"):
@@ -320,7 +325,7 @@ class EpisodicStrategy(RolloutStrategy):
                 events["exit_early"] = False
                 break
 
-            if ctx.runtime.shutdown_event.is_set():
+            if events["stop_recording"] or ctx.runtime.shutdown_event.is_set():
                 break
 
             obs = robot.get_observation()
