@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 class MultiLeRobotDatasetMetadata:
-    """Metadata of the datasets of a mixture. ``metas[i]`` describes the stored files of dataset ``i``."""
+    """Metadata of multiple datasets. ``metas[i]`` describes the stored files of dataset ``i``."""
 
     def __init__(self, metas: Sequence[LeRobotDatasetMetadata]):
         self.metas = list(metas)
@@ -53,7 +53,7 @@ class MultiLeRobotDatasetMetadata:
 
 
 class MultiLeRobotDatasetSchema:
-    """What ``dataset[i]`` of a mixture returns.
+    """What ``dataset[i]`` of a ``MultiLeRobotDataset`` returns.
 
     All samples share the same ``features``. Statistics describe one dataset and are never merged: those of a
     sample are ``schemas[dataset_index].stats``.
@@ -90,7 +90,7 @@ class MultiLeRobotDatasetSchema:
             ):
                 shared["names"] = None
                 logger.warning(
-                    f"The datasets name the dimensions of {key!r} differently, so the mixture has no names for them. "
+                    f"The datasets name the dimensions of {key!r} differently, so the shared feature has no names. "
                     "Settings that select dimensions by name, such as `relative_exclude_joints`, will not apply."
                 )
             if is_depth_map(feature):

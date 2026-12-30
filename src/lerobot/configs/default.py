@@ -164,18 +164,18 @@ class DatasetConfig:
 
 @dataclass
 class MultiDatasetConfig:
-    """A mixture of datasets. Every entry is a complete ``DatasetConfig``."""
+    """Datasets that are loaded as one. Every entry is a complete ``DatasetConfig``."""
 
     datasets: list[DatasetConfig]
 
     def __post_init__(self) -> None:
         if any(dataset.streaming for dataset in self.datasets):
-            raise NotImplementedError("Streaming a mixture of datasets is not supported yet.")
+            raise NotImplementedError("Streaming multiple datasets is not supported yet.")
         if any(dataset.eval_split for dataset in self.datasets):
-            raise NotImplementedError("`eval_split` is not supported in a mixture of datasets.")
+            raise NotImplementedError("`eval_split` is not supported with multiple datasets.")
         locations = [(dataset.repo_id, dataset.subfolder) for dataset in self.datasets]
         if len(set(locations)) != len(locations):
-            raise ValueError("A dataset is listed more than once in the mixture.")
+            raise ValueError("A dataset is listed more than once.")
 
 
 TRACKIO_RESUME_MODES = frozenset({"allow", "must", "never"})

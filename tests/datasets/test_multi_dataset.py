@@ -50,7 +50,7 @@ FEATURES = {
 
 
 def _write_dataset(root: Path, features: dict[str, dict], fps: int) -> dict[str, str]:
-    """Write two episodes of four frames, and return their entry in a mixture."""
+    """Write two episodes of four frames, and return their entry in the configuration."""
     rng = np.random.default_rng(0)
     dataset = LeRobotDataset.create(
         f"test/{root.name}", fps=fps, features=features, root=root, use_videos=False
@@ -64,14 +64,14 @@ def _write_dataset(root: Path, features: dict[str, dict], fps: int) -> dict[str,
     return {"repo_id": dataset.repo_id, "root": str(root)}
 
 
-def _make_mixture(tmp_path: Path, entries: list[dict]) -> MultiLeRobotDataset:
-    config_path = tmp_path / "mixture.json"
+def _make_dataset(tmp_path: Path, entries: list[dict]) -> MultiLeRobotDataset:
+    config_path = tmp_path / "datasets.json"
     config_path.write_text(json.dumps({"datasets": entries}))
-    mixture_cfg = draccus.parse(MultiDatasetConfig, config_path=config_path, args=[])
-    return _make_multi_dataset(mixture_cfg, ACTConfig(chunk_size=2, n_action_steps=2))
+    multi_dataset_cfg = draccus.parse(MultiDatasetConfig, config_path=config_path, args=[])
+    return _make_multi_dataset(multi_dataset_cfg, ACTConfig(chunk_size=2, n_action_steps=2))
 
 
-def test_mixture_returns_the_samples_of_its_datasets(tmp_path):
+def test_multi_dataset_returns_the_samples_of_its_datasets(tmp_path):
     """The datasets differ in names, dimensions, axis order of the camera, fps and selected episodes."""
     other_features = {
         "top": {"dtype": "image", "shape": (3, 16, 24), "names": ["channels", "height", "width"]},
@@ -88,7 +88,7 @@ def test_mixture_returns_the_samples_of_its_datasets(tmp_path):
         {**_write_dataset(tmp_path / "b", other_features, fps=20), "episodes": [1], "transforms": transforms},
         _write_dataset(tmp_path / "c", FEATURES, fps=5),
     ]
-    dataset = _make_mixture(tmp_path, entries)
+    dataset = _make_dataset(tmp_path, entries)
 
     # ACT predicts two steps, which are 1 / fps apart in each dataset.
     single_a = LeRobotDataset(**entries[0], delta_timestamps={ACTION: [0, 1 / 10]}, return_uint8=True)
@@ -139,7 +139,7 @@ def test_mixture_returns_the_samples_of_its_datasets(tmp_path):
     ],
     ids=["missing", "shape", "image_and_video", "language"],
 )
-def test_mixture_rejects_different_features(key, feature):
+def test_multi_dataset_rejects_different_features(key, feature):
     other = {**FEATURES, key: feature}
     if feature is None:
         del other[key]

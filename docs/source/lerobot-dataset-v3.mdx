@@ -360,7 +360,7 @@ lerobot-train \
     --policy.type=act
 ```
 
-## Load a mixture of datasets
+## Load multiple datasets
 
 `MultiLeRobotDataset` reads several datasets as one. They all have to return the same features, so give each dataset the [dataset transforms](#dataset-transforms) that bring it into the shared format:
 
@@ -384,7 +384,7 @@ sample = dataset[len(first)]  # the first frame of the second dataset
 print(sample["dataset_index"])  # tensor(1)
 ```
 
-A feature that only some of the datasets return, or that differs in its type or shape, raises an error when the mixture is built. `dataset.schema.features` describes the shared features. Everything else stays separate for each dataset and is looked up by `dataset_index`, for example `dataset.meta.fps[1]`, `dataset.meta.metas[1]` and `dataset.schema.schemas[1].stats`. Statistics are never merged.
+A feature that only some of the datasets return, or that differs in its type or shape, raises an error when `MultiLeRobotDataset` is created. `dataset.schema.features` describes the shared features. Everything else stays separate for each dataset and is looked up by `dataset_index`, for example `dataset.meta.fps[1]`, `dataset.meta.metas[1]` and `dataset.schema.schemas[1].stats`. Statistics are never merged.
 
 These differences are not checked:
 
@@ -392,7 +392,7 @@ These differences are not checked:
 - **Units and value ranges.** Pass the same `return_uint8` and `depth_output_unit` to every dataset.
 - **The task.** If one dataset uses `select_features`, include `task` in its `keys`. Otherwise its samples have no `task`.
 
-`lerobot-train` does not support mixtures yet.
+`lerobot-train` does not support multiple datasets yet.
 
 ## Image transforms
 

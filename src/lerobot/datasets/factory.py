@@ -212,11 +212,11 @@ def _make_single_dataset(
 
 
 def _make_multi_dataset(
-    mixture_cfg: MultiDatasetConfig, model_cfg: PreTrainedConfig | RewardModelConfig
+    multi_dataset_cfg: MultiDatasetConfig, model_cfg: PreTrainedConfig | RewardModelConfig
 ) -> MultiLeRobotDataset:
-    """Build every dataset of ``mixture_cfg`` like a single one, and combine them."""
+    """Build every dataset of ``multi_dataset_cfg`` like a single one, and combine them."""
     datasets = []
-    for dataset_cfg in mixture_cfg.datasets:
+    for dataset_cfg in multi_dataset_cfg.datasets:
         ds_meta = _load_metadata(dataset_cfg)
         delta_timestamps = resolve_delta_timestamps(model_cfg, dataset_cfg, ds_meta)
         episodes = resolve_episode_indices(
