@@ -6,14 +6,21 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+from contextlib import nullcontext
+from fractions import Fraction
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 import torch
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
 from lerobot.datasets.video_utils import (  # noqa: E402
+    FrameTimestampError,
     apply_rgb_transforms,
     convert_image_depth_units,
+    decode_video_frames_pyav,
     normalize_rgb_frames,
     resolve_video_backend,
 )
@@ -58,3 +65,38 @@ def test_convert_image_depth_units():
     assert item["metres"].item() == 1500.0
     assert item["millimetres"].item() == 1500.0
     assert item["unknown"].item() == 7.0
+
+
+@pytest.mark.parametrize("is_depth", [False, True])
+def test_pyav_skips_pixel_conversion_outside_tolerance(monkeypatch, is_depth):
+    calls = []
+
+    class Frame:
+        def __init__(self, pts):
+            self.pts = pts
+
+        def to_ndarray(self, format):
+            calls.append((self.pts, format))
+            if is_depth:
+                return np.full((2, 3), self.pts, dtype=np.uint16)
+            return np.full((2, 3, 3), self.pts, dtype=np.uint8)
+
+    stream = SimpleNamespace(time_base=Fraction(1, 8))
+    container = SimpleNamespace(
+        streams=SimpleNamespace(video=[stream]),
+        seek=lambda *args, **kwargs: None,
+        decode=lambda stream: (Frame(i) for i in range(9)),
+    )
+    monkeypatch.setattr("lerobot.datasets.video_utils.av.open", lambda path: nullcontext(container))
+
+    # Unsorted requests, a repeated frame and a tie exactly at the tolerance boundary.
+    result = decode_video_frames_pyav(
+        "video.mp4", [1.0, 0.3125, 1.0], tolerance_s=0.0625, return_uint8=True, is_depth=is_depth
+    )
+    assert result[:, 0, 0, 0].tolist() == [8, 2, 8]
+    assert calls == [(i, "gray12le" if is_depth else "rgb24") for i in [2, 3, 8]]
+
+    calls.clear()
+    with pytest.raises(FrameTimestampError, match="violate the tolerance"):
+        decode_video_frames_pyav("video.mp4", [0.3125], tolerance_s=0.01, is_depth=is_depth)
+    assert calls == []
