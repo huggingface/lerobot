@@ -1032,7 +1032,9 @@ class PI0FastPolicy(PreTrainedPolicy):
 
             # from openpi preprocess_observation_pytorch: Resize with padding if needed
             if img.shape[1:3] != self.config.image_resolution:
-                img = resize_with_pad_torch(img, *self.config.image_resolution)
+                img = resize_with_pad_torch(
+                    img, *self.config.image_resolution, antialias=self.config.antialias_resize
+                )
 
             # Normalize from [0,1] to [-1,1] as expected by siglip
             img = img * 2.0 - 1.0

@@ -1400,11 +1400,15 @@ class PI05Policy(PreTrainedPolicy):
             if spatial_shape != self.config.image_resolution:
                 if is_video:
                     batch_size, num_frames = img.shape[:2]
-                    img = resize_with_pad_torch(img.flatten(0, 1), *self.config.image_resolution).unflatten(
-                        0, (batch_size, num_frames)
-                    )
+                    img = resize_with_pad_torch(
+                        img.flatten(0, 1),
+                        *self.config.image_resolution,
+                        antialias=self.config.antialias_resize,
+                    ).unflatten(0, (batch_size, num_frames))
                 else:
-                    img = resize_with_pad_torch(img, *self.config.image_resolution)
+                    img = resize_with_pad_torch(
+                        img, *self.config.image_resolution, antialias=self.config.antialias_resize
+                    )
 
             # Normalize from [0,1] to [-1,1] as expected by siglip
             img = img * 2.0 - 1.0

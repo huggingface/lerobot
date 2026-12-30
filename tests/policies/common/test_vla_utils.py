@@ -157,6 +157,21 @@ def test_resize_with_pad_torch_uint8_roundtrip():
         resize_with_pad_torch(torch.rand(1, 3, 8, 8, dtype=torch.float64), 16, 16)
 
 
+def test_resize_with_pad_torch_antialias_only_affects_downscale():
+    torch.manual_seed(0)
+    img = torch.rand(1, 3, 120, 120)  # High-frequency noise, downscaled 120 -> 30.
+    default_out = resize_with_pad_torch(img, 30, 30)
+    aa_out = resize_with_pad_torch(img, 30, 30, antialias=True)
+    assert default_out.shape == aa_out.shape == (1, 3, 30, 30)
+    assert not torch.equal(default_out, aa_out)
+
+    # Upscaling: antialias is a no-op regardless of the flag.
+    small = torch.rand(1, 3, 10, 10)
+    assert torch.equal(
+        resize_with_pad_torch(small, 40, 40), resize_with_pad_torch(small, 40, 40, antialias=True)
+    )
+
+
 def test_resize_with_pad_top_left():
     img = torch.rand(2, 3, 30, 60)
     out = resize_with_pad(img, 64, 64, pad_value=-1.0)

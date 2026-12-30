@@ -138,11 +138,12 @@ def pad_vector(vector: Tensor, new_dim: int, *, truncate: bool = False) -> Tenso
     return new_vector
 
 
-def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
+def resize_with_pad_torch(
     images: torch.Tensor,
     height: int,
     width: int,
     mode: str = "bilinear",
+    antialias: bool = False,
 ) -> torch.Tensor:
     """PyTorch version of resize_with_pad. Resizes an image to a target height and width without distortion
     by padding with black. If the image is float32, it must be in the range [-1, 1].
@@ -150,11 +151,18 @@ def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
     Padding is centered (openpi convention). For the top-left-padding variant used by
     smolvla/xvla, see :func:`resize_with_pad`.
 
+    Unlike openpi's torch helper (which this was ported from), ``antialias`` defaults to
+    ``False`` to keep the historical, non-antialiased behavior that released LeRobot
+    checkpoints were trained with. openpi itself only ever resizes with its PIL pipeline
+    (which antialiases on downscale), so pass ``antialias=True`` to match openpi-pretrained
+    checkpoints when downscaling camera frames that aren't already at the target resolution.
+
     Args:
         images: Tensor of shape [*b, h, w, c] or [*b, c, h, w]
         height: Target height
         width: Target width
         mode: Interpolation mode ('bilinear', 'nearest', etc.)
+        antialias: Whether to antialias when downscaling. Only applies to 'bilinear' mode.
 
     Returns:
         Resized and padded tensor with same shape format as input
@@ -183,6 +191,7 @@ def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
         size=(resized_height, resized_width),
         mode=mode,
         align_corners=False if mode == "bilinear" else None,
+        antialias=antialias and mode == "bilinear",
     )
 
     # Handle dtype-specific clipping
