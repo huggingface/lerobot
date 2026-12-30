@@ -32,16 +32,6 @@ from .schema import LeRobotDatasetSchema
 logger = logging.getLogger(__name__)
 
 
-def _sample_format(feature: dict[str, Any]) -> tuple[str, tuple[int, ...]]:
-    """The dtype and shape of the values that a dataset returns for ``feature``."""
-    dtype, shape = feature["dtype"], tuple(feature["shape"])
-    if dtype in ("image", "video") and feature["names"][2] in ("channel", "channels"):
-        shape = (shape[2], *shape[:2])  # cameras are returned as (C, H, W), whatever the declared order
-    elif dtype.startswith("float"):
-        dtype = "float"  # the default format returns floats of any precision as float32
-    return dtype, shape
-
-
 class MultiLeRobotDatasetMetadata:
     """Metadata of the datasets of a mixture. ``metas[i]`` describes the stored files of dataset ``i``."""
 
@@ -76,11 +66,19 @@ class MultiLeRobotDatasetSchema:
             if different := features[0].keys() ^ other.keys():
                 raise ValueError(f"Only one of the datasets 0 and {i} has the features {sorted(different)}.")
             for key in features[0]:
-                expected, actual = _sample_format(features[0][key]), _sample_format(other[key])
-                if actual != expected:
+                # Compare the values that the datasets return, which can be the same for different declarations.
+                formats = []
+                for feature in (features[0][key], other[key]):
+                    dtype, shape = feature["dtype"], tuple(feature["shape"])
+                    if dtype in ("image", "video") and feature["names"][2] in ("channel", "channels"):
+                        shape = (shape[2], *shape[:2])  # cameras are returned as (C, H, W)
+                    elif dtype.startswith("float"):
+                        dtype = "float"  # the default format returns floats of any precision as float32
+                    formats.append((dtype, shape))
+                if formats[0] != formats[1]:
                     raise ValueError(
                         f"The datasets 0 and {i} return different values for {key!r}. "
-                        f"(dtype, shape) is {expected} and {actual}."
+                        f"(dtype, shape) is {formats[0]} and {formats[1]}."
                     )
 
         self.features = {}
