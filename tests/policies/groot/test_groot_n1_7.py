@@ -50,6 +50,7 @@ from lerobot.policies.groot.processor_groot import (
     _transform_n1_7_image_for_vlm_torch,
     make_groot_pre_post_processors,
 )
+from lerobot.policies.groot.utils import relative_eef_to_absolute
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
     PolicyProcessorPipeline,
@@ -1394,6 +1395,21 @@ def test_groot_n1_7_action_decode_applies_named_libero_transform_from_modality_k
         ]
     )
     torch.testing.assert_close(output[TransitionKey.ACTION], expected)
+
+
+def test_relative_eef_decode_composes_each_chunk_with_its_own_reference():
+    # The second reference rotates +90 degrees around z, then translates.
+    reference = np.array([[0, 0, 0, 1, 0, 0, 0, 1, 0], [2, 3, 0, 0, -1, 0, 1, 0, 0]])
+    chunk = np.array([[1, 0, 0, 2, 0, 0, 1, 1, 0], [0, 1, 0, 0, -1, 0, 1, 0, 0]])
+    actions = np.broadcast_to(chunk, (2, 2, 9))
+    expected = np.array(
+        [
+            [[1, 0, 0, 1, 0, 0, 0, 1, 0], [0, 1, 0, 0, -1, 0, 1, 0, 0]],
+            [[2, 4, 0, 0, -1, 0, 1, 0, 0], [1, 3, 0, -1, 0, 0, 0, -1, 0]],
+        ],
+        dtype=np.float32,
+    )
+    np.testing.assert_array_equal(relative_eef_to_absolute(actions, reference), expected, strict=True)
 
 
 def test_groot_n1_7_action_decode_truncates_to_valid_horizon_for_relative_stats():

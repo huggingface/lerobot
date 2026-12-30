@@ -187,35 +187,37 @@ def flatten_n1_7_modality_stats(
 
 
 def rot6d_to_matrix(rot6d: np.ndarray) -> np.ndarray:
-    rows: np.ndarray = rot6d.reshape(2, 3).astype(np.float64)
-    row1 = rows[0] / np.linalg.norm(rows[0])
-    row2 = rows[1] - np.dot(row1, rows[1]) * row1
-    row2 = row2 / np.linalg.norm(row2)
-    row3 = np.cross(row1, row2)
-    return np.vstack([row1, row2, row3])
+    rows: np.ndarray = rot6d.reshape(*rot6d.shape[:-1], 2, 3).astype(np.float64)
+    row1, row2 = rows[..., 0, :], rows[..., 1, :]
+    row1 = row1 / np.linalg.norm(row1, axis=-1, keepdims=True)
+    row2 = row2 - np.vecdot(row1, row2)[..., None] * row1
+    row2 = row2 / np.linalg.norm(row2, axis=-1, keepdims=True)
+    return np.stack([row1, row2, np.cross(row1, row2)], axis=-2)
 
 
 def xyz_rot6d_to_homogeneous(xyz_rot6d: np.ndarray) -> np.ndarray:
-    transform = np.eye(4, dtype=np.float64)
-    transform[:3, :3] = rot6d_to_matrix(xyz_rot6d[3:])
-    transform[:3, 3] = xyz_rot6d[:3]
+    transform = np.zeros((*xyz_rot6d.shape[:-1], 4, 4), dtype=np.float64)
+    transform[..., :3, :3] = rot6d_to_matrix(xyz_rot6d[..., 3:])
+    transform[..., :3, 3] = xyz_rot6d[..., :3]
+    transform[..., 3, 3] = 1
     return transform
 
 
 def homogeneous_to_xyz_rot6d(transform: np.ndarray) -> np.ndarray:
-    return np.concatenate([transform[:3, 3], transform[:2, :3].reshape(-1)], axis=0)
+    rotation = transform[..., :2, :3].reshape(*transform.shape[:-2], 6)
+    return np.concatenate([transform[..., :3, 3], rotation], axis=-1)
 
 
 def relative_eef_to_absolute(action: np.ndarray, reference_state: np.ndarray) -> np.ndarray:
     """Convert relative EEF deltas in xyz+rot6d format to absolute EEF poses."""
-
-    out = np.empty_like(action, dtype=np.float64)
-    for batch_idx in range(action.shape[0]):
-        reference = xyz_rot6d_to_homogeneous(reference_state[batch_idx])
-        for timestep in range(action.shape[1]):
-            relative = xyz_rot6d_to_homogeneous(action[batch_idx, timestep])
-            out[batch_idx, timestep] = homogeneous_to_xyz_rot6d(reference @ relative)
-    return out.astype(np.float32)
+    # Convert each reference once alongside its chunk, then broadcast it over time.
+    batch_size = action.shape[0]
+    if len(reference_state) < batch_size:
+        raise IndexError("Missing reference state for an action batch element")
+    poses = np.concatenate([reference_state[:batch_size, None], action], axis=1)
+    transforms = xyz_rot6d_to_homogeneous(poses)
+    absolute = transforms[:, :1] @ transforms[:, 1:]
+    return homogeneous_to_xyz_rot6d(absolute).astype(np.float32)
 
 
 def infer_n1_7_batch_size_and_device(
