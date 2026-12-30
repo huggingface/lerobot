@@ -171,7 +171,13 @@ class FakeDriver(Robot):
     def stop(self) -> None:
         self._publish("stop")
 
-    def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
+    def reset(
+        self,
+        control_dt: float | None = None,
+        default_positions: np.ndarray | None = None,
+        *,
+        feedback_timeout_s: float | None = None,
+    ) -> None:
         self._publish("home", None if default_positions is None else default_positions.copy())
 
     # Test helpers

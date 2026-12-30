@@ -156,6 +156,7 @@ class UnitreeG1(Robot):
         # reset sweep. Coarser than _lowcmd_lock, which only makes a single command atomic.
         # Reentrant, so a ControlledRobot can hold it across reset() and its controller's reset.
         self._control_lock = threading.RLock()
+        self._command_generation = 0
         self._shutdown_event = threading.Event()
         self.subscribe_thread: threading.Thread | None = None
         # The command channel, opened by connect().
@@ -424,7 +425,9 @@ class UnitreeG1(Robot):
         # With zero gains, position and velocity do not contribute any torque.
         action = dict.fromkeys((f"{motor.name}.q" for motor in self.joint_index), 0.0)
         zeros: np.ndarray = np.zeros(NUM_MOTORS, dtype=np.float32)
-        self.publish_lowcmd(action, kp=zeros, kd=zeros, tau=zeros)
+        with self._control_lock:
+            self._command_generation += 1
+            self.publish_lowcmd(action, kp=zeros, kd=zeros, tau=zeros)
 
     def disconnect(self) -> None:
         # Whether to go passive is decided first, and from the command channel alone: nothing the
@@ -542,6 +545,7 @@ class UnitreeG1(Robot):
             if self._shutdown_event.is_set() or self.msg is None:
                 raise DeviceNotConnectedError("G1 command channel is closed")
             msg = self.msg
+            generation = self._command_generation
             targets, origins, started = self._ease_in(action)
             if solver is not None:
                 # The solver needs both arms, including joints omitted from this update.
@@ -560,6 +564,8 @@ class UnitreeG1(Robot):
             with self._control_lock:
                 if self._shutdown_event.is_set() or self.msg is not msg:
                     raise DeviceNotConnectedError("G1 session ended while preparing the action")
+                if generation != self._command_generation:
+                    raise RuntimeError("G1 stopped or reset while preparing the action")
                 self.publish_lowcmd(targets, tau=tau)
                 self._ease_in_from, self._ease_in_start = origins, started
                 return targets
@@ -588,7 +594,10 @@ class UnitreeG1(Robot):
         self,
         control_dt: float | None = None,
         default_positions: np.ndarray | list[float] | None = None,
-    ) -> None:  # move robot to default position
+        *,
+        feedback_timeout_s: float | None = None,
+    ) -> None:
+        """Move to the home pose, aborting a sweep if the controller's feedback deadline expires."""
         if control_dt is None:
             control_dt = self.config.control_dt
         # A ControlledRobot passes its controller's home pose: that is what its policy was trained
@@ -599,6 +608,7 @@ class UnitreeG1(Robot):
         # Hold control authority for the whole sweep. Otherwise a controller thread keeps
         # publishing its own targets throughout, and the robot is driven by two writers at once.
         with self._control_lock:
+            self._command_generation += 1
             if self.config.is_simulation and self.sim_env is not None:
                 self.sim_env.reset()
                 self.publish_lowcmd(
@@ -618,7 +628,7 @@ class UnitreeG1(Robot):
 
                 # Interpolate to default position
                 for step in range(num_steps):
-                    start_time = time.time()
+                    start_time = time.monotonic()
 
                     alpha = step / num_steps
                     action_dict = {}
@@ -627,10 +637,15 @@ class UnitreeG1(Robot):
                         interp_pos = init_dof_pos[motor.value] * (1 - alpha) + target_pos * alpha
                         action_dict[f"{motor.name}.q"] = float(interp_pos)
 
+                    if feedback_timeout_s is not None:
+                        with self._lowstate_lock:
+                            state = self._lowstate
+                        if state is None or time.monotonic() >= state.received_at + feedback_timeout_s:
+                            raise TimeoutError("Lost fresh motor feedback while homing the G1")
                     self.publish_lowcmd(action_dict)
 
                     # Maintain constant control rate
-                    elapsed = time.time() - start_time
+                    elapsed = time.monotonic() - start_time
                     sleep_time = max(0, control_dt - elapsed)
                     time.sleep(sleep_time)
 

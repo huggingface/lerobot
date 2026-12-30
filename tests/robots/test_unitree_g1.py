@@ -1517,6 +1517,41 @@ def sim_ready(robot: Any) -> Any:
 
 
 class TestReset:
+    def test_feedback_expires_during_homing(self, make_robot: MakeRobot) -> None:
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(controller=LocomotionOnlyController()), mocks)
+        robot._session_open = True
+        robot.robot._lowstate = decoded_lowstate()
+        robot.robot._lowstate.received_at = 0.0
+        now = 0.0
+        robot._clock = lambda: now
+        packets = record_packets(mocks)
+
+        def advance(dt: float) -> None:
+            nonlocal now
+            now += dt
+
+        clock = SimpleNamespace(monotonic=robot._clock, sleep=advance)
+        with (
+            patch("lerobot.robots.unitree_g1.unitree_g1.time", clock),
+            pytest.raises(TimeoutError, match="motor feedback"),
+        ):
+            robot.reset(control_dt=robot.controller.feedback_timeout_s / 2)
+        assert [is_passive(packet) for packet in packets] == [False, False, True]
+        with pytest.raises(RuntimeError, match="Controller stopped"):
+            robot.send_action({"kLeftElbow.q": 0.9})
+
+    @pytest.mark.parametrize("event", ["stop", "reset"])
+    def test_pending_torque_cannot_cross_stop_or_reset(self, make_robot: MakeRobot, event: str) -> None:
+        factory, mocks = make_robot
+        robot = sim_ready(arm_for_publish(factory(), mocks))
+        write = robot.prepare_direct_action({"kLeftElbow.q": 0.9})
+        getattr(robot, event)()
+        packets = record_packets(mocks)
+        with pytest.raises(RuntimeError, match="stopped or reset"):
+            write()
+        assert not packets
+
     def test_homes_to_controller_pose(self, make_robot: MakeRobot) -> None:
         """The controller's home pose is what its policy expects, so it wins over the config."""
         factory, mocks = make_robot

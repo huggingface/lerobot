@@ -95,8 +95,14 @@ class LowLevelControl(Protocol):
         """Stop actuation after a controller failure, without disconnecting the transport."""
         ...
 
-    def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
-        """Move to `default_positions`, the robot's default pose when None, holding `control_lock`."""
+    def reset(
+        self,
+        control_dt: float | None = None,
+        default_positions: np.ndarray | None = None,
+        *,
+        feedback_timeout_s: float | None = None,
+    ) -> None:
+        """Home under `control_lock`, checking motor feedback before each interpolated write."""
         ...
 
 
@@ -361,7 +367,9 @@ class ControlledRobot(Robot):
             self._require_driver()
             if home is not None:
                 self._require_feedback()
-                self.robot.reset(default_positions=home)
+                self.robot.reset(
+                    default_positions=home, feedback_timeout_s=self.controller.feedback_timeout_s
+                )
             self._reset_controller()
             self._controller_error = None
             self._generation += 1
@@ -737,7 +745,11 @@ class ControlledRobot(Robot):
                 self._require_driver()
                 self._require_feedback()
                 with self._stop_on_failure():
-                    self.robot.reset(control_dt=control_dt, default_positions=default_positions)
+                    self.robot.reset(
+                        control_dt=control_dt,
+                        default_positions=default_positions,
+                        feedback_timeout_s=self.controller.feedback_timeout_s,
+                    )
                     self._reset_controller()
             finally:
                 # Invalidate queued steps and actions before releasing either lock.
