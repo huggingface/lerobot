@@ -26,6 +26,7 @@ import numpy as np
 import torch
 
 from lerobot.configs import FeatureType, FrameOffsets, SampleKey, TrainingSampler
+from lerobot.processor import rename_keys
 from lerobot.utils.constants import ACTION, OBS_ACTION, OBS_ENV_STATE, OBS_IMAGE, OBS_STR, PAD_TIME
 
 from .dataset_metadata import LeRobotDatasetMetadata
@@ -33,14 +34,6 @@ from .feature_utils import check_delta_timestamps, get_delta_indices
 from .utils import delta_window
 
 logger = logging.getLogger(__name__)
-
-# Keys a sample can request that are read from another column, at their own offsets.
-COLUMN_ALIASES = {OBS_ACTION: ACTION}
-
-
-def column_of(key: str) -> str:
-    """The dataset column that window ``key`` reads."""
-    return COLUMN_ALIASES.get(key, key)
 
 
 def episode_bounds(meta: LeRobotDatasetMetadata) -> tuple[np.ndarray, np.ndarray]:
@@ -98,8 +91,10 @@ class SampleWindows:
             check_delta_timestamps(delta_timestamps, meta.fps, tolerance_s)
             indices = get_delta_indices(delta_timestamps, meta.fps)
             self._fixed = {key: tuple(offsets) for key, offsets in indices.items()}
-        self._features = meta.features
-        self._rename_map = rename_map
+        self._columns = rename_keys({key: key for key in meta.features}, dict(rename_map or {}))
+        self._types = {
+            key: _observation_type(key, meta.features[column]) for key, column in self._columns.items()
+        }
         self._cached: tuple[FrameOffsets, dict[str, tuple[int, ...]]] | None = None
 
         if sampler is None:  # one sample per frame
@@ -120,6 +115,16 @@ class SampleWindows:
         if len(self):
             # Resolve one sample now, so a window the dataset cannot supply fails here and not in a worker.
             self.windows(self.key_at(0))
+
+    def column_of(self, key: str) -> str:
+        """Read past commands and action targets from the same physical column."""
+        return self._columns[ACTION] if key == OBS_ACTION else key
+
+    def video_frames(self, key: str, frames: torch.Tensor, item: Mapping) -> torch.Tensor:
+        """Keep a declared time axis even when a decoder returns one frame."""
+        if self.sampler is not None and f"pad.time.{key}" in item and frames.ndim == 3:
+            return frames.unsqueeze(0)
+        return frames
 
     def __len__(self) -> int:
         return int(self._ends[-1]) if len(self._ends) else 0
@@ -148,7 +153,7 @@ class SampleWindows:
         # Read the cache once: streaming decode threads share it.
         cached = self._cached
         if cached is None or cached[0] is not sample.offsets:
-            cached = (sample.offsets, resolve_windows(sample.offsets, self._features, self._rename_map))
+            cached = (sample.offsets, _resolve_windows(sample.offsets, self._columns, self._types))
             self._cached = cached
         return sample.anchor, cached[1]
 
@@ -173,31 +178,31 @@ class SampleWindows:
 
 
 def resolve_windows(
-    deltas: FrameOffsets, features: Mapping[str, Mapping], rename_map: Mapping[str, str] | None = None
+    frame_offsets: FrameOffsets, features: Mapping[str, Mapping], rename_map: Mapping[str, str] | None = None
 ) -> dict[str, tuple[int, ...]]:
-    """The offsets of ``deltas`` by dataset key (see :class:`~lerobot.configs.types.FrameOffsets`).
+    """The offsets of ``frame_offsets`` by dataset key (see :class:`~lerobot.configs.types.FrameOffsets`).
 
     ``features`` are the dataset's, named by dataset key; ``rename_map`` renames them to the
-    policy keys ``deltas`` uses. ``observation.action`` reads the ``action`` column.
+    policy keys ``frame_offsets`` uses. ``observation.action`` reads the ``action`` column.
     """
-    rename = rename_map or {}
-    typed = {
-        key: (rename.get(key, key), _observation_type(rename.get(key, key), feature))
-        for key, feature in features.items()
-    }
-    dataset_keys = {policy_key: key for key, (policy_key, _) in typed.items()}
-    windows = {
-        dataset_keys.get(key, key): offsets for key, offsets in deltas.windows(dict(typed.values())).items()
-    }
-    if OBS_ACTION in windows and ACTION not in features:
+    columns = rename_keys({key: key for key in features}, dict(rename_map or {}))
+    types = {key: _observation_type(key, features[column]) for key, column in columns.items()}
+    return _resolve_windows(frame_offsets, columns, types)
+
+
+def _resolve_windows(
+    frame_offsets: FrameOffsets, dataset_keys: dict[str, str], types: dict[str, FeatureType | None]
+) -> dict[str, tuple[int, ...]]:
+    windows = frame_offsets.windows(types)
+    if OBS_ACTION in windows and ACTION not in dataset_keys:
         raise ValueError("The training sampler reads observation.action but the dataset has no action.")
     # A camera history that no dataset key can supply would train on single frames silently.
-    if len(deltas.observation.get(FeatureType.VISUAL, ())) > 1 and all(
-        kind is not FeatureType.VISUAL for _, kind in typed.values()
+    if len(frame_offsets.observation.get(FeatureType.VISUAL, ())) > 1 and not any(
+        key in windows and kind is FeatureType.VISUAL for key, kind in types.items()
     ):
         raise ValueError(
             "The training sampler requests several frames per camera, but no dataset feature maps to an image "
-            f"key. Dataset features: {sorted(features)}. Image keys must be named `observation.image*` after "
-            "applying `--rename_map`."
+            f"key. Dataset features: {sorted(dataset_keys.values())}. Map raw cameras to observation keys "
+            'with `--rename_map=\'{"image":"observation.images.front"}\'`.'
         )
-    return windows
+    return {dataset_keys.get(key, key): offsets for key, offsets in windows.items()}

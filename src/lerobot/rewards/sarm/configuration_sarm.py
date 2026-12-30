@@ -139,6 +139,8 @@ class SARMConfig(RewardModelConfig):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.n_obs_steps % 2:
+            raise ValueError("SARM needs an even n_obs_steps for equal past and future windows.")
         if self.annotation_mode not in ["single_stage", "dense_only", "dual"]:
             raise ValueError(
                 f"annotation_mode must be 'single_stage', 'dense_only', or 'dual', got {self.annotation_mode}"

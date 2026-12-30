@@ -77,16 +77,7 @@ class MyPolicyConfig(PreTrainedConfig):
 
     @property
     def training_sampler(self) -> TrainingSampler:
-        """What one training sample holds: here, windows around every frame of every episode.
-
-        `FrameOffsets` lists the frames as offsets from the current one. `observation` maps a feature
-        type to its offsets: `VISUAL` (every camera), `STATE`, `ENV` and `ACTION`
-        (`observation.action`, the commands executed at those frames). A declared feature arrives
-        as `[B, T, ...]` with `pad.time.{key}`; an undeclared one as the current frame. An observation
-        key (`"observation.images.top"`) declares that feature alone, overriding its type. `action`
-        lists the targets, e.g. `range(-20, 11, 10)` for VISUAL gives 2 past frames at stride 10,
-        the current one and 1 future frame.
-        """
+        """Read one action chunk starting at each anchor frame."""
         return FrameSampler(FrameOffsets(action=range(self.horizon)))
 
     @property
@@ -105,6 +96,15 @@ FrameSampler(
     )
 )
 ```
+
+Offsets count frames relative to the sample anchor. At frame 10, `(-10, -5, 0)` reads
+frames 0, 5 and 10. For images, set `observation={FeatureType.VISUAL: (-10, -5, 0)}`.
+Omit a feature to read just its current value. Use `(0,)` to retain a time axis of length one.
+Past commands use `FeatureType.ACTION` inside `observation`. The top-level `action` selects
+training targets. A reward model only needs `training_sampler`.
+
+Pass `sampler=cfg.training_sampler` to `LeRobotDataset` or `StreamingLeRobotDataset`.
+The PyTorch `DataLoader(sampler=...)` controls the order of samples.
 
 The samplers live in `lerobot.configs.sampling`:
 

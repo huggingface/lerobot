@@ -46,6 +46,7 @@ SAMPLERS = {
                 FeatureType.STATE: (-1, 0),
                 FeatureType.ACTION: (-2, -1),
                 "observation.images.laptop": (-3, 0),
+                "observation.images.phone": (0,),
             },
             action=range(3),
         ),
@@ -68,6 +69,7 @@ def _spec(name: str, length: int, sample: int) -> tuple[int, dict[str, tuple[str
             "state": ("state", (-1, 0)),
             OBS_ACTION: (ACTION, (-2, -1)),
             LAPTOP: (LAPTOP, (-3, 0)),
+            PHONE: (PHONE, (0,)),
             ACTION: (ACTION, (0, 1, 2)),
         }
     start = (-3, 0, 5)[sample]
@@ -191,3 +193,50 @@ def test_a_window_the_dataset_cannot_supply_fails_at_construction(
     )
     with pytest.raises(ValueError, match=error):
         LeRobotDataset(DUMMY_REPO_ID, root=tmp_path / "ds", sampler=FrameSampler(deltas))
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_raw_camera_and_renamed_command_windows(tmp_path, streaming):
+    root = tmp_path / "ds"
+    features = {
+        "image": {"dtype": "image", "shape": (8, 8, 3), "names": ["height", "width", "channels"]},
+        "commands": {"dtype": "float32", "shape": (1,), "names": ["pos"]},
+    }
+    dataset = LeRobotDataset.create(DUMMY_REPO_ID, root=root, features=features, use_videos=False, fps=10)
+    for i in range(12):
+        dataset.add_frame(
+            {
+                "image": torch.full((8, 8, 3), i, dtype=torch.uint8),
+                "commands": torch.tensor([float(i)]),
+                "task": "test",
+            }
+        )
+    dataset.save_episode()
+    dataset.finalize()
+
+    sampler = FrameSampler(
+        FrameOffsets(observation={FeatureType.VISUAL: (-10, -5, 0), FeatureType.ACTION: (-1,)}, action=(0, 1))
+    )
+    rename = {"commands": ACTION}
+    with pytest.raises(ValueError, match="rename_map"):
+        LeRobotDataset(DUMMY_REPO_ID, root=root, sampler=sampler, rename_map=rename)
+
+    rename["image"] = "observation.images.front"
+    if streaming:
+        stream = StreamingLeRobotDataset(
+            DUMMY_REPO_ID, root=root, sampler=sampler, rename_map=rename, shuffle=False
+        )
+        item = next(row for row in stream if int(row["index"]) == 10)
+    else:
+        item = LeRobotDataset(DUMMY_REPO_ID, root=root, sampler=sampler, rename_map=rename)[10]
+    assert (item["image"][:, 0, 0, 0] * 255).round().tolist() == [0, 5, 10]
+    assert item[OBS_ACTION].flatten().tolist() == [9]
+    assert item["commands"].flatten().tolist() == [10, 11]
+
+
+def test_targets_and_past_commands_require_one_source():
+    from lerobot.datasets.sample_windows import resolve_windows
+
+    offsets = FrameOffsets(observation={FeatureType.ACTION: (-1,)}, action=(0,))
+    with pytest.raises(ValueError, match="Both"):
+        resolve_windows(offsets, {ACTION: {}, "commands": {}}, {"commands": ACTION})

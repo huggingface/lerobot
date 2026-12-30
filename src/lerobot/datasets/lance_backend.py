@@ -76,7 +76,7 @@ from .lance_utils import (
     resolve_lance_uri,
     to_lance_column,
 )
-from .sample_windows import SampleWindows, column_of
+from .sample_windows import SampleWindows
 from .utils import resolve_episode_indices
 from .video_utils import FrameTimestampError, decode_video_frames_pyav, resolve_video_backend
 
@@ -590,7 +590,8 @@ class LanceDatasetReader(BaseDatasetReader):
             if prepared_future is not None:
                 decoded = self._decode_videos(plans, columns, row_pos, prepared_future.result())
                 for item, frames in zip(items, decoded, strict=True):
-                    item.update(frames)
+                    for key, video in frames.items():
+                        item[key] = self.samples.video_frames(key, video, item)
             if self._image_transforms is not None:
                 for item in items:
                     for cam_key in self.meta.camera_keys:
@@ -1073,7 +1074,7 @@ class LanceDatasetReader(BaseDatasetReader):
         for key, rows in plan["windows"].items():
             if key in self.meta.video_keys:
                 continue
-            column = column_of(key)
+            column = self.samples.column_of(key)
             window = columns[column][[row_pos[row] for row in rows]]
             if len(shape := self._feature_shapes[column]) > 1:
                 window = window.reshape(len(window), *shape)

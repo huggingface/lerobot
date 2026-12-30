@@ -16,6 +16,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
 from lerobot.utils.constants import ACTION, OBS_ACTION, OBS_PREFIX, REWARD
@@ -45,12 +46,13 @@ class NormalizationMode(str, Enum):
 
 @dataclass(frozen=True)
 class FrameOffsets:
-    """Frames, relative to the current one, that a batch holds for each feature.
+    """Frame indices relative to the training anchor or current inference tick.
 
     A declared feature arrives as ``[B, T, ...]`` with ``pad.time.{key}`` (true where the
     frame falls outside the episode); an undeclared observation arrives as the current
     frame alone, without a time axis. Offsets are in dataset frames: one frame per action
-    interval at inference.
+    interval at inference. For example, at frame 10, ``(-10, -5, 0)`` reads frames 0, 5 and 10.
+    A singleton ``(0,)`` keeps the time axis. Offsets may repeat during training.
 
     Attributes:
         observation: Offsets per observation feature type: ``VISUAL`` (every camera),
@@ -82,11 +84,17 @@ class FrameOffsets:
                     "(past commands are FeatureType.ACTION)."
                 )
         object.__setattr__(
-            self, "observation", {kind: _offsets(kind, offsets) for kind, offsets in self.observation.items()}
+            self,
+            "observation",
+            MappingProxyType({kind: _offsets(kind, offsets) for kind, offsets in self.observation.items()}),
         )
         for name in ("action", "reward"):
             if (offsets := getattr(self, name)) is not None:
                 object.__setattr__(self, name, _offsets(name, offsets))
+
+    def __reduce__(self) -> tuple[type, tuple]:
+        # Rebuild the read-only mapping when a DataLoader spawns workers.
+        return type(self), (dict(self.observation), self.action, self.reward)
 
     def of(self, key: str, feature_type: FeatureType | None = None) -> tuple[int, ...] | None:
         """The offsets of feature ``key`` (of type ``feature_type``), or ``None`` when undeclared."""
@@ -132,14 +140,18 @@ REMOVED_DELTA_PROPERTIES = (
 )
 
 
-def reject_removed_delta_properties(cls: type) -> None:
+def reject_removed_delta_properties(cls: type, *, policy: bool) -> None:
     """Fail at class definition for configs still declaring the removed ``*_delta_indices``."""
     if removed := [name for name in REMOVED_DELTA_PROPERTIES if name in vars(cls)]:
-        raise TypeError(
-            f"{cls.__name__} defines {', '.join(removed)}, which were removed: declare what a training "
-            "sample holds with the `training_sampler` property (lerobot.configs.sampling) and what "
-            "inference receives with `inference_frame_offsets` (lerobot.configs.types.FrameOffsets)."
+        message = (
+            f"{cls.__name__} defines removed properties: {', '.join(removed)}. "
+            "Declare training samples with `training_sampler` (lerobot.configs.sampling)."
         )
+        if policy:
+            message += (
+                " Declare policy inputs with `inference_frame_offsets` (lerobot.configs.types.FrameOffsets)."
+            )
+        raise TypeError(message)
 
 
 def _offsets(name: object, offsets: Sequence[int]) -> tuple[int, ...]:

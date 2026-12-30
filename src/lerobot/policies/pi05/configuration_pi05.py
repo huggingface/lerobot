@@ -57,7 +57,7 @@ class PI05Config(PreTrainedConfig):
     # such as `lerobot/robomme` needs `memory_stride=10` for the same one second.
     use_visual_memory: bool = False
     use_proprioceptive_memory: bool = False
-    memory_frames: int = 6
+    memory_frames: int = 6  # Includes the current frame.
     memory_stride: int = 30
     memory_temporal_attention_every: int = 4
 

@@ -44,7 +44,7 @@ from lerobot.utils.import_utils import get_safe_default_video_backend
 from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .feature_utils import get_hf_features_from_features
 from .io_utils import hf_transform_to_torch
-from .sample_windows import SampleWindows, column_of, episode_bounds
+from .sample_windows import SampleWindows, episode_bounds
 from .storage import is_bucket_root
 from .streaming_sidecar import (
     ensure_dataset_mp4_sidecar,
@@ -921,7 +921,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         item.update(padding)
         for name, rows in windows.items():
             if name not in self.meta.video_keys:
-                item[name] = episode_data.get_column(column_of(name), rows)
+                item[name] = episode_data.get_column(self.samples.column_of(name), rows)
 
         if self.meta.video_keys:
             if video_cache is None:
@@ -950,7 +950,7 @@ class StreamingLeRobotDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                     frames = normalize_rgb_frames(
                         video_cache.get_frames(episode_index, video_key, query_timestamps), self._return_uint8
                     )
-                item[video_key] = frames.squeeze(0)
+                item[video_key] = self.samples.video_frames(video_key, frames.squeeze(0), item)
 
         # In a DataLoader worker this runs on the decode thread, in parallel with decoding.
         if apply_transforms:

@@ -88,6 +88,11 @@ class FrameSampler(TrainingSampler):
     drop_n_last_frames: int = 0
 
     def __post_init__(self) -> None:
+        if any(
+            not isinstance(n, int) or isinstance(n, bool)
+            for n in (self.drop_n_first_frames, self.drop_n_last_frames)
+        ):
+            raise TypeError("Dropped frame counts must be integers.")
         if self.drop_n_first_frames < 0 or self.drop_n_last_frames < 0:
             raise ValueError(
                 f"Dropped frames must be >= 0, got {self.drop_n_first_frames} and {self.drop_n_last_frames}."

@@ -11,8 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import pickle
+
 import pytest
 
+from lerobot.configs.sampling import FrameSampler
 from lerobot.configs.types import FeatureType, FrameOffsets
 from lerobot.utils.constants import ACTION, OBS_ACTION, OBS_ENV_STATE, OBS_STATE, REWARD
 
@@ -78,3 +81,38 @@ def test_configs_declaring_removed_delta_indices_fail_at_definition():
             @property
             def action_delta_indices(self) -> list[int]:
                 return [0]
+
+
+@pytest.mark.parametrize("count", [True, 1.5])
+def test_dropped_frames_require_integer_counts(count):
+    with pytest.raises(TypeError, match="integers"):
+        FrameSampler(drop_n_last_frames=count)
+
+
+def test_offsets_are_read_only_across_loader_workers():
+    offsets = FrameOffsets(observation={FeatureType.VISUAL: [-2, 0]})
+    restored = pickle.loads(pickle.dumps(offsets))  # nosec B301
+    assert restored == offsets
+    with pytest.raises(TypeError):
+        restored.observation[FeatureType.VISUAL] = (0,)
+
+
+def test_reward_migration_only_requires_training_sampler():
+    from lerobot.configs.rewards import RewardModelConfig
+
+    with pytest.raises(TypeError, match="training_sampler") as exc:
+
+        class LegacyReward(RewardModelConfig):
+            reward_delta_indices = (0,)
+
+    assert "inference_frame_offsets" not in str(exc.value)
+
+
+def test_sarm_requires_symmetric_windows_and_preserves_rewind_positions():
+    from lerobot.rewards.sarm.configuration_sarm import SARMConfig
+
+    with pytest.raises(ValueError, match="even n_obs_steps"):
+        SARMConfig(n_obs_steps=7)
+    config = SARMConfig(n_obs_steps=8)
+    assert len(config.frame_offsets) == config.num_frames
+    assert config.frame_offsets.count(-config.frame_gap) == 2

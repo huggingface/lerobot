@@ -115,7 +115,7 @@ class PreTrainedConfig(draccus.ChoiceRegistry, HubMixin, abc.ABC):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        reject_removed_delta_properties(cls)
+        reject_removed_delta_properties(cls, policy=True)
 
     @property
     @abc.abstractmethod
