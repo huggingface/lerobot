@@ -24,6 +24,17 @@ from lerobot.motors import MotorCalibration
 from lerobot.robots.lekiwi import LeKiwi, LeKiwiConfig
 
 
+def test_hold_stops_all_wheels_without_changing_arm_targets(tmp_path):
+    robot = LeKiwi(LeKiwiConfig(port="/dev/null", id="kiwi", calibration_dir=tmp_path, cameras={}))
+    robot.bus = MagicMock(is_connected=True)
+    assert robot.supports_command_hold
+    robot.hold()
+    robot.bus.sync_write.assert_called_once_with(
+        "Goal_Velocity", dict.fromkeys(robot.base_motors, 0), num_retry=5
+    )
+    robot.bus.is_connected = False
+
+
 def test_lekiwi_calibrates_its_arm_by_hand_and_leaves_its_wheels_at_the_whole_encoder(tmp_path, monkeypatch):
     robot = LeKiwi(LeKiwiConfig(port="/dev/null", id="kiwi", calibration_dir=tmp_path, cameras={}))
     arm = {

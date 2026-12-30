@@ -47,6 +47,7 @@ class LeKiwi(Robot):
     """
 
     config_class = LeKiwiConfig
+    supports_command_hold = True
     name = "lekiwi"
     arm_action_prefix = "arm_"
 
@@ -384,9 +385,13 @@ class LeKiwi(Robot):
 
         return {**arm_goal_pos, **base_goal_vel}
 
-    def stop_base(self):
+    def hold(self) -> None:
+        """Stop the wheels. The arm's position servos retain their last targets."""
+        self.stop_base()
+
+    def stop_base(self) -> None:
         self.bus.sync_write("Goal_Velocity", dict.fromkeys(self.base_motors, 0), num_retry=5)
-        logger.info("Base motors stopped")
+        logger.debug("Base motors stopped")
 
     @check_if_not_connected
     def disconnect(self):

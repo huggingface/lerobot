@@ -39,7 +39,7 @@ else:
 from ..teleoperator import Teleoperator
 from .config_unitree_g1 import UnitreeG1TeleoperatorConfig
 from .exo_ik import ExoskeletonIKHelper
-from .exo_serial import ExoskeletonArm
+from .exo_serial import ExoJoystickState, ExoskeletonArm
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +87,27 @@ class JoystickState:
     def to_action(self) -> dict[str, float]:
         values = (self.lx, self.ly, self.rx, self.ry, *(float(button) for button in self.buttons))
         return dict(zip(REMOTE_KEYS, values, strict=True))
+
+
+@dataclass
+class _JoystickInput[T]:
+    """Keep the last valid reading from one input across short gaps."""
+
+    _value: T | None = None
+    _received_at: float = 0.0
+
+    def update(self, value: T | None, received_at: float | None = None) -> None:
+        if value is None:
+            return
+        if received_at is None:
+            received_at = time.monotonic()
+        elif self._value is not None and received_at <= self._received_at:
+            return  # A cached or delayed packet must not replace a newer reading.
+        self._value = value
+        self._received_at = received_at
+
+    def read(self, now: float, timeout_s: float) -> T | None:
+        return self._value if now < self._received_at + timeout_s else None
 
 
 class WirelessRemote:
@@ -163,9 +184,7 @@ class UnitreeG1Teleoperator(Teleoperator):
 
         self.ik_helper: ExoskeletonIKHelper | None = None
         self.wireless_remote = WirelessRemote()
-        # Latest reading of each source, kept apart so one never masks the other.
-        self._wireless_state = JoystickState()
-        self._exo_state = JoystickState()
+        self._clear_joysticks()
         self._last_joint_action: dict[str, float] = {}
         self._last_joint_time: float | None = None
 
@@ -179,7 +198,7 @@ class UnitreeG1Teleoperator(Teleoperator):
 
     @cached_property
     def feedback_features(self) -> dict[str, type]:
-        return {"wireless_remote": bytes}
+        return {"wireless_remote": bytes, "wireless_remote_received_at": float}
 
     @property
     def is_connected(self) -> bool:
@@ -194,6 +213,7 @@ class UnitreeG1Teleoperator(Teleoperator):
         return self.left_arm.is_calibrated and self.right_arm.is_calibrated
 
     def connect(self, calibrate: bool = True) -> None:
+        self._clear_joysticks()
         if not self._arm_control_enabled:
             logger.warning("Exo ports not fully configured; teleop will send joystick only (no arm actions)")
             return
@@ -233,22 +253,42 @@ class UnitreeG1Teleoperator(Teleoperator):
 
     def get_action(self) -> dict[str, float]:
         if not self._arm_control_enabled:
-            return self._wireless_state.to_action()
+            return self._remote_action()
 
         if self.ik_helper is None:
             raise DeviceNotConnectedError(f"{self} IK helper is not initialized. Run `.connect()` first.")
         # One sample per arm feeds both the IK and the thumbstick.
         left_raw = self.left_arm.read_raw()
+        self._left_stick.update(self.left_arm.joystick_from_raw(left_raw))
         right_raw = self.right_arm.read_raw()
+        self._right_stick.update(self.right_arm.joystick_from_raw(right_raw))
         joint_action = self.ik_helper.compute_g1_joints_from_exo(
             self.left_arm.angles_from_raw(left_raw), self.right_arm.angles_from_raw(right_raw)
         )
         joint_action = self._limit_joint_velocity(joint_action)
-        self._update_exo_state(left_raw, right_raw)
+        return {**joint_action, **self._remote_action()}
 
-        # Wireless remote has priority when touched; otherwise, use exo joystick.
-        remote = self._wireless_state if self._wireless_state.is_active else self._exo_state
-        return {**joint_action, **remote.to_action()}
+    def _clear_joysticks(self) -> None:
+        self._wireless = _JoystickInput[JoystickState]()
+        self._left_stick = _JoystickInput[ExoJoystickState]()
+        self._right_stick = _JoystickInput[ExoJoystickState]()
+
+    def _remote_action(self) -> dict[str, float]:
+        # Check all three inputs at the same instant, after any serial reads and IK.
+        now = time.monotonic()
+        timeout_s = self.config.joystick_timeout_s
+        wireless = self._wireless.read(now, timeout_s)
+        if wireless is not None and (wireless.is_active or not self._arm_control_enabled):
+            return wireless.to_action()
+
+        remote = JoystickState()
+        if left := self._left_stick.read(now, timeout_s):
+            remote.lx, remote.ly = left.x, left.y
+            remote.buttons[_LEFT_EXO_BUTTON] = int(left.pressed)
+        if right := self._right_stick.read(now, timeout_s):
+            remote.rx, remote.ry = right.x, right.y
+            remote.buttons[_RIGHT_EXO_BUTTON] = int(right.pressed)
+        return remote.to_action()
 
     def _limit_joint_velocity(self, joint_action: dict[str, float]) -> dict[str, float]:
         """Limit joint target changes by elapsed time."""
@@ -269,26 +309,20 @@ class UnitreeG1Teleoperator(Teleoperator):
         self._last_joint_time = now
         return limited
 
-    def _update_exo_state(self, left_raw: list[int] | None, right_raw: list[int] | None) -> None:
-        # A missing sample keeps the previous reading.
-        left = self.left_arm.joystick_from_raw(left_raw)
-        if left is not None:
-            self._exo_state.lx, self._exo_state.ly = left.x, left.y
-            self._exo_state.buttons[_LEFT_EXO_BUTTON] = int(left.pressed)
-        right = self.right_arm.joystick_from_raw(right_raw)
-        if right is not None:
-            self._exo_state.rx, self._exo_state.ry = right.x, right.y
-            self._exo_state.buttons[_RIGHT_EXO_BUTTON] = int(right.pressed)
-
     def send_feedback(self, feedback: dict[str, Any]) -> None:
         wireless_remote = feedback.get("wireless_remote")
         if wireless_remote is None:
             return
-        remote = self.wireless_remote.parse(wireless_remote)
-        if remote is not None:
-            self._wireless_state = remote
+
+        # Older callers supply only the bytes. Timestamp those at arrival, before decoding.
+        now = time.monotonic()
+        received_at = feedback.get("wireless_remote_received_at", now)
+        if type(received_at) not in (int, float) or not 0 <= received_at <= now:
+            return
+        self._wireless.update(self.wireless_remote.parse(wireless_remote), received_at)
 
     def disconnect(self) -> None:
+        self._clear_joysticks()
         self.left_arm.disconnect()
         self.right_arm.disconnect()
 

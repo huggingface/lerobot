@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import dataclass, field
 
 from ..config import TeleoperatorConfig
@@ -42,6 +43,11 @@ class UnitreeG1TeleoperatorConfig(TeleoperatorConfig):
     # Cap elapsed time in seconds to prevent large target steps after stalls.
     max_joint_velocity_dt: float = 0.1
 
+    # Maximum age of a wireless remote or exoskeleton thumbstick reading, in seconds.
+    joystick_timeout_s: float = 0.2
+
     def __post_init__(self) -> None:
         if self.max_joint_velocity_dt <= 0:
             raise ValueError("max_joint_velocity_dt must be positive")
+        if not math.isfinite(self.joystick_timeout_s) or self.joystick_timeout_s <= 0:
+            raise ValueError("joystick_timeout_s must be positive and finite")

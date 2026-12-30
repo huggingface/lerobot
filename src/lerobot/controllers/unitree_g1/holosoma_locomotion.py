@@ -32,7 +32,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
 )
 
 from ..configs import HolosomaLocomotionConfig
-from ..controller import Controller, LowLevelState
+from ..controller import LowLevelState, PreparedStep, StatefulController
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
 
@@ -85,7 +85,7 @@ def load_policy(
     return policy, constants["kp"], constants["kd"]
 
 
-class HolosomaLocomotionController(Controller):
+class HolosomaLocomotionController(StatefulController):
     """Holosoma lower-body locomotion controller for Unitree G1."""
 
     control_dt = CONTROL_DT
@@ -137,15 +137,15 @@ class HolosomaLocomotionController(Controller):
         self.phase = np.array([[0.0, np.pi]], dtype=np.float32)
         self.is_standing = True
 
-    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
-        """Run one step of the locomotion controller.
+    def prepare_step(self, action: RobotAction, state: LowLevelState) -> PreparedStep:
+        """Compute one step of the locomotion controller.
 
         Args:
             action: Action dict containing remote.lx/ly/rx/ry
             state: Decoded robot state with joint positions/velocities and IMU
 
         Returns:
-            Action dict for lower body joints (0-14)
+            Targets for the lower body joints (0-14), and the gait and action update they imply
         """
         lx, ly, rx, _ry = (action.get(k, 0.0) for k in REMOTE_AXES)
         ly = ly if abs(ly) > 0.1 else 0.0
@@ -153,7 +153,7 @@ class HolosomaLocomotionController(Controller):
         rx = rx if abs(rx) > 0.1 else 0.0
         ly = np.clip(ly, -0.3, 0.3)
         lx = np.clip(lx, -0.3, 0.3)
-        self.cmd[:] = [ly, -lx, -rx]
+        cmd = np.array([ly, -lx, -rx], dtype=np.float32)
 
         qj, dqj = state.q.copy(), state.dq.copy()
 
@@ -171,39 +171,46 @@ class HolosomaLocomotionController(Controller):
             }
         )
 
-        # Update gait phase
-        if np.linalg.norm(self.cmd[:2]) < 0.01 and abs(self.cmd[2]) < 0.01:
-            self.phase[0, :] = np.pi
-            self.is_standing = True
+        # Next gait phase
+        is_standing = bool(np.linalg.norm(cmd[:2]) < 0.01 and abs(cmd[2]) < 0.01)
+        if is_standing:
+            phase = np.full_like(self.phase, np.pi)
         elif self.is_standing:
-            self.phase = np.array([[0.0, np.pi]], dtype=np.float32)
-            self.is_standing = False
+            phase = np.array([[0.0, np.pi]], dtype=np.float32)
         else:
-            self.phase = np.fmod(self.phase + self.phase_dt + np.pi, 2 * np.pi) - np.pi
+            phase = np.fmod(self.phase + self.phase_dt + np.pi, 2 * np.pi) - np.pi
 
-        sin_ph = np.sin(self.phase[0])
-        cos_ph = np.cos(self.phase[0])
+        sin_ph = np.sin(phase[0])
+        cos_ph = np.cos(phase[0])
 
         # Build observations
-        self.obs[0:29] = self.last_action
-        self.obs[29:32] = obs["observation.ang_vel"].numpy()
-        self.obs[32] = self.cmd[2]
-        self.obs[33:35] = self.cmd[:2]
-        self.obs[35:37] = cos_ph
-        self.obs[37:66] = obs["observation.joint_pos"].numpy()
-        self.obs[66:95] = obs["observation.joint_vel"].numpy()
-        self.obs[95:98] = state.gravity
-        self.obs[98:100] = sin_ph
+        policy_obs = np.empty_like(self.obs)
+        policy_obs[0:29] = self.last_action
+        policy_obs[29:32] = obs["observation.ang_vel"].numpy()
+        policy_obs[32] = cmd[2]
+        policy_obs[33:35] = cmd[:2]
+        policy_obs[35:37] = cos_ph
+        policy_obs[37:66] = obs["observation.joint_pos"].numpy()
+        policy_obs[66:95] = obs["observation.joint_vel"].numpy()
+        policy_obs[95:98] = state.gravity
+        policy_obs[98:100] = sin_ph
 
         # Run policy inference
         ort_in: dict[str, np.ndarray] = {
-            self.policy.get_inputs()[0].name: self.obs.reshape(1, -1).astype(np.float32)
+            self.policy.get_inputs()[0].name: policy_obs.reshape(1, -1).astype(np.float32)
         }
         raw_action = self.policy.run(None, ort_in)[0].squeeze()
         policy_action = np.clip(raw_action, -100.0, 100.0)
-        self.last_action = policy_action.copy()
 
         # Transform action back to target joint positions (first 15 joints only)
         target = self.postprocessor(torch.as_tensor(policy_action)).numpy()
 
-        return dict(zip(self.target_joint_names, map(float, target), strict=True))
+        def accept() -> None:
+            self.cmd[:] = cmd
+            self.phase = phase
+            self.is_standing = is_standing
+            self.obs[:] = policy_obs
+            self.last_action = policy_action
+
+        targets = dict(zip(self.target_joint_names, map(float, target), strict=True))
+        return PreparedStep(targets, accept)

@@ -24,7 +24,9 @@ Pure helper/config tests live in ``test_unitree_g1_utils.py``.
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -45,6 +47,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
     G1_29_JointIndex,
     get_gravity_orientation,
 )
+from lerobot.utils.constants import ACTION, OBS_STATE
 
 TOKEN_DIM = 64
 
@@ -435,6 +438,21 @@ class TestObservationFeatures:
         features = factory(controller=LocomotionOnlyController()).observation_features
         assert set(features) == {f"{joint.name}.q" for joint in G1_29_JointIndex}
 
+    def test_camera_loss_rejects_task_commands_but_keeps_balance_running(self, make_robot: MakeRobot) -> None:
+        factory, mocks = make_robot
+        robot = start(
+            factory(controller=LocomotionOnlyController(), cameras={"head": make_camera_config()}), mocks
+        )
+        robot.send_action({"remote.ly": 0.4})
+        with robot.robot.control_lock:
+            robot.robot.cameras["head"].is_connected = False
+            with pytest.raises(RuntimeError, match="camera"):
+                robot.send_action({"remote.ly": 0.5, "kLeftElbow.q": 0.7})
+            assert not robot._command
+            assert robot.robot.read_state() is not None
+            robot.robot.cameras["head"].is_connected = True
+        assert robot.send_action({"remote.ly": 0.1}) == {"remote.ly": 0.1}
+
     def test_cameras_are_added_alongside_state(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory(controller=TokenController(), cameras={"ego_view": make_camera_config()})
@@ -489,7 +507,11 @@ class TestActionFeatures:
         """The G1 teleoperator reads the joystick from the robot's observation."""
         factory, mocks = make_robot
         robot = start(factory(controller=LocomotionOnlyController()), mocks)
-        assert "wireless_remote" in robot.get_observation()
+        before = g1(robot)._lowstate.received_at
+        observation = robot.get_observation()
+        assert "wireless_remote" in observation
+        assert before <= observation["wireless_remote_received_at"] <= g1(robot)._lowstate.received_at
+        assert "wireless_remote_received_at" not in robot.observation_features
 
     def test_token_spaces_match(self, make_robot: MakeRobot) -> None:
         """A token policy consumes its own previous action as state; both must be 64-D."""
@@ -557,6 +579,185 @@ class TestPositionHold:
             wrapper.hold()
 
         send.assert_called_once_with(echo)
+
+
+# ---------------------------------------------------------------------------
+# Recording and rollout features
+# ---------------------------------------------------------------------------
+
+ARM_KEYS = tuple(f"{joint.name}.q" for joint in G1_29_JointArmIndex)
+FULL_KEYS = (*ARM_KEYS, *REMOTE_KEYS)
+
+
+@pytest.mark.dataset
+@pytest.mark.parametrize(
+    "teleop_keys,recorded_keys",
+    [
+        pytest.param(REMOTE_KEYS, REMOTE_KEYS, id="joystick-only"),
+        pytest.param(FULL_KEYS[::-1], FULL_KEYS, id="reversed-teleop"),
+    ],
+)
+def test_record_keeps_each_controller_input_under_its_name(
+    make_robot: MakeRobot, tmp_path: Path, teleop_keys: tuple[str, ...], recorded_keys: tuple[str, ...]
+) -> None:
+    """One recorded frame holds the teleoperator's values in the robot's order, whatever order it sends."""
+    pytest.importorskip("datasets")
+    from lerobot.configs import DatasetRecordConfig
+    from lerobot.scripts import lerobot_record
+    from lerobot.teleoperators import Teleoperator
+    from lerobot.teleoperators.unitree_g1 import UnitreeG1TeleoperatorConfig
+
+    factory, mocks = make_robot
+    robot = start(factory(controller=LocomotionOnlyController()), mocks)
+    # A distinct value per key, exact in float32, exposes a value recorded under another name.
+    action = {key: (FULL_KEYS.index(key) + 1) / 64 for key in teleop_keys}
+    teleop = MagicMock(spec=Teleoperator, action_features=dict.fromkeys(teleop_keys, float))
+    teleop.get_action.return_value = action
+    cfg = lerobot_record.RecordConfig(
+        robot=robot.config,
+        teleop=UnitreeG1TeleoperatorConfig(),
+        dataset=DatasetRecordConfig(
+            repo_id="test/g1",
+            root=tmp_path / "g1",
+            single_task="test",
+            num_episodes=1,
+            episode_time_s=0.001,
+            video=False,
+            push_to_hub=False,
+        ),
+        play_sounds=False,
+    )
+    events = {"exit_early": False, "rerecord_episode": False, "stop_recording": False}
+    with (
+        patch.object(lerobot_record, "make_robot_from_config", return_value=robot),
+        patch.object(lerobot_record, "make_teleoperator_from_config", return_value=teleop),
+        patch.object(lerobot_record, "init_keyboard_listener", return_value=(None, events)),
+    ):
+        dataset = lerobot_record.record(cfg)
+
+    frame = dataset.hf_dataset[0]
+    assert dataset.features[ACTION]["names"] == list(recorded_keys)
+    np.testing.assert_array_equal(frame[ACTION], [action[key] for key in recorded_keys])
+    assert dataset.features[OBS_STATE]["names"] == [f"{joint.name}.q" for joint in G1_29_JointIndex]
+    np.testing.assert_allclose(frame[OBS_STATE], per_slot(feedback_q), atol=1e-6)
+
+
+def build_g1_rollout(
+    robot: Any,
+    policy_keys: tuple[str, ...],
+    *,
+    named: bool = False,
+    strategy: str | None = None,
+    teleop_keys: tuple[str, ...] = REMOTE_KEYS,
+) -> Any:
+    """Build a local rollout context over a stub policy that outputs `policy_keys`.
+
+    With a recording `strategy`, the teleoperator sends the joystick alone and its processor adds arm targets.
+    """
+    pytest.importorskip("datasets")
+    from lerobot.configs import DatasetRecordConfig, FeatureType, PolicyFeature
+    from lerobot.policies import ACTConfig, PI05Config
+    from lerobot.processor import (
+        HoldUncommandedJointsProcessorStep,
+        PolicyProcessorPipeline,
+        make_default_teleop_action_processor,
+    )
+    from lerobot.rollout import DAggerStrategyConfig, EpisodicStrategyConfig, RolloutConfig, context
+    from lerobot.teleoperators import Teleoperator
+    from lerobot.teleoperators.unitree_g1 import UnitreeG1TeleoperatorConfig
+
+    policy_kwargs: dict[str, Any] = {
+        "device": "cpu",
+        "pretrained_path": Path("unused"),
+        "output_features": {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(len(policy_keys),))},
+    }
+    policy = (
+        PI05Config(**policy_kwargs, action_feature_names=list(policy_keys))
+        if named
+        else ACTConfig(**policy_kwargs)
+    )
+    # The teleop processor must not affect a policy-only rollout or a reset between episodes.
+    processor = make_default_teleop_action_processor()
+    processor.steps = [HoldUncommandedJointsProcessorStep(ARM_KEYS)]
+    recording: dict[str, Any] = {}
+    if strategy is not None:
+        recording = {
+            "strategy": DAggerStrategyConfig() if strategy == "dagger" else EpisodicStrategyConfig(),
+            "teleop": UnitreeG1TeleoperatorConfig(),
+            "dataset": DatasetRecordConfig(repo_id="test/rollout_g1", push_to_hub=False),
+        }
+    teleop = MagicMock(spec=Teleoperator, action_features=dict.fromkeys(teleop_keys, float))
+    teleop.name = "mock_teleop"
+    cfg = RolloutConfig(robot=robot.config, policy=policy, device="cpu", tf32=None, **recording)
+    pipelines = (PolicyProcessorPipeline([]), PolicyProcessorPipeline([]))
+    with (
+        patch.object(context, "make_robot_from_config", return_value=robot),
+        patch.object(context, "make_teleoperator_from_config", return_value=teleop),
+        patch.object(context, "_load_pretrained_policy"),
+        patch.object(context, "make_pre_post_processors", return_value=pipelines),
+        patch.object(context, "create_inference_engine"),
+        patch.object(context, "_build_rollout_dataset", return_value=None),
+    ):
+        return context.build_rollout_context(cfg, threading.Event(), teleop_action_processor=processor)
+
+
+@pytest.mark.dataset
+@pytest.mark.parametrize(
+    "policy_keys,named,strategy",
+    [
+        pytest.param(REMOTE_KEYS, False, None, id="joystick-policy"),
+        pytest.param(FULL_KEYS, False, None, id="arms-and-joystick-policy"),
+        pytest.param(FULL_KEYS[::-1], True, None, id="named-checkpoint-order"),
+        # The operator may move the arms during an unrecorded reset, even if the policy cannot.
+        pytest.param(REMOTE_KEYS, False, "episodic", id="arm-targets-only-in-reset"),
+        pytest.param(FULL_KEYS, False, "dagger", id="processed-correction-matches-policy"),
+    ],
+)
+def test_local_rollout_dispatches_and_records_the_policy_keys(
+    make_robot: MakeRobot, policy_keys: tuple[str, ...], named: bool, strategy: str | None
+) -> None:
+    pytest.importorskip("datasets")
+    import torch
+
+    from lerobot.rollout.strategies.core import send_next_action
+    from lerobot.utils.action_interpolator import ActionInterpolator
+
+    factory, _ = make_robot
+    robot = hardware_mode(factory(controller=LocomotionOnlyController()))
+    ctx = build_g1_rollout(robot, policy_keys, named=named, strategy=strategy)
+
+    assert robot.is_connected
+    assert ctx.data.dataset_features[ACTION]["names"] == list(policy_keys)
+    observation = {f"{joint.name}.q": 0.0 for joint in G1_29_JointIndex}
+    assert ctx.data.dataset_features[OBS_STATE]["names"] == list(observation)
+
+    # Check the value reaching each command, including a checkpoint in reverse order.
+    expected = {key: (i + 1) / 64 for i, key in enumerate(policy_keys)}
+    ctx.policy.inference.dispatch_allowed.return_value = True
+    ctx.policy.inference.get_action.return_value = torch.tensor(list(expected.values()))
+    with patch.object(robot, "send_action", side_effect=dict) as send:
+        send_next_action(observation, observation, ctx, ActionInterpolator(multiplier=1))
+    send.assert_called_once_with(expected)
+
+
+@pytest.mark.dataset
+@pytest.mark.parametrize(
+    "policy_keys,teleop_keys,error",
+    [
+        pytest.param(REMOTE_KEYS, REMOTE_KEYS, "unknown.*kLeftElbow", id="processor-adds-arms"),
+        pytest.param(
+            FULL_KEYS, ("action.remote.lx", *REMOTE_KEYS[1:]), "unknown.*action.remote.lx", id="prefixed-key"
+        ),
+    ],
+)
+def test_dagger_rejects_corrections_the_policy_cannot_output_before_connecting(
+    make_robot: MakeRobot, policy_keys: tuple[str, ...], teleop_keys: tuple[str, ...], error: str
+) -> None:
+    factory, _ = make_robot
+    robot = factory(controller=LocomotionOnlyController())
+    with patch.object(robot, "connect") as connect, pytest.raises(ValueError, match=error):
+        build_g1_rollout(robot, policy_keys, strategy="dagger", teleop_keys=teleop_keys)
+    connect.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1017,7 +1218,68 @@ class TestReadState:
 # ---------------------------------------------------------------------------
 
 
+def packet_state(robot: Any) -> tuple[Any, list[tuple[Any, ...]]]:
+    """The CRC and every motor field that publish_lowcmd reuses from one packet to the next."""
+    fields = ("mode", "q", "dq", "kp", "kd", "tau")
+    return robot.msg.crc, [tuple(getattr(cmd, name) for name in fields) for cmd in robot.msg.motor_cmd]
+
+
+failed_publish = pytest.mark.parametrize(
+    "mock,method,failure",
+    [
+        pytest.param("crc_mock", "Crc", {"side_effect": OSError("crc failed")}, id="crc-error"),
+        pytest.param("publisher_mock", "Write", {"side_effect": OSError("write failed")}, id="write-error"),
+        pytest.param("publisher_mock", "Write", {"return_value": False}, id="write-false"),
+    ],
+)
+
+
 class TestPublishLowcmd:
+    @failed_publish
+    @pytest.mark.parametrize("embodiment", ["g1_29", "g1_23"])
+    def test_failed_command_never_reaches_the_next_packet(
+        self, make_robot: MakeRobot, embodiment: str, mock: str, method: str, failure: dict[str, Any]
+    ) -> None:
+        """Partial commands resend every slot, so the shared message must be rolled back in full."""
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(embodiment=embodiment), mocks)
+        robot.msg.crc, mocks["crc_mock"].Crc.return_value = 11, 22
+        before = packet_state(robot)
+        overrides = {name: np.full(NUM_MOTORS, 9.0, np.float32) for name in ("kp", "kd", "tau")}
+
+        with patch.object(mocks[mock], method, **failure), pytest.raises(OSError, match="failed"):
+            robot.publish_lowcmd({"kLeftElbow.q": 0.9}, **overrides)
+        assert packet_state(robot) == before
+
+        packets = record_slots(mocks)  # Its Write returns None, which is a success.
+        robot.publish_lowcmd({"kLeftKnee.q": 0.2})
+        assert packets[0][MOTOR_SLOTS["kLeftElbow"]][0] == -1.0
+        assert packets[0][MOTOR_SLOTS["kLeftKnee"]] == pytest.approx((0.2, 50.0, 1.0))
+        assert robot.msg.crc == 22
+
+    @pytest.mark.parametrize("gain", ["kp", "kd"])
+    def test_nonfinite_default_gain_is_never_serialized(self, make_robot: MakeRobot, gain: str) -> None:
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(), mocks)
+        getattr(robot, gain)[MOTOR_SLOTS["kLeftElbow"]] = np.nan
+        before = packet_state(robot)
+
+        with pytest.raises(ValueError, match=f"nonfinite {gain} for \\['kLeftElbow'\\]"):
+            robot.publish_lowcmd({"kLeftKnee.q": 0.2, "kLeftElbow.q": 0.9})
+
+        mocks["publisher_mock"].Write.assert_not_called()
+        assert packet_state(robot) == before
+
+    @pytest.mark.parametrize("field,value", [("kp", -1.0), ("kd", -1.0), ("tau", 1e40)])
+    def test_invalid_motor_field_is_rejected_before_publication(
+        self, make_robot: MakeRobot, field: str, value: float
+    ) -> None:
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(), mocks)
+        with pytest.raises(ValueError, match=field):
+            robot.publish_lowcmd({"kLeftElbow.q": 0.1}, **{field: [value] * NUM_MOTORS})
+        mocks["publisher_mock"].Write.assert_not_called()
+
     def test_writes_only_present_joints(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
         robot = arm_for_publish(factory(), mocks)
@@ -1172,6 +1434,35 @@ class TestPublishLowcmd:
 
 
 class TestSendAction:
+    def test_disconnect_can_stop_the_robot_during_arm_gravity_computation(
+        self, make_robot: MakeRobot
+    ) -> None:
+        factory, mocks = make_robot
+        robot = start(hardware_mode(factory(controller=LocomotionOnlyController(), ease_in_s=0.0)), mocks)
+        inner = g1(robot)
+        inner.config.gravity_compensation = True
+        inner.arm_ik = MagicMock()
+        entered, resume = threading.Event(), threading.Event()
+
+        def solve_tau(positions: np.ndarray) -> np.ndarray:
+            entered.set()
+            assert resume.wait(timeout=3)
+            return np.zeros_like(positions)
+
+        inner.arm_ik.solve_tau.side_effect = solve_tau
+        packets = record_packets(mocks)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            send = pool.submit(robot.send_action, {"kLeftElbow.q": 0.9, "remote.ly": 0.7})
+            try:
+                assert entered.wait(timeout=1)
+                pool.submit(robot.disconnect).result(timeout=1)
+                assert len(packets) == 1 and is_passive(packets[0])
+            finally:
+                resume.set()
+            with pytest.raises(ConnectionError):
+                send.result(timeout=1)
+        assert len(packets) == 1, "an old arm target was published after the stop"
+
     def test_token_only_action_stays_off_the_wire(self, make_robot: MakeRobot) -> None:
         """With a controller loaded, a token-only action has nothing for send_action to publish.
 
@@ -1241,6 +1532,65 @@ def sim_ready(robot: Any) -> Any:
 
 
 class TestReset:
+    @pytest.mark.parametrize("startup", [True, False])
+    def test_stop_interrupts_homing_writes(self, make_robot: MakeRobot, startup: bool) -> None:
+        factory, mocks = make_robot
+        controller = LocomotionOnlyController()
+        controller.default_angles = np.zeros(NUM_MOTORS, np.float32)
+        robot = hardware_mode(factory(controller=controller))
+        if not startup:
+            start(robot, mocks)
+        packets = record_packets(mocks)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                homing = pool.submit(robot.connect if startup else robot.reset)
+                wait_until(lambda: len(packets) >= 3, "homing commands")
+                before = len(packets)
+                robot.stop()
+                with pytest.raises(RuntimeError, match="stopped"):
+                    homing.result(timeout=2)
+            assert is_passive(packets[-1])
+            assert sum(not is_passive(packet) for packet in packets[before:]) <= 1
+        finally:
+            robot.disconnect()
+
+    def test_feedback_expires_during_homing(self, make_robot: MakeRobot) -> None:
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(controller=LocomotionOnlyController()), mocks)
+        robot._session_open = True
+        robot.robot._lowstate = decoded_lowstate()
+        robot.robot._lowstate.received_at = 0.0
+        now = 0.0
+        robot._clock = lambda: now
+        packets = record_packets(mocks)
+
+        def advance(dt: float) -> bool:
+            nonlocal now
+            now += dt
+            return False
+
+        clock = SimpleNamespace(monotonic=robot._clock)
+        with (
+            patch.object(robot._stop, "wait", advance),
+            patch("lerobot.robots.unitree_g1.unitree_g1.time", clock),
+            pytest.raises(TimeoutError, match="motor feedback"),
+        ):
+            robot.reset(control_dt=robot.controller.feedback_timeout_s / 2)
+        assert [is_passive(packet) for packet in packets] == [False, False, True]
+        with pytest.raises(RuntimeError, match="Controller stopped"):
+            robot.send_action({"kLeftElbow.q": 0.9})
+
+    @pytest.mark.parametrize("event", ["stop", "reset"])
+    def test_pending_torque_cannot_cross_stop_or_reset(self, make_robot: MakeRobot, event: str) -> None:
+        factory, mocks = make_robot
+        robot = sim_ready(arm_for_publish(factory(), mocks))
+        write = robot.prepare_direct_action({"kLeftElbow.q": 0.9})
+        getattr(robot, event)()
+        packets = record_packets(mocks)
+        with pytest.raises(RuntimeError, match="stopped or reset"):
+            write()
+        assert not packets
+
     def test_homes_to_controller_pose(self, make_robot: MakeRobot) -> None:
         """The controller's home pose is what its policy expects, so it wins over the config."""
         factory, mocks = make_robot
@@ -1287,17 +1637,45 @@ class TestReset:
         robot = start(factory(controller=controller, ease_in_s=2.0), mocks)
         shoulder = G1_29_JointArmIndex.kLeftShoulderPitch
         target = {f"{shoulder.name}.q": 1.25}
-        clock = MagicMock(return_value=100.0)
+        sender = threading.current_thread()
 
         robot.reset()
-        with patch("lerobot.robots.unitree_g1.unitree_g1.time.monotonic", clock):
-            sent = [robot.send_action(target)[f"{shoulder.name}.q"]]
-            for now in (101.0, 102.0, 103.0):
-                clock.return_value = now
-                sent.append(robot.send_action(target)[f"{shoulder.name}.q"])
+        # Advance only the arm's ease-in clock. The subscriber must timestamp real feedback normally.
+        with patch("lerobot.robots.unitree_g1.unitree_g1.time", wraps=time) as clock:
+            times = iter((100.0, 101.0, 102.0, 103.0))
+            clock.monotonic.side_effect = lambda: (
+                next(times) if threading.current_thread() is sender else time.monotonic()
+            )
+            sent = [robot.send_action(target)[f"{shoulder.name}.q"] for _ in range(4)]
 
         assert sent == pytest.approx([0.25, 0.75, 1.25, 1.25])
         assert robot.msg.motor_cmd[shoulder.value].q == pytest.approx(1.25)
+
+    @failed_publish
+    def test_failed_command_does_not_change_the_ease_in(
+        self, make_robot: MakeRobot, mock: str, method: str, failure: dict[str, Any]
+    ) -> None:
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(ease_in_s=2.0), mocks)
+        robot._arm_ease_in()
+        clock = MagicMock()
+
+        def fail_at(now: float) -> None:
+            clock.return_value = now
+            with patch.object(mocks[mock], method, **failure), pytest.raises(OSError, match="failed"):
+                robot.send_action({"kLeftElbow.q": 1.0, "kLeftKnee.q": 1.0})
+
+        with patch("lerobot.robots.unitree_g1.unitree_g1.time.monotonic", clock):
+            fail_at(100.0)
+            assert (robot._ease_in_from, robot._ease_in_start) == ({}, None)
+
+            # The first written command starts the blend, from the pose held before the failure.
+            clock.return_value = 105.0
+            assert robot.send_action({"kLeftElbow.q": 1.0})["kLeftElbow.q"] == pytest.approx(-1.0)
+
+            for now in (106.0, 110.0):  # Halfway through the blend, then past its end.
+                fail_at(now)
+                assert (robot._ease_in_from, robot._ease_in_start) == ({"kLeftElbow.q": -1.0}, 105.0)
 
     def test_zero_ease_in_publishes_targets_directly(self, make_robot: MakeRobot) -> None:
         factory, mocks = make_robot
@@ -1585,10 +1963,51 @@ class TestControllerInput:
 
 
 class TestEmbodimentDriver:
+    def test_envhub_uses_motor_packets_without_starting_dds(self, make_robot: MakeRobot) -> None:
+        pytest.importorskip("zmq")
+        factory, mocks = make_robot
+        robot = factory(sim_publish_images=False, sim_onscreen=False, ease_in_s=0.0)
+        for motor in mocks["lowcmd_default"].motor_cmd:
+            motor.dq = motor.tau = 0.0
+        state = np.zeros(NUM_MOTORS * 3 + 10, dtype=np.float32)
+        state[:3] = [0.2, 0.1, 0.3]
+        state[-10] = 1.0
+        env = MagicMock()
+        env.step.return_value = ({"agent_pos": state}, 0.0, False, False, {})
+
+        def reset() -> None:
+            state[0] = 0.75
+
+        wrapper = {"unitree_g1": {0: SimpleNamespace(envs=[env])}}
+        with patch("lerobot.envs.make_env", return_value=wrapper):
+            try:
+                robot.connect()
+                robot._ChannelFactoryInitialize.assert_not_called()
+                mocks["crc_mock"].Crc.assert_not_called()
+                assert robot.config.sim_env.gym_kwargs["cameras"] == []
+                feedback = robot.read_state()
+                assert feedback.q[0] == pytest.approx(0.2)
+                assert feedback.dq[0] == pytest.approx(0.1)
+                np.testing.assert_array_equal(feedback.quat, [1, 0, 0, 0])
+                robot.send_action({"kLeftElbow.q": 0.25})
+                index = G1_29_JointIndex.kLeftElbow.value
+                wait_until(lambda: env.step.call_args.args[0][index * 5] == 0.25, "elbow command")
+                packet = env.step.call_args.args[0].reshape(NUM_MOTORS, 5)
+                env.reset.side_effect = reset
+                robot.reset()
+                np.testing.assert_allclose(packet[index], [0.25, 0.0, robot.kp[index], robot.kd[index], 0])
+                assert env.reset.call_count == 2
+                assert robot.read_state().q[0] == pytest.approx(0.75)
+            finally:
+                robot.disconnect()
+        assert not robot.is_connected
+        env.close.assert_called_once_with()
+
     def test_g1_29_simulation_connect_uses_existing_backend(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot
         robot = factory()
         env = SimpleNamespace(step=MagicMock(), reset=MagicMock(), close=MagicMock())
+        env.simulator = SimpleNamespace(sim_env=SimpleNamespace(image_publish_process=None))
         wrapper = {"hub_env": [SimpleNamespace(envs=[env])]}
         with patch("lerobot.envs.make_env", return_value=wrapper) as make_env:
             try:
@@ -1608,6 +2027,66 @@ class TestEmbodimentDriver:
                 robot.disconnect()
         env.close.assert_called_once()
         assert not robot.subscribe_thread.is_alive()
+        robot.lowstate_subscriber.Close.assert_called_once_with()
+        robot.lowcmd_publisher.Close.assert_called_once_with()
+
+    def test_reset_waits_for_a_legacy_physics_step(self, make_robot: MakeRobot) -> None:
+        factory, mocks = make_robot
+        robot = arm_for_publish(factory(), mocks)
+        entered, release, resetting = threading.Event(), threading.Event(), threading.Event()
+
+        def step() -> None:
+            entered.set()
+            assert release.wait(2)
+            robot._shutdown_event.set()
+
+        def reset() -> None:
+            with robot.control_lock:
+                resetting.set()
+                robot.reset()
+
+        robot.sim_env = SimpleNamespace(step=step, reset=MagicMock(), close=MagicMock())
+        robot.lowstate_subscriber = mocks["subscriber_mock"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tick = pool.submit(robot._subscribe_lowstate)
+            try:
+                assert entered.wait(2)
+                home = pool.submit(reset)
+                assert resetting.wait(2)
+                with pytest.raises(TimeoutError):
+                    home.result(timeout=0.05)
+                robot.sim_env.reset.assert_not_called()
+            finally:
+                release.set()
+            tick.result(timeout=2)
+            home.result(timeout=2)
+        robot.sim_env.reset.assert_called_once_with()
+
+    def test_reset_discards_pending_legacy_feedback(self, make_robot: MakeRobot) -> None:
+        factory, mocks = make_robot
+        robot = factory()
+        reading, reset = threading.Event(), threading.Event()
+        env = SimpleNamespace(step=MagicMock(), reset=reset.set, close=MagicMock())
+
+        def read(timeout: float) -> Any:
+            if reading.is_set():
+                return None
+            if robot.is_connected:
+                reading.set()
+                assert reset.wait(2)
+            return mocks["lowstate_msg"]
+
+        mocks["subscriber_mock"].Read.side_effect = read
+        with patch("lerobot.envs.make_env", return_value={"hub_env": [SimpleNamespace(envs=[env])]}):
+            try:
+                robot.connect()
+                assert reading.wait(2)
+                with pytest.raises(TimeoutError, match="feedback"):
+                    robot.reset(feedback_timeout_s=0.1)
+                assert robot.read_state() is None
+            finally:
+                reset.set()
+                robot.disconnect()
 
     def test_g1_23_hardware_connect_uses_existing_backend(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot

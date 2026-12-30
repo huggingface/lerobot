@@ -23,6 +23,7 @@ import math
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING
 
+from lerobot.common.control_utils import neutral_base_action
 from lerobot.configs import DatasetRecordConfig
 from lerobot.datasets import DEFAULT_VIDEO_FILE_SIZE_IN_MB, LeRobotDataset
 from lerobot.inference import InferenceEngine, commit_action, next_interpolated_action
@@ -294,7 +295,12 @@ class RolloutStrategy(abc.ABC):
         try:
             if self._engine is not None:
                 logger.info("Stopping inference engine...")
-                if self._engine.failed and wrapper.supports_hold and wrapper.hardware_failure is None:
+                if (
+                    self._engine.failed
+                    and wrapper.supports_hold
+                    and wrapper.hardware_failure is None
+                    and wrapper.is_connected
+                ):
                     try:
                         wrapper.hold()
                     except Exception:
@@ -303,30 +309,34 @@ class RolloutStrategy(abc.ABC):
         finally:
             robot = wrapper.inner
             try:
-                if robot.is_connected:
-                    try:
-                        if wrapper.hardware_failure is not None:
-                            logger.warning(
-                                "Skipping return-to-initial-position: robot I/O failed: %s",
-                                wrapper.hardware_failure,
-                            )
-                        elif not return_to_initial_position:
-                            logger.info("Skipping return-to-initial-position: disabled by config")
-                        elif not hw.initial_position:
-                            logger.info("Skipping return-to-initial-position: no initial position captured")
-                        else:
-                            logger.info("Returning robot to initial position before shutdown...")
-                            self.return_to_initial_position(hw)
-                    finally:
-                        torque_setting = getattr(
-                            getattr(robot, "config", None), "disable_torque_on_disconnect", "unspecified"
+                try:
+                    if not robot.is_connected:
+                        logger.warning(
+                            "Skipping return to initial position because the driver is unavailable"
                         )
-                        logger.info(
-                            "Disconnecting robot: disable_torque_on_disconnect=%s; "
-                            "a prior hold command does not guarantee pose retention after disconnect",
-                            torque_setting,
+                    elif wrapper.hardware_failure is not None:
+                        logger.warning(
+                            "Skipping return-to-initial-position: robot I/O failed: %s",
+                            wrapper.hardware_failure,
                         )
-                        robot.disconnect()
+                    elif not return_to_initial_position:
+                        logger.info("Skipping return-to-initial-position: disabled by config")
+                    elif not hw.initial_position:
+                        logger.info("Skipping return-to-initial-position: no initial position captured")
+                    else:
+                        logger.info("Returning robot to initial position before shutdown...")
+                        self.return_to_initial_position(hw)
+                finally:
+                    # Rollout owns the session even if the driver temporarily loses readiness.
+                    torque_setting = getattr(
+                        getattr(robot, "config", None), "disable_torque_on_disconnect", "unspecified"
+                    )
+                    logger.info(
+                        "Disconnecting robot: disable_torque_on_disconnect=%s; "
+                        "a prior hold command does not guarantee pose retention after disconnect",
+                        torque_setting,
+                    )
+                    robot.disconnect()
             finally:
                 teleop = hw.teleop
                 if teleop is not None and teleop.is_connected:
@@ -334,12 +344,16 @@ class RolloutStrategy(abc.ABC):
                     teleop.disconnect()
 
     @staticmethod
-    def return_to_initial_position(hw: HardwareContext, duration_s: float = 3.0, fps: int = 50) -> bool:
+    def return_to_initial_position(
+        hw: HardwareContext,
+        duration_s: float = 3.0,
+        fps: int = 50,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
         """Smoothly interpolate the robot back to its initial position.
 
-        Returns ``True`` when the interpolation completed, ``False`` when it failed
-        partway — the robot is then at an arbitrary pose, so callers must not report
-        a completed reset on ``False``.
+        Return False on cancellation or failure. Only a completed move counts as a reset.
         """
         robot = hw.robot_wrapper
         if robot.hardware_failure is not None:
@@ -348,7 +362,7 @@ class RolloutStrategy(abc.ABC):
             )
             return False
         target = hw.initial_position
-        if target is None:
+        if not target:
             logger.warning("Could not return to initial position: none was captured at connect time")
             return False
         try:
@@ -356,12 +370,15 @@ class RolloutStrategy(abc.ABC):
             current_pos = {k: float(current_obs[k]) for k in target}
             if not all(math.isfinite(current_pos[k]) and math.isfinite(target[k]) for k in target):
                 raise ValueError("Return movement requires finite current and initial positions")
+            neutral = neutral_base_action(robot.action_features)
             steps = max(int(duration_s * fps), 1)
             for step in range(1, steps + 1):
                 t = step / steps
-                interp = {}
+                interp = neutral.copy()
                 for k in current_pos:
                     interp[k] = current_pos[k] * (1 - t) + target[k] * t
+                if cancelled is not None and cancelled():
+                    return False
                 robot.send_action(interp)
                 precise_sleep(1 / fps)
         except Exception as e:

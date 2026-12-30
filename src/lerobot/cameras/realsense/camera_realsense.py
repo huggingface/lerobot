@@ -114,6 +114,8 @@ class RealSenseCamera(Camera):
     # stream; a USB hardware reset is performed before the final attempt as a last resort.
     _MAX_CONNECT_ATTEMPTS = 3
 
+    max_frame_age_ms = 500
+
     def __init__(self, config: RealSenseCameraConfig):
         """
         Initializes the RealSenseCamera instance.
@@ -838,7 +840,7 @@ class RealSenseCamera(Camera):
         return frame
 
     @check_if_not_connected
-    def read_latest(self, max_age_ms: int = 500) -> NDArray[Any]:
+    def read_latest(self, max_age_ms: int = max_frame_age_ms) -> NDArray[Any]:
         """Return the most recent (color) frame captured immediately (Peeking).
 
         This method is non-blocking and returns whatever is currently in the
@@ -878,7 +880,7 @@ class RealSenseCamera(Camera):
         return self._async_read(timeout_ms=timeout_ms, read_depth=True)
 
     @check_if_not_connected
-    def read_latest_depth(self, max_age_ms: int = 500) -> NDArray[Any]:
+    def read_latest_depth(self, max_age_ms: int = max_frame_age_ms) -> NDArray[Any]:
         """Return the most recent depth frame in millimeters (peeking).
 
         Non-blocking counterpart of :meth:`read_latest` for the depth stream.

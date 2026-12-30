@@ -15,7 +15,9 @@
 # limitations under the License.
 
 import abc
+import time
 import warnings
+from threading import Thread
 from typing import Any, Protocol, runtime_checkable
 
 from numpy.typing import NDArray
@@ -38,6 +40,25 @@ class Camera(abc.ABC):
         width (int | None): Frame width in pixels
         height (int | None): Frame height in pixels
     """
+
+    # Buffered cameras opt in with the same age limit as read_latest().
+    max_frame_age_ms: int | None = None
+    latest_timestamp: float | None = None
+    thread: Thread | None = None
+
+    @property
+    def has_fresh_frame(self) -> bool:
+        """Check the capture clock without waiting for or copying an image."""
+        if self.max_frame_age_ms is None:
+            return self.is_connected
+        timestamp = self.latest_timestamp
+        reader = self.thread
+        return (
+            reader is not None
+            and reader.is_alive()
+            and timestamp is not None
+            and 0 <= (time.perf_counter() - timestamp) * 1000 <= self.max_frame_age_ms
+        )
 
     def __init__(self, config: CameraConfig):
         """Initialize the camera with the given configuration.

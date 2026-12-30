@@ -22,6 +22,7 @@ import io
 import logging
 import os
 import time
+from collections.abc import Callable
 from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -358,6 +359,22 @@ def test_segment_end_hold_failure_is_terminal_and_preserves_original_error(run_f
     else:
         assert len([record for record in caplog.records if record.exc_info]) == 1
     assert "final hold failed" in caplog.text
+
+
+def test_controller_stop_interrupts_a_reset_move() -> None:
+    controller, events, strategy, *_ = _make_controller()
+
+    def move(hw: object, *, cancelled: Callable[[], bool]) -> bool:
+        assert not cancelled()
+        controller.stop()
+        return not cancelled()
+
+    strategy.return_to_initial_position.side_effect = move
+    thread = _serve_thread(controller)
+    controller.reset()
+    _join_session(thread)
+    assert RolloutEvent.RESET_DONE not in events
+    assert RolloutEvent.RESET_FAILED in events
 
 
 def test_controller_failed_return_move_emits_reset_failed():

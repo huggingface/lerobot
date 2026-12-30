@@ -98,13 +98,16 @@ from lerobot.cameras import CameraConfig  # noqa: F401
 from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
 from lerobot.cameras.zmq import ZMQCameraConfig  # noqa: F401
-from lerobot.common.control_utils import sanity_check_dataset_robot_compatibility
+from lerobot.common.control_utils import get_teleop_action, sanity_check_dataset_robot_compatibility
+from lerobot.common.robot_features import (
+    aggregate_recording_features,
+    build_action_frame,
+    controlled_action_layouts,
+)
 from lerobot.configs import DatasetRecordConfig, parser
 from lerobot.datasets import (
     LeRobotDataset,
     VideoEncodingManager,
-    aggregate_pipeline_dataset_features,
-    create_initial_features,
     safe_stop_image_writer,
 )
 from lerobot.processor import (
@@ -158,9 +161,9 @@ from lerobot.teleoperators import (  # noqa: F401
     so_leader,
     unitree_g1,
 )
-from lerobot.utils.constants import ACTION, OBS_STR
+from lerobot.utils.constants import OBS_STR
 from lerobot.utils.cycle_timer import CycleTimer
-from lerobot.utils.feature_utils import build_dataset_frame, combine_feature_dicts
+from lerobot.utils.feature_utils import build_dataset_frame
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.keyboard_input import init_keyboard_listener
 from lerobot.utils.utils import init_logging, log_say
@@ -293,9 +296,7 @@ def record_loop(
         with timer.section("teleop"):
             # Get action from teleop
             if isinstance(teleop, Teleoperator):
-                act = teleop.get_action()
-                if robot.name == "unitree_g1":
-                    teleop.send_feedback(obs)
+                act = get_teleop_action(teleop, obs)
 
                 # Applies a pipeline to the raw teleop action, default is IdentityProcessor
                 act_processed_teleop = teleop_action_processor((act, obs))
@@ -320,20 +321,20 @@ def record_loop(
             timestamp = time.perf_counter() - start_episode_t
             continue
 
+        # Check requested actions before moving. Driver-clamped values are available only after send.
+        action_frame = None
+        if dataset is not None and not robot.record_sent_action:
+            action_frame = build_action_frame(dataset.features, action_values)
+
         with timer.section("send"):
-            # Send action to robot
-            # Action can eventually be clipped using `max_relative_target`,
-            # so action actually sent is saved in the dataset. action = postprocessor.process(action)
-            # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
             sent_action = robot.send_action(robot_action_to_send)
-            # Opted-in drivers record returned commands after clamping; others keep the teleop action.
             if robot.record_sent_action:
                 action_values = sent_action
 
-        # Write to dataset
         if dataset is not None:
             with timer.section("record"):
-                action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)
+                if action_frame is None:
+                    action_frame = build_action_frame(dataset.features, action_values)
                 frame = {**observation_frame, **action_frame, "task": single_task}
                 dataset.add_frame(frame)
 
@@ -395,19 +396,14 @@ def record(
 
     teleop_action_processor = make_default_teleop_action_processor(teleop, robot, teleop_action_processor)
 
-    dataset_features = combine_feature_dicts(
-        aggregate_pipeline_dataset_features(
-            pipeline=teleop_action_processor,
-            initial_features=create_initial_features(
-                action=robot.action_features
-            ),  # TODO(steven, pepijn): in future this should be come from teleop or policy
-            use_videos=cfg.dataset.video,
-        ),
-        aggregate_pipeline_dataset_features(
-            pipeline=robot_observation_processor,
-            initial_features=create_initial_features(observation=robot.observation_features),
-            use_videos=cfg.dataset.video,
-        ),
+    dataset_features = aggregate_recording_features(
+        teleop_action_processor,
+        robot_observation_processor,
+        robot.action_features,
+        robot.observation_features,
+        teleop=teleop,
+        action_layouts=controlled_action_layouts(robot),
+        use_videos=cfg.dataset.video,
     )
 
     dataset = None

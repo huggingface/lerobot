@@ -19,15 +19,18 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+import lerobot.envs as envs
 from lerobot.cameras import DepthCamera, make_cameras_from_configs
 from lerobot.controllers import LowLevelState, require_controlled
 from lerobot.lerobot_types import RobotAction, RobotObservation
+from lerobot.utils.errors import DeviceNotConnectedError
 from lerobot.utils.import_utils import _unitree_sdk_available, require_package
 
 from ..robot import Robot
@@ -35,6 +38,7 @@ from .config_unitree_g1 import UnitreeG1Config
 from .g1_embodiments import get_g1_embodiment
 from .g1_kinematics import G1_29_ArmIK
 from .g1_utils import NUM_MOTORS, G1_29_JointIndex, get_gravity_orientation
+from .sim import G1SimChannel
 
 if TYPE_CHECKING or _unitree_sdk_available:
     from unitree_sdk2py.core.channel import (
@@ -100,6 +104,8 @@ class G1LowState:
     received_at: float = field(default_factory=time.monotonic)
 
 
+_MAX_FLOAT32 = float(np.finfo(np.float32).max)
+
 # Preserve imports used by existing G1-29 controllers and downstream integrations.
 G1_29_LowState = G1LowState
 
@@ -142,9 +148,12 @@ class UnitreeG1(Robot):
 
         # Initialize state variables
         self.sim_env = None
+        self._sim_channel: G1SimChannel | None = None
         self._env_wrapper: dict[str, dict[int, gym.vector.VectorEnv]] | None = None
         self._lowstate: G1LowState | None = None
         self._lowstate_lock = threading.Lock()
+        self._sim_lock = threading.Lock()
+        self._sim_generation = 0
         # Guards the shared lowcmd message: a controller tick, send_action(), reset() and the
         # shutdown path all publish through it, and a torn update still carries a valid CRC.
         self._lowcmd_lock = threading.Lock()
@@ -152,10 +161,12 @@ class UnitreeG1(Robot):
         # reset sweep. Coarser than _lowcmd_lock, which only makes a single command atomic.
         # Reentrant, so a ControlledRobot can hold it across reset() and its controller's reset.
         self._control_lock = threading.RLock()
+        self._command_generation = 0
         self._shutdown_event = threading.Event()
         self.subscribe_thread: threading.Thread | None = None
         # The command channel, opened by connect().
         self.lowcmd_publisher: Any = None
+        self.lowstate_subscriber: Any = None
         self.msg: Any = None
 
         self.arm_ik = G1_29_ArmIK() if config.gravity_compensation else None
@@ -171,11 +182,20 @@ class UnitreeG1(Robot):
         while not self._shutdown_event.is_set():
             start_time = time.time()
 
-            # Step simulation if in simulation mode
-            if self.config.is_simulation and self.sim_env is not None:
-                self.sim_env.step()
-
-            msg = self.lowstate_subscriber.Read()
+            # MuJoCo must not see a half-reset pose. Never hold the simulation
+            # lock while waiting for a DDS packet.
+            generation = None
+            if self.sim_env is None:
+                msg = self.lowstate_subscriber.Read()
+            elif self._sim_channel is not None:
+                with self._sim_lock:
+                    generation = self._sim_generation
+                    msg = self._sim_channel.Read()
+            else:
+                with self._sim_lock:
+                    generation = self._sim_generation
+                    self.sim_env.step()
+                msg = self.lowstate_subscriber.Read(timeout=0.1)
             if msg is not None:
                 # Stamped on arrival: once the robot stops sending, the last state keeps aging and
                 # a ControlledRobot's feedback timeout stops the controller.
@@ -203,12 +223,35 @@ class UnitreeG1(Robot):
                 lowstate.mode_machine = msg.mode_machine
 
                 with self._lowstate_lock:
-                    self._lowstate = lowstate
+                    # A reset can finish during a DDS read or while decoding a previous step.
+                    if generation is None or generation == self._sim_generation:
+                        self._lowstate = lowstate
 
             current_time = time.time()
             all_t_elapsed = current_time - start_time
             sleep_time = max(0, (self.control_dt - all_t_elapsed))  # maintain constant control dt
             time.sleep(sleep_time)
+
+    def _wait_for_lowstate(
+        self, timeout_s: float | None = None, stop_event: threading.Event | None = None
+    ) -> G1LowState:
+        """Wait for the first motor sample after connecting or resetting the simulator."""
+        timeout_s = 10.0 if timeout_s is None else timeout_s
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("G1 stopped while waiting for motor feedback")
+            with self._lowstate_lock:
+                if self._lowstate is not None:
+                    return self._lowstate
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out waiting for G1 motor feedback ({timeout_s}s)")
+            delay = min(self.control_dt, remaining)
+            if stop_event is None:
+                time.sleep(delay)
+            else:
+                stop_event.wait(delay)
 
     def publish_lowcmd(
         self,
@@ -218,39 +261,51 @@ class UnitreeG1(Robot):
         tau: np.ndarray | list[float] | None = None,
     ) -> None:  # writes robot command whenever requested
         # The last gate before the wire, for every writer: a nonfinite value is never serialized.
+        kp = self.kp if kp is None else kp
+        kd = self.kd if kd is None else kd
         joints = [motor for motor in self.joint_index if f"{motor.name}.q" in action]
-        fields = {"q": [action[f"{motor.name}.q"] for motor in joints]}
-        for name, values in (("kp", kp), ("kd", kd), ("tau", tau)):
-            if values is not None:
-                fields[name] = [values[motor.value] for motor in joints]
+        fields: dict[str, list[float]] = {
+            "q": [float(action[f"{motor.name}.q"]) for motor in joints],
+            "kp": [float(kp[motor.value]) for motor in joints],
+            "kd": [float(kd[motor.value]) for motor in joints],
+            "tau": [0.0 if tau is None else float(tau[motor.value]) for motor in joints],
+        }
         for name, values in fields.items():
             if bad := [
                 motor.name for motor, value in zip(joints, values, strict=True) if not np.isfinite(value)
             ]:
                 raise ValueError(f"Refusing to publish a nonfinite {name} for {bad}")
+            if any(abs(value) > _MAX_FLOAT32 for value in values):
+                raise ValueError(f"G1 motor {name} must fit in float32")
+            if name in ("kp", "kd") and any(value < 0 for value in values):
+                raise ValueError(f"G1 motor {name} must be nonnegative")
         with self._lowcmd_lock:
-            for motor in self.joint_index:
-                key = f"{motor.name}.q"
-                if key in action:
-                    self.msg.motor_cmd[motor.value].q = action[key]
-                    self.msg.motor_cmd[motor.value].dq = 0
-                    self.msg.motor_cmd[motor.value].kp = (
-                        kp[motor.value] if kp is not None else self.kp[motor.value]
-                    )
-                    self.msg.motor_cmd[motor.value].kd = (
-                        kd[motor.value] if kd is not None else self.kd[motor.value]
-                    )
-                    self.msg.motor_cmd[motor.value].tau = tau[motor.value] if tau is not None else 0.0
+            # Every packet resends all slots: a failed command must not ride along in the next one.
+            previous_crc = self.msg.crc
+            previous = [(cmd.mode, cmd.q, cmd.dq, cmd.kp, cmd.kd, cmd.tau) for cmd in self.msg.motor_cmd]
+            try:
+                for i, motor in enumerate(joints):
+                    command = self.msg.motor_cmd[motor.value]
+                    command.q, command.dq = fields["q"][i], 0
+                    command.kp, command.kd, command.tau = fields["kp"][i], fields["kd"][i], fields["tau"][i]
 
-            if len(self.joint_index) < NUM_MOTORS:
-                active = {joint.value for joint in self.joint_index}
-                for index, command in enumerate(self.msg.motor_cmd):
-                    if index not in active:
-                        command.mode = 0
-                        command.q = command.dq = command.kp = command.kd = command.tau = 0.0
+                if len(self.joint_index) < NUM_MOTORS:
+                    active = {joint.value for joint in self.joint_index}
+                    for index, command in enumerate(self.msg.motor_cmd):
+                        if index not in active:
+                            command.mode = 0
+                            command.q = command.dq = command.kp = command.kd = command.tau = 0.0
 
-            self.msg.crc = self.crc.Crc(self.msg)
-            self.lowcmd_publisher.Write(self.msg)
+                if self._sim_channel is None:
+                    self.msg.crc = self.crc.Crc(self.msg)
+                # Only False is a failure: the socket bridge returns None on success.
+                if self.lowcmd_publisher.Write(self.msg) is False:
+                    raise ConnectionError("G1 command write failed")
+            except BaseException:
+                for cmd, saved in zip(self.msg.motor_cmd, previous, strict=True):
+                    cmd.mode, cmd.q, cmd.dq, cmd.kp, cmd.kd, cmd.tau = saved
+                self.msg.crc = previous_crc
+                raise
 
     @property
     def _cameras_ft(self) -> dict[str, tuple]:
@@ -341,22 +396,25 @@ class UnitreeG1(Robot):
                 self._lowstate = None
             self._shutdown_event.clear()
 
-        # Initialize DDS channel and simulation environment
         if self.config.is_simulation:
-            from lerobot.envs import make_env
-
-            self._ChannelFactoryInitialize(0, "lo")
-            self._env_wrapper = make_env(self.config.sim_env)
-            # Extract the actual gym env from the dict structure
-            self.sim_env = self._env_wrapper["hub_env"][0].envs[0]
+            self._env_wrapper = envs.make_env(self.config.sim_env)
+            if "unitree_g1" in self._env_wrapper:
+                self.sim_env = self._env_wrapper["unitree_g1"][0].envs[0]
+                port = self.config.sim_camera_port if self.config.sim_publish_images else None
+                self._sim_channel = G1SimChannel(self.sim_env, port)
+            else:
+                self.sim_env = self._env_wrapper["hub_env"][0].envs[0]
+                self._ChannelFactoryInitialize(0, "lo")
         else:
             self._ChannelFactoryInitialize(0, config=self.config)
 
-        # Initialize direct motor control interface
-        self.lowcmd_publisher = self._ChannelPublisher(kTopicLowCommand_Debug, hg_LowCmd)
-        self.lowcmd_publisher.Init()
-        self.lowstate_subscriber = self._ChannelSubscriber(kTopicLowState, hg_LowState)
-        self.lowstate_subscriber.Init()
+        if self._sim_channel is not None:
+            self.lowcmd_publisher = self.lowstate_subscriber = self._sim_channel
+        else:
+            self.lowcmd_publisher = self._ChannelPublisher(kTopicLowCommand_Debug, hg_LowCmd)
+            self.lowcmd_publisher.Init()
+            self.lowstate_subscriber = self._ChannelSubscriber(kTopicLowState, hg_LowState)
+            self.lowstate_subscriber.Init()
 
         # Start subscribe thread to read robot state
         self.subscribe_thread = threading.Thread(target=self._subscribe_lowstate)
@@ -370,21 +428,12 @@ class UnitreeG1(Robot):
         logger.info(f"Connected {len(self._cameras)} camera(s).")
 
         # Initialize lowcmd message
-        self.crc = CRC()
+        if self._sim_channel is None:
+            self.crc = CRC()
         self.msg = unitree_hg_msg_dds__LowCmd_()
         self.msg.mode_pr = 0
 
-        # Wait for first state message to arrive
-        lowstate = None
-        deadline = time.time() + 10.0
-        while lowstate is None:
-            with self._lowstate_lock:
-                lowstate = self._lowstate
-            if lowstate is None:
-                if time.time() > deadline:
-                    raise TimeoutError("Timed out waiting for robot state (10s)")
-                logger.warning("[UnitreeG1] Waiting for robot state...")
-                time.sleep(0.01)
+        lowstate = self._wait_for_lowstate()
         logger.info("[UnitreeG1] Connected to robot.")
         self.msg.mode_machine = lowstate.mode_machine
 
@@ -409,7 +458,9 @@ class UnitreeG1(Robot):
         # With zero gains, position and velocity do not contribute any torque.
         action = dict.fromkeys((f"{motor.name}.q" for motor in self.joint_index), 0.0)
         zeros: np.ndarray = np.zeros(NUM_MOTORS, dtype=np.float32)
-        self.publish_lowcmd(action, kp=zeros, kd=zeros, tau=zeros)
+        with self._control_lock:
+            self._command_generation += 1
+            self.publish_lowcmd(action, kp=zeros, kd=zeros, tau=zeros)
 
     def disconnect(self) -> None:
         # Whether to go passive is decided first, and from the command channel alone: nothing the
@@ -418,8 +469,15 @@ class UnitreeG1(Robot):
             not self.config.is_simulation and self.lowcmd_publisher is not None and self.msg is not None
         )
 
-        # Signal threads to stop and unblock any waits. A ControlledRobot has already ended its
-        # session, so zero torque is the robot's last command.
+        # A simulated camera can be waiting for its next image. Keep the physics
+        # thread publishing until the readers have exited.
+        if self._sim_channel is not None:
+            for camera in self._cameras.values():
+                if camera.is_connected:
+                    try:
+                        camera.disconnect()
+                    except Exception:
+                        logger.exception("Failed to close a G1 simulation camera")
         self._shutdown_event.set()
 
         # Put robot in passive mode
@@ -435,30 +493,30 @@ class UnitreeG1(Robot):
             if self.subscribe_thread.is_alive():
                 logger.warning("Subscribe thread did not stop cleanly")
 
-        # Close simulation environment
-        if self.config.is_simulation and self.sim_env is not None:
+        # The environment owns its viewer and publisher, including image-free runs.
+        if self._sim_channel is not None:
+            self._sim_channel.close()
+            self._sim_channel = None
+        elif self._env_wrapper is not None and "hub_env" in self._env_wrapper:
+            for channel in (self.lowstate_subscriber, self.lowcmd_publisher):
+                if channel is not None:
+                    try:
+                        channel.Close()
+                    except Exception:
+                        logger.exception("Failed to close a G1 simulation channel")
+        if self.sim_env is not None:
             try:
-                # Force-kill the image publish subprocess first to avoid long waits
-                if hasattr(self.sim_env, "simulator") and hasattr(self.sim_env.simulator, "sim_env"):
-                    sim_env_inner = self.sim_env.simulator.sim_env
-                    if hasattr(sim_env_inner, "image_publish_process"):
-                        proc = sim_env_inner.image_publish_process
-                        if proc.process and proc.process.is_alive():
-                            logger.info("Force-terminating image publish subprocess...")
-                            proc.stop_event.set()
-                            proc.process.terminate()
-                            proc.process.join(timeout=1)
-                            if proc.process.is_alive():
-                                proc.process.kill()
                 self.sim_env.close()
-            except Exception as e:
-                logger.warning(f"Error closing sim_env: {e}")
+            except Exception:
+                logger.exception("Failed to close G1 simulation")
             self.sim_env = None
             self._env_wrapper = None
+        with self._lowstate_lock:
+            self._lowstate = None
 
-        # Disconnect cameras
         for cam in self._cameras.values():
-            cam.disconnect()
+            if cam.is_connected:
+                cam.disconnect()
 
     def get_observation(self) -> RobotObservation:
         with self._lowstate_lock:
@@ -501,9 +559,10 @@ class UnitreeG1(Robot):
             obs["imu.rpy.pitch"] = lowstate.imu_state.rpy[1]
             obs["imu.rpy.yaw"] = lowstate.imu_state.rpy[2]
 
-        # Wireless remote (raw bytes for teleoperator)
+        # Keep the payload and receipt time from the same sample for teleoperator feedback.
         if lowstate.wireless_remote:
             obs["wireless_remote"] = lowstate.wireless_remote
+            obs["wireless_remote_received_at"] = lowstate.received_at
 
         # Cameras - read images from ZMQ cameras
         for cam_name, cam in self._cameras.items():
@@ -515,24 +574,43 @@ class UnitreeG1(Robot):
         return obs
 
     def send_action(self, action: RobotAction) -> RobotAction:
-        action_to_publish = self._ease_in(action)
+        with self._control_lock:
+            write = self.prepare_direct_action(action)
+            return write()
+
+    def prepare_direct_action(self, action: RobotAction) -> Callable[[], RobotAction]:
+        """Compute arm torque without holding the controller's motor write lock."""
+        solver = self.arm_ik if self.config.gravity_compensation else None
+        with self._control_lock:
+            if self._shutdown_event.is_set() or self.msg is None:
+                raise DeviceNotConnectedError("G1 command channel is closed")
+            msg = self.msg
+            generation = self._command_generation
+            targets, origins, started = self._ease_in(action)
+            if solver is not None:
+                # The solver needs both arms, including joints omitted from this update.
+                positions = [
+                    targets.get(f"{joint.name}.q", msg.motor_cmd[joint.value].q) for joint in self.arm_index
+                ]
 
         tau: np.ndarray | None = None
-        if self.config.gravity_compensation and self.arm_ik is not None:
+        if solver is not None:
+            arm_tau = solver.solve_tau(np.asarray(positions, dtype=np.float32))
             tau = np.zeros(NUM_MOTORS, dtype=np.float32)
-            action_np = np.array(
-                [
-                    action_to_publish.get(f"{joint.name}.q", self.msg.motor_cmd[joint.value].q)
-                    for joint in self.arm_index
-                ],
-                dtype=np.float32,
-            )
-            arm_tau = self.arm_ik.solve_tau(action_np)
-            for local_idx, joint in enumerate(self.arm_index):
-                tau[joint.value] = arm_tau[local_idx]
+            for i, joint in enumerate(self.arm_index):
+                tau[joint.value] = arm_tau[i]
 
-        self.publish_lowcmd(action_to_publish, tau=tau)
-        return {**action, **action_to_publish}
+        def write() -> RobotAction:
+            with self._control_lock:
+                if self._shutdown_event.is_set() or self.msg is not msg:
+                    raise DeviceNotConnectedError("G1 session ended while preparing the action")
+                if generation != self._command_generation:
+                    raise RuntimeError("G1 stopped or reset while preparing the action")
+                self.publish_lowcmd(targets, tau=tau)
+                self._ease_in_from, self._ease_in_start = origins, started
+                return targets
+
+        return write
 
     @property
     def is_calibrated(self) -> bool:
@@ -556,7 +634,11 @@ class UnitreeG1(Robot):
         self,
         control_dt: float | None = None,
         default_positions: np.ndarray | list[float] | None = None,
-    ) -> None:  # move robot to default position
+        *,
+        feedback_timeout_s: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        """Move home until complete, cancelled by the controller, or motor feedback expires."""
         if control_dt is None:
             control_dt = self.config.control_dt
         # A ControlledRobot passes its controller's home pose: that is what its policy was trained
@@ -567,26 +649,40 @@ class UnitreeG1(Robot):
         # Hold control authority for the whole sweep. Otherwise a controller thread keeps
         # publishing its own targets throughout, and the robot is driven by two writers at once.
         with self._control_lock:
+            self._command_generation += 1
             if self.config.is_simulation and self.sim_env is not None:
-                self.sim_env.reset()
-                self.publish_lowcmd(
-                    {f"{motor.name}.q": float(default_positions[motor.value]) for motor in self.joint_index}
-                )
+                with self._sim_lock:
+                    with self._lowstate_lock:
+                        self._sim_generation += 1
+                        self._lowstate = None
+                    if self._sim_channel is not None:
+                        self._sim_channel.reset()
+                    else:
+                        self.sim_env.reset()
+                    if stop_event is not None and stop_event.is_set():
+                        raise RuntimeError("G1 stopped while resetting the simulator")
+                    self.publish_lowcmd(
+                        {
+                            f"{motor.name}.q": float(default_positions[motor.value])
+                            for motor in self.joint_index
+                        }
+                    )
+                if self.subscribe_thread is not None:
+                    self._wait_for_lowstate(feedback_timeout_s, stop_event)
             else:
                 total_time = 3.0
                 num_steps = int(total_time / control_dt)
 
-                # get current state
-                obs = self.get_observation()
-
-                # record current positions
-                init_dof_pos: np.ndarray = np.zeros(NUM_MOTORS, dtype=np.float32)
-                for motor in self.joint_index:
-                    init_dof_pos[motor.value] = obs[f"{motor.name}.q"]
+                # Homing requires only motor positions. Camera reads can block a stop.
+                with self._lowstate_lock:
+                    state = self._lowstate
+                if state is None:
+                    raise RuntimeError("Cannot home without motor feedback")
+                init_dof_pos = np.array([m.q for m in state.motor_state], dtype=np.float32)
 
                 # Interpolate to default position
                 for step in range(num_steps):
-                    start_time = time.time()
+                    start_time = time.monotonic()
 
                     alpha = step / num_steps
                     action_dict = {}
@@ -595,12 +691,25 @@ class UnitreeG1(Robot):
                         interp_pos = init_dof_pos[motor.value] * (1 - alpha) + target_pos * alpha
                         action_dict[f"{motor.name}.q"] = float(interp_pos)
 
+                    if feedback_timeout_s is not None:
+                        with self._lowstate_lock:
+                            state = self._lowstate
+                        if (
+                            state is None
+                            or not 0 <= time.monotonic() - state.received_at < feedback_timeout_s
+                        ):
+                            raise TimeoutError("Lost fresh motor feedback while homing the G1")
+                    if stop_event is not None and stop_event.is_set():
+                        raise RuntimeError("Controller stopped during homing")
                     self.publish_lowcmd(action_dict)
 
                     # Maintain constant control rate
-                    elapsed = time.time() - start_time
+                    elapsed = time.monotonic() - start_time
                     sleep_time = max(0, control_dt - elapsed)
-                    time.sleep(sleep_time)
+                    if stop_event is None:
+                        time.sleep(sleep_time)
+                    elif stop_event.wait(sleep_time):
+                        raise RuntimeError("Controller stopped during homing")
 
             self._arm_ease_in()
 
@@ -611,27 +720,29 @@ class UnitreeG1(Robot):
             self._ease_in_from = {}
             self._ease_in_start = None
 
-    def _ease_in(self, action: RobotAction) -> RobotAction:
-        """Blend joint targets from the last commanded pose."""
+    def _ease_in(self, action: RobotAction) -> tuple[RobotAction, dict[str, float] | None, float | None]:
+        """Blend joint targets from the last commanded pose.
+
+        Also returns the ease-in origins and start time to keep once the command is written.
+        """
         if self._ease_in_from is None:
-            return action
+            return action, None, None
 
         now = time.monotonic()
-        if self._ease_in_start is None:
-            # Start on the first action to exclude homing time.
-            self._ease_in_start = now
-        alpha = (now - self._ease_in_start) / self.config.ease_in_s
+        # Start on the first action to exclude homing time.
+        started = now if self._ease_in_start is None else self._ease_in_start
+        alpha = (now - started) / self.config.ease_in_s
         if alpha >= 1.0:
-            self._ease_in_from = None
-            return action
+            return action, None, None
 
         eased = dict(action)
+        origins = self._ease_in_from.copy()
         for motor in self.joint_index:
             key = f"{motor.name}.q"
             if key in eased:
-                start = self._ease_in_from.setdefault(key, float(self.msg.motor_cmd[motor.value].q))
+                start = origins.setdefault(key, float(self.msg.motor_cmd[motor.value].q))
                 eased[key] = (1.0 - alpha) * start + alpha * float(eased[key])
-        return eased
+        return eased, origins, started
 
 
 if TYPE_CHECKING:

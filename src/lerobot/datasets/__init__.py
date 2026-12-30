@@ -43,6 +43,7 @@ from .dataset_tools import (
     split_dataset,
 )
 from .factory import make_dataset, make_train_eval_datasets, resolve_delta_timestamps
+from .feature_utils import validate_features_presence
 from .image_writer import safe_stop_image_writer
 from .io_utils import (
     cast_stats_to_numpy,
@@ -209,6 +210,7 @@ __all__ = [
     "split_dataset",
     "update_chunk_file_indices",
     "validate_camera_field",
+    "validate_features_presence",
     "write_episodes",
     "write_info",
     "write_stats",

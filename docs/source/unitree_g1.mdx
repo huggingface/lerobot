@@ -236,6 +236,12 @@ The 23-joint G1 reports the same 29 state slots as the 29-joint model, but not e
 
 The G1 teleoperator represents their axes and buttons as `JoystickState`.
 
+The teleoperator tracks the wireless remote and each exoskeleton thumbstick independently. It keeps the last valid reading for up to `--teleop.joystick_timeout_s` (default 0.2 s). When a reading expires, the next action sets its axes to zero and releases its buttons. An active wireless remote takes priority. If it is idle or expires, the teleoperator uses any fresh thumbstick readings.
+
+The wireless timeout starts when the G1 driver receives the state packet. Reading the same packet again does not restart the timeout. A new packet with the same joystick values does.
+
+`UnitreeG1.get_observation()` includes the receipt time in `wireless_remote_received_at` alongside the `wireless_remote` bytes. Both fields are for teleoperator feedback only. The timestamp uses the driver's local `time.monotonic()` clock in seconds. If you send only the bytes, the teleoperator uses the time it receives them.
+
 With GR00T, pressing the right exo thumbstick raises the waist (`remote.button.0`, R1), and pressing the left lowers it (`remote.button.4`, R2).
 
 ### Run the Robot Server
@@ -290,6 +296,7 @@ During calibration move each joint through its entire range. After fitting, move
 ```bash
 lerobot-record \
   --robot.type=unitree_g1 \
+  --robot.controller.type=holosoma_locomotion \
   --robot.is_simulation=true \
   --robot.cameras='{"global_view": {"type": "zmq", "server_address": "localhost", "port": 5555, "camera_name": "head_camera", "width": 640, "height": 480, "fps": 30}}' \
   --teleop.type=unitree_g1 \
@@ -306,7 +313,9 @@ lerobot-record \
   --dataset.encoder_threads=2
 ```
 
-> **Note:** Omit `--teleop.left_arm_config.port` and `--teleop.right_arm_config.port` if you're only using the joystick.
+With a locomotion controller, omit both exoskeleton ports to record just the 20 joystick axes and buttons.
+With both arms connected on the G1-29, each frame contains 14 requested arm angles in radians followed by
+the 20 joystick values. The recorder checks the processed action names before connecting.
 
 Example dataset: [nepyope/unitree_box_move_blue_full](https://huggingface.co/datasets/nepyope/unitree_box_move_blue_full)
 
@@ -315,6 +324,9 @@ Example dataset: [nepyope/unitree_box_move_blue_full](https://huggingface.co/dat
 ## Part 4: Training & Inference
 
 ### Train
+
+Use the joystick-only dataset for the π0.5 example below. The default π0.5 action head has 32 outputs.
+For the 34 actions recorded with both arms, choose a policy and checkpoint that support all 34 outputs.
 
 ```bash
 python src/lerobot/scripts/lerobot_train.py \
@@ -336,6 +348,13 @@ python src/lerobot/scripts/lerobot_train.py \
 ```
 
 ### Inference with RTC
+
+For local rollout, the policy must output the controller inputs alone or include all direct joint targets.
+LeRobot uses the checkpoint's action order when the names are available. Otherwise, check that the training
+dataset used the robot's default order. The output width alone cannot identify a previous recording's order.
+
+When recording teleoperator corrections in DAgger, the processed inputs must match the policy's actions.
+In episodic rollout, the teleoperator can control additional joints during resets between episodes.
 
 A compatible trained policy can use local inference-time RTC:
 
@@ -433,12 +452,11 @@ lerobot-rollout \
   --interactive=true
 ```
 
-Type `/start` only after the G1 is clear to move. SONIC declares waiting support because re-sending the last complete token keeps the onboard decoder balancing. Before the first policy result, rollout sends the decoder's neutral token. If the action buffer runs dry, it repeats the last applied token for at most `action_starvation_grace_s` (one second above); if no fresh prediction arrives, rollout faults and follows its configured shutdown/disconnect path. G1 locomotion controllers remain unsupported because their joystick velocities cannot be retained this way.
+Type `/start` only after the G1 is clear to move. SONIC supports waiting by repeating the last complete token. Before the first policy result, rollout sends the decoder's neutral token. If the action buffer runs dry, it repeats the last applied token for at most `action_starvation_grace_s` (one second above); if no fresh prediction arrives, rollout faults and follows its configured shutdown/disconnect path. G1 locomotion controllers remain unsupported because their joystick velocities cannot be retained this way.
 
-The recipe disables return-to-initial-position: interpolating through SONIC's latent-token space is
-not a validated physical homing trajectory. Avoid `/reset` for the same reason, since it would sweep
-the token back to its connect-time value. `/stop` still closes the remote session and disconnects
-the robot through the normal controller shutdown path.
+Rollout can repeat a complete SONIC token to hold a command. It skips position ramps for these
+tokens because they do not represent joint angles. No return pose is available for `/reset`.
+`/stop` closes the remote session and disconnects the robot.
 
 With `SonicWholeBodyController`, the observation state is the 64-D token echo rather than the 29 joint positions, so a compatible checkpoint must be trained against that state. On connect, the robot eases joints to the decoder's `default_angles` before the controller takes over.
 
@@ -455,21 +473,26 @@ writes them to the motors.
 
 `robot.connect()` starts a session:
 
-1. The controller's PD gains are handed to the G1, which then opens its DDS channels and waits for the first robot state.
+1. The G1 receives the controller's PD gains and waits for the first motor state. The current MuJoCo Space exchanges motor packets directly with LeRobot. The older simulator uses DDS.
 2. The G1 moves to the controller's home pose (the pose its policy was trained around).
 3. The controller is reset and the command is cleared. Nothing sent before `connect()`, in this session or an earlier one, is replayed.
-4. The controller thread starts. Until the first command arrives it runs the neutral command, so the robot stands in place.
+4. The controller starts with its neutral command. A separate watchdog monitors the age of the motor feedback used by each prediction.
 
 `robot.reset()` repeats steps 2 and 3 while the thread waits. If a step is still running when `reset()` is called, its result is discarded.
 
-`robot.disconnect()` ends the session before anything else. A step still in inference, or an action still waiting to be sent, can no longer reach the motors. The controller thread is then stopped, and the physical G1 publishes its final command with zero gains and zero torque, which is always the last packet of the session. The robot goes limp at that point, so support it before you disconnect.
+During `reset()`, `send_action()` raises `RuntimeError` immediately. A reset or reconnect also invalidates actions waiting for the control lock. LeRobot discards the entire action, including direct arm targets. Send a new action once the reset or reconnect finishes.
+
+Support the physical G1 before calling `robot.disconnect()`. The robot can go limp.
+The wrapper blocks further writes from this session, then asks the driver to disconnect before it waits
+for the controller thread. If the physical command channel is open, the driver attempts a final command
+with zero gains and zero torque. A successful local write does not confirm delivery to the motors.
 
 `connect()` and `disconnect()` can be called again safely:
 
-- `connect()` on a running session does nothing.
+- `connect()` on a running session does nothing if the driver is connected.
 - If `connect()` fails partway, the robot is disconnected again before the error is raised.
 - After a controller failure, `connect()` raises until `disconnect()` has been called.
-- `send_action()` and `reset()` raise `DeviceNotConnectedError` outside a session.
+- `send_action()`, `reset()` and `get_observation()` raise `DeviceNotConnectedError` outside a session.
 - If the controller thread is stuck inside a step for more than two seconds, `disconnect()` still disconnects the robot and then raises `TimeoutError`. Nothing the stuck step computes is published, and `connect()` refuses to start a new session until it returns.
 
 ### Holding and Recording
@@ -478,33 +501,61 @@ writes them to the motors.
 
 | Controller      | Hold                                                                                                                                                           |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SONIC           | The last token is sent again. The decoder keeps balancing on it, and the command does not time out.                                                            |
+| SONIC           | Rollout sends the last complete token again. Each accepted send refreshes the command deadline.                                                                |
 | GR00T, Holosoma | None: a held joystick velocity would keep the robot walking. A rollout with a remote policy needs a hold and refuses to start; other rollouts run without one. |
 
 Recording stores the action as it was requested, in the units of the robot's action features: the 64 token values for SONIC, the joystick values and arm targets for GR00T and Holosoma. With SONIC, the observation is the 64-value token the decoder last ran, recorded as `observation.state`, and the camera frames. The G1's joint and IMU readings are not part of it.
 
+Each recorded frame needs a finite value for every action in the dataset schema. A live joystick update
+may change a single axis, but it cannot be saved as a complete command if other required values are missing.
+Use `--interpolation_multiplier=1` for controller inputs. Rollout cannot interpolate joystick commands
+or latent tokens as joint positions.
+
 ### Faults and Timeouts
 
-The controller thread decides what reaches the motors when something goes wrong:
+`ControlledRobot` handles failures in both the controller thread and calls from the application.
 
-| Event                                                                   | What the robot does                                                                                                                                                              |
-| ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No command for `command_timeout_s` (1 s by default)                     | The stale command is dropped and the controller runs its neutral command: zero velocity for GR00T and Holosoma, the neutral token for SONIC. The robot keeps balancing in place. |
-| No robot state for `feedback_timeout_s` (0.5 s by default)              | The session fails. The G1 publishes zero gains and zero torque on every joint (it goes limp), and nothing after that.                                                            |
-| The controller raises, or returns nonfinite or incomplete joint targets | The session fails the same way, before any target of that step is written.                                                                                                       |
-| An action with an unknown key or a value that is not a finite number    | `send_action()` raises `ValueError` and ignores the whole action. The last valid command stays in force until its own deadline.                                                  |
+| Event                                                                   | What the robot does                                                                                                                          |
+| ----------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| No command for `command_timeout_s` (1 s by default)                     | The stale command is dropped and the controller runs its neutral command: zero velocity for GR00T and Holosoma, the neutral token for SONIC. |
+| No robot state for `feedback_timeout_s` (0.5 s by default)              | The session fails. LeRobot requests zero gains and zero torque on every joint and discards any pending targets.                              |
+| The controller raises, or returns nonfinite or incomplete joint targets | The session fails the same way, before any target of that step is written.                                                                   |
+| A direct arm write or `reset()` fails or is interrupted                 | The session fails. LeRobot requests the same stop and propagates the error.                                                                  |
+| An action with an unknown key or a value that is not a finite number    | `send_action()` raises `ValueError` and ignores the whole action. The last valid command stays in force until its own deadline.              |
+
+If the driver reports a disconnect during a session, `ControlledRobot` discards buffered inputs,
+waiting actions and predictions in progress. It pauses joint writes. Calls to `connect()`, `send_action()`,
+`reset()` and `get_observation()` raise `RuntimeError` until the driver recovers. Send a new action to resume
+motion. If the driver stays offline or stops providing motor states, the control loop requests a stop
+once the last accepted feedback exceeds `feedback_timeout_s`. Disconnect and reconnect after a failure.
+
+The G1 driver reports a connection once it receives its first motor state. This flag does not track
+camera availability. If a configured camera disconnects or its latest frame expires, the controller
+discards pending motion and rejects new task commands. Balance can continue with motor and IMU feedback.
+Wait for a fresh frame, read the scene again and send a new command.
+
+LeRobot checks motor feedback before each homing command, direct arm write and controller step.
+If the control loop stalls while reading feedback or computing targets, the watchdog requests a stop
+when the last sample used by the loop expires. It cannot interrupt a blocked transport write.
 
 Commands and feedback age separately. Arm targets sent next to a locomotion controller do not refresh
 the command deadline, so moving the arms never keeps a walking command alive. Both deadlines are checked
-again right before a step is published, so they hold when inference is slow.
+again before the driver writes the targets. If both deadlines expire, stale feedback fails the session.
 
-After a failure every call on the robot raises `RuntimeError` with the original error as its cause,
-until `disconnect()`. Both timeouts are controller options, for example
+The command timeout starts when you call `send_action()`. If the action expires while waiting for the
+control lock, during validation or while computing arm gravity compensation, `send_action()` raises
+`TimeoutError` and discards the whole action, including direct arm targets. A Python caller can send
+a new action. Rollout treats a failed send as a hardware failure.
+
+If `reset()` times out waiting for a controller step, it raises `RuntimeError` with `TimeoutError` as its cause.
+After a session failure, `send_action()`, `get_observation()` and `reset()` raise `RuntimeError` with
+the original error as the cause until `disconnect()`. Both timeouts are controller options, for example
 `--robot.controller.command_timeout_s=0.5`.
 
 <Tip warning={true}>
-  A failed session makes the G1 passive: support the robot, or keep it on the
-  gantry, whenever you test a new controller or network setup.
+  A stop command can make the G1 go limp. A lost connection can prevent the
+  command from reaching the robot. Support the G1 or keep it on the gantry when
+  testing a controller or network setup.
 </Tip>
 
 ### Migrating from Earlier Releases
@@ -538,8 +589,29 @@ Build the robot with `make_robot_from_config(config)`. `UnitreeG1(config)` build
 `config.controller` is set, its `connect()` raises instead of commanding the joints without the
 controller you selected. Set `config.controller` to `None` to drive the joints directly.
 
-`lerobot.controllers` exports the configs, `Controller`, `LowLevelState`, `LowLevelControl`,
-`ControlledRobot` and `make_controller`. Controller classes are imported from their own module, for
+### Implementing a controller or driver
+
+A stateless `Controller` implements `run_step(action, state)`. For controllers with history, implement
+`StatefulController.prepare_step()` and return a `PreparedStep` with joint targets and an `accept()`
+callback. Prepare any observation that depends on the new state in `PreparedStep.observation`.
+Otherwise the wrapper reads `observation_state()` before writing. Only a successful driver write
+publishes the observation and calls `accept()`. Keep this update short and free of I/O. A discarded
+prediction leaves history unchanged. Calling `run_step()` directly accepts the prediction immediately.
+
+Use `ControlledRobot.stop()` to end control and reject pending commands. Disconnect and reconnect
+before sending another command.
+
+Drivers implementing `LowLevelControl` accept the optional keyword arguments `feedback_timeout_s`
+and `stop_event` in `reset()`. During homing, check the feedback age and cancellation event before
+each write. Use `stop_event.wait(delay)` when an event is supplied so a stop can interrupt the wait.
+After a simulator reset, wait for the first new motor sample before resuming control.
+
+Drivers also provide `prepare_direct_action(action)`. It returns a function
+that writes the prepared targets. This lets the G1 compute arm gravity compensation outside the motor
+lock. The wrapper checks the session and deadlines again under the lock before calling that function.
+
+`lerobot.controllers` exports these interfaces, the configs, `LowLevelState`, `ControlledRobot`
+and `make_controller`. Controller classes are imported from their own module, for
 example `from lerobot.controllers.unitree_g1 import SonicWholeBodyController`; importing one does not
 import the others, and ONNX Runtime is only required once a checkpoint is loaded.
 

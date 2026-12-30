@@ -33,7 +33,7 @@ from lerobot.robots.unitree_g1.g1_utils import (
 )
 
 from ..configs import GrootLocomotionConfig
-from ..controller import Controller, LowLevelState
+from ..controller import LowLevelState, PreparedStep, StatefulController
 from ..history import FrameHistory
 from ..hub import load_onnx_policy
 from ..processors import make_controller_processors
@@ -71,7 +71,7 @@ def load_groot_policies(
     return policy_balance, policy_walk
 
 
-class GrootLocomotionController(Controller):
+class GrootLocomotionController(StatefulController):
     """GR00T lower-body locomotion controller for the Unitree G1."""
 
     control_dt = CONTROL_DT
@@ -122,53 +122,51 @@ class GrootLocomotionController(Controller):
         self.groot_orientation_cmd[:] = 0.0
         self.groot_obs_history.reset()
 
-    def run_step(self, action: RobotAction, state: LowLevelState) -> dict[str, float]:
-        """Run one step of the locomotion controller.
+    def prepare_step(self, action: RobotAction, state: LowLevelState) -> PreparedStep:
+        """Compute one step of the locomotion controller.
 
         Args:
             action: Action dict containing remote.lx/ly/rx/ry and buttons
             state: Decoded robot state with joint positions/velocities and IMU
 
         Returns:
-            Action dict for lower body joints (0-14)
+            Targets for the lower body joints (0-14), and the history update they imply
         """
+        height_cmd = self.groot_height_cmd
         buttons = [int(action.get(k, 0)) for k in REMOTE_BUTTONS]
         if buttons[0]:  # R1 - raise waist
-            self.groot_height_cmd += 0.001
-            self.groot_height_cmd = np.clip(self.groot_height_cmd, 0.50, 1.00)
+            height_cmd = np.clip(height_cmd + 0.001, 0.50, 1.00)
         if buttons[4]:  # R2 - lower waist
-            self.groot_height_cmd -= 0.001
-            self.groot_height_cmd = np.clip(self.groot_height_cmd, 0.50, 1.00)
+            height_cmd = np.clip(height_cmd - 0.001, 0.50, 1.00)
 
         lx, ly, rx, _ry = (action.get(k, 0.0) for k in REMOTE_AXES)
-        self.cmd[0] = ly  # Forward/backward
-        self.cmd[1] = -lx  # Left/right (negated)
-        self.cmd[2] = -rx  # Rotation rate (negated)
+        # Forward/backward, left/right (negated), rotation rate (negated)
+        cmd = np.array([ly, -lx, -rx], dtype=np.float32)
 
         obs = self.preprocessor(
             {
                 "observation.joint_pos": state.q,
                 "observation.joint_vel": state.dq,
                 "observation.ang_vel": state.ang_vel,
-                "observation.command": self.cmd,
+                "observation.command": cmd,
             }
         )
 
         # Build single frame observation
-        self.groot_obs_single[:3] = obs["observation.command"].numpy()
-        self.groot_obs_single[3] = self.groot_height_cmd
-        self.groot_obs_single[4:7] = self.groot_orientation_cmd
-        self.groot_obs_single[7:10] = obs["observation.ang_vel"].numpy()
-        self.groot_obs_single[10:13] = state.gravity
-        self.groot_obs_single[13:42] = obs["observation.joint_pos"].numpy()
-        self.groot_obs_single[42:71] = obs["observation.joint_vel"].numpy()
-        self.groot_obs_single[71:86] = self.groot_action  # 15D previous actions
+        obs_single = np.empty_like(self.groot_obs_single)
+        obs_single[:3] = obs["observation.command"].numpy()
+        obs_single[3] = height_cmd
+        obs_single[4:7] = self.groot_orientation_cmd
+        obs_single[7:10] = obs["observation.ang_vel"].numpy()
+        obs_single[10:13] = state.gravity
+        obs_single[13:42] = obs["observation.joint_pos"].numpy()
+        obs_single[42:71] = obs["observation.joint_vel"].numpy()
+        obs_single[71:86] = self.groot_action  # 15D previous actions
 
-        # Add to history and stack observations (6 frames × 86D = 516D)
-        self.groot_obs_history.push(self.groot_obs_single)
-        groot_obs_stacked = self.groot_obs_history.stacked()
+        # Stack observations with this frame as the newest (6 frames × 86D = 516D)
+        groot_obs_stacked = np.concatenate(self.groot_obs_history.preview(obs_single))
 
-        cmd_magnitude = np.linalg.norm(self.cmd)
+        cmd_magnitude = np.linalg.norm(cmd)
         selected_policy = (
             self.policy_balance if cmd_magnitude < 0.05 else self.policy_walk
         )  # Balance/standing policy for small commands, walking policy for movement commands
@@ -176,9 +174,17 @@ class GrootLocomotionController(Controller):
         # Run policy inference
         ort_inputs = {selected_policy.get_inputs()[0].name: np.expand_dims(groot_obs_stacked, axis=0)}
         ort_outs = selected_policy.run(None, ort_inputs)
-        self.groot_action = ort_outs[0].squeeze()
+        groot_action = ort_outs[0].squeeze()
 
         # Transform action back to target joint positions
-        target_dof_pos_15 = self.postprocessor(torch.as_tensor(self.groot_action)).numpy()
+        target_dof_pos_15 = self.postprocessor(torch.as_tensor(groot_action)).numpy()
 
-        return dict(zip(self.target_joint_names, map(float, target_dof_pos_15), strict=True))
+        def accept() -> None:
+            self.cmd[:] = cmd
+            self.groot_height_cmd = height_cmd
+            self.groot_obs_single[:] = obs_single
+            self.groot_obs_history.push(obs_single)
+            self.groot_action = groot_action
+
+        targets = dict(zip(self.target_joint_names, map(float, target_dof_pos_15), strict=True))
+        return PreparedStep(targets, accept)

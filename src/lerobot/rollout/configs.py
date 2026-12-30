@@ -19,11 +19,13 @@ from __future__ import annotations
 import abc
 import logging
 import math
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import ClassVar
 
 import draccus
 
+from lerobot.common.robot_features import validate_action_names
 from lerobot.configs import DatasetRecordConfig, PreTrainedConfig, parser
 from lerobot.inference import InferenceEngineConfig, RemoteInferenceConfig, SyncInferenceConfig
 from lerobot.robots import RobotConfig
@@ -84,6 +86,17 @@ class RolloutStrategyConfig(draccus.ChoiceRegistry, abc.ABC):
         Every recorded frame must carry every key declared here.
         """
         return {}
+
+    def validate_teleop_features(
+        self,
+        get_teleop_action_names: Callable[[], Collection[str]],
+        policy_action_names: Collection[str],
+    ) -> None:
+        """Check local controller inputs before dataset setup and connection.
+
+        Override this only when the strategy records teleoperator actions. ``get_teleop_action_names``
+        returns the exact processed keys. Reset-only strategies leave the processor unused.
+        """
 
 
 @RolloutStrategyConfig.register_subclass("base")
@@ -267,6 +280,14 @@ class DAggerStrategyConfig(RolloutStrategyConfig):
 
     def extra_dataset_features(self) -> dict[str, dict]:
         return {"intervention": {"dtype": "bool", "shape": (1,), "names": None}}
+
+    def validate_teleop_features(
+        self,
+        get_teleop_action_names: Callable[[], Collection[str]],
+        policy_action_names: Collection[str],
+    ) -> None:
+        """Require processed corrections to match the policy, including in corrections-only mode."""
+        validate_action_names(get_teleop_action_names(), policy_action_names)
 
 
 # ---------------------------------------------------------------------------

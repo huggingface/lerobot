@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -29,6 +30,7 @@ from safetensors.torch import load_file
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
+from lerobot.common.robot_features import aggregate_recording_features
 from lerobot.configs.types import FeatureType, PipelineFeatureType, PolicyFeature
 from lerobot.datasets.pipeline_features import aggregate_pipeline_dataset_features
 from lerobot.processor import (
@@ -39,6 +41,7 @@ from lerobot.processor import (
     TransitionKey,
 )
 from lerobot.processor.converters import create_transition, identity_transition
+from lerobot.teleoperators import Teleoperator
 from lerobot.utils.constants import ACTION, DONE, OBS_IMAGE, OBS_IMAGES, OBS_STATE, REWARD, TRUNCATED
 from tests.conftest import assert_contract_is_typed
 
@@ -2492,6 +2495,29 @@ def test_initial_camera_not_overridden_by_step_image():
     key = f"{OBS_IMAGES}.front"
     assert key in out
     assert out[key]["shape"] == (240, 320, 3)  # from the step, not from initial
+
+
+def test_recording_features_keep_the_names_processors_add():
+    """An ordinary robot's processors may change the action names, whatever its teleoperator declares."""
+    to_ee, identity = DataProcessorPipeline([AddActionEEAndJointFeatures()]), DataProcessorPipeline([])
+    teleop = MagicMock(spec=Teleoperator, action_features={"j2.pos": float})
+
+    features = aggregate_recording_features(
+        to_ee, identity, {"j1.pos": float, "j2.pos": float, "j3.pos": float}, {}, teleop=teleop
+    )
+
+    assert features[ACTION]["names"] == ["j1.pos", "j2.pos", "j3.pos", "ee.x", "ee.y"]
+
+
+def test_controlled_recording_rejects_prefixed_action_keys():
+    """The frame writer needs the exact key, even if dataset conversion would strip its prefix."""
+    teleop = MagicMock(spec=Teleoperator, action_features={"action.remote.lx": float})
+    actions = {"remote.lx": float}
+    identity = DataProcessorPipeline([])
+    with pytest.raises(ValueError, match="unknown.*action.remote.lx"):
+        aggregate_recording_features(
+            identity, identity, actions, {}, teleop=teleop, action_layouts=(actions,)
+        )
 
 
 def _artifact_config(relative_path: str) -> dict[str, Any]:

@@ -32,12 +32,23 @@ pytest.importorskip("datasets", reason="datasets is required (install lerobot[da
 
 # Hoisted rather than re-imported inside each test: the module-scoped `importorskip`
 # above already guards everything below it.
+from lerobot.common.control_utils import follower_smooth_move_to  # noqa: E402
+from lerobot.controllers import ControlledRobot  # noqa: E402
 from lerobot.inference import SyncInferenceEngine, sync  # noqa: E402
 from lerobot.processor import make_default_processors, transition_to_prediction  # noqa: E402
-from lerobot.rollout import BaseStrategyConfig, status  # noqa: E402
-from lerobot.rollout.strategies import BaseStrategy  # noqa: E402
+from lerobot.rollout import (  # noqa: E402
+    BaseStrategyConfig,
+    DAggerStrategyConfig,
+    EpisodicStrategyConfig,
+    status,
+)
+from lerobot.rollout.context import _connect_rollout_hardware, _validate_resumed_dataset  # noqa: E402
+from lerobot.rollout.robot_wrapper import ThreadSafeRobot  # noqa: E402
+from lerobot.rollout.strategies import BaseStrategy, DAggerStrategy, EpisodicStrategy  # noqa: E402
+from lerobot.utils.action_interpolator import ActionInterpolator  # noqa: E402
 from lerobot.utils.cycle_timer import CycleTimer  # noqa: E402
 from tests.interactive_helpers import _FakeEngine, _loop_ctx  # noqa: E402
+from tests.mocks.mock_low_level_robot import FakeDriver, FakeDriverConfig, TokenController  # noqa: E402
 
 pytestmark = pytest.mark.dataset
 
@@ -89,15 +100,11 @@ def test_strategy_config_types():
 
 
 def test_dagger_config_invalid_input_device():
-    from lerobot.rollout import DAggerStrategyConfig
-
     with pytest.raises(ValueError, match="input_device must be 'keyboard' or 'pedal'"):
         DAggerStrategyConfig(input_device="joystick")
 
 
 def test_dagger_config_defaults():
-    from lerobot.rollout import DAggerStrategyConfig
-
     cfg = DAggerStrategyConfig()
     assert cfg.num_episodes is None
     assert cfg.record_autonomous is False
@@ -518,7 +525,6 @@ def test_ring_buffer_tensor_bytes():
 
 
 def test_thread_safe_robot_delegates():
-    from lerobot.rollout.robot_wrapper import ThreadSafeRobot
     from tests.mocks.mock_robot import MockRobot, MockRobotConfig
 
     robot = MockRobot(MockRobotConfig(n_motors=3))
@@ -533,12 +539,12 @@ def test_thread_safe_robot_delegates():
     action = {"motor_1.pos": 0.0, "motor_2.pos": 1.0, "motor_3.pos": 2.0}
     result = wrapper.send_action(action)
     assert result == action
+    assert wrapper.last_sent_action == action
 
     robot.disconnect()
 
 
 def test_thread_safe_robot_properties():
-    from lerobot.rollout.robot_wrapper import ThreadSafeRobot
     from tests.mocks.mock_robot import MockRobot, MockRobotConfig
 
     robot = MockRobot(MockRobotConfig(n_motors=3))
@@ -658,23 +664,95 @@ def test_rollout_config_enforces_strategy_declarations():
         RolloutStrategyConfig.get_known_choices().pop("test_recorder")
 
 
-def test_resumed_dataset_must_record_at_fps(monkeypatch):
+@pytest.mark.parametrize(
+    "fps,recorded,error",
+    [
+        pytest.param(15, {}, "pass --fps=15", id="fps"),
+        pytest.param(30, {"action": {"names": ["b.pos", "a.pos"]}}, "action names", id="reordered"),
+        pytest.param(30, {"action": {"names": ["a.pos", "c.pos"]}}, "action names", id="replaced"),
+        pytest.param(30, {"action": {"names": None}}, "action names", id="unnamed"),
+        pytest.param(30, {}, "action names", id="missing-action"),
+        pytest.param(30, {"action": {"names": ["a.pos", "b.pos"]}}, None, id="matching"),
+    ],
+)
+def test_rollout_dataset_resume(monkeypatch, fps, recorded, error):
     from lerobot.configs.dataset import DatasetRecordConfig
     from lerobot.rollout import context
 
-    finalized = []
-    dataset = SimpleNamespace(fps=15, finalize=lambda: finalized.append(True))
-    monkeypatch.setattr(context.LeRobotDataset, "resume", lambda *args, **kwargs: dataset)
+    dataset = Mock(fps=fps, features=recorded, num_episodes=1)
+    monkeypatch.setattr(context.LeRobotDataset, "resume", Mock(return_value=dataset))
     cfg = SimpleNamespace(
         dataset=DatasetRecordConfig(repo_id="user/rollout_test"),
         resume=True,
         fps=30,
         strategy=SimpleNamespace(extra_dataset_features=dict),
     )
-    with pytest.raises(ValueError, match="pass --fps=15"):
-        context._build_rollout_dataset(cfg, SimpleNamespace(), {})
-    # The resumed dataset's writers are closed, since setup cleanup never sees it.
-    assert finalized
+    current = {"action": {"names": ["a.pos", "b.pos"]}}
+    if error is None:
+        assert context._build_rollout_dataset(cfg, SimpleNamespace(), current) is dataset
+        dataset.finalize.assert_not_called()
+    else:
+        with pytest.raises(ValueError, match=error):
+            context._build_rollout_dataset(cfg, SimpleNamespace(), current)
+        dataset.finalize.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "recorded,current",
+    [
+        ({"observation.state": {"names": ["a.pos"]}}, {}),
+        ({}, {"observation.state": {"names": ["a.pos"]}}),
+    ],
+)
+def test_resume_rejects_missing_state_column(recorded, current):
+    dataset = SimpleNamespace(fps=30, features=recorded)
+    with pytest.raises(ValueError, match=r"observation\.state names"):
+        _validate_resumed_dataset(dataset, 30, current)
+
+
+@pytest.mark.parametrize(
+    "recorded", [{}, {"dtype": "int64", "shape": (1,)}, {"dtype": "bool", "shape": (2,)}]
+)
+def test_resume_checks_dagger_column_before_recording(recorded):
+    current = DAggerStrategyConfig().extra_dataset_features()
+    dataset = SimpleNamespace(fps=30, features={"intervention": recorded} if recorded else {})
+    with pytest.raises(ValueError, match="intervention"):
+        _validate_resumed_dataset(dataset, 30, current)
+
+
+def test_resume_allows_matching_dagger_column_with_dataset_metadata():
+    current = DAggerStrategyConfig().extra_dataset_features()
+    dataset = SimpleNamespace(fps=30, features={**current, "timestamp": {"dtype": "float32"}})
+    _validate_resumed_dataset(dataset, 30, current)
+
+
+def test_return_to_initial_position_keeps_the_mobile_base_still() -> None:
+    robot = MagicMock()
+    base = {"x.vel": 0.3, "y.vel": -0.5, "theta.vel": 1.0}
+    robot.action_features = {"arm_elbow.pos": float, **dict.fromkeys(base, float)}
+    robot.get_observation.side_effect = [{"arm_elbow.pos": angle, **base} for angle in (0.25, 0.75)]
+    hardware = _connect_rollout_hardware(ThreadSafeRobot(robot), None)
+
+    assert BaseStrategy.return_to_initial_position(hardware, duration_s=0.02, fps=100)
+    assert [call.args[0] for call in robot.send_action.call_args_list] == [
+        {"arm_elbow.pos": angle, **dict.fromkeys(base, 0.0)} for angle in (0.5, 0.25)
+    ]
+
+
+def test_repeatable_tokens_are_never_used_for_return_motion(tmp_path):
+    driver = FakeDriver(FakeDriverConfig(id="fake", calibration_dir=tmp_path))
+    robot = ControlledRobot(driver, TokenController())
+    wrapper = ThreadSafeRobot(robot)
+    wrapper.configure_hold()
+    hardware = _connect_rollout_hardware(wrapper, None)
+    strategy = BaseStrategy(BaseStrategyConfig())
+    try:
+        assert wrapper.supports_hold
+        assert not hardware.initial_position
+        assert not strategy.return_to_initial_position(hardware)
+    finally:
+        strategy._teardown_hardware(hardware)
+    assert driver.disconnects == 1
 
 
 def test_setup_defaults_to_starting_the_engine():
@@ -974,7 +1052,6 @@ def _info_messages(caplog):
 def test_handle_warmup_paces_then_flushes_and_exempts_the_reprimed_group(caplog, clock):
     from lerobot.rollout import BaseStrategyConfig
     from lerobot.rollout.strategies import BaseStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     # Warm-up ticks are paced through the timer, and the flush resets the
     # interpolator — which then re-primes over two consecutive inference ticks,
@@ -1062,7 +1139,7 @@ def _make_loop_ctx(fps: float, multiplier: int, num_ticks: int, on_tick=None):
         display_port=None,
         use_torch_compile=False,
     )
-    robot = MagicMock()
+    robot = MagicMock(last_sent_action=None)
     calls = {"n": 0}
 
     def _get_observation():
@@ -1109,7 +1186,6 @@ def _recorded_actions(dataset) -> list[float]:
 def _make_sentry(ctx, multiplier: int):
     from lerobot.rollout import SentryStrategyConfig
     from lerobot.rollout.strategies import SentryStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     strategy = SentryStrategy(SentryStrategyConfig())
     strategy._engine = ctx.policy.inference
@@ -1162,7 +1238,6 @@ def test_highlight_buffers_once_per_interpolation_cycle():
     from lerobot.rollout import HighlightStrategyConfig
     from lerobot.rollout.ring_buffer import RolloutRingBuffer
     from lerobot.rollout.strategies import HighlightStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8)
     strategy = HighlightStrategy(HighlightStrategyConfig())
@@ -1182,7 +1257,6 @@ def test_highlight_save_toggle_starts_and_ends_live_recording(caplog):
     from lerobot.rollout import HighlightStrategyConfig
     from lerobot.rollout.ring_buffer import RolloutRingBuffer
     from lerobot.rollout.strategies import HighlightStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     strategy = HighlightStrategy(HighlightStrategyConfig())
 
@@ -1220,7 +1294,6 @@ def test_highlight_save_toggle_starts_and_ends_live_recording(caplog):
 def test_episodic_records_once_per_interpolation_cycle():
     from lerobot.rollout import EpisodicStrategyConfig
     from lerobot.rollout.strategies import EpisodicStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8)
     strategy = EpisodicStrategy(EpisodicStrategyConfig())
@@ -1230,7 +1303,7 @@ def test_episodic_records_once_per_interpolation_cycle():
     strategy._policy_loop(
         ctx=ctx,
         robot=ctx.hardware.robot_wrapper,
-        events={"exit_early": False},
+        events={"exit_early": False, "stop_recording": False},
         features=_LOOP_FEATURES,
         timer=CycleTimer(200.0, 2),
         control_time_s=10.0,
@@ -1247,7 +1320,6 @@ def test_episodic_episode_ends_with_the_sim_episode():
     from lerobot.robots.sim_robot import SimRobot
     from lerobot.rollout import EpisodicStrategyConfig
     from lerobot.rollout.strategies import EpisodicStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=8)
     # The sim robot's episode ends at the third action, before the loop's own time is up.
@@ -1261,7 +1333,7 @@ def test_episodic_episode_ends_with_the_sim_episode():
     strategy._policy_loop(
         ctx=ctx,
         robot=ctx.hardware.robot_wrapper,
-        events={"exit_early": False},
+        events={"exit_early": False, "stop_recording": False},
         features=_LOOP_FEATURES,
         timer=CycleTimer(200.0, 1),
         control_time_s=10.0,
@@ -1272,10 +1344,6 @@ def test_episodic_episode_ends_with_the_sim_episode():
 
 
 def test_dagger_continuous_records_once_per_interpolation_cycle():
-    from lerobot.rollout import DAggerStrategyConfig
-    from lerobot.rollout.strategies import DAggerStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
-
     ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8)
     strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=True, num_episodes=1))
     strategy._engine = ctx.policy.inference
@@ -1290,12 +1358,392 @@ def test_dagger_continuous_records_once_per_interpolation_cycle():
         assert call.args[0]["intervention"].item() is False
 
 
+@pytest.mark.parametrize("record_autonomous", [True, False])
+@pytest.mark.parametrize("supports_hold", [True, False])
+def test_dagger_pause_never_replays_the_policy_action(record_autonomous: bool, supports_hold: bool) -> None:
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=record_autonomous, num_episodes=1))
+
+    def on_tick(n: int) -> None:
+        if n in (2, 5):
+            strategy._events.request_transition("pause_resume")
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=7, on_tick=on_tick)
+    robot = ctx.hardware.robot_wrapper
+    robot.supports_hold = supports_hold
+    robot.hardware_failure = None
+    ctx.hardware.teleop.feedback_features = {}
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+
+    if record_autonomous:
+        strategy._run_continuous(ctx)
+    else:
+        strategy._run_corrections_only(ctx)
+
+    # Ticks 3–5 are paused. Only fresh actions may reach send_action, including after resume.
+    assert [call.args[0]["m.pos"] for call in robot.send_action.call_args_list] == [1, 2, 3, 4]
+    assert robot.hold.called is supports_hold
+
+
+@pytest.mark.parametrize("record_autonomous", [True, False])
+@pytest.mark.parametrize("position_hold", [True, False], ids=["held-gripper", "remote-arm"])
+def test_dagger_starts_handover_from_held_or_measured_positions(
+    monkeypatch: pytest.MonkeyPatch, record_autonomous: bool, position_hold: bool
+) -> None:
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=record_autonomous, num_episodes=1))
+
+    def on_tick(tick: int) -> None:
+        if tick == 1:
+            strategy._events.request_transition("pause_resume")
+        elif tick == 2:
+            strategy._events.request_transition("correction")
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=4, on_tick=on_tick)
+    ctx.runtime.cfg.interactive = True
+    ctx.runtime.cfg.device = "cpu"
+    ctx.runtime.cfg.return_to_initial_position = False
+    ctx.runtime.cfg.dataset.streaming_encoding = True
+    ctx.runtime.cfg.dataset.push_to_hub = False
+    ctx.policy.inference.failed = False
+    driver = ctx.hardware.robot_wrapper
+    driver.action_features = {"m.pos": float}
+    driver.supports_command_hold = False
+    driver.supports_position_hold = position_hold
+    if position_hold:
+        # A loaded gripper may never reach the clipped target.
+        driver.send_action.side_effect = lambda action: {"m.pos": min(action["m.pos"], 0.75)}
+    else:
+        # A remote client can echo the request without knowing what the host applied.
+        driver.send_action.side_effect = lambda action: action
+    ctx.hardware.robot_wrapper = ThreadSafeRobot(driver)
+    ctx.hardware.teleop.feedback_features = {}
+    ctx.hardware.teleop.get_action.return_value = {"m.pos": 0.5}
+    monkeypatch.setattr("lerobot.rollout.strategies.dagger._init_dagger_keyboard", MagicMock())
+    monkeypatch.setattr("lerobot.common.control_utils.time.sleep", lambda _: None)
+
+    strategy.setup(ctx)
+    try:
+        strategy.run(ctx)
+    finally:
+        strategy.teardown(ctx)
+
+    sent = [call.args[0]["m.pos"] for call in driver.send_action.call_args_list]
+    if position_hold:
+        assert sent[:4] == [1.0, 0.75, 0.75, 0.75]  # Request, two holds, first handover target.
+    else:
+        assert sent[:2] == [1.0, 3.0]  # Request and measured position at handover.
+    assert sent[-1] == 0.5
+
+
+@pytest.mark.parametrize("position_hold", [True, False], ids=["held", "measured"])
+def test_dagger_aligns_leader_before_the_first_policy_action(
+    monkeypatch: pytest.MonkeyPatch, position_hold: bool
+) -> None:
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=True, num_episodes=1))
+
+    def on_tick(tick: int) -> None:
+        if tick == 1:
+            strategy._events.request_transition("pause_resume")
+        elif tick == 2:
+            strategy._events.request_transition("correction")
+
+    ctx, dataset = _make_loop_ctx(200, 1, 5, on_tick)
+    driver = ctx.hardware.robot_wrapper
+    driver.action_features = {"m.pos": float}
+    driver.supports_command_hold = False
+    driver.supports_position_hold = position_hold
+    driver.send_action.side_effect = lambda action: {"m.pos": min(action["m.pos"], 0.75)}
+    ctx.hardware.robot_wrapper = ThreadSafeRobot(driver)
+    if position_hold:
+        ctx.hardware.robot_wrapper.configure_hold()
+    leader = ctx.hardware.teleop
+    leader.feedback_features = {"m.pos": float}
+    pose = {"m.pos": -1.0}
+    leader.get_action.side_effect = pose.copy
+    leader.send_feedback.side_effect = pose.update
+    ctx.policy.inference.get_action.side_effect = lambda _: None
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+    monkeypatch.setattr("lerobot.common.control_utils.time.sleep", lambda _: None)
+
+    strategy.run(ctx)
+
+    # The first hold clipped the target. Without a hold, use the measured joint position.
+    expected = 0.75 if position_hold else 2.0
+    assert _recorded_actions(dataset)[0] == expected
+    assert driver.send_action.call_args.args[0] == {"m.pos": expected}
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_dagger_waits_for_leader_alignment_unless_stopped(
+    monkeypatch: pytest.MonkeyPatch, stop: bool
+) -> None:
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=True, num_episodes=1))
+
+    def pause(tick: int) -> None:
+        if tick == 1:
+            strategy._events.request_transition("pause_resume")
+
+    ctx, dataset = _make_loop_ctx(200, 1, 4, pause)
+    robot = ctx.hardware.robot_wrapper
+    robot.supports_hold = False
+    robot.supports_position_interpolation = True
+    leader = ctx.hardware.teleop
+    leader.feedback_features = {"m.pos": float}
+    pose = {"m.pos": -1.0}
+    leader.get_action.side_effect = pose.copy
+
+    def align(target: dict[str, float]) -> None:
+        pose.update(target)
+        if leader.send_feedback.call_count == 2:
+            strategy._events.request_transition("correction")
+            if stop:
+                strategy._events.stop_recording.set()
+
+    def send(action: dict[str, float]) -> dict[str, float]:
+        robot.last_sent_action = action
+        return action
+
+    leader.send_feedback.side_effect = align
+    robot.send_action.side_effect = send
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+    monkeypatch.setattr("lerobot.common.control_utils.time.sleep", lambda _: None)
+    strategy.run(ctx)
+
+    if stop:
+        assert leader.send_feedback.call_count == 2
+        assert _recorded_actions(dataset) == [1.0]
+        leader.disable_torque.assert_not_called()
+    else:
+        assert _recorded_actions(dataset) == [1.0, 1.0]
+        assert [call.args[0]["m.pos"] for call in robot.send_action.call_args_list] == [1.0, 1.0]
+
+
+@pytest.mark.parametrize("record_autonomous", [True, False])
+@pytest.mark.parametrize("cancel", ["stop", "shutdown", "end_correction"])
+@pytest.mark.parametrize("during", ["handover", "teleop_read"])
+def test_dagger_cancels_before_first_correction(
+    monkeypatch: pytest.MonkeyPatch, record_autonomous: bool, cancel: str, during: str
+) -> None:
+    strategy = DAggerStrategy(
+        DAggerStrategyConfig(
+            record_autonomous=record_autonomous, num_episodes=1, smooth_handover=during == "handover"
+        )
+    )
+
+    def on_tick(tick: int) -> None:
+        if tick == 1:
+            strategy._events.request_transition("pause_resume")
+        elif tick == 2:
+            strategy._events.request_transition("correction")
+
+    ctx, dataset = _make_loop_ctx(200, 1, 6, on_tick)
+    robot = ctx.hardware.robot_wrapper
+    robot.supports_hold = False
+    ctx.hardware.teleop.feedback_features = {}
+
+    def cancel_motion() -> None:
+        if cancel == "stop":
+            strategy._events.stop_recording.set()
+        elif cancel == "shutdown":
+            ctx.runtime.shutdown_event.set()
+        else:
+            strategy._events.request_transition("correction")
+
+    def read() -> dict[str, float]:
+        if during == "teleop_read":
+            cancel_motion()
+        return {"m.pos": 0.5}
+
+    def send(action: dict[str, float]) -> dict[str, float]:
+        if during == "handover" and robot.send_action.call_count == 2:
+            cancel_motion()
+        return action
+
+    ctx.hardware.teleop.get_action.side_effect = read
+    robot.send_action.side_effect = send
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+    monkeypatch.setattr("lerobot.common.control_utils.time.sleep", lambda _: None)
+    strategy.run(ctx)
+
+    assert ctx.hardware.teleop.get_action.called
+    assert robot.send_action.call_count == (2 if during == "handover" else 1)
+    assert not any(call.args[0]["intervention"].item() for call in dataset.add_frame.call_args_list)
+    if not record_autonomous:
+        dataset.save_episode.assert_not_called()
+
+
+def test_dagger_rejects_an_invalid_recorded_correction_before_dispatch() -> None:
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=False, num_episodes=1))
+    ctx, dataset = _make_loop_ctx(200, 1, 6)
+    ctx.hardware.teleop.get_action.return_value = {"m.pos": float("nan")}
+
+    with pytest.raises(ValueError, match="m.pos"):
+        strategy._send_correction(ctx, {"m.pos": 1.0}, CycleTimer(200), record=True)
+
+    ctx.hardware.robot_wrapper.send_action.assert_not_called()
+    dataset.add_frame.assert_not_called()
+
+
+@pytest.mark.parametrize("rerecord", [False, True])
+def test_episodic_stops_after_failed_return(rerecord: bool) -> None:
+    strategy = EpisodicStrategy(EpisodicStrategyConfig())
+    strategy._events = {"stop_recording": False, "exit_early": False, "rerecord_episode": False}
+
+    def end_episode(tick: int) -> None:
+        if tick == 1:
+            strategy._events["exit_early"] = True
+            strategy._events["rerecord_episode"] = rerecord
+
+    ctx, dataset = _make_loop_ctx(200, 1, 4, end_episode)
+    ctx.runtime.cfg.dataset = SimpleNamespace(
+        single_task="task", episode_time_s=10.0, reset_time_s=0.0, num_episodes=1 if rerecord else 2
+    )
+    ctx.hardware.teleop = None
+    ctx.hardware.initial_position = {"m.pos": 0.0}
+    driver = ctx.hardware.robot_wrapper
+    driver.action_features = {"m.pos": float}
+    driver.send_action.side_effect = [{"m.pos": 1.0}, TimeoutError("reset failed")]
+    ctx.hardware.robot_wrapper = ThreadSafeRobot(driver)
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+
+    with pytest.raises(RuntimeError, match="failed return"):
+        strategy.run(ctx)
+
+    assert driver.send_action.call_count == 2
+    ctx.policy.inference.get_action.assert_called_once()
+    if rerecord:
+        dataset.clear_episode_buffer.assert_called_once()
+        dataset.save_episode.assert_not_called()
+    else:
+        dataset.save_episode.assert_called_once()
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_episodic_rerecord_returns_once_if_pose_available(
+    monkeypatch: pytest.MonkeyPatch, automatic: bool
+) -> None:
+    strategy = EpisodicStrategy(EpisodicStrategyConfig())
+    strategy._events = {"stop_recording": False, "exit_early": False, "rerecord_episode": False}
+
+    def rerecord(tick: int) -> None:
+        if tick == 1:
+            strategy._events["exit_early"] = True
+            strategy._events["rerecord_episode"] = True
+
+    ctx, dataset = _make_loop_ctx(200, 1, 2, rerecord)
+    ctx.runtime.cfg.dataset = SimpleNamespace(
+        single_task="task", episode_time_s=10.0, reset_time_s=0.0, num_episodes=1
+    )
+    ctx.hardware.teleop = None
+    ctx.hardware.initial_position = {"m.pos": 0.0} if automatic else {}
+    move = MagicMock(return_value=True)
+    monkeypatch.setattr(strategy, "return_to_initial_position", move)
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+
+    strategy.run(ctx)
+
+    assert move.call_count == int(automatic)
+    dataset.clear_episode_buffer.assert_called_once()
+    assert _recorded_actions(dataset) == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("teleop", [False, True])
+def test_episodic_shutdown_during_reset_read_cancels_motion(teleop: bool) -> None:
+    strategy = EpisodicStrategy(EpisodicStrategyConfig(smooth_handover=False))
+    strategy._events = {"stop_recording": False, "exit_early": False, "rerecord_episode": False}
+
+    def end_episode(tick: int) -> None:
+        if tick == 1:
+            strategy._events["exit_early"] = True
+
+    # The second observation, during reset, sets the shutdown event.
+    ctx, dataset = _make_loop_ctx(200, 1, 2, end_episode)
+    ctx.runtime.cfg.dataset = SimpleNamespace(
+        single_task="task", episode_time_s=10.0, reset_time_s=1.0, num_episodes=2
+    )
+    ctx.hardware.initial_position = {"m.pos": 0.0}
+    ctx.hardware.robot_wrapper.hardware_failure = None
+    if teleop:
+        ctx.hardware.teleop.get_action.return_value = {"m.pos": 0.5}
+    else:
+        ctx.hardware.teleop = None
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy.run(ctx)
+
+    ctx.hardware.robot_wrapper.send_action.assert_called_once_with({"m.pos": 1.0})
+    assert _recorded_actions(dataset) == [1.0]
+
+
+def test_episodic_shutdown_skips_handover() -> None:
+    ctx, _ = _make_loop_ctx(200, 1, 1)
+    ctx.runtime.cfg.dataset = SimpleNamespace(
+        single_task="task", episode_time_s=10.0, reset_time_s=0.0, num_episodes=2
+    )
+    _use_remote_teleop(ctx)
+    strategy = EpisodicStrategy(EpisodicStrategyConfig())
+    strategy._events = {"stop_recording": False, "exit_early": False, "rerecord_episode": False}
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy.run(ctx)
+    ctx.hardware.robot_wrapper.send_action.assert_called_once_with({"m.pos": 1.0})
+
+
+def test_dagger_refreshes_a_hold_when_paused_again_before_a_new_action() -> None:
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=True, num_episodes=1))
+
+    def on_tick(n: int) -> None:
+        if n in (1, 2, 3):
+            strategy._events.request_transition("pause_resume")
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=7, on_tick=on_tick)
+    robot = ctx.hardware.robot_wrapper
+    robot.supports_hold = True
+    robot.hardware_failure = None
+    ctx.hardware.teleop.feedback_features = {}
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+    # The policy has no new target when the operator resumes on tick 3.
+    strategy._engine.get_action.side_effect = [torch.tensor([1.0]), None]
+
+    strategy._run_continuous(ctx)
+
+    robot.send_action.assert_called_once_with({"m.pos": 1.0})
+    assert robot.hold.call_count >= 5
+
+
+@pytest.mark.parametrize(
+    ("joint", "other"),
+    [
+        ("arm_elbow.pos", {"x.vel": 0.3, "y.vel": -0.5, "theta.vel": 1.0}),
+        ("kLeftElbow.q", {"remote.ly": 0.5, "remote.button.1": 1.0}),
+    ],
+)
+def test_handover_moves_only_the_arm_from_its_measured_pose(
+    monkeypatch: pytest.MonkeyPatch, joint: str, other: dict[str, float]
+) -> None:
+    monkeypatch.setattr("lerobot.common.control_utils.time.sleep", lambda _: None)
+    robot = MagicMock()
+    current = {joint: 0.25, "kLeftHip.q": 0.6, **other}
+    follower_smooth_move_to(robot, current, {joint: 0.75, **other}, fps=2)
+
+    assert [call.args[0] for call in robot.send_action.call_args_list] == [
+        {joint: value, **dict.fromkeys(other, 0.0)} for value in (0.25, 0.5, 0.75)
+    ]
+
+
 @pytest.mark.parametrize("correction_ticks", [1, 2, 3])
 def test_dagger_records_policy_actions_after_a_correction_of_any_length(correction_ticks):
-    from lerobot.rollout import DAggerStrategyConfig
-    from lerobot.rollout.strategies import DAggerStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
-
     # Returning to AUTONOMOUS resets the interpolator, restarting its cycle.
     # The record phase has to restart with it: an odd-length correction
     # otherwise flips the parity, and every later autonomous frame stores the
@@ -1334,10 +1782,6 @@ def test_dagger_records_policy_actions_after_a_correction_of_any_length(correcti
 
 
 def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
-    from lerobot.rollout import DAggerStrategyConfig
-    from lerobot.rollout.strategies import DAggerStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
-
     strategy = DAggerStrategy(
         DAggerStrategyConfig(record_autonomous=True, num_episodes=1, smooth_handover=False)
     )
@@ -1350,7 +1794,7 @@ def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
         elif n == 3:
             strategy._events.request_transition("correction")
 
-    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8, on_tick=on_tick)
+    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=9, on_tick=on_tick)
     ctx.hardware.teleop.get_action.return_value = {"m.pos": 42.0}
     strategy._engine = ctx.policy.inference
     strategy._interpolator = ActionInterpolator(multiplier=2)
@@ -1365,6 +1809,81 @@ def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
     assert _recorded_actions(dataset) == [1.0, 42.0, 42.0, 42.0]
 
 
+def _use_remote_teleop(ctx: SimpleNamespace) -> None:
+    """Drive *ctx* with a remote whose n-th reading, reported in the n-th observation, commands ``n``."""
+    from tests.mocks.mock_teleop import MockRemoteTeleop
+
+    robot = ctx.hardware.robot_wrapper
+    robot.action_features = {"m.pos": float}
+    read = robot.get_observation.side_effect
+
+    def _get_observation() -> dict[str, float | bytes]:
+        obs = read()
+        return {**obs, "wireless_remote": bytes([int(obs["m.pos"])])}
+
+    robot.get_observation.side_effect = _get_observation
+    ctx.hardware.teleop = MockRemoteTeleop()
+
+
+@pytest.mark.parametrize("record_autonomous", [True, False])
+def test_dagger_correction_uses_the_current_remote_reading(
+    monkeypatch: pytest.MonkeyPatch, record_autonomous: bool
+) -> None:
+    slide = MagicMock()
+    monkeypatch.setattr("lerobot.rollout.strategies.dagger.follower_smooth_move_to", slide)
+    strategy = DAggerStrategy(DAggerStrategyConfig(record_autonomous=record_autonomous, num_episodes=1))
+
+    def on_tick(n: int) -> None:
+        if n == 2:
+            strategy._events.request_transition("pause_resume")
+        elif n == 3:
+            strategy._events.request_transition("correction")
+
+    ctx, dataset = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=8, on_tick=on_tick)
+    _use_remote_teleop(ctx)
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+    strategy._episode_duration_s = 1e9
+
+    strategy.run(ctx)
+
+    # The handover reads observation 4, then the correction records observations 5 to 7. Observation 8 triggers shutdown.
+    slide.assert_called_once()
+    assert slide.call_args.args[2] == {"m.pos": 4.0}
+    frames = [call.args[0] for call in dataset.add_frame.call_args_list]
+    assert [f["action"][0] for f in frames if f["intervention"].item()] == [5.0, 6.0, 7.0]
+
+
+def test_episodic_reset_uses_the_current_remote_reading(monkeypatch: pytest.MonkeyPatch) -> None:
+    from lerobot.rollout import EpisodicStrategyConfig
+    from lerobot.rollout.strategies import EpisodicStrategy
+
+    slide = MagicMock()
+    monkeypatch.setattr("lerobot.rollout.strategies.episodic.follower_smooth_move_to", slide)
+    strategy = EpisodicStrategy(EpisodicStrategyConfig())
+    strategy._events = {"stop_recording": False, "exit_early": False, "rerecord_episode": False}
+
+    # Observation 1 is the first episode, 2 the handover, 3 and 4 the reset, 5 the second episode.
+    def on_tick(n: int) -> None:
+        if n in (1, 4):
+            strategy._events["exit_early"] = True
+
+    ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=5, on_tick=on_tick)
+    _use_remote_teleop(ctx)
+    ctx.runtime.cfg.dataset = SimpleNamespace(
+        single_task="task", episode_time_s=10.0, reset_time_s=10.0, num_episodes=2
+    )
+    strategy._engine = ctx.policy.inference
+    strategy._interpolator = ActionInterpolator(multiplier=1)
+
+    strategy.run(ctx)
+
+    slide.assert_called_once()
+    assert slide.call_args.args[2] == {"m.pos": 2.0}
+    sent = [call.args[0] for call in ctx.hardware.robot_wrapper.send_action.call_args_list]
+    assert sent[1:3] == [{"m.pos": 3.0}, {"m.pos": 4.0}]
+
+
 # ---------------------------------------------------------------------------
 # Cadence summaries through the real strategy loops
 # ---------------------------------------------------------------------------
@@ -1373,7 +1892,6 @@ def test_dagger_correction_frames_keep_the_cycle_cadence_and_are_tagged():
 def test_base_strategy_reports_the_run_summary_when_the_loop_ends(caplog):
     from lerobot.rollout import BaseStrategyConfig
     from lerobot.rollout.strategies import BaseStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     ctx, _ = _make_loop_ctx(fps=200.0, multiplier=2, num_ticks=8)
     strategy = BaseStrategy(BaseStrategyConfig())
@@ -1395,7 +1913,6 @@ def test_base_strategy_reports_the_run_summary_when_the_loop_ends(caplog):
 def test_base_strategy_reports_the_run_summary_even_when_the_loop_raises(caplog):
     from lerobot.rollout import BaseStrategyConfig
     from lerobot.rollout.strategies import BaseStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     # The summary lives in a `finally` precisely so a dying camera, a duration
     # limit and a KeyboardInterrupt all still report what the loop achieved.
@@ -1418,7 +1935,6 @@ def test_base_strategy_reports_the_run_summary_even_when_the_loop_raises(caplog)
 def test_starved_engine_is_counted_through_the_real_dispatch_path(caplog):
     from lerobot.rollout import BaseStrategyConfig
     from lerobot.rollout.strategies import BaseStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     # An async backend with an empty queue yields no action, so the tick commands
     # nothing and records nothing.  The dataset cannot show that gap — frame
@@ -1446,7 +1962,6 @@ def test_base_strategy_starts_the_next_sim_episode_with_fresh_policy_state():
     from lerobot.robots.sim_robot import SimRobot
     from lerobot.rollout import BaseStrategyConfig
     from lerobot.rollout.strategies import BaseStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=4)
     # The sim robot's episode ends at the second action.
@@ -1469,7 +1984,6 @@ def test_base_strategy_starts_the_next_sim_episode_with_fresh_policy_state():
 def test_episodic_run_reports_a_summary_per_episode_and_for_the_run(caplog, clock):
     from lerobot.rollout import EpisodicStrategyConfig
     from lerobot.rollout.strategies import EpisodicStrategy
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     # Episodic owns one timer across the whole session (episodes used to get a
     # fresh one each), so this also covers the `restart()` that keeps a
@@ -1713,7 +2227,6 @@ def test_send_next_action_returns_the_step_with_the_prediction():
     from lerobot.lerobot_types import TransitionKey
     from lerobot.processor import create_transition
     from lerobot.rollout.strategies.core import send_next_action
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     ctx, _ = _make_loop_ctx(fps=30.0, multiplier=2, num_ticks=10)
     engine = ctx.policy.inference
@@ -1831,7 +2344,6 @@ def test_rollout_connects_and_cleans_up_mobile_teleoperator(monkeypatch, with_ar
     from lerobot.configs.dataset import DatasetRecordConfig
     from lerobot.rollout import DAggerStrategyConfig, RolloutConfig
     from lerobot.rollout.context import (
-        _connect_rollout_hardware,
         _disconnect_setup_hardware,
         _prepare_rollout_devices,
         _resolve_robot_processors,
@@ -1872,11 +2384,8 @@ def test_rollout_connects_and_cleans_up_mobile_teleoperator(monkeypatch, with_ar
 
 def test_dagger_correction_holds_joints_where_the_policy_left_them():
     from lerobot.processor import make_default_teleop_action_processor
-    from lerobot.rollout import DAggerStrategyConfig
-    from lerobot.rollout.strategies import DAggerStrategy
     from lerobot.rollout.strategies.dagger import DAggerPhase
     from lerobot.teleoperators.composite import CompositeTeleoperator
-    from lerobot.utils.action_interpolator import ActionInterpolator
 
     ctx, _ = _make_loop_ctx(fps=200.0, multiplier=1, num_ticks=1)
     base = MagicMock(feedback_features={})
@@ -1889,6 +2398,6 @@ def test_dagger_correction_holds_joints_where_the_policy_left_them():
 
     # The policy then moves the joint to 5.0 before the next correction.
     DAggerStrategy(DAggerStrategyConfig(smooth_handover=False))._apply_transition(
-        DAggerPhase.PAUSED, DAggerPhase.CORRECTING, None, ActionInterpolator(multiplier=1), base, ctx, None
+        DAggerPhase.PAUSED, DAggerPhase.CORRECTING, None, ActionInterpolator(multiplier=1), base, ctx
     )
     assert pipeline(({}, {"m.pos": 5.0})) == {"m.pos": 5.0}

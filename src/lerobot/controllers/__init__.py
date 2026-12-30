@@ -27,7 +27,7 @@ from .configs import (
     SonicWholeBodyConfig,
     controller_config_from_legacy_name,
 )
-from .controller import Controller, LowLevelState, require_controlled
+from .controller import Controller, LowLevelState, PreparedStep, StatefulController, require_controlled
 from .factory import make_controller
 
 if TYPE_CHECKING:
@@ -41,7 +41,9 @@ __all__ = [
     "HolosomaLocomotionConfig",
     "LowLevelControl",
     "LowLevelState",
+    "PreparedStep",
     "SonicWholeBodyConfig",
+    "StatefulController",
     "controller_config_from_legacy_name",
     "make_controller",
     "require_controlled",

@@ -18,6 +18,7 @@ from __future__ import annotations
 # Utilities
 ########################################################################################
 import time
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from copy import copy
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
@@ -36,7 +37,7 @@ else:
 if TYPE_CHECKING:
     from lerobot.datasets import LeRobotDataset
     from lerobot.teleoperators import Teleoperator
-from lerobot.lerobot_types import PolicyAction, RobotAction
+from lerobot.lerobot_types import PolicyAction, RobotAction, RobotObservation
 from lerobot.processor import (
     PolicyProcessorPipeline,
     policy_output_to_transition,
@@ -203,8 +204,31 @@ def teleop_supports_feedback(teleop: Teleoperator) -> TypeGuard[ActuatedTeleoper
     )
 
 
+def get_teleop_action(teleop: Teleoperator, observation: RobotObservation) -> RobotAction:
+    """Read the action for this observation, including any wireless remote input.
+
+    The remote arrives through the robot. Keep its original receipt time so that polling a cached
+    observation cannot renew a command. Joint feedback can move an actuated leader.
+    """
+    if (
+        "wireless_remote" in observation
+        and not teleop_supports_feedback(teleop)
+        and "wireless_remote" in teleop.feedback_features
+    ):
+        feedback = {"wireless_remote": observation["wireless_remote"]}
+        if "wireless_remote_received_at" in observation:
+            feedback["wireless_remote_received_at"] = observation["wireless_remote_received_at"]
+        teleop.send_feedback(feedback)
+    return teleop.get_action()
+
+
 def teleop_smooth_move_to(
-    teleop: ActuatedTeleoperator, target_pos: RobotAction, duration_s: float = 2.0, fps: int = 30
+    teleop: ActuatedTeleoperator,
+    target_pos: RobotAction,
+    duration_s: float = 2.0,
+    fps: int = 30,
+    *,
+    cancelled: Callable[[], bool] | None = None,
 ) -> None:
     """Smoothly move an actuated teleop to ``target_pos`` via linear interpolation.
 
@@ -218,11 +242,15 @@ def teleop_smooth_move_to(
     TODO(Maxime): This blocks up to ``duration_s`` seconds; during this time the
     follower robot does not receive new actions, which could be an issue on LeKiwi.
     """
+    if cancelled is not None and cancelled():
+        return
     teleop.enable_torque()
     current = teleop.get_action()
     steps = max(int(duration_s * fps), 1)
 
     for step in range(steps + 1):
+        if cancelled is not None and cancelled():
+            return
         t = step / steps
         interp = {
             k: current[k] * (1 - t) + target_pos[k] * t if k in target_pos else current[k] for k in current
@@ -231,22 +259,36 @@ def teleop_smooth_move_to(
         time.sleep(1 / fps)
 
 
+def neutral_base_action(keys: Iterable[str]) -> dict[str, float]:
+    """Keep the base and joystick at rest while interpolating joint positions."""
+    return dict.fromkeys((key for key in keys if key.endswith(".vel") or key.startswith("remote.")), 0.0)
+
+
 def follower_smooth_move_to(
-    robot, current: dict, target: dict, duration_s: float = 1.0, fps: int = 30
+    robot: Any,
+    current: RobotObservation,
+    target: RobotAction,
+    duration_s: float = 1.0,
+    fps: int = 30,
+    *,
+    cancelled: Callable[[], bool] | None = None,
 ) -> None:
-    """Smoothly move the follower robot from ``current`` to ``target`` action.
+    """Move the follower's commanded joints from their starting positions to the teleop pose.
 
-    Used when the teleop is non-actuated: instead of driving the leader arm to
-    the follower, the follower is brought to the teleop's current pose so the
-    robot meets the operator's hand rather than jumping to it on the first frame.
-
-    Both ``current`` and ``target`` must be in the robot action key space
-    (i.e. the output of ``robot_action_processor``).
+    A mobile robot can accept joint positions and velocity commands together. Keep the base
+    and joystick at rest while the arm moves. Never send observed but uncommanded joints.
     """
+    positions = [key for key in target if key.endswith((".pos", ".q"))]
+    if not positions:
+        return
+    if missing := set(positions) - current.keys():
+        raise ValueError(f"Smooth handover requires starting positions for {sorted(missing)}")
+    neutral = neutral_base_action(target)
     steps = max(int(duration_s * fps), 1)
-
     for step in range(steps + 1):
+        if cancelled is not None and cancelled():
+            return
         t = step / steps
-        interp = {k: current[k] * (1 - t) + target[k] * t if k in target else current[k] for k in current}
-        robot.send_action(interp)
+        interp = {key: current[key] * (1 - t) + target[key] * t for key in positions}
+        robot.send_action({**neutral, **interp})
         time.sleep(1 / fps)

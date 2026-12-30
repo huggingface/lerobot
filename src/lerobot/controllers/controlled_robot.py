@@ -18,7 +18,8 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import cached_property
 from typing import Any, Protocol, runtime_checkable
 
@@ -29,7 +30,7 @@ from lerobot.robots import Robot, RobotConfig
 from lerobot.utils.errors import DeviceNotConnectedError
 
 from ._joint_map import JointMap
-from .controller import Controller, LowLevelState, mark_controlled
+from .controller import Controller, LowLevelState
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,10 @@ class LowLevelControl(Protocol):
         """The joint targets callers can still send while a controller runs (the G1's arms)."""
         ...
 
+    def prepare_direct_action(self, action: RobotAction) -> Callable[[], RobotAction]:
+        """Prepare a direct command without writing it. The returned function publishes it under `control_lock`."""
+        ...
+
     def read_state(self) -> LowLevelState | None:
         """The latest low-level state, decoded into arrays, or None before the first one.
 
@@ -90,8 +95,15 @@ class LowLevelControl(Protocol):
         """Stop actuation after a controller failure, without disconnecting the transport."""
         ...
 
-    def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
-        """Move to `default_positions`, the robot's default pose when None, holding `control_lock`."""
+    def reset(
+        self,
+        control_dt: float | None = None,
+        default_positions: np.ndarray | None = None,
+        *,
+        feedback_timeout_s: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        """Check cancellation and feedback before each homing write under `control_lock`."""
         ...
 
 
@@ -118,18 +130,26 @@ class ControlledRobot(Robot):
 
     - Lost input. A command value not sent again within the controller's `command_timeout_s` is
       dropped, and the controller falls back to its neutral command (zero velocity, SONIC's neutral
-      token): the robot keeps balancing in place. Only controller commands refresh that deadline, a
-      direct joint target never extends a walking command. A step whose command ran out while it was
+      token). Direct joint targets never extend a walking command. A step whose command ran out while it was
       computing is not published.
-    - Lost feedback. A step is neither computed on nor published from a state older than the
-      controller's `feedback_timeout_s`. The session fails: the robot's `stop()` is published, and
-      nothing after it.
-    - Controller failure. An exception in a step, or targets that are nonfinite or incomplete, fail
+    - Late input. If an action expires before dispatch, `send_action` rejects the entire action,
+      including direct targets, and raises `TimeoutError`.
+    - Lost driver. When the driver reports a disconnect, the wrapper discards buffered inputs,
+      queued actions and predictions in flight. Control resumes with neutral input until the caller
+      sends a fresh action.
+    - Lost feedback. Stale motor feedback blocks controller steps, direct targets and homing.
+      The session fails and the wrapper calls `robot.stop()`.
+    - Stuck step. When the feedback a step runs on goes stale before the step returns, a watchdog
+      thread fails the session the same way, without waiting for the step.
+    - Controller failure. An exception during preparation, or nonfinite or incomplete targets, fail
       the session the same way, before any of that step's targets is written.
+    - Direct write or reset failure. The wrapper requests a stop and propagates the error.
+      A reset that times out waiting for a step raises `RuntimeError` from `TimeoutError`.
     - Invalid input. `send_action` rejects unknown keys and values that are not finite numbers, as a
       whole: the last valid command and its deadline stay as they were.
 
-    A failed session stays failed: every call raises the original error until `disconnect()`.
+    After a session failure, commands and observations raise `RuntimeError` with the original error
+    as the cause until `disconnect()`.
 
     The wrapper holds no robot state of its own: name, id, calibration and any attribute this class does
     not define (cameras, embodiment, ...) resolve to the robot's, so calibrating through the wrapper is
@@ -142,6 +162,7 @@ class ControlledRobot(Robot):
             The controller driving it.
         step_timeout_s (`float`, *optional*, defaults to 2.0):
             How long `disconnect()` and `reset()` wait for a controller step in flight to return.
+            `reset()` waits no longer than the step's feedback stays valid.
         clock (`Callable[[], float]`, *optional*, defaults to `time.monotonic`):
             The clock commands and feedback are aged with. It must be the one the robot stamps
             `LowLevelState.received_at` with.
@@ -158,15 +179,15 @@ class ControlledRobot(Robot):
     ) -> None:
         if not isinstance(robot, LowLevelControl):
             raise TypeError(f"{robot.name} does not expose the low-level control a controller needs")
-        if not (controller.command_timeout_s > 0 and controller.feedback_timeout_s > 0):
-            raise ValueError("Controller command_timeout_s and feedback_timeout_s must be positive")
+        timeouts = (controller.command_timeout_s, controller.feedback_timeout_s, step_timeout_s)
+        if not all(math.isfinite(value) and value > 0 for value in timeouts):
+            raise ValueError("Controller command, feedback and step timeouts must be positive and finite")
         self._joints = JointMap(robot.state_joint_names, robot.writable_joint_names, controller)
         # Robot.__init__ is deliberately not called: it would give the wrapper its own calibration
         # state, drifting from the robot's once calibrate() runs. __getattr__ delegates instead.
         self.robot = robot
         self.controller = controller
         self.config = robot.config
-        mark_controlled(robot)
         commands = dict(controller.action_features)
         # The controller owns its targets, so a joint it drives is never open to direct commands.
         direct = (
@@ -184,24 +205,32 @@ class ControlledRobot(Robot):
         self._direct_keys = frozenset(direct)
         # The one set of keys that both action_features advertises and send_action dispatches on.
         self._action_features: dict[str, type] = {**direct, **commands}
-        # The last value of each command key in this session, and the time past which it is dropped.
+        # The last value of each command key in this session, and the time at which it is dropped.
         # The thread reads a snapshot of the values still in force every tick.
         self._command: dict[str, float] = {}
         self._command_expiry: dict[str, float] = {}
         self._clock = clock
+        self._last_feedback_at = 0.0
         # What the controller reports as its state (SONIC's token), as of the last published step.
         self._controller_state: dict[str, float] = controller.observation_state()
-        # Counts the times the joints changed hands (connect, reset, failure, disconnect). A step
-        # computed under an older count is dropped instead of published.
+        # Steps and actions are valid only in the generation in which they started.
         self._generation = 0
+        self._resetting = False
         # True from connect() to disconnect(): commands are only accepted in between.
         self._session_open = False
-        self._controller_error: Exception | None = None
+        self._controller_error: BaseException | None = None
         self._step_timeout_s = step_timeout_s
         # Held while the controller computes, so reset() can wait for a step in flight.
         self._stepping = threading.Lock()
+        # Keep calls in order while a direct target is prepared outside the motor write lock.
+        self._sending = threading.Lock()
+        # A deadline exists only while a step is using the sample, never during homing.
+        self._inference_deadline: float | None = None
+        self._lifecycle = threading.Lock()
+        self._connecting_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._watchdog: threading.Thread | None = None
 
     def __str__(self) -> str:
         return f"{self.robot} with {type(self.controller).__name__}"
@@ -225,6 +254,13 @@ class ControlledRobot(Robot):
         out. It requires every action feature to be a `.pos` key (SONIC's token).
         """
         return self.controller.supports_position_hold
+
+    @property
+    def supports_position_interpolation(self) -> bool:  # type: ignore[override]
+        """Only direct joints may participate in a position ramp."""
+        return self.robot.supports_position_interpolation and not any(
+            key.endswith((".pos", ".q")) for key in self._command_keys
+        )
 
     @property
     def supports_command_hold(self) -> bool:  # type: ignore[override]
@@ -268,8 +304,10 @@ class ControlledRobot(Robot):
 
         It stays True after a controller failure: the robot is still connected and has to be
         disconnected. The failure shows in every other call, `connect()` included.
+
+        Observing a driver loss here revokes the commands and predictions that predate it.
         """
-        return self._session_open and self.robot.is_connected
+        return self._session_open and self._driver_ready()
 
     @property
     def is_calibrated(self) -> bool:
@@ -293,34 +331,48 @@ class ControlledRobot(Robot):
         Every session starts from the controller's neutral command and an empty history: nothing sent
         before this call, in this session or an earlier one, is replayed.
 
-        Connecting a robot whose controller is already running does nothing. When anything fails on
-        the way, the robot is disconnected again before the error propagates, so a failed call
-        leaves nothing acquired.
+        A second call does nothing while the driver is connected. If startup fails, the wrapper
+        disconnects the robot before the error propagates.
 
         Raises:
-            RuntimeError: When the controller of this session has failed, which only `disconnect()`
-                clears, or when the thread of the previous session is still inside a step.
+            RuntimeError: If the driver is unavailable, the controller has failed or the previous
+                session's thread is still inside a step.
         """
+        if not self._lifecycle.acquire(blocking=False):
+            raise RuntimeError("Controller is already connecting or disconnecting")
+        try:
+            self._connect(calibrate)
+        finally:
+            self._lifecycle.release()
+
+    def _connect(self, calibrate: bool) -> None:
+        # The lifecycle lock serializes sessions. Let stop() cancel even the wait for the driver.
+        if not self._session_open:
+            self._stop = threading.Event()
         with self.robot.control_lock:
-            self._raise_if_failed()
             if self._session_open:
+                self._require_session()
                 return
-        if self._thread is not None:
-            if self._thread.is_alive():
+            if self.robot._controller_owner is not None:
+                raise RuntimeError("A controller already owns this driver")
+            if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError(
                     f"The controller thread of the previous session of {self} is still inside a step. "
                     "Nothing it computes is published, but a new session cannot start before it returns."
                 )
+            if self._stop.is_set():
+                raise RuntimeError("Controller stopped during connection")
             self._thread = None
+            self.robot._controller_owner = self
         try:
             self._start_session(calibrate)
-        except Exception as connect_error:
+        except BaseException as connect_error:
             connect_error.add_note(f"while connecting {self}")
             try:
-                self.disconnect()
-            except Exception as disconnect_error:
+                self._disconnect()
+            except BaseException as disconnect_error:
                 disconnect_error.add_note(f"while rolling back the connection of {self}")
-                raise ExceptionGroup(
+                raise BaseExceptionGroup(
                     f"Failed to connect {self} and to fully roll back", [connect_error, disconnect_error]
                 ) from None
             raise
@@ -330,18 +382,30 @@ class ControlledRobot(Robot):
         home = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
         if kp is not None and kd is not None:
             self.robot.set_gains(kp, kd)
-        self.robot.connect(calibrate)
+        self._connecting_thread = threading.current_thread()
+        try:
+            self.robot.connect(calibrate)
+        finally:
+            self._connecting_thread = None
         with self.robot.control_lock:
+            if self._stop.is_set():
+                raise RuntimeError("Controller stopped during connection")
+            self._require_driver()
             if home is not None:
-                self.robot.reset(default_positions=home)
-            self._clear_command()
-            self.controller.reset()
-            self._controller_state = self.controller.observation_state()
+                self._require_feedback()
+                self.robot.reset(
+                    default_positions=home,
+                    feedback_timeout_s=self.controller.feedback_timeout_s,
+                    stop_event=self._stop,
+                )
+            self._reset_controller()
             self._controller_error = None
             self._generation += 1
             self._session_open = True
-        # One event per session: a thread outliving its session can never be woken into the next one.
-        self._stop = threading.Event()
+        self._watchdog = threading.Thread(
+            target=self._watch_inference, args=(self._stop,), name=f"{self.name}-watchdog", daemon=True
+        )
+        self._watchdog.start()
         self._thread = threading.Thread(
             target=self._loop, args=(self._stop,), name=f"{self.name}-controller", daemon=True
         )
@@ -352,14 +416,24 @@ class ControlledRobot(Robot):
         if self._controller_error is not None:
             raise RuntimeError("Controller stopped; disconnect before restarting") from self._controller_error
 
+    def _reset_controller(self) -> None:
+        self._clear_command()
+        self.controller.reset()
+        self._controller_state = dict(self.controller.observation_state())
+        # Allow one feedback interval for the first sample after homing.
+        self._last_feedback_at = self._clock()
+
     def _clear_command(self) -> None:
         self._command.clear()
         self._command_expiry.clear()
 
     def _command_in_force(self) -> tuple[dict[str, float], float]:
         """The command values not yet timed out, and when the first of them will. Call with `control_lock` held."""
+        # A direct action can be in preparation even while the balance command is neutral.
+        if self._command or self._sending.locked():
+            self._cameras_ready()
         now = self._clock()
-        if expired := [key for key, expiry in self._command_expiry.items() if now > expiry]:
+        if expired := [key for key, expiry in self._command_expiry.items() if now >= expiry]:
             for key in expired:
                 del self._command[key], self._command_expiry[key]
             logger.warning(
@@ -369,30 +443,109 @@ class ControlledRobot(Robot):
             )
         return dict(self._command), min(self._command_expiry.values(), default=math.inf)
 
-    def _check_feedback(self, state: LowLevelState) -> None:
-        age = self._clock() - state.received_at
-        if age > self.controller.feedback_timeout_s:
+    def _check_feedback(self, received_at: float) -> None:
+        now = self._clock()
+        if not math.isfinite(received_at) or received_at > now:
+            raise TimeoutError(f"Invalid motor feedback timestamp: {received_at}")
+        if now >= received_at + self.controller.feedback_timeout_s:
+            age = now - received_at
             raise TimeoutError(
                 f"Robot feedback is {age:.3f} s old, past the {self.controller.feedback_timeout_s} s "
                 f"{type(self.controller).__name__} tolerates"
             )
 
+    def _driver_ready(self) -> bool:
+        """Invalidate pending work on any observed loss, even between ticks."""
+        generation = self._generation
+        if self.robot.is_connected:
+            return True
+        with self.robot.control_lock:
+            # A status check may have waited for a reset or reconnect. Preserve newer commands.
+            if generation == self._generation:
+                self._clear_command()
+                self._generation += 1
+        return False
+
+    def _require_driver(self) -> None:
+        if not self._driver_ready():
+            raise RuntimeError("Robot driver is not ready. Retry after it reconnects.")
+
     def _require_session(self) -> None:
-        """Raise unless the controller is running. Call with `control_lock` held."""
+        """Raise unless the controller is running on a connected driver. Requires `control_lock`."""
         self._raise_if_failed()
         if not self._session_open:
             raise DeviceNotConnectedError(f"{self} is not connected")
+        if self._stop.is_set():
+            raise RuntimeError("Controller stopped by caller")
+        self._require_driver()
 
-    def _fail(self, error: Exception) -> None:
-        """Latch `error` and stop the robot. Call with `control_lock` held."""
-        # Latch and invalidate before stopping, so the fault is recorded even if the stop fails.
+    def _require_feedback(self) -> None:
+        """Check feedback before direct writes and homing, which bypass the controller loop."""
+        with self._stop_on_failure():
+            state = self.robot.read_state()
+            if state is not None:
+                self._check_feedback(state.received_at)
+        self._require_driver()
+        if state is None:
+            raise RuntimeError("Waiting for the first motor state. Retry when feedback is available.")
+
+    def stop(self) -> None:
+        """Stop the driver and revoke pending writes until disconnect and reconnect."""
+        # Homing owns the writer lock. Wake it before waiting to publish the stop.
+        stop = self._stop
+        stop.set()
+        with self.robot.control_lock:
+            if stop is not self._stop or not self._session_open:
+                return
+            if self._controller_error is None:
+                self._latch_failure(RuntimeError("Controller stopped by caller"))
+            # Propagate a failed stop so the caller can retry it.
+            self.robot.stop()
+
+    def _latch_failure(self, error: BaseException) -> None:
+        """Revoke write authority before attempting the stop. Requires `control_lock`."""
         self._controller_error = error
         self._generation += 1
         self._stop.set()
+
+    def _fail(self, error: BaseException) -> None:
+        """Keep the original failure even if the automatic stop also fails."""
+        self._latch_failure(error)
         try:
             self.robot.stop()
         except Exception:
             logger.exception("Failed to stop the robot after controller failure")
+
+    @contextmanager
+    def _stop_on_failure(self, generation: int | None = None) -> Iterator[None]:
+        """Fail only the session that started this operation, including slow command preparation."""
+        if generation is None:
+            generation = self._generation
+        try:
+            yield
+        except BaseException as exc:
+            with self.robot.control_lock:
+                if self._session_open and self._controller_error is None and generation == self._generation:
+                    self._fail(exc)
+            raise
+
+    def _watch_inference(self, stop: threading.Event) -> None:
+        """Fail the session when a step outlives its feedback. Never waits for the step itself."""
+        interval = min(self.controller.control_dt, self.controller.feedback_timeout_s)
+        while not stop.is_set():
+            with self.robot.control_lock:
+                # A disconnect or a failure can end this session while we wait for the lock.
+                if stop.is_set():
+                    return
+                deadline = self._inference_deadline
+                now = self._clock()
+                if deadline is not None and now >= deadline:
+                    error = TimeoutError("Controller inference outlived its motor feedback")
+                    self._fail(error)
+                    logger.error("%s", error)
+                    return
+            # A new sample can arrive partially aged, including the first one after homing.
+            stop.wait(interval if deadline is None else min(interval, deadline - now))
 
     def _loop(self, stop: threading.Event) -> None:
         control_dt = self.controller.control_dt
@@ -425,30 +578,54 @@ class ControlledRobot(Robot):
         with self.robot.control_lock:
             if self._controller_error is not None or not self._session_open:
                 return False
-            generation = self._generation
+            if not self._driver_ready():
+                # A disconnected driver cannot refresh the feedback deadline.
+                self._check_feedback(self._last_feedback_at)
+                return False
             command, expires_at = self._command_in_force()
+            generation = self._generation
         with self._stepping:
-            if generation != self._generation:
-                # reset() got in first: the controller it just cleared must not see the old command.
+            if self._resetting or generation != self._generation:
+                # Reset started or finished while this step was waiting.
                 return False
-            state = self.robot.read_state()
-            if state is None:
-                return False
-            self._check_feedback(state)
-            targets = self._joints.targets(self.controller.run_step(command, self._joints.state(state)))
-            controller_state = self.controller.observation_state()
+            # A stalled read must not extend the lifetime of the last motor sample.
+            self._inference_deadline = self._last_feedback_at + self.controller.feedback_timeout_s
+            try:
+                state = self.robot.read_state()
+                if state is None:
+                    self._check_feedback(self._last_feedback_at)
+                    return False
+                self._check_feedback(state.received_at)
+                self._last_feedback_at = state.received_at
+                self._inference_deadline = state.received_at + self.controller.feedback_timeout_s
+                step = self.controller.prepare_step(command, self._joints.state(state))
+                targets = self._joints.targets(step.targets)
+                observation = step.observation
+                if observation is None:
+                    observation = self.controller.observation_state()
+                observation = dict(observation)
+            finally:
+                self._inference_deadline = None
         with self.robot.control_lock:
-            # The step ran without the lock. If the joints changed hands meanwhile (reset, failure,
-            # disconnect), its targets belong to a session that no longer drives them.
-            if generation != self._generation:
+            # The session or the driver's connection may have changed during inference.
+            if generation != self._generation or self._stop.is_set() or not self._driver_ready():
                 return False
-            # Time passed as well. Both ages are checked again here, so they hold however long the
-            # step took: a stalled controller cannot publish on an expired command or a stale state.
-            if self._clock() > expires_at:
+            # Stale feedback fails the session even when the command has also expired.
+            self._check_feedback(state.received_at)
+            if self._clock() >= expires_at or (command and not self._cameras_ready()):
                 return False
-            self._check_feedback(state)
             self.robot.write_joint_targets(targets, kp=kp, kd=kd)
-            self._controller_state = controller_state
+            self._controller_state = observation
+            # Reserve the controller before releasing the writer. Reset waits for history,
+            # but a stop must still be able to take the motor lock during the update.
+            self._inference_deadline = state.received_at + self.controller.feedback_timeout_s
+            self._stepping.acquire()
+        try:
+            step.accept()
+            self._check_feedback(state.received_at)
+        finally:
+            self._inference_deadline = None
+            self._stepping.release()
         return True
 
     def get_observation(self) -> RobotObservation:
@@ -457,11 +634,19 @@ class ControlledRobot(Robot):
         A controller with `observation_features` replaces the robot's proprioception, so exactly the
         keys of this robot's `observation_features` are returned. The state is the one of the last
         published step (the neutral one after a connect or a reset). Empty until the robot has one.
+
+        Raises:
+            DeviceNotConnectedError: Outside a session.
+            RuntimeError: If the session has failed or the driver is unavailable.
         """
-        self._raise_if_failed()
+        with self.robot.control_lock:
+            self._require_session()
+            generation = self._generation
         obs = self.robot.get_observation()
         with self.robot.control_lock:
-            self._raise_if_failed()
+            self._require_session()
+            if generation != self._generation:
+                raise RuntimeError("Robot session changed during observation. Read a fresh observation.")
             controller_state = dict(self._controller_state)
         if not obs or self.controller.observation_features is None:
             return obs
@@ -508,71 +693,164 @@ class ControlledRobot(Robot):
         of a key the action leaves out. Values must be finite numbers, `None` standing for "no reading".
         Without direct joints nothing is written, which would only repeat the thread's last targets.
 
-        Each command value stays in force for the controller's `command_timeout_s`, counted from here.
-        Direct joint targets do not refresh it.
+        Each command value expires `command_timeout_s` after the call begins. Waiting for the control
+        lock counts toward this timeout. Direct joint targets do not extend it.
 
         Returns:
             The command as accepted, with the direct targets as the robot applied them.
+
+        Raises:
+            DeviceNotConnectedError: If the robot is disconnected.
+            RuntimeError: If the session has failed, the driver or its first sample is unavailable,
+                a reset is in progress, or the action was invalidated while waiting for the lock.
+            TimeoutError: If the action expires before dispatch or motor feedback is stale.
+                Only stale feedback fails the session.
         """
-        with self.robot.control_lock:
-            self._require_session()
+        # Read the generation first so a reset that finishes before the flag check is still detected.
+        generation = self._generation
+        expiry = self._clock() + self.controller.command_timeout_s
+        if self._resetting:
+            self._raise_if_failed()
+            raise RuntimeError("Reset in progress. Send a new action after reset() returns.")
+        if not self._sending.acquire(timeout=min(self.controller.command_timeout_s, threading.TIMEOUT_MAX)):
+            raise TimeoutError("Action expired while waiting for a previous action. Send a new action.")
+        try:
+            # Converting device scalars can block. Validate before taking the motor lock.
             command, direct = self._split(action)
-            accepted = self.robot.send_action(direct) if direct else {}
-            self._command.update(command)
-            expiry = self._clock() + self.controller.command_timeout_s
-            self._command_expiry.update(dict.fromkeys(command, expiry))
-            return {**command, **accepted}
+            with self.robot.control_lock:
+                self._check_action_window(generation, expiry)
+                if not direct:
+                    self._buffer_command(command, expiry)
+                    return command
+
+            # A stop or a reset must still be able to take the lock during gravity compensation.
+            with self._stop_on_failure(generation):
+                write = self.robot.prepare_direct_action(direct)
+
+            with self.robot.control_lock:
+                self._check_action_window(generation, expiry, direct=True)
+                with self._stop_on_failure():
+                    accepted = write()
+                    self._buffer_command(command, expiry)
+                return {**command, **accepted}
+        finally:
+            self._sending.release()
+
+    def _buffer_command(self, command: RobotAction, expiry: float) -> None:
+        self._command.update(command)
+        self._command_expiry.update(dict.fromkeys(command, expiry))
+
+    def _cameras_ready(self) -> bool:
+        """Revoke task commands on loss of required vision. IMU balance can continue."""
+        for camera in getattr(self.robot, "cameras", {}).values():
+            if not camera.is_connected or not getattr(camera, "has_fresh_frame", True):
+                self._clear_command()
+                self._generation += 1
+                return False
+        return True
+
+    def _check_action_window(self, generation: int, expiry: float, *, direct: bool = False) -> None:
+        """Check authority before preparation and publication. Requires `control_lock`."""
+        self._require_session()
+        if generation != self._generation:
+            raise RuntimeError(
+                "Robot was reset or reconnected, or its driver became unavailable. Send a new action."
+            )
+        if not self._cameras_ready():
+            raise RuntimeError("A configured camera has no fresh frame. Retry with a fresh observation.")
+        if direct:
+            self._require_feedback()
+        if self._clock() >= expiry:
+            raise TimeoutError("Action expired before it could be sent. Send a new action.")
 
     def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
         """Move to the controller's home pose (or `default_positions`), then start over from its neutral command.
 
-        A step in flight is invalidated, then waited for, before anything moves: the controller is
-        never cleared while it computes, and what it computed before the reset is not published after
-        it. The last command and the controller's history are both dropped, so the next tick runs the
-        neutral command.
+        Wait for any step in progress and discard its result before moving to the home pose.
+        Clear the last command and controller history so the next step uses the neutral command.
+        Actions submitted during the reset are rejected.
 
         Raises:
-            RuntimeError: When the step in flight does not return within `step_timeout_s`. The robot is
-                stopped and the session failed, as for any controller failure.
+            RuntimeError: If the driver is unavailable, or the current step exceeds `step_timeout_s` or
+                outlives its feedback. A step timeout stops the robot and fails the session.
+            TimeoutError: If motor feedback is stale. The session fails.
         """
         if default_positions is None:
             default_positions = self._joints.robot_parameter(self.controller.default_angles, "default_angles")
         with self.robot.control_lock:
             self._require_session()
-            self._generation += 1
-            if not self._stepping.acquire(timeout=self._step_timeout_s):
-                self._fail(TimeoutError(f"Controller step still running after {self._step_timeout_s} s"))
-                self._raise_if_failed()
+            acquired = False
             try:
-                self.robot.reset(control_dt=control_dt, default_positions=default_positions)
-                self._clear_command()
-                self.controller.reset()
-                self._controller_state = self.controller.observation_state()
+                self._resetting = True
+                with self._stop_on_failure():
+                    # Holding control_lock keeps the watchdog out, so apply its deadline here.
+                    deadline = self._inference_deadline
+                    time_left = (
+                        self.controller.feedback_timeout_s if deadline is None else deadline - self._clock()
+                    )
+                    timeout_s = min(self._step_timeout_s, max(0.0, time_left))
+                    acquired = self._stepping.acquire(timeout=timeout_s)
+                    if not acquired:
+                        message = f"Controller step still running after {timeout_s:.3f} s"
+                        self._fail(TimeoutError(message))
+                        self._raise_if_failed()
+                # A loss during the wait is recoverable because homing has not started.
+                self._require_driver()
+                self._require_feedback()
+                with self._stop_on_failure():
+                    self.robot.reset(
+                        control_dt=control_dt,
+                        default_positions=default_positions,
+                        feedback_timeout_s=self.controller.feedback_timeout_s,
+                        stop_event=self._stop,
+                    )
+                    self._reset_controller()
             finally:
-                self._stepping.release()
+                # Invalidate queued steps and actions before releasing either lock.
+                self._generation += 1
+                self._resetting = False
+                if acquired:
+                    self._stepping.release()
 
     def disconnect(self) -> None:
-        """End the session, stop the controller thread, then disconnect the robot.
+        """End the session, disconnect the robot, then wait for the controller thread.
 
         The session ends first, under the lock that authorizes writes: from then on neither a step in
-        flight nor a queued `send_action` can reach the motors, so the robot's own shutdown command is
-        the last one published. The thread is then given `step_timeout_s` to return.
+        flight nor a queued `send_action` can reach the motors, so the driver can request a stop
+        without waiting for the step, which may be stuck. The thread is then
+        given `step_timeout_s` to return.
 
         Raises:
             TimeoutError: When the thread is still inside a step after the robot is disconnected. The
                 thread is kept, and `connect()` refuses to start a new session until it returns.
         """
+        self._stop.set()
+        with self._lifecycle:
+            self._disconnect()
+
+    def _disconnect(self) -> None:
         with self.robot.control_lock:
+            if self.robot._controller_owner is not self:
+                return
             self._session_open = False
             self._generation += 1
             self._controller_error = None
-        self._stop.set()
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout=self._step_timeout_s)
-            if not thread.is_alive():
+            # Set under the lock, so the watchdog cannot fail a session that has ended.
+            self._stop.set()
+        try:
+            self.robot.disconnect()
+            with self.robot.control_lock:
+                self.robot._controller_owner = None
+        finally:
+            watchdog = self._watchdog
+            if watchdog is not None and watchdog.is_alive():
+                watchdog.join(timeout=self._step_timeout_s)
+            self._watchdog = None
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=self._step_timeout_s)
+            if thread is not None and not thread.is_alive():
                 self._thread = None
-        self.robot.disconnect()
         if self._thread is not None:
             raise TimeoutError(
                 f"The controller thread of {self} did not stop within {self._step_timeout_s} s. "

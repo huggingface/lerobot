@@ -35,6 +35,7 @@ import time
 
 from lerobot.common.control_utils import (
     follower_smooth_move_to,
+    get_teleop_action,
     teleop_smooth_move_to,
     teleop_supports_feedback,
 )
@@ -68,7 +69,8 @@ class EpisodicStrategy(RolloutStrategy):
     to the robot).  A reset phase of ``dataset.reset_time_s``
     follows every episode (except the last) so the operator can manually
     reset the environment.  During the reset phase, an optional teleoperator
-    drives the robot; if none is present the robot returns to its initial joint positions captured at startup.
+    drives the robot. Without a teleoperator, the robot can return to its initial
+    position when one was captured at startup. A failed return ends the run.
 
     The policy state (hidden state, RTC queue, interpolator) is reset at
     the start of each recording episode.
@@ -112,6 +114,10 @@ class EpisodicStrategy(RolloutStrategy):
         events = self._events
         if events is None:
             raise RuntimeError(f"{type(self).__name__}: keyboard events not attached; call setup() first")
+
+        def stopping() -> bool:
+            return events["stop_recording"] or ctx.runtime.shutdown_event.is_set()
+
         cfg = ctx.runtime.cfg
         dataset_cfg = self._require_dataset_cfg(cfg)
         robot = ctx.hardware.robot_wrapper
@@ -138,10 +144,7 @@ class EpisodicStrategy(RolloutStrategy):
         with VideoEncodingManager(dataset):
             try:
                 recorded_episodes = 0
-                while recorded_episodes < num_episodes and not events["stop_recording"]:
-                    if ctx.runtime.shutdown_event.is_set():
-                        break
-
+                while recorded_episodes < num_episodes and not stopping():
                     self._start_episode(robot, timer)
 
                     log_say(f"Recording episode {dataset.num_episodes}", play_sounds)
@@ -156,7 +159,7 @@ class EpisodicStrategy(RolloutStrategy):
                     )
 
                     # Reset phase, skip after the last episode (but run when re-recording)
-                    if not events["stop_recording"] and (
+                    if not stopping() and (
                         recorded_episodes < num_episodes - 1 or events["rerecord_episode"]
                     ):
                         log_say("Reset the environment", play_sounds)
@@ -172,7 +175,7 @@ class EpisodicStrategy(RolloutStrategy):
                             # Disabled entirely with --strategy.smooth_handover=false (useful for
                             # clutch-style teleops that re-reference at the current robot pose on
                             # engage).
-                            if self.config.smooth_handover:
+                            if self.config.smooth_handover and robot.supports_position_interpolation:
                                 obs = robot.get_observation()
                                 current_pos = {k: v for k, v in obs.items() if k.endswith(".pos")}
                                 if (
@@ -180,18 +183,27 @@ class EpisodicStrategy(RolloutStrategy):
                                     and self.config.smooth_leader_to_follower_handover
                                 ):
                                     logger.info("Smooth handover: moving leader arm to follower position")
-                                    teleop_smooth_move_to(teleop, current_pos, duration_s=2)
+                                    teleop_smooth_move_to(
+                                        teleop, current_pos, duration_s=2, cancelled=stopping
+                                    )
                                     teleop.disable_torque()
-                                else:
+                                elif any(key.endswith((".pos", ".q")) for key in robot.action_features):
                                     logger.info("Smooth handover: sliding follower to teleop position")
-                                    teleop_action = teleop.get_action()
+                                    teleop_action = get_teleop_action(teleop, obs)
                                     processed = ctx.processors.teleop_action_processor((teleop_action, obs))
                                     target = ctx.processors.robot_action_processor((processed, obs))
-                                    follower_smooth_move_to(robot, current_pos, target, duration_s=1)
+                                    follower_smooth_move_to(
+                                        robot, obs, target, duration_s=1, cancelled=stopping
+                                    )
 
-                        elif self.config.reset_to_initial_position:
-                            # No teleop: return the robot to its startup position.
-                            self.return_to_initial_position(hw=ctx.hardware, duration_s=1)
+                        elif self.config.reset_to_initial_position and ctx.hardware.initial_position:
+                            returned = self.return_to_initial_position(
+                                ctx.hardware, duration_s=1, cancelled=stopping
+                            )
+                            if not returned and not stopping():
+                                raise RuntimeError(
+                                    "Cannot start another episode after a failed return to the initial position"
+                                )
 
                         self._reset_loop(
                             ctx=ctx,
@@ -212,23 +224,21 @@ class EpisodicStrategy(RolloutStrategy):
                         dataset.clear_episode_buffer()
                         timer.log_episode_summary("discarded episode")
 
-                        # returns to its initial joint positions captured at startup
-                        if not teleop and self.config.reset_to_initial_position:
-                            self.return_to_initial_position(hw=ctx.hardware, duration_s=1)
-
                         continue
 
                     dataset.save_episode()
                     recorded_episodes += 1
                     timer.log_episode_summary(f"episode {dataset.num_episodes}")
             finally:
-                # Save any frames buffered in the current episode so an unexpected
-                # exception or KeyboardInterrupt does not silently drop recorded data.
-                # suppress: save_episode raises if the buffer is empty (nothing to lose).
-                logger.info("Episodic control loop ended — saving any in-progress episode")
+                logger.info("Episodic control loop ended")
                 timer.log_run_summary()
-                with contextlib.suppress(Exception):
-                    dataset.save_episode()
+                # A failed reset must not save an episode the operator chose to discard.
+                if events["rerecord_episode"]:
+                    dataset.clear_episode_buffer()
+                else:
+                    # Preserve buffered frames on interruption. An empty buffer raises.
+                    with contextlib.suppress(Exception):
+                        dataset.save_episode()
 
     def _policy_loop(
         self,
@@ -257,7 +267,7 @@ class EpisodicStrategy(RolloutStrategy):
                 events["exit_early"] = False
                 break
 
-            if ctx.runtime.shutdown_event.is_set():
+            if events["stop_recording"] or ctx.runtime.shutdown_event.is_set():
                 break
 
             with timer.section("observe"):
@@ -319,15 +329,17 @@ class EpisodicStrategy(RolloutStrategy):
                 events["exit_early"] = False
                 break
 
-            if ctx.runtime.shutdown_event.is_set():
+            if events["stop_recording"] or ctx.runtime.shutdown_event.is_set():
                 break
 
             obs = robot.get_observation()
 
             if teleop is not None:
-                act = teleop.get_action()
+                act = get_teleop_action(teleop, obs)
                 act_teleop = processors.teleop_action_processor((act, obs))
                 robot_action = processors.robot_action_processor((act_teleop, obs))
+                if events["stop_recording"] or ctx.runtime.shutdown_event.is_set():
+                    break
                 robot.send_action(robot_action)
 
                 if display_data:

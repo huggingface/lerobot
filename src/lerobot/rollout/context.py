@@ -32,12 +32,14 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from lerobot.configs import FeatureType, PreTrainedConfig
-from lerobot.datasets import (
-    LeRobotDataset,
-    aggregate_pipeline_dataset_features,
-    create_initial_features,
+from lerobot.common.robot_features import (
+    aggregate_recording_features,
+    controlled_action_layouts,
+    processed_action_names,
+    resolve_action_layout,
 )
+from lerobot.configs import FeatureType, PreTrainedConfig
+from lerobot.datasets import LeRobotDataset, validate_features_presence
 from lerobot.envs import make_env_pre_post_processors, validate_checkpoint
 from lerobot.inference import (
     FeatureSpec,
@@ -70,8 +72,8 @@ from lerobot.remote_inference import RemoteClient, RemoteInferenceEngine
 from lerobot.robots import Robot, check_control_rate, make_robot_from_config
 from lerobot.robots.sim_robot import SimRobot
 from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
-from lerobot.utils.constants import OBS_STATE
-from lerobot.utils.feature_utils import combine_feature_dicts, hw_to_dataset_features
+from lerobot.utils.constants import ACTION, DEFAULT_FEATURES, OBS_STATE
+from lerobot.utils.feature_utils import hw_to_dataset_features
 from lerobot.utils.import_utils import _peft_available, require_package
 
 from .configs import RolloutConfig
@@ -391,7 +393,13 @@ def _connect_rollout_hardware(wrapper: ThreadSafeRobot, teleop: Teleoperator | N
         robot.connect()
         logger.info("Robot connected: %s", robot.name)
         initial_obs = wrapper.get_observation()
-        initial_position = {key: value for key, value in initial_obs.items() if key.endswith(".pos")}
+        initial_position = {}
+        if wrapper.supports_position_interpolation:
+            initial_position = {
+                key: value
+                for key, value in initial_obs.items()
+                if key.endswith(".pos") and key in wrapper.action_features
+            }
         logger.info("Captured initial robot position (%d keys)", len(initial_position))
         if teleop is not None:
             logger.info("Connecting teleoperator (%s)...", teleop.name)
@@ -403,26 +411,44 @@ def _connect_rollout_hardware(wrapper: ThreadSafeRobot, teleop: Teleoperator | N
         raise
 
 
-def _aggregate_rollout_features(
-    processors: ProcessorContext,
-    action: dict[str, type | tuple],
-    observation: dict[str, type | tuple],
-    *,
-    use_videos: bool,
-) -> dict:
-    """Apply the same robot-side feature transformations for local and remote recording."""
-    return combine_feature_dicts(
-        aggregate_pipeline_dataset_features(
-            pipeline=processors.teleop_action_processor,
-            initial_features=create_initial_features(action=action),
-            use_videos=use_videos,
-        ),
-        aggregate_pipeline_dataset_features(
-            pipeline=processors.robot_observation_processor,
-            initial_features=create_initial_features(observation=observation),
-            use_videos=use_videos,
-        ),
-    )
+def _finalize_dataset_on_setup_error(dataset: LeRobotDataset | None) -> None:
+    """Close the writer without masking the original setup error."""
+    if dataset is not None:
+        try:
+            dataset.finalize()
+        except Exception:
+            logger.exception("Could not close dataset after rollout setup failed")
+
+
+def _validate_resumed_dataset(dataset: LeRobotDataset, fps: float, dataset_features: dict[str, dict]) -> None:
+    """Check the frame schema before rollout can issue commands."""
+    if not math.isclose(dataset.fps, fps):
+        raise ValueError(f"The resumed dataset records at {dataset.fps} fps: pass --fps={dataset.fps}")
+
+    # build_dataset_frame packs values in rollout order. add_frame sees only the vectors.
+    for key in (ACTION, OBS_STATE):
+        if key not in dataset.features and key not in dataset_features:
+            continue
+
+        recorded_names = dataset.features.get(key, {}).get("names")
+        current_names = dataset_features.get(key, {}).get("names")
+        if not recorded_names or recorded_names != current_names:
+            raise ValueError(
+                f"Cannot resume: {key} names must match in the same order. "
+                f"Dataset: {recorded_names}, rollout: {current_names}."
+            )
+
+    # add_frame fills in the dataset bookkeeping columns. Every other column must
+    # match the rollout, including strategy-specific fields such as intervention.
+    recorded = set(dataset.features) - set(DEFAULT_FEATURES)
+    current = set(dataset_features) - set(DEFAULT_FEATURES)
+    if mismatch := validate_features_presence(current, recorded):
+        raise ValueError(f"Cannot resume: {mismatch}")
+    for key in current:
+        expected = dataset.features[key]
+        actual = dataset_features[key]
+        if expected.get("dtype") != actual.get("dtype") or expected.get("shape") != actual.get("shape"):
+            raise ValueError(f"Cannot resume: {key} dtype and shape must match the recording.")
 
 
 def _build_rollout_dataset(cfg: RolloutConfig, robot: Robot, dataset_features: dict) -> LeRobotDataset | None:
@@ -447,11 +473,12 @@ def _build_rollout_dataset(cfg: RolloutConfig, robot: Robot, dataset_features: d
                 image_writer_processes=cfg.dataset.num_image_writer_processes,
                 image_writer_threads=cfg.dataset.num_image_writer_threads_per_camera * camera_count,
             )
-            if not math.isclose(dataset.fps, cfg.fps):
-                dataset.finalize()
-                raise ValueError(
-                    f"The resumed dataset records at {dataset.fps} fps: pass --fps={dataset.fps}"
-                )
+            try:
+                _validate_resumed_dataset(dataset, cfg.fps, dataset_features)
+            except BaseException:
+                # The caller never receives this dataset, so its own cleanup cannot close it.
+                _finalize_dataset_on_setup_error(dataset)
+                raise
         else:
             repo_name = cfg.dataset.repo_id.split("/", 1)[-1]
             if not repo_name.startswith("rollout_"):
@@ -570,13 +597,13 @@ def build_rollout_context(
     hardware: HardwareContext | None = None
 
     try:
+        action_layouts = controlled_action_layouts(robot)
         # Retain position and base-velocity channels for mobile manipulators, plus cameras.
-        # Keep every state and action component of a sim robot, whatever its name.
-        keep_all = isinstance(robot, SimRobot)
-        all_obs_features = robot.observation_features
+        # Keep every state and action component of a sim or controlled robot, whatever its name.
+        keep_all = bool(action_layouts) or isinstance(robot, SimRobot)
         observation_features_hw: dict[str, type | tuple] = {
             k: v
-            for k, v in all_obs_features.items()
+            for k, v in robot.observation_features.items()
             if isinstance(v, tuple) or (v is float and (keep_all or k.endswith((".pos", ".vel"))))
         }
         policy_action_names = getattr(policy_config, "action_feature_names", None)
@@ -584,13 +611,29 @@ def build_rollout_context(
         observation_features_hw = _align_to_checkpoint_order(
             observation_features_hw, checkpoint_order, what="state"
         )
-        action_features_hw = {
-            k: v for k, v in robot.action_features.items() if keep_all or k.endswith((".pos", ".vel"))
-        }
+        action_features_hw: dict[str, type | tuple]
+        if action_layouts:
+            action = policy_config.action_feature
+            if action is None or len(action.shape) != 1:
+                raise ValueError(f"{robot.name} requires a one-dimensional '{ACTION}' output, got {action}")
+            action_features_hw = resolve_action_layout(
+                action_layouts, checkpoint_order, width=action.shape[0]
+            )
+        else:
+            action_features_hw = {
+                k: v for k, v in robot.action_features.items() if keep_all or k.endswith((".pos", ".vel"))
+            }
         action_features_hw = _align_to_checkpoint_order(action_features_hw, checkpoint_order, what="action")
 
-        dataset_features = _aggregate_rollout_features(
-            processors,
+        if action_layouts and teleop is not None:
+            cfg.strategy.validate_teleop_features(
+                lambda: processed_action_names(processors.teleop_action_processor, teleop.action_features),
+                action_features_hw.keys(),
+            )
+        dataset_features = aggregate_recording_features(
+            # A controlled robot records actions in policy dispatch order.
+            None if action_layouts else processors.teleop_action_processor,
+            processors.robot_observation_processor,
             action_features_hw,
             observation_features_hw,
             use_videos=cfg.dataset.video if cfg.dataset else True,
@@ -700,11 +743,7 @@ def build_rollout_context(
     except BaseException:
         # Also before connecting: a sim robot holds its simulator from construction.
         _disconnect_setup_hardware(robot, hardware.teleop if hardware is not None else teleop)
-        if dataset is not None:
-            try:
-                dataset.finalize()
-            except Exception:
-                logger.exception("Could not close dataset after rollout setup failed")
+        _finalize_dataset_on_setup_error(dataset)
         raise
 
 
@@ -789,6 +828,9 @@ def build_remote_rollout_context(
     if cfg.policy is not None or cfg.device is not None or cfg.use_torch_compile:
         raise ValueError("Remote rollout does not accept local policy/device/compile configuration")
     client = RemoteClient.connect(config)
+    robot: Robot | None = None
+    teleop: Teleoperator | None = None
+    dataset: LeRobotDataset | None = None
     hardware: HardwareContext | None = None
     try:
         descriptor = client.descriptor
@@ -820,7 +862,6 @@ def build_remote_rollout_context(
         wrapper, teleop = _prepare_rollout_devices(
             cfg, require_hold=True, validate_simulator=validate_simulator, processors=processors
         )
-        hardware = _connect_rollout_hardware(wrapper, teleop)
         robot = wrapper.inner
 
         observation_hw: dict[str, type | tuple] = {
@@ -837,8 +878,9 @@ def build_remote_rollout_context(
         action_hw = _align_to_checkpoint_order(robot.action_features, list(action.names), what="action")
         if list(action_hw) != list(action.names):
             raise ValueError("Robot action component names differ from the deployment contract")
-        features = _aggregate_rollout_features(
-            processors,
+        features = aggregate_recording_features(
+            processors.teleop_action_processor,
+            processors.robot_observation_processor,
             action_hw,
             observation_hw,
             use_videos=cfg.dataset.video if cfg.dataset else True,
@@ -858,6 +900,11 @@ def build_remote_rollout_context(
         extra_features = set(mapped) - expected_names
         if extra_features:
             logger.info("Observations retained locally for recording only: %s", sorted(extra_features))
+        # Check existing columns before connecting. Only create a new dataset after
+        # connection and admission succeed, so a failed start leaves the path free for a retry.
+        if cfg.resume:
+            dataset = _build_rollout_dataset(cfg, robot, features)
+        hardware = _connect_rollout_hardware(wrapper, teleop)
         client.admit(
             features=tuple(
                 _feature_spec(feature.name, mapped[feature.name], feature.semantics) for feature in expected
@@ -867,7 +914,8 @@ def build_remote_rollout_context(
             action_interval=1.0 / cfg.fps,
             mode=config.mode,
         )
-        dataset = _build_rollout_dataset(cfg, robot, features)
+        if not cfg.resume:
+            dataset = _build_rollout_dataset(cfg, robot, features)
         engine = RemoteInferenceEngine(
             client=client,
             config=config,
@@ -900,6 +948,7 @@ def build_remote_rollout_context(
             client.close()
         except Exception:
             logger.exception("Could not close remote client after rollout setup failed")
-        if hardware is not None:
-            _disconnect_setup_hardware(hardware.robot_wrapper.inner, hardware.teleop)
+        if robot is not None:
+            _disconnect_setup_hardware(robot, teleop)
+        _finalize_dataset_on_setup_error(dataset)
         raise

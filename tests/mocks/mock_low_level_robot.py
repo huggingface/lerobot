@@ -144,6 +144,9 @@ class FakeDriver(Robot):
     def passthrough_features(self) -> dict[str, type]:
         return dict.fromkeys(self.direct_joint_names, float)
 
+    def prepare_direct_action(self, action: RobotAction) -> Callable[[], RobotAction]:
+        return lambda: self.send_action(action)
+
     def read_state(self) -> LowLevelState | None:
         return LowLevelState(
             q=self.q.copy(),
@@ -168,7 +171,14 @@ class FakeDriver(Robot):
     def stop(self) -> None:
         self._publish("stop")
 
-    def reset(self, control_dt: float | None = None, default_positions: np.ndarray | None = None) -> None:
+    def reset(
+        self,
+        control_dt: float | None = None,
+        default_positions: np.ndarray | None = None,
+        *,
+        feedback_timeout_s: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
         self._publish("home", None if default_positions is None else default_positions.copy())
 
     # Test helpers

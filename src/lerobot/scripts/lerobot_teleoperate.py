@@ -87,6 +87,7 @@ from pprint import pformat
 from lerobot.cameras.opencv import OpenCVCameraConfig  # noqa: F401
 from lerobot.cameras.realsense import RealSenseCameraConfig  # noqa: F401
 from lerobot.cameras.zmq import ZMQCameraConfig  # noqa: F401
+from lerobot.common.control_utils import get_teleop_action
 from lerobot.configs import parser
 from lerobot.processor import (
     RobotAction,
@@ -212,12 +213,9 @@ def teleop_loop(
             with timer.section("observe"):
                 obs = robot.get_observation()
 
-                if robot.name == "unitree_g1":
-                    teleop.send_feedback(obs)
-
             with timer.section("teleop"):
                 # Get teleop action
-                raw_action = teleop.get_action()
+                raw_action = get_teleop_action(teleop, obs)
 
                 # Process teleop action through pipeline
                 teleop_action = teleop_action_processor((raw_action, obs))

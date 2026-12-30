@@ -118,22 +118,32 @@ class TestFrameHistory:
     def test_starts_full_of_the_initial_frame(self) -> None:
         history = FrameHistory(3, np.array([1.0, 0.0]))
         assert len(history) == 3
-        np.testing.assert_array_equal(history.stacked(), [1.0, 0.0] * 3)
+        np.testing.assert_array_equal(list(history), [[1.0, 0.0]] * 3)
 
-    def test_push_drops_the_oldest_and_stacks_oldest_first(self) -> None:
+    def test_push_keeps_frames_in_order(self) -> None:
         history = FrameHistory(3, np.zeros(1))
         for value in (1.0, 2.0, 3.0, 4.0):
             history.push(np.array([value]))
 
-        np.testing.assert_array_equal(history.stacked(), [2.0, 3.0, 4.0])
-        np.testing.assert_array_equal(history.newest, [4.0])
+        np.testing.assert_array_equal(list(history), [[2.0], [3.0], [4.0]])
 
     def test_pushed_frames_are_copied(self) -> None:
         history = FrameHistory(2, np.zeros(2))
         frame = np.ones(2)
         history.push(frame)
         frame[:] = 5.0
-        np.testing.assert_array_equal(history.newest, [1.0, 1.0])
+        np.testing.assert_array_equal(list(history)[-1], [1.0, 1.0])
+
+    def test_preview_matches_a_push_without_changing_the_history(self) -> None:
+        history = FrameHistory(3, np.zeros(1, np.float32))
+        history.push(np.ones(1, np.float32))
+        before = np.stack(list(history))
+
+        preview = history.preview(torch.tensor([2.0]))
+
+        np.testing.assert_array_equal(list(history), before)
+        history.push(torch.tensor([2.0]))
+        np.testing.assert_array_equal(preview, list(history))
 
     def test_reset_refills_with_the_initial_frame(self) -> None:
         history = FrameHistory(2, np.array([1.0, 0.0, 0.0, 0.0]))
@@ -144,4 +154,4 @@ class TestFrameHistory:
     def test_accepts_tensors(self) -> None:
         history = FrameHistory(2, np.zeros(2, np.float32))
         history.push(torch.tensor([1.0, 2.0]))
-        assert isinstance(history.newest, np.ndarray)
+        assert isinstance(list(history)[-1], np.ndarray)

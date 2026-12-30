@@ -38,8 +38,8 @@ Teleoperator handover:
     ``feedback_features``, e.g. SO-101, OpenArmMini) are smoothly driven to
     the follower's last position via ``send_feedback`` so the operator takes
     over without a jerk.  Non-actuated teleops cannot be driven,
-    so on PAUSED → CORRECTING the follower is instead slid to the teleop's
-    current pose before the correction begins.
+    so on PAUSED → CORRECTING the follower moves its joints to the
+    teleop's current pose before the correction begins.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ from __future__ import annotations
 import contextlib
 import enum
 import logging
+import math
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock, Thread
@@ -55,12 +56,14 @@ import numpy as np
 
 from lerobot.common.control_utils import (
     follower_smooth_move_to,
+    get_teleop_action,
     teleop_smooth_move_to,
     teleop_supports_feedback,
 )
+from lerobot.common.robot_features import build_action_frame
 from lerobot.datasets import DEFAULT_VIDEO_FILE_SIZE_IN_MB, VideoEncodingManager
 from lerobot.inference import InferenceEngine
-from lerobot.lerobot_types import RobotAction
+from lerobot.lerobot_types import RobotObservation
 from lerobot.processor import robot_action_to_transition, transition_to_robot_action
 from lerobot.teleoperators import Teleoperator
 from lerobot.utils.action_interpolator import ActionInterpolator
@@ -157,6 +160,15 @@ class DAggerEvents:
             old_phase = self._phase
             self._phase = new_phase
             return old_phase, new_phase
+
+    def stopping(self, shutdown: Event) -> bool:
+        """A stop request interrupts every motion, including leader alignment."""
+        return self.stop_recording.is_set() or shutdown.is_set()
+
+    def handover_cancelled(self, shutdown: Event) -> bool:
+        """A new operator request supersedes the handover already in progress."""
+        with self._lock:
+            return self._pending_transition is not None or self.stopping(shutdown)
 
     def permits_autonomous_motion(self) -> bool:
         """Do not resume a recording pause over a queued operator transition."""
@@ -267,6 +279,10 @@ class DAggerStrategy(RolloutStrategy):
 
     def setup(self, ctx: RolloutContext) -> None:
         """Initialise the inference engine and input device listener."""
+        robot = ctx.hardware.robot_wrapper
+        # Remote and RTC inference may already have configured a hold.
+        if not robot.supports_hold and (robot.supports_command_hold or robot.supports_position_hold):
+            robot.configure_hold()
         self._init_engine(ctx)
         dataset_cfg = self._require_dataset_cfg(ctx.runtime.cfg)
         if self.config.num_episodes is None:
@@ -365,7 +381,6 @@ class DAggerStrategy(RolloutStrategy):
 
         timer = CycleTimer(cfg.fps, interpolator.multiplier)
         correction_stride = interpolator.multiplier
-        task_str = cfg.dataset.single_task if cfg.dataset else cfg.task
         play_sounds = cfg.play_sounds
 
         engine.reset()
@@ -373,7 +388,6 @@ class DAggerStrategy(RolloutStrategy):
         events.reset()
         engine.resume()
 
-        last_action: RobotAction | None = None
         correction_tick = 0
         start_time = time.perf_counter()
         episode_start = time.perf_counter()
@@ -383,7 +397,7 @@ class DAggerStrategy(RolloutStrategy):
 
         with VideoEncodingManager(dataset):
             try:
-                while not events.stop_recording.is_set() and not ctx.runtime.shutdown_event.is_set():
+                while not events.stopping(ctx.runtime.shutdown_event):
                     self._tick(timer, new_cycle=interpolator.needs_new_action())
 
                     if cfg.duration > 0 and (time.perf_counter() - start_time) >= cfg.duration:
@@ -394,19 +408,10 @@ class DAggerStrategy(RolloutStrategy):
                     transition = events.consume_transition()
                     if transition is not None:
                         old_phase, new_phase = transition
-                        self._apply_transition(
-                            old_phase,
-                            new_phase,
-                            engine,
-                            interpolator,
-                            teleop,
-                            ctx,
-                            last_action,
-                            timer,
-                        )
-                        if new_phase == DAggerPhase.AUTONOMOUS:
-                            last_action = None
-                        elif new_phase == DAggerPhase.CORRECTING:
+                        self._apply_transition(old_phase, new_phase, engine, interpolator, teleop, ctx, timer)
+                        if events.stopping(ctx.runtime.shutdown_event):
+                            break
+                        if new_phase == DAggerPhase.CORRECTING:
                             # Corrections carry their own recording phase: each
                             # intervention opens with a recorded frame and then
                             # records every ``multiplier``-th tick.  Autonomous
@@ -414,52 +419,23 @@ class DAggerStrategy(RolloutStrategy):
                             # the two cadences never share a counter whose parity
                             # one could shift under the other.
                             correction_tick = 0
+                            if events.handover_cancelled(ctx.runtime.shutdown_event):
+                                continue
 
                     phase = events.phase
                     with timer.section("observe"):
                         obs = robot.get_observation()
 
-                    # --- CORRECTING: human teleop control ---
-                    # TODO(Steven): teleop runs at the same FPS as the policy. To
-                    # decouple the two, sample teleop at its native rate and
-                    # interpolate to the control loop's tick rate.
                     if phase == DAggerPhase.CORRECTING:
-                        with timer.section("process_obs"):
-                            obs_processed = ctx.processors.robot_observation_processor(obs)
-                        with timer.section("teleop"):
-                            teleop_action = teleop.get_action()
-                            processed_teleop = ctx.processors.teleop_action_processor((teleop_action, obs))
-                            robot_action_to_send = ctx.processors.robot_action_processor(
-                                (processed_teleop, obs)
-                            )
-                        with timer.section("send"):
-                            robot.send_action(robot_action_to_send)
-                        last_action = robot_action_to_send
-                        with timer.section("telemetry"):
-                            self._log_telemetry(
-                                obs_processed, robot_action_to_transition(processed_teleop), ctx.runtime
-                            )
-                        if correction_tick % correction_stride == 0:
-                            with timer.section("record"):
-                                obs_frame = build_dataset_frame(features, obs_processed, prefix=OBS_STR)
-                                action_frame = build_dataset_frame(features, processed_teleop, prefix=ACTION)
-                                frame = {
-                                    **obs_frame,
-                                    **action_frame,
-                                    "task": task_str,
-                                    "intervention": np.array([True], dtype=bool),
-                                }
-                                dataset.add_frame(frame)
-                        correction_tick += 1
+                        record = correction_tick % correction_stride == 0
+                        if self._send_correction(ctx, obs, timer, record=record):
+                            correction_tick += 1
 
-                    # --- PAUSED: hold position ---
+                    # Replaying a velocity would keep the robot moving and renew its timeout.
                     elif phase == DAggerPhase.PAUSED:
-                        if last_action:
+                        if robot.supports_hold:
                             with timer.section("send"):
-                                if robot.supports_hold:
-                                    robot.hold()
-                                else:
-                                    robot.send_action(last_action)
+                                robot.hold()
 
                     # --- AUTONOMOUS: policy control ---
                     else:
@@ -474,7 +450,6 @@ class DAggerStrategy(RolloutStrategy):
                             action_dict = transition_to_robot_action(step)
                             with timer.section("telemetry"):
                                 self._log_telemetry(obs_processed, step, ctx.runtime)
-                            last_action = ctx.processors.robot_action_processor((action_dict, obs))
                             if interpolator.emitted_policy_action:
                                 with timer.section("record"):
                                     obs_frame = build_dataset_frame(features, obs_processed, prefix=OBS_STR)
@@ -550,14 +525,12 @@ class DAggerStrategy(RolloutStrategy):
         dataset = self._require_dataset(ctx.data)
         events = self._events
         interpolator = self._require_interpolator()
-        features = ctx.data.dataset_features
         num_episodes = self.config.num_episodes
         if num_episodes is None:  # resolved from --dataset.num_episodes in setup()
             raise RuntimeError(f"{type(self).__name__}: num_episodes not resolved; call setup() first")
 
         timer = CycleTimer(cfg.fps, interpolator.multiplier)
         correction_stride = interpolator.multiplier
-        task_str = cfg.dataset.single_task if cfg.dataset else cfg.task
         play_sounds = cfg.play_sounds
 
         engine.reset()
@@ -565,7 +538,6 @@ class DAggerStrategy(RolloutStrategy):
         events.reset()
         engine.resume()
 
-        last_action: RobotAction | None = None
         start_time = time.perf_counter()
         correction_tick = 0
         recorded = 0
@@ -573,11 +545,7 @@ class DAggerStrategy(RolloutStrategy):
 
         with VideoEncodingManager(dataset):
             try:
-                while (
-                    recorded < num_episodes
-                    and not events.stop_recording.is_set()
-                    and not ctx.runtime.shutdown_event.is_set()
-                ):
+                while recorded < num_episodes and not events.stopping(ctx.runtime.shutdown_event):
                     self._tick(timer, new_cycle=interpolator.needs_new_action())
 
                     if cfg.duration > 0 and (time.perf_counter() - start_time) >= cfg.duration:
@@ -588,27 +556,24 @@ class DAggerStrategy(RolloutStrategy):
                     transition = events.consume_transition()
                     if transition is not None:
                         old_phase, new_phase = transition
-                        self._apply_transition(
-                            old_phase,
-                            new_phase,
-                            engine,
-                            interpolator,
-                            teleop,
-                            ctx,
-                            last_action,
-                            timer,
-                        )
-                        if new_phase == DAggerPhase.AUTONOMOUS:
-                            last_action = None
-                        elif new_phase == DAggerPhase.CORRECTING:
+                        self._apply_transition(old_phase, new_phase, engine, interpolator, teleop, ctx, timer)
+                        if events.stopping(ctx.runtime.shutdown_event):
+                            break
+                        if new_phase == DAggerPhase.CORRECTING:
                             # Every intervention opens with a recorded frame and
                             # then records every ``multiplier``-th tick, so each
                             # correction episode holds ``fps`` frames per second
                             # whatever the phase the autonomous run left behind.
                             correction_tick = 0
+                            if events.handover_cancelled(ctx.runtime.shutdown_event):
+                                continue
 
                         # Correction ended -> save episode (blocking if not streaming)
-                        if old_phase == DAggerPhase.CORRECTING and new_phase == DAggerPhase.PAUSED:
+                        if (
+                            old_phase == DAggerPhase.CORRECTING
+                            and new_phase == DAggerPhase.PAUSED
+                            and correction_tick
+                        ):
                             with (
                                 self._pause_for_recording(
                                     ctx, resume_allowed=events.permits_autonomous_motion
@@ -616,6 +581,7 @@ class DAggerStrategy(RolloutStrategy):
                                 self._episode_lock,
                             ):
                                 dataset.save_episode()
+                            correction_tick = 0
                             recorded += 1
                             self._needs_push.set()
                             logger.info("Correction %d/%d saved", recorded, num_episodes)
@@ -636,49 +602,16 @@ class DAggerStrategy(RolloutStrategy):
                     with timer.section("observe"):
                         obs = robot.get_observation()
 
-                    # --- CORRECTING: human teleop control + recording ---
-                    # TODO(Steven): teleop runs at the same FPS as the policy. To
-                    # decouple the two, sample teleop at its native rate and
-                    # interpolate to the control loop's tick rate.
                     if phase == DAggerPhase.CORRECTING:
-                        with timer.section("process_obs"):
-                            obs_processed = ctx.processors.robot_observation_processor(obs)
-                        with timer.section("teleop"):
-                            teleop_action = teleop.get_action()
-                            processed_teleop = ctx.processors.teleop_action_processor((teleop_action, obs))
-                            robot_action_to_send = ctx.processors.robot_action_processor(
-                                (processed_teleop, obs)
-                            )
-                        with timer.section("send"):
-                            robot.send_action(robot_action_to_send)
-                        last_action = robot_action_to_send
-                        with timer.section("telemetry"):
-                            self._log_telemetry(
-                                obs_processed, robot_action_to_transition(processed_teleop), ctx.runtime
-                            )
+                        record = correction_tick % correction_stride == 0
+                        if self._send_correction(ctx, obs, timer, record=record):
+                            correction_tick += 1
 
-                        if correction_tick % correction_stride == 0:
-                            with timer.section("record"):
-                                obs_frame = build_dataset_frame(features, obs_processed, prefix=OBS_STR)
-                                action_frame = build_dataset_frame(features, processed_teleop, prefix=ACTION)
-                                dataset.add_frame(
-                                    {
-                                        **obs_frame,
-                                        **action_frame,
-                                        "task": task_str,
-                                        "intervention": np.array([True], dtype=bool),
-                                    }
-                                )
-                        correction_tick += 1
-
-                    # --- PAUSED: hold position ---
+                    # Replaying a velocity would keep the robot moving and renew its timeout.
                     elif phase == DAggerPhase.PAUSED:
-                        if last_action:
+                        if robot.supports_hold:
                             with timer.section("send"):
-                                if robot.supports_hold:
-                                    robot.hold()
-                                else:
-                                    robot.send_action(last_action)
+                                robot.hold()
 
                     # --- AUTONOMOUS: policy control (no recording) ---
                     else:
@@ -690,10 +623,8 @@ class DAggerStrategy(RolloutStrategy):
 
                         step = send_next_action(obs_processed, obs, ctx, interpolator, timer)
                         if step is not None:
-                            action_dict = transition_to_robot_action(step)
                             with timer.section("telemetry"):
                                 self._log_telemetry(obs_processed, step, ctx.runtime)
-                            last_action = ctx.processors.robot_action_processor((action_dict, obs))
 
                         engine.pump_query(obs_processed)
 
@@ -703,11 +634,46 @@ class DAggerStrategy(RolloutStrategy):
                 logger.info("DAgger corrections-only loop ended — pausing engine")
                 timer.log_run_summary()
                 engine.pause()
-                with contextlib.suppress(Exception):
-                    with self._episode_lock:
-                        dataset.save_episode()
-                    self._needs_push.set()
-                    logger.info("Final in-progress episode saved")
+                if correction_tick:
+                    with contextlib.suppress(Exception):
+                        with self._episode_lock:
+                            dataset.save_episode()
+                        self._needs_push.set()
+                        logger.info("Final in-progress episode saved")
+
+    def _send_correction(
+        self, ctx: RolloutContext, obs: RobotObservation, timer: CycleTimer, *, record: bool
+    ) -> bool:
+        """Send a human command and record it only if the operator still has control."""
+        teleop = self._require_teleop(ctx.hardware)
+        with timer.section("process_obs"):
+            obs_processed = ctx.processors.robot_observation_processor(obs)
+        with timer.section("teleop"):
+            teleop_action = get_teleop_action(teleop, obs)
+            processed = ctx.processors.teleop_action_processor((teleop_action, obs))
+            target = ctx.processors.robot_action_processor((processed, obs))
+            if record:
+                features = ctx.data.dataset_features
+                action_frame = build_action_frame(features, processed)
+        with timer.section("send"):
+            # Reading the teleoperator or processing its action may have blocked.
+            if self._events.handover_cancelled(ctx.runtime.shutdown_event):
+                return False
+            ctx.hardware.robot_wrapper.send_action(target)
+        with timer.section("telemetry"):
+            self._log_telemetry(obs_processed, robot_action_to_transition(processed), ctx.runtime)
+        if record:
+            with timer.section("record"):
+                cfg = ctx.runtime.cfg
+                self._require_dataset(ctx.data).add_frame(
+                    {
+                        **build_dataset_frame(features, obs_processed, prefix=OBS_STR),
+                        **action_frame,
+                        "task": cfg.dataset.single_task if cfg.dataset else cfg.task,
+                        "intervention": np.array([True], dtype=bool),
+                    }
+                )
+        return True
 
     # ------------------------------------------------------------------
     # State-machine transition side-effects
@@ -721,7 +687,6 @@ class DAggerStrategy(RolloutStrategy):
         interpolator: ActionInterpolator,
         teleop: Teleoperator,
         ctx: RolloutContext,
-        prev_action: RobotAction | None,
         timer: CycleTimer | None = None,
     ) -> None:
         """Execute side-effects for a validated phase transition, including smooth handovers.
@@ -731,10 +696,9 @@ class DAggerStrategy(RolloutStrategy):
         that re-reference at the current robot pose on engage).
 
         AUTONOMOUS -> PAUSED (actuated teleop):
-            Pause the engine, then drive the leader arm to the follower's last
-            commanded position so the operator takes over without a jerk.
+            Pause the engine, then align the leader with the held or measured follower position.
 
-        PAUSED -> CORRECTING (non-actuated teleop):
+        PAUSED -> CORRECTING (non-actuated teleop, position targets):
             Slide the follower to the teleop's current pose so the robot meets
             the operator's hand rather than jumping to it on the first frame.
 
@@ -747,39 +711,69 @@ class DAggerStrategy(RolloutStrategy):
         """
         robot = ctx.hardware.robot_wrapper
 
+        def cancelled() -> bool:
+            return self._events.handover_cancelled(ctx.runtime.shutdown_event)
+
         logger.info("Phase transition: %s -> %s", old_phase.value, new_phase.value)
         if old_phase == DAggerPhase.AUTONOMOUS and new_phase == DAggerPhase.PAUSED:
-            logger.info("Pausing engine - robot holds position")
+            logger.info("Pausing policy execution")
             engine.pause()
             self.hold_control_state(ctx.hardware)
 
-            if self.config.smooth_handover and teleop_supports_feedback(teleop) and prev_action is not None:
-                # TODO(Maxime): prev_action is in robot action key space (output of robot_action_processor).
+            if (
+                self.config.smooth_handover
+                and robot.supports_position_interpolation
+                and teleop_supports_feedback(teleop)
+            ):
+                # The hold can be the first command when inference has not produced an action yet.
+                target = robot.last_sent_action
+                if target is None:
+                    obs = robot.get_observation()
+                    target = {
+                        key: float(obs[key]) for key in robot.action_features if key.endswith((".pos", ".q"))
+                    }
+                    if not target or not all(math.isfinite(value) for value in target.values()):
+                        raise ValueError("Cannot align the leader without finite follower joint positions")
+                # TODO(Maxime): target is in robot action key space (output of robot_action_processor).
                 # send_feedback expects teleop feedback key space. For homogeneous setups (e.g. SO-101
                 # leader + SO-101 follower) the keys are identical so this works. If the processor pipeline
                 # does non-trivial key renaming (e.g. a rename_map on action keys), the interpolation in
                 # teleop_smooth_move_to silently no-ops and the arm doesn't move.
                 logger.info("Smooth handover: moving leader arm to follower position")
-                teleop_smooth_move_to(teleop, prev_action)
+                # Queue a takeover until the leader reaches the follower. Interrupting this
+                # ramp would send the partially aligned leader pose as the first correction.
+                teleop_smooth_move_to(
+                    teleop, target, cancelled=lambda: self._events.stopping(ctx.runtime.shutdown_event)
+                )
 
         elif old_phase == DAggerPhase.PAUSED and new_phase == DAggerPhase.CORRECTING:
             logger.info("Entering correction mode - human teleop control")
             # The policy may have moved the robot: drop targets held from the previous correction.
             ctx.processors.teleop_action_processor.reset()
+            # A joystick-only policy can run on a robot that also accepts arm targets.
             if (
                 self.config.smooth_handover
+                and robot.supports_position_interpolation
                 and not teleop_supports_feedback(teleop)
-                and prev_action is not None
             ):
-                logger.info("Smooth handover: sliding follower to teleop position")
-                obs = robot.get_observation()
-                teleop_action = teleop.get_action()
-                processed = ctx.processors.teleop_action_processor((teleop_action, obs))
-                target = ctx.processors.robot_action_processor((processed, obs))
-                follower_smooth_move_to(robot, prev_action, target)
+                prev_action = robot.last_sent_action
+                action_keys = prev_action or ctx.data.ordered_action_keys
+                if any(key.endswith((".pos", ".q")) for key in action_keys):
+                    logger.info("Smooth handover: sliding follower to teleop position")
+                    obs = robot.get_observation()
+                    teleop_action = get_teleop_action(teleop, obs)
+                    processed = ctx.processors.teleop_action_processor((teleop_action, obs))
+                    target = ctx.processors.robot_action_processor((processed, obs))
+                    # Only a position hold can retain the sent target through the pause.
+                    start = prev_action if robot.supports_position_hold and prev_action else obs
+                    follower_smooth_move_to(robot, start, target, cancelled=cancelled)
+                else:
+                    logger.warning(
+                        "Skipping smooth handover because the action has no joint position targets"
+                    )
 
             # unlock the teleop for human control
-            if teleop_supports_feedback(teleop):
+            if not cancelled() and teleop_supports_feedback(teleop):
                 teleop.disable_torque()
 
         elif old_phase == DAggerPhase.CORRECTING and new_phase == DAggerPhase.PAUSED:

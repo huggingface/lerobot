@@ -21,6 +21,7 @@ import time
 from threading import Lock
 from typing import Any
 
+from lerobot.lerobot_types import RobotAction
 from lerobot.robots import Robot
 
 
@@ -41,7 +42,7 @@ class ThreadSafeRobot:
         self._position_hold_enabled = False
         self._command_hold_enabled = False
         self._observed_positions: dict[str, float] = {}
-        self._last_applied_action: dict[str, float] | None = None
+        self._last_sent_action: RobotAction | None = None
         self._observation_time: float | None = None
         self._hardware_failure: str | None = None
 
@@ -70,11 +71,19 @@ class ThreadSafeRobot:
             try:
                 applied_action = self._robot.send_action(action)
                 if self._position_hold_enabled:
-                    self._last_applied_action = self._validated_positions(applied_action)
+                    self._last_sent_action = self._validated_positions(applied_action)
+                else:
+                    self._last_sent_action = applied_action.copy()
                 return applied_action
             except Exception as exc:
                 self._record_hardware_failure("send_action", exc)
                 raise
+
+    @property
+    def last_sent_action(self) -> RobotAction | None:
+        """Latest action returned by the driver. A remote host may still clip it."""
+        with self._lock:
+            return self._last_sent_action.copy() if self._last_sent_action is not None else None
 
     def _record_hardware_failure(self, operation: str, error: Exception) -> None:
         # Caller owns the I/O lock. Failed commands prohibit further shutdown movement.
@@ -122,6 +131,10 @@ class ThreadSafeRobot:
         return self._robot.supports_command_hold
 
     @property
+    def supports_position_interpolation(self) -> bool:
+        return self._robot.supports_position_interpolation
+
+    @property
     def supports_position_hold(self) -> bool:
         """Whether this robot declares position-target retention support."""
         return self._robot.supports_position_hold
@@ -139,11 +152,11 @@ class ThreadSafeRobot:
                 if self._command_hold_enabled:
                     self._robot.hold()
                 else:
-                    target = self._last_applied_action
+                    target = self._last_sent_action
                     if target is None:
                         target = self._validated_positions(self._observed_positions)
                     applied_action = self._robot.send_action(target.copy())
-                    self._last_applied_action = self._validated_positions(applied_action)
+                    self._last_sent_action = self._validated_positions(applied_action)
             except Exception as exc:
                 self._record_hardware_failure("hold", exc)
                 raise
