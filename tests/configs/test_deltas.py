@@ -15,8 +15,8 @@ import pickle
 
 import pytest
 
-from lerobot.configs.sampling import FrameSampler
-from lerobot.configs.types import FeatureType, FrameOffsets
+from lerobot.configs import FeatureType, FrameOffsets, FrameSampler, PreTrainedConfig, RewardModelConfig
+from lerobot.rewards import SARMConfig
 from lerobot.utils.constants import ACTION, OBS_ACTION, OBS_ENV_STATE, OBS_STATE, REWARD
 
 
@@ -73,8 +73,6 @@ def test_deltas_reject_invalid_declarations(kwargs):
 
 
 def test_configs_declaring_removed_delta_indices_fail_at_definition():
-    from lerobot.configs.policies import PreTrainedConfig
-
     with pytest.raises(TypeError, match="training_sampler"):
 
         class _LegacyConfig(PreTrainedConfig):
@@ -98,8 +96,6 @@ def test_offsets_are_read_only_across_loader_workers():
 
 
 def test_reward_migration_only_requires_training_sampler():
-    from lerobot.configs.rewards import RewardModelConfig
-
     with pytest.raises(TypeError, match="training_sampler") as exc:
 
         class LegacyReward(RewardModelConfig):
@@ -109,8 +105,6 @@ def test_reward_migration_only_requires_training_sampler():
 
 
 def test_sarm_requires_symmetric_windows_and_preserves_rewind_positions():
-    from lerobot.rewards.sarm.configuration_sarm import SARMConfig
-
     with pytest.raises(ValueError, match="even n_obs_steps"):
         SARMConfig(n_obs_steps=7)
     config = SARMConfig(n_obs_steps=8)

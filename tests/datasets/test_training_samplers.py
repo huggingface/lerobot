@@ -19,11 +19,9 @@ import torch
 
 pytest.importorskip("datasets", reason="datasets is required (install lerobot[dataset])")
 
-from lerobot.configs.sampling import EpisodeSampler, FrameSampler
-from lerobot.configs.types import FeatureType, FrameOffsets
-from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.datasets.sampler import EpisodeAwareSampler
-from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
+from lerobot.configs import EpisodeSampler, FeatureType, FrameOffsets, FrameSampler
+from lerobot.datasets import EpisodeAwareSampler, LeRobotDataset, StreamingLeRobotDataset
+from lerobot.datasets.sample_windows import resolve_windows
 from lerobot.utils.collate import lerobot_collate_fn
 from lerobot.utils.constants import ACTION, OBS_ACTION
 from tests.fixtures.constants import DUMMY_REPO_ID
@@ -235,8 +233,6 @@ def test_raw_camera_and_renamed_command_windows(tmp_path, streaming):
 
 
 def test_targets_and_past_commands_require_one_source():
-    from lerobot.datasets.sample_windows import resolve_windows
-
     offsets = FrameOffsets(observation={FeatureType.ACTION: (-1,)}, action=(0,))
     with pytest.raises(ValueError, match="Both"):
         resolve_windows(offsets, {ACTION: {}, "commands": {}}, {"commands": ACTION})

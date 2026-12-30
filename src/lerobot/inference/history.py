@@ -41,8 +41,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from lerobot.configs.policies import PreTrainedConfig
-from lerobot.configs.types import FrameOffsets
+from lerobot.configs import FrameOffsets, PreTrainedConfig
 from lerobot.policies import prepare_observation_for_inference
 from lerobot.utils.constants import OBS_ACTION
 
