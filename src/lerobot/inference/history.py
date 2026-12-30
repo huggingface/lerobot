@@ -38,11 +38,12 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import Deltas
-from lerobot.policies.utils import prepare_observation_for_inference
+from lerobot.policies import prepare_observation_for_inference
 from lerobot.utils.constants import OBS_ACTION
 
 
@@ -107,6 +108,15 @@ class _Tick:
     action: Any = None
 
 
+def _snapshot(value: Any) -> Any:
+    """Keep the captured value even when the producer reuses its buffer."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone()
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    return value
+
+
 class ExecutionRecord:
     """Per-tick observations and dispatched actions since the last reset.
 
@@ -138,6 +148,7 @@ class ExecutionRecord:
         self._keep_seconds = (lookback + 2) * interval
         self._pad_action = action_padding_value
         self._ticks: deque[_Tick] = deque()
+        self._held_command: Any = None
         self._start: float | None = None
         self._first: dict[str, Any] = {}
 
@@ -149,6 +160,7 @@ class ExecutionRecord:
     def clear(self) -> None:
         """Start a new episode: earlier ticks become padding."""
         self._ticks.clear()
+        self._held_command = None
         self._start = None
         self._first = {}
 
@@ -160,19 +172,22 @@ class ExecutionRecord:
             if time == self._ticks[-1].time:
                 return  # the same capture published again
             raise ValueError("Execution record ticks must have increasing capture times.")
-        kept = {name: values[name] for name in self._features if name in values}
+        kept = {name: _snapshot(values[name]) for name in self._features if name in values}
         if missing := self._features - kept.keys():
             raise ValueError(f"Observation lacks recorded history features: {sorted(missing)}.")
         if self._start is None:
             self._start, self._first = time, kept
         self._ticks.append(_Tick(time, kept))
         while len(self._ticks) > 1 and self._ticks[1].time < self._ticks[-1].time - self._keep_seconds:
-            self._ticks.popleft()
+            # A command stays in force even after its observation leaves the window.
+            evicted = self._ticks.popleft()
+            if evicted.action is not None:
+                self._held_command = evicted.action
 
     def dispatched(self, action: Any) -> None:
         """Attach the action the latest tick dispatched."""
-        if self.active and self._ticks and self._ticks[-1].action is None:
-            self._ticks[-1].action = action
+        if OBS_ACTION in self.history and self._ticks and self._ticks[-1].action is None:
+            self._ticks[-1].action = _snapshot(action)
 
     def sample(self, time: float) -> dict[str, tuple[Any, ...]]:
         """Sample the declared history for a request whose observation was captured at ``time``.
@@ -217,7 +232,8 @@ class ExecutionRecord:
     def _command(self, tick: int) -> Any:
         """The command in effect at ``tick``: the last one dispatched at or before it."""
         return next(
-            (self._ticks[i].action for i in range(tick, -1, -1) if self._ticks[i].action is not None), None
+            (self._ticks[i].action for i in range(tick, -1, -1) if self._ticks[i].action is not None),
+            self._held_command,
         )
 
     def _padding(self, key: str) -> Any:

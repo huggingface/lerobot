@@ -61,6 +61,7 @@ def main():
             action = engine.step(obs_frame, timestamp)
             action = make_robot_action(action, dataset_metadata.features)
             robot.send_action(action)
+            engine.record_dispatch()
 
         print("Episode finished! Starting new episode...")
 

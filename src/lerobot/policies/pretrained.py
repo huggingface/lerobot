@@ -482,10 +482,10 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
 
         Returns a `PolicyOutput`: only the keys the policy adds to ``batch``, never a modified
         copy of it, so ``{**batch, **output}`` is the batch after the policy (what
-        `lerobot.processor.PolicyProcessorStep` hands to the postprocessor):
+        `lerobot.inference.PolicyProcessorStep` hands to the postprocessor):
 
         - ``"action"``: the chunk ``[B, H, A]`` in model coordinates. The postprocessor turns
-          it into the command to execute (see `lerobot.processor.PolicyProcessorStep`).
+          it into the command to execute (see `lerobot.inference.PolicyProcessorStep`).
         - ``"prediction.*"`` (optional): what the policy predicts besides it, one value per
           environment, under the keys :attr:`~lerobot.configs.PreTrainedConfig.prediction_features`
           declares: frames as ``prediction.images.<camera>`` (``[B, C, H, W]``, at the policy's

@@ -120,3 +120,32 @@ def test_commands_are_the_ones_in_effect_and_exclude_the_current_tick():
     history = record.sample(0.0)
     assert history[f"{OBS_ACTION}_is_pad"] == (True, True, True)
     assert [v.item() for v in history[OBS_ACTION]] == [-1, -1, -1]
+
+
+@pytest.mark.parametrize("array", [np.array, torch.tensor])
+def test_history_owns_the_observation_and_command_buffers(array):
+    record = ExecutionRecord({STATE: (-1,), OBS_ACTION: (-1,)}, interval=1)
+    state, command = array([1]), array([2])
+    record.observe(0, {STATE: state})
+    record.dispatched(command)
+    state[0] = command[0] = 3
+    record.observe(1, {STATE: state})
+    history = record.sample(1)
+    assert history[STATE][0].item() == 1
+    assert history[OBS_ACTION][0].item() == 2
+
+
+def test_a_hold_outlives_the_history_window():
+    record = ExecutionRecord({OBS_ACTION: (-2, -1)}, interval=1, action_padding_value=padded_command)
+    record.observe(0, {})
+    record.dispatched(np.array([10]))
+    for tick in range(1, 21):
+        record.observe(tick, {})
+    record.dispatched(np.array([20]))
+    record.observe(21, {})
+    history = record.sample(21)
+    assert [v.item() for v in history[OBS_ACTION]] == [10, 20]
+    assert history[f"{OBS_ACTION}_is_pad"] == (False, False)
+    record.clear()
+    record.observe(0, {})
+    assert record.sample(0)[f"{OBS_ACTION}_is_pad"] == (True, True)

@@ -119,7 +119,9 @@ def commit_action(
     if not dispatch_permitted(engine, interpolator, hold):
         return False
     send()
-    engine.record_dispatch()
+    # Intermediate targets do not confirm the policy endpoint. A hold can still cancel it.
+    if interpolator.emitted_policy_action:
+        engine.record_dispatch()
     return True
 
 
