@@ -29,7 +29,6 @@ from lerobot.policies import PreTrainedPolicy, reanchor_relative_rtc_prefix
 from lerobot.processor import (
     NormalizerProcessorStep,
     PolicyProcessorPipeline,
-    PolicyProcessorStep,
 )
 from lerobot.utils.constants import (
     ACTION,
@@ -40,6 +39,7 @@ from lerobot.utils.constants import (
 )
 
 from .contracts import ChunkPolicySpec, ExecutionMode
+from .policy_step import PolicyProcessorStep
 
 
 @contextmanager
@@ -108,6 +108,7 @@ def predict_chunk(
     canonical_action_dim: int,
     model_action_dim: int | None,
     device: str | torch.device,
+    batch_size: int | None = None,
     rtc_horizon: int = 0,
     inference_delay: int = 0,
     model_continuation: torch.Tensor | None = None,
@@ -118,7 +119,7 @@ def predict_chunk(
     """Predict and validate under exclusive policy/processor ownership.
 
     ``prepared`` is the preprocessor's output. The policy runs as a
-    :class:`~lerobot.processor.PolicyProcessorStep` and the postprocessor on what it
+    :class:`~lerobot.inference.PolicyProcessorStep` and the postprocessor on what it
     returned, so the model chunk (``prediction["action"]``) and the canonical command
     (``action``) come out of one pass. Retain the first model width across calls; canonical
     postprocessing may crop padding; relative RTC requires matching widths and re-anchors
@@ -163,6 +164,10 @@ def predict_chunk(
             raise ValueError(
                 f"{type(policy).__name__} must return [B, {spec.prediction_steps}, A] finite floating "
                 f"actions (B = 1 with RTC), got {tuple(predicted.shape)}."
+            )
+        if batch_size is not None and predicted.shape[0] != batch_size:
+            raise ValueError(
+                f"Expected one action chunk per environment (B = {batch_size}), got {predicted.shape[0]}."
             )
         if model_action_dim is not None and predicted.shape[2] != model_action_dim:
             raise ValueError("Policy model action width changed after initial prediction.")

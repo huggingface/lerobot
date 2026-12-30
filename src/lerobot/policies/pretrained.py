@@ -483,7 +483,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         Returns a `PolicyOutput`, the batch of what the policy produced:
 
         - ``"action"``: the chunk ``[B, H, A]`` in model coordinates. The postprocessor turns
-          it into the command to execute (see `lerobot.processor.PolicyProcessorStep`).
+          it into the command to execute (see `lerobot.inference.PolicyProcessorStep`).
         - ``"prediction"`` (optional): what the policy expects or believes besides it, one value
           per environment and one per chunk (a `PolicyPrediction`): predicted frames by the
           observation key they predict, language by annotation style ("subtask", "plan",

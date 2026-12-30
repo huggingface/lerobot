@@ -14,16 +14,20 @@
 """The one chunk loop: windows from the config, chunk playback, predictions per chunk."""
 
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
 from lerobot.configs.sampling import FrameSampler
 from lerobot.configs.types import FeatureType, FrameOffsets
-from lerobot.inference import SyncInferenceEngine, policy_history
+from lerobot.inference import SyncInferenceEngine, commit_action, next_interpolated_action, policy_history
 from lerobot.lerobot_types import PolicyOutput
 from lerobot.policies import ExecutionMode
 from lerobot.policies.act.configuration_act import ACTConfig
+from lerobot.utils.action_interpolator import ActionInterpolator
 from lerobot.utils.constants import ACTION, OBS_ACTION, OBS_ENV_STATE, OBS_STATE, PREDICTION
 from tests.inference.policy_helpers import ConformingPolicy, tiny_config
 from tests.inference.rtc_helpers import Pipeline
@@ -74,14 +78,15 @@ class RecordingPolicy(ConformingPolicy):
         }
 
 
-def test_inputs_are_the_offsets_of_the_inference_frame_offsets():
-    @dataclass
-    class WithCommands(WindowConfig):
-        @property
-        def inference_frame_offsets(self) -> FrameOffsets:
-            observation = {**super().inference_frame_offsets.observation, FeatureType.ACTION: (-2, -1)}
-            return FrameOffsets(observation=observation)
+@dataclass
+class WithCommands(WindowConfig):
+    @property
+    def inference_frame_offsets(self) -> FrameOffsets:
+        observation = {**super().inference_frame_offsets.observation, FeatureType.ACTION: (-2, -1)}
+        return FrameOffsets(observation=observation)
 
+
+def test_inputs_are_the_offsets_of_the_inference_frame_offsets():
     config = WithCommands(**vars(tiny_config()))
     assert config.inference_frame_offsets.of(OBS_STATE, FeatureType.STATE) == (-4, -2, 0)
     assert tiny_config().inference_frame_offsets.of(OBS_STATE, FeatureType.STATE) is None  # the current frame
@@ -194,6 +199,7 @@ def test_complete_execution_plays_every_returned_action_of_shorter_chunks():
         if not executor.queued_actions:
             calls.append(t)
         executor.step({OBS_STATE: torch.zeros(1, 3), OBS_ENV_STATE: torch.full((1, 3), float(t))}, float(t))
+        executor.record_dispatch()
     assert calls == [0, 4, 12]
     # Each call observes the result of the previous chunk's last action: its window ends there.
     assert policy.batches[1][OBS_ENV_STATE][0, :, 0].tolist() == [0.0, 2.0, 4.0]
@@ -209,3 +215,60 @@ def test_dropping_queued_actions_predicts_on_the_next_tick():
     assert executor.step(observation, 1.0)[0, 0].item() == 200
     executor.reset()
     assert policy.resets == 2 and executor.step(observation, 0.0)[0, 0].item() == 300
+
+
+@pytest.mark.parametrize("failure", ["hold", "write"])
+def test_failed_dispatch_keeps_the_last_successful_command(failure, monkeypatch):
+    clock = SimpleNamespace(observation_time=0.0)
+    policy = RecordingPolicy(WithCommands(**vars(tiny_config())))
+    engine = SyncInferenceEngine(policy, Pipeline(), Pipeline(), robot_wrapper=clock)
+    engine.reset()
+    interpolator = ActionInterpolator()
+    frame = {OBS_STATE: np.zeros(3, dtype=np.float32), OBS_ENV_STATE: np.zeros(3, dtype=np.float32)}
+    send = Mock()
+    assert next_interpolated_action(engine, interpolator, frame) is not None
+    assert commit_action(engine, interpolator, send)
+    clock.observation_time = 1.0
+    assert next_interpolated_action(engine, interpolator, frame) is not None
+    if failure == "hold":
+        monkeypatch.setattr(engine, "hold_for_planner", lambda: True)
+        assert not commit_action(engine, interpolator, send)
+        send.assert_called_once()
+    else:
+        send.side_effect = OSError("write failed")
+        with pytest.raises(OSError):
+            commit_action(engine, interpolator, send)
+    clock.observation_time = 2.0
+    engine.get_action(frame)
+    assert policy.batches[-1][OBS_ACTION][0, :, 0].tolist() == [100, 100]
+
+
+def test_batch_size_and_instruction_changes_during_playback():
+    policy = RecordingPolicy(tiny_config())
+    engine = SyncInferenceEngine(policy, Pipeline(), Pipeline())
+    engine.reset()
+    observation = {OBS_STATE: torch.zeros(1, 3), OBS_ENV_STATE: torch.zeros(1, 3)}
+    assert engine.step({**observation, "task": ["a"]}, 0.0)[0, 0].item() == 100
+    engine.record_dispatch()
+    assert engine.step({**observation, "task": ["b"]}, 1.0)[0, 0].item() == 200
+    pair = {key: value.repeat(2, 1) for key, value in observation.items()}
+    with pytest.raises(ValueError, match="sizes disagree"):
+        engine.step({**pair, OBS_STATE: observation[OBS_STATE]}, 2.0)
+    with pytest.raises(ValueError, match="Batch size"):
+        engine.step(pair, 2.0)
+    engine.reset()
+    # The test policy always returns one row, even when two were requested.
+    with pytest.raises(ValueError, match="B = 2"):
+        engine.step(pair, 0.0)
+
+
+def test_interrupted_complete_chunk_restarts_the_policy():
+    changes = {"execution_steps": 8, "modes": (ExecutionMode.CHUNK,), "complete_execution": True}
+    policy = RecordingPolicy(window_config(), changes)
+    engine = SyncInferenceEngine(policy, Pipeline(), Pipeline())
+    observation = {OBS_STATE: torch.zeros(1, 3), OBS_ENV_STATE: torch.zeros(1, 3)}
+    engine.step(observation, 0.0)
+    initial_resets = policy.resets
+    # The environment failed to apply the first action. No dispatch was confirmed.
+    assert engine.step(observation, 1.0)[0, 0].item() == 200
+    assert policy.resets == initial_resets + 1

@@ -50,6 +50,7 @@ from .history import (
     policy_history,
 )
 from .policy_runner import PolicyRunner
+from .policy_step import PolicyProcessorStep, make_inference_pipeline
 from .prediction import ChunkPrediction, chunk_inference_context, predict_chunk
 from .rtc import RTCInferenceEngine, supports_rtc_inference, validate_local_chunk_policy
 from .sync import SyncInferenceEngine
@@ -74,6 +75,7 @@ __all__ = [
     "ObservationSnapshot",
     "PlannerReply",
     "PolicyCapabilities",
+    "PolicyProcessorStep",
     "PolicyQuery",
     "PolicyRunner",
     "QueryAnswer",
@@ -84,6 +86,7 @@ __all__ = [
     "SyncInferenceConfig",
     "SyncInferenceEngine",
     "apply_history",
+    "make_inference_pipeline",
     "chunk_inference_context",
     "chunk_settings",
     "commit_action",

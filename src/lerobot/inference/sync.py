@@ -41,7 +41,7 @@ from lerobot.processor import (
     RenameObservationsProcessorStep,
     create_transition,
 )
-from lerobot.utils.constants import ACTION, OBS_PREFIX, OBS_STR
+from lerobot.utils.constants import ACTION, OBS_ACTION, OBS_PREFIX, OBS_STR, TASK
 from lerobot.utils.feature_utils import build_dataset_frame
 
 from .base import InferenceEngine, InferenceRobot, PolicyQuery
@@ -117,7 +117,9 @@ class SyncInferenceEngine(InferenceEngine):
         action_feature = (getattr(policy.config, "output_features", None) or {}).get(ACTION)
         self._action_dim = action_feature.shape[0] if action_feature is not None else None
         self._model_action_dim: int | None = None
-        self._batch_size = 1
+        self._batch_size: int | None = None
+        self._pending_dispatch: Tensor | None = None
+        self._instructions: tuple[str, ...] | None = None
         interval = 1 / fps if fps else 1.0
         self._record = ExecutionRecord(
             policy_history(policy.config, names),
@@ -143,7 +145,7 @@ class SyncInferenceEngine(InferenceEngine):
         logger.info("SyncInferenceEngine initialized (device=%s)", self._device)
 
     def _padding_action(self) -> Tensor:
-        if self._action_dim is None:
+        if self._action_dim is None or self._batch_size is None:
             raise ValueError("Command history padding needs the policy's action feature.")
         return torch.zeros(self._batch_size, self._action_dim)
 
@@ -162,6 +164,9 @@ class SyncInferenceEngine(InferenceEngine):
         self._preprocessor.reset()
         self._postprocessor.reset()
         self._record.clear()
+        self._pending_dispatch = None
+        self._instructions = None
+        self._batch_size = None
         self._runtime.invalidate()
         self.prediction = None
         # The policy was just reset, so a pending task change has nothing stale to flush.
@@ -178,15 +183,29 @@ class SyncInferenceEngine(InferenceEngine):
         A policy fed back its complete chunks cannot continue after an interrupted
         one, so for it this starts a new episode.
         """
-        if self._spec.complete_execution and self.queued_actions:
+        if self._spec.complete_execution and (self.queued_actions or self._pending_dispatch is not None):
             self.reset()
+        self._pending_dispatch = None
         self._runtime.invalidate()
+
+    def acknowledge_hold(self) -> None:
+        """Plan from a fresh observation when motion resumes."""
+        self.drop_queued_actions()
+
+    def record_dispatch(self) -> None:
+        """Confirm the last proposed command after a successful send or environment step."""
+        super().record_dispatch()
+        if self._pending_dispatch is not None:
+            self._record.dispatched(self._pending_dispatch)
+            self._pending_dispatch = None
 
     def step(
         self, observation: dict[str, Any], time: float, recorded: Mapping[str, Any] | None = None
     ) -> Tensor:
         """Record this tick and return its postprocessed action ``[B, A]``.
 
+        Call :meth:`record_dispatch` after the environment accepts the command.
+        Keep the batch size and environment order fixed until :meth:`reset`.
         When this tick starts a new chunk, :attr:`prediction` holds what the policy predicted
         besides it (``None`` otherwise).
 
@@ -197,7 +216,26 @@ class SyncInferenceEngine(InferenceEngine):
                 defaults to the observation's tensors.
         """
         tensors = {key: value for key, value in observation.items() if isinstance(value, Tensor)}
-        self._batch_size = next(iter(tensors.values())).shape[0] if tensors else 1
+        sizes = {
+            value.shape[0] for key, value in tensors.items() if key.startswith(OBS_PREFIX) and value.ndim
+        }
+        if len(sizes) > 1:
+            raise ValueError(f"Observation batch sizes disagree: {sorted(sizes)}.")
+        batch_size = next(iter(sizes), 1)
+        if self._batch_size is not None and batch_size != self._batch_size:
+            raise ValueError(
+                "Batch size changed within an episode. Reset the engine before changing environments."
+            )
+        if self._pending_dispatch is not None:
+            # A failed send or step left a gap in the sequence this policy depends on.
+            self.drop_queued_actions()
+        tasks = observation.get(TASK)
+        instructions = (tasks,) if isinstance(tasks, str) else tuple(tasks) if tasks is not None else ()
+        if self._instructions is not None and self._instructions != instructions:
+            # The queue holds one chunk for the whole batch.
+            self.drop_queued_actions()
+        self._instructions = instructions
+        self._batch_size = batch_size
         self._now = time
         self._record.observe(time, tensors if recorded is None else recorded)
         if self._runtime.should_request():
@@ -206,7 +244,8 @@ class SyncInferenceEngine(InferenceEngine):
         if queued is None:
             raise RuntimeError("The policy returned no action to execute.")
         action, provenance = queued
-        self._record.dispatched(action)
+        if OBS_ACTION in self._record.history or self._spec.complete_execution:
+            self._pending_dispatch = action
         self.prediction = self._runtime.take_prediction()
         return action
 
@@ -226,6 +265,7 @@ class SyncInferenceEngine(InferenceEngine):
                 self._postprocessor,
                 self._preprocessor(batch),
                 spec=self._spec,
+                batch_size=self._batch_size,
                 mode=ExecutionMode.CHUNK,
                 canonical_action_dim=self._action_dim or 0,
                 model_action_dim=self._model_action_dim,

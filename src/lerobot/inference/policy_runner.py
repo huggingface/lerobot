@@ -243,6 +243,7 @@ class PolicyRunner:
                 self.policy,
                 self.postprocessor,
                 prepared,
+                batch_size=1,
                 spec=self._policy_spec,
                 mode=mode,
                 canonical_action_dim=self.capabilities.action_feature.shape[0],

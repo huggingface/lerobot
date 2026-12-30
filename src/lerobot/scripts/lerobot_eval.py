@@ -343,6 +343,7 @@ def rollout(
 
             # Apply the next action.
             observation, reward, terminated, truncated, info = env.step(action_numpy)
+            engine.record_dispatch()
             if render_callback is not None:
                 render_callback(env)
 

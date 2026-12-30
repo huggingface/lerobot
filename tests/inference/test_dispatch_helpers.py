@@ -108,7 +108,7 @@ def test_permitted_ticks_pull_once_per_policy_action_and_send_each_interpolated_
     assert [target.item() for target in targets] == [3.0, 4.0, 5.0, 6.0] == robot.sent
     assert frames_built == 2, "the frame factory runs only when a new policy action is pulled"
     assert engine.frames == [{"built": 1}, {"built": 2}]
-    assert engine.dispatched == 4 and engine.acknowledged == 0 and robot.holds == 0
+    assert engine.dispatched == 2 and engine.acknowledged == 0 and robot.holds == 0
     assert timer.sections.count("infer") == 2 and timer.sections.count("send") == 4 and timer.starved == 0
 
 
@@ -126,7 +126,7 @@ def test_denial_before_the_pull_holds_acknowledges_and_clears_interpolation():
     assert len(engine.frames) == 2, "a denied tick pulls nothing"
     assert interpolator.needs_new_action(), "a denial clears buffered interpolation"
     assert robot.holds == 1 and engine.acknowledged == 1
-    assert robot.sent == [1.0, 1.5] and engine.dispatched == 2
+    assert robot.sent == [1.0, 1.5] and engine.dispatched == 1
 
 
 def test_permission_revoked_during_the_pull_never_sends_the_returned_action():

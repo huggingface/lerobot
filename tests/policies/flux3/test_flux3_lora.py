@@ -31,7 +31,7 @@ from lerobot.configs.default import DatasetConfig, PeftConfig
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
-from lerobot.inference import SyncInferenceEngine
+from lerobot.inference import SyncInferenceEngine, make_inference_pipeline
 from lerobot.optim.ema import ConstantEMAConfig
 from lerobot.policies import factory
 from lerobot.policies.factory import make_pre_post_processors
@@ -39,7 +39,6 @@ from lerobot.policies.flux3 import Flux3Config, Flux3Policy, make_flux3_pre_post
 from lerobot.policies.flux3.f3 import packing
 from lerobot.policies.flux3.f3.video_vae import VideoVAE
 from lerobot.policies.flux3.processor_flux3 import PAST_ACTIONS, ObservationHistoryNormalizerProcessorStep
-from lerobot.processor import make_inference_pipeline
 from lerobot.processor.device_processor import DeviceProcessorStep
 from lerobot.scripts.lerobot_train import make_dataloaders, train
 from lerobot.utils.constants import ACTION, ACTION_ANCHOR, OBS_ACTION, OBS_STATE

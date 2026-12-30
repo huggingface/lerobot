@@ -52,6 +52,7 @@ def predict_action(
 ) -> torch.Tensor:
     """
     Returns this control tick's robot action, predicting a new chunk when the last one has executed.
+    Call ``engine.record_dispatch()`` after a successful send.
 
     1. Prepares the observation by converting it to PyTorch tensors and adding a batch dimension.
     2. Hands it to ``engine``, which records it and, when its chunk has executed, runs the

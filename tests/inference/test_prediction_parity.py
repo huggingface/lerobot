@@ -21,11 +21,11 @@ import torch
 
 pytest.importorskip("datasets", reason="local rollout imports the dataset integration")
 
-from lerobot.inference import ExecutionMode, predict_chunk
+from lerobot.inference import ExecutionMode, make_inference_pipeline, predict_chunk
 from lerobot.lerobot_types import TransitionKey
 from lerobot.policies.pretrained import rtc_inputs
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
-from lerobot.processor import PolicyProcessorPipeline, ProcessorStep, make_inference_pipeline
+from lerobot.processor import PolicyProcessorPipeline, ProcessorStep
 from lerobot.utils.constants import ACTION
 from tests.inference.policy_helpers import (
     ConformingPolicy,
@@ -129,7 +129,9 @@ def test_local_and_remote_prefix_context_and_execution_slice_match(monkeypatch, 
     torch.testing.assert_close(remote_prefix, expected)
 
 
-@pytest.mark.parametrize("output", [torch.zeros(1, 7, 3), torch.full((1, 8, 3), float("nan"))])
+@pytest.mark.parametrize(
+    "output", [torch.zeros(2, 8, 3), torch.zeros(1, 7, 3), torch.full((1, 8, 3), float("nan"))]
+)
 def test_runner_rejects_invalid_policy_outputs(output):
     policy = ObservedPolicy(tiny_config())
     policy.output = output

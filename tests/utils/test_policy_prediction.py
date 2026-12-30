@@ -18,10 +18,10 @@ from types import SimpleNamespace
 
 import torch
 
+from lerobot.inference import PolicyProcessorStep
 from lerobot.lerobot_types import TransitionKey
 from lerobot.processor import (
     DataProcessorPipeline,
-    PolicyProcessorStep,
     ProcessorStep,
     batch_to_transition,
     create_transition,

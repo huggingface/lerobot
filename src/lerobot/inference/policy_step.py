@@ -15,19 +15,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 
 from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import EnvTransition, PolicyPrediction
+from lerobot.policies import PreTrainedPolicy
+from lerobot.processor import DataProcessorPipeline, ProcessorStep, batch_to_transition, transition_to_batch
 from lerobot.utils.constants import ACTION, PREDICTION
-
-from .converters import batch_to_transition, transition_to_batch
-from .pipeline import DataProcessorPipeline, ProcessorStep
-
-if TYPE_CHECKING:  # a runtime import would be circular: policies import this package
-    from lerobot.policies.pretrained import PreTrainedPolicy
 
 
 class PolicyProcessorStep(ProcessorStep):

@@ -133,6 +133,7 @@ def main():
                 # Process and send action to robot
                 robot_action_to_send = robot_action_processor((action_values, obs))
                 robot.send_action(robot_action_to_send)
+                engine.record_dispatch()
 
                 # Write to dataset
                 action_frame = build_dataset_frame(dataset.features, action_values, prefix=ACTION)

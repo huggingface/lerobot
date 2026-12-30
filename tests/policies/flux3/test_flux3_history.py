@@ -19,10 +19,9 @@ import torch
 pytest.importorskip("datasets")
 
 from lerobot.configs.types import FeatureType
-from lerobot.inference import SyncInferenceEngine
+from lerobot.inference import SyncInferenceEngine, make_inference_pipeline
 from lerobot.inference.history import policy_history
 from lerobot.policies.flux3 import Flux3Policy, make_flux3_pre_post_processors
-from lerobot.processor import make_inference_pipeline
 from lerobot.utils.constants import OBS_ACTION, OBS_STATE
 from tests.policies.flux3.helpers import TaskVideoVAE, rich_task_config, task_config
 
@@ -86,7 +85,10 @@ def test_executor_serves_the_training_layout(rich):
     ]
     executor = SyncInferenceEngine(policy, pre, post, observation_keys=[CAMERA, OBS_STATE])
     executor.reset()
-    executed = [executor.step(dict(frame), float(t)) for t, frame in enumerate(frames)]
+    executed = []
+    for t, frame in enumerate(frames):
+        executed.append(executor.step(dict(frame), float(t)))
+        executor.record_dispatch()
 
     pipeline = make_inference_pipeline(pre, policy, post)
     for start in range(0, ticks, cfg.n_action_steps):

@@ -650,6 +650,7 @@ class RTCInferenceEngine(InferenceEngine):
                         self._policy,
                         self._postprocessor,
                         preprocessed,
+                        batch_size=1,
                         spec=self._policy_spec,
                         mode=request.mode,
                         canonical_action_dim=self._canonical_action_dim,
