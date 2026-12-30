@@ -50,6 +50,7 @@ import base64
 import contextlib
 import functools
 import os
+import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -99,7 +100,7 @@ from .video_utils import FrameTimestampError
 if TYPE_CHECKING or _mcap_available:
     from mcap.records import Schema
 if TYPE_CHECKING:
-    from torchcodec.decoders import RawFrame
+    from torchcodec.decoders import ColorConverter, RawFrame
 if TYPE_CHECKING or _mcap_protobuf_available:
     from mcap_protobuf.decoder import DecoderFactory
 
@@ -152,8 +153,11 @@ class _GopFrameLRU:
         self._items.move_to_end(key)
         return self._items[key][0]
 
-    def put(self, key: tuple[int, str, int], frame: _CachedFrame) -> None:
-        nbytes = _cached_frame_nbytes(frame)
+    def put(self, key: tuple[int, str, int], frame: _CachedFrame, nbytes: int | None = None) -> None:
+        """``nbytes``: the frame's size, when the caller already knows it (see
+        ``_decode_gop_episode``); measured from the frame otherwise."""
+        if nbytes is None:
+            nbytes = _cached_frame_nbytes(frame)
         if key in self._items:
             self._total_bytes -= self._items[key][1]
         self._items[key] = (frame, nbytes)
@@ -261,23 +265,6 @@ def _physical_memory_bytes() -> int | None:
     return min(limits) if limits else None
 
 
-_CGROUP_CPU_MAX_FILE = Path("/sys/fs/cgroup/cpu.max")  # cgroup v2: "<quota> <period>" or "max <period>"
-
-
-def _usable_cpu_count() -> int:
-    """CPUs this process may run on: its CPU affinity (``os.cpu_count`` where that isn't
-    available), or the container's cgroup CPU quota when lower (``os.cpu_count`` reports
-    the host's CPUs inside Docker/Kubernetes)."""
-    affinity = getattr(os, "sched_getaffinity", None)  # Linux only
-    cpus = len(affinity(0)) if affinity is not None else (os.cpu_count() or 1)
-    try:
-        quota, period = _CGROUP_CPU_MAX_FILE.read_text().split()
-        cpus = min(cpus, max(1, int(quota) // int(period)))
-    except (OSError, ValueError):  # no cgroup v2, or "max" (no quota)
-        pass
-    return cpus
-
-
 def _dataloader_num_workers() -> int:
     """Number of DataLoader workers sharing this machine, 1 outside a worker process."""
     info = torch.utils.data.get_worker_info()
@@ -322,6 +309,21 @@ def _cached_frame_nbytes(frame: _CachedFrame) -> int:
     return sum(p.numel() * p.element_size() for p in frame.planes)
 
 
+_color_converters = threading.local()
+
+
+def _color_converter() -> ColorConverter:
+    """One TorchCodec ``ColorConverter`` per thread (the reader decodes cameras in
+    parallel threads): it keeps its conversion context between frames of the same
+    format, which a new converter per frame would set up again."""
+    converter = getattr(_color_converters, "converter", None)
+    if converter is None:
+        from torchcodec.decoders import ColorConverter
+
+        converter = _color_converters.converter = ColorConverter()
+    return converter
+
+
 def _frame_to_uint8_chw(frame: _CachedFrame) -> np.ndarray:
     """Cached frame -> channel-first uint8 RGB array. A decoder frame (``av.VideoFrame``
     or TorchCodec ``RawFrame``) is converted here, at serve time; an array (TorchCodec
@@ -330,11 +332,7 @@ def _frame_to_uint8_chw(frame: _CachedFrame) -> np.ndarray:
         return frame
     if isinstance(frame, av.VideoFrame):
         return np.transpose(frame.to_ndarray(format="rgb24"), (2, 0, 1))
-    from torchcodec.decoders import ColorConverter
-
-    # A converter is stateless per frame and costs microseconds: one per call keeps it
-    # out of thread-shared and pickled state.
-    return ColorConverter().convert(frame).data.numpy()
+    return _color_converter().convert(frame).data.numpy()
 
 
 def _convert_frame_dtype(array_uint8_chw: np.ndarray, dtype: DTypeLike) -> np.ndarray:
@@ -388,10 +386,12 @@ class McapDatasetReader(BaseDatasetReader):
             ``"torchcodec"``. Both decode through the identical muxed, SEI-stripped
             in-memory container (see ``mux_and_decode_by_position`` /
             ``mux_and_decode_by_position_torchcodec``) and recover the same frame content.
-            pyav is the default, unlike the default format's reader: a decode window runs
-            from the preceding keyframe, and pyav's frames are cached as decoded and
-            converted to RGB only when served, while torchcodec converts the whole window
-            (about twice slower per random read).
+            pyav is the default, unlike the default format's reader. A decode window runs
+            from the preceding keyframe, often over a hundred frames, so the FFmpeg decode
+            dominates and is the same in both backends; torchcodec's own speedups (a
+            reused per-file decoder, index-based seeking) don't apply to a fresh
+            in-memory buffer. With TorchCodec 0.17+ it ties pyav or is 5-9% slower; older
+            TorchCodec only outputs RGB and is about twice slower per cached random read.
         decode_pool_size: Max threads used to fetch/decode messages per batch.
         gop_frame_cache_bytes: Byte budget for the per-worker decoded-GOP-frame LRU
             (see ``_GopFrameLRU``), each DataLoader worker gets its own. Left as
@@ -661,7 +661,6 @@ class McapDatasetReader(BaseDatasetReader):
             )
         self._gop_frame_cache_requested = gop_frame_cache_bytes
         self._gop_frame_cache_workers: int | None = None
-        self._decode_cores = _usable_cpu_count()  # this process's share, see _ensure_open
         self._gop_frame_cache = _GopFrameLRU(0)
 
         self._decode_pool: ThreadPoolExecutor | None = None
@@ -677,7 +676,6 @@ class McapDatasetReader(BaseDatasetReader):
         if self._gop_frame_cache_workers != num_workers:
             self._gop_frame_cache = _GopFrameLRU(self._resolve_gop_frame_cache_bytes(num_workers))
             self._gop_frame_cache_workers = num_workers
-            self._decode_cores = max(1, _usable_cpu_count() // max(num_workers, 1))
 
     def _resolve_gop_frame_cache_bytes(self, num_workers: int) -> int:
         """This process's frame-cache budget: an explicit ``gop_frame_cache_bytes`` as
@@ -805,21 +803,12 @@ class McapDatasetReader(BaseDatasetReader):
 
         gop_decoded_by_ep: dict[int, dict[str, dict[int, np.ndarray]]] = {}
         if self._gop_codec:
-            # FFmpeg threads per decode: this process's share of the cores, split between
-            # the episodes decoded at once. A decoder sized to the whole machine in each of
-            # several workers oversubscribes it, and frame threading then costs more CPU
-            # per frame than it saves.
-            concurrent = min(len(grid_needs), self._decode_pool_size)
-            threads = self._decode_cores // concurrent
-            thread_count = 0 if threads >= _usable_cpu_count() else max(1, threads)
 
             def _fetch_gop(ep_idx: int) -> tuple[int, dict[str, dict[int, np.ndarray]]]:
                 keys_needed = {
                     key: ns_map for key, ns_map in matched_ns[ep_idx].items() if key in self._gop_codec
                 }
-                return ep_idx, (
-                    self._decode_gop_episode(ep_idx, keys_needed, thread_count) if keys_needed else {}
-                )
+                return ep_idx, self._decode_gop_episode(ep_idx, keys_needed) if keys_needed else {}
 
             gop_futures = [decode_pool.submit(_fetch_gop, ep_idx) for ep_idx in grid_needs]
             gop_decoded_by_ep = dict(future.result() for future in gop_futures)
@@ -942,7 +931,7 @@ class McapDatasetReader(BaseDatasetReader):
         return unpack_tensor(data, self._np_dtypes[key], self._feature_shapes[key])
 
     def _decode_gop_episode(
-        self, ep_idx: int, keys_needed: dict[str, dict[int, int]], thread_count: int = 0
+        self, ep_idx: int, keys_needed: dict[str, dict[int, int]]
     ) -> dict[str, dict[int, np.ndarray]]:
         """GOP-stream counterpart of ``_fetch_episode_messages``: for each GOP-encoded
         video key, expands every requested grid position's matched message into the
@@ -1022,9 +1011,15 @@ class McapDatasetReader(BaseDatasetReader):
                 # Frames are consumed as they're decoded, and targets converted right
                 # away, so memory stays within the cache budget instead of also holding a
                 # whole window (and a target can't be evicted before it's served).
+                # Every frame of one window has the same size (ingest checks a camera keeps
+                # one resolution), so it's measured once: for a TorchCodec RawFrame, that
+                # takes a torch op per frame, which added ~6 ms per item at ~300 frames.
                 targets = set(keys_needed[key].values())
-                for ns, frame in self._decode_messages_muxed(messages, codec_name, targets, thread_count):
-                    self._gop_frame_cache.put((ep_idx, key, ns), frame)
+                frame_nbytes = None
+                for ns, frame in self._decode_messages_muxed(messages, codec_name, targets):
+                    if frame_nbytes is None:
+                        frame_nbytes = _cached_frame_nbytes(frame)
+                    self._gop_frame_cache.put((ep_idx, key, ns), frame, frame_nbytes)
                     if ns in targets:
                         decoded[key][ns] = _convert_frame_dtype(_frame_to_uint8_chw(frame), out_dtype)
         return decoded
@@ -1051,11 +1046,7 @@ class McapDatasetReader(BaseDatasetReader):
         return groups
 
     def _decode_messages_muxed(
-        self,
-        messages: list[tuple[int, bytes]],
-        codec_name: str,
-        targets: set[int] | None = None,
-        thread_count: int = 0,
+        self, messages: list[tuple[int, bytes]], codec_name: str, targets: set[int] | None = None
     ) -> Generator[tuple[int, _CachedFrame]]:
         """Decode a time-ordered run of one camera's raw messages together through
         :func:`~lerobot.datasets.mcap_utils.mux_and_decode_by_position` -- the same
@@ -1079,16 +1070,16 @@ class McapDatasetReader(BaseDatasetReader):
         raw_messages = [d for _t, d in messages]
         frames: Iterable[tuple[int, _CachedFrame]]
         if self._video_backend == "torchcodec" and torchcodec_decodes_raw_frames():
-            frames = iter_decode_by_position_torchcodec(raw_messages, codec_name, thread_count)
+            frames = iter_decode_by_position_torchcodec(raw_messages, codec_name)
         elif self._video_backend == "torchcodec":
             positions = (
                 None if targets is None else [i for i, t in enumerate(message_log_times) if t in targets]
             )
             frames = mux_and_decode_by_position_torchcodec(
-                raw_messages, codec_name, thread_count, positions=positions
+                raw_messages, codec_name, positions=positions
             ).items()
         else:
-            frames = iter_decode_by_position(raw_messages, codec_name, thread_count)
+            frames = iter_decode_by_position(raw_messages, codec_name)
         for position, frame in frames:
             yield message_log_times[position], frame
 
