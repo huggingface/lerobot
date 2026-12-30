@@ -1390,6 +1390,27 @@ class PerSampleTransform(BatchedTransform):
         # the caller's input, so it is handed that input's dtype rather than the [0, 1] working copy.
         uint8_input = params.get("uint8_input", False)
         seeds = [None] * frames.shape[0] if params["seed"] is None else params["seed"].tolist()
+        # In-place erasing can use one private batch as both scratch space and output.
+        # Hooks may retain or replace individual samples, so keep stacking in that case.
+        erase = self.per_sample
+        if (
+            isinstance(erase, nn.Module)
+            and type(erase) is v2.RandomErasing
+            and erase.inplace
+            and not uint8_input
+            and type(frames) is Tensor
+            and not frames.requires_grad
+            and not erase._forward_hooks
+            and not erase._forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+        ):
+            batch = frames.clone(memory_format=torch.contiguous_format)
+            for sample, seed in zip(batch.unbind(0), seeds, strict=True):
+                with nullcontext() if seed is None else _seeded_default_generators(seed, batch.device):
+                    erase(sample)
+            return batch
+
         outputs = []
         for sample, seed in zip(frames.unbind(0), seeds, strict=True):
             if uint8_input:
