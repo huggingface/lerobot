@@ -16,7 +16,8 @@
 """``lerobot-annotate`` — populate ``language_persistent`` and
 ``language_events`` columns on a LeRobot dataset.
 
-Annotations live directly in ``data/chunk-*/file-*.parquet``.
+Annotations live directly in ``data/chunk-*/file-*.parquet``, or in ``frames.lance``
+for a dataset stored as Lance tables.
 
 Example:
 

@@ -46,8 +46,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import AnnotationPipelineConfig
-from .reader import EpisodeRecord, iter_episodes
+from .reader import EpisodeRecord
 from .staging import EpisodeStaging
+from .storage import make_annotation_storage
 from .validator import StagingValidator
 from .writer import LanguageColumnsWriter
 
@@ -90,7 +91,8 @@ class Executor:
     validator: StagingValidator
 
     def run(self, root: Path) -> PipelineRunSummary:
-        records = list(iter_episodes(root, only_episodes=self.config.only_episodes))
+        storage = make_annotation_storage(root)
+        records = list(storage.iter_episodes(self.config.only_episodes))
         n = len(records)
         if n == 0:
             raise ValueError(f"No episodes found under {root}/data/")
@@ -120,12 +122,13 @@ class Executor:
         print(f"[annotate] validator: {report.summary()}", flush=True)
 
         print(f"[annotate] writing parquet shards into {root}/data/...", flush=True)
-        written = self.writer.write_all(records, staging_dir, root)
+        written = storage.write(self.writer, records, staging_dir)
         print(f"[annotate] wrote {len(written)} shard(s); pipeline complete", flush=True)
 
         # Keep meta/info.json aligned with the parquet schema we just wrote.
         # Idempotent and additive: existing user metadata is preserved.
         self._ensure_annotation_metadata_in_info(root)
+        storage.info_updated()
 
         return PipelineRunSummary(phases=phases, written_paths=written, validation_report=report)
 

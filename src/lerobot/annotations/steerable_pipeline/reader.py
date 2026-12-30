@@ -47,8 +47,8 @@ class EpisodeRecord:
 
     episode_index: int
     episode_task: str
-    frame_timestamps: tuple[float, ...]
-    frame_indices: tuple[int, ...]
+    frame_timestamps: Sequence[float]
+    frame_indices: Sequence[int]
     data_path: Path
     row_offset: int  # row offset within the parquet file where this episode starts
     row_count: int  # number of rows for this episode
