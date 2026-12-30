@@ -1974,6 +1974,10 @@ class TestEmbodimentDriver:
         state[-10] = 1.0
         env = MagicMock()
         env.step.return_value = ({"agent_pos": state}, 0.0, False, False, {})
+
+        def reset() -> None:
+            state[0] = 0.75
+
         wrapper = {"unitree_g1": {0: SimpleNamespace(envs=[env])}}
         with patch("lerobot.envs.make_env", return_value=wrapper):
             try:
@@ -1989,9 +1993,11 @@ class TestEmbodimentDriver:
                 index = G1_29_JointIndex.kLeftElbow.value
                 wait_until(lambda: env.step.call_args.args[0][index * 5] == 0.25, "elbow command")
                 packet = env.step.call_args.args[0].reshape(NUM_MOTORS, 5)
+                env.reset.side_effect = reset
                 robot.reset()
                 np.testing.assert_allclose(packet[index], [0.25, 0.0, robot.kp[index], robot.kd[index], 0])
                 assert env.reset.call_count == 2
+                assert robot.read_state().q[0] == pytest.approx(0.75)
             finally:
                 robot.disconnect()
         assert not robot.is_connected
@@ -2055,6 +2061,32 @@ class TestEmbodimentDriver:
             tick.result(timeout=2)
             home.result(timeout=2)
         robot.sim_env.reset.assert_called_once_with()
+
+    def test_reset_discards_pending_legacy_feedback(self, make_robot: MakeRobot) -> None:
+        factory, mocks = make_robot
+        robot = factory()
+        reading, reset = threading.Event(), threading.Event()
+        env = SimpleNamespace(step=MagicMock(), reset=reset.set, close=MagicMock())
+
+        def read(timeout: float) -> Any:
+            if reading.is_set():
+                return None
+            if robot.is_connected:
+                reading.set()
+                assert reset.wait(2)
+            return mocks["lowstate_msg"]
+
+        mocks["subscriber_mock"].Read.side_effect = read
+        with patch("lerobot.envs.make_env", return_value={"hub_env": [SimpleNamespace(envs=[env])]}):
+            try:
+                robot.connect()
+                assert reading.wait(2)
+                with pytest.raises(TimeoutError, match="feedback"):
+                    robot.reset(feedback_timeout_s=0.1)
+                assert robot.read_state() is None
+            finally:
+                reset.set()
+                robot.disconnect()
 
     def test_g1_23_hardware_connect_uses_existing_backend(self, make_robot: MakeRobot) -> None:
         factory, _ = make_robot

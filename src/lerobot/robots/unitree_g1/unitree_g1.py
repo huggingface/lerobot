@@ -153,6 +153,7 @@ class UnitreeG1(Robot):
         self._lowstate: G1LowState | None = None
         self._lowstate_lock = threading.Lock()
         self._sim_lock = threading.Lock()
+        self._sim_generation = 0
         # Guards the shared lowcmd message: a controller tick, send_action(), reset() and the
         # shutdown path all publish through it, and a torn update still carries a valid CRC.
         self._lowcmd_lock = threading.Lock()
@@ -183,13 +184,16 @@ class UnitreeG1(Robot):
 
             # MuJoCo must not see a half-reset pose. Never hold the simulation
             # lock while waiting for a DDS packet.
+            generation = None
             if self.sim_env is None:
                 msg = self.lowstate_subscriber.Read()
             elif self._sim_channel is not None:
                 with self._sim_lock:
+                    generation = self._sim_generation
                     msg = self._sim_channel.Read()
             else:
                 with self._sim_lock:
+                    generation = self._sim_generation
                     self.sim_env.step()
                 msg = self.lowstate_subscriber.Read(timeout=0.1)
             if msg is not None:
@@ -219,12 +223,35 @@ class UnitreeG1(Robot):
                 lowstate.mode_machine = msg.mode_machine
 
                 with self._lowstate_lock:
-                    self._lowstate = lowstate
+                    # A reset can finish during a DDS read or while decoding a previous step.
+                    if generation is None or generation == self._sim_generation:
+                        self._lowstate = lowstate
 
             current_time = time.time()
             all_t_elapsed = current_time - start_time
             sleep_time = max(0, (self.control_dt - all_t_elapsed))  # maintain constant control dt
             time.sleep(sleep_time)
+
+    def _wait_for_lowstate(
+        self, timeout_s: float | None = None, stop_event: threading.Event | None = None
+    ) -> G1LowState:
+        """Wait for the first motor sample after connecting or resetting the simulator."""
+        timeout_s = 10.0 if timeout_s is None else timeout_s
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise RuntimeError("G1 stopped while waiting for motor feedback")
+            with self._lowstate_lock:
+                if self._lowstate is not None:
+                    return self._lowstate
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out waiting for G1 motor feedback ({timeout_s}s)")
+            delay = min(self.control_dt, remaining)
+            if stop_event is None:
+                time.sleep(delay)
+            else:
+                stop_event.wait(delay)
 
     def publish_lowcmd(
         self,
@@ -406,17 +433,7 @@ class UnitreeG1(Robot):
         self.msg = unitree_hg_msg_dds__LowCmd_()
         self.msg.mode_pr = 0
 
-        # Wait for first state message to arrive
-        lowstate = None
-        deadline = time.time() + 10.0
-        while lowstate is None:
-            with self._lowstate_lock:
-                lowstate = self._lowstate
-            if lowstate is None:
-                if time.time() > deadline:
-                    raise TimeoutError("Timed out waiting for robot state (10s)")
-                logger.warning("[UnitreeG1] Waiting for robot state...")
-                time.sleep(0.01)
+        lowstate = self._wait_for_lowstate()
         logger.info("[UnitreeG1] Connected to robot.")
         self.msg.mode_machine = lowstate.mode_machine
 
@@ -635,15 +652,23 @@ class UnitreeG1(Robot):
             self._command_generation += 1
             if self.config.is_simulation and self.sim_env is not None:
                 with self._sim_lock:
+                    with self._lowstate_lock:
+                        self._sim_generation += 1
+                        self._lowstate = None
                     if self._sim_channel is not None:
                         self._sim_channel.reset()
                     else:
                         self.sim_env.reset()
-                if stop_event is not None and stop_event.is_set():
-                    raise RuntimeError("Controller stopped during homing")
-                self.publish_lowcmd(
-                    {f"{motor.name}.q": float(default_positions[motor.value]) for motor in self.joint_index}
-                )
+                    if stop_event is not None and stop_event.is_set():
+                        raise RuntimeError("G1 stopped while resetting the simulator")
+                    self.publish_lowcmd(
+                        {
+                            f"{motor.name}.q": float(default_positions[motor.value])
+                            for motor in self.joint_index
+                        }
+                    )
+                if self.subscribe_thread is not None:
+                    self._wait_for_lowstate(feedback_timeout_s, stop_event)
             else:
                 total_time = 3.0
                 num_steps = int(total_time / control_dt)

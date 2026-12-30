@@ -39,7 +39,7 @@ from lerobot.controllers import (
     PreparedStep,
     require_controlled,
 )
-from lerobot.lerobot_types import RobotAction
+from lerobot.lerobot_types import RobotAction, RobotObservation
 from lerobot.utils.errors import DeviceNotConnectedError
 from tests.mocks.mock_low_level_robot import (
     ARMS,
@@ -1482,6 +1482,30 @@ class TestLifecycle:
             robot.disconnect()
         with other:
             assert driver.connects == 2
+
+    @pytest.mark.parametrize("reconnect", [True, False])
+    def test_pending_observation_cannot_cross_sessions(
+        self, connected: Any, driver: FakeDriver, reconnect: bool
+    ) -> None:
+        robot = connected(JoystickController())
+        read = driver.get_observation
+
+        def reset_while_reading() -> RobotObservation:
+            snapshot = read()
+            if reconnect:
+                robot.disconnect()
+                robot.connect()
+            else:
+                robot.reset()
+            driver.q[2] = 0.75
+            return snapshot
+
+        with (
+            patch.object(driver, "get_observation", reset_while_reading),
+            pytest.raises(RuntimeError, match="fresh observation"),
+        ):
+            robot.get_observation()
+        assert robot.get_observation()["elbow.q"] == 0.75
 
     def test_is_connected_spans_the_session(self, driver: FakeDriver) -> None:
         robot = ControlledRobot(driver, JoystickController())

@@ -631,9 +631,12 @@ class ControlledRobot(Robot):
         """
         with self.robot.control_lock:
             self._require_session()
+            generation = self._generation
         obs = self.robot.get_observation()
         with self.robot.control_lock:
             self._require_session()
+            if generation != self._generation:
+                raise RuntimeError("Robot session changed during observation. Read a fresh observation.")
             controller_state = dict(self._controller_state)
         if not obs or self.controller.observation_features is None:
             return obs
