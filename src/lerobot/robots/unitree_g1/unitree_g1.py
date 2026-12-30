@@ -694,7 +694,10 @@ class UnitreeG1(Robot):
                     if feedback_timeout_s is not None:
                         with self._lowstate_lock:
                             state = self._lowstate
-                        if state is None or time.monotonic() >= state.received_at + feedback_timeout_s:
+                        if (
+                            state is None
+                            or not 0 <= time.monotonic() - state.received_at < feedback_timeout_s
+                        ):
                             raise TimeoutError("Lost fresh motor feedback while homing the G1")
                     if stop_event is not None and stop_event.is_set():
                         raise RuntimeError("Controller stopped during homing")

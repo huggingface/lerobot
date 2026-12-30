@@ -814,14 +814,26 @@ class TestCommandTimeout:
         assert controller.wait_steps() == {}
 
     @pytest.mark.parametrize("field", ["command_timeout_s", "feedback_timeout_s"])
-    def test_timeouts_must_be_positive(self, driver: FakeDriver, field: str) -> None:
+    @pytest.mark.parametrize("value", [0.0, float("inf"), float("nan")])
+    def test_timeouts_must_be_positive_and_finite(self, driver: FakeDriver, field: str, value: float) -> None:
         controller = JoystickController()
-        setattr(controller, field, 0.0)
+        setattr(controller, field, value)
         with pytest.raises(ValueError, match="must be positive"):
             ControlledRobot(driver, controller)
 
 
 class TestFeedbackTimeout:
+    @pytest.mark.parametrize("timestamp", [float("nan"), float("inf"), 101.0])
+    def test_invalid_motor_timestamp_ends_session(self, clocked: Any, timestamp: float) -> None:
+        robot = clocked(JoystickController())
+        driver = robot.robot
+        with driver.control_lock:
+            driver.feedback_at = timestamp
+            with pytest.raises(TimeoutError, match="feedback"):
+                robot.send_action({"elbow.q": 0.3})
+        assert driver.packets[-1] == ("stop",)
+        assert "direct" not in driver.kinds()
+
     def test_lost_feedback_stops_the_robot(self, clocked: Any, clock: FakeClock) -> None:
         controller = JoystickController()
         ages: list[float] = []
@@ -918,6 +930,28 @@ class TestInferenceWatchdog:
         controller.feedback_timeout_s = 0.05
         yield controller
         controller.gate.set()
+
+    def test_blocked_motor_read_expires_before_it_returns(
+        self, clocked: Any, clock: WatchedClock, controller: JoystickController
+    ) -> None:
+        robot = clocked(controller)
+        driver = robot.robot
+        entered, release = threading.Event(), threading.Event()
+
+        def read() -> None:
+            entered.set()
+            # Outlast wait_until so only the watchdog can stop the robot in time.
+            assert release.wait(2 * WAIT_S)
+
+        with patch.object(driver, "read_state", read):
+            try:
+                assert entered.wait(WAIT_S)
+                clock.advance(0.1)
+                driver.wait_until("stop")
+            finally:
+                release.set()
+        wait_for_controller_threads_to_exit()
+        assert driver.packets[-1] == ("stop",)
 
     def test_stuck_step_stops_the_robot_before_it_returns(
         self, clocked: Any, clock: WatchedClock, controller: JoystickController
@@ -1018,19 +1052,22 @@ class TestInferenceWatchdog:
     ) -> None:
         robot = clocked(controller)
         driver = robot.robot
-        read_state = driver.read_state
-        reading, release = threading.Event(), threading.Event()
+        tick = robot._tick
+        idle, release = threading.Event(), threading.Event()
 
-        def held_read() -> Any:
-            reading.set()
+        def wait_between_ticks(*args: Any) -> bool:
+            idle.set()
             assert release.wait(WAIT_S)
-            return read_state()
+            return tick(*args)
 
-        with patch.object(driver, "read_state", side_effect=held_read):
-            assert reading.wait(WAIT_S)
-            clock.advance(0.1)  # The last feedback is stale, but no step is running on it.
-            clock.wait_for_watchdog()
-            release.set()
+        # Pause before the tick. A blocked read inside the tick is a feedback failure.
+        with patch.object(robot, "_tick", wait_between_ticks):
+            try:
+                assert idle.wait(WAIT_S)
+                clock.advance(0.1)
+                clock.wait_for_watchdog()
+            finally:
+                release.set()
             controller.wait_steps()
 
         assert "stop" not in driver.kinds()

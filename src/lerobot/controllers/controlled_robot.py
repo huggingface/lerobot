@@ -179,8 +179,9 @@ class ControlledRobot(Robot):
     ) -> None:
         if not isinstance(robot, LowLevelControl):
             raise TypeError(f"{robot.name} does not expose the low-level control a controller needs")
-        if not (controller.command_timeout_s > 0 and controller.feedback_timeout_s > 0):
-            raise ValueError("Controller command_timeout_s and feedback_timeout_s must be positive")
+        timeouts = (controller.command_timeout_s, controller.feedback_timeout_s, step_timeout_s)
+        if not all(math.isfinite(value) and value > 0 for value in timeouts):
+            raise ValueError("Controller command, feedback and step timeouts must be positive and finite")
         self._joints = JointMap(robot.state_joint_names, robot.writable_joint_names, controller)
         # Robot.__init__ is deliberately not called: it would give the wrapper its own calibration
         # state, drifting from the robot's once calibrate() runs. __getattr__ delegates instead.
@@ -444,6 +445,8 @@ class ControlledRobot(Robot):
 
     def _check_feedback(self, received_at: float) -> None:
         now = self._clock()
+        if not math.isfinite(received_at) or received_at > now:
+            raise TimeoutError(f"Invalid motor feedback timestamp: {received_at}")
         if now >= received_at + self.controller.feedback_timeout_s:
             age = now - received_at
             raise TimeoutError(
@@ -585,14 +588,16 @@ class ControlledRobot(Robot):
             if self._resetting or generation != self._generation:
                 # Reset started or finished while this step was waiting.
                 return False
-            state = self.robot.read_state()
-            if state is None:
-                self._check_feedback(self._last_feedback_at)
-                return False
-            self._check_feedback(state.received_at)
-            self._last_feedback_at = state.received_at
-            self._inference_deadline = state.received_at + self.controller.feedback_timeout_s
+            # A stalled read must not extend the lifetime of the last motor sample.
+            self._inference_deadline = self._last_feedback_at + self.controller.feedback_timeout_s
             try:
+                state = self.robot.read_state()
+                if state is None:
+                    self._check_feedback(self._last_feedback_at)
+                    return False
+                self._check_feedback(state.received_at)
+                self._last_feedback_at = state.received_at
+                self._inference_deadline = state.received_at + self.controller.feedback_timeout_s
                 step = self.controller.prepare_step(command, self._joints.state(state))
                 targets = self._joints.targets(step.targets)
                 observation = step.observation
