@@ -23,6 +23,7 @@ from lerobot.robots.so_follower import (
     SO100Follower,
     SO100FollowerConfig,
 )
+from lerobot.utils.errors import DeviceNotConnectedError
 
 
 def _make_bus_mock() -> MagicMock:
@@ -86,6 +87,65 @@ def test_connect_disconnect(follower):
 
     follower.disconnect()
     assert not follower.is_connected
+
+    with pytest.raises(DeviceNotConnectedError):
+        follower.disconnect()
+
+
+@pytest.mark.parametrize("bus_connected", [True, False])
+def test_disconnect_after_camera_loss(follower, bus_connected):
+    follower.config.disable_torque_on_disconnect = False
+    wrist = MagicMock(is_connected=True)
+    view = MagicMock(is_connected=True)
+    follower.cameras = {"wrist": wrist, "view": view}
+    follower.connect()
+    view.is_connected = False
+    follower.bus.is_connected = bus_connected
+    assert not follower.is_connected
+
+    follower.disconnect()
+
+    if bus_connected:
+        follower.bus.disconnect.assert_called_once_with(False)
+    else:
+        follower.bus.disconnect.assert_not_called()
+    wrist.disconnect.assert_called_once_with()
+    view.disconnect.assert_not_called()
+
+
+def test_connect_rolls_back_after_camera_failure(follower):
+    wrist = MagicMock(is_connected=True)
+    wrist.disconnect.side_effect = OSError("failed to close wrist camera")
+    view = MagicMock(is_connected=False)
+    view.connect.side_effect = ConnectionError("failed to open view camera")
+    follower.cameras = {"wrist": wrist, "view": view}
+
+    with pytest.raises(ConnectionError, match="failed to open view camera") as exc:
+        follower.connect()
+
+    assert not follower.bus.is_connected
+    wrist.disconnect.assert_called_once_with()
+    view.disconnect.assert_not_called()
+    assert "failed to close wrist camera" in exc.value.__notes__[0]
+
+
+def test_disconnect_attempts_every_device(follower):
+    wrist = MagicMock(is_connected=True)
+    view = MagicMock(is_connected=True)
+    follower.cameras = {"wrist": wrist, "view": view}
+    follower.connect()
+    wrist.disconnect.side_effect = OSError("wrist")
+
+    def fail_bus_disconnect(disable_torque: bool) -> None:
+        follower.bus.is_connected = False
+        raise OSError("bus")
+
+    follower.bus.disconnect.side_effect = fail_bus_disconnect
+    with pytest.raises(ExceptionGroup) as exc:
+        follower.disconnect()
+
+    assert [str(error) for error in exc.value.exceptions] == ["bus", "wrist"]
+    view.disconnect.assert_called_once_with()
 
 
 def test_get_observation(follower):

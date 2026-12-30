@@ -26,6 +26,7 @@ from lerobot.motors import (
     SerialMotorsBus,
 )
 from lerobot.utils.decorators import check_if_already_connected, check_if_not_connected
+from lerobot.utils.errors import DeviceNotConnectedError
 
 from ..robot import Robot
 from ..utils import ensure_safe_goal_position
@@ -119,16 +120,23 @@ class SOFollower(Robot):
         """
 
         self.bus.connect()
-        if not self.is_calibrated and calibrate:
-            logger.info(
-                "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
-            )
-            self.calibrate()
+        try:
+            if not self.is_calibrated and calibrate:
+                logger.info(
+                    "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
+                )
+                self.calibrate()
 
-        for cam in self.cameras.values():
-            cam.connect()
+            for cam in self.cameras.values():
+                cam.connect()
 
-        self.configure()
+            self.configure()
+        except BaseException as error:
+            try:
+                self.disconnect()
+            except Exception as cleanup_error:
+                error.add_note(f"Failed to disconnect {self} after connection failure: {cleanup_error!r}")
+            raise
         logger.info(f"{self} connected.")
 
     @property
@@ -216,12 +224,32 @@ class SOFollower(Robot):
         self.bus.sync_write("Goal_Position", goal_pos)
         return {f"{motor}.pos": val for motor, val in goal_pos.items()}
 
-    @check_if_not_connected
-    def disconnect(self):
-        self.bus.disconnect(self.config.disable_torque_on_disconnect)
-        for cam in self.cameras.values():
-            cam.disconnect()
+    def disconnect(self) -> None:
+        """Close the motor bus and each connected camera even if another device fails."""
+        errors: list[BaseException] = []
+        was_connected = self.bus.is_connected
+        if was_connected:
+            try:
+                self.bus.disconnect(self.config.disable_torque_on_disconnect)
+            except BaseException as error:
+                errors.append(error)
 
+        for cam in self.cameras.values():
+            try:
+                if cam.is_connected:
+                    was_connected = True
+                    cam.disconnect()
+            except BaseException as error:
+                errors.append(error)
+
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup(f"Failed to disconnect {self}", errors)
+        if not was_connected:
+            raise DeviceNotConnectedError(
+                f"{self.__class__.__name__} is not connected. Run `.connect()` first."
+            )
         logger.info(f"{self} disconnected.")
 
 
