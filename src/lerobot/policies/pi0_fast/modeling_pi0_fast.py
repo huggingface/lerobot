@@ -18,7 +18,7 @@ import builtins
 import logging
 from copy import copy
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import torch
@@ -63,10 +63,6 @@ from ..common.vla_utils import pad_vector, prepare_attention_masks_4d, resize_wi
 from ..pretrained import PreTrainedPolicy, T
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_pi0_fast import PI0FastConfig
-
-
-class ActionSelectKwargs(TypedDict, total=False):
-    temperature: float | None
 
 
 class GemmaConfig:  # see openpi `gemma.py: Config`
@@ -981,9 +977,6 @@ class PI0FastPolicy(PreTrainedPolicy):
             if model_value is not None:
                 model_value.rtc_processor = self.rtc_processor
 
-    def _rtc_enabled(self) -> bool:
-        return self.config.rtc_config is not None and self.config.rtc_config.enabled
-
     def _preprocess_images(self, batch: dict[str, Tensor]) -> tuple[list[Tensor], list[Tensor]]:
         """Preprocess images for the model.
 
@@ -1068,13 +1061,13 @@ class PI0FastPolicy(PreTrainedPolicy):
         return self._paligemma_tokenizer.vocab_size - 1 - self.config.fast_skip_tokens - tokens
 
     def decode_actions_with_fast(
-        self, token_ids: list[int], time_horizon: int, action_dim: int, relaxed_decoding: bool = True
+        self, token_ids: list[torch.Tensor], time_horizon: int, action_dim: int, relaxed_decoding: bool = True
     ) -> np.ndarray:
         """
         Decodes action token IDs back to continuous action values using the FAST tokenizer.
 
         Args:
-            token_ids: List of token IDs to decode.
+            token_ids: One vector of FAST token IDs per sample.
             time_horizon: The number of timesteps for actions.
             action_dim: The dimensionality of each action.
             relaxed_decoding: Whether to use relaxed decoding (allows partial sequences).
@@ -1182,12 +1175,12 @@ class PI0FastPolicy(PreTrainedPolicy):
 
             cleaned_tokens.append(token_seq)
 
-        # Convert token strings back to IDs
+        # BPE decoding and the inverse DCT run on the CPU.
         raw_action_tokens = [
             torch.tensor(
                 self._paligemma_tokenizer.convert_tokens_to_ids(token_seq),
                 dtype=torch.long,
-                device=tokens.device,
+                device="cpu",
             )
             for token_seq in cleaned_tokens
         ]
@@ -1246,8 +1239,8 @@ class PI0FastPolicy(PreTrainedPolicy):
                 temperature=temperature,
             )
 
-        # Detokenize action tokens to continuous actions
-        action_horizon = self.config.n_action_steps
+        # The inverse DCT needs the full training horizon, even for shorter playback.
+        action_horizon = self.config.chunk_size
         if self.config.output_features is None:
             raise ValueError("output_features must be set (validate_features) before predicting actions")
         action_dim = self.config.output_features[ACTION].shape[0]
