@@ -41,6 +41,7 @@ from lerobot.rollout import (  # noqa: E402
     EpisodicStrategyConfig,
     status,
 )
+from lerobot.rollout.context import _validate_resumed_dataset  # noqa: E402
 from lerobot.rollout.strategies import BaseStrategy, DAggerStrategy, EpisodicStrategy  # noqa: E402
 from lerobot.utils.action_interpolator import ActionInterpolator  # noqa: E402
 from lerobot.utils.cycle_timer import CycleTimer  # noqa: E402
@@ -707,11 +708,25 @@ def test_rollout_dataset_resume(monkeypatch, fps, recorded, error):
     ],
 )
 def test_resume_rejects_missing_state_column(recorded, current):
-    from lerobot.rollout import context
-
     dataset = SimpleNamespace(fps=30, features=recorded)
     with pytest.raises(ValueError, match=r"observation\.state names"):
-        context._validate_resumed_dataset(dataset, 30, current)
+        _validate_resumed_dataset(dataset, 30, current)
+
+
+@pytest.mark.parametrize(
+    "recorded", [{}, {"dtype": "int64", "shape": (1,)}, {"dtype": "bool", "shape": (2,)}]
+)
+def test_resume_checks_dagger_column_before_recording(recorded):
+    current = DAggerStrategyConfig().extra_dataset_features()
+    dataset = SimpleNamespace(fps=30, features={"intervention": recorded} if recorded else {})
+    with pytest.raises(ValueError, match="intervention"):
+        _validate_resumed_dataset(dataset, 30, current)
+
+
+def test_resume_allows_matching_dagger_column_with_dataset_metadata():
+    current = DAggerStrategyConfig().extra_dataset_features()
+    dataset = SimpleNamespace(fps=30, features={**current, "timestamp": {"dtype": "float32"}})
+    _validate_resumed_dataset(dataset, 30, current)
 
 
 def test_setup_defaults_to_starting_the_engine():

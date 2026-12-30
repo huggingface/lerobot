@@ -39,7 +39,7 @@ from lerobot.common.robot_features import (
     resolve_action_layout,
 )
 from lerobot.configs import FeatureType, PreTrainedConfig
-from lerobot.datasets import LeRobotDataset
+from lerobot.datasets import LeRobotDataset, validate_features_presence
 from lerobot.envs import make_env_pre_post_processors, validate_checkpoint
 from lerobot.inference import (
     FeatureSpec,
@@ -72,7 +72,7 @@ from lerobot.remote_inference import RemoteClient, RemoteInferenceEngine
 from lerobot.robots import Robot, check_control_rate, make_robot_from_config
 from lerobot.robots.sim_robot import SimRobot
 from lerobot.teleoperators import Teleoperator, make_teleoperator_from_config
-from lerobot.utils.constants import ACTION, OBS_STATE
+from lerobot.utils.constants import ACTION, DEFAULT_FEATURES, OBS_STATE
 from lerobot.utils.feature_utils import hw_to_dataset_features
 from lerobot.utils.import_utils import _peft_available, require_package
 
@@ -415,7 +415,7 @@ def _finalize_dataset_on_setup_error(dataset: LeRobotDataset | None) -> None:
 
 
 def _validate_resumed_dataset(dataset: LeRobotDataset, fps: float, dataset_features: dict[str, dict]) -> None:
-    """Require the same frame rate and component order for recorded actions and states."""
+    """Check the frame schema before rollout can issue commands."""
     if not math.isclose(dataset.fps, fps):
         raise ValueError(f"The resumed dataset records at {dataset.fps} fps: pass --fps={dataset.fps}")
 
@@ -431,6 +431,18 @@ def _validate_resumed_dataset(dataset: LeRobotDataset, fps: float, dataset_featu
                 f"Cannot resume: {key} names must match in the same order. "
                 f"Dataset: {recorded_names}, rollout: {current_names}."
             )
+
+    # add_frame fills in the dataset bookkeeping columns. Every other column must
+    # match the rollout, including strategy-specific fields such as intervention.
+    recorded = set(dataset.features) - set(DEFAULT_FEATURES)
+    current = set(dataset_features) - set(DEFAULT_FEATURES)
+    if mismatch := validate_features_presence(current, recorded):
+        raise ValueError(f"Cannot resume: {mismatch}")
+    for key in current:
+        expected = dataset.features[key]
+        actual = dataset_features[key]
+        if expected.get("dtype") != actual.get("dtype") or expected.get("shape") != actual.get("shape"):
+            raise ValueError(f"Cannot resume: {key} dtype and shape must match the recording.")
 
 
 def _build_rollout_dataset(cfg: RolloutConfig, robot: Robot, dataset_features: dict) -> LeRobotDataset | None:

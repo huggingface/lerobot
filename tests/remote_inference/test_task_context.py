@@ -41,6 +41,7 @@ def setup(monkeypatch, tmp_path):
         name="test_position_robot",
         robot_type="test_position_robot",
         supports_position_hold=True,
+        supports_position_interpolation=True,
         supports_command_hold=False,
         action_features={"a.pos": float, "b.pos": float},
         observation_features={"a.pos": float, "b.pos": float},
@@ -121,8 +122,8 @@ def test_initial_length_guard_validates_the_instruction_actually_used(setup, rec
 def resumed_dataset(setup, monkeypatch):
     cfg, _, robot, _ = setup
     features = {
-        "action": {"names": list(robot.action_features)},
-        "observation.state": {"names": list(robot.observation_features)},
+        "action": {"names": list(robot.action_features), "shape": (2,), "dtype": "float32"},
+        "observation.state": {"names": list(robot.observation_features), "shape": (2,), "dtype": "float32"},
     }
     dataset = Mock(fps=cfg.fps, features=features, num_episodes=1)
     monkeypatch.setattr(context.LeRobotDataset, "resume", Mock(return_value=dataset))
