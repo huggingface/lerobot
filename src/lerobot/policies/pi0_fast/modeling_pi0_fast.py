@@ -24,12 +24,10 @@ from typing import TYPE_CHECKING, TypedDict, Unpack, cast
 import torch
 from torch import Tensor, nn
 
-from lerobot.utils.hub import split_hub_reference
 from lerobot.utils.import_utils import _transformers_available, require_package
 
 # Conditional import for type checking and lazy loading
 if TYPE_CHECKING or _transformers_available:
-    from transformers import AutoProcessor, AutoTokenizer
     from transformers.models.auto import CONFIG_MAPPING
 
     from ..pi_gemma import (
@@ -38,8 +36,6 @@ if TYPE_CHECKING or _transformers_available:
     )
 else:
     CONFIG_MAPPING = None
-    AutoProcessor = None
-    AutoTokenizer = None
     PiGemmaModel = None
     PaliGemmaForConditionalGenerationWithPiGemma = None
 
@@ -56,7 +52,7 @@ from ..common.vla_utils import pad_vector, prepare_attention_masks_4d, resize_wi
 from ..pretrained import PreTrainedPolicy, T
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_pi0_fast import PI0FastConfig
-from .processor_pi0_fast import decode_pi0_fast_actions, find_saved_action_tokenizer
+from .processor_pi0_fast import PI0FastActionDecoder
 
 
 class ActionSelectKwargs(TypedDict, total=False):
@@ -218,12 +214,15 @@ class PI0FastPytorch(nn.Module):  # see openpi `PI0Pytorch`
         self,
         config: PI0FastConfig,
         rtc_processor: RTCProcessor | None = None,
-        paligemma_tokenizer: "AutoTokenizer | None" = None,
+        *,
+        bos_token_id: int,
+        end_token_id: int,
     ):
         super().__init__()
         self.config = config
         self.rtc_processor = rtc_processor
-        self._paligemma_tokenizer = paligemma_tokenizer
+        self.bos_token_id = bos_token_id
+        self.end_token_id = end_token_id
 
         paligemma_config = get_gemma_config(config.paligemma_variant)
 
@@ -240,14 +239,6 @@ class PI0FastPytorch(nn.Module):  # see openpi `PI0Pytorch`
         if config.compile_model:
             self.sample_actions_fast = torch.compile(self.sample_actions_fast, mode=config.compile_mode)
             self.forward = torch.compile(self.forward, mode=config.compile_mode)  # type: ignore[method-assign]
-
-    def _require_paligemma_tokenizer(self) -> "AutoTokenizer":
-        """The PaliGemma tokenizer autoregressive decoding needs for its BOS / end-of-action ids."""
-        if self._paligemma_tokenizer is None:
-            raise ValueError(
-                "PI0FastPytorch needs a PaliGemma tokenizer to decode actions; pass `paligemma_tokenizer`."
-            )
-        return self._paligemma_tokenizer
 
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing for memory optimization."""
@@ -524,10 +515,9 @@ class PI0FastPytorch(nn.Module):  # see openpi `PI0Pytorch`
         bsize = tokens.shape[0]
         device = tokens.device
         lm_head = self.paligemma_with_expert.paligemma.lm_head
-        tokenizer = self._require_paligemma_tokenizer()
 
         # add bos token after tokens
-        bos_token = torch.full((bsize, 1), tokenizer.bos_token_id, dtype=torch.long, device=device)
+        bos_token = torch.full((bsize, 1), self.bos_token_id, dtype=torch.long, device=device)
         tokens = torch.cat([tokens, bos_token], dim=1)
         masks = torch.cat([masks, torch.ones((bsize, 1), dtype=torch.bool, device=device)], dim=1)
 
@@ -622,19 +612,17 @@ class PI0FastPytorch(nn.Module):  # see openpi `PI0Pytorch`
         bsize = tokens.shape[0]
         device = tokens.device
         lm_head = self.paligemma_with_expert.paligemma.lm_head
-        tokenizer = self._require_paligemma_tokenizer()
 
         # detokenize_actions() cuts at the first "|", so greedy decoding can stop once
         # every sequence has emitted it. Keep stochastic decoding unchanged because
         # skipping multinomial calls would shift the RNG state for subsequent calls.
-        end_of_action_token_id = tokenizer.convert_tokens_to_ids("|")
         finished = torch.zeros(bsize, dtype=torch.bool, device=device) if temperature == 0 else None
 
         # --- 1. PREFILL PHASE ---
         # Process Images + Text Prompt + BOS token once to populate the KV cache.
 
         # Add BOS token to the prompt
-        bos_token = torch.full((bsize, 1), tokenizer.bos_token_id, dtype=torch.long, device=device)
+        bos_token = torch.full((bsize, 1), self.bos_token_id, dtype=torch.long, device=device)
         tokens_in = torch.cat([tokens, bos_token], dim=1)
         masks_in = torch.cat([masks, torch.ones((bsize, 1), dtype=torch.bool, device=device)], dim=1)
 
@@ -680,7 +668,7 @@ class PI0FastPytorch(nn.Module):  # see openpi `PI0Pytorch`
         generated_action_tokens = torch.zeros((bsize, max_decoding_steps), dtype=torch.long, device=device)
         generated_action_tokens[:, 0] = next_token.squeeze(-1)
         if finished is not None:
-            finished |= next_token.squeeze(-1) == end_of_action_token_id
+            finished |= next_token.squeeze(-1) == self.end_token_id
             if bool(finished.all()):
                 return generated_action_tokens
 
@@ -734,7 +722,7 @@ class PI0FastPytorch(nn.Module):  # see openpi `PI0Pytorch`
             generated_action_tokens[:, t] = next_token.squeeze(-1)
 
             if finished is not None:
-                finished |= next_token.squeeze(-1) == end_of_action_token_id
+                finished |= next_token.squeeze(-1) == self.end_token_id
                 if bool(finished.all()):
                     break
 
@@ -762,50 +750,13 @@ class PI0FastPolicy(PreTrainedPolicy):
         config.validate_features()
         self.config = config
 
-        # Load tokenizers first
-        try:
-            # Decode with the FAST tokenizer the processor encodes with: the copy saved in the
-            # checkpoint, or the configured one.
-            action_tokenizer_path = None
-            if config.pretrained_path is not None:
-                action_tokenizer_path = find_saved_action_tokenizer(
-                    config.pretrained_path, config.action_tokenizer_name, revision=config.pretrained_revision
-                )
-            repo_id, revision = split_hub_reference(action_tokenizer_path or config.action_tokenizer_name)
-            self.action_tokenizer = AutoProcessor.from_pretrained(
-                repo_id, trust_remote_code=config.trust_remote_code, revision=revision, code_revision=revision
-            )
-
-            # Load PaliGemma tokenizer for token conversion
-            repo_id, revision = split_hub_reference(config.text_tokenizer_name)
-            self._paligemma_tokenizer = AutoTokenizer.from_pretrained(
-                repo_id,
-                trust_remote_code=config.trust_remote_code,
-                add_eos_token=True,
-                add_bos_token=False,
-                revision=revision,
-                code_revision=revision,
-            )
-
-            logging.info("Loaded FAST tokenizer for action detokenization")
-        except Exception as e:
-            logging.error(f"Failed to load FAST tokenizer for action detokenization: {e}")
-            logging.error("Tokenizer loading is required for proper policy initialization; aborting.")
-            hint = (
-                ""
-                if config.trust_remote_code
-                else " The FAST action tokenizer runs custom code: after reviewing it, pass "
-                "--policy.trust_remote_code=true (--model.trust_remote_code=true for lerobot-policy-server) "
-                "or trust_remote_code=True in Python."
-            )
-            raise RuntimeError(
-                f"Failed to load required tokenizers for PI0FastPolicy initialization.{hint}"
-            ) from e
-
-        # Initialize the core PI0Fast model
+        self.action_decoder = PI0FastActionDecoder.from_config(config)
         self.init_rtc_processor()
         self.model = PI0FastPytorch(
-            config, rtc_processor=self.rtc_processor, paligemma_tokenizer=self._paligemma_tokenizer
+            config,
+            rtc_processor=self.rtc_processor,
+            bos_token_id=self.action_decoder.bos_token_id,
+            end_token_id=self.action_decoder.end_token_id,
         )
 
         # Enable gradient checkpointing if requested
@@ -1084,20 +1035,7 @@ class PI0FastPolicy(PreTrainedPolicy):
         Returns:
             The continuous action tensor. Shape: (B, action_horizon, action_dim) or (action_horizon, action_dim)
         """
-        if self.action_tokenizer is None or self._paligemma_tokenizer is None:
-            raise ValueError(
-                "Action tokenizer not initialized. Make sure fast_only=True in config and tokenizers loaded successfully."
-            )
-
-        return decode_pi0_fast_actions(
-            tokens,
-            self._paligemma_tokenizer,
-            self.action_tokenizer,
-            action_horizon=action_horizon,
-            action_dim=action_dim,
-            fast_skip_tokens=self.config.fast_skip_tokens,
-            validate_prefix=self.config.validate_action_token_prefix,
-        )
+        return self.action_decoder.decode(tokens, action_horizon, action_dim)
 
     @torch.no_grad()
     def select_action(self, batch: dict[str, Tensor]) -> Tensor:

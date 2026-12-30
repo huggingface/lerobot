@@ -535,6 +535,11 @@ class ActionTokenizerProcessorStep(ComplementaryDataProcessorStep):
             code_revision=revision,
         )
 
+    @property
+    def paligemma_tokenizer(self) -> Any:
+        """Return the text tokenizer paired with this action vocabulary."""
+        return self._paligemma_tokenizer
+
     def complementary_data(self, complementary_data: dict[str, Any]) -> dict[str, Any]:
         """
         Tokenizes the transition's action and adds the tokens and mask to the complementary data.

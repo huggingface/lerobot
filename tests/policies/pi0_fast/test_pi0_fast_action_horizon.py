@@ -30,6 +30,7 @@ from scipy.fft import dct, idct  # noqa: E402
 from lerobot.configs import FeatureType, PolicyFeature  # noqa: E402
 from lerobot.policies.pi0_fast.configuration_pi0_fast import PI0FastConfig  # noqa: E402
 from lerobot.policies.pi0_fast.modeling_pi0_fast import PI0FastPolicy  # noqa: E402
+from lerobot.policies.pi0_fast.processor_pi0_fast import PI0FastActionDecoder  # noqa: E402
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS  # noqa: E402
 
 PolicyCase = tuple[PI0FastPolicy, dict[str, torch.Tensor], torch.Tensor, Mock]
@@ -67,16 +68,25 @@ def policy_and_actions(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
     code_ids = [vocab_size - 1 - policy.config.fast_skip_tokens - code for code in encoded]
     vocabulary = {1: "Action", 2: ":", 3: "|", code_ids[0]: "code0", code_ids[1]: "code1"}
     inverse_vocabulary = {value: key for key, value in vocabulary.items()}
-    policy._paligemma_tokenizer = SimpleNamespace(
+    text_tokenizer = SimpleNamespace(
+        bos_token_id=0,
         vocab_size=vocab_size,
         encode=lambda text, **kwargs: [1, 2],
         convert_ids_to_tokens=lambda ids: [vocabulary[token] for token in ids],
         convert_tokens_to_ids=inverse_vocabulary.__getitem__,
     )
-    policy.action_tokenizer = SimpleNamespace(
+    action_tokenizer = SimpleNamespace(
         min_token=min_token,
         scale=10,
         bpe_tokenizer=SimpleNamespace(decode=lambda tokens: encoded[int(tokens[0])]),
+    )
+    policy.action_decoder = PI0FastActionDecoder(
+        SimpleNamespace(
+            paligemma_tokenizer=text_tokenizer,
+            action_tokenizer=action_tokenizer,
+            fast_skip_tokens=policy.config.fast_skip_tokens,
+        ),
+        validate_prefix=policy.config.validate_action_token_prefix,
     )
     generated = torch.tensor([[1, 2, code_id, 3] for code_id in code_ids])
     sampler = Mock(return_value=generated)
