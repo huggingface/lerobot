@@ -117,7 +117,7 @@ To collect a dataset, set the mode to `record` whilst defining the repo_id and n
 }
 ```
 
-To keep the controls visible while recording, this command limits SVT-AV1 output to warnings and errors for this run. It respects an existing `SVT_LOG` setting. Use `SVT_LOG=3` to see encoder details.
+To keep `Svt[info]` messages from scrolling the controls out of view, the command below defaults to warnings and errors (`SVT_LOG=2`) for this recording only. Bash keeps any nonempty value you already set. To see encoder details, replace the assignment with `SVT_LOG=3`.
 
 ```bash
 SVT_LOG="${SVT_LOG:-2}" python -m lerobot.rl.gym_manipulator --config_path path/to/gym_hil_env.json
