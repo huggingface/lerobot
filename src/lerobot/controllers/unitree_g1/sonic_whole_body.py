@@ -160,7 +160,11 @@ class SonicWholeBodyController(StatefulController):
         """Echo the last accepted token as ``observation.state`` so a token-output VLA closes
         the loop on its own previous token. Before the first tick this is the neutral token the
         decoder is about to decode; an all-zeros token decodes to a bent-over pose, not a stand."""
-        return {f"{TOKEN_STATE_PREFIX}.{i}.pos": float(v) for i, v in enumerate(self._token)}
+        return self._token_observation(self._token)
+
+    @staticmethod
+    def _token_observation(token: np.ndarray) -> dict[str, float]:
+        return {f"{TOKEN_STATE_PREFIX}.{i}.pos": float(v) for i, v in enumerate(token)}
 
     def prepare_step(self, action: RobotAction, state: LowLevelState) -> PreparedStep:
         """Decode one control tick into absolute joint-position targets.
@@ -215,4 +219,5 @@ class SonicWholeBodyController(StatefulController):
             self.last_action_mj = action_mj
             self._token = token
 
-        return PreparedStep(dict(zip(self.target_joint_names, map(float, target), strict=True)), accept)
+        targets = dict(zip(self.target_joint_names, map(float, target), strict=True))
+        return PreparedStep(targets, accept, observation=self._token_observation(token))

@@ -98,7 +98,11 @@ class PreparedStep:
     """Absolute joint targets, as ``run_step`` returns them."""
     accept: Callable[[], None] = _nothing_to_accept
     """Advances the controller past this step. Call it at most once, before the next step. Dropping
-    the step instead leaves the controller as it was."""
+    the step instead leaves the controller as it was. Keep this update local and non-blocking.
+    Do all fallible computation during preparation."""
+    observation: dict[str, float] | None = None
+    """Observation to expose on publication when it depends on the pending state update.
+    Otherwise the wrapper samples ``observation_state()`` during preparation."""
 
 
 class Controller(abc.ABC):

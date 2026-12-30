@@ -585,8 +585,13 @@ controller you selected. Set `config.controller` to `None` to drive the joints d
 
 A stateless `Controller` implements `run_step(action, state)`. For controllers with history, implement
 `StatefulController.prepare_step()` and return a `PreparedStep` with joint targets and an `accept()`
-callback. `ControlledRobot` calls it only after the driver writes the targets. A discarded prediction
-leaves history unchanged. Calling `run_step()` directly accepts the prediction immediately.
+callback. Prepare any observation that depends on the new state in `PreparedStep.observation`.
+Otherwise the wrapper reads `observation_state()` before writing. Only a successful driver write
+publishes the observation and calls `accept()`. Keep this update short and free of I/O. A discarded
+prediction leaves history unchanged. Calling `run_step()` directly accepts the prediction immediately.
+
+Use `ControlledRobot.stop()` to end control and reject pending commands. Disconnect and reconnect
+before sending another command.
 
 Drivers implementing `LowLevelControl` provide `prepare_direct_action(action)`. It returns a function
 that writes the prepared targets. This lets the G1 compute arm gravity compensation outside the motor

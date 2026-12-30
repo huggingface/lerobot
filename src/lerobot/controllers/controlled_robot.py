@@ -134,7 +134,7 @@ class ControlledRobot(Robot):
       The session fails and the wrapper calls `robot.stop()`.
     - Stuck step. When the feedback a step runs on goes stale before the step returns, a watchdog
       thread fails the session the same way, without waiting for the step.
-    - Controller failure. An exception in a step, or targets that are nonfinite or incomplete, fail
+    - Controller failure. An exception during preparation, or nonfinite or incomplete targets, fail
       the session the same way, before any of that step's targets is written.
     - Direct write or reset failure. The wrapper requests a stop and propagates the error.
       A reset that times out waiting for a step raises `RuntimeError` from `TimeoutError`.
@@ -333,6 +333,9 @@ class ControlledRobot(Robot):
                     "Nothing it computes is published, but a new session cannot start before it returns."
                 )
             self._thread = None
+        # A stop during driver startup must cancel this session before homing.
+        with self.robot.control_lock:
+            self._stop = threading.Event()
         try:
             self._start_session(calibrate)
         except BaseException as connect_error:
@@ -353,6 +356,8 @@ class ControlledRobot(Robot):
             self.robot.set_gains(kp, kd)
         self.robot.connect(calibrate)
         with self.robot.control_lock:
+            if self._stop.is_set():
+                raise RuntimeError("Controller stopped during connection")
             self._require_driver()
             if home is not None:
                 self._require_feedback()
@@ -361,8 +366,6 @@ class ControlledRobot(Robot):
             self._controller_error = None
             self._generation += 1
             self._session_open = True
-        # One event per session: a thread outliving its session can never be woken into the next one.
-        self._stop = threading.Event()
         self._watchdog = threading.Thread(
             target=self._watch_inference, args=(self._stop,), name=f"{self.name}-watchdog", daemon=True
         )
@@ -380,7 +383,7 @@ class ControlledRobot(Robot):
     def _reset_controller(self) -> None:
         self._clear_command()
         self.controller.reset()
-        self._controller_state = self.controller.observation_state()
+        self._controller_state = dict(self.controller.observation_state())
         # Allow one feedback interval for the first sample after homing.
         self._last_feedback_at = self._clock()
 
@@ -443,12 +446,26 @@ class ControlledRobot(Robot):
         if state is None:
             raise RuntimeError("Waiting for the first motor state. Retry when feedback is available.")
 
-    def _fail(self, error: BaseException) -> None:
-        """Latch `error` and stop the robot. Call with `control_lock` held."""
-        # Latch and invalidate before stopping, so the fault is recorded even if the stop fails.
+    def stop(self) -> None:
+        """Stop the driver and revoke pending writes until disconnect and reconnect."""
+        with self.robot.control_lock:
+            if not self._session_open:
+                self._stop.set()
+                return
+            if self._controller_error is None:
+                self._latch_failure(RuntimeError("Controller stopped by caller"))
+            # Propagate a failed stop so the caller can retry it.
+            self.robot.stop()
+
+    def _latch_failure(self, error: BaseException) -> None:
+        """Revoke write authority before attempting the stop. Requires `control_lock`."""
         self._controller_error = error
         self._generation += 1
         self._stop.set()
+
+    def _fail(self, error: BaseException) -> None:
+        """Keep the original failure even if the automatic stop also fails."""
+        self._latch_failure(error)
         try:
             self.robot.stop()
         except Exception:
@@ -536,6 +553,10 @@ class ControlledRobot(Robot):
             try:
                 step = self.controller.prepare_step(command, self._joints.state(state))
                 targets = self._joints.targets(step.targets)
+                observation = step.observation
+                if observation is None:
+                    observation = self.controller.observation_state()
+                observation = dict(observation)
             finally:
                 self._inference_deadline = None
         with self.robot.control_lock:
@@ -547,9 +568,17 @@ class ControlledRobot(Robot):
             if self._clock() >= expires_at:
                 return False
             self.robot.write_joint_targets(targets, kp=kp, kd=kd)
-            # Only a published step enters the controller's history and its reported state.
+            self._controller_state = observation
+            # Reserve the controller before releasing the writer. Reset waits for history,
+            # but a stop must still be able to take the motor lock during the update.
+            self._inference_deadline = state.received_at + self.controller.feedback_timeout_s
+            self._stepping.acquire()
+        try:
             step.accept()
-            self._controller_state = self.controller.observation_state()
+            self._check_feedback(state.received_at)
+        finally:
+            self._inference_deadline = None
+            self._stepping.release()
         return True
 
     def get_observation(self) -> RobotObservation:

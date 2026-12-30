@@ -931,6 +931,43 @@ class TestInferenceWatchdog:
         assert isinstance(err.value.__cause__, TimeoutError)
         assert driver.packets[published:] == [("stop",)], "the late step was published"
 
+    @pytest.mark.parametrize("stage", ["observation", "accept"])
+    def test_watchdog_can_stop_during_controller_callbacks(
+        self, clocked: Any, clock: WatchedClock, controller: JoystickController, stage: str
+    ) -> None:
+        robot = clocked(controller)
+        driver = robot.robot
+        controller.pause()
+        published = len(driver.packets)
+        entered, release = threading.Event(), threading.Event()
+
+        def wait() -> None:
+            entered.set()
+            assert release.wait(WAIT_S)
+
+        def observe() -> dict[str, float]:
+            wait()
+            return {}
+
+        def prepare(action: RobotAction, state: LowLevelState) -> PreparedStep:
+            return PreparedStep(controller.run_step(action, state), accept=wait)
+
+        method, callback = (
+            ("observation_state", observe) if stage == "observation" else ("prepare_step", prepare)
+        )
+        with patch.object(controller, method, callback):
+            controller.gate.set()
+            try:
+                assert entered.wait(WAIT_S)
+                clock.advance(0.1)
+                driver.wait_until("stop")
+            finally:
+                release.set()
+        wait_for_controller_threads_to_exit()
+        assert driver.packets[-1] == ("stop",)
+        if stage == "observation":
+            assert driver.packets[published:] == [("stop",)]
+
     def test_reconnected_session_starts_clean_and_is_watched(
         self, clocked: Any, clock: WatchedClock, controller: JoystickController
     ) -> None:
@@ -1229,6 +1266,63 @@ class AcceptingController(JoystickController):
 
 class TestStepAcceptance:
     """A step enters the controller's history if and only if its targets were published."""
+
+    def test_caller_can_retry_failed_stop(self, connected: Any, driver: FakeDriver) -> None:
+        robot = connected(JoystickController())
+        with (
+            patch.object(driver, "stop", side_effect=OSError("stop failed")),
+            pytest.raises(OSError, match="stop failed"),
+        ):
+            robot.stop()
+        with pytest.raises(RuntimeError, match="Controller stopped"):
+            robot.send_action({"remote.lx": 0.1})
+        robot.stop()
+        assert driver.packets[-1] == ("stop",)
+
+    def test_stop_during_startup_cancels_homing(self, driver: FakeDriver) -> None:
+        controller = TokenController()
+        controller.default_angles = np.zeros(4, np.float32)
+        robot = ControlledRobot(driver, controller)
+        connect = driver.connect
+
+        def connect_and_stop(calibrate: bool) -> None:
+            connect(calibrate)
+            robot.stop()
+
+        with patch.object(driver, "connect", connect_and_stop), pytest.raises(RuntimeError, match="stopped"):
+            robot.connect()
+        assert driver.kinds() == ["stop"]
+        assert not driver.is_connected
+
+    def test_accept_must_finish_before_deadline_even_if_watchdog_is_late(
+        self, clocked: Any, clock: FakeClock
+    ) -> None:
+        controller = JoystickController()
+
+        def prepare(action: RobotAction, state: LowLevelState) -> PreparedStep:
+            return PreparedStep(controller.run_step(action, state), lambda: clock.advance(1.0))
+
+        with (
+            patch.object(controller, "prepare_step", prepare),
+            patch.object(ControlledRobot, "_watch_inference", return_value=None),
+        ):
+            robot = clocked(controller)
+            robot.robot.wait_until("stop")
+        assert robot.robot.kinds() == ["targets", "stop"]
+
+    def test_stop_revokes_a_pending_step(self, connected: Any, driver: FakeDriver) -> None:
+        controller = JoystickController()
+        robot = connected(controller)
+        controller.pause()
+        published = len(driver.packets)
+        try:
+            robot.stop()
+            with pytest.raises(RuntimeError, match="Controller stopped"):
+                robot.send_action({"remote.lx": 0.1})
+        finally:
+            controller.gate.set()
+        wait_for_controller_threads_to_exit()
+        assert driver.packets[published:] == [("stop",)]
 
     @staticmethod
     def pause_while_walking(robot: ControlledRobot, controller: AcceptingController) -> int:
