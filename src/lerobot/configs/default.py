@@ -30,10 +30,6 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class DatasetConfig:
-    # You may provide a list of datasets here. `train.py` creates them all and concatenates them. Note: only data
-    # keys common between the datasets are kept. Each dataset gets and additional transform that inserts the
-    # "dataset_index" into the returned item. The index mapping is made according to the order in which the
-    # datasets are provided.
     repo_id: str
     # Hub repository type: "dataset" (default) or "bucket" for an HF Storage Bucket
     # (hf://buckets/). Whether a bucket needs streaming=true depends on the dataset's
@@ -164,6 +160,22 @@ class DatasetConfig:
                     negative_episodes,
                 )
                 self.exclude_episodes = [episode for episode in self.exclude_episodes if episode >= 0]
+
+
+@dataclass
+class MultiDatasetConfig:
+    """Datasets that are loaded as one. Every entry is a complete ``DatasetConfig``."""
+
+    datasets: list[DatasetConfig]
+
+    def __post_init__(self) -> None:
+        if any(dataset.streaming for dataset in self.datasets):
+            raise NotImplementedError("Streaming multiple datasets is not supported yet.")
+        if any(dataset.eval_split for dataset in self.datasets):
+            raise NotImplementedError("`eval_split` is not supported with multiple datasets.")
+        locations = [(dataset.repo_id, dataset.subfolder) for dataset in self.datasets]
+        if len(set(locations)) != len(locations):
+            raise ValueError("A dataset is listed more than once.")
 
 
 TRACKIO_RESUME_MODES = frozenset({"allow", "must", "never"})
