@@ -89,6 +89,7 @@ lerobot-record \\
 ```
 """
 
+import contextlib
 import logging
 import time
 from dataclasses import asdict, dataclass
@@ -556,22 +557,24 @@ def record(
 
         log_say("Stop recording", cfg.play_sounds, blocking=True)
 
-        if dataset:
-            dataset.finalize()
+        def _disconnect_if_connected(device: Robot | Teleoperator) -> None:
+            if device.is_connected:
+                device.disconnect()
 
-        if robot.is_connected:
-            robot.disconnect()
-        if teleop is not None and teleop.is_connected:
-            teleop.disconnect()
+        with contextlib.ExitStack() as cleanup:
+            if cfg.display_data:
+                cleanup.callback(shutdown_visualization, cfg.display_mode)
+            if listener is not None:
+                cleanup.callback(listener.stop)
+            if teleop is not None:
+                cleanup.callback(_disconnect_if_connected, teleop)
+            cleanup.callback(_disconnect_if_connected, robot)
 
-        if listener is not None:
-            listener.stop()
-
-        if cfg.display_data:
-            shutdown_visualization(cfg.display_mode)
+            if dataset is not None:
+                dataset.finalize()
 
         if cfg.dataset.push_to_hub:
-            if dataset and dataset.num_episodes > 0:
+            if dataset is not None and dataset.num_episodes > 0:
                 dataset.push_to_hub(tags=cfg.dataset.tags, private=cfg.dataset.private)
             else:
                 logging.warning("No episodes saved — skipping push to hub")
