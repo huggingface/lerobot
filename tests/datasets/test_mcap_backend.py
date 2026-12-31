@@ -1561,14 +1561,14 @@ def _write_wrapped_gop_mcap(
         writer.finish()
 
 
-def test_decoder_thread_count_shares_cpus_among_concurrent_decoders(monkeypatch):
+def test_decoder_thread_count_rule_of_thumb(monkeypatch):
+    """CPUs / DataLoader workers, rounded up, between 1 and 8."""
     import lerobot.datasets.mcap_backend as mb
 
     monkeypatch.setattr(mb, "_available_cpus", lambda: 32)
-    cases = [(1, 1, 16), (8, 1, 4), (8, 2, 2), (32, 1, 1), (64, 1, 1), (3, 1, 10)]
-    for workers, concurrent, expected in cases:  # (DataLoader workers, windows per worker, threads)
+    for workers, expected in [(1, 8), (4, 8), (5, 7), (8, 4), (16, 2), (31, 2), (32, 1), (64, 1)]:
         monkeypatch.setattr(mb, "_dataloader_num_workers", lambda workers=workers: workers)
-        assert mb._decoder_thread_count(concurrent) == expected
+        assert mb._decoder_thread_count() == expected
 
 
 def test_protobuf_bytes_field():

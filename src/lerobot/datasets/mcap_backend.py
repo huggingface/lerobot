@@ -272,8 +272,9 @@ def _dataloader_num_workers() -> int:
     return info.num_workers if info is not None else 1
 
 
-# FFmpeg's own cap when it picks a decoder's thread count (MAX_AUTO_THREADS).
-_MAX_DECODER_THREADS = 16
+# Most threads a single video decoder gets: measured, one H.264 decoder doesn't decode
+# faster beyond 8 (FFmpeg's own automatic choice, up to 16, is slightly slower).
+_MAX_DECODER_THREADS = 8
 
 
 def _available_cpus() -> int:
@@ -292,13 +293,14 @@ def _available_cpus() -> int:
     return cpus
 
 
-def _decoder_thread_count(concurrent_decodes: int = 1) -> int:
-    """Threads for each video decoder: the available CPUs shared among every decoder
-    running at once, i.e. the DataLoader workers times the decode windows each one
-    decodes in parallel. Left to FFmpeg, every decoder starts one thread per CPU (up to
-    16), so many workers oversubscribe the CPUs and lose throughput to contention."""
-    decoders = _dataloader_num_workers() * max(1, concurrent_decodes)
-    return max(1, min(_MAX_DECODER_THREADS, _available_cpus() // decoders))
+def _decoder_thread_count() -> int:
+    """Threads for each video decoder, a rule of thumb: the available CPUs divided by
+    the DataLoader workers, rounded up, at most 8. It overshoots on purpose (a worker
+    also fetches, converts and collates, and may decode several windows at once): with
+    FFmpeg's default of one thread per CPU in every decoder, many workers oversubscribe
+    the CPUs and lose throughput (-20% with 32 workers on 32 CPUs), while an exact
+    split leaves CPUs idle with few workers."""
+    return max(1, min(_MAX_DECODER_THREADS, -(-_available_cpus() // _dataloader_num_workers())))
 
 
 def _default_gop_frame_cache_bytes(
@@ -354,44 +356,28 @@ def _color_converter() -> ColorConverter:
     return converter
 
 
-def _video_frame_to_uint8_chw(frame: av.VideoFrame) -> np.ndarray:
-    """``av.VideoFrame`` -> contiguous channel-first uint8 RGB array.
-
-    Converted to ``rgb24`` first, so the values are exactly those of
-    ``frame.to_ndarray(format="rgb24")`` (and of TorchCodec's ``ColorConverter``): a
-    direct ``yuv420p`` -> ``gbrp`` conversion takes another swscale path that differs by
-    up to 3 levels. The ``rgb24`` frame is then reshuffled into planar ``gbrp`` by
-    swscale, a lossless byte shuffle that is much cheaper than transposing the
-    interleaved array, and the three planes are copied once, in R, G, B order.
-    """
-    planar = frame.reformat(format="rgb24").reformat(format="gbrp")
-    height, width = frame.height, frame.width
-    out = np.empty((3, height, width), dtype=np.uint8)
-    for channel, plane in zip((1, 2, 0), planar.planes, strict=True):  # gbrp stores G, B, R
-        rows = np.frombuffer(plane, np.uint8, count=height * plane.line_size).reshape(height, plane.line_size)
-        out[channel] = rows[:, :width]
-    return out
-
-
 def _frame_to_chw(frame: _CachedFrame, dtype: DTypeLike) -> np.ndarray:
     """Cached frame -> contiguous channel-first RGB array in the reader's output dtype,
     converted at serve time so the cache keeps the decoder's compact form.
 
-    float32 is scaled to [0, 1] by dividing by 255, bit-identical to
-    ``load_image_as_numpy``; the uint8 -> float32 cast is done by torch, several times
-    faster than numpy's for this. An array (TorchCodec before 0.17) is already
-    channel-first uint8 RGB; a TorchCodec ``RawFrame`` is converted by its
-    ``ColorConverter``, whose output is a channel-first view of interleaved memory.
+    The RGB conversion yields a channel-first view of interleaved memory (``rgb24``
+    transposed, or TorchCodec's ``ColorConverter`` output), and a single pass then makes
+    it contiguous in the output dtype. float32 is divided by 255 in that same pass,
+    bit-identical to ``load_image_as_numpy``. An array (TorchCodec before 0.17) is
+    already channel-first uint8 RGB.
     """
     if isinstance(frame, np.ndarray):
-        uint8 = torch.from_numpy(np.ascontiguousarray(frame))
+        chw = frame
     elif isinstance(frame, av.VideoFrame):
-        uint8 = torch.from_numpy(_video_frame_to_uint8_chw(frame))
+        chw = np.transpose(frame.to_ndarray(format="rgb24"), (2, 0, 1))
     else:
-        uint8 = _color_converter().convert(frame).data.contiguous()
-    if np.dtype(dtype) == np.uint8:
-        return uint8.numpy()
-    return uint8.to(torch.float32).div_(255).numpy()
+        chw = _color_converter().convert(frame).data.numpy()
+    out = np.empty(chw.shape, dtype=dtype)
+    if np.issubdtype(out.dtype, np.floating):
+        np.divide(chw, out.dtype.type(255), out=out)
+    else:
+        np.copyto(out, chw)
+    return out
 
 
 def _resolve_field_path(msg: Any, path: str) -> float:
@@ -860,9 +846,7 @@ class McapDatasetReader(BaseDatasetReader):
 
         gop_decoded_by_ep: dict[int, dict[str, dict[int, np.ndarray]]] = {}
         if self._gop_codec:
-            # Episodes are decoded in parallel (one window at a time each), so the CPUs
-            # are shared among that many decoders per worker.
-            thread_count = _decoder_thread_count(min(self._decode_pool_size, len(grid_needs)))
+            thread_count = _decoder_thread_count()
 
             def _fetch_gop(ep_idx: int) -> tuple[int, dict[str, dict[int, np.ndarray]]]:
                 keys_needed = {
