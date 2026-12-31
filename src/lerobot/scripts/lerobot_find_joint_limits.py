@@ -93,6 +93,13 @@ class FindJointLimitsConfig:
 
 @draccus.wrap()
 def find_joint_and_ee_bounds(cfg: FindJointLimitsConfig) -> None:
+    # Forward kinematics takes degrees. Other units would give wrong end-effector bounds without an error.
+    if not getattr(cfg.robot, "use_degrees", True):
+        raise ValueError(
+            f"lerobot-find-joint-limits needs the joints of {cfg.robot.type!r} in degrees to compute the "
+            "end-effector bounds. Pass --robot.use_degrees=true."
+        )
+
     teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
 
