@@ -32,6 +32,8 @@ from .dataset_metadata import CODEBASE_VERSION, LeRobotDatasetMetadata
 from .dataset_reader import BaseDatasetReader
 from .dataset_tools import (
     add_features,
+    check_shared_stats_inputs,
+    compute_shared_stats,
     convert_image_to_video_dataset,
     delete_episodes,
     merge_datasets,
@@ -41,6 +43,7 @@ from .dataset_tools import (
     reencode_dataset,
     remove_feature,
     split_dataset,
+    write_shared_stats,
 )
 from .factory import make_dataset, make_train_eval_datasets, resolve_delta_timestamps
 from .image_writer import safe_stop_image_writer
@@ -160,9 +163,11 @@ __all__ = [
     "aggregate_stats",
     "build_mp4_sidecar",
     "cast_stats_to_numpy",
+    "check_shared_stats_inputs",
     "check_video_encoder_parameters_pyav",
     "column_for_style",
     "compute_sampler_state",
+    "compute_shared_stats",
     "concatenate_video_files",
     "convert_image_to_video_dataset",
     "create_initial_features",
@@ -211,6 +216,7 @@ __all__ = [
     "validate_camera_field",
     "write_episodes",
     "write_info",
+    "write_shared_stats",
     "write_stats",
     "write_table_one_row_group_per_episode",
     "write_tasks",
