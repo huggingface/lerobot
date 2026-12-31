@@ -274,7 +274,9 @@ class ChannelSpec:
     bitstream (e.g. ``foxglove.CompressedVideo``-style messages, each one an Annex-B
     H.264 or HEVC access unit that depends on prior ones) rather than the default:
     independently-decodable image bytes per message (PNG/JPEG). One of
-    ``SUPPORTED_VIDEO_CODECS``. Streams containing B-frames are rejected at ingest.
+    ``SUPPORTED_VIDEO_CODECS``. Streams containing B-frames are rejected at ingest, and so
+    are messages holding more than one picture or part of one: each message must carry at
+    most one whole picture (messages with parameter sets only are allowed).
 
     For ``kind="tabular"``, ``codec`` marks the channel as a foreign (vendor-native)
     message encoding -- e.g. ``"protobuf"`` -- decoded directly from the source bytes at
@@ -843,7 +845,7 @@ def _encode_episode_camera(
             messages = reader._mcap.fetch_range(
                 path, [topic], int(log_times[first_kf]), int(log_times[last])
             )[topic]
-            frames = reader._decode_messages_muxed(messages, reader._gop_codec[key])
+            frames = reader._decode_messages(messages, reader._gop_codec[key])
             try:
                 for ns, frame in frames:
                     assert isinstance(frame, av.VideoFrame)  # pyav reader: frames as decoded

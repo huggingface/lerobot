@@ -82,8 +82,8 @@ from .mcap_utils import (  # noqa: F401
     McapRandomAccess,
     build_channel_time_index,
     episode_mcap_path,
-    iter_decode_by_position,
     iter_decode_by_position_torchcodec,
+    iter_decode_packets_by_position,
     keyframe_index_column,
     load_topic_map,
     localize_root,
@@ -124,7 +124,7 @@ class _GopFrameLRU:
     """Per-worker LRU of decoded GOP video frames, keyed by ``(episode_index, key,
     message log_time_ns)`` and bounded by total byte size (mirrors the lance backend's
     ``_VideoDecoderLRU``, adapted to cache decoded frames directly rather than open
-    decoder handles: ``_decode_messages_muxed`` already decodes every frame in a
+    decoder handles: ``_decode_messages`` already decodes every frame in a
     window in one pass, so the only thing missing was persisting that output across
     calls instead of discarding it).
 
@@ -383,15 +383,19 @@ class McapDatasetReader(BaseDatasetReader):
             (depth features are not supported in v1).
         token: Accepted for constructor-contract uniformity; unused (local-disk only, v1).
         video_backend: GOP-encoded video decode backend, ``"pyav"`` (the default) or
-            ``"torchcodec"``. Both decode through the identical muxed, SEI-stripped
-            in-memory container (see ``mux_and_decode_by_position`` /
-            ``mux_and_decode_by_position_torchcodec``) and recover the same frame content.
-            pyav is the default, unlike the default format's reader. A decode window runs
-            from the preceding keyframe, often over a hundred frames, so the FFmpeg decode
-            dominates and is the same in both backends; torchcodec's own speedups (a
-            reused per-file decoder, index-based seeking) don't apply to a fresh
-            in-memory buffer. With TorchCodec 0.17+ it ties pyav or is 5-9% slower; older
-            TorchCodec only outputs RGB and is about twice slower per cached random read.
+            ``"torchcodec"``. Both decode the same SEI-stripped messages and recover the
+            same frame content. pyav is the default, unlike the default format's reader:
+            it feeds each message to the decoder as one packet
+            (``iter_decode_packets_by_position``), while TorchCodec, which in the
+            supported versions only takes packets from a container, decodes through a
+            muxed in-memory MPEG-TS (``iter_decode_by_position_torchcodec``) that has to
+            be built and probed for every window. A decode window runs from the preceding
+            keyframe, often over a hundred frames, so per-frame cost dominates, and
+            TorchCodec also makes several Python/torch-op calls per packet and frame
+            (about 30 us per frame more than pyav on server CPUs, with the same FFmpeg).
+            On server CPUs, TorchCodec 0.17+ takes about 45% longer per uncached random
+            read and gives 14-18% fewer items/s in a DataLoader; older TorchCodec only
+            outputs RGB and is slower still.
         decode_pool_size: Max threads used to fetch/decode messages per batch.
         gop_frame_cache_bytes: Byte budget for the per-worker decoded-GOP-frame LRU
             (see ``_GopFrameLRU``), each DataLoader worker gets its own. Left as
@@ -939,7 +943,7 @@ class McapDatasetReader(BaseDatasetReader):
         lance backend's ``_window_byte_range``; enough because ingest rejects B-frame
         streams, so no frame references anything after itself -- merges overlapping
         ranges per key, and decodes each merged run through
-        :meth:`_decode_messages_muxed`.
+        :meth:`_decode_messages`.
 
         ``keys_needed`` maps key -> {grid position: matched message log_time_ns}; only
         the distinct target timestamps matter here.
@@ -1007,7 +1011,7 @@ class McapDatasetReader(BaseDatasetReader):
                 # this call needed: it was decoded either way, and a later sample
                 # landing elsewhere in the same window (very likely -- see
                 # _GopFrameLRU's docstring) gets it for free instead of re-decoding.
-                # TorchCodec before 0.17 only returns the targets (see _decode_messages_muxed).
+                # TorchCodec before 0.17 only returns the targets (see _decode_messages).
                 # Frames are consumed as they're decoded, and targets converted right
                 # away, so memory stays within the cache budget instead of also holding a
                 # whole window (and a target can't be evicted before it's served).
@@ -1016,7 +1020,7 @@ class McapDatasetReader(BaseDatasetReader):
                 # takes a torch op per frame, which added ~6 ms per item at ~300 frames.
                 targets = set(keys_needed[key].values())
                 frame_nbytes = None
-                for ns, frame in self._decode_messages_muxed(messages, codec_name, targets):
+                for ns, frame in self._decode_messages(messages, codec_name, targets):
                     if frame_nbytes is None:
                         frame_nbytes = _cached_frame_nbytes(frame)
                     self._gop_frame_cache.put((ep_idx, key, ns), frame, frame_nbytes)
@@ -1045,24 +1049,23 @@ class McapDatasetReader(BaseDatasetReader):
                 groups.append((lo, hi, [job]))
         return groups
 
-    def _decode_messages_muxed(
+    def _decode_messages(
         self, messages: list[tuple[int, bytes]], codec_name: str, targets: set[int] | None = None
     ) -> Generator[tuple[int, _CachedFrame]]:
-        """Decode a time-ordered run of one camera's raw messages together through
-        :func:`~lerobot.datasets.mcap_utils.mux_and_decode_by_position` -- the same
-        real-container mux/demux technique ``build_gop_time_and_keyframe_index`` uses at
-        ingest time (see its docstring for the full mechanism) -- then maps each decoded
-        frame's recovered position back to the message, and so the exact ``log_time_ns``,
-        it came from (see ``mux_and_decode_by_position``'s docstring for why a real
-        container decode is used rather than bare per-packet decoding).
+        """Decode a time-ordered run of one camera's raw messages together, then map each
+        decoded frame's position back to the message, and so the exact ``log_time_ns``,
+        it came from.
 
         Yields ``(log_time_ns, frame)`` with cacheable frames (see ``_GopFrameLRU``),
         converted to RGB by ``_frame_to_uint8_chw`` only when served.
 
-        Dispatches on ``self._video_backend``: ``iter_decode_by_position`` (pyav, streams
-        every frame of the window as an ``av.VideoFrame``, still in the decoder's pixel
-        format), ``iter_decode_by_position_torchcodec`` (TorchCodec 0.17+, same, as
-        ``RawFrame``s) or, for older TorchCodec, ``mux_and_decode_by_position_torchcodec``:
+        Dispatches on ``self._video_backend``: ``iter_decode_packets_by_position`` (pyav:
+        each message is fed to the decoder as one packet, no container; streams every
+        frame of the window as an ``av.VideoFrame``, still in the decoder's pixel format),
+        ``iter_decode_by_position_torchcodec`` (TorchCodec 0.17+, same output as
+        ``RawFrame``s, through the muxed in-memory container that
+        ``mux_and_decode_by_position`` describes) or, for older TorchCodec,
+        ``mux_and_decode_by_position_torchcodec``:
         that one only outputs RGB, and converting a whole window would cost more than the
         decode itself, so with ``targets`` (log times) it returns only those frames.
         """
@@ -1079,7 +1082,7 @@ class McapDatasetReader(BaseDatasetReader):
                 raw_messages, codec_name, positions=positions
             ).items()
         else:
-            frames = iter_decode_by_position(raw_messages, codec_name)
+            frames = iter_decode_packets_by_position(raw_messages, codec_name)
         for position, frame in frames:
             yield message_log_times[position], frame
 

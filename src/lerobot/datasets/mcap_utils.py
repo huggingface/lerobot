@@ -598,6 +598,51 @@ def _strip_sei_nal_units(data: bytes, codec: str) -> bytes:
     return bytes(out) if out else data
 
 
+def count_annexb_pictures(data: bytes, codec: str) -> tuple[int, bool]:
+    """``(pictures, continues_previous)`` for one raw Annex-B message: how many pictures
+    start in it, and whether it holds slice data before its first picture start (the
+    rest of a picture begun in an earlier message).
+
+    A picture starts at a slice whose header says it is the picture's first: H.264
+    ``first_mb_in_slice == 0`` (VCL NAL types 1, 2 and 5), HEVC
+    ``first_slice_segment_in_pic_flag`` (VCL NAL types 0-31). Both are the first bit
+    after the NAL header, so no bitstream parsing is needed. Other NAL units
+    (parameter sets, SEI, delimiters) carry no picture, and H.264 data partitions B/C
+    (types 3, 4) only continue one.
+    """
+    pictures = 0
+    continues_previous = False
+    for _unit_start, header_start, unit_end in _annexb_nal_spans(data):
+        if codec == "hevc":
+            nal_type, payload = (data[header_start] >> 1) & 0x3F, header_start + 2
+            is_slice, can_start = nal_type <= 31, nal_type <= 31
+        else:
+            nal_type, payload = data[header_start] & 0x1F, header_start + 1
+            is_slice, can_start = 1 <= nal_type <= 5, nal_type in (1, 2, 5)
+        if not is_slice or payload >= unit_end:
+            continue
+        if can_start and data[payload] & 0x80:
+            pictures += 1
+        elif pictures == 0:
+            continues_previous = True
+    return pictures, continues_previous
+
+
+def check_one_picture_per_message(messages: list[bytes], codec: str) -> tuple[int, str] | None:
+    """``(position, problem)`` for the first message breaking the one-picture-per-message
+    rule ingest relies on, or ``None``. Each message must hold at most one picture, and
+    never part of a picture started in another message. Messages with no picture at all
+    (parameter sets or SEI only) are allowed: they produce no frame and are left out of
+    the index (see :func:`build_gop_time_and_keyframe_index`)."""
+    for position, data in enumerate(messages):
+        pictures, continues_previous = count_annexb_pictures(data, codec)
+        if continues_previous:
+            return position, "continues a picture started in an earlier message"
+        if pictures > 1:
+            return position, f"holds {pictures} pictures"
+    return None
+
+
 def mux_and_decode_by_position(
     messages: list[bytes], codec: str, thread_count: int = 0
 ) -> dict[int, av.VideoFrame]:
@@ -650,7 +695,7 @@ def mux_and_decode_by_position(
     0 lets FFmpeg pick one thread per core.
 
     Used by both :func:`build_gop_time_and_keyframe_index` (ingest time) and
-    :meth:`lerobot.datasets.mcap_backend.McapDatasetReader._decode_messages_muxed`
+    :meth:`lerobot.datasets.mcap_backend.McapDatasetReader._decode_messages`
     (read time), with different message sources.
     """
     return dict(iter_decode_by_position(messages, codec, thread_count))
@@ -668,6 +713,55 @@ def iter_decode_by_position(
         in_stream = in_container.streams.video[0]
         _enable_frame_threading(in_stream, thread_count)
         yield from _iter_frames_by_position(in_container.decode(in_stream), codec, len(messages))
+
+
+def iter_decode_packets_by_position(
+    messages: list[bytes], codec: str, thread_count: int = 0
+) -> Iterator[tuple[int, av.VideoFrame]]:
+    """Read-time fast path of :func:`iter_decode_by_position`: same ``(position, frame)``
+    output, but each message goes straight to the decoder as one packet, with no
+    MPEG-TS mux and no container to open and probe (about a third of a window's decode
+    time on H.264). The position travels as the packet's pts.
+
+    Relies on ingest's rule that a message holds at most one whole picture (see
+    :func:`check_one_picture_per_message`), which is what the container's parser would
+    otherwise enforce. A message with no picture (parameter sets or SEI only) is
+    prepended to the next message that has one, the same merge the parser does: a bare
+    decoder can reject a standalone parameter-set packet. The merged frame is attributed
+    to the message holding the picture, as the ingest index does (see
+    :func:`build_gop_time_and_keyframe_index`); trailing picture-less messages are
+    dropped. Messages are SEI-stripped first, like the muxed path, which also drops any
+    bytes before the first NAL start code.
+    """
+    require_package("av", extra="av-dep")
+    decoder = av.CodecContext.create(codec, "r")
+    decoder.thread_type = "AUTO"  # see _enable_frame_threading
+    decoder.thread_count = thread_count
+    seen: set[int] = set()
+
+    def positioned(frames: list[av.VideoFrame]) -> Iterator[tuple[int, av.VideoFrame]]:
+        for frame in frames:
+            position = frame.pts
+            if position is None or position in seen:
+                raise ValueError(
+                    f"Decoded frame with {'no' if position is None else 'a repeated'} position "
+                    f"(codec={codec!r}, {len(messages)} input messages): a message may not hold "
+                    "exactly one picture, refusing to guess which message this frame belongs to."
+                )
+            seen.add(position)
+            yield position, frame
+
+    pending = b""
+    for position, data in enumerate(messages):
+        data = _strip_sei_nal_units(data, codec)
+        if count_annexb_pictures(data, codec)[0] == 0:
+            pending += data
+            continue
+        packet = av.Packet(pending + data)
+        pending = b""
+        packet.pts = packet.dts = position
+        yield from positioned(decoder.decode(packet))
+    yield from positioned(decoder.decode(None))
 
 
 def _enable_frame_threading(stream: av.video.stream.VideoStream, thread_count: int = 0) -> None:
@@ -842,7 +936,8 @@ def build_gop_time_and_keyframe_index(
     :func:`lerobot.datasets.lance_utils.build_video_byte_index`'s byte-offset
     ``kf_indices``, except positions are over messages rather than file bytes.
     ``has_bframes`` records whether any decoded frame's picture type is B, which ingest
-    rejects (see ``mcap_convert.ingest_mcap_episodes``). ``frame_shape`` is ``(channels, height, width)`` from the first successfully decoded
+    rejects (see ``mcap_convert.ingest_mcap_episodes``). A message holding more than one
+    picture, or part of one, raises (see :func:`check_one_picture_per_message`). ``frame_shape`` is ``(channels, height, width)`` from the first successfully decoded
     frame.
 
     Unlike :func:`build_channel_time_index` (which records every message's timestamp
@@ -878,6 +973,15 @@ def build_gop_time_and_keyframe_index(
     message_log_times = [t for t, _d in messages]
     raw_messages = [d for _t, d in messages]
 
+    violation = check_one_picture_per_message(raw_messages, codec)
+    if violation is not None:
+        position, problem = violation
+        raise ValueError(
+            f"Video channel on topic '{topic}' in {mcap_path}: message {position} {problem}. "
+            "mcap ingest requires each message to hold at most one whole picture (one frame per "
+            "message, as in foxglove.CompressedVideo): the reader maps message positions to "
+            "frames. Re-packetize the stream with one access unit per message before ingesting."
+        )
     is_keyframe_by_position = demux_keyframe_by_position(raw_messages, codec)
 
     times: list[int] = []

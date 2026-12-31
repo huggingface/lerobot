@@ -57,7 +57,9 @@ from lerobot.datasets.mcap_utils import (
     _recover_frames_by_position,
     _strip_sei_nal_units,
     build_gop_time_and_keyframe_index,
+    count_annexb_pictures,
     iter_decode_by_position_torchcodec,
+    iter_decode_packets_by_position,
     keyframe_index_column,
     log_time_column,
     mux_and_decode_by_position,
@@ -1321,6 +1323,164 @@ def test_ingest_rejects_bframe_video(tmp_path):
             robot_type="bframe-bench",
             tasks="encode test",
         )
+
+
+# ── One picture per message ──────────────────────────────────────────────────────────
+#
+# The reader maps each message position to one frame, so ingest rejects a message
+# holding several pictures or the rest of a picture begun in an earlier message, like
+# it rejects B-frames. Messages with parameter sets only stay allowed (see the
+# leading-parameter-set tests above).
+
+
+def _ingest_gop_messages(tmp_path: Path, messages: list[bytes], name: str) -> None:
+    raw_path = tmp_path / f"raw_{name}" / "ep_0.mcap"
+    _write_raw_gop_mcap(raw_path, messages, GOP_FPS)
+    ingest_mcap_episodes(
+        mcap_paths=[raw_path],
+        channels=[ChannelSpec(key=GOP_VIDEO_KEY, topic=GOP_TOPIC, kind="video", codec="h264")],
+        dst_root=tmp_path / f"ingested_{name}",
+        fps=GOP_FPS,
+        robot_type="gop-bench",
+        tasks="encode test",
+    )
+
+
+def _encode_two_slice_h264(n_frames: int) -> list[bytes]:
+    """Like :func:`_encode_gop_h264`, but every picture is coded as two slices."""
+    enc_ctx = av.CodecContext.create("h264", "w")
+    enc_ctx.width = GOP_FRAME_SIZE
+    enc_ctx.height = GOP_FRAME_SIZE
+    enc_ctx.pix_fmt = "yuv420p"
+    enc_ctx.time_base = Fraction(1, GOP_FPS)
+    enc_ctx.options = {"bf": "0", "x264-params": f"slices=2:scenecut=0:keyint={GOP_SIZE}"}
+    base = np.random.default_rng(0).integers(0, 255, size=(GOP_FRAME_SIZE, GOP_FRAME_SIZE, 3), dtype=np.uint8)
+    packets: list[bytes] = []
+    for i in range(n_frames):
+        frame = av.VideoFrame.from_ndarray(np.roll(base, i * 3, axis=1), format="rgb24").reformat(
+            format="yuv420p"
+        )
+        frame.pts = i
+        packets += [bytes(p) for p in enc_ctx.encode(frame)]
+    packets += [bytes(p) for p in enc_ctx.encode(None)]
+    return packets
+
+
+def _slice_starts(packet: bytes) -> list[int]:
+    """Byte offsets of the start codes of the H.264 slice NAL units (types 1 and 5)."""
+    starts = []
+    for i in range(len(packet) - 3):
+        if packet[i : i + 3] == b"\x00\x00\x01" and packet[i + 3] & 0x1F in (1, 5):
+            starts.append(i - 1 if i > 0 and packet[i - 1] == 0 else i)
+    return starts
+
+
+def test_count_annexb_pictures():
+    packets, _frames = _encode_gop_h264(16, GOP_FPS, GOP_SIZE, seed=0)
+    assert all(count_annexb_pictures(p, "h264") == (1, False) for p in packets)
+    assert count_annexb_pictures(_sps_pps_only(packets[0]), "h264") == (0, False)
+    assert count_annexb_pictures(packets[1] + packets[2], "h264") == (2, False)
+
+    two_slices = _encode_two_slice_h264(4)[1]
+    assert count_annexb_pictures(two_slices, "h264") == (1, False)
+    second_slice = two_slices[_slice_starts(two_slices)[1] :]
+    assert count_annexb_pictures(second_slice, "h264") == (0, True)
+
+    # HEVC: 2-byte NAL header, first_slice_segment_in_pic_flag is the first payload bit.
+    vps, trail_first, trail_rest = (
+        b"\x00\x00\x01\x40\x01\x0c",
+        b"\x00\x00\x01\x02\x01\x80",
+        b"\x00\x00\x01\x02\x01\x00",
+    )
+    assert count_annexb_pictures(vps + trail_first + trail_rest, "hevc") == (1, False)
+    assert count_annexb_pictures(trail_rest, "hevc") == (0, True)
+    assert count_annexb_pictures(trail_first + trail_first, "hevc") == (2, False)
+
+
+def test_ingest_rejects_message_with_two_pictures(tmp_path):
+    packets, _frames = _encode_gop_h264(16, GOP_FPS, GOP_SIZE, seed=0)
+    messages = packets[:3] + [packets[3] + packets[4]] + packets[5:]
+    with pytest.raises(ValueError, match="message 3 holds 2 pictures"):
+        _ingest_gop_messages(tmp_path, messages, "two_pictures")
+
+
+def test_ingest_rejects_picture_split_across_messages(tmp_path):
+    packets = _encode_two_slice_h264(16)
+    split = _slice_starts(packets[3])[1]
+    messages = packets[:3] + [packets[3][:split], packets[3][split:]] + packets[4:]
+    with pytest.raises(ValueError, match="message 4 continues a picture"):
+        _ingest_gop_messages(tmp_path, messages, "split_picture")
+
+
+def test_ingest_accepts_multi_slice_pictures(tmp_path):
+    """Several slices of one picture in one message is still one picture."""
+    _ingest_gop_messages(tmp_path, _encode_two_slice_h264(16), "multi_slice")
+    ds = LeRobotDataset("gop/mcap", root=tmp_path / "ingested_multi_slice", return_uint8=True)
+    assert len(ds) == 16
+
+
+# ── Direct-packet decoding (pyav read path) ──────────────────────────────────────────
+
+
+def test_iter_decode_packets_matches_muxed_decode():
+    packets, frames = _encode_gop_h264(24, GOP_FPS, GOP_SIZE, seed=0)
+    direct = dict(iter_decode_packets_by_position(packets, "h264"))
+    muxed = mux_and_decode_by_position(packets, "h264")
+    assert sorted(direct) == sorted(muxed) == list(range(24))
+    for position in range(24):
+        np.testing.assert_array_equal(direct[position].to_ndarray(format="rgb24"), frames[position])
+        np.testing.assert_array_equal(
+            direct[position].to_ndarray(format="rgb24"), muxed[position].to_ndarray(format="rgb24")
+        )
+
+
+def test_iter_decode_packets_merges_picture_less_messages_forward():
+    """A parameter-set-only message is decoded with the next message, and the frame is
+    attributed to the message holding the picture (as the ingest index records it); a
+    trailing picture-less message is dropped."""
+    packets, frames = _encode_gop_h264(16, GOP_FPS, GOP_SIZE, seed=0)
+    params = _sps_pps_only(packets[GOP_SIZE])
+    messages = [_sps_pps_only(packets[0]), *packets[:GOP_SIZE], params, *packets[GOP_SIZE:], params]
+    decoded = dict(iter_decode_packets_by_position(messages, "h264"))
+    expected_positions = [*range(1, GOP_SIZE + 1), *range(GOP_SIZE + 2, 16 + 2)]
+    assert sorted(decoded) == expected_positions
+    for frame_idx, position in enumerate(expected_positions):
+        np.testing.assert_array_equal(decoded[position].to_ndarray(format="rgb24"), frames[frame_idx])
+
+
+def test_ingest_gop_video_with_mid_stream_parameter_set_only_message(tmp_path):
+    """End-to-end: a parameter-set-only message sent before a later keyframe must not
+    shift any frame, whichever windows the reads fall in."""
+    n = 3 * GOP_SIZE
+    packets, frames = _encode_gop_h264(n, GOP_FPS, GOP_SIZE, seed=0)
+    raw_path = tmp_path / "raw_mid_params" / "ep_0.mcap"
+    raw_path.parent.mkdir(parents=True)
+    with open(raw_path, "wb") as f:
+        writer = Writer(f)
+        writer.start()
+        channel_id = writer.register_channel(topic=GOP_TOPIC, message_encoding="h264", schema_id=0)
+        for i, data in enumerate(packets):
+            t_ns = round(i / GOP_FPS * 1e9) + 1_000_000_000
+            if i == GOP_SIZE:  # parameter sets sent on their own, 1 ms before the keyframe
+                params = _sps_pps_only(data)
+                writer.add_message(
+                    channel_id=channel_id, log_time=t_ns - 1_000_000, data=params, publish_time=t_ns
+                )
+            writer.add_message(channel_id=channel_id, log_time=t_ns, data=data, publish_time=t_ns)
+        writer.finish()
+    ingest_mcap_episodes(
+        mcap_paths=[raw_path],
+        channels=[ChannelSpec(key=GOP_VIDEO_KEY, topic=GOP_TOPIC, kind="video", codec="h264")],
+        dst_root=tmp_path / "ingested_mid_params",
+        fps=GOP_FPS,
+        robot_type="gop-bench",
+        tasks="encode test",
+    )
+    ds = LeRobotDataset("gop/mcap", root=tmp_path / "ingested_mid_params", return_uint8=True)
+    assert len(ds) == n
+    for local_idx in [GOP_SIZE + 3, 0, n - 1, GOP_SIZE, GOP_SIZE - 1, *range(n)]:
+        actual = ds[local_idx][GOP_VIDEO_KEY].numpy()
+        np.testing.assert_array_equal(actual, np.transpose(frames[local_idx], (2, 0, 1)))
 
 
 # ── pts/dts identity recovery robustness ──────────────────────────────────────────────
