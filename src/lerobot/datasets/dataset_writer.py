@@ -70,6 +70,19 @@ from .video_utils import (
 logger = logging.getLogger(__name__)
 
 
+def _dataset_file_path(root: Path, relative: str) -> Path:
+    """Join a metadata path template onto the dataset root, rejecting escapes."""
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or ".." in relative_path.parts:
+        raise ValueError(f"Dataset path template resolved outside the dataset root: {relative}")
+    path = root / relative_path
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError as exc:
+        raise ValueError(f"Dataset path template resolved outside the dataset root: {relative}") from exc
+    return path
+
+
 def _encode_video_worker(
     video_key: str,
     episode_index: int,
@@ -465,7 +478,9 @@ class DatasetWriter:
             file_idx = latest_ep["data/file_index"]
             global_frame_index = latest_ep["index"][-1] + 1
 
-            latest_path = self._root / self._meta.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
+            latest_path = _dataset_file_path(
+                self._root, self._meta.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
+            )
             latest_size_in_mb = get_file_size_in_mb(latest_path)
 
             frames_in_current_file = global_frame_index - self._current_file_start_frame
@@ -481,7 +496,9 @@ class DatasetWriter:
         ep_dict["data/chunk_index"] = chunk_idx
         ep_dict["data/file_index"] = file_idx
 
-        path = self._root / self._meta.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
+        path = _dataset_file_path(
+            self._root, self._meta.data_path.format(chunk_index=chunk_idx, file_index=file_idx)
+        )
         path.parent.mkdir(parents=True, exist_ok=True)
 
         table = ep_dataset.with_format("arrow")[:]
@@ -538,8 +555,9 @@ class DatasetWriter:
                     old_chunk_idx, old_file_idx, self._meta.chunks_size
                 )
             latest_duration_in_s = 0.0
-            new_path = self._root / video_path_template.format(
-                video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
+            new_path = _dataset_file_path(
+                self._root,
+                video_path_template.format(video_key=video_key, chunk_index=chunk_idx, file_index=file_idx),
             )
             new_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(ep_path), str(new_path))
@@ -548,16 +566,20 @@ class DatasetWriter:
             chunk_idx = latest_ep[f"videos/{video_key}/chunk_index"][0]
             file_idx = latest_ep[f"videos/{video_key}/file_index"][0]
 
-            latest_path = self._root / video_path_template.format(
-                video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
+            latest_path = _dataset_file_path(
+                self._root,
+                video_path_template.format(video_key=video_key, chunk_index=chunk_idx, file_index=file_idx),
             )
             latest_size_in_mb = get_file_size_in_mb(latest_path)
             latest_duration_in_s = latest_ep[f"videos/{video_key}/to_timestamp"][0]
 
             if latest_size_in_mb + ep_size_in_mb >= self._meta.video_files_size_in_mb:
                 chunk_idx, file_idx = update_chunk_file_indices(chunk_idx, file_idx, self._meta.chunks_size)
-                new_path = self._root / video_path_template.format(
-                    video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
+                new_path = _dataset_file_path(
+                    self._root,
+                    video_path_template.format(
+                        video_key=video_key, chunk_index=chunk_idx, file_index=file_idx
+                    ),
                 )
                 new_path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(ep_path), str(new_path))
