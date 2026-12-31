@@ -35,6 +35,39 @@ pytestmark = pytest.mark.dataset
 
 
 @pytest.mark.parametrize(
+    "task, use_gripper",
+    [
+        ("PandaPickCubeKeyboard-v0", True),
+        ("PandaArrangeBoxesKeyboard-v0", False),
+        ("PandaPickCubeGamepad-v0", True),
+    ],
+)
+def test_gym_hil_controls(task: str, use_gripper: bool, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg = gym_manipulator.GymManipulatorConfig(
+        env=HILSerlRobotEnvConfig(
+            name="gym_hil",
+            task=task,
+            processor=HILSerlProcessorConfig(gripper=GripperConfig(use_gripper=use_gripper)),
+        ),
+        dataset=gym_manipulator.DatasetConfig(repo_id="test/controls", task="Move", num_episodes_to_record=0),
+    )
+    env = Mock(spec=gym.Env)
+    env.reset.return_value = ({}, {})
+    gym_manipulator.control_loop(env, Mock(), Mock(), Mock(), cfg)
+
+    output = capsys.readouterr().out
+    assert "Ctrl+C" in output
+    if task == "PandaPickCubeGamepad-v0":
+        assert "gamepad" in output
+        assert "Space" not in output
+    else:
+        assert "gamepad" not in output
+        assert "Space" in output and "Arrow keys" in output
+        assert "Esc for failure" in output
+        assert ("gripper" in output) == use_gripper
+
+
+@pytest.mark.parametrize(
     "schema,use_gripper",
     [("channels", False), ("channels", True), ("channels", None), ("packed", True)],
 )
