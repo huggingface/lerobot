@@ -36,6 +36,7 @@ from lerobot.utils.utils import SuppressProgressBars, flatten_dict, unflatten_di
 
 from .utils import (
     DEFAULT_DATA_FILE_SIZE_IN_MB,
+    DEFAULT_DATA_PATH,
     DEFAULT_EPISODES_PATH,
     DEFAULT_TASKS_PATH,
     EPISODES_DIR,
@@ -186,6 +187,73 @@ def load_tasks(local_dir: Path) -> pandas.DataFrame:
     tasks = pd.read_parquet(local_dir / DEFAULT_TASKS_PATH)
     tasks.index.name = "task"
     return tasks
+
+
+def resolve_episode_task_names(
+    root: Path,
+    episode_data_files: dict[int, tuple[int, int]],
+    tasks: pandas.DataFrame | None,
+    *,
+    unique: bool = True,
+) -> dict[int, list[str]]:
+    """Resolve episode task strings from per-frame ``task_index`` in data Parquet files.
+
+    Used when ``meta/episodes`` omits the optional denormalized ``tasks`` column
+    (or stores ``None`` for an episode), such as in ``lerobot/libero`` v3 datasets.
+    """
+    if not episode_data_files:
+        return {}
+    if tasks is None or len(tasks) == 0:
+        raise ValueError(
+            "Cannot resolve episode tasks from per-frame 'task_index': metadata tasks table is missing or empty."
+        )
+
+    if "task_index" in tasks.columns:
+        index_to_name = {int(task_idx): str(task) for task, task_idx in tasks["task_index"].items()}
+    else:
+        index_to_name = {idx: str(task) for idx, task in enumerate(tasks.index)}
+
+    by_file: dict[tuple[int, int], list[int]] = {}
+    for ep_idx, loc in episode_data_files.items():
+        by_file.setdefault(loc, []).append(int(ep_idx))
+
+    resolved: dict[int, list[str]] = {}
+    for (chunk_idx, file_idx), ep_indices in sorted(by_file.items()):
+        data_path = root / DEFAULT_DATA_PATH.format(chunk_index=chunk_idx, file_index=file_idx)
+        schema_names = set(pq.read_schema(data_path).names)
+        missing_cols = {"episode_index", "task_index"} - schema_names
+        if missing_cols:
+            raise ValueError(
+                f"Cannot resolve episode tasks from {data_path}: missing columns {sorted(missing_cols)}."
+            )
+
+        table = pq.read_table(
+            data_path,
+            columns=["episode_index", "task_index"],
+            filters=[("episode_index", "in", ep_indices)],
+        )
+        if table.column("task_index").null_count > 0:
+            raise ValueError(f"Cannot resolve episode tasks from {data_path}: 'task_index' contains nulls.")
+
+        ep_col = table.column("episode_index").to_numpy()
+        task_col = table.column("task_index").to_numpy()
+        ep_to_indices: dict[int, list[int]] = {ep_idx: [] for ep_idx in ep_indices}
+        for ep_val, task_val in zip(ep_col, task_col, strict=True):
+            ep_to_indices[int(ep_val)].append(int(task_val))
+
+        for ep_idx in ep_indices:
+            raw_indices = ep_to_indices[ep_idx]
+            if not raw_indices:
+                raise ValueError(f"Cannot resolve tasks for episode {ep_idx}: no rows found in {data_path}.")
+            for idx in raw_indices:
+                if idx not in index_to_name:
+                    raise ValueError(
+                        f"Episode {ep_idx} has invalid task_index={idx}; metadata defines {len(tasks)} tasks."
+                    )
+            names = [index_to_name[idx] for idx in raw_indices]
+            resolved[ep_idx] = list(dict.fromkeys(names)) if unique else names
+
+    return resolved
 
 
 def write_episodes(episodes: Dataset, local_dir: Path) -> None:

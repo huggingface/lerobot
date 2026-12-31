@@ -63,6 +63,7 @@ from .image_writer import write_image
 from .io_utils import (
     get_parquet_file_size_in_mb,
     load_episodes,
+    resolve_episode_task_names,
     write_info,
     write_stats,
     write_tasks,
@@ -85,6 +86,31 @@ from .video_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_missing_episode_tasks(
+    meta: LeRobotDatasetMetadata, episode_indices: list[int]
+) -> dict[int, list[str]]:
+    """Resolve task strings from per-frame ``task_index`` for episodes lacking ``tasks`` metadata."""
+    if meta.episodes is None or not episode_indices:
+        return {}
+    has_tasks_col = "tasks" in meta.episodes.column_names
+    tasks_col = meta.episodes["tasks"] if has_tasks_col else None
+    missing_ep_indices = [
+        int(ep_idx)
+        for ep_idx in episode_indices
+        if tasks_col is None
+        or not isinstance(tasks_col[int(ep_idx)], (list, tuple, np.ndarray))
+        or len(tasks_col[int(ep_idx)]) == 0
+    ]
+    if not missing_ep_indices:
+        return {}
+    data_chunks = meta.episodes["data/chunk_index"]
+    data_files = meta.episodes["data/file_index"]
+    missing_task_files = {
+        ep_idx: (int(data_chunks[ep_idx]), int(data_files[ep_idx])) for ep_idx in missing_ep_indices
+    }
+    return resolve_episode_task_names(meta.root, missing_task_files, meta.tasks)
 
 
 def _load_episode_with_stats(src_dataset: LeRobotDataset, episode_idx: int) -> dict:
@@ -1011,6 +1037,8 @@ def _copy_and_reindex_episodes_metadata(
     all_stats = []
     total_frames = 0
 
+    fallback_tasks = _resolve_missing_episode_tasks(src_dataset.meta, sorted(episode_mapping))
+
     for old_idx, new_idx in tqdm(
         sorted(episode_mapping.items(), key=lambda x: x[1]), desc="Processing episodes metadata"
     ):
@@ -1061,9 +1089,12 @@ def _copy_and_reindex_episodes_metadata(
 
         all_stats.append(episode_stats)
 
+        episode_tasks = (
+            src_episode["tasks"] if int(old_idx) not in fallback_tasks else fallback_tasks[int(old_idx)]
+        )
         episode_dict = {
             "episode_index": new_idx,
-            "tasks": src_episode["tasks"],
+            "tasks": episode_tasks,
             "length": src_episode["length"],
         }
         episode_dict.update(episode_meta)
@@ -1711,10 +1742,24 @@ def modify_tasks(
             raise ValueError(f"Task replacements reference unknown tasks: {sorted(invalid_tasks)}")
 
     # Build the mapping from episode index to task string
+    episodes_needing_original = [
+        ep_idx
+        for ep_idx in range(dataset.meta.total_episodes)
+        if not (episode_tasks and ep_idx in episode_tasks) and (task_replacements or not new_task)
+    ]
+    fallback_tasks = _resolve_missing_episode_tasks(dataset.meta, episodes_needing_original)
+
     episode_to_task: dict[int, str] = {}
     for ep_idx in range(dataset.meta.total_episodes):
-        original_tasks = dataset.meta.episodes[ep_idx]["tasks"]
-        original_task = original_tasks[0] if original_tasks else None
+        if ep_idx in episodes_needing_original:
+            original_tasks = (
+                dataset.meta.episodes[ep_idx]["tasks"]
+                if ep_idx not in fallback_tasks
+                else fallback_tasks[ep_idx]
+            )
+            original_task = original_tasks[0] if original_tasks else None
+        else:
+            original_task = None
 
         if episode_tasks and ep_idx in episode_tasks:
             episode_to_task[ep_idx] = episode_tasks[ep_idx]
