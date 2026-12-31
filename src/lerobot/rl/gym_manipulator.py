@@ -380,7 +380,10 @@ def make_processors(
 
     if cfg.name == "gym_hil":
         action_pipeline_steps = [
-            InterventionActionProcessorStep(terminate_on_success=terminate_on_success),
+            InterventionActionProcessorStep(
+                terminate_on_success=terminate_on_success,
+                override_action=False,
+            ),
             Torch2NumpyActionProcessorStep(),
         ]
 
