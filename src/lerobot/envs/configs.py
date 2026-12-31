@@ -261,6 +261,7 @@ class InverseKinematicsConfig:
     target_frame_name: str | None = None
     end_effector_bounds: dict[str, list[float]] | None = None
     end_effector_step_sizes: dict[str, float] | None = None
+    max_joint_step_deg: float | None = None
 
 
 @dataclass
