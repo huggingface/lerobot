@@ -179,6 +179,15 @@ def _load_metadata(dataset_cfg: DatasetConfig) -> LeRobotDatasetMetadata:
     return ds_meta
 
 
+def _make_image_transforms(dataset_cfg: DatasetConfig) -> ImageTransforms | None:
+    """Create the augmentations that run in the DataLoader workers.
+
+    On the "gpu" backend the workers only decode, and lerobot-train augments each batch on the policy device.
+    """
+    cfg = dataset_cfg.image_transforms
+    return ImageTransforms(cfg) if cfg.enable and cfg.backend == "dataloader" else None
+
+
 def _apply_imagenet_stats(
     dataset_cfg: DatasetConfig, dataset: LeRobotDataset | StreamingLeRobotDataset
 ) -> None:
@@ -205,14 +214,7 @@ def _make_single_dataset(
     ds_meta = _load_metadata(dataset_cfg)
     delta_timestamps = resolve_delta_timestamps(model_cfg, ds_meta, rename_map)
     train_episodes, eval_episodes = _resolve_train_eval_episodes(dataset_cfg, ds_meta)
-
-    # On the "gpu" backend the workers only decode. lerobot-train augments each batch on the policy device.
-    image_transforms_cfg = dataset_cfg.image_transforms
-    image_transforms = (
-        ImageTransforms(image_transforms_cfg)
-        if image_transforms_cfg.enable and image_transforms_cfg.backend == "dataloader"
-        else None
-    )
+    image_transforms = _make_image_transforms(dataset_cfg)
 
     # The same for both dataset classes, and for the train and eval datasets.
     shared_kwargs: dict[str, Any] = {
