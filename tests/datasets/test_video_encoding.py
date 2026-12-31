@@ -36,6 +36,7 @@ from lerobot.datasets.utils import INFO_PATH
 from lerobot.datasets.video_utils import (
     concatenate_video_files,
     encode_video_frames,
+    get_video_duration_in_s,
     get_video_info,
     reencode_video,
 )
@@ -636,6 +637,50 @@ class TestConcatenateVideoFiles:
         assert info["video.fps"] == 30
         assert info["video.codec"] == "av1"
         assert info["video.pix_fmt"] == "yuv420p"
+
+    @staticmethod
+    def _encode_clip(path, codec, b_frames, first_frame, num_frames=10):
+        options = {"bf": str(b_frames)} if codec == "libx264" else {"x265-params": f"bframes={b_frames}"}
+        with av.open(str(path), mode="w") as container:
+            stream = container.add_stream(codec, rate=30, options=options)
+            stream.width = stream.height = 64
+            stream.pix_fmt = "yuv420p"
+            for i in range(first_frame, first_frame + num_frames):
+                image = np.full((64, 64, 3), 20 + i * 5, dtype=np.uint8)
+                container.mux(stream.encode(av.VideoFrame.from_ndarray(image, format="rgb24")))
+            container.mux(stream.encode())
+
+    @pytest.mark.parametrize("b_frames", [(0, 3, 0), (3, 0, 3), (0, 1, 3)])
+    def test_inputs_with_different_b_frames(self, tmp_path, b_frames):
+        """Appending clips one by one keeps every frame at its time, whatever their frame reordering."""
+        if get_codec("libx264") is None:
+            pytest.skip("libx264 is not available")
+        clips = [tmp_path / f"{i}.mp4" for i in range(len(b_frames))]
+        for i, (clip, count) in enumerate(zip(clips, b_frames, strict=True)):
+            self._encode_clip(clip, "libx264", count, first_frame=i * 10)
+
+        out = clips[0]
+        for i, clip in enumerate(clips[1:], start=2):
+            concatenate_video_files([out, clip], out, compatibility_check=True)
+            assert get_video_duration_in_s(out) == pytest.approx(i * 10 / 30, abs=1e-3)
+
+        with av.open(str(out)) as container:
+            frames = list(container.decode(video=0))
+        assert [frame.time for frame in frames] == pytest.approx([i / 30 for i in range(30)], abs=1e-3)
+        levels = [frame.to_ndarray(format="rgb24").mean() for frame in frames]
+        assert levels == pytest.approx([20 + i * 5 for i in range(30)], abs=2)
+
+    def test_hevc_inputs_that_reorder_more_frames_are_rejected(self, tmp_path):
+        """The output only keeps the first HEVC parameter sets, so later frames would be out of order."""
+        if get_codec("libx265") is None:
+            pytest.skip("libx265 is not available")
+        clips = [tmp_path / "no_b_frames.mp4", tmp_path / "b_frames.mp4"]
+        self._encode_clip(clips[0], "libx265", 0, first_frame=0)
+        self._encode_clip(clips[1], "libx265", 3, first_frame=10)
+
+        with pytest.raises(ValueError, match="without re-encoding"):
+            concatenate_video_files(clips, tmp_path / "out.mp4")
+        assert not (tmp_path / "out.mp4").exists()
 
     def test_compatibility_check_raises_on_different_codec(self, tmp_path):
         with pytest.raises(ValueError):
