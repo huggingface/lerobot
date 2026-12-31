@@ -13,12 +13,14 @@
 # limitations under the License.
 import json
 import logging
+import sys
 
 import draccus
 import pytest
 
 from lerobot.configs.default import DatasetConfig
 from lerobot.configs.train import TRAIN_CONFIG_NAME, TrainPipelineConfig
+from lerobot.policies.act.configuration_act import ACTConfig
 
 
 def test_dataset_config_valid():
@@ -159,3 +161,20 @@ def test_dataset_config_removes_credentials_before_saving(tmp_path, caplog):
     TrainPipelineConfig(dataset=dataset_config)._save_pretrained(tmp_path)
     saved_config = json.loads((tmp_path / TRAIN_CONFIG_NAME).read_text())
     assert saved_config["dataset"]["storage_options"] == expected_options
+
+
+@pytest.mark.parametrize("prefetch_factor", [-1, 0, 1])
+@pytest.mark.parametrize("num_workers", [0, 1])
+def test_train_prefetch_validation(monkeypatch, prefetch_factor, num_workers):
+    monkeypatch.setattr(sys, "argv", ["test"])
+    config = TrainPipelineConfig(
+        dataset=DatasetConfig(repo_id="user/repo"),
+        policy=ACTConfig(device="cpu", push_to_hub=False),
+        num_workers=num_workers,
+        prefetch_factor=prefetch_factor,
+    )
+    if num_workers == 1 and prefetch_factor in (-1, 0):
+        with pytest.raises(ValueError, match="prefetch_factor"):
+            config.validate()
+    else:
+        config.validate()
