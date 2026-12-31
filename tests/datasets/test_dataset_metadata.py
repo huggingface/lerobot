@@ -16,6 +16,7 @@
 """Contract tests for LeRobotDatasetMetadata."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -395,26 +396,36 @@ def test_file_path_accessors_reject_unsafe_templates_after_init(
 @pytest.mark.skipif(
     sys.platform == "win32", reason="symlink creation requires elevated privileges on Windows"
 )
-def test_file_path_accessors_reject_symlink_escape(tmp_path, lerobot_dataset_metadata_factory, info_factory):
-    """Symlinks inside the dataset root may not redirect files outside it."""
+def test_file_path_accessors_allow_hub_cache_symlinks(
+    tmp_path, lerobot_dataset_metadata_factory, info_factory
+):
+    """Hub cache snapshots link files to blobs outside the snapshot root."""
     info = info_factory(total_episodes=1, total_frames=10, total_tasks=1, use_videos=True)
-    root = tmp_path / "symlink_ds"
+    cache = tmp_path / "hub_cache"
+    root = cache / "snapshots" / "abc"
     meta = lerobot_dataset_metadata_factory(root=root, info=info)
-    outside = tmp_path / "outside"
-    outside.mkdir()
 
-    data_chunk_dir = root / "data" / "chunk-000"
-    data_chunk_dir.parent.mkdir(parents=True, exist_ok=True)
-    data_chunk_dir.symlink_to(outside, target_is_directory=True)
-    with pytest.raises(ValueError, match="data_path"):
-        meta.get_data_file_path(0)
+    data_rel = meta.get_data_file_path(0)
+    data_link = root / data_rel
+    data_link.parent.mkdir(parents=True)
+    data_blob = cache / "blobs" / "data0"
+    data_blob.parent.mkdir(parents=True)
+    data_blob.write_bytes(b"data")
+    data_link.symlink_to(os.path.relpath(data_blob, data_link.parent))
 
     video_key = meta.video_keys[0]
-    video_chunk_dir = root / "videos" / video_key / "chunk-000"
-    video_chunk_dir.parent.mkdir(parents=True, exist_ok=True)
-    video_chunk_dir.symlink_to(outside, target_is_directory=True)
-    with pytest.raises(ValueError, match="video_path"):
-        meta.get_video_file_path(0, video_key)
+    video_rel = meta.get_video_file_path(0, video_key)
+    video_link = root / video_rel
+    video_link.parent.mkdir(parents=True)
+    video_blob = cache / "blobs" / "video0"
+    video_blob.write_bytes(b"video")
+    video_link.symlink_to(os.path.relpath(video_blob, video_link.parent))
+
+    assert meta.get_data_file_path(0) == data_rel
+    assert meta.get_video_file_path(0, video_key) == video_rel
+    assert data_link.resolve() == data_blob.resolve()
+    assert video_link.resolve() == video_blob.resolve()
+    assert not data_link.resolve().is_relative_to(root.resolve())
 
 
 # ── Task management ──────────────────────────────────────────────────

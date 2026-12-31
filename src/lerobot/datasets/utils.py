@@ -190,7 +190,7 @@ LEGACY_TASKS_PATH = "meta/tasks.jsonl"
 
 
 def _validate_dataset_path_template(path: str, *, field_name: str) -> None:
-    """Reject file-path templates that can resolve outside the dataset root."""
+    """Reject absolute file paths and parent-directory segments."""
     if not path:
         raise ValueError(f"{field_name} must be a non-empty relative path, got {path!r}.")
 

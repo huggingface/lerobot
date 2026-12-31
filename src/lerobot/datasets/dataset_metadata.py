@@ -340,9 +340,6 @@ class LeRobotDatasetMetadata:
     def _validate_file_path(self, fpath: str, *, field_name: str) -> Path:
         """Validate a formatted dataset file path and return it as a relative path."""
         _validate_dataset_path_template(fpath, field_name=field_name)
-        root = self.root.resolve()
-        if not (self.root / fpath).resolve().is_relative_to(root):
-            raise ValueError(f"{field_name}={fpath!r} resolves outside the dataset root {str(self.root)!r}.")
         return Path(fpath)
 
     def get_data_file_path(self, ep_index: int) -> Path:
@@ -356,7 +353,7 @@ class LeRobotDatasetMetadata:
 
         Raises:
             IndexError: If ``ep_index`` is out of range.
-            ValueError: If the resolved path escapes the dataset root.
+            ValueError: If the formatted path leaves the dataset root.
         """
         if self.episodes is None:
             self.episodes = load_episodes(self.root)
@@ -384,7 +381,7 @@ class LeRobotDatasetMetadata:
         Raises:
             IndexError: If ``ep_index`` is out of range.
             ValueError: If the dataset stores no videos (no ``video_path`` template),
-                or if the resolved path escapes the dataset root.
+                or if the formatted path leaves the dataset root.
         """
         if self.episodes is None:
             self.episodes = load_episodes(self.root)
