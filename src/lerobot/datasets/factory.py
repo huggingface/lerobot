@@ -15,7 +15,7 @@
 # limitations under the License.
 import logging
 import math
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -104,37 +104,43 @@ def resolve_delta_timestamps(
     return delta_timestamps
 
 
-def split_train_eval_episodes(
-    ds_meta: LeRobotDatasetMetadata,
-    eval_split: float,
-    episodes: list[int] | None = None,
+def _resolve_train_eval_episodes(
+    dataset_cfg: DatasetConfig, ds_meta: LeRobotDatasetMetadata
 ) -> tuple[list[int] | None, list[int]]:
-    """Split episodes into train and eval sets.
+    """Select the episodes to train on, and hold out the last `eval_split` of them per task for evaluation.
 
-    Returns `(episodes, [])` when `eval_split == 0.0`.
+    The train episodes are `None` when the dataset is read as a whole.
     """
-    if eval_split == 0.0:
+    episodes = resolve_episode_indices(
+        dataset_cfg.episodes, ds_meta.total_episodes, dataset_cfg.exclude_episodes
+    )
+    if dataset_cfg.eval_split == 0.0:
         return episodes, []
 
-    base_episodes = list(range(ds_meta.total_episodes)) if episodes is None else episodes
+    if episodes is None:
+        episodes = list(range(ds_meta.total_episodes))
+    # `ds_meta.episodes` is None for an empty dataset.
+    episode_tasks = ds_meta.episodes["tasks"] if episodes else []
+    task_to_episodes: dict[str, list[int]] = {}
+    for ep_idx in episodes:
+        task_key = episode_tasks[ep_idx][0] if episode_tasks[ep_idx] else ""
+        task_to_episodes.setdefault(task_key, []).append(ep_idx)
+
     train_episodes: list[int] = []
     eval_episodes: list[int] = []
-    if base_episodes and ds_meta.episodes is not None:
-        episode_tasks = ds_meta.episodes["tasks"]
-        task_to_episodes: dict[str, list[int]] = {}
-        for ep_idx in base_episodes:
-            task_key = episode_tasks[ep_idx][0] if episode_tasks[ep_idx] else ""
-            task_to_episodes.setdefault(task_key, []).append(ep_idx)
-        for eps in task_to_episodes.values():
-            n_eval = math.ceil(len(eps) * eval_split)
-            train_episodes.extend(eps[: len(eps) - n_eval])
-            eval_episodes.extend(eps[len(eps) - n_eval :])
+    for eps in task_to_episodes.values():
+        n_eval = math.ceil(len(eps) * dataset_cfg.eval_split)
+        train_episodes.extend(eps[: len(eps) - n_eval])
+        eval_episodes.extend(eps[len(eps) - n_eval :])
 
     if not train_episodes:
         raise ValueError(
-            f"eval_split={eval_split} leaves 0 training episodes from {len(base_episodes)} total."
+            f"eval_split={dataset_cfg.eval_split} leaves 0 training episodes from {len(episodes)} total."
         )
-
+    logger.info(
+        f"Train/eval split: {len(train_episodes)} train, {len(eval_episodes)} eval "
+        f"(eval_split={dataset_cfg.eval_split})"
+    )
     return train_episodes, eval_episodes
 
 
@@ -173,121 +179,105 @@ def _load_metadata(dataset_cfg: DatasetConfig) -> LeRobotDatasetMetadata:
     return ds_meta
 
 
+def _apply_imagenet_stats(
+    dataset_cfg: DatasetConfig, dataset: LeRobotDataset | StreamingLeRobotDataset
+) -> None:
+    """Replace the statistics of the RGB cameras with those of ImageNet if `use_imagenet_stats` is set."""
+    if not dataset_cfg.use_imagenet_stats:
+        return
+    for key in dataset.meta.camera_keys:
+        if key in dataset.meta.depth_keys:
+            continue  # Exclude depth keys from ImageNet stats
+        dataset.meta.stats.setdefault(key, {})
+        for stats_type, stats in IMAGENET_STATS.items():
+            dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
+
+
 def _make_single_dataset(
     dataset_cfg: DatasetConfig,
-    delta_timestamps: dict[str, list[float]] | None,
+    model_cfg: PreTrainedConfig | RewardModelConfig,
     *,
-    episodes: list[int] | None,
-    image_transforms: ImageTransforms | None,
-    seed: int = DEFAULT_STREAMING_SEED,
-    num_workers: int = 0,
-) -> LeRobotDataset | StreamingLeRobotDataset:
-    """Build a map-style or streaming dataset from `dataset_cfg` and apply ImageNet stats if enabled."""
-    dataset: LeRobotDataset | StreamingLeRobotDataset
-    if not dataset_cfg.streaming:
-        dataset = LeRobotDataset(
+    rename_map: dict[str, str],
+    seed: int | None,
+    num_workers: int,
+) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
+    """Build the training dataset of `dataset_cfg`, and the eval dataset when `eval_split > 0.0`."""
+    ds_meta = _load_metadata(dataset_cfg)
+    delta_timestamps = resolve_delta_timestamps(model_cfg, ds_meta, rename_map)
+    train_episodes, eval_episodes = _resolve_train_eval_episodes(dataset_cfg, ds_meta)
+
+    # On the "gpu" backend the workers only decode. lerobot-train augments each batch on the policy device.
+    image_transforms_cfg = dataset_cfg.image_transforms
+    image_transforms = (
+        ImageTransforms(image_transforms_cfg)
+        if image_transforms_cfg.enable and image_transforms_cfg.backend == "dataloader"
+        else None
+    )
+
+    # The same for both dataset classes, and for the train and eval datasets.
+    shared_kwargs: dict[str, Any] = {
+        "root": dataset_cfg.root,
+        "revision": dataset_cfg.revision,
+        "repo_type": dataset_cfg.repo_type,
+        "subfolder": dataset_cfg.subfolder,
+        "delta_timestamps": delta_timestamps,
+        "tolerance_s": dataset_cfg.tolerance_s,
+        "video_backend": dataset_cfg.video_backend,
+        "video_decoder_cache_size": dataset_cfg.video_decoder_cache_size,
+        "depth_output_unit": dataset_cfg.depth_output_unit,
+        "return_uint8": True,
+    }
+    if dataset_cfg.streaming:
+        streaming_dataset = StreamingLeRobotDataset(
             dataset_cfg.repo_id,
-            root=dataset_cfg.root,
-            episodes=episodes,
-            delta_timestamps=delta_timestamps,
+            episodes=train_episodes,
             image_transforms=image_transforms,
-            revision=dataset_cfg.revision,
-            video_backend=dataset_cfg.video_backend,
-            return_uint8=True,
-            depth_output_unit=dataset_cfg.depth_output_unit,
-            tolerance_s=dataset_cfg.tolerance_s,
-            repo_type=dataset_cfg.repo_type,
-            video_decoder_cache_size=dataset_cfg.video_decoder_cache_size,
-            storage_options=dataset_cfg.storage_options,
-            subfolder=dataset_cfg.subfolder,
-        )
-    else:
-        root = dataset_cfg.root
-        repo_type = dataset_cfg.repo_type
-        if is_bucket_root(dataset_cfg.repo_id, root):
-            root, repo_type = None, "bucket"
-        dataset = StreamingLeRobotDataset(
-            dataset_cfg.repo_id,
-            root=root,
-            episodes=episodes,
-            delta_timestamps=delta_timestamps,
-            image_transforms=image_transforms,
-            revision=dataset_cfg.revision,
-            seed=seed,
+            seed=seed if seed is not None else DEFAULT_STREAMING_SEED,
             max_num_shards=max(1, num_workers),
-            tolerance_s=dataset_cfg.tolerance_s,
-            return_uint8=True,
-            depth_output_unit=dataset_cfg.depth_output_unit,
-            video_backend=dataset_cfg.video_backend,
             episode_pool_size=dataset_cfg.streaming_episode_pool_size,
             sampling_strategy=dataset_cfg.streaming_sampling_strategy,
             prefetch_episodes=dataset_cfg.streaming_prefetch_episodes,
             byte_budget_gb=dataset_cfg.streaming_byte_budget_gb,
             decode_threads=dataset_cfg.streaming_decode_threads,
             decoded_queue_size=dataset_cfg.streaming_decoded_queue_size,
-            video_decoder_cache_size=dataset_cfg.video_decoder_cache_size,
             native_http_connections=dataset_cfg.streaming_native_http_connections,
             native_http_subranges=dataset_cfg.streaming_native_http_subranges,
             sidecar_lock_timeout_s=dataset_cfg.streaming_sidecar_lock_timeout_s,
             repeat=True,
-            repo_type=repo_type,
-            subfolder=dataset_cfg.subfolder,
+            **shared_kwargs,
         )
+        _apply_imagenet_stats(dataset_cfg, streaming_dataset)
+        return streaming_dataset, None  # `DatasetConfig` rejects `eval_split` with streaming
 
-    if dataset_cfg.use_imagenet_stats:
-        for key in dataset.meta.camera_keys:
-            if key in dataset.meta.depth_keys:
-                continue  # Exclude depth keys from ImageNet stats
-            dataset.meta.stats.setdefault(key, {})
-            for stats_type, stats in IMAGENET_STATS.items():
-                dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
-
-    return dataset
+    train_dataset = LeRobotDataset(
+        dataset_cfg.repo_id,
+        episodes=train_episodes,
+        image_transforms=image_transforms,
+        storage_options=dataset_cfg.storage_options,
+        **shared_kwargs,
+    )
+    _apply_imagenet_stats(dataset_cfg, train_dataset)
+    if not eval_episodes:
+        return train_dataset, None
+    eval_dataset = LeRobotDataset(
+        dataset_cfg.repo_id,
+        episodes=eval_episodes,
+        image_transforms=None,
+        storage_options=dataset_cfg.storage_options,
+        **shared_kwargs,
+    )
+    _apply_imagenet_stats(dataset_cfg, eval_dataset)
+    return train_dataset, eval_dataset
 
 
 def make_train_eval_datasets(
     cfg: "TrainPipelineConfig",
 ) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
-    """Build the training dataset and an optional eval dataset from TrainPipelineConfig.
-
-    Returns `(train_dataset, None)` when `cfg.dataset.eval_split == 0.0`, or splits episodes
-    per task from metadata and builds train and eval datasets separately when `eval_split > 0.0`.
-    """
-    seed = cfg.seed if cfg.seed is not None else DEFAULT_STREAMING_SEED
-    ds_meta = _load_metadata(cfg.dataset)
-    delta_timestamps = resolve_delta_timestamps(cfg.trainable_config, ds_meta, cfg.rename_map)
-    episodes = resolve_episode_indices(
-        cfg.dataset.episodes, ds_meta.total_episodes, cfg.dataset.exclude_episodes
-    )
-    train_episodes, eval_episodes = split_train_eval_episodes(ds_meta, cfg.dataset.eval_split, episodes)
-
-    # On the "gpu" backend the workers only decode. lerobot-train augments each batch on the policy device.
-    image_transforms_cfg = cfg.dataset.image_transforms
-    train_image_transforms = (
-        ImageTransforms(image_transforms_cfg)
-        if image_transforms_cfg.enable and image_transforms_cfg.backend == "dataloader"
-        else None
-    )
-
-    train_dataset = _make_single_dataset(
+    """Build the training dataset of `cfg.dataset`, and the eval dataset when `eval_split > 0.0`."""
+    return _make_single_dataset(
         cfg.dataset,
-        delta_timestamps,
-        episodes=train_episodes,
-        image_transforms=train_image_transforms,
-        seed=seed,
+        cfg.trainable_config,
+        rename_map=cfg.rename_map,
+        seed=cfg.seed,
         num_workers=cfg.num_workers,
     )
-    if not eval_episodes:
-        return train_dataset, None
-
-    n_train = len(train_episodes) if train_episodes is not None else ds_meta.total_episodes
-    logger.info(
-        f"Train/eval split: {n_train} train, {len(eval_episodes)} eval (eval_split={cfg.dataset.eval_split})"
-    )
-    eval_dataset = _make_single_dataset(
-        cfg.dataset,
-        delta_timestamps,
-        episodes=eval_episodes,
-        image_transforms=None,
-    )
-    return train_dataset, cast(LeRobotDataset, eval_dataset)
